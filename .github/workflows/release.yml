@@ -79,6 +79,7 @@ jobs:
             -e RUSTUP_HOME=/tmp/rustup \
             -e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
             -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
+            -e RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
             -e WHEEL_PLATFORM="$WHEEL_PLATFORM" \
             -e TARGET="$TARGET" \
             -e GITHUB_REF_TYPE="$GITHUB_REF_TYPE" \
