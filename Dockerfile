@@ -36,3 +36,30 @@ EXPOSE 8080 9001
 
 ENTRYPOINT ["/usr/local/bin/goose"]
 CMD ["serve", "--http", "0.0.0.0:8080"]
+
+# Release image built from the binaries the release workflow already produced,
+# instead of compiling them again here. The build context must contain
+# `dist/amd64/goose` and `dist/arm64/goose`; `TARGETARCH` picks one, so a
+# multi-architecture build copies files instead of compiling Rust under
+# emulation. Build it with `--target release`.
+FROM scratch AS release-binaries
+
+ARG TARGETARCH
+COPY dist/${TARGETARCH}/goose /goose
+
+FROM debian:bookworm-slim AS release
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home goose
+
+COPY --from=release-binaries /goose /usr/local/bin/goose
+
+USER goose
+WORKDIR /home/goose
+
+EXPOSE 8080 9001
+
+ENTRYPOINT ["/usr/local/bin/goose"]
+CMD ["serve", "--http", "0.0.0.0:8080"]
