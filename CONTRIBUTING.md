@@ -152,6 +152,17 @@ Describe observable results, errors, and resource ownership at the API boundary.
 
 Maintain the Unreleased section against the last published version. Group related changes by their effect on callers. A performance entry names the workload and data scale; a breaking change describes what the caller must update. Fold fixes made during development into the final description of that feature. Internal tooling changes belong in the PR description.
 
+## Publishing a release
+
+The release workflow refuses to build when the tag disagrees with `Cargo.toml`'s `[workspace.package].version` or `python/pyproject.toml`'s `project.version`, so bump both before tagging. The tag is `v<version>`; the publish job also checks that the archives carry that version.
+
+Uploads go to PyPI through the `pypi` environment, which requires an approval. Two rules keep a version uploadable:
+
+- **Never delete a file from PyPI.** A deleted filename cannot be reused, not even for the same version, so a release that loses its sdist cannot regain it; only a new version can carry it.
+- **Test uploads use a development version** (for example `1.0.0.dev0`), never a version you intend to release. Uploading and removing a real version's file burns that filename permanently.
+
+If a filename was already burned, publish the rest of the version rather than bumping just to restore one file, and say in the release notes which file is missing and where else it can be obtained.
+
 ## Commits and pull requests
 
 Give each commit and pull request a subject of the form `type: imperative summary` or `type(scope): imperative summary`. Choose a [configured type](.github/semantic.yml) and use the scope to name the affected subsystem when it helps. For example, `fix(io): preserve null rows in dictionary scans`. Use the commit body to explain why when the subject alone leaves the reason unclear.
