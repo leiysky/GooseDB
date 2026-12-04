@@ -50,6 +50,8 @@ jobs:
         run: npm --prefix docs ci && npm --prefix docs run build
       - run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
       # The host wheel is a layout/API smoke test only: it is built against this
       # runner's glibc, so it cannot be tagged manylinux_2_28. The install gate
       # job below builds and installs the wheel the way releases are built.
@@ -83,14 +85,17 @@ jobs:
             -e HOME=/tmp \
             -e CARGO_HOME=/tmp/cargo \
             -e RUSTUP_HOME=/tmp/rustup \
+            -e RUSTUP_TOOLCHAIN="1.100.1" \
             -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64:2026.12.04-1 bash -euc '
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-              curl -LsSf https://astral.sh/uv/install.sh | sh
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
+              curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
               export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
               cargo build -p goose-dataframe
               mkdir -p dist
-              GOOSE_LIB_PATH="$PWD/target/debug/libgoose_dataframe.so" uv build --wheel --out-dir dist python
-              uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist dist/*.whl
+              # repair retags a second wheel; keep only the manylinux one in dist
+              rm -rf /tmp/wheels && mkdir -p /tmp/wheels
+              GOOSE_LIB_PATH="$PWD/target/debug/libgoose_dataframe.so" uv build --wheel --out-dir /tmp/wheels python
+              uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist /tmp/wheels/*.whl
             '
       - name: Install and query in ${{ matrix.image }}
         shell: bash
@@ -100,7 +105,7 @@ jobs:
               apt-get update -qq
               DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv ca-certificates curl
             fi
-            curl -LsSf https://astral.sh/uv/install.sh | sh
+            curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
             export PATH="$HOME/.local/bin:$PATH"
             uv venv --quiet /tmp/venv
             uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
