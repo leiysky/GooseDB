@@ -32,6 +32,8 @@ pub struct With {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cte {
+    /// The optimizer chooses a materialization strategy; retain explicit hints in the syntax tree.
+    pub materialized: Option<bool>,
     pub alias: TableAlias,
     pub query: Box<Query>,
 }

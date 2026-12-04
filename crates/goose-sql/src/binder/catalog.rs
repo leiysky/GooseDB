@@ -1,0 +1,166 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::Schema;
+
+use crate::syntax::catalog::CatalogCommand;
+pub use crate::syntax::catalog::ContextOptions;
+pub use crate::syntax::catalog::ContextStatement;
+pub use crate::syntax::catalog::ContextTarget;
+pub use crate::syntax::catalog::OptimizeKind;
+use crate::syntax::ddl::OptionValue;
+use crate::SqlError;
+
+impl ContextStatement {
+    pub fn allowed_read_only(&self) -> bool {
+        !matches!(self, Self::Optimize { .. })
+    }
+
+    pub fn result_schema(&self) -> Schema {
+        let text = |name| Field::new(name, DataType::Utf8, false);
+        let flag = |name| Field::new(name, DataType::Boolean, false);
+        let size = |name| Field::new(name, DataType::Int64, false);
+        Schema::new(match self {
+            Self::ShowDatabases => vec![
+                text("name"),
+                text("kind"),
+                text("source"),
+                flag("read_only"),
+                flag("is_default"),
+            ],
+            Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
+            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
+            Self::Optimize { .. } => vec![
+                text("target"),
+                text("kind"),
+                size("files_before"),
+                size("files_after"),
+                size("bytes_before"),
+                size("bytes_after"),
+                flag("dry_run"),
+            ],
+        })
+    }
+}
+
+impl CatalogCommand {
+    pub(crate) fn bind(self) -> exn::Result<ContextStatement, SqlError> {
+        Ok(match self {
+            Self::ShowDatabases => ContextStatement::ShowDatabases,
+            Self::ShowSchemas { database } => ContextStatement::ShowSchemas { database },
+            Self::ShowTablesFrom {
+                database,
+                namespace,
+            } => ContextStatement::ShowTablesFrom {
+                database,
+                namespace,
+            },
+            Self::Optimize {
+                kind,
+                target,
+                options,
+            } => {
+                let mut map = ContextOptions::new();
+                for option in options {
+                    let value = match option.value {
+                        OptionValue::Flag => "true".to_owned(),
+                        OptionValue::Scalar(value) => value.into_text(),
+                        OptionValue::List(values) => values
+                            .into_iter()
+                            .map(|v| v.into_text())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    };
+                    if map.insert(option.key.to_ascii_lowercase(), value).is_some() {
+                        let mut error = SqlError::invalid_sql("Duplicate session option");
+                        error.span = Some(option.span);
+                        exn::bail!(error);
+                    }
+                }
+                ContextStatement::Optimize {
+                    kind,
+                    target,
+                    options: map,
+                }
+            }
+        })
+    }
+}
+
+/// Compatibility API for callers that only inspect catalog statements.
+pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, SqlError> {
+    crate::syntax::parser::catalog_command(sql)?
+        .map(CatalogCommand::bind)
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_catalogs_and_schemas() {
+        assert!(matches!(
+            parse_context_sql("SHOW CATALOGS").unwrap(),
+            Some(ContextStatement::ShowDatabases)
+        ));
+        for (sql, expected) in [
+            ("SHOW SCHEMAS", None),
+            ("SHOW SCHEMAS IN Sample", Some("sample")),
+            ("SHOW NAMESPACES FROM demo", Some("demo")),
+        ] {
+            let Some(ContextStatement::ShowSchemas { database }) = parse_context_sql(sql).unwrap()
+            else {
+                panic!("{sql}")
+            };
+            assert_eq!(database.as_deref(), expected);
+            crate::validate_read_only_sql(sql).unwrap();
+        }
+        assert!(parse_context_sql("SHOW SCHEMAS FROM").is_err());
+        assert!(parse_context_sql("SHOW SCHEMAS IN a.b").is_err());
+    }
+
+    #[test]
+    fn workspace_changes_are_rejected_as_sql() {
+        for sql in [
+            "CREATE SECRET token (TYPE bearer)",
+            "CREATE OR REPLACE TEMP SECRET t",
+            "DROP SECRET x",
+            "SHOW SECRETS",
+            "ATTACH 'db.goose' AS work",
+            "DETACH x",
+            "USE sample",
+            "SET timezone='UTC'",
+        ] {
+            assert!(parse_context_sql(sql).is_err(), "{sql}");
+            assert!(crate::validate_sql_syntax(sql).is_err(), "{sql}");
+        }
+        assert!(parse_context_sql("SHOW TABLES FROM warehouse.analytics")
+            .unwrap()
+            .is_some());
+        assert!(parse_context_sql(
+            "OPTIMIZE TABLE archive.analytics.events (sort_by (id, day), DRY_RUN true)"
+        )
+        .unwrap()
+        .is_some());
+        assert!(parse_context_sql("CREATE TABLE t (id INT)")
+            .unwrap()
+            .is_none());
+        assert!(parse_context_sql("DROP SECRET s; SELECT 1").is_err());
+        assert!(crate::validate_read_only_sql("SHOW SECRETS").is_err());
+        assert!(crate::validate_read_only_sql("ATTACH '/tmp/example'").is_err());
+    }
+}

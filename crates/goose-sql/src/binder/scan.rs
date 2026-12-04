@@ -607,7 +607,7 @@ impl SqlBinder<'_> {
                 let raw_name = object_name_str(name);
                 if matches!(name.0.as_slice(), [part] if part.quote_style == Some('\'')) {
                     self.provider.validate_source_read()?;
-                    let location = crate::syntax::statement::quoted_location(&raw_name)?;
+                    let location = crate::syntax::quoted_location(&raw_name)?;
                     let schema =
                         self.provider
                             .table_schema_checked(&location)?

@@ -1,0 +1,371 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+#[test]
+fn parses_nested_queries_and_quoted_unicode_names() {
+    let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
+    let statement = parse(sql).unwrap();
+    let Statement::Query(query) = statement else {
+        panic!("expected query")
+    };
+    assert!(query.with.is_some());
+}
+
+#[test]
+fn explain_copy_keeps_projection_precedence_and_original_spans() {
+    use std::fmt::Write;
+
+    fn tree(out: &mut String, sql: &str, expr: &Expr, depth: usize) {
+        let span = expr.span.unwrap();
+        let text = &sql[span.start..span.end];
+        let indent = "  ".repeat(depth);
+        match &expr.kind {
+            ExprKind::BinaryOp { left, op, right } => {
+                writeln!(out, "{indent}{op:?} [{}..{}]", span.start, span.end).unwrap();
+                tree(out, sql, left, depth + 1);
+                tree(out, sql, right, depth + 1);
+            }
+            _ => writeln!(out, "{indent}{text} [{}..{}]", span.start, span.end).unwrap(),
+        }
+    }
+
+    let sql = r#"EXPLAIN VERBOSE COPY (SELECT "列" + 2 * 3 = 9 OR FALSE) TO 'out.parquet'"#;
+    let Statement::Explain { options, statement } = parse(sql).unwrap() else {
+        panic!("expected EXPLAIN")
+    };
+    let Statement::Copy(copy) = *statement else {
+        panic!("expected COPY")
+    };
+    let super::super::ddl::CopySource::Query(query) = copy.source else {
+        panic!("expected COPY query")
+    };
+    let SetExpr::Select(select) = *query.body else {
+        panic!("expected SELECT")
+    };
+    let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
+        panic!("expected projection")
+    };
+    let mut out = format!(
+        "EXPLAIN analyze={} verbose={}\n  COPY TO {}\n    SELECT\n",
+        options.analyze, options.verbose, copy.target_path
+    );
+    tree(&mut out, sql, expr, 3);
+    insta::assert_snapshot!("explain_copy_precedence", out);
+}
+
+#[test]
+fn syntax_errors_point_into_the_original_statement() {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for sql in [
+        "WITH t AS (SELECT '大阪' +\n  ) SELECT * FROM t",
+        "COPY (SELECT 'é' +\n ) TO 'result.parquet'",
+        "SUMMARIZE (SELECT 'é' AS x) AS t ORDER BY 1 +",
+    ] {
+        let error = parse(sql).unwrap_err();
+        let span = error.span.expect("positioned syntax error");
+        writeln!(
+            out,
+            "{sql}\n{}\nbytes {}..{} {:?}\n",
+            *error,
+            span.start,
+            span.end,
+            &sql[span.start..span.end]
+        )
+        .unwrap();
+    }
+    insta::assert_snapshot!("nested_errors", out);
+}
+
+#[test]
+fn escape_literals_preserve_parameters_and_statement_boundaries() {
+    let script = r"SELECT E'it\'s ?; 中', E'line\nnext'; SELECT ?";
+    let statements = crate::split_sql_statements(script);
+    assert_eq!(statements.len(), 2);
+    let Statement::Query(query) = parse(&statements[0]).unwrap() else {
+        panic!()
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!()
+    };
+    let values = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(Expr {
+                kind: ExprKind::Value(v),
+                ..
+            }) => v.clone().into_string().unwrap(),
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["it's ?; 中", "line\nnext"]);
+    assert_eq!(crate::max_positional_parameter(&statements[0]).unwrap(), 0);
+}
+
+#[test]
+fn reports_byte_ranges_on_multiline_input() {
+    let sql = "SELECT '城市',\n  )";
+    let error = parse(sql).unwrap_err();
+    let span = error.span.unwrap();
+    assert_eq!(&sql[span.start..span.end], ")");
+    assert_eq!(span.line_column(sql), Some((2, 3)));
+}
+
+/// Independent grammar specification, ordered from weakest to strongest.
+/// Every spelling is checked on both sides of every other operator, including
+/// equal-precedence pairs where a noncommutative operation exposes grouping.
+#[test]
+fn binary_operator_pairs_build_the_expected_tree() {
+    use BinaryOperator::*;
+    let levels: &[&[(&str, BinaryOperator)]] = &[
+        &[("OR", Or)],
+        &[("AND", And)],
+        &[
+            ("=", Eq),
+            ("<>", NotEq),
+            ("!=", NotEq),
+            ("<", Lt),
+            ("<=", LtEq),
+            (">", Gt),
+            (">=", GtEq),
+            ("~", PGRegexMatch),
+            ("~*", PGRegexIMatch),
+            ("!~", PGRegexNotMatch),
+            ("!~*", PGRegexNotIMatch),
+        ],
+        &[("|", BitwiseOr), ("->", Arrow), ("->>", LongArrow)],
+        &[
+            ("^", BitwiseXor),
+            ("#", BitwiseXor),
+            ("<<", PGBitwiseShiftLeft),
+            (">>", PGBitwiseShiftRight),
+        ],
+        &[("&", BitwiseAnd)],
+        &[("+", Plus), ("-", Minus)],
+        &[
+            ("*", Multiply),
+            ("/", Divide),
+            ("%", Modulo),
+            ("||", StringConcat),
+        ],
+    ];
+    fn operator(expr: &Expr) -> (BinaryOperator, &Expr, &Expr) {
+        let ExprKind::BinaryOp { op, left, right } = &expr.kind else {
+            panic!("expected a binary node: {expr:?}")
+        };
+        (*op, left, right)
+    }
+    for (first_rank, first) in levels.iter().enumerate() {
+        for (second_rank, second) in levels.iter().enumerate() {
+            for &(a, op_a) in *first {
+                for &(b, op_b) in *second {
+                    let sql = format!("SELECT x {a} y {b} z");
+                    let Statement::Query(q) = parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+                    else {
+                        panic!()
+                    };
+                    let SetExpr::Select(s) = q.body.as_ref() else {
+                        panic!()
+                    };
+                    let [SelectItem::UnnamedExpr(e)] = s.projection.as_slice() else {
+                        panic!()
+                    };
+                    let (root, left, right) = operator(e);
+                    let (x, y, z) = if first_rank < second_rank {
+                        let (child, y, z) = operator(right);
+                        assert_eq!((root, child), (op_a, op_b), "{sql}");
+                        (left, y, z)
+                    } else {
+                        let (child, x, y) = operator(left);
+                        assert_eq!((root, child), (op_b, op_a), "{sql}");
+                        (x, y, right)
+                    };
+                    for (node, expected) in [(x, "x"), (y, "y"), (z, "z")] {
+                        let ExprKind::Identifier(id) = &node.kind else {
+                            panic!("{sql}: {node:?}")
+                        };
+                        let span = node.span.unwrap();
+                        assert_eq!(
+                            (&*id.value, &sql[span.start..span.end]),
+                            (expected, expected),
+                            "{sql}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_statements_stop_at_the_original_token() {
+    // The marker is removed before parsing. Its original byte offset is the
+    // independent expectation; EOF has an empty span.
+    for (marked, token) in [
+        ("SELECT 1 §SELECT 2", "SELECT"),
+        ("COPY t TO 'x' WITH §", ""),
+        ("COPY t TO 'x' (format = §)", ")"),
+        (
+            "UNPIVOT t ON a,b INCLUDE NULLS INTO NAME k VALUE v §EXCLUDE NULLS",
+            "EXCLUDE",
+        ),
+        (
+            "UNPIVOT t ON a,b EXCLUDE NULLS INTO NAME k VALUE v §EXCLUDE NULLS",
+            "EXCLUDE",
+        ),
+        ("CALL dbgen(tables = ['a', '雪'§))", ")"),
+        ("SELECT '列' §)", ")"),
+        ("EXPLAIN ANALYZE §ANALYZE SELECT 1", "ANALYZE"),
+        ("EXPLAIN VERBOSE §VERBOSE CALL tpch(1)", "VERBOSE"),
+        (
+            "EXPLAIN ANALYZE COPY (SELECT '北',\r\n (1 + §)) TO 'out.parquet'",
+            ")",
+        ),
+        ("CREATE TEMP TABLE t AS SELECT 'é',\n  (1 + §)", ")"),
+        ("INSERT INTO t SELECT '東京',\n  (1 + §)", ")"),
+        ("CREATE TABLE t (\"列\" BIGINT ENCODING §, x INT)", ","),
+        (
+            "CREATE TABLE t (\"列\" BIGINT COMPRESSION 'zstd', other §)",
+            ")",
+        ),
+        ("COPY (SELECT 1) TO 'x' (format parquet) §junk", "junk"),
+        ("CREATE TABLE t (\"列\" INT) §junk", "junk"),
+        ("CREATE TABLE t AS SELECT 1; §VALUES(2)", "VALUES"),
+        ("WITH t AS (SELECT 'é') SELECT (1 + §", ""),
+    ] {
+        let (prefix, suffix) = marked.split_once('§').unwrap();
+        let sql = format!("{prefix}{suffix}");
+        let err = parse(&sql).unwrap_err();
+        let span = err.span.unwrap_or_else(|| panic!("{sql}: {err}"));
+        assert_eq!(
+            (span.start, span.end),
+            (prefix.len(), prefix.len() + token.len()),
+            "{sql}: {err}"
+        );
+        let line = prefix.lines().count().max(1);
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+        assert_eq!(span.line_column(&sql), Some((line, column)), "{sql}");
+    }
+}
+
+#[test]
+fn explicit_aliases_disambiguate_clause_keywords() {
+    let words = "AS FROM WHERE GROUP HAVING QUALIFY WINDOW ORDER LIMIT OFFSET FETCH UNION INTERSECT EXCEPT JOIN INNER LEFT RIGHT FULL CROSS SEMI ANTI ASOF ON USING TABLESAMPLE FOR WITH INTO FILTER OVER ASC DESC NULLS PARTITION SETTINGS FORMAT MATCH_CONDITION PIVOT UNPIVOT PREWHERE LATERAL NATURAL CLUSTER DISTRIBUTE SORT CONNECT RETURNING EXCLUDE REPLACE RENAME SELECT INCLUDE REPEATABLE WITHIN END WHEN ELSE THEN";
+    for word in words.split_whitespace() {
+        let explicit = format!("SELECT 1 AS {word}");
+        let Statement::Query(q) = parse(&explicit).unwrap() else {
+            panic!()
+        };
+        let SetExpr::Select(s) = *q.body else {
+            panic!()
+        };
+        assert!(
+            matches!(s.projection.as_slice(),[SelectItem::ExprWithAlias { alias,.. }] if alias.value == word),
+            "{word}"
+        );
+        assert!(parse(&format!("SELECT 1 {word}")).is_err(), "{word}");
+    }
+    for word in ["format", "sort", "replace", "exclude", "end", "filter"] {
+        assert!(parse(&format!("SELECT {word} FROM t")).is_ok(), "{word}");
+        assert!(parse(&format!("SELECT 1 \"{word}\"")).is_ok(), "{word}");
+    }
+}
+
+#[test]
+fn cte_materialization_hint_is_preserved_in_the_ast() {
+    for (sql, expected) in [
+        ("AS", None),
+        ("AS MATERIALIZED", Some(true)),
+        ("AS NOT MATERIALIZED", Some(false)),
+    ] {
+        let Statement::Query(q) =
+            parse(&format!("WITH a {sql} (VALUES (1)) SELECT * FROM a")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(q.with.unwrap().cte_tables[0].materialized, expected);
+    }
+}
+
+#[test]
+fn predicate_prefix_and_postfix_operators_keep_their_operands() {
+    // The operand's original text checks the binding on both sides of the operator.
+    for (input, root_kind, operand) in [
+        ("NOT x IS NULL", "unary", "x IS NULL"),
+        ("NOT x AND y", "binary", "NOT x"),
+        ("x = y IS NULL", "is-null", "x = y"),
+        ("x IS NULL OR y", "binary", "x IS NULL"),
+        ("x = y LIKE z", "like", "x = y"),
+        ("x LIKE y IS NULL", "is-null", "x LIKE y"),
+        ("x LIKE y + z", "like-pattern", "y + z"),
+        ("x NOT ILIKE y ESCAPE z", "escape", "z"),
+        ("x + y BETWEEN lo AND hi", "between", "x + y"),
+        (
+            "x NOT BETWEEN lo AND hi AND y",
+            "binary",
+            "x NOT BETWEEN lo AND hi",
+        ),
+        ("x IN (y,z) = b", "binary", "x IN (y,z)"),
+        ("x + y NOT IN (z)", "in", "x + y"),
+        ("x IS NOT DISTINCT FROM y + z", "distinct-rhs", "y + z"),
+        ("-x::INT", "unary", "x::INT"),
+        ("(-x)::INT", "cast", "(-x)"),
+        ("-x[1]", "unary", "x[1]"),
+        ("x[1]::INT + y", "binary", "x[1]::INT"),
+        ("x::INT::BIGINT", "cast", "x::INT"),
+    ] {
+        let sql = format!("SELECT {input}");
+        let Statement::Query(query) = parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")) else {
+            panic!("{sql}")
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("{sql}")
+        };
+        let [SelectItem::UnnamedExpr(root)] = select.projection.as_slice() else {
+            panic!("{sql}")
+        };
+        let child = match (root_kind, &root.kind) {
+            ("unary", ExprKind::UnaryOp { expr, .. })
+            | ("binary", ExprKind::BinaryOp { left: expr, .. })
+            | ("is-null", ExprKind::IsNull(expr))
+            | ("like", ExprKind::Like { expr, .. })
+            | ("like-pattern", ExprKind::Like { pattern: expr, .. })
+            | (
+                "escape",
+                ExprKind::ILike {
+                    escape_char: Some(expr),
+                    negated: true,
+                    ..
+                },
+            )
+            | ("between", ExprKind::Between { expr, .. })
+            | (
+                "in",
+                ExprKind::In {
+                    expr,
+                    negated: true,
+                    ..
+                },
+            )
+            | ("distinct-rhs", ExprKind::IsNotDistinctFrom(_, expr))
+            | ("cast", ExprKind::Cast { expr, .. }) => expr,
+            _ => panic!("{sql}: expected {root_kind}, got {:?}", root.kind),
+        };
+        let span = child.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], operand, "{sql}");
+    }
+}

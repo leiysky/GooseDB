@@ -317,3 +317,47 @@ SELECT x FROM (VALUES (2), (1)) AS t(x)
 QUALIFY ROW_NUMBER() OVER w = 1 WINDOW w AS (ORDER BY x)
 ----
 1
+
+query IIII
+SELECT CASE WHEN NOT a IS NULL THEN 1 ELSE 0 END,
+       CASE WHEN a = b IS NULL THEN 1 ELSE 0 END,
+       CASE WHEN a BETWEEN 1 AND 2 AND b IS NULL THEN 1 ELSE 0 END,
+       -a::INT
+FROM (VALUES (2,CAST(NULL AS INT))) t(a,b)
+----
+1 1 1 -2
+
+query I nosort
+SELECT x FROM (VALUES (1),(2),(3),(4)) t(x) ORDER BY x DESC LIMIT 1,2
+----
+3
+2
+
+query I
+SELECT x FROM (VALUES (2),(1)) t(x)
+WINDOW w AS (ORDER BY x DESC) QUALIFY ROW_NUMBER() OVER w=1
+----
+2
+
+query II
+SELECT renamed, b FROM (
+    SELECT * EXCLUDE (c) REPLACE (b+4 AS b) RENAME (a AS renamed)
+    FROM (VALUES (2,3,8)) t(a,b,c)
+) s
+----
+2 7
+
+statement error InvalidSql FETCH is not supported
+SELECT x FROM (VALUES (1)) t(x) FETCH FIRST 1 ROW ONLY
+
+statement error InvalidSql DISTINCT ON is not supported
+SELECT DISTINCT ON (x) x FROM (VALUES (1)) t(x) ORDER BY x
+
+statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
+DELETE FROM t WHERE a=1
+
+statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
+UPDATE t SET a=1 WHERE a=2
+
+statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
+MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET a=1

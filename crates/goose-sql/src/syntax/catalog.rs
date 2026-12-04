@@ -1,0 +1,59 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use super::ddl::SqlOption;
+
+pub type ContextOptions = BTreeMap<String, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizeKind {
+    Auto,
+    Table,
+    Database,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextTarget {
+    Name(Vec<String>),
+    Location(String),
+}
+
+#[derive(Clone)]
+pub enum CatalogStatement<Options> {
+    ShowDatabases,
+    ShowSchemas {
+        database: Option<String>,
+    },
+    ShowTablesFrom {
+        database: String,
+        namespace: Option<String>,
+    },
+    Optimize {
+        kind: OptimizeKind,
+        target: Option<ContextTarget>,
+        options: Options,
+    },
+}
+
+pub type ContextStatement = CatalogStatement<ContextOptions>;
+pub(crate) type CatalogCommand = CatalogStatement<Vec<SqlOption>>;
+
+impl<T> fmt::Debug for CatalogStatement<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContextStatement([redacted])")
+    }
+}

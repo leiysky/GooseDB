@@ -27,7 +27,7 @@ pub(crate) struct ExplainOptions {
 pub(crate) enum Statement {
     Query(Box<Query>),
     Sample(super::sample::SampleCall),
-    Context(Box<super::context::ContextStatement>),
+    Catalog(Box<super::catalog::CatalogCommand>),
     DescribeLocation(String),
     Exploratory(Box<super::exploratory::ParsedExploratory>),
     Copy(Box<super::ddl::ParsedCopy>),

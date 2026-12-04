@@ -385,6 +385,62 @@ mod tests {
     }
 
     #[test]
+    fn syntax_is_independent_of_catalogs_and_option_support() {
+        let sql = "SELECT l_orderkey FROM lineitem";
+        let mut missing = test_catalog();
+        missing.tables.remove("lineitem");
+        validate_sql_syntax(sql).unwrap();
+        validate_read_only_sql(sql).unwrap();
+        assert!(matches!(
+            sql_to_plan(sql, &test_catalog()).unwrap(),
+            SqlStatement::Query(_)
+        ));
+        assert_eq!(
+            sql_to_plan(sql, &missing).unwrap_err().code,
+            ErrorCode::TableNotFound
+        );
+
+        for (sql, offending) in [
+            ("CREATE TEMP TABLE t (id INT) OPTIONS ()", "OPTIONS ()"),
+            ("CALL dbgen(prefix = 'ok', sf = 1001)", "sf = 1001"),
+            (
+                "COPY (SELECT '雪') TO 't.parquet' (marker 'x')",
+                "marker 'x'",
+            ),
+            (
+                "CREATE TABLE t (a INT) USING parquet OPTIONS (row_group_rows = 0)",
+                "row_group_rows = 0",
+            ),
+            (
+                "CREATE TABLE t (a INT ENCODING '  ') USING goose",
+                "ENCODING '  '",
+            ),
+            (
+                "CREATE TABLE t (a INT COMPRESSION 'lz4' COMPRESSION 'zstd') USING goose",
+                "COMPRESSION 'zstd'",
+            ),
+            (
+                "COPY (SELECT 1 AS n) TO 't.parquet' (partition_by (42))",
+                "partition_by (42)",
+            ),
+            (
+                "OPTIMIZE TABLE t (dry_run true, dry_run false)",
+                "dry_run false",
+            ),
+        ] {
+            validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+            let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
+            assert_eq!(&sql[span.start..span.end], offending, "{sql}: {error}");
+        }
+        let sql = "COPY (SELECT 1 AS n) TO 't.bcol' (marker 'x', format bcol)";
+        validate_sql_syntax(sql).unwrap();
+        assert!(sql_to_plan(sql, &test_catalog()).is_err());
+        let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+        assert_eq!(sink(&stmt).1.options.format_options["marker"], "x");
+    }
+
+    #[test]
     fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
         for sql in [
             "",

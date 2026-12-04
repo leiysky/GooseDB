@@ -19,13 +19,64 @@ const TRANSACTION: &str =
     "Multi-statement transactions are not supported; each statement commits atomically";
 
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    if i.at("EXPLAIN") {
+        return explain(i);
+    }
+    statement_body(i)
+}
+
+fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let (mut rest, _) = rule! { "EXPLAIN" }.parse(i)?;
+    let mut options = ExplainOptions::default();
+    while rest.at("ANALYZE") || rest.at("VERBOSE") {
+        let flag = if rest.at("ANALYZE") {
+            &mut options.analyze
+        } else {
+            &mut options.verbose
+        };
+        if *flag {
+            return Err(nom::Err::Failure(rest.error("Duplicate EXPLAIN option")));
+        }
+        *flag = true;
+        rest.pos += 1;
+    }
+    if rest.at("EXPLAIN") {
+        return Err(nom::Err::Failure(
+            rest.error("Nested EXPLAIN is not supported"),
+        ));
+    }
+    let (rest, body) = rule! { ^#statement_body }.parse(rest)?;
+    match &body {
+        Statement::Sample(call) if call.procedure.writes_tables() => Err(nom::Err::Failure(
+            i.error("EXPLAIN cannot be used with sample loads"),
+        )),
+        Statement::Create(c)
+            if matches!(c.source, crate::syntax::ddl::CreateSource::Columns(_)) =>
+        {
+            Err(nom::Err::Failure(i.error(
+                "EXPLAIN is not supported for empty CREATE TABLE statements",
+            )))
+        }
+        _ => Ok((
+            rest,
+            Statement::Explain {
+                options,
+                statement: Box::new(body),
+            },
+        )),
+    }
+}
+
+fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     if i.at("WITH") || exploratory::starts(i) {
         return exploratory::statement(i);
     }
     if i.query_start() || i.at("(") {
         return query.map(|q| Statement::Query(Box::new(q))).parse(i);
     }
-    rule! { #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+    let catalog = catalog::command.map(|cmd| Statement::Catalog(Box::new(cmd)));
+    let (create, copy, call) = (storage::create, storage::copy, storage::call);
+    rule! { #catalog | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
 }
 
 fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
@@ -80,8 +131,18 @@ fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    rule! { ("DESCRIBE" | "DESC") ~ "TABLE"? ~ ^#name }
-        .map(|(_, _, n)| Statement::Describe(n))
+    let path = production(|p| {
+        let t = p
+            .peek()
+            .filter(|t| t.kind == Kind::String && t.text.starts_with('\''))
+            .ok_or_else(|| p.error("Expected a quoted location"))?;
+        let path = crate::syntax::quoted_location(&t.value()).map_err(|e| p.error(&e.message))?;
+        p.pos += 1;
+        Ok(Statement::DescribeLocation(path))
+    });
+    let named = name.map(Statement::Describe);
+    rule! { ("DESCRIBE" | "DESC") ~ "TABLE"? ~ ^(#path | #named) }
+        .map(|(_, _, statement)| statement)
         .parse(i)
 }
 

@@ -24,14 +24,15 @@ fn relations(i: Grammar<'_>) -> Parsed<'_, Vec<TableWithJoins>> {
     production(|p| p.list(Grammar::joined))(i)
 }
 fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
-    let table_alias = production(|p| p.alias(false));
-    let (rest, (alias, _, _, _, q, _)) = rule! {
+    let table_alias = production(|p| p.alias());
+    let (rest, (alias, _, hint, _, q, _)) = rule! {
         #table_alias ~ ^"AS" ~ ("NOT"? ~ "MATERIALIZED")? ~ ^"(" ~ ^#query ~ ^")" : "common table expression"
     }
     .parse(i)?;
     Ok((
         rest,
         Cte {
+            materialized: hint.map(|(not, _)| not.is_none()),
             alias,
             query: Box::new(q),
         },
@@ -464,7 +465,6 @@ impl Grammar<'_> {
                     "RENAME",
                     "SELECT",
                     "INCLUDE",
-                    "FOR",
                     "REPEATABLE",
                     "WITHIN",
                     "END",
@@ -475,7 +475,7 @@ impl Grammar<'_> {
                 .iter()
                 .any(|kw| t.word(kw)))
     }
-    fn alias(&mut self, _explicit: bool) -> Result<TableAlias> {
+    fn alias(&mut self) -> Result<TableAlias> {
         let name = self.ident()?;
         let columns = if self.eat("(") {
             let cols = self.list(|p| Ok(TableAliasColumnDef { name: p.ident()? }))?;
@@ -489,31 +489,10 @@ impl Grammar<'_> {
     fn opt_alias(&mut self) -> Result<Option<TableAlias>> {
         let explicit = self.eat("AS");
         if explicit || self.can_alias() {
-            self.alias(explicit).map(Some)
+            self.alias().map(Some)
         } else {
             Ok(None)
         }
-    }
-    fn starts_parenthesized_set(&self) -> bool {
-        if !self.at("(") {
-            return false;
-        }
-        let mut depth = 0;
-        for (i, token) in self.tokens[self.pos..].iter().enumerate() {
-            match token.text {
-                "(" => depth += 1,
-                ")" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return self.tokens.get(self.pos + i + 1).is_some_and(|t| {
-                            ["EXCEPT", "INTERSECT", "UNION"].iter().any(|k| t.word(k))
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
     }
     fn primary_relation(&mut self) -> Result<TableFactor> {
         let lateral = self.eat("LATERAL");
@@ -521,7 +500,7 @@ impl Grammar<'_> {
             return Err(self.error("Expected a lateral subquery or UNNEST"));
         }
         if self.eat("(") {
-            if self.query_start() || self.starts_parenthesized_set() {
+            if self.query_start() {
                 let subquery = Box::new(self.query()?);
                 self.expect(")")?;
                 return Ok(TableFactor::Derived {
@@ -532,6 +511,32 @@ impl Grammar<'_> {
                 });
             }
             let mut joined = self.nested(Self::joined)?;
+            if joined.joins.is_empty()
+                && (self.at("UNION") || self.at("INTERSECT") || self.at("EXCEPT"))
+            {
+                let TableFactor::Derived {
+                    subquery,
+                    alias: None,
+                    sample: None,
+                    lateral: false,
+                } = joined.relation
+                else {
+                    return Err(self.error("Expected a query before the set operator"));
+                };
+                let body = self.set_operations(SetExpr::Query(subquery), 0)?;
+                let modifiers = self.accept(modifiers)?;
+                self.expect(")")?;
+                return Ok(TableFactor::Derived {
+                    subquery: Box::new(Query {
+                        with: None,
+                        body: Box::new(body),
+                        modifiers,
+                    }),
+                    lateral,
+                    alias: self.opt_alias()?,
+                    sample: None,
+                });
+            }
             self.expect(")")?;
             let alias = self.opt_alias()?;
             if joined.joins.is_empty() {

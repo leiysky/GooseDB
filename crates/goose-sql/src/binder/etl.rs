@@ -46,6 +46,7 @@ use crate::error::SqlError;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::ObjectName;
 use crate::syntax::ddl as syntax;
+use crate::syntax::ddl::OptionValue;
 
 impl SqlBinder<'_> {
     pub(super) fn bind_drop_table(
@@ -293,8 +294,31 @@ impl SqlBinder<'_> {
         let ParsedCopy {
             source,
             target_path,
-            mut options,
+            options: raw_options,
         } = copy;
+        let mut options = EtlOptionBuilder::new(
+            infer_copy_format_from_target(&target_path),
+            false,
+            SinkWriteMode::Overwrite,
+        );
+        options.apply(raw_options, "COPY")?;
+        options.finish_format_options("COPY")?;
+        if options.format == SinkFormat::Memory {
+            exn::bail!(SqlError::invalid_sql(
+                "COPY requires a persistent output format. Use CREATE TEMP TABLE AS for memory"
+            ));
+        }
+        if options.options.goose_table.is_some() && options.format != SinkFormat::Goose {
+            exn::bail!(SqlError::invalid_sql(
+                "COPY TABLE option requires FORMAT GOOSE"
+            ));
+        }
+        validate_goose_sink(
+            &options.format,
+            &target_path,
+            &options.partition_by,
+            &options.options,
+        )?;
         self.validate_registered_format(&options.format)?;
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
@@ -329,11 +353,35 @@ impl SqlBinder<'_> {
         &self,
         copy: ParsedCopyFrom,
     ) -> exn::Result<SqlStatement, SqlError> {
-        self.validate_registered_format(&copy.format)?;
+        let mut options = std::collections::BTreeMap::new();
+        for opt in copy.options {
+            let OptionValue::Scalar(value) = opt.value else {
+                exn::bail!(SqlError::invalid_sql(
+                    "COPY FROM options require a name and a scalar value"
+                ));
+            };
+            if options
+                .insert(opt.key.to_ascii_lowercase(), value.into_text())
+                .is_some()
+            {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate COPY FROM option '{}'",
+                    opt.key
+                )));
+            }
+        }
+        let format = options
+            .remove("format")
+            .ok_or_else(|| SqlError::invalid_sql("COPY FROM requires an explicit custom FORMAT"))?;
+        let format = SinkFormat::from_str_or_custom(&format).map_err(SqlError::from)?;
+        if format.custom_driver().is_none() {
+            exn::bail!(SqlError::invalid_sql("COPY FROM requires a custom FORMAT"));
+        }
+        self.validate_registered_format(&format)?;
         let table_name = self.resolve_table_reference_parts(copy.name, copy.folded)?;
         let target = self.resolve_insert_target(&table_name)?;
         self.provider.validate_source_read()?;
-        let source = custom_scan_uri(copy.format.as_str(), &copy.location, &copy.options)?;
+        let source = custom_scan_uri(format.as_str(), &copy.location, &options)?;
         let schema = self
             .provider
             .table_schema_checked(&source)?
@@ -354,10 +402,46 @@ impl SqlBinder<'_> {
             table_name,
             source,
             partition_columns: _,
-            mut options,
+            storage_span,
+            options: raw_options,
+            iceberg,
+            column_overrides,
             or_replace,
             if_not_exists,
         } = create;
+        let format = if iceberg {
+            SinkFormat::Iceberg
+        } else {
+            SinkFormat::Parquet
+        };
+        let mode = if or_replace {
+            SinkWriteMode::Overwrite
+        } else {
+            SinkWriteMode::ErrorIfExists
+        };
+        let mut options = EtlOptionBuilder::new(format, iceberg, mode);
+        if temporary {
+            if let Some(column) = column_overrides.first() {
+                let mut err =
+                    SqlError::invalid_sql("TEMP tables do not support ENCODING/COMPRESSION");
+                err.span = Some(column.span);
+                exn::bail!(err);
+            }
+            if iceberg || storage_span.is_some() {
+                let mut err = SqlError::invalid_sql(
+                    "TEMP tables do not support storage or partition options",
+                );
+                err.span = storage_span;
+                exn::bail!(err);
+            }
+        }
+        options.column_overrides = column_overrides;
+        options.apply(raw_options, "CREATE TABLE")?;
+        if temporary {
+            options.format = SinkFormat::Memory;
+        } else if matches!(source, CreateSource::Columns(_)) && !options.format_explicit {
+            options.format = SinkFormat::Iceberg;
+        }
         self.provider.validate_table_write(&table_name, temporary)?;
         if !temporary
             && !options.format_explicit

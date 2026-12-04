@@ -18,14 +18,15 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
+use super::sample_options::canonical_option;
+use super::sample_options::parse_scale_factor;
+use super::sample_options::parse_seed;
+use super::sample_options::scan_component;
+use super::sample_options::BoundSampleCall;
 use super::SqlBinder;
 use super::SqlStatement;
 use crate::error::SqlError;
 use crate::syntax::ast;
-use crate::syntax::sample::canonical_option;
-use crate::syntax::sample::parse_scale_factor;
-use crate::syntax::sample::parse_seed;
-use crate::syntax::sample::scan_component;
 use crate::syntax::sample::SampleCall;
 
 pub fn load_sample_result_schema() -> Schema {
@@ -43,8 +44,8 @@ impl SqlBinder<'_> {
         &mut self,
         call: SampleCall,
     ) -> exn::Result<SqlStatement, SqlError> {
-        match call {
-            SampleCall::Load(spec) => {
+        match call.bind()? {
+            BoundSampleCall::Load(spec) => {
                 if let Some(format) = &spec.format {
                     self.validate_registered_format(format)?;
                 }
@@ -63,7 +64,7 @@ impl SqlBinder<'_> {
                 }
                 Ok(SqlStatement::LoadSample(spec))
             }
-            SampleCall::Query(call) => {
+            BoundSampleCall::Query(call) => {
                 let sql = self.provider.sample_query(&call.dataset, call.query_nr)?;
                 if !["SELECT", "WITH", "VALUES"]
                     .iter()
@@ -338,7 +339,6 @@ mod tests {
             assert!(validate_read_only_sql(sql).is_err(), "{sql}");
         }
         for sql in [
-            "CALL something_else(1)",
             "CALL dbgen(sf = -1)",
             "CALL dbgen(sf = 1001)",
             "CALL dbgen(sf = 1e1000)",
@@ -356,14 +356,21 @@ mod tests {
             "CALL dbgen(table = 'orders', tables = 'lineitem')",
             "CALL dbgen(catalog = t, database = t)",
             "CALL dbgen(sf = 0.01, trailing = true)",
-            "CALL dbgen(sf = 0.01,)",
-            "CALL dbgen(tables = ['lineitem', 'orders'))",
             "CALL dbgen(tables = [])",
-            "CALL dbgen(); SELECT 1",
-            "CALL dbgen() nonsense",
             "CALL tpch(0)",
             "CALL tpch(1.2)",
             "CALL load_sample('dataset?seed=3')",
+        ] {
+            validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(sql_to_plan(sql, &SampleCatalog).is_err(), "{sql}");
+            assert!(validate_read_only_sql(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "CALL something_else(1)",
+            "CALL dbgen(sf = 0.01,)",
+            "CALL dbgen(tables = ['lineitem', 'orders'))",
+            "CALL dbgen(); SELECT 1",
+            "CALL dbgen() nonsense",
             "EXPLAIN CALL dbgen()",
             "EXPLAIN ANALYZE CALL load_sample('market')",
             "EXPLAIN VERBOSE VERBOSE CALL tpch(6)",

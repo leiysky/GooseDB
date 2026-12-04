@@ -23,9 +23,11 @@ use crate::syntax::ast::Statement;
 use crate::syntax::ast::*;
 use crate::SqlError;
 
+mod catalog;
 mod exploratory;
 mod input;
 mod pratt;
+mod storage;
 use pratt::Precedence;
 mod expression;
 mod query;
@@ -38,71 +40,14 @@ type Result<T> = std::result::Result<T, SyntaxError>;
 // lists and left-associative operators are consumed in loops.
 const MAX_NESTING: usize = 128;
 
-#[cfg(test)]
 pub(crate) fn parse(sql: &str) -> SqlResult<Statement> {
-    super::statement::parse(sql)
+    let tokens = super::grammar_tokens(sql)?;
+    complete(sql, &tokens, sql.len(), statement::statement)
 }
 
-pub(crate) fn parse_range(
-    input: &super::SqlInput<'_>,
-    range: std::ops::Range<usize>,
-) -> SqlResult<Statement> {
-    statement_body(input.sql, input.range(range.clone()), range.end)
-}
-
-pub(super) fn statement_body<'a>(
-    sql: &'a str,
-    tokens: &[Token<'a>],
-    end: usize,
-) -> SqlResult<Statement> {
-    complete(sql, tokens, end, statement::statement)
-}
-
-pub(crate) fn column_definitions(
-    input: &super::SqlInput<'_>,
-    range: std::ops::Range<usize>,
-    omitted: &[SourceSpan],
-) -> SqlResult<Vec<ColumnDef>> {
-    let mut tokens = input.range(range.clone()).to_vec();
-    let mut omitted = omitted.iter().peekable();
-    tokens.retain(|token| {
-        while omitted
-            .peek()
-            .is_some_and(|span| span.end <= token.span.start)
-        {
-            omitted.next();
-        }
-        omitted
-            .peek()
-            .is_none_or(|span| token.span.start < span.start)
-    });
-    complete(
-        input.sql,
-        &tokens,
-        range.end,
-        production(|p| {
-            p.list(|p| {
-                let name = p.ident()?;
-                let data_type = p.ty()?;
-                let mut nullable = true;
-                loop {
-                    if p.eat("NOT") {
-                        p.expect("NULL")?;
-                        nullable = false;
-                    } else if p.eat("NULL") {
-                        nullable = true;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(ColumnDef {
-                    name,
-                    data_type,
-                    nullable,
-                })
-            })
-        }),
-    )
+pub(crate) fn catalog_command(sql: &str) -> SqlResult<Option<super::catalog::CatalogCommand>> {
+    let tokens = super::grammar_tokens(sql)?;
+    input::optional_complete(sql, &tokens, catalog::command)
 }
 
 impl<'a> Grammar<'a> {
@@ -163,10 +108,7 @@ impl<'a> Grammar<'a> {
         Ok(items)
     }
     fn ident(&mut self) -> Result<Ident> {
-        let Some(token) = self
-            .peek()
-            .filter(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
-        else {
+        let Some(token) = self.peek().filter(|t| t.is_identifier()) else {
             return Err(self.error("Expected identifier"));
         };
         let span = Some(token.span);
@@ -197,117 +139,4 @@ impl<'a> Grammar<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_nested_queries_and_quoted_unicode_names() {
-        let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
-        let statement = parse(sql).unwrap();
-        let Statement::Query(query) = statement else {
-            panic!("expected query")
-        };
-        assert!(query.with.is_some());
-    }
-
-    #[test]
-    fn explain_copy_keeps_projection_precedence_and_original_spans() {
-        use std::fmt::Write;
-
-        fn tree(out: &mut String, sql: &str, expr: &Expr, depth: usize) {
-            let span = expr.span.unwrap();
-            let text = &sql[span.start..span.end];
-            let indent = "  ".repeat(depth);
-            match &expr.kind {
-                ExprKind::BinaryOp { left, op, right } => {
-                    writeln!(out, "{indent}{op:?} [{}..{}]", span.start, span.end).unwrap();
-                    tree(out, sql, left, depth + 1);
-                    tree(out, sql, right, depth + 1);
-                }
-                _ => writeln!(out, "{indent}{text} [{}..{}]", span.start, span.end).unwrap(),
-            }
-        }
-
-        let sql = r#"EXPLAIN VERBOSE COPY (SELECT "列" + 2 * 3 = 9 OR FALSE) TO 'out.parquet'"#;
-        let Statement::Explain { options, statement } = parse(sql).unwrap() else {
-            panic!("expected EXPLAIN")
-        };
-        let Statement::Copy(copy) = *statement else {
-            panic!("expected COPY")
-        };
-        let super::super::ddl::CopySource::Query(query) = copy.source else {
-            panic!("expected COPY query")
-        };
-        let SetExpr::Select(select) = *query.body else {
-            panic!("expected SELECT")
-        };
-        let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
-            panic!("expected projection")
-        };
-        let mut out = format!(
-            "EXPLAIN analyze={} verbose={}\n  COPY TO {}\n    SELECT\n",
-            options.analyze, options.verbose, copy.target_path
-        );
-        tree(&mut out, sql, expr, 3);
-        insta::assert_snapshot!("explain_copy_precedence", out);
-    }
-
-    #[test]
-    fn syntax_errors_point_into_the_original_statement() {
-        use std::fmt::Write;
-        let mut out = String::new();
-        for sql in [
-            "WITH t AS (SELECT '大阪' +\n  ) SELECT * FROM t",
-            "COPY (SELECT 'é' +\n ) TO 'result.parquet'",
-            "SUMMARIZE (SELECT 'é' AS x) AS t ORDER BY 1 +",
-        ] {
-            let error = parse(sql).unwrap_err();
-            let span = error.span.expect("positioned syntax error");
-            writeln!(
-                out,
-                "{sql}\n{}\nbytes {}..{} {:?}\n",
-                *error,
-                span.start,
-                span.end,
-                &sql[span.start..span.end]
-            )
-            .unwrap();
-        }
-        insta::assert_snapshot!("nested_errors", out);
-    }
-
-    #[test]
-    fn escape_literals_preserve_parameters_and_statement_boundaries() {
-        let script = r"SELECT E'it\'s ?; 中', E'line\nnext'; SELECT ?";
-        let statements = crate::split_sql_statements(script);
-        assert_eq!(statements.len(), 2);
-        let Statement::Query(query) = parse(&statements[0]).unwrap() else {
-            panic!()
-        };
-        let SetExpr::Select(select) = query.body.as_ref() else {
-            panic!()
-        };
-        let values = select
-            .projection
-            .iter()
-            .map(|item| match item {
-                SelectItem::UnnamedExpr(Expr {
-                    kind: ExprKind::Value(v),
-                    ..
-                }) => v.clone().into_string().unwrap(),
-                _ => panic!(),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(values, ["it's ?; 中", "line\nnext"]);
-        assert_eq!(crate::max_positional_parameter(&statements[0]).unwrap(), 0);
-    }
-
-    #[test]
-    fn reports_byte_ranges_on_multiline_input() {
-        let sql = "SELECT '城市',\n  )";
-        let error = parse(sql).unwrap_err();
-        let span = error.span.unwrap();
-        assert_eq!(&sql[span.start..span.end], ")");
-        assert_eq!(span.line_column(sql), Some((2, 3)));
-    }
-}
+mod tests;

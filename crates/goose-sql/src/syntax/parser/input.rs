@@ -207,9 +207,36 @@ pub(super) fn complete<'a, T>(
         end,
     };
     let value = i.accept(parser).map_err(|e| e.into_sql(sql))?;
-    while i.eat(";") {}
-    if i.peek().is_some() {
-        return Err(i.error("Expected end of statement").into_sql(sql).into());
+    i.finish().map_err(|e| e.into_sql(sql))?;
+    Ok(value)
+}
+
+pub(super) fn optional_complete<'a, T>(
+    sql: &str,
+    tokens: &'a [Token<'a>],
+    parser: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+) -> SqlResult<Option<T>> {
+    let mut i = Grammar {
+        tokens,
+        pos: 0,
+        depth: 0,
+        end: sql.len(),
+    };
+    let value = i
+        .accept(nom::combinator::opt(parser))
+        .map_err(|e| e.into_sql(sql))?;
+    if value.is_some() {
+        i.finish().map_err(|e| e.into_sql(sql))?;
     }
     Ok(value)
+}
+
+impl Grammar<'_> {
+    fn finish(&mut self) -> Result<()> {
+        while self.eat(";") {}
+        if self.peek().is_some() {
+            return Err(self.error("Expected end of statement"));
+        }
+        Ok(())
+    }
 }

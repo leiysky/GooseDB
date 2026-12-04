@@ -301,7 +301,6 @@ impl Grammar<'_> {
                 "WHEN",
                 "THEN",
                 "ELSE",
-                "END",
                 "AS",
                 "LIMIT",
                 "GROUP",

@@ -17,29 +17,34 @@ use crate::syntax::ast::Query;
 use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::Statement;
 pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
-    use crate::syntax::sample::SampleCall;
-    let statement = crate::syntax::statement::parse(sql).map_err(|err| {
+    use super::sample_options::BoundSampleCall;
+    let statement = crate::syntax::parser::parse(sql).map_err(|err| {
         let mut diagnostic = (*err).clone();
         diagnostic.message = format!("Read-only guardrail: {}", diagnostic.message);
         err.raise(diagnostic)
     })?;
     let allowed = match statement {
-        Statement::ShowTables
-        | Statement::Describe(_)
-        | Statement::DescribeLocation(_)
-        | Statement::Sample(SampleCall::Query(_)) => true,
-        Statement::Sample(SampleCall::Load(_)) => exn::bail!(SqlError::invalid_sql(
-            "Read-only guardrail: sample loads write tables"
-        )),
-        Statement::Context(c) if !c.allowed_read_only() => exn::bail!(SqlError::invalid_sql(
-            "Read-only guardrail: session operation cannot be applied"
-        )),
-        Statement::Context(_) => true,
+        Statement::ShowTables | Statement::Describe(_) | Statement::DescribeLocation(_) => true,
+        Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
+            SqlError::invalid_sql("Read-only guardrail: sample loads write tables")
+        ),
+        Statement::Sample(call) => matches!(call.bind()?, BoundSampleCall::Query(_)),
+        Statement::Catalog(c)
+            if matches!(
+                c.as_ref(),
+                crate::syntax::catalog::CatalogCommand::Optimize { .. }
+            ) =>
+        {
+            exn::bail!(SqlError::invalid_sql(
+                "Read-only guardrail: session operation cannot be applied"
+            ))
+        }
+        Statement::Catalog(_) => true,
         Statement::Exploratory(p) => is_read_only_query(p.0.input()),
         Statement::Query(q) => is_read_only_query(&q),
         Statement::Explain { statement, .. } => match *statement {
             Statement::Query(q) => is_read_only_query(&q),
-            Statement::Sample(SampleCall::Query(_)) => true,
+            Statement::Sample(call) => matches!(call.bind()?, BoundSampleCall::Query(_)),
             Statement::Exploratory(p) => is_read_only_query(p.0.input()),
             _ => false,
         },

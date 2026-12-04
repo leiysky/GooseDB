@@ -1,5 +1,5 @@
 ---
-source: crates/goose-sql/src/syntax/parser.rs
+source: crates/goose-sql/src/syntax/parser/tests.rs
 expression: out
 ---
 WITH t AS (SELECT '大阪' +
@@ -9,8 +9,8 @@ bytes 31..32 ")"
 
 COPY (SELECT 'é' +
  ) TO 'result.parquet'
-SQL parse error: Expected an expression while parsing query at line 2, column 2
-bytes 21..21 ""
+SQL parse error: Expected an expression while parsing query in COPY at line 2, column 2
+bytes 21..22 ")"
 
 SUMMARIZE (SELECT 'é' AS x) AS t ORDER BY 1 +
 SQL parse error: Expected an expression at line 1, column 46

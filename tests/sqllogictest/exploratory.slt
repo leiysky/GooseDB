@@ -315,3 +315,26 @@ ON CASE WHEN k IN ('x') THEN 'left' ELSE 'right' END
 IN ('left','right') USING SUM(v)
 ----
 2 3
+
+# JOIN owns the first ON (including its IN predicate). UNPIVOT owns the second.
+query IITI nosort
+UNPIVOT (VALUES (1,10,11),(2,20,22)) l(id,a,b)
+JOIN (VALUES (1),(2)) r(allowed) ON l.id=r.allowed AND r.allowed IN (2)
+ON a,b INTO NAME k VALUE v ORDER BY v
+----
+2 2 a 20
+2 2 b 22
+
+# Limit the input to two groups, discover the keys, then limit the pivoted output.
+query TII nosort
+PIVOT (VALUES ('a','x',1),('b','y',2),('c','z',3)) t(g,k,n)
+ORDER BY g LIMIT 2 ON k IN (ANY) USING SUM(n) GROUP BY g
+ORDER BY g DESC LIMIT 1
+----
+b NULL 2
+
+query TTTTIRRRRRIR
+WITH t AS (SELECT 1 AS a)
+SUMMARIZE (WITH t AS (SELECT 9 AS a) SELECT a FROM t) s
+----
+a Int64 9 9 1 9 NULL 9 9 9 1 0

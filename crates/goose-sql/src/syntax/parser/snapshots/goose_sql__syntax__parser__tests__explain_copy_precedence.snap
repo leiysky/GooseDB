@@ -1,5 +1,5 @@
 ---
-source: crates/goose-sql/src/syntax/parser.rs
+source: crates/goose-sql/src/syntax/parser/tests.rs
 expression: out
 ---
 EXPLAIN analyze=false verbose=true

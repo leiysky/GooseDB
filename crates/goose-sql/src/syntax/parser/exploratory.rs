@@ -101,11 +101,16 @@ impl Grammar<'_> {
         let nulls =
             || rule! { ("INCLUDE" | "EXCLUDE") ~ ^"NULLS" }.map(|(mode, _)| mode.word("INCLUDE"));
         let ident = || production(Grammar::ident);
-        let names = rule! { "INTO" ~ ^"NAME" ~ ^#ident() ~ ^"VALUE" ~ ^#ident() ~ #nulls()? }
-            .map(|(_, _, name, _, value, nulls)| (name, value, nulls));
+        let names = rule! { "INTO" ~ ^"NAME" ~ ^#ident() ~ ^"VALUE" ~ ^#ident() }
+            .map(|(_, _, name, _, value)| (name, value));
         let (before, names) = self.accept(rule! { #nulls()? ~ #names? })?;
-        let (name, value, after) =
-            names.unwrap_or_else(|| (Ident::new("name"), Ident::new("value"), None));
+        if before.is_some() && (self.at("INCLUDE") || self.at("EXCLUDE")) {
+            return Err(self.error("Specify UNPIVOT null handling only once"));
+        }
+        let (name, value, after) = match names {
+            Some((name, value)) => (name, value, self.accept(rule! { #nulls()? })?),
+            None => (Ident::new("name"), Ident::new("value"), None),
+        };
         Ok(Exploratory::Unpivot {
             input,
             columns,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syntax::context;
+mod catalog;
 mod etl;
 mod etl_options;
 mod exploratory;
@@ -23,26 +23,27 @@ mod guardrails;
 mod join;
 mod query;
 mod sample;
+mod sample_options;
 mod scan;
 mod scope;
 
 use std::collections::HashMap;
 
-pub use context::parse_context_sql;
-pub use context::ContextOptions;
-pub use context::ContextStatement;
-pub use context::ContextTarget;
-pub use context::OptimizeKind;
+pub use catalog::parse_context_sql;
+pub use catalog::ContextOptions;
+pub use catalog::ContextStatement;
+pub use catalog::ContextTarget;
+pub use catalog::OptimizeKind;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
+pub use sample_options::SampleLoadSpec;
 use scope::BindScope;
 
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
-pub use crate::syntax::sample::SampleLoadSpec;
 
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
@@ -239,7 +240,7 @@ impl<'a> SqlBinder<'a> {
 
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
-        self.bind_statement_inner(crate::syntax::statement::parse(sql)?, false)
+        self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
             .map_err(|err| {
                 if err.span.is_none() {
                     return err;
@@ -279,7 +280,7 @@ impl<'a> SqlBinder<'a> {
     ) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Sample(call) => self.bind_sample_call(call),
-            Statement::Context(ctx) => Ok(SqlStatement::Context(ctx)),
+            Statement::Catalog(command) => Ok(SqlStatement::Context(Box::new(command.bind()?))),
             Statement::DescribeLocation(table_name) => {
                 Ok(SqlStatement::DescribeTable { table_name })
             }
@@ -353,26 +354,14 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     if crate::strip_leading_sql_comments(sql).trim().is_empty() {
         return Ok(());
     }
-    let statement = crate::syntax::statement::parse(sql)?;
-    let inner = match &statement {
-        Statement::Explain { statement, .. } => statement.as_ref(),
-        other => other,
-    };
-    if let Statement::Create(create) = inner {
-        create.declared_schema().map_err(|e| {
-            let mut diagnostic = (*e).clone();
-            diagnostic.locate(sql);
-            e.raise(diagnostic)
-        })?;
-    }
-    Ok(())
+    crate::syntax::parser::parse(sql).map(drop)
 }
 
 /// Returns whether execution would mutate session-local temporary tables.
 pub fn mutates_temp_tables(sql: &str) -> bool {
-    match crate::syntax::statement::parse(sql) {
-        Ok(Statement::Sample(crate::syntax::sample::SampleCall::Load(spec))) => {
-            spec.temporary || spec.format == Some(SinkFormat::Memory)
+    match crate::syntax::parser::parse(sql) {
+        Ok(Statement::Sample(call)) => {
+            matches!(call.bind(), Ok(sample_options::BoundSampleCall::Load(spec)) if spec.temporary || spec.format == Some(SinkFormat::Memory))
         }
         Ok(Statement::Create(create)) => create.temporary,
         Ok(Statement::Drop { temporary, .. }) => temporary,
