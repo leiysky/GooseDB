@@ -37,16 +37,36 @@ static MALLOC_CONF: &u8 = &OPTIONS[0];
 
 #[cfg(test)]
 mod tests {
-    use tikv_jemalloc_ctl::opt;
-    use tikv_jemalloc_ctl::thread;
-    use tikv_jemalloc_ctl::Access;
-    use tikv_jemalloc_ctl::AsName;
+    use std::ffi::CStr;
+    use std::ptr;
+
+    fn read_option<const N: usize>(name: &CStr) -> [u8; N] {
+        // jemalloc writes these scalar options through a typed C pointer.
+        #[repr(align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+        let mut bytes = Aligned([0; N]);
+        let mut len = N;
+        // SAFETY: name is NUL-terminated and the storage is aligned and writable.
+        // The null new-value pointer makes this a read-only call.
+        let error = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                name.as_ptr(),
+                bytes.0.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(error, 0, "jemalloc could not read {name:?}");
+        assert_eq!(len, N, "unexpected width for {name:?}");
+        bytes.0
+    }
 
     #[test]
     fn runtime_options_match_platform_policy() {
-        assert!(opt::background_thread::read().unwrap());
-        let dirty_ms: isize = b"opt.dirty_decay_ms\0".name().read().unwrap();
-        let muzzy_ms: isize = b"opt.muzzy_decay_ms\0".name().read().unwrap();
+        assert_eq!(read_option(c"opt.background_thread"), [1]);
+        let dirty_ms = isize::from_ne_bytes(read_option(c"opt.dirty_decay_ms"));
+        let muzzy_ms = isize::from_ne_bytes(read_option(c"opt.muzzy_decay_ms"));
         assert_eq!(
             dirty_ms,
             if cfg!(target_arch = "aarch64") {
@@ -60,24 +80,27 @@ mod tests {
         // jemalloc sizes its arena set from the CPU affinity mask at startup.
         // A cgroup CPU-time quota can independently limit parallelism.
         let cpus = rustix::thread::sched_getaffinity(None).unwrap();
-        assert_eq!(opt::narenas::read().unwrap(), cpus.count());
+        assert_eq!(
+            u32::from_ne_bytes(read_option(c"opt.narenas")),
+            cpus.count()
+        );
         #[cfg(target_arch = "aarch64")]
         {
-            let page_bytes: usize = b"arenas.page\0".name().read().unwrap();
+            let page_bytes = usize::from_ne_bytes(read_option(c"arenas.page"));
             assert_eq!(page_bytes, 64 * 1024);
         }
     }
 
     #[test]
     fn rust_buffers_use_the_linked_allocator() {
-        let allocated = thread::allocatedp::read().unwrap();
-        let deallocated = thread::deallocatedp::read().unwrap();
-        let before = allocated.get();
+        let allocated = || u64::from_ne_bytes(read_option(c"thread.allocated"));
+        let deallocated = || u64::from_ne_bytes(read_option(c"thread.deallocated"));
+        let before = allocated();
         let buffer = std::hint::black_box(vec![0_u8; 1 << 20]);
-        assert!(allocated.get() - before >= buffer.len() as u64);
-        let before = deallocated.get();
+        assert!(allocated() - before >= buffer.len() as u64);
+        let before = deallocated();
         let len = buffer.len() as u64;
         drop(buffer);
-        assert!(deallocated.get() - before >= len);
+        assert!(deallocated() - before >= len);
     }
 }

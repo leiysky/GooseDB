@@ -30,8 +30,6 @@ extend-exclude = [
 ignore-hidden = false
 
 [default.extend-identifiers]
-# jemalloc thread-local allocation counter pointer.
-allocatedp = "allocatedp"
 flate2 = "flate2"
 
 [default.extend-words]
