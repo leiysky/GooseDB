@@ -30,7 +30,7 @@ use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::CacheHint;
 
-const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
+pub(super) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
 const DV_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
 const ROARING_COOKIE_NO_RUNS: u32 = 12346;
 const ROARING_COOKIE_WITH_RUNS: u32 = 12347;
@@ -323,7 +323,11 @@ fn validate_puffin_dv_bounds(
     Ok((start, size, end))
 }
 
-fn validate_puffin_tail(tail: &[u8], file_len: u64, end: u64) -> exn::Result<u64, IoError> {
+pub(super) fn validate_puffin_tail(
+    tail: &[u8],
+    file_len: u64,
+    end: u64,
+) -> exn::Result<u64, IoError> {
     if tail.len() != 12 || &tail[8..] != PUFFIN_MAGIC {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Invalid Puffin footer magic",

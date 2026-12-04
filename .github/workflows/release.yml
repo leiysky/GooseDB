@@ -30,7 +30,47 @@ env:
   UV_VERSION: "0.13.13"
 
 jobs:
+  # Runs before every build job: a tag that disagrees with the manifests should
+  # fail in seconds, not after a full build.
+  # Every dependency ignores non-tag runs, so this job always runs and skips
+  # its check instead of being skipped (a skipped dependency would skip the
+  # build jobs of a workflow_dispatch run too).
+  version-guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The archives are named after the tag, but the CLI and the wheel report
+      # the versions from Cargo.toml and pyproject.toml. Refuse to build when
+      # those disagree with the tag.
+      - name: Check the tag against the package versions
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          python3 - "${GITHUB_REF_NAME#v}" <<'PY'
+          import sys
+          import tomllib
+
+          tag = sys.argv[1]
+          sources = {
+              "Cargo.toml [workspace.package].version":
+                  tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
+              "python/pyproject.toml [project].version":
+                  tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
+          }
+          mismatched = [f"{name} is {value}" for name, value in sources.items() if value != tag]
+          if mismatched:
+              print(f"Tag {tag} does not match the package versions:", file=sys.stderr)
+              for problem in mismatched:
+                  print(f"  {problem}", file=sys.stderr)
+              print("Bump both versions to the tag, or retag, before publishing.", file=sys.stderr)
+              sys.exit(1)
+          print(f"Cargo.toml and pyproject.toml both report {tag}")
+          PY
+
   package:
+    needs: [version-guard]
     name: Package ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -168,6 +208,7 @@ jobs:
           compression-level: 0
 
   python:
+    needs: [version-guard]
     name: Package Python
     runs-on: ubuntu-24.04
     steps:
@@ -189,8 +230,8 @@ jobs:
           compression-level: 0
 
   install-gate:
+    needs: [version-guard, package]
     name: Install gate on ${{ matrix.image }}
-    needs: [package]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -219,6 +260,7 @@ jobs:
           '
 
   docker:
+    needs: [version-guard, package]
     name: Build multi-architecture image
     runs-on: ubuntu-24.04
     permissions:
@@ -228,6 +270,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The image reuses the CLI the package jobs already built, so it carries
+      # the same binary as the published archives and nothing is compiled under
+      # emulation.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: artifacts/x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: artifacts/aarch64
+      - name: Stage the image build context
+        shell: bash
+        run: |
+          mkdir -p image-context/dist/amd64 image-context/dist/arm64
+          tar -xzf artifacts/x86_64/goose-*-x86_64-unknown-linux-gnu.tar.gz -C image-context/dist/amd64 goose
+          tar -xzf artifacts/aarch64/goose-*-aarch64-unknown-linux-gnu.tar.gz -C image-context/dist/arm64 goose
+          cp Dockerfile image-context/Dockerfile
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
@@ -247,15 +307,16 @@ jobs:
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: image-context
+          target: release
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
 
   publish:
+    needs: [version-guard, package, python, install-gate]
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [package, python, docker, install-gate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -285,7 +346,11 @@ jobs:
             test -f "libgoose_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
           done
           prefix=${sdists[0]%.tar.gz}
-          [[ "$prefix" == "pygoose-${GITHUB_REF_NAME#v}" ]]
+          expected="pygoose-${GITHUB_REF_NAME#v}"
+          if [[ "$prefix" != "$expected" ]]; then
+            echo "sdist is named $prefix, expected $expected" >&2
+            exit 1
+          fi
           for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64; do
             test -f "$prefix-py3-none-$platform.whl"
           done
@@ -293,9 +358,9 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS --verify-tag --generate-notes
 
   pypi:
+    needs: [publish]
     name: Publish to PyPI
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [publish]
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
