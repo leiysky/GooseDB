@@ -64,7 +64,8 @@ cargo x bench --query-suite suite.json --compare-baseline before.json
 
 ### Compare join estimates across storage formats
 
-Build the probe and pass a read-only query to the comparison script.
+Build the probe and pass a read-only query to the comparison script. The probe uses
+one local driver to measure cardinalities. Use the benchmark runner for timings.
 
 ```sh
 cargo build -p goose-bench --example join-estimates

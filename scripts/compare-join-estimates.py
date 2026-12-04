@@ -73,7 +73,9 @@ def main():
     parser.add_argument("--probe", required=True, type=Path,
                         help="build with cargo build -p goose-bench --example join-estimates")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--expect", type=Path, help="JSON with subset_count and observations {mode, component, mask, actual, max_q_error}")
+    parser.add_argument("--expect", type=Path, help=(
+        "JSON with subset_count and optional observations. Each identifies a mode, component, "
+        "mask and actual row count; limits are max_q_error or max_cost_ratio."))
     args = parser.parse_args()
     tables = json.loads(args.tables.read_text())
     roots = {Path(row["data"]).resolve().parent for row in tables.values()}
@@ -133,8 +135,13 @@ def main():
         for mode, trace in traces.items():
             if len(trace) != expected["subset_count"]:
                 raise ValueError(f"{mode}: expected {expected['subset_count']} subsets, got {len(trace)}")
-        for obs in expected["observations"]:
-            row = traces[obs["mode"]][obs["component"], obs["mask"]]
+        for obs in expected.get("observations", []):
+            if not {"mode", "component", "mask", "actual"}.issubset(obs):
+                raise ValueError(f"Observation requires mode, component, mask and actual: {obs}")
+            key = (obs["component"], obs["mask"])
+            row = traces.get(obs["mode"], {}).get(key)
+            if row is None:
+                raise ValueError(f"No matching join subset for observation: {obs}")
             check_observation(obs, row)
     for mode, rows in traces.items():
         diffs = [{"component": c, "mask": m, "mounted": reference[c, m], "compared": rows[c, m]}
