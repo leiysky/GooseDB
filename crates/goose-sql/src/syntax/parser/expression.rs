@@ -52,7 +52,10 @@ fn temporal_literal(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
         "Expected a temporal string literal",
     );
     let string = rule! {&#text ~ #literal}.map(|(_, v)| v);
-    rule! { #ty ~ #string }
+    // DATE(expr) and TIMESTAMP(expr) also have ordinary function-call syntax.
+    // A type prefix only commits this branch when a string literal follows.
+    let candidate = production(|p| p.accept(ty));
+    rule! { #candidate ~ #string }
         .map(|(data_type, value)| ExprKind::TypedString(TypedString { data_type, value }))
         .parse(i)
 }

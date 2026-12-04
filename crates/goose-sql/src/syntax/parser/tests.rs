@@ -374,3 +374,23 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
         assert_eq!(&sql[span.start..span.end], operand, "{sql}");
     }
 }
+
+#[test]
+fn temporal_literals_and_function_calls_have_distinct_trees() {
+    let sql="SELECT DATE('2024-01-01'), TIMESTAMP(x + 1), DATE '2024-01-01', TIMESTAMP(3) WITH TIME ZONE '2024-01-01'";
+    let Statement::Query(q) = parse(sql).unwrap() else {
+        panic!("expected a query")
+    };
+    let SetExpr::Select(s) = *q.body else {
+        panic!("expected SELECT")
+    };
+    for (index, item) in s.projection.iter().enumerate() {
+        let SelectItem::UnnamedExpr(e) = item else {
+            panic!("expected an expression")
+        };
+        match (&e.kind, index) {
+            (ExprKind::Function(_), 0 | 1) | (ExprKind::TypedString(_), 2 | 3) => {}
+            _ => panic!("unexpected projection at {index}: {item:?}"),
+        }
+    }
+}

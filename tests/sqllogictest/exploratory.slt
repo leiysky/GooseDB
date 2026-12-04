@@ -373,3 +373,9 @@ query I nosort
 SELECT * FROM (((SELECT 1 AS k) UNION SELECT 2 INTERSECT SELECT 3)) s ORDER BY k
 ----
 1
+
+query I nosort
+FROM (VALUES (2),(1),(2)) t(x) DISTINCT ORDER BY x
+----
+1
+2

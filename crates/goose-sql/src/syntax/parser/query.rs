@@ -247,10 +247,9 @@ fn select_head(
     let project = || rule! {"SELECT" ~ #distinct? ~ ^#clause_list(item)}.map(|(_, d, p)| (d, p));
     let from = || rule! {"FROM" ~ ^#relations}.map(|(_, f)| f);
     let select = rule! {#project() ~ #from()?}.map(|((d, p), f)| (d, p, f.unwrap_or_default()));
-    let first = rule! {#from() ~ #project()?}.map(|(f, p)| {
-        let (d, p) = p.unwrap_or_default();
-        (d, p, f)
-    });
+    let implicit = rule! {#distinct?}.map(|d| (d, Vec::new()));
+    let first = rule! {#from() ~ (#project() | #implicit)}
+        .map(|(from, (distinct, projection))| (distinct, projection, from));
     rule! {#select | #first}.parse(i)
 }
 
