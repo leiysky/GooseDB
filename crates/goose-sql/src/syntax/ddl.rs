@@ -14,283 +14,286 @@
 
 use std::collections::BTreeMap;
 
-use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 
-use super::bind_column_defs;
-use crate::binder::etl_options::find_matching_rparen;
-use crate::binder::etl_options::infer_copy_format_from_target;
-use crate::binder::etl_options::is_word_ci;
-use crate::binder::etl_options::parse_partition_list_tokens;
-use crate::binder::etl_options::scalar_option_token;
-use crate::binder::etl_options::token_as_ident;
-use crate::binder::etl_options::token_as_string_or_ident;
-use crate::binder::etl_options::validate_goose_sink;
-use crate::binder::etl_options::ColumnOverride;
-use crate::binder::etl_options::ColumnSetting;
-use crate::binder::etl_options::EtlOptionBuilder;
-use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::Ident;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::Statement;
 use crate::syntax::command::Token;
 use crate::syntax::command::TokenWithSpan;
+use crate::syntax::options::find_matching_rparen;
+use crate::syntax::options::infer_copy_format_from_target;
+use crate::syntax::options::is_word_ci;
+use crate::syntax::options::parse_partition_list_tokens;
+use crate::syntax::options::scalar_option_token;
+use crate::syntax::options::token_as_ident;
+use crate::syntax::options::token_as_string_or_ident;
+use crate::syntax::options::validate_goose_sink;
+use crate::syntax::options::ColumnOverride;
+use crate::syntax::options::ColumnSetting;
+use crate::syntax::options::EtlOptionBuilder;
 
-pub(in crate::binder) enum CustomEtl {
-    Statement(Box<Statement>),
-    Copy(Box<ParsedCopy>),
-    CopyFrom(Box<ParsedCopyFrom>),
-}
-
-pub(super) enum CopySource {
+#[derive(Debug)]
+pub(crate) enum CopySource {
     Query(Box<Query>),
     Table { name: String, folded: String },
 }
 
-pub(in crate::binder) struct ParsedCopy {
-    pub(super) source: CopySource,
-    pub(super) target_path: String,
-    pub(super) options: EtlOptionBuilder,
-    pub(super) explain: Option<(bool, bool)>,
+#[derive(Debug)]
+pub(crate) struct ParsedCopy {
+    pub(crate) source: CopySource,
+    pub(crate) target_path: String,
+    pub(crate) options: EtlOptionBuilder,
+    pub(crate) explain: Option<(bool, bool)>,
 }
 
-pub(in crate::binder) struct ParsedCopyFrom {
-    pub(super) name: String,
-    pub(super) folded: String,
-    pub(super) location: String,
-    pub(super) format: SinkFormat,
-    pub(super) options: BTreeMap<String, String>,
-    pub(super) explain: Option<(bool, bool)>,
+#[derive(Debug)]
+pub(crate) struct ParsedCopyFrom {
+    pub(crate) name: String,
+    pub(crate) folded: String,
+    pub(crate) location: String,
+    pub(crate) format: SinkFormat,
+    pub(crate) options: BTreeMap<String, String>,
+    pub(crate) explain: Option<(bool, bool)>,
 }
 
-pub(super) enum CreateSource {
-    Columns(Schema),
-    Query(Box<Query>, Option<Schema>),
+#[derive(Debug)]
+pub(crate) enum CreateSource {
+    Columns(Vec<ColumnDef>),
+    Query(Box<Query>, Option<Vec<ColumnDef>>),
 }
 
-pub(in crate::binder) struct ParsedCreate {
-    pub(in crate::binder) temporary: bool,
-    pub(super) table_name: String,
-    pub(super) source: CreateSource,
-    pub(super) options: EtlOptionBuilder,
-    pub(super) or_replace: bool,
-    pub(super) if_not_exists: bool,
-    pub(in crate::binder) explain: Option<(bool, bool)>,
+#[derive(Debug)]
+pub(crate) struct ParsedCreate {
+    pub(crate) temporary: bool,
+    pub(crate) table_name: String,
+    pub(crate) source: CreateSource,
+    pub(crate) partition_columns: Vec<ColumnDef>,
+    pub(crate) options: EtlOptionBuilder,
+    pub(crate) or_replace: bool,
+    pub(crate) if_not_exists: bool,
+    pub(crate) explain: Option<(bool, bool)>,
 }
 
-impl SqlBinder<'_> {
-    pub(in crate::binder) fn parse_custom_etl_sql(
-        sql: &str,
-    ) -> exn::Result<Option<CustomEtl>, SqlError> {
-        let raw_tokens = crate::syntax::command::spanned(sql)?;
-        let sig = raw_tokens.iter().collect::<Vec<_>>();
-        if sig.is_empty() {
-            return Ok(None);
-        }
-
-        let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
-        if !sig
-            .get(start_idx)
-            .is_some_and(|t| is_word_ci(&t.token, "COPY"))
-        {
-            return Ok(None);
-        }
-
-        let explain = is_explain.then_some((analyze, verbose));
-        Ok(Some(parse_copy(sql, &sig[start_idx..], explain)?))
+pub(crate) fn parse_custom_etl_sql(
+    input: &crate::syntax::SqlInput<'_>,
+) -> exn::Result<Option<Statement>, SqlError> {
+    let raw_tokens = crate::syntax::command::spanned(&input.tokens);
+    let sig = raw_tokens.iter().collect::<Vec<_>>();
+    if sig.is_empty() {
+        return Ok(None);
     }
 
-    pub(in crate::binder) fn parse_create_table(
-        sql: &str,
-    ) -> exn::Result<Option<ParsedCreate>, SqlError> {
-        let raw_tokens = crate::syntax::command::spanned(sql)?;
-        let sig = raw_tokens.iter().collect::<Vec<_>>();
-        if sig.is_empty() {
-            return Ok(None);
-        }
+    let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
+    if !sig
+        .get(start_idx)
+        .is_some_and(|t| is_word_ci(&t.token, "COPY"))
+    {
+        return Ok(None);
+    }
 
-        let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
-        let tokens = &sig[start_idx..];
-        if !tokens
-            .first()
-            .is_some_and(|t| is_word_ci(&t.token, "CREATE"))
-        {
-            return Ok(None);
-        }
+    let explain = is_explain.then_some((analyze, verbose));
+    Ok(Some(parse_copy(input, &sig[start_idx..], explain)?))
+}
 
-        let mut idx = 1usize;
-        let mut or_replace = false;
-        if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "OR"))
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| is_word_ci(&t.token, "REPLACE"))
-        {
-            or_replace = true;
-            idx += 2;
-        }
+pub(crate) fn parse_create_table(
+    input: &crate::syntax::SqlInput<'_>,
+) -> exn::Result<Option<ParsedCreate>, SqlError> {
+    let sql = input.sql;
+    let raw_tokens = crate::syntax::command::spanned(&input.tokens);
+    let sig = raw_tokens.iter().collect::<Vec<_>>();
+    if sig.is_empty() {
+        return Ok(None);
+    }
 
-        let temporary = tokens.get(idx).is_some_and(|token| {
-            is_word_ci(&token.token, "TEMP") || is_word_ci(&token.token, "TEMPORARY")
-        });
-        idx += usize::from(temporary);
-        let mut format_explicit = false;
-        let mut format = SinkFormat::Parquet;
-        if tokens
-            .get(idx)
-            .is_some_and(|t| is_word_ci(&t.token, "EXTERNAL"))
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
-        {
-            exn::bail!(SqlError::invalid_sql(
+    let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
+    let tokens = &sig[start_idx..];
+    if !tokens
+        .first()
+        .is_some_and(|t| is_word_ci(&t.token, "CREATE"))
+    {
+        return Ok(None);
+    }
+
+    let mut idx = 1usize;
+    let mut or_replace = false;
+    if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "OR"))
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|t| is_word_ci(&t.token, "REPLACE"))
+    {
+        or_replace = true;
+        idx += 2;
+    }
+
+    let temporary = tokens.get(idx).is_some_and(|token| {
+        is_word_ci(&token.token, "TEMP") || is_word_ci(&token.token, "TEMPORARY")
+    });
+    idx += usize::from(temporary);
+    let mut format_explicit = false;
+    let mut format = SinkFormat::Parquet;
+    if tokens
+        .get(idx)
+        .is_some_and(|t| is_word_ci(&t.token, "EXTERNAL"))
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
+    {
+        exn::bail!(SqlError::invalid_sql(
                 "CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)"
             ));
-        }
-        if tokens
-            .get(idx)
-            .is_some_and(|t| is_word_ci(&t.token, "ICEBERG"))
-        {
-            format = SinkFormat::Iceberg;
-            format_explicit = true;
-            idx += 1;
-        }
-        if !tokens
-            .get(idx)
-            .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
-        {
-            return Ok(None);
-        }
+    }
+    if tokens
+        .get(idx)
+        .is_some_and(|t| is_word_ci(&t.token, "ICEBERG"))
+    {
+        format = SinkFormat::Iceberg;
+        format_explicit = true;
         idx += 1;
+    }
+    if !tokens
+        .get(idx)
+        .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
+    {
+        return Ok(None);
+    }
+    idx += 1;
 
-        let mut if_not_exists = false;
-        if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "IF"))
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| is_word_ci(&t.token, "NOT"))
-            && tokens
-                .get(idx + 2)
-                .is_some_and(|t| is_word_ci(&t.token, "EXISTS"))
-        {
-            if_not_exists = true;
-            idx += 3;
+    let mut if_not_exists = false;
+    if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "IF"))
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|t| is_word_ci(&t.token, "NOT"))
+        && tokens
+            .get(idx + 2)
+            .is_some_and(|t| is_word_ci(&t.token, "EXISTS"))
+    {
+        if_not_exists = true;
+        idx += 3;
+    }
+
+    let Ok((_, table_name)) = parse_compound_ident(tokens, &mut idx) else {
+        return Ok(None);
+    };
+    if table_name.is_empty() {
+        exn::bail!(SqlError::invalid_sql(
+            "CREATE TABLE requires a non-empty table name"
+        ));
+    }
+
+    // Optional column list `(<col> <type> [NOT NULL], ...)` for an empty CREATE TABLE.
+    let mut declared_columns = None;
+    let mut partition_columns = Vec::new();
+    let mut column_overrides = Vec::new();
+    if tokens
+        .get(idx)
+        .is_some_and(|t| matches!(t.token, Token::LParen))
+    {
+        let close = find_matching_rparen(tokens, idx)
+            .ok_or_else(|| SqlError::invalid_sql("Unmatched CREATE TABLE column list"))?;
+        let columns = &tokens[idx + 1..close];
+        let omitted = column_modifiers(columns, &mut column_overrides)?;
+        declared_columns = Some(crate::syntax::parser::column_definitions(
+            input,
+            tokens[idx].span.end..tokens[close].span.start,
+            &omitted,
+        )?);
+        idx = close + 1;
+    }
+
+    let mut etl_opts = EtlOptionBuilder {
+        column_overrides,
+        format,
+        format_explicit,
+        write_mode: if or_replace {
+            SinkWriteMode::Overwrite
+        } else {
+            SinkWriteMode::ErrorIfExists
+        },
+        location: None,
+        partition_by: Vec::new(),
+        options: SinkOptions::default(),
+        unknown_options: BTreeMap::new(),
+    };
+
+    let clause_start = idx;
+    let as_idx = parse_ctas_clauses(
+        input,
+        tokens,
+        &mut idx,
+        &mut etl_opts,
+        &mut partition_columns,
+    )?;
+    if temporary {
+        if !etl_opts.column_overrides.is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "TEMP tables do not support ENCODING/COMPRESSION"
+            ));
         }
-
-        let Ok((_, table_name)) = parse_compound_ident(tokens, &mut idx) else {
+        if idx != clause_start || etl_opts.format_explicit {
+            exn::bail!(SqlError::invalid_sql(
+                "TEMP tables do not support storage or partition options"
+            ));
+        }
+        etl_opts.format = SinkFormat::Memory;
+    } else if as_idx.is_none() && !etl_opts.format_explicit {
+        etl_opts.format = SinkFormat::Iceberg;
+    }
+    let explain = is_explain.then_some((analyze, verbose));
+    let Some(as_pos) = as_idx else {
+        let Some(schema) = declared_columns else {
             return Ok(None);
         };
-        if table_name.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE requires a non-empty table name"
-            ));
-        }
-
-        // Optional column list `(<col> <type> [NOT NULL], ...)` for an empty CREATE TABLE.
-        let mut empty_schema: Option<Schema> = None;
-        let mut column_overrides = Vec::new();
-        if tokens
-            .get(idx)
-            .is_some_and(|t| matches!(t.token, Token::LParen))
+        if tokens[idx..]
+            .iter()
+            .any(|token| !matches!(token.token, Token::SemiColon))
         {
-            let close = find_matching_rparen(tokens, idx)
-                .ok_or_else(|| SqlError::invalid_sql("Unmatched CREATE TABLE column list"))?;
-            let columns = &tokens[idx + 1..close];
-            let omitted = column_modifiers(columns, &mut column_overrides)?;
-            empty_schema = Some(Schema::new(bind_column_defs(
-                sql,
-                &crate::syntax::parser::column_definitions(
-                    sql,
-                    tokens[idx].span.end..tokens[close].span.start,
-                    &omitted,
-                )?,
-            )?));
-            idx = close + 1;
+            exn::bail!(SqlError::invalid_sql("Expected exactly 1 SQL statement"));
         }
-
-        let mut etl_opts = EtlOptionBuilder {
-            column_overrides,
-            format,
-            format_explicit,
-            write_mode: if or_replace {
-                SinkWriteMode::Overwrite
-            } else {
-                SinkWriteMode::ErrorIfExists
-            },
-            location: None,
-            partition_by: Vec::new(),
-            options: SinkOptions::default(),
-            unknown_options: BTreeMap::new(),
-        };
-
-        let clause_start = idx;
-        let as_idx = parse_ctas_clauses(sql, tokens, &mut idx, &mut etl_opts, &mut empty_schema)?;
-        if temporary {
-            if !etl_opts.column_overrides.is_empty() {
-                exn::bail!(SqlError::invalid_sql(
-                    "TEMP tables do not support ENCODING/COMPRESSION"
-                ));
-            }
-            if idx != clause_start || etl_opts.format_explicit {
-                exn::bail!(SqlError::invalid_sql(
-                    "TEMP tables do not support storage or partition options"
-                ));
-            }
-            etl_opts.format = SinkFormat::Memory;
-        } else if as_idx.is_none() && !etl_opts.format_explicit {
-            etl_opts.format = SinkFormat::Iceberg;
-        }
-        let explain = is_explain.then_some((analyze, verbose));
-        let Some(as_pos) = as_idx else {
-            let Some(schema) = empty_schema else {
-                return Ok(None);
-            };
-            if tokens[idx..]
-                .iter()
-                .any(|token| !matches!(token.token, Token::SemiColon))
-            {
-                exn::bail!(SqlError::invalid_sql("Expected exactly 1 SQL statement"));
-            }
-            if is_explain {
-                exn::bail!(SqlError::invalid_sql(
-                    "EXPLAIN is not supported for empty CREATE TABLE statements"
-                ));
-            }
-            return Ok(Some(ParsedCreate {
-                table_name,
-                temporary,
-                source: CreateSource::Columns(schema),
-                options: etl_opts,
-                or_replace,
-                if_not_exists,
-                explain,
-            }));
-        };
-        let as_tok = tokens[as_pos];
-        let query_start = as_tok.span.end;
-        let query_sql = sql[query_start..].trim();
-        if query_sql.is_empty() {
+        if is_explain {
             exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE ... AS requires a query"
+                "EXPLAIN is not supported for empty CREATE TABLE statements"
             ));
         }
-        let parsed_query = crate::syntax::parser::parse_range(sql, query_start..sql.len())?;
-        let Statement::Query(q) = parsed_query else {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE ... AS expects a SELECT/VALUES query"
-            ));
-        };
-        Ok(Some(ParsedCreate {
+        return Ok(Some(ParsedCreate {
             table_name,
             temporary,
-            source: CreateSource::Query(q, empty_schema),
+            source: CreateSource::Columns(schema),
+            partition_columns,
             options: etl_opts,
             or_replace,
             if_not_exists,
             explain,
-        }))
+        }));
+    };
+    let as_tok = tokens[as_pos];
+    let query_start = as_tok.span.end;
+    let query_sql = sql[query_start..].trim();
+    if query_sql.is_empty() {
+        exn::bail!(SqlError::invalid_sql(
+            "CREATE TABLE ... AS requires a query"
+        ));
     }
+    let parsed_query = crate::syntax::parser::parse_range(input, query_start..sql.len())?;
+    let Statement::Query(q) = parsed_query else {
+        exn::bail!(SqlError::invalid_sql(
+            "CREATE TABLE ... AS expects a SELECT/VALUES query"
+        ));
+    };
+    Ok(Some(ParsedCreate {
+        table_name,
+        temporary,
+        source: CreateSource::Query(q, declared_columns),
+        partition_columns,
+        options: etl_opts,
+        or_replace,
+        if_not_exists,
+        explain,
+    }))
 }
 
 /// Strip storage modifiers at column-definition depth, leaving types and nullability to the column
@@ -358,10 +361,11 @@ fn column_modifiers(
 }
 
 fn parse_copy(
-    sql: &str,
+    input: &crate::syntax::SqlInput<'_>,
     tokens: &[&TokenWithSpan],
     explain: Option<(bool, bool)>,
-) -> exn::Result<CustomEtl, SqlError> {
+) -> exn::Result<Statement, SqlError> {
+    let sql = input.sql;
     // tokens[0] is COPY
     let mut idx = 1usize;
     if idx >= tokens.len() {
@@ -381,7 +385,7 @@ fn parse_copy(
             exn::bail!(SqlError::invalid_sql("COPY () requires a non-empty query"));
         }
         let stmt = crate::syntax::parser::parse_range(
-            sql,
+            input,
             tokens[idx].span.end..tokens[next_idx - 1].span.start,
         )?;
         let Statement::Query(q) = stmt else {
@@ -482,7 +486,7 @@ fn parse_copy(
             ));
         };
         let (format, options) = parse_copy_from_options(option_tokens)?;
-        return Ok(CustomEtl::CopyFrom(Box::new(ParsedCopyFrom {
+        return Ok(Statement::CopyFrom(Box::new(ParsedCopyFrom {
             name,
             folded,
             location,
@@ -521,7 +525,7 @@ fn parse_copy(
         &etl_opts.partition_by,
         &etl_opts.options,
     )?;
-    Ok(CustomEtl::Copy(Box::new(ParsedCopy {
+    Ok(Statement::Copy(Box::new(ParsedCopy {
         source,
         target_path: location,
         options: etl_opts,
@@ -567,11 +571,11 @@ fn parse_copy_from_options(
 }
 
 fn parse_ctas_clauses(
-    sql: &str,
+    input: &crate::syntax::SqlInput<'_>,
     tokens: &[&TokenWithSpan],
     idx: &mut usize,
     etl_opts: &mut EtlOptionBuilder,
-    schema: &mut Option<Schema>,
+    partition_columns: &mut Vec<ColumnDef>,
 ) -> exn::Result<Option<usize>, SqlError> {
     while *idx < tokens.len() {
         if matches!(tokens[*idx].token, Token::SemiColon) {
@@ -628,24 +632,14 @@ fn parse_ctas_clauses(
                 let inner = &tokens[open + 1..close];
                 if inner.get(1).is_some_and(|t| t.token != Token::Comma) {
                     let columns = crate::syntax::parser::column_definitions(
-                        sql,
+                        input,
                         tokens[open].span.end..tokens[close].span.start,
                         &[],
                     )?;
-                    let partition_fields = bind_column_defs(sql, &columns)?;
-                    for (column, field) in columns.into_iter().zip(partition_fields) {
-                        if let Some(schema) = schema.as_mut() {
-                            if crate::binder::etl_options::resolve_partition_col(
-                                (&column.name).into(),
-                                &schema.fields,
-                            )?
-                            .is_none()
-                            {
-                                schema.fields.push(field);
-                            }
-                        }
-                        etl_opts.partition_by.push(column.name);
-                    }
+                    etl_opts
+                        .partition_by
+                        .extend(columns.iter().map(|c| c.name.clone()));
+                    partition_columns.extend(columns);
                     *idx = close + 1;
                     continue;
                 }

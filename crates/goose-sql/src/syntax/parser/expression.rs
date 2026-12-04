@@ -14,146 +14,50 @@
 
 use super::*;
 
-impl Grammar<'_> {
-    pub(super) fn expr(&mut self) -> Result<Expr> {
-        self.prec(0)
-    }
-    pub(super) fn prec(&mut self, min: u8) -> Result<Expr> {
-        self.nested(|p| {
-            let start = p.pos;
-            let mut kind = p.prefix()?;
-            loop {
-                let expr = Expr {
-                    kind,
-                    location: Some(p.fragment(start)),
-                };
-                if min <= 3 && p.eat("IS") {
-                    let neg = p.eat("NOT");
-                    if p.eat("NULL") {
-                        kind = if neg {
-                            ExprKind::IsNotNull(Box::new(expr))
-                        } else {
-                            ExprKind::IsNull(Box::new(expr))
-                        };
-                        continue;
-                    }
-                    p.expect("DISTINCT")?;
-                    p.expect("FROM")?;
-                    let right = Box::new(p.prec(4)?);
-                    kind = if neg {
-                        ExprKind::IsNotDistinctFrom(Box::new(expr), right)
-                    } else {
-                        ExprKind::IsDistinctFrom(Box::new(expr), right)
-                    };
-                    continue;
-                }
-                let neg = min <= 5
-                    && p.at("NOT")
-                    && p.tokens.get(p.pos + 1).is_some_and(|t| {
-                        t.word("IN")
-                            || t.word("BETWEEN")
-                            || (min <= 4 && (t.word("LIKE") || t.word("ILIKE")))
-                    });
-                if neg {
-                    p.pos += 1;
-                }
-                if min <= 5 && p.eat("BETWEEN") {
-                    let low = Box::new(p.prec(6)?);
-                    p.expect("AND")?;
-                    let high = Box::new(p.prec(6)?);
-                    kind = ExprKind::Between {
-                        expr: Box::new(expr),
-                        negated: neg,
-                        low,
-                        high,
-                    };
-                    continue;
-                }
-                if min <= 5 && p.eat("IN") {
-                    p.expect("(")?;
-                    let target = if p.query_start() {
-                        InTarget::Subquery(Box::new(p.query()?))
-                    } else {
-                        InTarget::List(p.list(Self::expr)?)
-                    };
-                    p.expect(")")?;
-                    kind = ExprKind::In {
-                        expr: Box::new(expr),
-                        negated: neg,
-                        target,
-                    };
-                    continue;
-                }
-                if min <= 4 && (p.at("LIKE") || p.at("ILIKE")) {
-                    let insensitive = p.at("ILIKE");
-                    p.pos += 1;
-                    let pattern = Box::new(p.prec(5)?);
-                    let escape_char = if p.eat("ESCAPE") {
-                        Some(Box::new(p.prec(6)?))
-                    } else {
-                        None
-                    };
-                    kind = if insensitive {
-                        ExprKind::ILike {
-                            negated: neg,
-
-                            expr: Box::new(expr),
-                            pattern,
-                            escape_char,
-                        }
-                    } else {
-                        ExprKind::Like {
-                            negated: neg,
-
-                            expr: Box::new(expr),
-                            pattern,
-                            escape_char,
-                        }
-                    };
-                    continue;
-                }
-                if p.at("[") || p.at(".") {
-                    let mut chain = Vec::new();
-                    loop {
-                        if p.eat("[") {
-                            chain.push(AccessExpr::Subscript(p.subscript()?));
-                        } else if p.eat(".") {
-                            chain.push(AccessExpr::Dot(ExprKind::Identifier(p.ident()?).into()));
-                        } else {
-                            break;
-                        }
-                    }
-                    kind = ExprKind::CompoundFieldAccess {
-                        root: Box::new(expr),
-                        access_chain: chain,
-                    };
-                    continue;
-                }
-                if p.eat("::") {
-                    kind = ExprKind::Cast {
-                        kind: CastKind::DoubleColon,
-                        expr: Box::new(expr),
-                        data_type: p.ty()?,
-                    };
-                    continue;
-                }
-                let Some((strength, op)) = p.peek().and_then(|t| binary(t.text)) else {
-                    return Ok(expr);
-                };
-                if strength < min {
-                    return Ok(expr);
-                }
-                p.pos += 1;
-                let right = p.prec(strength + 1)?;
-                kind = ExprKind::BinaryOp {
-                    left: Box::new(expr),
-                    op,
-                    right: Box::new(right),
-                };
-            }
+fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let expr = production(Grammar::expr);
+    let arm =
+        rule! { "WHEN" ~ ^#production(Grammar::expr) ~ ^"THEN" ~ ^#production(Grammar::expr) }
+            .map(|(_, condition, _, result)| CaseWhen { condition, result });
+    let otherwise = rule! { "ELSE" ~ ^#production(Grammar::expr) }.map(|(_, e)| Box::new(e));
+    rule! { "CASE" ~ #expr? ~ ^(#arm+) ~ #otherwise? ~ ^"END" : "CASE" }
+        .map(|(_, operand, conditions, else_result, _)| ExprKind::Case {
+            operand: operand.map(Box::new),
+            conditions,
+            else_result,
         })
-    }
-    fn subscript(&mut self) -> Result<Subscript> {
+        .parse(i)
+}
+
+fn cast_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    rule! { ("CAST" | "TRY_CAST" | "SAFE_CAST") ~ ^"(" ~ ^#production(Grammar::expr) ~ ^"AS" ~ ^#production(Grammar::ty) ~ ^")" : "cast" }
+        .map(|(op, _, expr, _, data_type, _)| ExprKind::Cast {
+            kind: if op.word("CAST") { CastKind::Cast } else { CastKind::TryCast },
+            expr: Box::new(expr), data_type,
+        }).parse(i)
+}
+
+fn temporal_literal(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let string = production(|p| {
+        if p.peek().is_some_and(|t| {
+            matches!(
+                t.kind,
+                Kind::String | Kind::NationalString | Kind::EscapedString
+            )
+        }) {
+            if let Some(value) = p.value()? {
+                return Ok(value);
+            }
+        }
+        Err(p.error("Expected a temporal string literal"))
+    });
+    rule! { #production(Grammar::ty) ~ #string }
+        .map(|(data_type, value)| ExprKind::TypedString(TypedString { data_type, value }))
+        .parse(i)
+}
+
+impl Grammar<'_> {
+    pub(super) fn subscript(&mut self) -> Result<Subscript> {
         let bound = |p: &mut Self| {
             if p.at(":") || p.at("]") {
                 Ok(None)
@@ -178,7 +82,7 @@ impl Grammar<'_> {
         self.expect("]")?;
         Ok(value)
     }
-    fn prefix(&mut self) -> Result<ExprKind> {
+    pub(super) fn prefix(&mut self) -> Result<ExprKind> {
         let start = self.pos;
         let token = self
             .peek()
@@ -189,7 +93,7 @@ impl Grammar<'_> {
             }
             return Ok(ExprKind::UnaryOp {
                 op: UnaryOperator::Not,
-                expr: Box::new(self.prec(3)?),
+                expr: Box::new(self.subexpr(Precedence::And)?),
             });
         }
         if self.eat("EXISTS") {
@@ -198,7 +102,7 @@ impl Grammar<'_> {
         if self.eat("~") {
             return Ok(ExprKind::UnaryOp {
                 op: UnaryOperator::BitwiseNot,
-                expr: Box::new(self.prec(13)?),
+                expr: Box::new(self.subexpr(Precedence::Prefix)?),
             });
         }
         if self.at("-") || self.at("+") {
@@ -212,7 +116,7 @@ impl Grammar<'_> {
                 } else {
                     UnaryOperator::Plus
                 },
-                expr: Box::new(self.prec(13)?),
+                expr: Box::new(self.subexpr(Precedence::Prefix)?),
             });
         }
         if self.eat("(") {
@@ -245,7 +149,7 @@ impl Grammar<'_> {
         let call = self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(");
         if call && self.eat("POSITION") {
             self.expect("(")?;
-            let expr = Box::new(self.prec(6)?);
+            let expr = Box::new(self.subexpr(Precedence::Comparison)?);
             self.expect("IN")?;
             let haystack = Box::new(self.expr()?);
             self.expect(")")?;
@@ -311,7 +215,7 @@ impl Grammar<'_> {
             });
         }
         if self.eat("INTERVAL") {
-            let value = Box::new(self.prec(13)?);
+            let value = Box::new(self.subexpr(Precedence::Prefix)?);
             let leading_field = if self.peek().is_some_and(|t| {
                 [
                     "YEAR",
@@ -374,68 +278,16 @@ impl Grammar<'_> {
                 substring_for,
             });
         }
-        if self.eat("CASE") {
-            let operand = if self.at("WHEN") {
-                None
-            } else {
-                Some(Box::new(self.expr()?))
-            };
-            let mut conditions = vec![];
-            self.expect("WHEN")?;
-            loop {
-                let condition = self.expr()?;
-                self.expect("THEN")?;
-                let result = self.expr()?;
-                conditions.push(CaseWhen { condition, result });
-                if !self.eat("WHEN") {
-                    break;
-                }
-            }
-            let else_result = if self.eat("ELSE") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            self.expect("END")?;
-            return Ok(ExprKind::Case {
-                operand,
-                conditions,
-                else_result,
-            });
+        if self.at("CASE") {
+            return self.accept(case_expr);
         }
         if self.at("CAST") || self.at("TRY_CAST") || self.at("SAFE_CAST") {
-            let kind = if self.eat("CAST") {
-                CastKind::Cast
-            } else {
-                self.pos += 1;
-                CastKind::TryCast
-            };
-            self.expect("(")?;
-            let expr = Box::new(self.expr()?);
-            self.expect("AS")?;
-            let data_type = self.ty()?;
-            self.expect(")")?;
-            return Ok(ExprKind::Cast {
-                kind,
-                expr,
-                data_type,
-            });
+            return self.accept(cast_expr);
         }
         if self.at("DATE") || self.at("TIMESTAMP") {
-            if let Some(data_type) = self.ty().ok().filter(|_| {
-                self.peek().is_some_and(|t| {
-                    matches!(
-                        t.kind,
-                        Kind::String | Kind::NationalString | Kind::EscapedString
-                    )
-                })
-            }) {
-                let value = self
-                    .value()?
-                    .ok_or_else(|| self.error("Expected a temporal literal"))?;
-                return Ok(ExprKind::TypedString(TypedString { data_type, value }));
+            if let Some(literal) = self.accept(rule! { #temporal_literal? })? {
+                return Ok(literal);
             }
-            self.pos = start;
         }
         if let Some(v) = self.value()? {
             return Ok(ExprKind::Value(v));
@@ -605,8 +457,8 @@ impl Grammar<'_> {
         Ok(FunctionArg::Unnamed(FunctionArgExpr::Expr(self.expr()?)))
     }
     fn date_field(&mut self) -> Result<DateTimeField> {
-        let pos = self.pos;
-        let id = self.ident()?;
+        let mut rest = *self;
+        let id = rest.ident()?;
         use DateTimeField as D;
         let field = match id.value.to_ascii_uppercase().as_str() {
             "YEAR" => D::Year,
@@ -629,10 +481,10 @@ impl Grammar<'_> {
             "DOY" => D::Doy,
             "EPOCH" => D::Epoch,
             _ => {
-                self.pos = pos;
                 return Err(self.error("Expected a date or time field"));
             }
         };
+        *self = rest;
         Ok(field)
     }
     pub(super) fn window(&mut self) -> Result<WindowType> {
@@ -832,7 +684,7 @@ impl Grammar<'_> {
             scale,
             unsigned,
             time_zone,
-            span: self.fragment(start).span,
+            span: self.span_from(start),
         })
     }
     fn integer(&mut self) -> Result<u64> {
@@ -866,36 +718,4 @@ fn window_output_name(tokens: &[Token<'_>]) -> String {
         previous = word;
     }
     out
-}
-
-fn binary(t: &str) -> Option<(u8, BinaryOperator)> {
-    use BinaryOperator as B;
-    Some(match t {
-        _ if t.eq_ignore_ascii_case("OR") => (1, B::Or),
-        _ if t.eq_ignore_ascii_case("AND") => (2, B::And),
-        "=" => (5, B::Eq),
-        "<>" | "!=" => (5, B::NotEq),
-        "<" => (5, B::Lt),
-        "<=" => (5, B::LtEq),
-        ">" => (5, B::Gt),
-        ">=" => (5, B::GtEq),
-        "~" => (5, B::PGRegexMatch),
-        "~*" => (5, B::PGRegexIMatch),
-        "!~" => (5, B::PGRegexNotMatch),
-        "!~*" => (5, B::PGRegexNotIMatch),
-        "|" => (6, B::BitwiseOr),
-        "^" | "#" => (7, B::BitwiseXor),
-        "&" => (8, B::BitwiseAnd),
-        "<<" => (7, B::PGBitwiseShiftLeft),
-        ">>" => (7, B::PGBitwiseShiftRight),
-        "+" => (9, B::Plus),
-        "-" => (9, B::Minus),
-        "*" => (10, B::Multiply),
-        "/" => (10, B::Divide),
-        "%" => (10, B::Modulo),
-        "||" => (10, B::StringConcat),
-        "->" => (6, B::Arrow),
-        "->>" => (6, B::LongArrow),
-        _ => return None,
-    })
 }

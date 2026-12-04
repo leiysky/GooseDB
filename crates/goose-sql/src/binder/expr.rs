@@ -62,18 +62,7 @@ impl SqlBinder<'_> {
     ) -> exn::Result<Expr, SqlError> {
         let untyped = self.lower_expr(expr, scope, aliases)?;
         let schema = scope.schema();
-        goose_function::type_check(untyped, &schema).map_err(|err| {
-            let span = err.span;
-            let related = err.related_span;
-            let err = SqlError::from_function(err);
-            if let (Some(location), Some(span)) = (&expr.location, span) {
-                let mut diagnostic = (*err).clone();
-                diagnostic.related_span = related;
-                err.raise(diagnostic.at(&location.source, span))
-            } else {
-                err
-            }
-        })
+        goose_function::type_check(untyped, &schema).map_err(SqlError::from_function)
     }
 
     #[stacksafe]
@@ -84,10 +73,10 @@ impl SqlBinder<'_> {
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
         let result = self.lower_expr_kind(expr, scope, aliases);
-        let Some(location) = &expr.location else {
+        let Some(span) = expr.span else {
             return result;
         };
-        let inner = result.map_err(|err| SqlError::at_location(err, location))?;
+        let inner = result.map_err(|err| SqlError::at_span(err, span))?;
         // Literal and column leaves already have a type. Their original shape is also
         // used by interval folding and by the aggregate argument checks.
         Ok(match inner {
@@ -96,7 +85,7 @@ impl SqlBinder<'_> {
             | UntypedExpr::OuterColumn { .. } => inner,
             _ => UntypedExpr::Located {
                 expr: Box::new(inner),
-                span: location.span,
+                span,
             },
         })
     }
@@ -127,9 +116,7 @@ impl SqlBinder<'_> {
             ExprKind::TypedString(ts) => bind_typed_string(ts).map_err(|err| {
                 let mut diagnostic = (*err).clone();
                 diagnostic.diagnostic = Some(goose_ir::TypeDiagnostic::InvalidLiteral);
-                if let (Some(span), Some(location)) = (ts.value.span, &expr.location) {
-                    diagnostic = diagnostic.at(&location.source, span);
-                }
+                diagnostic.span = ts.value.span;
                 err.raise(diagnostic)
             }),
             ExprKind::Trim {
@@ -292,11 +279,11 @@ impl SqlBinder<'_> {
             } => {
                 let lower_result = |e: &SqlExpr| {
                     let inner = self.lower_expr(e, scope, aliases)?;
-                    Ok::<_, exn::Exn<SqlError>>(match &e.location {
-                        Some(location) if !matches!(&inner, UntypedExpr::Located { .. }) => {
+                    Ok::<_, exn::Exn<SqlError>>(match e.span {
+                        Some(span) if !matches!(&inner, UntypedExpr::Located { .. }) => {
                             UntypedExpr::Located {
                                 expr: Box::new(inner),
-                                span: location.span,
+                                span,
                             }
                         }
                         _ => inner,

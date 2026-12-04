@@ -63,7 +63,7 @@ impl SqlError {
         self
     }
 
-    fn locate(&mut self, sql: &str) {
+    pub(crate) fn locate(&mut self, sql: &str) {
         self.display_location.clear();
         if let Some((line, column)) = self.span.and_then(|s| s.line_column(sql)) {
             self.display_location = format!(" at line {line}, column {column}");
@@ -105,14 +105,12 @@ impl SqlError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    pub(crate) fn at_location(
-        err: Exn<Self>,
-        location: &crate::syntax::ast::Fragment,
-    ) -> Exn<Self> {
+    pub(crate) fn at_span(err: Exn<Self>, span: crate::SourceSpan) -> Exn<Self> {
         if err.span.is_some() {
             return err;
         }
-        let located = (*err).clone().at(&location.source, location.span);
+        let mut located = (*err).clone();
+        located.span = Some(span);
         err.raise(located)
     }
 
@@ -121,6 +119,8 @@ impl SqlError {
         let message = err.message.clone();
         let mut result = Self::new(code, message);
         result.diagnostic = err.diagnostic;
+        result.span = err.span;
+        result.related_span = err.related_span;
         err.raise(result)
     }
 }

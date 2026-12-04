@@ -16,10 +16,8 @@
 //! lexemes directly; commands need decoded names and literal values.
 use std::fmt;
 
-use super::lex;
 use super::Kind;
 use super::SourceSpan;
-use crate::SqlError;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Word {
@@ -52,10 +50,10 @@ pub(crate) struct TokenWithSpan {
     pub span: SourceSpan,
 }
 
-pub(crate) fn spanned(sql: &str) -> exn::Result<Vec<TokenWithSpan>, SqlError> {
-    Ok(lex(sql)?
-        .into_iter()
-        .filter(|t| t.kind != Kind::Trivia)
+pub(crate) fn spanned(tokens: &[super::Token<'_>]) -> Vec<TokenWithSpan> {
+    tokens
+        .iter()
+        .copied()
         .map(|t| {
             let token = match t.kind {
                 Kind::Identifier | Kind::Word => Token::Word(Word {
@@ -85,11 +83,7 @@ pub(crate) fn spanned(sql: &str) -> exn::Result<Vec<TokenWithSpan>, SqlError> {
                 span: t.span,
             }
         })
-        .collect())
-}
-
-pub(crate) fn tokens(sql: &str) -> exn::Result<Vec<Token>, SqlError> {
-    Ok(spanned(sql)?.into_iter().map(|item| item.token).collect())
+        .collect()
 }
 
 impl fmt::Display for Word {

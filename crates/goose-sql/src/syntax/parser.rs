@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use input::*;
+use nom::Parser;
+use nom_rule::rule;
+
 use super::lex;
 use super::Kind;
 use super::SourceSpan;
@@ -20,27 +24,44 @@ use crate::syntax::ast::Statement;
 use crate::syntax::ast::*;
 use crate::SqlError;
 
+mod input;
+mod pratt;
+use pratt::Precedence;
 mod expression;
 mod query;
 mod statement;
 
-type Result<T> = exn::Result<T, SqlError>;
+type SqlResult<T> = exn::Result<T, SqlError>;
+type Result<T> = std::result::Result<T, SyntaxError>;
 
 // Bound recursive syntax (subqueries, parentheses and prefix operators). Flat
 // lists and left-associative operators are consumed in loops.
 const MAX_NESTING: usize = 128;
 
-pub(crate) fn parse(sql: &str) -> Result<Statement> {
-    grammar(sql)?.complete(Grammar::statement)
+#[cfg(test)]
+pub(crate) fn parse(sql: &str) -> SqlResult<Statement> {
+    let input = super::SqlInput::new(sql)?;
+    parse_range(&input, 0..sql.len())
 }
 
-pub(crate) fn parse_range(sql: &str, range: std::ops::Range<usize>) -> Result<Statement> {
-    grammar_range(sql, range)?.complete(Grammar::statement)
+pub(crate) fn parse_range(
+    input: &super::SqlInput<'_>,
+    range: std::ops::Range<usize>,
+) -> SqlResult<Statement> {
+    complete(
+        input.sql,
+        input.range(range.clone()),
+        range.end,
+        statement::statement,
+    )
 }
 
-pub(crate) fn projection_list<'a>(sql: &'a str, tokens: &[Token<'a>]) -> Result<Vec<SelectItem>> {
+pub(crate) fn projection_list<'a>(
+    sql: &'a str,
+    tokens: &[Token<'a>],
+) -> SqlResult<Vec<SelectItem>> {
     let end = tokens.last().map_or(sql.len(), |t| t.span.end);
-    from_tokens(sql, tokens.to_vec(), end).complete(|p| p.list(Grammar::item))
+    complete(sql, tokens, end, production(|p| p.list(Grammar::item)))
 }
 
 /// Prefix PIVOT/UNPIVOT/SUMMARIZE use the ordinary query grammar for their input.
@@ -51,11 +72,11 @@ pub(crate) fn query_fragment<'a>(
     before: &'static str,
     body: &[Token<'a>],
     after: &'static str,
-) -> Result<Box<Query>> {
+) -> SqlResult<Box<Query>> {
     let mut tokens = prefix.to_vec();
     let start = body.first().map_or(sql.len(), |t| t.span.start);
     let end = body.last().map_or(start, |t| t.span.end);
-    let insert = |tokens: &mut Vec<Token<'a>>, text, at| -> Result<()> {
+    let insert = |tokens: &mut Vec<Token<'a>>, text, at| -> SqlResult<()> {
         for mut token in lex(text)?.into_iter().filter(|t| t.kind != Kind::Trivia) {
             token.span = SourceSpan { start: at, end: at };
             tokens.push(token);
@@ -65,19 +86,17 @@ pub(crate) fn query_fragment<'a>(
     insert(&mut tokens, before, start)?;
     tokens.extend_from_slice(body);
     insert(&mut tokens, after, end)?;
-    from_tokens(sql, tokens, end)
-        .complete(Grammar::query)
-        .map(Box::new)
+    complete(sql, &tokens, end, production(Grammar::query)).map(Box::new)
 }
 
 pub(crate) fn column_definitions(
-    sql: &str,
+    input: &super::SqlInput<'_>,
     range: std::ops::Range<usize>,
     omitted: &[SourceSpan],
-) -> Result<Vec<ColumnDef>> {
-    let mut grammar = grammar_range(sql, range)?;
+) -> SqlResult<Vec<ColumnDef>> {
+    let mut tokens = input.range(range.clone()).to_vec();
     let mut omitted = omitted.iter().peekable();
-    grammar.tokens.retain(|token| {
+    tokens.retain(|token| {
         while omitted
             .peek()
             .is_some_and(|span| span.end <= token.span.start)
@@ -88,82 +107,40 @@ pub(crate) fn column_definitions(
             .peek()
             .is_none_or(|span| token.span.start < span.start)
     });
-    grammar.complete(|p| {
-        p.list(|p| {
-            let name = p.ident()?;
-            let data_type = p.ty()?;
-            let mut nullable = true;
-            loop {
-                if p.eat("NOT") {
-                    p.expect("NULL")?;
-                    nullable = false;
-                } else if p.eat("NULL") {
-                    nullable = true;
-                } else {
-                    break;
+    complete(
+        input.sql,
+        &tokens,
+        range.end,
+        production(|p| {
+            p.list(|p| {
+                let name = p.ident()?;
+                let data_type = p.ty()?;
+                let mut nullable = true;
+                loop {
+                    if p.eat("NOT") {
+                        p.expect("NULL")?;
+                        nullable = false;
+                    } else if p.eat("NULL") {
+                        nullable = true;
+                    } else {
+                        break;
+                    }
                 }
-            }
-            Ok(ColumnDef {
-                name,
-                data_type,
-                nullable,
+                Ok(ColumnDef {
+                    name,
+                    data_type,
+                    nullable,
+                })
             })
-        })
-    })
-}
-
-fn grammar(sql: &str) -> Result<Grammar<'_>> {
-    grammar_range(sql, 0..sql.len())
-}
-
-fn grammar_range(sql: &str, range: std::ops::Range<usize>) -> Result<Grammar<'_>> {
-    let mut tokens = lex(&sql[range.clone()]).map_err(|e| {
-        let err = (*e).clone().remap(sql, |s| s.offset(range.start));
-        e.raise(err)
-    })?;
-    tokens.retain(|t| t.kind != Kind::Trivia);
-    for token in &mut tokens {
-        token.span = token.span.offset(range.start);
-    }
-    Ok(from_tokens(sql, tokens, range.end))
-}
-
-fn from_tokens<'a>(sql: &'a str, tokens: Vec<Token<'a>>, end: usize) -> Grammar<'a> {
-    Grammar {
-        end,
-        sql,
-        source: sql.into(),
-        tokens,
-        pos: 0,
-        depth: 0,
-    }
-}
-
-struct Grammar<'a> {
-    sql: &'a str,
-    tokens: Vec<Token<'a>>,
-    source: std::sync::Arc<str>,
-    pos: usize,
-    depth: usize,
-    end: usize,
+        }),
+    )
 }
 
 impl<'a> Grammar<'a> {
-    fn complete<T>(mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let result = parse(&mut self)?;
-        while self.eat(";") {}
-        if self.peek().is_some() {
-            return Err(self.error("Expected end of statement"));
-        }
-        Ok(result)
-    }
-    fn fragment(&self, start: usize) -> Fragment {
-        Fragment {
-            source: self.source.clone(),
-            span: SourceSpan {
-                start: self.tokens[start].span.start,
-                end: self.tokens[self.pos - 1].span.end,
-            },
+    fn span_from(&self, start: usize) -> SourceSpan {
+        SourceSpan {
+            start: self.tokens[start].span.start,
+            end: self.tokens[self.pos - 1].span.end,
         }
     }
     fn peek(&self) -> Option<Token<'a>> {
@@ -193,17 +170,8 @@ impl<'a> Grammar<'a> {
             Err(self.error(&format!("Expected {text}")))
         }
     }
-    fn error(&self, msg: &str) -> exn::Exn<SqlError> {
-        let span = self.peek().map_or(
-            SourceSpan {
-                start: self.end,
-                end: self.end,
-            },
-            |t| t.span,
-        );
-        SqlError::invalid_sql(format!("SQL parse error: {msg}"))
-            .at(self.sql, span)
-            .into()
+    fn error(&self, message: &str) -> SyntaxError {
+        SyntaxError::message(*self, message.to_owned())
     }
     #[stacksafe::stacksafe]
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -256,16 +224,6 @@ impl<'a> Grammar<'a> {
     }
     fn query_start(&self) -> bool {
         self.at("SELECT") || self.at("WITH") || self.at("VALUES") || self.at("FROM")
-    }
-}
-
-fn bare_query(body: SetExpr) -> Query {
-    Query {
-        with: None,
-        body: Box::new(body),
-        order_by: None,
-        limit_clause: None,
-        fetch: false,
     }
 }
 

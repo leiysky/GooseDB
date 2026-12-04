@@ -17,7 +17,13 @@
 pub use goose_ir::SourceSpan;
 pub(crate) mod ast;
 pub(crate) mod command;
+pub(crate) mod context;
+pub(crate) mod ddl;
+pub(crate) mod exploratory;
+pub(crate) mod options;
 pub(crate) mod parser;
+pub(crate) mod sample;
+pub(crate) mod statement;
 
 use nom::branch::alt;
 use nom::bytes::complete::tag;
@@ -53,6 +59,27 @@ pub(super) struct Token<'a> {
     pub kind: Kind,
     pub text: &'a str,
     pub span: SourceSpan,
+}
+
+/// Original source and its significant tokens. Nested queries borrow a range
+/// of these tokens, so diagnostics remain relative to the submitted statement.
+pub(crate) struct SqlInput<'a> {
+    pub(crate) sql: &'a str,
+    pub(crate) tokens: Vec<Token<'a>>,
+}
+
+impl<'a> SqlInput<'a> {
+    pub(crate) fn new(sql: &'a str) -> exn::Result<Self, SqlError> {
+        let mut tokens = lex(sql)?;
+        tokens.retain(|t| t.kind != Kind::Trivia);
+        Ok(Self { sql, tokens })
+    }
+
+    pub(crate) fn range(&self, range: std::ops::Range<usize>) -> &[Token<'a>] {
+        let start = self.tokens.partition_point(|t| t.span.start < range.start);
+        let end = self.tokens.partition_point(|t| t.span.start < range.end);
+        &self.tokens[start..end]
+    }
 }
 
 impl Token<'_> {

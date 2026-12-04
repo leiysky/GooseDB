@@ -82,7 +82,7 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 - `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
 - `goose-function`: `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` only.
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
-- `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `stacksafe` only.
+- `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` only.
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
 - Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd`.
 - `goose-io`: Exclusively owns `arrow-ipc`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd` (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
@@ -102,6 +102,19 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`std::time::Instant`, `tokio::sync::*`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
 6. **Strict Resource & Failure Governance**: Account every operator, exchange, and cache under `MemoryPool`, `ScanByteBudget`, `QueryDeadline`, 3-layer WFQ (`TenantTag`), and `DiskSpillRuntime`. Distinguish pipelined `interactive` pre-publication whole-query retry (`ScanCheckpoint`) from materialized `batch` stage-fragment replay.
 7. **Clean-Sheet Repository Discipline**: Keep source, docs, tests, and commit messages self-contained—zero external engine/product names, comparative wording, `"inspired"` phrasing, or `docs/rfcs`. Keep external cross-engine harnesses outside the repository.
+
+## Review checklist
+
+Review the design before interpreting benchmark results.
+
+1. Check the public entry point, how rules compose, and where the implementation enforces each invariant.
+2. Use one implementation for each concept. For example, the binder consumes the parser's tokens and syntax tree.
+3. Encode required transitions in types so a caller cannot omit a step and silently produce a wrong result.
+4. Reject incompatible peers and formats with a stable error code before execution. Under memory pressure, spill the largest spillable consumer before returning a resource error.
+5. Separate proven bounds from estimates. With only two row counts, their product bounds an equijoin. Plan choice accounts for the uncertainty of missing statistics. EXPLAIN shows the bound, the estimate and the source of each.
+6. Name constants for their meaning and document their origin. Name modules for the layer they implement.
+7. Write verifiable facts in documentation and commit messages. Associate measurements with the revision tested.
+8. Describe the benefit of a rewrite in terms a reviewer can check, such as simpler rules, precise errors, or an invariant enforced by a type.
 
 ## Nine-Pillar Engineering Charter
 

@@ -70,7 +70,14 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "stacksafe",
         ]),
         "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
-        "goose-sql" => Some(&["goose-function", "goose-ir", "exn", "nom", "stacksafe"]),
+        "goose-sql" => Some(&[
+            "goose-function",
+            "goose-ir",
+            "exn",
+            "nom",
+            "nom-rule",
+            "stacksafe",
+        ]),
         "goose-exec" => Some(&[
             "goose-function",
             "goose-ir",

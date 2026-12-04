@@ -14,94 +14,140 @@
 
 use super::*;
 
+fn expression(i: Grammar<'_>) -> Parsed<'_, Expr> {
+    production(Grammar::expr)(i)
+}
+fn expressions(i: Grammar<'_>) -> Parsed<'_, Vec<Expr>> {
+    production(|p| p.list(Grammar::expr))(i)
+}
+fn relations(i: Grammar<'_>) -> Parsed<'_, Vec<TableWithJoins>> {
+    production(|p| p.list(Grammar::joined))(i)
+}
+fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
+    let table_alias = production(|p| p.alias(false));
+    let (rest,(alias,_,_,_,q,_))=rule!{
+        #table_alias ~ ^"AS" ~ ("NOT"? ~ "MATERIALIZED")? ~ ^"(" ~ ^#query ~ ^")" : "common table expression"
+    }.parse(i)?;
+    Ok((
+        rest,
+        Cte {
+            alias,
+            query: Box::new(q),
+        },
+    ))
+}
+
+fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
+    let tables = production(|p| p.list(|p| p.accept(cte)));
+    rule! { "WITH" ~ "RECURSIVE"? ~ ^#tables }
+        .map(|(_, recursive, cte_tables)| With {
+            recursive: recursive.is_some(),
+            cte_tables,
+        })
+        .parse(i)
+}
+
+fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
+    let options = production(Grammar::order_options);
+    let all = rule! {"ALL" ~ #options}.map(|(_, opts)| OrderByKind::All(opts));
+    let terms = production(|p| p.clause_list(Grammar::order)).map(OrderByKind::Expressions);
+    rule! {"ORDER" ~ ^"BY" ~ ^(#all | #terms)}
+        .map(|(_, _, kind)| OrderBy { kind })
+        .parse(i)
+}
+
+fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, ()> {
+    let quantity = rule! { !("ROW" | "ROWS") ~ #expression };
+    let ties = rule! {"WITH" ~ ^"TIES"}.map(|_| ());
+    let only = rule! {"ONLY"}.map(|_| ());
+    rule!{"FETCH" ~ ^("FIRST" | "NEXT") ~ #quantity? ~ "PERCENT"? ~ ^("ROWS" | "ROW") ~ ^(#ties | #only)}.map(|_|()).parse(i)
+}
+
+fn limits(mut i: Grammar<'_>) -> Parsed<'_, Option<LimitClause>> {
+    let mut limit = None;
+    let mut offset = None;
+    let mut saw_limit = false;
+    loop {
+        if !saw_limit && i.at("LIMIT") {
+            let all = rule! {"ALL"}.map(|_| None);
+            let n = expression.map(Some);
+            let (rest, (_, value)) = rule! {"LIMIT" ~ ^(#all | #n)}.parse(i)?;
+            limit = value;
+            i = rest;
+            saw_limit = true;
+            if limit.is_some() && offset.is_none() && i.at(",") {
+                let (rest, (_, count)) = rule! {"," ~ ^#expression}.parse(i)?;
+                offset = limit.replace(count);
+                i = rest;
+            }
+        } else if offset.is_none() && i.at("OFFSET") {
+            let (rest, (_, value, _)) =
+                rule! {"OFFSET" ~ ^#expression ~ ("ROWS" | "ROW")?}.parse(i)?;
+            offset = Some(value);
+            i = rest;
+        } else {
+            break;
+        }
+    }
+    Ok((
+        i,
+        (limit.is_some() || offset.is_some()).then_some(LimitClause { limit, offset }),
+    ))
+}
+
+pub(super) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
+    production(|p| {
+        p.nested(|p| {
+            let body = production(|p| p.set_expr(0));
+            p.accept(
+                rule! { #with_clause? ~ #body ~ #ordering? ~ #limits ~ #fetch_clause? : "query" },
+            )
+        })
+    })
+    .map(|(with, body, order_by, limit_clause, fetch)| Query {
+        with,
+        body: Box::new(body),
+        order_by,
+        limit_clause,
+        fetch: fetch.is_some(),
+    })
+    .parse(i)
+}
+
+fn distinct(i: Grammar<'_>) -> Parsed<'_, Distinct> {
+    let on = rule! {"ON" ~ ^"(" ~ ^#expressions ~ ^")"}.map(|(_, _, v, _)| v);
+    let unique = rule! {"DISTINCT" ~ #on?}.map(|(_, v)| v.map_or(Distinct::Rows, Distinct::On));
+    let all = rule! {"ALL"}.map(|_| Distinct::All);
+    rule! { #unique | #all }.parse(i)
+}
+
+fn group_by(i: Grammar<'_>) -> Parsed<'_, GroupByExpr> {
+    let all = rule! {"ALL"}.map(|_| GroupByExpr::All);
+    let keys = production(|p| p.clause_list(Grammar::group_key)).map(GroupByExpr::Expressions);
+    rule! {"GROUP" ~ ^"BY" ~ ^(#all | #keys)}
+        .map(|(_, _, v)| v)
+        .parse(i)
+}
+
+fn window_clause(i: Grammar<'_>) -> Parsed<'_, Vec<NamedWindowDefinition>> {
+    let defs = production(|p| {
+        p.list(|p| {
+            let ident = production(Grammar::ident);
+            let window = production(Grammar::window);
+            p.accept(rule! {#ident ~ ^"AS" ~ ^#window})
+                .map(|(name, _, spec)| NamedWindowDefinition(name, spec))
+        })
+    });
+    rule! {"WINDOW" ~ ^#defs}.map(|(_, defs)| defs).parse(i)
+}
+
+fn qualify(i: Grammar<'_>) -> Parsed<'_, Expr> {
+    rule! {"QUALIFY" ~ ^#expression}.map(|(_, e)| e).parse(i)
+}
+
 impl Grammar<'_> {
     pub(super) fn query(&mut self) -> Result<Query> {
-        self.nested(|p| {
-            let with = if p.eat("WITH") {
-                let recursive = p.eat("RECURSIVE");
-                let cte_tables = p.list(|p| {
-                    let alias = p.alias(false)?;
-                    p.expect("AS")?;
-                    if p.eat("NOT") {
-                        p.expect("MATERIALIZED")?;
-                    } else {
-                        p.eat("MATERIALIZED");
-                    }
-                    p.expect("(")?;
-                    let query = Box::new(p.query()?);
-                    p.expect(")")?;
-                    Ok(Cte { alias, query })
-                })?;
-                Some(With {
-                    recursive,
-                    cte_tables,
-                })
-            } else {
-                None
-            };
-            let body = p.set_expr(0)?;
-            let mut query = bare_query(body);
-            query.with = with;
-            if p.eat("ORDER") {
-                p.expect("BY")?;
-                query.order_by = Some(OrderBy {
-                    kind: if p.eat("ALL") {
-                        OrderByKind::All(p.order_options()?)
-                    } else {
-                        OrderByKind::Expressions(p.clause_list(Self::order)?)
-                    },
-                })
-            }
-            let mut limit = None;
-            let mut offset = None;
-            let mut saw_limit = false;
-            loop {
-                if !saw_limit && p.eat("LIMIT") {
-                    saw_limit = true;
-                    if !p.eat("ALL") {
-                        let first = p.expr()?;
-                        if offset.is_none() && p.eat(",") {
-                            offset = Some(first);
-                            limit = Some(p.expr()?);
-                        } else {
-                            limit = Some(first);
-                        }
-                    }
-                } else if offset.is_none() && p.eat("OFFSET") {
-                    offset = Some(p.expr()?);
-                    if !p.eat("ROWS") {
-                        p.eat("ROW");
-                    }
-                } else {
-                    break;
-                }
-            }
-            if limit.is_some() || offset.is_some() {
-                query.limit_clause = Some(LimitClause { limit, offset })
-            }
-            if p.eat("FETCH") {
-                if !p.eat("FIRST") {
-                    p.expect("NEXT")?;
-                }
-                if p.at("ROW") || p.at("ROWS") {
-                    None
-                } else {
-                    Some(p.expr()?)
-                };
-                p.eat("PERCENT");
-                if !p.eat("ROWS") {
-                    p.expect("ROW")?;
-                }
-                let with_ties = p.eat("WITH");
-                if with_ties {
-                    p.expect("TIES")?;
-                } else {
-                    p.expect("ONLY")?;
-                }
-                query.fetch = true;
-            }
-            Ok(query)
-        })
+        self.accept(query)
     }
     fn set_expr(&mut self, min: u8) -> Result<SetExpr> {
         let mut left = if self.eat("SELECT") {
@@ -167,72 +213,33 @@ impl Grammar<'_> {
     }
     fn select(&mut self, first_from: Option<Vec<TableWithJoins>>) -> Result<Select> {
         let implicit_star = first_from.is_some() && !self.eat("SELECT");
-        let distinct = if self.eat("DISTINCT") {
-            Some(if self.eat("ON") {
-                self.expect("(")?;
-                let items = self.list(Self::expr)?;
-                self.expect(")")?;
-                Distinct::On(items)
-            } else {
-                Distinct::Rows
-            })
-        } else if self.eat("ALL") {
-            Some(Distinct::All)
-        } else {
-            None
-        };
+        let distinct = self.accept(rule! { #distinct? })?;
         let projection = if implicit_star {
             vec![]
         } else {
             self.clause_list(Self::item)?
         };
-        let from = if let Some(from) = first_from {
-            from
-        } else if self.eat("FROM") {
-            self.list(Self::joined)?
-        } else {
-            vec![]
+        let from = match first_from {
+            Some(from) => from,
+            None => self
+                .accept(rule! { ("FROM" ~ ^#relations)? })?
+                .map(|(_, tables)| tables)
+                .unwrap_or_default(),
         };
-        let selection = if self.eat("WHERE") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
-        let group_by = if self.eat("GROUP") {
-            self.expect("BY")?;
-            if self.eat("ALL") {
-                GroupByExpr::All
-            } else {
-                GroupByExpr::Expressions(self.clause_list(Self::group_key)?)
-            }
-        } else {
-            GroupByExpr::Expressions(vec![])
-        };
-        let having = if self.eat("HAVING") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
-        let mut named_window = Vec::new();
-        let mut qualify = None;
-        loop {
-            if named_window.is_empty() && self.eat("WINDOW") {
-                named_window = self.list(|p| {
-                    let name = p.ident()?;
-                    p.expect("AS")?;
-                    Ok(NamedWindowDefinition(name, p.window()?))
-                })?;
-            } else if qualify.is_none() && self.eat("QUALIFY") {
-                qualify = Some(self.expr()?);
-            } else {
-                break;
-            }
-        }
+        let filter = rule! { "WHERE" ~ ^#expression }.map(|(_, e)| e);
+        let having = rule! { "HAVING" ~ ^#expression }.map(|(_, e)| e);
+        let (selection, groups, having) =
+            self.accept(rule! { #filter? ~ #group_by? ~ #having? })?;
+        let qualify_first =
+            rule! { #qualify ~ #window_clause? }.map(|(q, w)| (w.unwrap_or_default(), Some(q)));
+        let window_first =
+            rule! { #window_clause? ~ #qualify? }.map(|(w, q)| (w.unwrap_or_default(), q));
+        let (named_window, qualify) = self.accept(rule! { #qualify_first | #window_first })?;
         Ok(Select {
             projection,
             from,
             selection,
-            group_by,
+            group_by: groups.unwrap_or_else(|| GroupByExpr::Expressions(vec![])),
             having,
             distinct,
             qualify,
@@ -243,19 +250,12 @@ impl Grammar<'_> {
         if self.eat("*") {
             return Ok(SelectItem::Wildcard(self.wildcard_options()?));
         }
-        let start = self.pos;
-        if self
-            .peek()
-            .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
-        {
-            let names = self.name()?;
-            if self.eat(".") && self.eat("*") {
-                return Ok(SelectItem::QualifiedWildcard(
-                    names.into(),
-                    self.wildcard_options()?,
-                ));
-            }
-            self.pos = start;
+        let name = production(Grammar::name);
+        if let Some((names, _, _)) = self.accept(rule! { (#name ~ "." ~ "*")? })? {
+            return Ok(SelectItem::QualifiedWildcard(
+                names.into(),
+                self.wildcard_options()?,
+            ));
         }
         let expr = self.expr()?;
         let quoted = |t: Token<'_>| t.kind == Kind::String && t.text.starts_with('\'');
@@ -639,7 +639,7 @@ impl Grammar<'_> {
                 self.expect("(")?;
                 let aggregate_functions = self.list(Self::aliased_expr)?;
                 self.expect("FOR")?;
-                let value_column = vec![self.prec(6)?];
+                let value_column = vec![self.subexpr(Precedence::Comparison)?];
                 self.expect("IN")?;
                 self.expect("(")?;
                 let value_source = if self.eat("ANY") {

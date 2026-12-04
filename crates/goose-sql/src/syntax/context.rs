@@ -19,7 +19,6 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
-use crate::syntax::lex;
 use crate::syntax::Kind;
 use crate::syntax::Token;
 use crate::SqlError;
@@ -95,20 +94,15 @@ impl ContextStatement {
 }
 
 pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, SqlError> {
-    if ![
-        "CREATE", "DROP", "SHOW", "ATTACH", "DETACH", "USE", "OPTIMIZE", "SET",
-    ]
-    .iter()
-    .any(|word| super::first_word(sql).eq_ignore_ascii_case(word))
-    {
-        return Ok(None);
-    }
-    let sig: Vec<_> = lex(sql)?
-        .into_iter()
-        .filter(|t| t.kind != Kind::Trivia)
-        .collect();
+    context_tokens(&crate::syntax::SqlInput::new(sql)?)
+}
+
+pub(super) fn context_tokens(
+    input: &crate::syntax::SqlInput<'_>,
+) -> exn::Result<Option<ContextStatement>, SqlError> {
+    let sql = input.sql;
     let mut cursor = Cursor {
-        tokens: &sig,
+        tokens: &input.tokens,
         pos: 0,
     };
     parse_context(&mut cursor).map_err(|err| {

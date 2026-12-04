@@ -1458,6 +1458,7 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "nom",
+ "nom-rule",
  "stacksafe",
 ]
 
@@ -2292,6 +2293,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nom-rule"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f4f6a5f33b5ab54ddcd49260fb758c56335ec1c9e957cd686a9df664fdec9eb"
+dependencies = [
+ "nom",
+ "pratt",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2818,6 +2832,12 @@ checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
 ]
+
+[[package]]
+name = "pratt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17e0a4425d076f0718b820673a38fbf3747080c61017eeb0dd79bc7e472b8bb8"
 
 [[package]]
 name = "prettyplease"

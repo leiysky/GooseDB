@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod context;
+use crate::syntax::context;
 mod etl;
 mod etl_options;
 mod exploratory;
@@ -36,14 +36,13 @@ pub use context::OptimizeKind;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
-use guardrails::parse_one_statement;
 pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
-pub use sample::SampleLoadSpec;
 use scope::BindScope;
 
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
+pub use crate::syntax::sample::SampleLoadSpec;
 
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
@@ -240,15 +239,15 @@ impl<'a> SqlBinder<'a> {
 
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
-        match parse_goose_sql(sql)? {
-            ParsedSql::Sample(call) => self.bind_sample_call(call),
-            ParsedSql::Direct(stmt) => Ok(*stmt),
-            ParsedSql::Exploratory((stmt, explain, tail)) => {
-                self.bind_exploratory(stmt, explain, tail)
-            }
-            ParsedSql::Etl(etl) => self.bind_custom_etl(etl),
-            ParsedSql::Create(create) => self.bind_create_table(*create),
-        }
+        self.bind_statement_inner(crate::syntax::statement::parse(sql)?)
+            .map_err(|err| {
+                if err.span.is_none() {
+                    return err;
+                }
+                let mut located = (*err).clone();
+                located.locate(sql);
+                err.raise(located)
+            })
     }
 
     fn resolve_table_reference(
@@ -273,20 +272,32 @@ impl<'a> SqlBinder<'a> {
         }
     }
 
-    fn bind_statement_inner(&mut self, stmt: &Statement) -> exn::Result<SqlStatement, SqlError> {
+    fn bind_statement_inner(&mut self, stmt: Statement) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
-            Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(q)?)),
+            Statement::Sample(call) => self.bind_sample_call(call),
+            Statement::Context(ctx) => Ok(SqlStatement::Context(ctx)),
+            Statement::DescribeLocation(table_name) => {
+                Ok(SqlStatement::DescribeTable { table_name })
+            }
+            Statement::Exploratory(parsed) => {
+                let (stmt, explain, tail) = *parsed;
+                self.bind_exploratory(stmt, explain, tail)
+            }
+            Statement::Copy(copy) => self.bind_copy(*copy),
+            Statement::CopyFrom(copy) => self.bind_copy_from(*copy),
+            Statement::Create(create) => self.bind_create_table(*create),
+            Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(&q)?)),
             Statement::Insert {
                 table,
                 columns,
                 source,
                 overwrite,
             } => Ok(SqlStatement::Query(
-                self.bind_insert(table, columns, source, *overwrite)?,
+                self.bind_insert(&table, &columns, &source, overwrite)?,
             )),
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {
-                let name = self.resolve_table_reference(table_name)?;
+                let name = self.resolve_table_reference(&table_name)?;
                 if name.is_empty() {
                     exn::bail!(SqlError::invalid_sql("DESCRIBE requires a table name"));
                 }
@@ -297,7 +308,7 @@ impl<'a> SqlBinder<'a> {
                 temporary,
                 if_exists,
                 purge,
-            } => self.bind_drop_table(*if_exists, names, *purge, *temporary),
+            } => self.bind_drop_table(if_exists, &names, purge, temporary),
             Statement::Explain {
                 analyze,
                 verbose,
@@ -306,13 +317,13 @@ impl<'a> SqlBinder<'a> {
             } => {
                 let prior = self.explain_only;
                 self.explain_only |= !analyze;
-                let inner = self.bind_statement_inner(statement);
+                let inner = self.bind_statement_inner(*statement);
                 self.explain_only = prior;
                 match inner? {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
                         plan,
-                        verbose: *verbose,
-                        analyze: *analyze,
+                        verbose,
+                        analyze,
                     }),
                     SqlStatement::Explain { .. } => Err(exn::Exn::new(SqlError::invalid_sql(
                         "Nested EXPLAIN is not supported",
@@ -322,17 +333,9 @@ impl<'a> SqlBinder<'a> {
                     ))),
                 }
             }
-            Statement::Unsupported(message) => Err(SqlError::invalid_sql(*message).into()),
+            Statement::Unsupported(message) => Err(SqlError::invalid_sql(message).into()),
         }
     }
-}
-
-enum ParsedSql {
-    Sample(sample::SampleCall),
-    Direct(Box<SqlStatement>),
-    Exploratory(exploratory::ParsedExploratory),
-    Etl(etl::CustomEtl),
-    Create(Box<etl::ParsedCreate>),
 }
 
 fn first_word(sql: &str) -> &str {
@@ -342,96 +345,29 @@ fn first_word(sql: &str) -> &str {
         .unwrap_or_default()
 }
 
-fn parse_goose_sql(sql: &str) -> exn::Result<ParsedSql, SqlError> {
-    let word = first_word(sql);
-    if word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("VALUES") {
-        return parse_one_statement(sql)
-            .map(|stmt| ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt))));
-    }
-    if let Some(call) = sample::parse_call_sql(sql)? {
-        return Ok(ParsedSql::Sample(call));
-    }
-    if let Some(ctx) = parse_context_sql(sql)? {
-        return Ok(ParsedSql::Direct(Box::new(SqlStatement::Context(
-            Box::new(ctx),
-        ))));
-    }
-    if let Some(table_name) = parse_describe_location_sql(sql)? {
-        return Ok(ParsedSql::Direct(Box::new(SqlStatement::DescribeTable {
-            table_name,
-        })));
-    }
-    if let Some(stmt) = exploratory::parse_exploratory(sql)? {
-        return Ok(ParsedSql::Exploratory(stmt));
-    }
-    if let Some(etl) = SqlBinder::parse_custom_etl_sql(sql)? {
-        return Ok(ParsedSql::Etl(etl));
-    }
-    if let Some(create) = SqlBinder::parse_create_table(sql)? {
-        return Ok(ParsedSql::Create(Box::new(create)));
-    }
-    parse_one_statement(sql).map(|stmt| ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt))))
-}
-
 /// Checks one statement's grammar without looking up tables or binding parameters.
 pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     if crate::strip_leading_sql_comments(sql).trim().is_empty() {
         return Ok(());
     }
-    parse_goose_sql(sql).map(drop)
+    if let Statement::Create(create) = crate::syntax::statement::parse(sql)? {
+        create.declared_schema().map_err(|e| {
+            let mut diagnostic = (*e).clone();
+            diagnostic.locate(sql);
+            e.raise(diagnostic)
+        })?;
+    }
+    Ok(())
 }
 
 /// Returns whether execution would mutate session-local temporary tables.
 pub fn mutates_temp_tables(sql: &str) -> bool {
-    match parse_goose_sql(sql) {
-        Ok(ParsedSql::Sample(sample::SampleCall::Load(spec))) => {
+    match crate::syntax::statement::parse(sql) {
+        Ok(Statement::Sample(crate::syntax::sample::SampleCall::Load(spec))) => {
             spec.temporary || spec.format == Some(SinkFormat::Memory)
         }
-        Ok(ParsedSql::Create(create)) => create.temporary && create.explain.is_none(),
-        Ok(ParsedSql::Etl(etl::CustomEtl::Statement(stmt))) => match stmt.as_ref() {
-            Statement::Drop { temporary, .. } => *temporary,
-            _ => false,
-        },
+        Ok(Statement::Create(create)) => create.temporary && create.explain.is_none(),
+        Ok(Statement::Drop { temporary, .. }) => temporary,
         _ => false,
     }
-}
-
-/// Keeps a quoted, single-component filename distinct from a catalog identifier.
-fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
-    let name = name.trim();
-    if name.is_empty() {
-        exn::bail!(SqlError::invalid_sql(
-            "Expected a non-empty quoted path or URI"
-        ));
-    }
-    if name == "-" || name.contains('/') || std::path::Path::new(name).is_absolute() {
-        Ok(name.to_owned())
-    } else {
-        Ok(format!("./{name}"))
-    }
-}
-
-/// Parses zero-catalog `DESCRIBE '<path_or_uri>'` (and `DESC [TABLE] '<path_or_uri>'`) where the
-/// target is a single-quoted string literal rather than a catalog identifier.
-pub(super) fn parse_describe_location_sql(sql: &str) -> exn::Result<Option<String>, SqlError> {
-    use crate::syntax::lex;
-    use crate::syntax::Kind;
-    let mut sig = lex(sql)?;
-    sig.retain(|t| t.kind != Kind::Trivia);
-    while sig.last().is_some_and(|t| t.text == ";") {
-        sig.pop();
-    }
-    if !sig
-        .first()
-        .is_some_and(|t| t.word("DESCRIBE") || t.word("DESC"))
-    {
-        return Ok(None);
-    }
-    let target = 1 + usize::from(sig.get(1).is_some_and(|t| t.word("TABLE")));
-    if let [location] = &sig[target..] {
-        if location.kind == Kind::String && location.text.starts_with('\'') {
-            return quoted_location(&location.value()).map(Some);
-        }
-    }
-    Ok(None)
 }

@@ -18,20 +18,6 @@ use super::OrderByExpr;
 use super::Query;
 use crate::SourceSpan;
 
-/// Token offsets reference the immutable SQL owned by this parse.
-/// A source range and the input it refers to, retained until expression binding finishes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Fragment {
-    pub source: std::sync::Arc<str>,
-    pub span: SourceSpan,
-}
-
-impl std::fmt::Display for Fragment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.source[self.span.start..self.span.end])
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Ident {
     pub value: String,
@@ -287,7 +273,7 @@ pub enum Subscript {
 #[derive(Debug)]
 pub struct Expr {
     pub kind: ExprKind,
-    pub location: Option<Fragment>,
+    pub span: Option<SourceSpan>,
 }
 
 impl Clone for Expr {
@@ -295,7 +281,7 @@ impl Clone for Expr {
     fn clone(&self) -> Self {
         Self {
             kind: self.kind.clone(),
-            location: self.location.clone(),
+            span: self.span,
         }
     }
 }
@@ -320,10 +306,7 @@ impl PartialEq for Expr {
 
 impl From<ExprKind> for Expr {
     fn from(kind: ExprKind) -> Self {
-        Self {
-            kind,
-            location: None,
-        }
+        Self { kind, span: None }
     }
 }
 

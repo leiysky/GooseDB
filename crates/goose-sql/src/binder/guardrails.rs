@@ -16,53 +16,40 @@ use crate::error::SqlError;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::Statement;
-pub(super) use crate::syntax::parser::parse as parse_one_statement;
-
 pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
-    if let Some(call) = super::sample::parse_call_sql(sql)
-        .map_err(|error| SqlError::invalid_sql(format!("Read-only guardrail: {error}")))?
-    {
-        return match call {
-            super::sample::SampleCall::Query(_) => Ok(()),
-            super::sample::SampleCall::Load(_) => {
-                Err(SqlError::invalid_sql("Read-only guardrail: sample loads write tables").into())
-            }
-        };
-    }
-    if let Some(statement) = super::parse_context_sql(sql)? {
-        if statement.allowed_read_only() {
-            return Ok(());
-        }
-        exn::bail!(SqlError::invalid_sql(
+    use crate::syntax::sample::SampleCall;
+    let statement = crate::syntax::statement::parse(sql).map_err(|err| {
+        let mut diagnostic = (*err).clone();
+        diagnostic.message = format!("Read-only guardrail: {}", diagnostic.message);
+        err.raise(diagnostic)
+    })?;
+    let allowed = match statement {
+        Statement::ShowTables
+        | Statement::Describe(_)
+        | Statement::DescribeLocation(_)
+        | Statement::Sample(SampleCall::Query(_)) => true,
+        Statement::Sample(SampleCall::Load(_)) => exn::bail!(SqlError::invalid_sql(
+            "Read-only guardrail: sample loads write tables"
+        )),
+        Statement::Context(c) if !c.allowed_read_only() => exn::bail!(SqlError::invalid_sql(
             "Read-only guardrail: session operation cannot be applied"
-        ));
-    }
-    if super::parse_describe_location_sql(sql)?.is_some() {
-        return Ok(());
-    }
-    if let Some((statement, _, tail)) = super::exploratory::parse_exploratory(sql)? {
-        if is_read_only_query(statement.input()) && tail.as_deref().is_none_or(is_read_only_query) {
-            return Ok(());
+        )),
+        Statement::Context(_) => true,
+        Statement::Exploratory(p) => {
+            is_read_only_query(p.0.input()) && p.2.as_deref().is_none_or(is_read_only_query)
         }
+        Statement::Query(q) => is_read_only_query(&q),
+        Statement::Explain { statement, .. } => {
+            matches!(*statement,Statement::Query(q) if is_read_only_query(&q))
+        }
+        _ => false,
+    };
+    if !allowed {
         exn::bail!(SqlError::invalid_sql(
             "Read-only guardrail: expected a query without writes or locks"
         ));
     }
-    let statement = parse_one_statement(sql)
-        .map_err(|e| SqlError::invalid_sql(format!("Read-only guardrail: {e}")))?;
-    match &statement {
-        Statement::ShowTables | Statement::Describe(_) => Ok(()),
-        Statement::Query(query) if is_read_only_query(query) => Ok(()),
-        Statement::Explain { statement, .. } => match statement.as_ref() {
-            Statement::Query(query) if is_read_only_query(query) => Ok(()),
-            _ => Err(exn::Exn::new(SqlError::invalid_sql(
-                "Read-only guardrail: expected a query without writes or locks",
-            ))),
-        },
-        _ => Err(exn::Exn::new(SqlError::invalid_sql(
-            "Read-only guardrail: expected a query without writes or locks",
-        ))),
-    }
+    Ok(())
 }
 
 #[stacksafe::stacksafe]

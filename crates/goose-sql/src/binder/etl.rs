@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod syntax;
-
 use goose_ir::cast;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,10 +25,9 @@ use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use syntax::CopySource;
 use syntax::CreateSource;
-pub(super) use syntax::CustomEtl;
 use syntax::ParsedCopy;
 use syntax::ParsedCopyFrom;
-pub(super) use syntax::ParsedCreate;
+use syntax::ParsedCreate;
 
 use super::declared_name;
 use super::etl_options::infer_copy_format_from_target;
@@ -48,6 +45,7 @@ use super::SqlStatement;
 use crate::error::SqlError;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::ObjectName;
+use crate::syntax::ddl as syntax;
 
 impl SqlBinder<'_> {
     pub(super) fn bind_drop_table(
@@ -291,20 +289,13 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn bind_custom_etl(
-        &mut self,
-        etl: CustomEtl,
-    ) -> exn::Result<SqlStatement, SqlError> {
+    pub(super) fn bind_copy(&mut self, copy: ParsedCopy) -> exn::Result<SqlStatement, SqlError> {
         let ParsedCopy {
             source,
             target_path,
             mut options,
             explain,
-        } = match etl {
-            CustomEtl::Statement(statement) => return self.bind_statement_inner(&statement),
-            CustomEtl::Copy(copy) => *copy,
-            CustomEtl::CopyFrom(copy) => return self.bind_copy_from(*copy),
-        };
+        } = copy;
         self.validate_registered_format(&options.format)?;
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
@@ -342,7 +333,10 @@ impl SqlBinder<'_> {
         })
     }
 
-    fn bind_copy_from(&self, copy: ParsedCopyFrom) -> exn::Result<SqlStatement, SqlError> {
+    pub(super) fn bind_copy_from(
+        &self,
+        copy: ParsedCopyFrom,
+    ) -> exn::Result<SqlStatement, SqlError> {
         self.validate_registered_format(&copy.format)?;
         let table_name = self.resolve_table_reference_parts(copy.name, copy.folded)?;
         let target = self.resolve_insert_target(&table_name)?;
@@ -368,10 +362,12 @@ impl SqlBinder<'_> {
         &mut self,
         create: ParsedCreate,
     ) -> exn::Result<SqlStatement, SqlError> {
+        let declared = create.declared_schema()?;
         let ParsedCreate {
             temporary,
             table_name,
             source,
+            partition_columns: _,
             mut options,
             or_replace,
             if_not_exists,
@@ -396,8 +392,8 @@ impl SqlBinder<'_> {
                 "Table '{table_name}' already exists"
             )));
         }
-        let (query, declared) = match source {
-            CreateSource::Columns(schema) if temporary => {
+        let (query, declared) = match (source, declared) {
+            (CreateSource::Columns(_), Some(schema)) if temporary => {
                 return Ok(SqlStatement::CreateTable {
                     location: format!("memory://{table_name}"),
                     name: table_name,
@@ -411,7 +407,7 @@ impl SqlBinder<'_> {
                     if_not_exists,
                 });
             }
-            CreateSource::Columns(schema) => {
+            (CreateSource::Columns(_), Some(schema)) => {
                 return self.bind_empty_create_table(
                     table_name,
                     schema,
@@ -420,7 +416,8 @@ impl SqlBinder<'_> {
                     options,
                 );
             }
-            CreateSource::Query(query, declared) => (query, declared),
+            (CreateSource::Query(query, _), declared) => (query, declared),
+            (CreateSource::Columns(_), None) => unreachable!("empty CREATE has column definitions"),
         };
         self.validate_registered_format(&options.format)?;
         if if_not_exists && already_exists {
@@ -590,16 +587,32 @@ fn align_insert_source(
     })
 }
 
-pub(super) fn bind_column_defs(
-    sql: &str,
-    columns: &[ColumnDef],
-) -> exn::Result<Vec<Field>, SqlError> {
+impl ParsedCreate {
+    pub(super) fn declared_schema(&self) -> exn::Result<Option<Schema>, SqlError> {
+        let columns = match &self.source {
+            CreateSource::Columns(c) => Some(c.as_slice()),
+            CreateSource::Query(_, c) => c.as_deref(),
+        };
+        let mut declared = columns.map(bind_column_defs).transpose()?.map(Schema::new);
+        let fields = bind_column_defs(&self.partition_columns)?;
+        if let Some(schema) = declared.as_mut() {
+            for (column, field) in self.partition_columns.iter().zip(fields) {
+                if super::etl_options::resolve_partition_col((&column.name).into(), &schema.fields)?
+                    .is_none()
+                {
+                    schema.fields.push(field);
+                }
+            }
+        }
+        Ok(declared)
+    }
+}
+
+fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>, SqlError> {
     let mut fields = Vec::with_capacity(columns.len());
     for col in columns {
-        let field = bind_single_column_def(col).map_err(|e| {
-            let err = (*e).clone().at(sql, col.data_type.span);
-            e.raise(err)
-        })?;
+        let field =
+            bind_single_column_def(col).map_err(|e| SqlError::at_span(e, col.data_type.span))?;
         if fields.iter().any(|other: &Field| other.name == field.name) {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Duplicate column name '{}' in CREATE TABLE",

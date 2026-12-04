@@ -20,6 +20,13 @@ pub(crate) use query::*;
 #[derive(Debug)]
 pub(crate) enum Statement {
     Query(Box<Query>),
+    Sample(super::sample::SampleCall),
+    Context(Box<super::context::ContextStatement>),
+    DescribeLocation(String),
+    Exploratory(Box<super::exploratory::ParsedExploratory>),
+    Copy(Box<super::ddl::ParsedCopy>),
+    CopyFrom(Box<super::ddl::ParsedCopyFrom>),
+    Create(Box<super::ddl::ParsedCreate>),
     Explain {
         statement: Box<Statement>,
         analyze: bool,
