@@ -476,7 +476,8 @@ impl IcebergTableSource {
                 };
                 // Reuse the metadata that discovery just parsed instead of
                 // reading the same object a second time.
-                let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
+                let store =
+                    crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
                 return Self::open_loaded_metadata(
                     name,
                     &meta_uri,
