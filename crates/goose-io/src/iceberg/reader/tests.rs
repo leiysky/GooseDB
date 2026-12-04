@@ -97,6 +97,24 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     let outcome = writer.finish().unwrap();
     commit_sink(&sink_cfg, &schema, vec![outcome]).unwrap();
 
+    // A scan grant covering the data directory alone does not authorize its manifests.
+    let data_only = crate::LocationPolicy::confined(vec![dir.join("data").canonicalize().unwrap()]);
+    let restricted = IcebergTableSource::open("parted", &dir, None)
+        .unwrap()
+        .with_storage_credentials(
+            crate::credentials::StorageCredentials::default().with_location_policy(data_only),
+        );
+    let denied = restricted
+        .plan_morsels(None, &[], 1024)
+        .err()
+        .expect("manifest outside the allowed root");
+    assert_eq!(denied.code, goose_ir::ErrorCode::AccessDenied);
+    assert!(
+        denied.to_string().contains("outside the configured roots"),
+        "{denied}"
+    );
+    assert_eq!(restricted.loaded_manifest_count(), 0);
+
     let src = IcebergTableSource::open("parted", &dir, None).unwrap();
     // Opening the table reads only the manifest list — zero manifests and zero deletes loaded.
     assert_eq!(src.loaded_manifest_count(), 0);
