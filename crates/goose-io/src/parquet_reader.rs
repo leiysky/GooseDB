@@ -1040,12 +1040,11 @@ impl ParquetTableSource {
 
     fn column_ndv(&self, col: usize) -> Option<u64> {
         let integer = |v: &ScalarValue| match v {
-            ScalarValue::Date32(n) | ScalarValue::Int32(n) => Some(i64::from(*n)),
-            ScalarValue::Int64(n) => Some(*n),
-            _ => None,
+            ScalarValue::Date32(n) => Some(i128::from(*n)),
+            _ => v.as_integer(),
         };
-        let mut lo = i64::MAX;
-        let mut hi = i64::MIN;
+        let mut lo = i128::MAX;
+        let mut hi = i128::MIN;
         let mut all_ranges = true;
         let mut single_value = None;
         let mut same_value = true;
@@ -1108,13 +1107,9 @@ impl ParquetTableSource {
                     .map(|(sum, n)| sum.saturating_add(n));
             }
         }
-        let span = all_ranges.then(|| {
-            if lo <= hi {
-                hi.abs_diff(lo).saturating_add(1)
-            } else {
-                0
-            }
-        });
+        let span = all_ranges
+            .then(|| crate::stats::integer_domain_span(lo, hi))
+            .flatten();
         let estimate = if same_value {
             u64::from(single_value.is_some())
         } else {

@@ -728,6 +728,7 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
         Field::new("constant", DataType::Utf8, true),
         Field::new("missing", DataType::Utf8, true),
         Field::new("bounded", DataType::Int32, true),
+        Field::new("sparse", DataType::UInt64, false),
         Field::new("floats", DataType::Float64, false),
         Field::new("code", DataType::Utf8, true),
     ]));
@@ -738,6 +739,7 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
             Arc::new(StringArray::from(vec![Some("R"), None, Some("R")])),
             Arc::new(StringArray::from(vec![None::<&str>; 3])),
             Arc::new(Int32Array::from(vec![Some(40), None, Some(42)])),
+            Arc::new(arrow_array::UInt64Array::from(vec![0, 0, u64::MAX])),
             Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0])),
             Arc::new(StringArray::from(vec![
                 Some("zone-A"),
@@ -756,6 +758,7 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     assert_eq!(table.estimated_distinct_count("constant"), Some(2));
     assert_eq!(table.estimated_distinct_count("missing"), Some(1));
     assert_eq!(table.estimated_distinct_count("bounded"), Some(4));
+    assert_eq!(table.estimated_distinct_count("sparse"), Some(6));
     assert_eq!(table.estimated_distinct_count("floats"), None);
     assert_eq!(table.estimated_distinct_count("code"), Some(4));
     let text = |value: &str| ScalarValue::Utf8(value.into());

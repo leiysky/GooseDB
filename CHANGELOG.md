@@ -19,6 +19,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reuse idle threads between local result streams. Concurrent streams keep independent producers, so one slow reader can hold its batch without delaying another reader.
 
 - Scan moderately sized Iceberg row groups in one task when enough groups survive pruning to keep all scan drivers busy.
+- Use live Iceberg manifest row counts to admit safe group-key filter pushdown. Expose complete integer-domain bounds in both Iceberg and Parquet, including ranges as wide as the row count.
+
 - Use Iceberg snapshot Theta statistics and small unpartitioned manifest bounds when planning queries. Verbose plans show when optional statistics could not be used.
 
 - Rename the Python distribution and import to `pygoose` (`goose` is taken on PyPI); the CLI, the C ABI and the crate names stay `goose`. `python/pyproject.toml` now tracks the Cargo workspace version, and the release workflow refuses a tag that disagrees with either manifest.

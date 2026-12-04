@@ -73,6 +73,15 @@ impl ColumnStats {
     }
 }
 
+/// Inclusive width of two physical integer endpoints. A full-width domain may span
+/// 2^64 values; the observed row count still fits in u64.
+pub(crate) fn integer_domain_span(lo: i128, hi: i128) -> Option<u64> {
+    let width = hi.checked_sub(lo)?.checked_add(1)?;
+    u64::try_from(width.min(i128::from(u64::MAX)))
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 /// Combines complete per-unit bounds for planning. An all-NULL unit contributes to
 /// null counts but cannot widen the value range. Any missing non-null bounds keep
 /// the range unknown, so a partial cache can never look like a whole-table statistic.
@@ -109,13 +118,10 @@ pub(crate) fn planning_stats(
     };
     let distinct_count = match min_value.as_ref().zip(max_value.as_ref()) {
         Some((lo, hi)) if lo == hi && !lo.data_type().is_float() => Some(1),
-        Some((lo, hi)) => lo.as_integer().zip(hi.as_integer()).and_then(|(a, b)| {
-            // Retain a finite domain up to the row count as an upper bound, even with duplicate
-            // keys.
-            u64::try_from(b.checked_sub(a)?.checked_add(1)?)
-                .ok()
-                .filter(|span| *span <= rows)
-        }),
+        Some((lo, hi)) => lo
+            .as_integer()
+            .zip(hi.as_integer())
+            .and_then(|(a, b)| integer_domain_span(a, b)),
         None if nulls == Some(rows) => Some(0),
         _ => None,
     }
