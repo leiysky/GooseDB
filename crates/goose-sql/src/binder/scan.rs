@@ -33,7 +33,6 @@ use super::sample;
 use super::scope::fold_unquoted_parts;
 use super::scope::ident_parts;
 use super::scope::BindScope;
-use super::scope::IdentRef;
 use super::scope::ScopeCol;
 use super::SchemaProvider;
 use super::SqlBinder;
@@ -45,31 +44,6 @@ use crate::syntax::ast::Value;
 use crate::syntax::ast::{self};
 
 impl SqlBinder<'_> {
-    fn resolve_cte(
-        &self,
-        name: IdentRef<'_>,
-    ) -> exn::Result<Option<(String, u64, Schema)>, SqlError> {
-        for scope in self.ctes.iter().rev() {
-            if name.quoted {
-                if let Some((stored, (id, schema))) = scope.get_key_value(name.value) {
-                    return Ok(Some((stored.clone(), *id, schema.clone())));
-                }
-            } else {
-                let mut matches = scope.iter().filter(|(stored, _)| name.matches(stored));
-                if let Some((stored, (id, schema))) = matches.next() {
-                    if matches.next().is_some() {
-                        exn::bail!(SqlError::invalid_sql(format!(
-                            "Ambiguous CTE name '{}'",
-                            name.value
-                        )));
-                    }
-                    return Ok(Some((stored.clone(), *id, schema.clone())));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     fn range_scan_uri(
         &self,
         kind: &str,

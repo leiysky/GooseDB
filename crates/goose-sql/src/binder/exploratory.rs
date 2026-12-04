@@ -237,9 +237,10 @@ impl SqlBinder<'_> {
         pivot: &DynamicPivot,
     ) -> exn::Result<Vec<(Expr, Option<ast::Ident>)>, SqlError> {
         let mut plan = pivot.discovery_plan();
-        if !self.cte_defs.is_empty() {
+        let ctes = self.bound_ctes();
+        if !ctes.is_empty() {
             plan = LogicalPlan::WithCtes {
-                ctes: self.cte_defs.clone(),
+                ctes,
                 body: Box::new(plan),
             };
         }

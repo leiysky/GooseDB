@@ -162,17 +162,7 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         one_column: bool,
     ) -> exn::Result<Box<LogicalPlan>, SqlError> {
-        let mut child = Self {
-            provider: self.provider,
-            named_windows: Default::default(),
-            ctes: self.ctes.clone(),
-            cte_defs: self.cte_defs.clone(),
-            alias_counter: std::rc::Rc::clone(&self.alias_counter),
-            outer_scopes: self.outer_scopes.clone(),
-            explain_only: self.explain_only,
-            sample_fallback_dataset: self.sample_fallback_dataset.clone(),
-            statement_time: std::rc::Rc::clone(&self.statement_time),
-        };
+        let mut child = self.child_binder();
         child.outer_scopes.push(scope.clone());
         let plan = child.bind_query(query)?;
         if one_column && plan.schema().len() != 1 {

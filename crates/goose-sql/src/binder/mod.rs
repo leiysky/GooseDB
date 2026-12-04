@@ -27,8 +27,6 @@ mod sample_options;
 mod scan;
 mod scope;
 
-use std::collections::HashMap;
-
 pub use catalog::parse_context_sql;
 pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
@@ -46,7 +44,6 @@ use crate::error::SqlError;
 use crate::syntax::ast::Statement;
 
 type BoundSelect = (LogicalPlan, BindScope);
-type CteScope = HashMap<String, (u64, Schema)>;
 
 fn locate_error(sql: &str, err: exn::Exn<SqlError>) -> exn::Exn<SqlError> {
     if err.span.is_none() {
@@ -217,8 +214,7 @@ pub enum SqlStatement {
 pub struct SqlBinder<'a> {
     provider: &'a dyn SchemaProvider,
     named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
-    ctes: Vec<CteScope>,
-    cte_defs: Vec<goose_ir::CteDef>,
+    ctes: Vec<query::CteScope>,
     alias_counter: std::rc::Rc<std::cell::Cell<usize>>,
     outer_scopes: Vec<BindScope>,
     explain_only: bool,
@@ -232,12 +228,24 @@ impl<'a> SqlBinder<'a> {
             provider,
             named_windows: Default::default(),
             ctes: Vec::new(),
-            cte_defs: Vec::new(),
             alias_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
             outer_scopes: Vec::new(),
             explain_only: false,
             sample_fallback_dataset: None,
             statement_time: Default::default(),
+        }
+    }
+
+    fn child_binder(&self) -> Self {
+        Self {
+            provider: self.provider,
+            named_windows: Default::default(),
+            ctes: self.ctes.clone(),
+            alias_counter: std::rc::Rc::clone(&self.alias_counter),
+            outer_scopes: self.outer_scopes.clone(),
+            explain_only: self.explain_only,
+            sample_fallback_dataset: self.sample_fallback_dataset.clone(),
+            statement_time: std::rc::Rc::clone(&self.statement_time),
         }
     }
 

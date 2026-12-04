@@ -507,6 +507,35 @@ fn column_id_self_join_without_renames_and_sum_collision() {
 }
 
 #[test]
+fn unused_ctes_do_not_read_files_and_used_ctes_bind_in_their_declaring_scope() {
+    let dir = TestDir::new("unused-cte");
+    let path = dir.path().join("corrupt.parquet");
+    std::fs::write(&path, b"deliberately invalid parquet footer").unwrap();
+    let bad = format!("SELECT * FROM read_parquet('{}')", path.display());
+    let ctx = SessionContext::new();
+    for sql in [
+        format!("WITH bad AS ({bad}), dep AS (SELECT * FROM bad) SELECT 1"),
+        format!("WITH bad AS ({bad}) SELECT (WITH bad AS (SELECT 1 AS n) SELECT n FROM bad)"),
+        format!(
+            "WITH good AS (SELECT 1 AS n), live AS (SELECT n FROM good)
+                 SELECT (WITH good AS ({bad}) SELECT n FROM live)"
+        ),
+    ] {
+        assert_eq!(
+            collect_formatted(&ctx, &sql),
+            vec![vec!["1".to_owned()]],
+            "{sql}"
+        );
+    }
+    assert!(ctx
+        .fixture_query(&format!(
+            "WITH bad AS ({bad}), live AS (SELECT * FROM bad)
+                                        SELECT (SELECT COUNT(*) FROM live)"
+        ))
+        .is_err());
+}
+
+#[test]
 fn repeated_scan_ctes_reach_each_consumer_and_keep_complex_definitions_shared() {
     let mut ctx = SessionContext::new();
     register_i32_columns(&mut ctx, "items", &[("id", [1, 2, 2]), ("v", [10, 20, 30])]);

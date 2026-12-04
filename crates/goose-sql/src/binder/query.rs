@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cte;
 mod order;
 mod transform;
 
+pub(super) use cte::CteScope;
 use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
@@ -33,7 +35,6 @@ use super::expr::alias_if_renamed;
 use super::expr::SelectAliases;
 use super::grouping::Grouping;
 use super::join::is_lateral;
-use super::scan::rename_table_columns;
 use super::scope::assign_project_ids;
 use super::scope::build_output_scope;
 use super::scope::ident_parts;
@@ -72,12 +73,7 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("Recursive CTEs are not supported"));
         }
 
-        self.ctes.push(super::CteScope::new());
-        let outer_defs = self.cte_defs.len();
-        let result = self.bind_with(query, &with.cte_tables);
-        self.cte_defs.truncate(outer_defs);
-        self.ctes.pop();
-        result
+        self.bind_with(query, &with.cte_tables)
     }
 
     pub(super) fn validate_query_modifiers(
@@ -89,63 +85,6 @@ impl SqlBinder<'_> {
             ));
         }
         Ok(())
-    }
-
-    fn bind_with(
-        &mut self,
-        query: &Query,
-        definitions: &[ast::Cte],
-    ) -> exn::Result<LogicalPlan, SqlError> {
-        let first_local = self.cte_defs.len();
-        for cte in definitions {
-            let cte_name = declared_name(&cte.alias.name);
-            if self
-                .ctes
-                .last()
-                .expect("active WITH scope")
-                .contains_key(&cte_name)
-            {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Duplicate CTE name '{cte_name}'"
-                )));
-            }
-            let mut plan = self.bind_query(&cte.query)?;
-            if let LogicalPlan::WithCtes { ctes: inner, body } = &mut plan {
-                self.cte_defs.append(inner);
-                plan = body.take();
-            }
-            let plan = rename_table_columns(plan, &cte.alias.columns)?;
-            let id = allocate_cte_id();
-            let schema = plan.schema();
-            self.cte_defs.push(goose_ir::CteDef {
-                materialized: cte.materialized == Some(true),
-                id,
-                plan,
-            });
-            self.ctes
-                .last_mut()
-                .expect("active WITH scope")
-                .insert(cte_name, (id, schema));
-        }
-
-        let mut body = self.bind_query_body(query)?;
-        let mut local_ctes = self.cte_defs.split_off(first_local);
-        if local_ctes.is_empty() {
-            return Ok(body);
-        }
-        match &mut body {
-            LogicalPlan::WithCtes { ctes: inner, body } => {
-                local_ctes.extend(std::mem::take(inner));
-                Ok(LogicalPlan::WithCtes {
-                    ctes: local_ctes,
-                    body: Box::new(body.take()),
-                })
-            }
-            _ => Ok(LogicalPlan::WithCtes {
-                ctes: local_ctes,
-                body: Box::new(body),
-            }),
-        }
     }
 
     fn bind_query_body(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
