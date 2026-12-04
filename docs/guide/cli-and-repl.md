@@ -2,6 +2,22 @@
 
 Run local or remote SQL (`sql`), start a coordinator (`serve`), or join as a worker (`worker`).
 
+## SQL errors
+
+The CLI prints the source line on stderr and underlines the expression that caused a syntax or binding error. A type conflict can point to both operands. For example:
+
+```text
+error: [T0101] Incompatible types in CASE: Int64 and Utf8
+ --> SQL:3:7
+  |
+2 |  WHEN TRUE THEN 1
+  |                 - has type Int64
+3 |  ELSE '错' END
+  |       ^^^^ has type Utf8
+```
+
+File diagnostics use the original filename and line number, including earlier statements in a script. Tabs expand in the excerpt and the underline accounts for wide characters. The arrow reports a one-based character column. A location-only error is shown when displaying the SQL would expose credentials. A coordinator that supplies only an error message retains its text.
+
 ## Subcommands & Positional Shorthands
 
 | Subcommand | Role |

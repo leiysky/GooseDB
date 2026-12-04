@@ -18,6 +18,7 @@ mod commands;
 pub(crate) use commands::expand_path;
 mod helper;
 mod history;
+pub(crate) use history::safe_to_echo_sql;
 mod progress;
 use std::fs::File;
 use std::io;
@@ -30,7 +31,7 @@ use std::path::PathBuf;
 
 pub(crate) use commands::table_matches;
 use goose_control::split_sql_prefix;
-use goose_control::split_sql_statements;
+use goose_control::split_sql_statement_ranges;
 pub(crate) use helper::first_sql_word;
 pub(crate) use helper::CatalogSnapshot;
 pub(crate) use progress::ProgressLine;
@@ -271,7 +272,8 @@ pub(crate) fn run(
             };
             pending.drain(..offset);
             for sql in statements {
-                let result = session.execute_statement(&sql, &mut output, &mut execute);
+                let result =
+                    session.execute_statement(&sql, 0..sql.len(), "SQL", &mut output, &mut execute);
                 if let Err(error) = result {
                     if error.is_interrupted() {
                         return Err(error);
@@ -302,7 +304,11 @@ fn record_error(
         return Err(error);
     }
     crate::output::stderr_line(format_args!("error: {error}"))?;
-    first.get_or_insert(error);
+    first.get_or_insert_with(|| {
+        let mut reported = (*error).clone();
+        reported.reported = true;
+        error.raise(reported)
+    });
     Ok(())
 }
 
@@ -416,7 +422,9 @@ impl Session {
 
     fn execute_statement(
         &mut self,
-        sql: &str,
+        source: &str,
+        range: std::ops::Range<usize>,
+        name: &str,
         output: &mut Destination<'_>,
         execute: &mut impl FnMut(
             &str,
@@ -424,10 +432,14 @@ impl Session {
             &mut dyn Write,
         ) -> exn::Result<Option<f64>, CliError>,
     ) -> exn::Result<(), CliError> {
-        if sql.trim_start().starts_with('.') {
+        let raw = &source[range.clone()];
+        let sql = raw.trim();
+        let start = range.start + raw.len() - raw.trim_start().len();
+        if sql.starts_with('.') {
             exn::bail!(CliError::invalid_arg("Enter a dot command on its own line"));
         }
         self.execute(sql, None, output, execute)
+            .map_err(|e| CliError::at_source(e, source, start..start + sql.len(), name))
     }
 
     fn submit(
@@ -447,8 +459,8 @@ impl Session {
                 self.execute(text, None, output, execute)?;
                 return Ok(false);
             }
-            for sql in split_sql_statements(text) {
-                if let Err(error) = self.execute_statement(&sql, output, execute) {
+            for range in split_sql_statement_ranges(text) {
+                if let Err(error) = self.execute_statement(text, range, "SQL", output, execute) {
                     if error.is_interrupted() || error.is_output_error() {
                         return Err(error);
                     }
@@ -556,9 +568,16 @@ impl Session {
                 })?;
             }
             ".read" if !value.is_empty() => {
-                let script = read_script(&commands::expand_path(value))?;
-                for sql in split_sql_statements(&script) {
-                    self.execute_statement(&sql, output, execute)?;
+                let path = commands::expand_path(value);
+                let script = read_script(&path)?;
+                for range in split_sql_statement_ranges(&script) {
+                    self.execute_statement(
+                        &script,
+                        range,
+                        &path.to_string_lossy(),
+                        output,
+                        execute,
+                    )?;
                 }
             }
             ".clear" => {

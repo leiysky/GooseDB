@@ -32,6 +32,7 @@ name = "goose"
 path = "src/main.rs"
 
 [dependencies]
+annotate-snippets = "0.12"
 asyncband = { workspace = true }
 clap = { workspace = true }
 exn = { workspace = true }

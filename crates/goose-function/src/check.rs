@@ -601,25 +601,28 @@ fn common_super_type_at(
     context: &str,
 ) -> exn::Result<DataType, FunctionError> {
     let mut out = DataType::Null;
-    let mut previous = None;
+    let mut previous: Option<(goose_ir::SourceSpan, DataType)> = None;
     for (t, span) in types {
         if t == DataType::Null {
             continue;
         }
         out = if out == DataType::Null {
-            t
+            t.clone()
         } else {
             DataType::super_type(&out, &t).ok_or_else(|| {
                 let mut error = FunctionError::type_mismatch(format!(
                     "Incompatible types in {context}: {out} and {t}"
                 ));
                 error.span = span;
-                error.related_span = previous;
+                if let Some((site, ty)) = &previous {
+                    error.related_span = Some(*site);
+                    error.conflicting_types = Some(Box::new([t.clone(), ty.clone()]));
+                }
                 error.diagnostic = Some(goose_ir::TypeDiagnostic::NoCommonType);
                 error
             })?
         };
-        previous = span;
+        previous = span.map(|site| (site, t));
     }
     Ok(out)
 }

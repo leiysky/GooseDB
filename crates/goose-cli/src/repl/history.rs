@@ -174,6 +174,10 @@ pub(super) fn should_persist_history(entry: &str) -> bool {
     {
         return false;
     }
+    safe_to_echo_sql(entry)
+}
+
+pub(crate) fn safe_to_echo_sql(entry: &str) -> bool {
     if goose_io::redact_uri_in_text(entry) != entry {
         return false;
     }

@@ -23,6 +23,8 @@ pub struct FunctionError {
     pub code: ErrorCode,
     pub message: String,
     pub diagnostic: Option<goose_ir::TypeDiagnostic>,
+    /// Types of the primary and related expressions in a conflict.
+    pub conflicting_types: Option<Box<[goose_ir::DataType; 2]>>,
     pub span: Option<goose_ir::SourceSpan>,
     pub related_span: Option<goose_ir::SourceSpan>,
 }
@@ -33,6 +35,7 @@ impl FunctionError {
             code,
             message: message.into(),
             diagnostic: None,
+            conflicting_types: None,
             span: None,
             related_span: None,
         }

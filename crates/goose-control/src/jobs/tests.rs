@@ -66,6 +66,34 @@ fn failed_jobs_publish_the_original_error_code() {
 }
 
 #[test]
+fn failed_job_locations_refer_to_the_original_parameterized_script() {
+    let control = ControlPlane::new(Default::default());
+    let sql = "SELECT :long;\n SELECT CASE WHEN TRUE THEN 1 ELSE :bad END";
+    let mut request = JobRequest::sql(sql);
+    request
+        .params
+        .insert("long".into(), json!("a much longer literal 雪"));
+    request.params.insert("bad".into(), json!("wrong type 错"));
+    let (record, _reservation) = control
+        .jobs
+        .reserve(&control, &request, |_| Ok(()))
+        .unwrap();
+    control
+        .jobs
+        .run(&control, record.job_id, request, None, false)
+        .unwrap_err();
+    let site = control
+        .jobs
+        .store
+        .get(record.job_id)
+        .unwrap()
+        .sql_location
+        .unwrap();
+    assert_eq!(&sql[site.primary], ":bad");
+    assert_eq!(&sql[site.related.unwrap()], "1");
+}
+
+#[test]
 fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
     let c = ControlPlane::new(Default::default());
     let params = BTreeMap::from([

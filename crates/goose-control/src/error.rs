@@ -24,10 +24,49 @@ use goose_ir::IrError;
 use goose_sql::SqlError;
 use goose_vector::VectorError;
 
+/// Byte ranges in the submitted SQL. Send positions so the terminal can draw
+/// its own source excerpt without retaining that excerpt in job history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SqlLocation {
+    pub primary: std::ops::Range<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related: Option<std::ops::Range<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<[String; 2]>,
+}
+
+impl SqlLocation {
+    pub fn from_sql(err: &SqlError) -> Option<Self> {
+        let range = |s: goose_ir::SourceSpan| s.start..s.end;
+        Some(Self {
+            primary: range(err.span?),
+            related: err.related_span.map(range),
+            types: err
+                .conflicting_types
+                .as_ref()
+                .map(|t| [t[0].to_string(), t[1].to_string()]),
+        })
+    }
+
+    pub(crate) fn remap(
+        &mut self,
+        mut map: impl FnMut(goose_ir::SourceSpan) -> goose_ir::SourceSpan,
+    ) {
+        for range in std::iter::once(&mut self.primary).chain(&mut self.related) {
+            let span = map(goose_ir::SourceSpan {
+                start: range.start,
+                end: range.end,
+            });
+            *range = span.start..span.end;
+        }
+    }
+}
+
 /// Structured control-plane error carrying a typed `ErrorCode` across SQL, catalog,
 /// execution, jobs, and HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlError {
+    pub(crate) sql_location: Option<Box<SqlLocation>>,
     pub code: ErrorCode,
     pub message: String,
 }
@@ -35,6 +74,7 @@ pub struct ControlError {
 impl ControlError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
+            sql_location: None,
             code,
             message: message.into(),
         }
@@ -108,6 +148,27 @@ impl ControlError {
         let code = err.code;
         let message = err.to_string();
         err.raise(Self::new(code, message))
+    }
+
+    pub(crate) fn from_statement(err: Exn<SqlError>) -> Exn<Self> {
+        let mut error = Self::new(err.code, err.to_string());
+        error.sql_location = SqlLocation::from_sql(&err).map(Box::new);
+        err.raise(error)
+    }
+
+    pub(crate) fn in_script(
+        err: Exn<Self>,
+        bound: &goose_sql::BoundSql<'_>,
+        offset: usize,
+    ) -> Exn<Self> {
+        if err.sql_location.is_none() {
+            return err;
+        }
+        let mut mapped = (*err).clone();
+        if let Some(location) = &mut mapped.sql_location {
+            location.remap(|s| bound.original_span(s.offset(offset)));
+        }
+        err.raise(mapped)
     }
 
     pub fn from_io(err: Exn<IoError>) -> Exn<Self> {

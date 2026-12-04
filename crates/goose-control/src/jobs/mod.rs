@@ -174,30 +174,8 @@ pub struct JobLimits {
 fn invalid_job_syntax(
     statement: &str,
     original: &str,
-    index: usize,
-    err: &goose_sql::SqlError,
+    primary: Option<goose_ir::SourceSpan>,
 ) -> ControlError {
-    // Locate errors against the submitted script. Bound parameters may expand
-    // to literals of a different width, even on earlier lines.
-    let coordinates = goose_sql::split_sql_statement_ranges(original)
-        .get(index)
-        .and_then(|range| {
-            let raw = &original[range.clone()];
-            let sql = raw.trim();
-            let offset = range.start + (raw.len() - raw.trim_start().len());
-            let span = if sql == statement {
-                err.span
-            } else {
-                goose_sql::validate_sql_syntax(sql)
-                    .err()
-                    .and_then(|e| e.span)
-            }?;
-            goose_sql::SourceSpan {
-                start: offset.checked_add(span.start)?,
-                end: offset.checked_add(span.end)?,
-            }
-            .line_column(original)
-        });
     let category = if statement
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .find(|s| !s.is_empty())
@@ -207,10 +185,18 @@ fn invalid_job_syntax(
     } else {
         "SQL"
     };
-    match coordinates {
-        Some((line, column)) => ControlError::invalid_sql(format!(
-            "Invalid {category} statement at Line: {line}, Column: {column}"
-        )),
+    match primary.and_then(|s| Some((s, s.line_column(original)?))) {
+        Some((span, (line, column))) => {
+            let mut error = ControlError::invalid_sql(format!(
+                "Invalid {category} statement at Line: {line}, Column: {column}"
+            ));
+            error.sql_location = Some(Box::new(crate::error::SqlLocation {
+                primary: span.start..span.end,
+                related: None,
+                types: None,
+            }));
+            error
+        }
         None => ControlError::invalid_sql(format!("Invalid {category} statement")),
     }
 }
@@ -336,6 +322,8 @@ pub struct JobRecord {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_location: Option<Box<crate::error::SqlLocation>>,
     pub explain_text: Option<String>,
 }
 fn default_owner() -> String {
@@ -438,6 +426,7 @@ impl JobRecord {
             result_uri: None,
             error: None,
             error_code: None,
+            sql_location: None,
             explain_text: None,
         }
     }
@@ -954,8 +943,8 @@ impl JobManager {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
-        let bound = bind_params(&req.sql, &req.params)?;
-        let statements = crate::split_sql_statements(&bound);
+        let bound = bind_params_mapped(&req.sql, &req.params)?;
+        let statements = bound.statements();
         if statements.is_empty() {
             exn::bail!(ControlError::invalid_sql("SQL is empty"));
         }
@@ -968,10 +957,11 @@ impl JobManager {
         let scopes = &control.principal.scopes;
         let write = scopes.contains("query:write");
         let mut checks = Vec::with_capacity(statements.len());
-        for (index, statement) in statements.iter().enumerate() {
+        for &(offset, statement) in &statements {
             if let Err(error) = goose_sql::validate_sql_syntax(statement) {
                 if !goose_sql::mutates_temp_tables(statement) {
-                    return Err(invalid_job_syntax(statement, &req.sql, index, &error).into());
+                    let primary = error.span.map(|s| bound.original_span(s.offset(offset)));
+                    return Err(invalid_job_syntax(statement, &req.sql, primary).into());
                 }
             }
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();
@@ -1041,7 +1031,7 @@ impl JobManager {
             {
                 let _limits = control.enter_inspection_limits(req.timeout_ms);
                 if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
-                    control.check_job_script(&statements)?;
+                    control.check_job_script(&bound, &statements)?;
                 } else {
                     for (statement, read_only) in checks {
                         control.check_job_statement(statement, read_only)?;
@@ -1183,36 +1173,34 @@ impl JobManager {
         let live = self.live_output(id);
         let _scope = deadline.enter();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let sql = bind_params(&req.sql, &req.params)?;
-            let statements = crate::split_sql_statements(&sql);
+            let bound = bind_params_mapped(&req.sql, &req.params)?;
+            let statements = bound.statements();
             let (last, prelude) = statements
                 .split_last()
                 .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
             let limit = ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes);
             let _scan = budget.enter();
+            let execute = |&(offset, statement): &(usize, &str), rows| {
+                control
+                    .execute_sql_with_job(
+                        id,
+                        statement,
+                        rows,
+                        Some(flag.clone()),
+                        limit,
+                        Some(&req.params),
+                    )
+                    .map_err(|e| ControlError::in_script(e, &bound, offset))
+            };
             for statement in prelude {
-                control.execute_sql_with_job(
-                    id,
-                    statement,
-                    Some(0),
-                    Some(flag.clone()),
-                    limit,
-                    Some(&req.params),
-                )?;
+                execute(statement, Some(0))?;
             }
             if capture_final_read {
                 if let Some(active) = self.active.lock().get_mut(&id) {
                     active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
                 }
             }
-            let mut q = control.execute_sql_with_job(
-                id,
-                last,
-                max_rows,
-                Some(flag.clone()),
-                limit,
-                Some(&req.params),
-            )?;
+            let mut q = execute(last, max_rows)?;
             if let Some(plan) = &q.explain_text {
                 let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
                     "plan",
@@ -1354,6 +1342,7 @@ impl JobManager {
                 } else {
                     exn::Exn::new(ControlError::cancelled(CANCELLED))
                 };
+                r.sql_location = err.sql_location.clone();
                 r.finish(
                     if a.reason == Some(CANCELLED) {
                         JobState::Cancelled
@@ -1388,7 +1377,14 @@ pub fn bind_params(
     sql: &str,
     params: &BTreeMap<String, Value>,
 ) -> exn::Result<String, ControlError> {
-    goose_sql::bind_named_literals(sql, |name| {
+    Ok(bind_params_mapped(sql, params)?.sql.into_owned())
+}
+
+fn bind_params_mapped<'a>(
+    sql: &'a str,
+    params: &BTreeMap<String, Value>,
+) -> exn::Result<goose_sql::BoundSql<'a>, ControlError> {
+    goose_sql::bind_named_literals_mapped(sql, |name| {
         let v = params.get(name).ok_or_else(|| {
             goose_sql::SqlError::invalid_sql(format!("Missing parameter '{name}'"))
         })?;

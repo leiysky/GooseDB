@@ -320,3 +320,105 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn local_and_remote_sql_errors_point_to_the_submitted_source() {
+    let home = CliFixture::new();
+    std::fs::create_dir(home.0.join("warehouse")).unwrap();
+    let (_server, endpoint) = start_server(command(&home.0), &["warehouse"]);
+    for remote in [None, Some(endpoint.as_str())] {
+        for (script, expected) in [
+            (
+                "SELECT 1;\r\n\tSELECT '雪', 1 + )",
+                &[
+                    "bad.sql:2:18",
+                    "2 |     SELECT '雪', 1 + )",
+                    "|                      ^",
+                ][..],
+            ),
+            (
+                "SELECT 1 +",
+                &[
+                    "bad.sql:1:11",
+                    "1 | SELECT 1 +",
+                    "|           ^ expected here",
+                ],
+            ),
+            (
+                "SELECT CASE\n WHEN TRUE THEN 1\n ELSE '错' END",
+                &[
+                    "T0101",
+                    "bad.sql:3:7",
+                    "- has type Int64",
+                    "^^^^ has type Utf8",
+                ],
+            ),
+        ] {
+            std::fs::write(home.0.join("bad.sql"), script).unwrap();
+            let mut cli = command(&home.0);
+            cli.args(["sql", "--no-workspace", "-f", "bad.sql"]);
+            if let Some(endpoint) = remote {
+                cli.args(["--endpoint", endpoint]);
+            }
+            let output = cli.output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            for expected in expected {
+                assert!(
+                    diagnostic.contains(expected),
+                    "missing {expected:?}: {diagnostic}"
+                );
+            }
+            assert!(!diagnostic.contains('\x1b'));
+        }
+    }
+}
+
+#[test]
+fn errors_omit_source_that_contains_credentials() {
+    let home = CliFixture::new();
+    let output = command(&home.0)
+        .args([
+            "sql",
+            "--no-workspace",
+            "-c",
+            "SELECT 'https://example.invalid/?access_token=private-example', )",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let detail = String::from_utf8(output.stderr).unwrap();
+    assert!(detail.contains("SQL:1:"), "{detail}");
+    assert!(!detail.contains("private-example"));
+}
+
+#[test]
+fn piped_read_reports_file_error_once_and_continues() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("broken.sql"), "SELECT 1;\n SELECT 2 + )").unwrap();
+    let mut cli = command(&home.0)
+        .args(["sql", "--no-workspace", "--format", "jsonl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cli.stdin
+        .take()
+        .unwrap()
+        .write_all(b".read broken.sql\nSELECT 42 AS answer;\n")
+        .unwrap();
+    let result = cli.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let diagnostic = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(
+        diagnostic.matches("broken.sql:2:13").count(),
+        1,
+        "{diagnostic}"
+    );
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains(r#"{"answer":42}"#));
+}

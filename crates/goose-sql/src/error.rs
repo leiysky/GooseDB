@@ -25,6 +25,8 @@ pub struct SqlError {
     pub code: ErrorCode,
     pub message: String,
     pub diagnostic: Option<goose_ir::TypeDiagnostic>,
+    /// Types of the primary and related expressions in a conflict.
+    pub conflicting_types: Option<Box<[goose_ir::DataType; 2]>>,
     /// Half-open byte range in the submitted UTF-8 SQL.
     pub span: Option<crate::SourceSpan>,
     pub related_span: Option<crate::SourceSpan>,
@@ -37,6 +39,7 @@ impl SqlError {
             code,
             message: message.into(),
             diagnostic: None,
+            conflicting_types: None,
             span: None,
             related_span: None,
             display_location: String::new(),
@@ -124,6 +127,7 @@ impl SqlError {
         let message = err.message.clone();
         let mut result = Self::new(code, message);
         result.diagnostic = err.diagnostic;
+        result.conflicting_types = err.conflicting_types.clone();
         result.span = err.span;
         result.related_span = err.related_span;
         err.raise(result)

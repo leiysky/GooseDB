@@ -17,6 +17,7 @@
 mod cli;
 mod client;
 mod config;
+mod diagnostic;
 mod error;
 mod output;
 mod platform;
@@ -72,6 +73,7 @@ fn main() {
             Ok(()) => 0,
             Err(e) if e.is_broken_pipe() => 0,
             Err(e) if e.is_interrupted() => 130,
+            Err(e) if e.reported => 1,
             Err(e) => {
                 eprintln!("error: {e}");
                 1

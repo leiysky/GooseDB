@@ -394,10 +394,11 @@ impl HttpOut {
     }
 
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
-        Self::json(
-            status,
-            &json!({ "error": goose_io::redact_uri_in_text(&err.message), "error_code": err.code.as_str() }),
-        )
+        let mut body = json!({ "error": goose_io::redact_uri_in_text(&err.message), "error_code": err.code.as_str() });
+        if let Some(site) = &err.sql_location {
+            body["sql_location"] = json!(site);
+        }
+        Self::json(status, &body)
     }
 
     pub(crate) fn bad_json(err: impl fmt::Display) -> Self {

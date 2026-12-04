@@ -24,6 +24,8 @@ use goose_ir::ErrorCode;
 pub struct CliError {
     pub code: ErrorCode,
     pub message: String,
+    sql: Option<Box<crate::diagnostic::SqlDiagnostic>>,
+    pub reported: bool,
     interrupted: bool,
     output_kind: Option<std::io::ErrorKind>,
 }
@@ -33,6 +35,8 @@ impl CliError {
         Self {
             code,
             message: message.into(),
+            sql: None,
+            reported: false,
             interrupted: false,
             output_kind: None,
         }
@@ -81,9 +85,51 @@ impl CliError {
     }
 
     pub fn from_dataframe(err: Exn<goose_dataframe::DataFrameError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let mut result = Self::new(err.code, err.message.clone());
+        if let Some(reason) = &err.sql_error {
+            if let Some(location) = goose_control::error::SqlLocation::from_sql(reason) {
+                let message = reason.diagnostic.map_or_else(
+                    || reason.message.clone(),
+                    |d| format!("[{}] {}", d.id(), reason.message),
+                );
+                result.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
+                    message,
+                    location,
+                }));
+            }
+        }
+        err.raise(result)
+    }
+
+    pub fn with_remote_location(mut self, body: &serde_json::Value) -> Self {
+        if let Some(site) = body.get("sql_location") {
+            if let Ok(location) = serde::Deserialize::deserialize(site) {
+                self.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
+                    message: self.message.clone(),
+                    location,
+                }));
+            }
+        }
+        self
+    }
+
+    pub fn at_source(
+        err: Exn<Self>,
+        source: &str,
+        statement: std::ops::Range<usize>,
+        name: &str,
+    ) -> Exn<Self> {
+        let Some(message) = err
+            .sql
+            .as_ref()
+            .and_then(|d| d.render(source, statement, name))
+        else {
+            return err;
+        };
+        let mut result = (*err).clone();
+        result.message = message;
+        result.sql = None;
+        err.raise(result)
     }
 
     pub fn from_control(err: Exn<ControlError>) -> Exn<Self> {

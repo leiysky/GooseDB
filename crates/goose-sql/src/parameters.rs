@@ -77,6 +77,18 @@ impl<'a> BoundSql<'a> {
         }
     }
 
+    /// Each trimmed statement and its byte offset in the parameter-expanded script.
+    pub fn statements(&self) -> Vec<(usize, &str)> {
+        crate::split_sql_statement_ranges(&self.sql)
+            .into_iter()
+            .map(|range| {
+                let raw = &self.sql[range.clone()];
+                let offset = range.start + raw.len() - raw.trim_start().len();
+                (offset, raw.trim())
+            })
+            .collect()
+    }
+
     pub fn original_span(&self, span: crate::SourceSpan) -> crate::SourceSpan {
         let boundary = |pos, end| {
             let mut from = 0;

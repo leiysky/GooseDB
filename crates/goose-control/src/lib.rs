@@ -24,6 +24,7 @@ pub mod jobs;
 pub use error::ControlError;
 pub use goose_sql::parse_context_sql;
 pub use goose_sql::split_sql_prefix;
+pub use goose_sql::split_sql_statement_ranges;
 pub use goose_sql::split_sql_statements;
 pub use goose_sql::validate_sql_syntax;
 pub use goose_sql::ContextStatement;

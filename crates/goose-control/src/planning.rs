@@ -358,7 +358,11 @@ impl ControlPlane {
 
     /// Bind the whole script against a private catalog before starting its first write.
     /// Empty table descriptors let later statements refer to preceding creates without I/O.
-    pub(crate) fn check_job_script(&self, statements: &[String]) -> exn::Result<(), ControlError> {
+    pub(crate) fn check_job_script(
+        &self,
+        bound: &goose_sql::BoundSql<'_>,
+        statements: &[(usize, &str)],
+    ) -> exn::Result<(), ControlError> {
         let state = self.catalog.read_state();
         let mut preview = CatalogState {
             session: state.session.fork(),
@@ -366,12 +370,15 @@ impl ControlPlane {
             adhoc_epoch: state.adhoc_epoch,
         };
         drop(state);
-        for sql in statements {
+        for &(offset, sql) in statements {
             self.validate_stateless_sql(sql)?;
             let provider = self.schema_provider(&preview, PivotDiscovery::Reject);
-            let statement = preview
-                .session
-                .runtime_statement(sql_to_plan(sql, &provider).map_err(ControlError::from_sql)?);
+            let statement =
+                preview
+                    .session
+                    .runtime_statement(sql_to_plan(sql, &provider).map_err(|e| {
+                        ControlError::in_script(ControlError::from_statement(e), bound, offset)
+                    })?);
             self.authorize_statement(&statement)?;
             self.validate_statement_output(&statement)?;
             preview
@@ -526,7 +533,7 @@ impl ControlPlane {
         if requested.get() {
             return Ok(None);
         }
-        let bound = session.runtime_statement(statement.map_err(ControlError::from_sql)?);
+        let bound = session.runtime_statement(statement.map_err(ControlError::from_statement)?);
         if !discover && matches!(bound, SqlStatement::DynamicPivot(_)) {
             return Ok(None);
         }

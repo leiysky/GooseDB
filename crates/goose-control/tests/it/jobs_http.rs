@@ -428,7 +428,7 @@ async fn result_formats_and_workspace_bound_retries() {
     assert_eq!(status, 400);
     assert_eq!(
         error,
-        json!({"error":"Invalid SQL statement at Line: 1, Column: 1", "error_code":"invalid_sql"})
+        json!({"error":"Invalid SQL statement at Line: 1, Column: 1", "error_code":"invalid_sql", "sql_location":{"primary":{"start":0,"end":6}}})
     );
     let marker = dir.join("script-preflight");
     let query = format!(

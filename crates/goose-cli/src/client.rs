@@ -216,7 +216,11 @@ impl Remote {
             } else {
                 format!("HTTP {status}: {snippet}")
             };
-            return Err(CliError::from_code_or_status(code, status.as_u16(), message).into());
+            let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
+            if let Some(body) = parsed.as_ref() {
+                err = err.with_remote_location(body);
+            }
+            return Err(err.into());
         }
         if body.is_empty() && status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -250,7 +254,9 @@ impl Remote {
                         .and_then(goose_ir::ErrorCode::from_str_name)
                         .unwrap_or(fallback);
                     return Err(
-                        CliError::new(code, j["error"].as_str().unwrap_or("Job failed")).into(),
+                        CliError::new(code, j["error"].as_str().unwrap_or("Job failed"))
+                            .with_remote_location(&j)
+                            .into(),
                     );
                 }
                 Some("QUEUED" | "RUNNING" | "PROVISIONING") => {

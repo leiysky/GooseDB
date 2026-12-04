@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use goose_control::split_sql_statements;
+use goose_control::split_sql_statement_ranges;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
 use goose_dataframe::Session;
@@ -55,6 +55,12 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         .file
         .as_deref()
         .is_some_and(|path| goose_io::is_stdin_location(&path.to_string_lossy()));
+    let source_name = args
+        .file
+        .as_deref()
+        .filter(|_| !sql_from_stdin)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| if sql_from_stdin { "stdin" } else { "SQL" }.into());
     let script = match args.file {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
         None => args.command.or(args.sql),
@@ -84,7 +90,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         return run_remote_sql(
             &target,
             workspace::load(location.as_deref(), WorkspacePosture::RemoteUntrusted).await?,
-            script,
+            script.as_deref(),
+            &source_name,
             format,
             args.explain,
             args.profile,
@@ -97,6 +104,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         spec: workspace::load(location.as_deref(), WorkspacePosture::TrustedHost).await?,
         script,
         sql_from_stdin,
+        source_name,
         common: args.common,
         cache: args.cache,
         format,
@@ -109,15 +117,19 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
 async fn run_remote_sql(
     target: &config::CoordinatorTarget,
     spec: WorkspaceSpec,
-    script: Option<String>,
+    script: Option<&str>,
+    source_name: &str,
     format: OutputFormat,
     explain: bool,
     profile: bool,
 ) -> exn::Result<(), CliError> {
     let mut remote = client::Remote::from_target(target)?.with_workspace(spec)?;
     if let Some(script) = script {
-        for sql in split_sql_statements(&script) {
-            remote.query(&sql, format, explain, profile).await?;
+        for range in split_sql_statement_ranges(script) {
+            remote
+                .query(&script[range.clone()], format, explain, profile)
+                .await
+                .map_err(|e| CliError::at_source(e, script, range, source_name))?;
         }
         return Ok(());
     }
@@ -135,6 +147,7 @@ struct LocalSqlConfig {
     spec: WorkspaceSpec,
     script: Option<String>,
     sql_from_stdin: bool,
+    source_name: String,
     common: ExecutionArgs,
     cache: ObjectCacheArgs,
     format: OutputFormat,
@@ -187,11 +200,14 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             };
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
-            for sql in split_sql_statements(&script) {
-                if local.edit_workspace(&sql, &mut out)? {
+            for range in split_sql_statement_ranges(&script) {
+                let sql = &script[range.clone()];
+                if local.edit_workspace(sql, &mut out)? {
                     continue;
                 }
-                let result = local.execute_interruptible(&sql, cfg.explain, &mut interrupt)?;
+                let result = local
+                    .execute_interruptible(sql, cfg.explain, &mut interrupt)
+                    .map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
                 render_sql_output(
                     &result,
                     &options,
