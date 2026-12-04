@@ -18,10 +18,12 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use goose_ir::stats::Estimate;
+use goose_ir::timeline::OperatorCost;
 
 use super::cardinality::q_error;
 use super::ExecutionProfile;
 use super::ExecutionProfileNode;
+use super::MetricsSnapshot;
 use super::ProfileOperatorKind;
 
 type Estimates<'a> = HashMap<*const ExecutionProfileNode, (Option<Estimate<f64>>, Option<&'a str>)>;
@@ -58,6 +60,31 @@ fn bytes(n: u64) -> String {
     } else {
         format!("{:.1} MiB", n as f64 / (1024. * 1024.))
     }
+}
+
+fn local_cost(
+    metrics: &MetricsSnapshot,
+    lookup: impl Fn(u64) -> Option<OperatorCost>,
+) -> Option<OperatorCost> {
+    if metrics.incomplete_local_cost || metrics.local_operator_ids.is_empty() {
+        return None;
+    }
+    let mut sum = OperatorCost {
+        self_cpu_ns: Some(0),
+        ..Default::default()
+    };
+    for &id in &metrics.local_operator_ids {
+        let cost = lookup(id)?;
+        sum.self_cpu_ns = sum
+            .self_cpu_ns
+            .zip(cost.self_cpu_ns)
+            .and_then(|(a, b)| a.checked_add(b));
+        for (reason, wait) in cost.waits_ns {
+            let ns = sum.waits_ns.entry(reason).or_default();
+            *ns = ns.checked_add(wait)?;
+        }
+    }
+    Some(sum)
 }
 
 pub(super) fn render(
@@ -194,7 +221,36 @@ impl Tree<'_, '_> {
             m.wall_time_ns as f64 / 1e6
         )
         .unwrap();
-        writeln!(self.out, "{prefix}    self CPU —   CPU/row —   wait —").unwrap();
+        if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
+            let rows = if node.children.is_empty() {
+                m.rows_out
+            } else {
+                m.rows_in
+            };
+            let cpu = cost
+                .self_cpu_ns
+                .map_or_else(|| "—".into(), |ns| format!("{:.3} ms", ns as f64 / 1e6));
+            let per_row = cost.self_cpu_ns.filter(|_| rows > 0).map_or_else(
+                || "—".into(),
+                |ns| format!("{:.2} ns", ns as f64 / rows as f64),
+            );
+            write!(self.out, "{prefix}    self CPU {cpu}   CPU/row {per_row}").unwrap();
+            if cost.waits_ns.is_empty() {
+                self.out.push_str("   wait 0 ms\n");
+            } else {
+                self.out.push('\n');
+                for (reason, ns) in cost.waits_ns {
+                    writeln!(
+                        self.out,
+                        "{prefix}    wait {reason} {:.3} ms",
+                        ns as f64 / 1e6
+                    )
+                    .unwrap();
+                }
+            }
+        } else {
+            writeln!(self.out, "{prefix}    self CPU —   CPU/row —   wait —").unwrap();
+        }
         if m.bytes_scanned != 0
             || m.morsels_processed != 0
             || m.spill_files != 0
@@ -245,5 +301,41 @@ impl Tree<'_, '_> {
             };
             self.node(child, &prefix, branch, continuation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_only_observed_instances_and_preserves_missing_cpu() {
+        let local = |id| MetricsSnapshot {
+            local_operator_ids: vec![id],
+            rows_out: 1,
+            ..Default::default()
+        };
+        let mut merged = local(10);
+        merged.merge_from(&local(20));
+        merged.merge_from(&local(10));
+        let lookup = |id| {
+            Some(OperatorCost {
+                self_cpu_ns: Some(id),
+                waits_ns: [("exchange", id)].into(),
+            })
+        };
+        let sum = local_cost(&merged, lookup).unwrap();
+        assert_eq!(sum.self_cpu_ns, Some(30));
+        assert_eq!(sum.waits_ns["exchange"], 30);
+        assert!(local_cost(&merged, |id| (id == 10).then(OperatorCost::default)).is_none());
+        assert!(local_cost(&merged, |_| Some(OperatorCost::default()))
+            .unwrap()
+            .self_cpu_ns
+            .is_none());
+        merged.merge_from(&MetricsSnapshot {
+            rows_in: 1,
+            ..Default::default()
+        });
+        assert!(local_cost(&merged, lookup).is_none());
     }
 }

@@ -57,6 +57,11 @@ operator kind and its input relations. A complete filter pushed into a uniquely
 identified scan preserves the scan's output domain. The text renderer numbers
 the executed nodes and uses those numbers for join-search leaf references.
 Repeated scans have no reference unless the execution uniquely identifies them.
+A local capture records exclusive thread CPU and waits by physical operator
+instance. The renderer sums the instances that contributed to each node and
+divides CPU by input rows (output rows for sources). A missing identity, a
+remote measurement, or an unavailable clock leaves the corresponding cost
+unmeasured.
 
 ## 5. Storage Formats, Secrets, Lazy Mounts & Arrow C ABI (`goose-io`, `goose-dataframe`, `python/`)
 

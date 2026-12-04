@@ -167,6 +167,7 @@ impl OperatorMetrics {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
+            incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
             wall_time_ns: self.wall_time_ns.load(Ordering::Relaxed),
@@ -189,6 +190,8 @@ impl OperatorMetrics {
 pub struct MetricsSnapshot {
     /// Locally observed physical instances contributing to this execution node.
     pub local_operator_ids: Vec<u64>,
+    /// Some work contributing to this snapshot has no process-local cost identity.
+    pub incomplete_local_cost: bool,
     pub scan_timing: ScanTiming,
     pub wall_time_ns: u64,
     pub rows_in: u64,
@@ -211,6 +214,12 @@ impl MetricsSnapshot {
     }
 
     pub fn merge_from(&mut self, other: &MetricsSnapshot) {
+        fn missing_cost(m: &MetricsSnapshot) -> bool {
+            m.incomplete_local_cost
+                || (m.local_operator_ids.is_empty()
+                    && (m.rows_in != 0 || m.rows_out != 0 || m.wall_time_ns != 0))
+        }
+        self.incomplete_local_cost = missing_cost(self) || missing_cost(other);
         for id in &other.local_operator_ids {
             if !self.local_operator_ids.contains(id) {
                 self.local_operator_ids.push(*id);
