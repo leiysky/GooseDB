@@ -39,6 +39,7 @@ bytes = { workspace = true }
 cache2 = "=0.6.1"
 chrono = { workspace = true }
 crc32fast = "1.5"
+datasketches = { workspace = true, features = ["theta"] }
 exn = { workspace = true }
 fastant = { workspace = true }
 flate2 = { workspace = true }

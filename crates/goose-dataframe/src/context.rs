@@ -453,6 +453,12 @@ impl StatisticsProvider for SessionContext {
             .estimated_distinct_count(column)
     }
 
+    fn ignored_statistics(&self, name: &str) -> Vec<&'static str> {
+        self.resident_source(name)
+            .map(|source| source.ignored_statistics().to_vec())
+            .unwrap_or_default()
+    }
+
     fn table_stats(&self, name: &str) -> Option<TableStatistics> {
         let ts = self.resident_source(name)?;
         Some(TableStatistics {
@@ -776,6 +782,20 @@ impl SessionContext {
         &self.optimizer
     }
 
+    /// Prepare snapshot statistics once per referenced table, outside cost enumeration.
+    #[doc(hidden)]
+    pub fn prepare_statistics(&self, plan: &LogicalPlan) -> exn::Result<(), DataFrameError> {
+        let _context = self.enter_context();
+        for name in goose_optimizer::rules::cte::statistics_tables(plan) {
+            if let Some(source) = self.resident_source(&name) {
+                source
+                    .prepare_statistics()
+                    .map_err(DataFrameError::from_io)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Plans a bound query for the optimizer and physical engine.
     #[doc(hidden)]
     pub fn optimize_logical(&self, plan: &LogicalPlan) -> exn::Result<LogicalPlan, DataFrameError> {
@@ -787,6 +807,7 @@ impl SessionContext {
         plan: LogicalPlan,
     ) -> exn::Result<LogicalPlan, DataFrameError> {
         let _context = self.enter_context();
+        self.prepare_statistics(&plan)?;
         self.optimizer()
             .optimize_with_stats(plan, Some(self))
             .map_err(|e| exn::Exn::new(DataFrameError::from(e)))

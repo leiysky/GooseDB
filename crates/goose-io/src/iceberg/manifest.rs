@@ -807,8 +807,34 @@ pub(crate) fn read_snapshot_manifest_at(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,
     manifest: &ManifestListEntry,
+    expected_bytes: Option<usize>,
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
-    let mut entries = read_manifest_file_at(store, key)?;
+    // Preparation may read a small immutable object. Check its actual size before
+    // reading and cap the read itself, even if the manifest list is inconsistent.
+    let mut entries = match (expected_bytes, store) {
+        (Some(size), Some(store)) => {
+            if crate::object_store::admitted_file_len(store.as_ref(), key)? != size as u64 {
+                exn::bail!(IoError::data_corruption("Iceberg manifest size mismatch"));
+            }
+            let bytes = crate::object_store::admitted_range(store.as_ref(), key, 0, size)?;
+            crate::object_store::validate_range_len(crate::ByteRange::new(0, size), bytes.len())?;
+            parse_manifest_file_reader(bytes.as_ref(), key)?
+        }
+        (Some(size), None) => {
+            let file = crate::local_io::AdmittedFile::open(key)
+                .map_err(|e| IoError::data_corruption(e.to_string()))?;
+            if file
+                .metadata()
+                .map_err(|e| IoError::data_corruption(e.to_string()))?
+                .len()
+                != size as u64
+            {
+                exn::bail!(IoError::data_corruption("Iceberg manifest size mismatch"));
+            }
+            parse_manifest_file_reader(BufReader::new(std::io::Read::take(file, size as u64)), key)?
+        }
+        (None, _) => read_manifest_file_at(store, key)?,
+    };
     resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
     Ok(entries)
 }

@@ -1138,3 +1138,193 @@ fn shared_object_admission_covers_footer_and_demand_reads() {
     assert_eq!(slots.available_permits(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn iceberg_prepares_snapshot_statistics_once_before_costing() {
+    use datasketches::theta::ThetaSketchBuilder;
+    use goose_io::IcebergTableSource;
+    use goose_io::IcebergTableWriter;
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+    use serde_json::json;
+
+    let dir = temp_dir("snapshot-statistics").canonicalize().unwrap();
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let values = [
+        ScalarValue::Int64(7),
+        ScalarValue::Int64(9),
+        ScalarValue::Int64(7),
+        ScalarValue::Int64(9),
+    ];
+    let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 1024, &[]).unwrap();
+
+    let mut objects = std::collections::HashMap::new();
+    let mut metadata = serde_json::Value::Null;
+    for entry in std::fs::read_dir(dir.join("metadata")).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        if path.extension().is_some_and(|s| s == "json") {
+            metadata = serde_json::from_slice(&bytes).unwrap();
+        }
+        objects.insert(path.to_str().unwrap().to_owned(), bytes::Bytes::from(bytes));
+    }
+    let snapshot = metadata["current-snapshot-id"].as_i64().unwrap();
+    let id = metadata["schemas"][0]["fields"][0]["id"].as_i64().unwrap();
+    let plain = dir.join("metadata/plain.json").to_str().unwrap().to_owned();
+    objects.insert(
+        plain.clone(),
+        bytes::Bytes::from(serde_json::to_vec(&metadata).unwrap()),
+    );
+
+    let mut sketch = ThetaSketchBuilder::default().build().unwrap();
+    sketch.update(7);
+    sketch.update(9);
+    let blob = sketch.compact(true).serialize();
+    let declaration =
+        json!({"type":"apache-datasketches-theta-v1","snapshot-id":snapshot,"fields":[id]});
+    let key_for = |name: &str| dir.join("metadata").join(name).to_str().unwrap().to_owned();
+    let mut add_file = |name: &str, footer_snapshot: i64| {
+        let path = key_for(&format!("{name}.puffin"));
+        let compressed = zstd::stream::encode_all(blob.as_slice(), 1).unwrap();
+        let mut entry = declaration.clone();
+        entry["snapshot-id"] = json!(footer_snapshot);
+        entry["compression-codec"] = json!("zstd");
+        entry["offset"] = json!(4);
+        entry["length"] = json!(compressed.len());
+        let json = serde_json::to_vec(&json!({"blobs":[entry]})).unwrap();
+        let mut puffin = b"PFA1".to_vec();
+        puffin.extend_from_slice(&compressed);
+        let footer_start = puffin.len();
+        puffin.extend_from_slice(b"PFA1");
+        puffin.extend_from_slice(&json);
+        puffin.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        puffin.extend_from_slice(&[0; 4]);
+        puffin.extend_from_slice(b"PFA1");
+        let file = json!({"snapshot-id":snapshot, "statistics-path":path,
+            "file-size-in-bytes":puffin.len(),"file-footer-size-in-bytes":puffin.len()-footer_start,
+            "blob-metadata":[declaration]});
+        let mut stale = file.clone();
+        stale["snapshot-id"] = json!(snapshot - 1);
+        stale["statistics-path"] = json!("never-read.puffin");
+        metadata["statistics"] = json!([stale, file]);
+        let key = key_for(&format!("{name}.json"));
+        objects.insert(path.clone(), bytes::Bytes::from(puffin));
+        objects.insert(
+            key.clone(),
+            bytes::Bytes::from(serde_json::to_vec(&metadata).unwrap()),
+        );
+        (key, path)
+    };
+    let (stale_footer, stale_path) = add_file("stale-footer", snapshot - 1);
+    let (key, path) = add_file("sketch", snapshot);
+    metadata["statistics"][1]["statistics-path"] = json!("unavailable.puffin");
+    let bad = key_for("bad.json");
+    objects.insert(
+        bad.clone(),
+        bytes::Bytes::from(serde_json::to_vec(&metadata).unwrap()),
+    );
+
+    let store = Arc::new(CountingStore {
+        objects,
+        ..Default::default()
+    });
+    let open = |key: &str| {
+        IcebergTableSource::open_with_store("t", key, None, store.clone(), Default::default())
+            .unwrap()
+    };
+    let table = open(&key);
+    assert!(table.column_stats("id").is_none());
+    assert!(table.distinct_estimate("id").is_none());
+    let list = metadata["snapshots"][0]["manifest-list"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("file://")
+        .unwrap();
+    let opened = store.reads.lock().unwrap().clone();
+    assert!(opened.iter().all(|(k, _)| k == &key || k == list));
+    {
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
+        assert_eq!(
+            table.prepare_statistics().unwrap_err().code,
+            goose_ir::ErrorCode::Cancelled
+        );
+    }
+    assert_eq!(*store.reads.lock().unwrap(), opened);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| table.prepare_statistics().unwrap());
+        }
+    });
+    let prepared = store.reads.lock().unwrap().clone();
+    assert_eq!(prepared.iter().filter(|(k, _)| k == &path).count(), 3);
+    assert_eq!(
+        prepared
+            .iter()
+            .filter(|(k, _)| k.ends_with(".avro") && k != list)
+            .count(),
+        1
+    );
+    for _ in 0..64 {
+        table.prepare_statistics().unwrap();
+        assert_eq!(
+            table.distinct_estimate("id"),
+            Some(Estimate::Sketch {
+                point: 2,
+                interval: Some((2, 2)),
+                source: Provenance::IcebergTheta { snapshot }
+            })
+        );
+        assert_eq!(table.estimated_distinct_count("id"), Some(2));
+        let bounds = table.column_stats("id").unwrap();
+        assert_eq!(bounds.min_value, Some(ScalarValue::Int64(7)));
+        assert_eq!(bounds.max_value, Some(ScalarValue::Int64(9)));
+    }
+    assert_eq!(*store.reads.lock().unwrap(), prepared);
+    assert!(table.ignored_statistics().is_empty());
+    let no_sketch = open(&plain);
+    no_sketch.prepare_statistics().unwrap();
+    assert_eq!(
+        no_sketch.column_stats("id").unwrap().max_value,
+        Some(ScalarValue::Int64(9))
+    );
+    assert!(matches!(
+        no_sketch.distinct_estimate("id"),
+        Some(Estimate::Upper { .. })
+    ));
+    let wrong_snapshot = open(&stale_footer);
+    wrong_snapshot.prepare_statistics().unwrap();
+    assert_eq!(
+        wrong_snapshot.ignored_statistics(),
+        ["puffin-missing-matching-blob"]
+    );
+    assert_eq!(
+        wrong_snapshot.distinct_estimate("id"),
+        no_sketch.distinct_estimate("id")
+    );
+    assert_eq!(
+        store
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == &stale_path)
+            .count(),
+        2
+    );
+    let unavailable = open(&bad);
+    unavailable.prepare_statistics().unwrap();
+    assert!(matches!(
+        unavailable.distinct_estimate("id"),
+        Some(Estimate::Upper { .. })
+    ));
+    assert_eq!(unavailable.ignored_statistics(), ["puffin-read-failed"]);
+    assert!(store
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(k, _)| !k.ends_with("never-read.puffin")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
