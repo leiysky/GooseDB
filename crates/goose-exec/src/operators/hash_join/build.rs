@@ -602,9 +602,14 @@ impl HashJoinTable {
         let max_direct_bytes = direct_memory_budget_from_pool(memory_pool.as_ref());
         let input_bytes = estimate_batches_bytes(&batches);
         let mut reservation = BuildCharge::new(memory_pool.clone(), input_charge, input_bytes)?;
-        let compacted = compact_batches_fast(batches, drivers);
-        let (build_batch, right_col_map, n) =
-            build_pruned_right_batch(&compacted, &build_schema, right_output_indices, drivers)?;
+        let compacted = {
+            let _phase = goose_ir::timeline::phase("compact input");
+            compact_batches_fast(batches, drivers)
+        };
+        let (build_batch, right_col_map, n) = {
+            let _phase = goose_ir::timeline::phase("copy build columns");
+            build_pruned_right_batch(&compacted, &build_schema, right_output_indices, drivers)?
+        };
 
         let matched_bytes = if matches!(join_type, JoinType::Right | JoinType::Full) {
             n
@@ -667,6 +672,7 @@ impl HashJoinTable {
             _ => None,
         };
 
+        let keys_phase = goose_ir::timeline::phase("evaluate build keys");
         let mut build_keys = Vec::with_capacity(build_key_exprs.len());
         for ke in build_key_exprs {
             let slot = key_ordinal(ke).map(|i| right_col_map.as_ref().map_or(i, |map| map[i]));
@@ -689,14 +695,18 @@ impl HashJoinTable {
             }
         }
         drop(compacted);
-        let lookup = Lookup::build_reserved(
-            build_keys.iter().map(|v| v.to_flat()).collect(),
-            n,
-            drivers,
-            max_direct_bytes,
-            null_equals_null,
-            |bytes| reservation.resize(payload_bytes.saturating_add(bytes)),
-        )?;
+        drop(keys_phase);
+        let lookup = {
+            let _phase = goose_ir::timeline::phase("construct lookup");
+            Lookup::build_reserved(
+                build_keys.iter().map(|v| v.to_flat()).collect(),
+                n,
+                drivers,
+                max_direct_bytes,
+                null_equals_null,
+                |bytes| reservation.resize(payload_bytes.saturating_add(bytes)),
+            )?
+        };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);
         let total_table_bytes = build_batch
             .approx_memory_bytes()

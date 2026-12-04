@@ -305,6 +305,7 @@ struct Completion {
 
 struct ScopeTask {
     profile_pipeline: usize,
+    profile_owner: Option<goose_ir::timeline::OperatorContext>,
     pool: std::sync::Weak<PoolState>,
     context: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
@@ -659,6 +660,7 @@ impl MorselThreadPool {
         // The common one-driver case does not allocate slots or wake sleeping workers.
         let mut initial = None;
         let profile_pipeline = goose_ir::timeline::pipeline_id();
+        let profile_owner = goose_ir::timeline::current_operator();
         let mut initial_wait = None;
         if num_drivers == 1 && active == 1 && (!self.worker_node || nested) {
             if self.worker_node {
@@ -679,6 +681,7 @@ impl MorselThreadPool {
                 let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
                     pipeline: profile_pipeline,
                     driver: 0,
+                    owner: profile_owner,
                 });
                 with_driver(shared, &tenant, || step(0, init(0), &budget))
             }));
@@ -747,6 +750,7 @@ impl MorselThreadPool {
         };
         let task = Arc::new(ScopeTask {
             profile_pipeline,
+            profile_owner,
             pool: Arc::downgrade(shared),
             context: goose_ir::GlobalContext::current(),
             tenant: tenant.clone(),
@@ -913,6 +917,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
             pipeline: task.profile_pipeline,
             driver,
+            owner: task.profile_owner,
         });
         with_driver(shared, &task.tenant, || unsafe {
             (&*task.func)(driver, &budget)
@@ -1023,6 +1028,7 @@ mod tests {
         }
         assert!(
             timeline::install(Observer {
+                current_operator: || None,
                 timestamp: now,
                 operator_cost: |_| None,
                 event: |e| {

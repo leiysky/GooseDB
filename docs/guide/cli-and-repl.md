@@ -55,7 +55,12 @@ directory. `result.json` contains the returned rows. Open `trace.json` in
 Perfetto to see exclusive intervals on OS threads and separate tracks for
 logical drivers. A driver waiting for input can share a time range with
 another driver computing on the same thread. Its queue time begins when
-work becomes eligible and ends at dispatch.
+work becomes eligible and ends at dispatch. Parallel work submitted inside an
+operator carries the same operator ID onto the participating worker threads.
+For hash builds the phase field distinguishes copying columns, preparing keys
+and constructing the lookup table. Child intervals contribute CPU once. Input
+rows are counted when the build begins. Exclusive wall intervals use fastant;
+the system monotonic and Unix clocks align those intervals with external samples.
 
 `profile.json` records the query window, OS thread IDs, physical operator
 instances, input and output row counts where observed, and exclusive thread CPU

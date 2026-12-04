@@ -329,6 +329,7 @@ fn compute_domain_bounds(
     }
     let chunk = rows.div_ceil(workers);
     let num_chunks = rows.div_ceil(chunk);
+    let _phase = goose_ir::timeline::phase("measure key domains");
     let partials = MorselThreadPool::global().map(num_chunks, workers, |c| {
         let start = c * chunk;
         let end = (start + chunk).min(rows);
@@ -474,6 +475,7 @@ fn fill_chunks<T: Copy + Default + Send>(
     workers: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) -> Vec<T> {
+    let _phase = goose_ir::timeline::phase("fill lookup arrays");
     let mut out = vec![T::default(); rows];
     if workers == 1 || rows == 0 {
         fill(0, &mut out);
@@ -498,6 +500,7 @@ fn build_direct<T: Copy + Sync + Into<i64>>(
     // Scatter an injective domain in parallel. Uniqueness is established from
     // actual inserts. Rebuild collision chains in row order if a key repeats.
     let mut heads = if workers > 1 && slots >= valid_rows && values.len() >= 65536 {
+        let _phase = goose_ir::timeline::phase("scatter direct keys");
         let heads = alloc_empty_atomic_buckets(slots);
         let chunk = values.len().div_ceil(workers);
         let inserted = MorselThreadPool::global().map(workers, workers, |worker| {
@@ -555,6 +558,7 @@ fn build_sharded(
     let chunk = rows.div_ceil(workers);
     let width = slots.div_ceil(workers);
     let shards = slots.div_ceil(width);
+    let partition_phase = goose_ir::timeline::phase("partition by bucket");
     let partitioned = pool.map(rows.div_ceil(chunk), workers, |task| {
         let start = task * chunk;
         let end = (start + chunk).min(rows);
@@ -569,6 +573,8 @@ fn build_sharded(
         }
         parts
     });
+    drop(partition_phase);
+    let _phase = goose_ir::timeline::phase("link bucket chains");
     let mut buckets = vec![EMPTY_BUCKET; slots];
     let next = alloc_empty_atomic_buckets(rows);
     let pieces: Vec<_> = buckets.chunks_mut(width).map(Mutex::new).collect();

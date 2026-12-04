@@ -28,6 +28,7 @@ use goose_ir::timeline::Activity;
 use goose_ir::timeline::DriverInterval;
 use goose_ir::timeline::Event;
 use goose_ir::timeline::Observer;
+use goose_ir::timeline::OperatorContext;
 use serde::Serialize;
 use serde_json::json;
 
@@ -99,6 +100,7 @@ struct Label {
     state: &'static str,
     operator: &'static str,
     instance: Option<u64>,
+    phase: Option<&'static str>,
     pipeline: usize,
     driver: usize,
 }
@@ -157,6 +159,7 @@ pub(crate) fn start() -> Result<(), &'static str> {
     {
         goose_ir::timeline::install(Observer {
             event: record,
+            current_operator,
             operator_cost,
             timestamp: || {
                 CAPTURE
@@ -170,6 +173,20 @@ pub(crate) fn start() -> Result<(), &'static str> {
         .map_err(|_| "a trace observer is already installed")?;
     }
     Ok(())
+}
+
+fn current_operator() -> Option<OperatorContext> {
+    LANE.with_borrow(|lane| {
+        let label = lane.stack.last()?.label;
+        if label.state != "compute" {
+            return None;
+        }
+        Some(OperatorContext {
+            name: label.operator,
+            instance: label.instance?,
+            phase: label.phase,
+        })
+    })
 }
 
 fn record(event: Event) {
@@ -268,12 +285,24 @@ fn record(event: Event) {
                 match action {
                     Activity::Query => frame.label.operator = "query",
                     Activity::Morsel { id } => frame.morsel = Some(id),
-                    Activity::Driver { pipeline, driver } => {
+                    Activity::Driver {
+                        pipeline,
+                        driver,
+                        owner,
+                    } => {
                         frame.label.pipeline = pipeline;
                         frame.label.driver = driver;
-                        frame.label.operator = "driver";
-                        frame.label.instance = None;
-                        frame.label.state = "unattributed";
+                        // A helper may run unrelated work on this thread. Only the
+                        // submitting scope can identify the operator that owns it.
+                        frame.morsel = None;
+                        frame.label.operator = owner.map_or("driver", |ctx| ctx.name);
+                        frame.label.instance = owner.map(|ctx| ctx.instance);
+                        frame.label.phase = owner.and_then(|ctx| ctx.phase);
+                        frame.label.state = if owner.is_some() {
+                            "compute"
+                        } else {
+                            "unattributed"
+                        };
                     }
                     Activity::Compute {
                         operator,
@@ -283,9 +312,11 @@ fn record(event: Event) {
                         frame.rows_in = rows;
                         frame.label.operator = operator;
                         frame.label.instance = instance;
+                        frame.label.phase = None;
                         frame.label.state = "compute";
                         lane.totals.entry(frame.label).or_default().input_rows += rows as u64;
                     }
+                    Activity::Phase(phase) => frame.label.phase = Some(phase),
                     Activity::Wait(reason) => frame.label.state = reason,
                     Activity::Spill => frame.label.state = "spill",
                 }
@@ -407,7 +438,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         event(
             json!({"ph":"X","name":label.operator,"cat":label.state,"pid":pid,"tid":thread_id(*tid),
             "ts":interval.start as f64 / 1000.0,"dur":interval.duration as f64 / 1000.0,
-            "args":{"state":label.state,"operator_id":label.instance,"pipeline":label.pipeline,"driver":label.driver,"morsel":interval.frame.morsel,"input_rows":interval.frame.rows_in,"output_rows":interval.frame.rows_out,"output_bytes":interval.frame.bytes}}),
+            "args":{"state":label.state,"operator_id":label.instance,"phase":label.phase,"pipeline":label.pipeline,"driver":label.driver,"morsel":interval.frame.morsel,"input_rows":interval.frame.rows_in,"output_rows":interval.frame.rows_out,"output_bytes":interval.frame.bytes}}),
         )?;
     }
     let mut driver_tracks = BTreeMap::new();
@@ -441,7 +472,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         let cpu = t.cpu_ns.filter(|_| !t.missing_cpu);
         let reports_output = label.state == "compute" && matches!(label.operator, "Scan" | "UniqueGroup" | "Expand" | "Unnest" | "RuntimeFilter" | "Filter" | "Project" | "HashJoinProbe" | "NotIn" | "CandidateJoin" | "ElidedJoinProject" | "RowNumbers" | "Limit");
         let denominator = if label.operator == "Scan" { t.output_rows } else { t.input_rows };
-        json!({"tid":thread_id(*tid),"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,"operator_id":label.instance,
+        json!({"tid":thread_id(*tid),"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,"operator_id":label.instance,"phase":label.phase,
                "state":label.state,"wall_ns":t.wall_ns,"thread_cpu_ns":cpu,"input_rows":t.input_rows,
                "output_rows":reports_output.then_some(t.output_rows),
                "output_bytes":(label.operator == "Scan" && label.state == "compute").then_some(t.output_bytes),
@@ -455,4 +486,61 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         "first_dropped_ns":data.first_dropped_ns}),
     )?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_pool_work_inherits_only_the_submitting_operator() {
+        use goose_exec::pool::MorselThreadPool;
+        use goose_ir::timeline;
+
+        // The CLI recorder and scheduler observer live for one process.
+        const CHILD: &str = "GOOSE_TEST_PARALLEL_PROFILE";
+        if goose_ir::GlobalContext::current()
+            .env_var_os(CHILD)
+            .is_none()
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "profile::recorder::tests::nested_pool_work_inherits_only_the_submitting_operator"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        start().unwrap();
+        let pool = MorselThreadPool::global();
+        {
+            let _build = timeline::enter(|| Activity::Compute {
+                operator: "HashJoinBuild",
+                instance: Some(17),
+                rows: 73,
+            });
+            let _phase = timeline::phase("copy build columns");
+            pool.scope(2, &|_| {
+                let owner = current_operator().unwrap();
+                assert_eq!(
+                    (owner.name, owner.instance, owner.phase),
+                    ("HashJoinBuild", 17, Some("copy build columns"))
+                );
+                {
+                    let _wait = timeline::enter(|| Activity::Wait("downstream"));
+                    assert!(current_operator().is_none());
+                }
+                assert_eq!(current_operator().unwrap().instance, 17);
+            });
+        }
+        pool.scope(2, &|_| assert!(current_operator().is_none()));
+        let data = CAPTURE.get().unwrap().data.lock().unwrap();
+        let rows: u64 = data
+            .totals
+            .iter()
+            .filter(|((_, label), _)| label.instance == Some(17))
+            .map(|(_, cost)| cost.input_rows)
+            .sum();
+        assert_eq!(rows, 73);
+    }
 }

@@ -20,12 +20,21 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
+/// Identity captured when an operator submits synchronous work to the pool.
+#[derive(Clone, Copy, Debug)]
+pub struct OperatorContext {
+    pub name: &'static str,
+    pub instance: u64,
+    pub phase: Option<&'static str>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Activity {
     Query,
     Driver {
         pipeline: usize,
         driver: usize,
+        owner: Option<OperatorContext>,
     },
     Morsel {
         id: u64,
@@ -35,6 +44,7 @@ pub enum Activity {
         instance: Option<u64>,
         rows: usize,
     },
+    Phase(&'static str),
     Wait(&'static str),
     Spill,
 }
@@ -61,6 +71,7 @@ pub struct DriverInterval {
 pub struct Observer {
     pub event: fn(Event),
     pub timestamp: fn() -> u64,
+    pub current_operator: fn() -> Option<OperatorContext>,
     pub operator_cost: fn(u64) -> Option<OperatorCost>,
 }
 
@@ -74,6 +85,10 @@ pub struct OperatorCost {
 /// Available only in the local capture which allocated the operator instance.
 pub fn operator_cost(instance: u64) -> Option<OperatorCost> {
     (OBSERVER.get()?.operator_cost)(instance)
+}
+
+pub fn current_operator() -> Option<OperatorContext> {
+    (OBSERVER.get()?.current_operator)()
 }
 
 pub fn timestamp() -> Option<u64> {
@@ -133,6 +148,12 @@ pub fn enter(activity: impl FnOnce() -> Activity) -> Span {
         record(Event::Enter(activity()));
     }
     Span(observer, PhantomData)
+}
+
+/// Name a substep while retaining the enclosing physical operator and row counts.
+#[inline]
+pub fn phase(name: &'static str) -> Span {
+    enter(|| Activity::Phase(name))
 }
 
 impl Drop for Span {
