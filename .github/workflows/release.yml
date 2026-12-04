@@ -98,7 +98,7 @@ jobs:
                 package_tag="snapshot-${GITHUB_SHA:0:12}"
               fi
               [[ "$package_tag" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]
-              build_dir="target/$TARGET/release"
+              build_dir="$PWD/target/$TARGET/release"
               mkdir -p dist package/cli package/cabi/lib package/cabi/include
               cp "$build_dir/goose" LICENSE README.md CHANGELOG.md package/cli/
               cp "$build_dir/libgoose_dataframe.so" "$build_dir/libgoose_dataframe.a" package/cabi/lib/
