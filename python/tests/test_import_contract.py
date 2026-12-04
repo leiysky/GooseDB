@@ -15,8 +15,10 @@
 """What importing the package must and must not do."""
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 from pathlib import Path
@@ -61,13 +63,18 @@ class ImportContractTest(unittest.TestCase):
 
     def test_import_without_any_library_is_allowed(self):
         # A remote-only install ships no native library and never loads one.
-        result = run_python("""
-            import sys
-            sys.path.insert(0, %r)
-            import pygoose
-            print("imported")
-        """ % str(SRC))
-        # The source tree has no bundled library; GOOSE_LIB_PATH is unset here.
+        # Copy the package somewhere outside the checkout so a cargo build under
+        # target/ cannot satisfy the lookup: this must be the no-library path.
+        with tempfile.TemporaryDirectory() as scratch:
+            package = Path(scratch) / "pygoose"
+            shutil.copytree(SRC / "pygoose", package)
+            shutil.rmtree(package / "_lib", ignore_errors=True)
+            result = run_python("""
+                import sys
+                sys.path.insert(0, %r)
+                import pygoose
+                print("imported")
+            """ % scratch)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("imported", result.stdout)
 

@@ -25,12 +25,17 @@ from contextlib import contextmanager as _contextmanager
 from threading import Condition as _Condition, RLock as _RLock
 
 from . import _ffi
+from typing import TYPE_CHECKING
+
 from ._cursor import Cursor
 from ._ffi import GooseError
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
 from ._workspace import read_workspace as _workspace
+
+if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
+    from ._remote import Job, RemoteSession
 
 __all__ = ["GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
 
