@@ -33,8 +33,8 @@ from unittest.mock import patch
 if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import goose
-from goose import _ffi, _stream
+import pygoose as goose
+from pygoose import _ffi, _stream
 
 try:
     import pyarrow as pa
@@ -67,7 +67,7 @@ class DatabaseTest(unittest.TestCase):
 
     @unittest.skipUnless(pa is not None, "PyArrow is optional")
     def test_view_arrays_and_ipc(self):
-        from goose._ipc import Reader
+        from pygoose._ipc import Reader
         import io
         strings = [None, "你", "a long out-of-line value", ""]
         values = [None, b"x", b"another long value", b""]
@@ -84,7 +84,7 @@ class DatabaseTest(unittest.TestCase):
 
     @unittest.skipUnless(pa is not None, "PyArrow is optional")
     def test_all_inline_views_without_variadic_buffers(self):
-        from goose._frames import _pointer
+        from pygoose._frames import _pointer
 
         class InlineColumn:
             def __init__(self, array):
@@ -354,7 +354,7 @@ class DatabaseTest(unittest.TestCase):
                              [({"rows": [1, None]},), ({"rows": []},), (None,)])
 
     def test_native_statements_only_discover_frames_for_unbound_tables(self):
-        with goose.connect() as db, patch("goose._caller_frame", side_effect=AssertionError("unexpected frame discovery")):
+        with goose.connect() as db, patch("pygoose._caller_frame", side_effect=AssertionError("unexpected frame discovery")):
             self.assertEqual(db.sql("SELECT 1").fetchall(), [(1,)])
             self.assertEqual(db.sql("SELECT ';'; SELECT 2").fetchall(), [(2,)])
             with self.assertRaises(goose.GooseError):
@@ -432,7 +432,7 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(db.sql("SELECT sum(n) FROM frames").fetchall(), [(4,)])
 
     def test_positional_parameters_and_cursor_lifecycle(self):
-        from goose._params import prepare
+        from pygoose._params import prepare
         stmt = r"SELECT E'it\'s ?' AS v, arr[1:stop], ?AS n"
         self.assertEqual(prepare(stmt, [4]), (stmt.replace("?AS", " $1 AS"), {"1": 4}))
         wrapped, _ = prepare("SELECT [:v, :v][1:stop]", {"v": date(2025, 1, 1)})
@@ -500,8 +500,8 @@ class DatabaseTest(unittest.TestCase):
                 os.chdir(previous)
 
     def test_local_and_remote_workspace_secret_paths(self):
-        from goose._remote import workspace_spec
-        from goose._workspace import read_workspace
+        from pygoose._remote import workspace_spec
+        from pygoose._workspace import read_workspace
 
         dsl = ('secret catalog bearer {token_file="token"}\n'
                'secret storage gcs {credential_path="creds.json"}\n')

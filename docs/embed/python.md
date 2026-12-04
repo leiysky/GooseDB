@@ -4,22 +4,23 @@ Zero-dependency Python (`>= 3.10`, `dependencies = []`) client for embedded goos
 
 ## Installation
 
-Platform wheels (`py3-none-manylinux_2_39_x86_64`, `py3-none-manylinux_2_39_aarch64`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only clients):
+Platform wheels (`py3-none-manylinux_2_28_x86_64`, `py3-none-manylinux_2_28_aarch64`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only clients):
 
 ```sh
-pip install goose-*.whl   # platform wheel
-cargo build --release --locked -p goose-dataframe && pip install -e ./python   # from source
+uv pip install pygoose          # from PyPI (equivalent: pip install pygoose)
+uv pip install ./pygoose-*.whl  # platform wheel
+cargo build --release --locked -p goose-dataframe && uv pip install -e ./python   # from source
 ```
 
-Library search order: `GOOSE_LIB_PATH` → bundled `goose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
+Library search order: `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
 ## Local Database, `Goosefile` & Sessions
 
 ```python
-import goose
-print(goose.version())
-q6 = goose.sql("CALL tpch(6)").to_pylist()
-with goose.connect("./analytics.goose", workspace="./Goosefile", memory_limit_bytes=256 * 1024 * 1024,
+import pygoose
+print(pygoose.version())
+q6 = pygoose.sql("CALL tpch(6)").to_pylist()
+with pygoose.connect("./analytics.goose", workspace="./Goosefile", memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", allow_local_paths=True,
                    read_only=False, tenant_id="analytics", tenant_weight=200) as db:
     db.apply_workspace('set timezone = "UTC"')
@@ -45,7 +46,7 @@ with goose.connect("./analytics.goose", workspace="./Goosefile", memory_limit_by
 ```python
 import pyarrow as pa, polars as pl, goose
 
-with goose.connect(read_only=True) as db:
+with pygoose.connect(read_only=True) as db:
     db.import_arrow_stream("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
     arrow_table = pa.table(db.sql("SELECT id, OCTET_LENGTH(raw) AS nbytes FROM events ORDER BY id"))
     db.register("metrics", pl.DataFrame({"k": [1, 2], "v": [10, 20]}))
@@ -56,12 +57,12 @@ Use `register()` for a named input that stays available across queries. Local re
 
 ## Remote Coordinator & Async Jobs
 
-Pass an HTTP(S) URL to `goose.connect(...)` to stream Arrow IPC via Python stdlib (no `libgoose_dataframe` needed):
+Pass an HTTP(S) URL to `pygoose.connect(...)` to stream Arrow IPC via Python stdlib (no `libgoose_dataframe` needed):
 
 ```python
 import os, goose
 
-with goose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"],
+with pygoose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"],
                    workspace={"use": "sample.tpch"}, timeout=30) as db:
     job = db.submit("SELECT r_name FROM region WHERE r_regionkey = $key", {"key": 1})
     print(job.wait(timeout=10).progress(), job.result().fetchall())
@@ -75,9 +76,9 @@ Both local and remote sessions support `submit(...)` returning a `Job` (`job_id`
 
 | Symbol | Contract |
 | --- | --- |
-| `goose.version()` | Returns linked `libgoose_dataframe` version string (`"0.1.0"`) |
-| `goose.sql(sql, params=None)` | Runs SQL on `:memory:` and returns `QueryResult` |
-| `goose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None)` / `Database` | Opens embedded storage (`:memory:`, `.goose`, directory, `sample://`) or remote coordinator (`http(s)://` → `RemoteSession`) |
+| `pygoose.version()` | Returns linked `libgoose_dataframe` version string (`"0.1.0"`) |
+| `pygoose.sql(sql, params=None)` | Runs SQL on `:memory:` and returns `QueryResult` |
+| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None)` / `Database` | Opens embedded storage (`:memory:`, `.goose`, directory, `sample://`) or remote coordinator (`http(s)://` → `RemoteSession`) |
 | `db.session(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None, tenant_weight=None)` | Opens an isolated Copy-on-Write `Session` sharing `db` caches and scheduler |
 | `db.sql(sql, params=None)` / `db.execute(...)` / `db.submit(...)` | Sync (`QueryResult`) or async (`Job`) execution (also on `Session`/`RemoteSession`) |
 | `Job` (`.job_id`, `.state`, `.progress()`, `.wait(timeout=None)`, `.result()`, `.cancel()`) | Observes progress, waits/cancels local or remote jobs, and fetches `QueryResult` |

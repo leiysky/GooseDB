@@ -33,14 +33,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux artifacts are built in the manylinux_2_28 images so the
+          # released binaries require glibc 2.28, not the runner's 2.39.
           - runner: ubuntu-24.04
-            platform: manylinux_2_39_x86_64
+            platform: manylinux_2_28_x86_64
             target: x86_64-unknown-linux-gnu
             shared: libgoose_dataframe.so
+            container: quay.io/pypa/manylinux_2_28_x86_64:2026.12.04-1
           - runner: ubuntu-24.04-arm
-            platform: manylinux_2_39_aarch64
+            platform: manylinux_2_28_aarch64
             target: aarch64-unknown-linux-gnu
             shared: libgoose_dataframe.so
+            container: quay.io/pypa/manylinux_2_28_aarch64:2026.12.04-1
           - runner: macos-15
             platform: macosx_14_0_arm64
             target: aarch64-apple-darwin
@@ -57,15 +61,69 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Linux releases are built inside the manylinux_2_28 image. The runner's
+      # own glibc (2.39 on ubuntu-24.04) must not end up in the shipped
+      # binaries: `scripts/verify-release.sh` and the install gate below both
+      # check the result on 2.28-era and 2.35-era distributions.
+      - name: Build, verify and package in ${{ matrix.container }}
+        if: matrix.container
+        shell: bash
+        run: |
+          docker pull "${{ matrix.container }}"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/tmp/cargo \
+            -e RUSTUP_HOME=/tmp/rustup \
+            -e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
+            -e WHEEL_PLATFORM="$WHEEL_PLATFORM" \
+            -e TARGET="$TARGET" \
+            -e GITHUB_REF_TYPE="$GITHUB_REF_TYPE" \
+            -e GITHUB_REF_NAME="$GITHUB_REF_NAME" \
+            -e GITHUB_SHA="$GITHUB_SHA" \
+            -v "$PWD:/work" -w /work "${{ matrix.container }}" bash -euc '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              curl -LsSf https://astral.sh/uv/install.sh | sh
+              export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
+              cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-dataframe
+              scripts/verify-release.sh "target/$TARGET/release"
+              if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                package_tag="$GITHUB_REF_NAME"
+              else
+                package_tag="snapshot-${GITHUB_SHA:0:12}"
+              fi
+              [[ "$package_tag" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]
+              build_dir="target/$TARGET/release"
+              mkdir -p dist package/cli package/cabi/lib package/cabi/include
+              cp "$build_dir/goose" LICENSE README.md CHANGELOG.md package/cli/
+              cp "$build_dir/libgoose_dataframe.so" "$build_dir/libgoose_dataframe.a" package/cabi/lib/
+              cp crates/goose-dataframe/include/goose.h package/cabi/include/
+              cp LICENSE README.md package/cabi/
+              tar -czf "dist/goose-$package_tag-$TARGET.tar.gz" -C package/cli goose LICENSE README.md CHANGELOG.md
+              tar -czf "dist/libgoose_dataframe-$package_tag-$TARGET.tar.gz" -C package/cabi lib include LICENSE README.md
+              GOOSE_LIB_PATH="$build_dir/libgoose_dataframe.so" uv build --wheel --outdir dist python
+              uvx --from auditwheel --with patchelf auditwheel repair --plat "$WHEEL_PLATFORM" --only-plat -w dist dist/*.whl
+              scripts/verify-wheel.sh dist/*.whl
+            '
+
+      # macOS keeps the native toolchain; there is no glibc to pin.
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+        if: matrix.container == ''
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: matrix.container == ''
         with:
           key: ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.container == ''
       - name: Build and verify release binaries
+        if: matrix.container == ''
         run: |
           cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-dataframe
           scripts/verify-release.sh "target/$TARGET/release"
       - name: Package CLI and C sandbox
+        if: matrix.container == ''
         shell: bash
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -83,21 +141,12 @@ jobs:
           tar -czf "dist/goose-$package_tag-$TARGET.tar.gz" -C package/cli goose LICENSE README.md CHANGELOG.md
           tar -czf "dist/libgoose_dataframe-$package_tag-$TARGET.tar.gz" -C package/cabi lib include LICENSE README.md
       - name: Build and verify the platform wheel
+        if: matrix.container == ''
         shell: bash
         run: |
-          python3 -m venv "$RUNNER_TEMP/goose-build"
-          build_bin="$RUNNER_TEMP/goose-build/bin"
-          "$build_bin/python" -m pip install build
           export GOOSE_LIB_PATH="$PWD/target/$TARGET/release/$SHARED_LIBRARY"
-          if [[ "$RUNNER_OS" == macOS ]]; then export GOOSE_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"; fi
-          "$build_bin/python" -m build --wheel --outdir "$RUNNER_TEMP/wheels" python
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            "$build_bin/python" -m pip install auditwheel patchelf
-            PATH="$build_bin:$PATH" "$build_bin/auditwheel" repair --plat "$WHEEL_PLATFORM" --only-plat \
-              -w dist "$RUNNER_TEMP"/wheels/*.whl
-          else
-            cp "$RUNNER_TEMP"/wheels/*.whl dist/
-          fi
+          export GOOSE_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"
+          uv build --wheel --out-dir dist python
           scripts/verify-wheel.sh dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -115,18 +164,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build the Python source distribution
         run: |
-          python3 -m venv "$RUNNER_TEMP/goose-build"
-          "$RUNNER_TEMP/goose-build/bin/python" -m pip install build
-          GOOSE_NO_BUNDLE_LIB=1 "$RUNNER_TEMP/goose-build/bin/python" -m build --sdist --outdir "$PWD/dist" python
+          GOOSE_NO_BUNDLE_LIB=1 uv build --sdist --out-dir "$PWD/dist" python
           python3 -I scripts/verify-python-package.py dist/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-python
-          path: dist/goose-*.tar.gz
+          path: dist/pygoose-*.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+  install-gate:
+    name: Install gate on ${{ matrix.image }}
+    needs: [package]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:22.04"]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Run the CLI and install the wheel in ${{ matrix.image }}
+        shell: bash
+        run: |
+          tar -xzf dist/goose-*-x86_64-unknown-linux-gnu.tar.gz -C dist
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euc '
+            if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv ca-certificates curl
+            fi
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+            /dist/goose --version
+            uv venv --quiet /tmp/venv
+            uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
+            /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print('pygoose', m.version('pygoose'), '| engine', pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
+          '
 
   docker:
     name: Build multi-architecture image
@@ -165,7 +243,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [package, python, docker]
+    needs: [package, python, docker, install-gate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -184,8 +262,8 @@ jobs:
           cd dist
           shopt -s nullglob
           packages=(*.tar.gz *.whl)
-          sdists=(goose-[0-9]*.tar.gz)
-          wheels=(goose-*.whl)
+          sdists=(pygoose-[0-9]*.tar.gz)
+          wheels=(pygoose-*.whl)
           if [[ "${#packages[@]}" != 10 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 3 ]]; then
             echo "Expected six Rust archives, one Python sdist and three platform wheels." >&2
             exit 1
@@ -195,9 +273,32 @@ jobs:
             test -f "libgoose_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
           done
           prefix=${sdists[0]%.tar.gz}
-          [[ "$prefix" == "goose-${GITHUB_REF_NAME#v}" ]]
-          for platform in manylinux_2_39_x86_64 manylinux_2_39_aarch64 macosx_14_0_arm64; do
+          [[ "$prefix" == "pygoose-${GITHUB_REF_NAME#v}" ]]
+          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64; do
             test -f "$prefix-py3-none-$platform.whl"
           done
           sha256sum "${packages[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS --verify-tag --generate-notes
+
+  pypi:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: pypi
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Publish with trusted publishing
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(pypi/pygoose-*.whl pypi/pygoose-*.tar.gz)
+          printf 'uploading: %s\n' "${files[@]}"
+          uv publish --trusted-publishing always "${files[@]}"

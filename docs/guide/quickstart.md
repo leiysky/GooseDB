@@ -67,9 +67,9 @@ goose (local:memory/default)> .quit
 Install the zero-dependency Python package (`dependencies = []`, Python 3.10+):
 
 ```python
-import goose
+import pygoose
 
-with goose.connect("app.goose") as db:
+with pygoose.connect("app.goose") as db:
     db.sql("SELECT COUNT(*) AS n FROM daily_events").show()
 ```
 
@@ -82,6 +82,6 @@ goose serve --http 127.0.0.1:8080
 goose serve --http 0.0.0.0:8080 --dev-token   # non-loopback requires auth or --dev-token
 ```
 
-Open `http://127.0.0.1:8080/` for the Web Console, or connect via `goose --endpoint http://127.0.0.1:8080 "CALL tpch(6)"`, `goose.connect("http://127.0.0.1:8080")`, or the TypeScript and Go SDKs.
+Open `http://127.0.0.1:8080/` for the Web Console, or connect via `goose --endpoint http://127.0.0.1:8080 "CALL tpch(6)"`, `pygoose.connect("http://127.0.0.1:8080")`, or the TypeScript and Go SDKs.
 
 [Workspace DSL (`Goosefile`)](/guide/workspace-dsl) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Python](/embed/python) · [C ABI & Rust](/embed/c-abi-and-rust) · [HTTP SDKs (TS & Go)](/embed/sdks)

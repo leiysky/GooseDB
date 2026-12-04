@@ -25,9 +25,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "python" / "src"))
-import goose
-from goose._ipc import Reader
-from goose._remote import _HttpError, _ResultBody
+import pygoose as goose
+from pygoose._ipc import Reader
+from pygoose._remote import _HttpError, _ResultBody
 
 
 class RemoteStreamTest(unittest.TestCase):
@@ -36,7 +36,7 @@ class RemoteStreamTest(unittest.TestCase):
         with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
             body = io.BytesIO()
             request.side_effect = [record, record, body]
-            with patch("goose._remote.Reader") as reader:
+            with patch("pygoose._remote.Reader") as reader:
                 result = db.sql("SELECT 17")
             self.assertIs(result, reader.return_value.result.return_value)
             self.assertIs(reader.call_args.args[0], body)
@@ -68,7 +68,7 @@ class RemoteStreamTest(unittest.TestCase):
                     if len(attempts) == 1:
                         raise _HttpError(400, {"error": reason, "error_code": "invalid_sql"})
                     return record
-                with patch.object(db, "_request", request), patch("goose._remote.Reader"):
+                with patch.object(db, "_request", request), patch("pygoose._remote.Reader"):
                     db.sql("SELECT 17")
                 self.assertEqual(attempts[0].pop("result_mode"), "stream_arrow")
                 self.assertEqual(attempts[0], attempts[1])
@@ -99,7 +99,7 @@ class RemoteTest(unittest.TestCase):
         return goose.connect(self.endpoint, token="sdk-test-fixture", timeout=5, **kwargs)
 
     def test_remote_parameters_workspace_progress_and_types(self):
-        with patch("goose._ffi.library", side_effect=AssertionError("unexpected native load")):
+        with patch("pygoose._ffi.library", side_effect=AssertionError("unexpected native load")):
             with self.connect(workspace="use sample.tpch") as db:
                 self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchall(), [(5,)])
                 job = db.submit("SELECT $n AS n, CAST('123456789012345.67' AS DECIMAL(20,2)) AS d, "

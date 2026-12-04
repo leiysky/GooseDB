@@ -60,7 +60,7 @@ class BuildPython(build_py):
         super().run()
         if self.editable_mode:
             return
-        destination = Path(self.build_lib) / "goose" / "_lib" / LIBRARY
+        destination = Path(self.build_lib) / "pygoose" / "_lib" / LIBRARY
         if BUNDLE:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(find_library(), destination)

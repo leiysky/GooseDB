@@ -28,9 +28,9 @@ mount raw  directory "./events" { read_only = true }`,
   {
     label: 'Python',
     language: 'Python',
-    code: `import goose
+    code: `import pygoose
 
-with goose.connect() as db:
+with pygoose.connect() as db:
     db.sql(
         "SELECT r_name FROM sample.tpch.region WHERE r_regionkey < $k ORDER BY 1",
         params={"k": 3},

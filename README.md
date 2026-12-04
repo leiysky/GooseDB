@@ -39,20 +39,20 @@ With Python 3.10 or newer, build the engine and install the package from the rep
 
 ```sh
 cargo build --release --locked -p goose-dataframe
-python -m pip install ./python
+uv pip install ./python   # from PyPI: uv pip install pygoose
 ```
 
 ```python
-import goose
+import pygoose
 
-with goose.connect("app.goose") as db:
+with pygoose.connect("app.goose") as db:
     db.sql("SELECT r_name FROM sample.tpch.region WHERE r_regionkey < $k ORDER BY r_name", params={"k": 3}).show()
 
-with goose.connect(workspace="Goosefile") as db:
+with pygoose.connect(workspace="Goosefile") as db:
     db.sql("SHOW TABLES").show()
 ```
 
-For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `goose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/embed/python.md)
+For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `pygoose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/embed/python.md)
 
 ## From Laptop to Cluster
 

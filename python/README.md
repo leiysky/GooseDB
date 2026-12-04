@@ -1,25 +1,26 @@
-# goose Python Bindings
+# pygoose Python Bindings
 
 Zero-dependency Python 3.10+ client (`dependencies = []`) for local goose databases and remote HTTP coordinators.
 
 ## Installation
 
-Platform wheels (`py3-none-manylinux_2_39_*`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds, compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only installs):
+Platform wheels (`py3-none-manylinux_2_28_*`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds, compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only installs):
 
 ```sh
-pip install ./goose-<version>-py3-none-<platform>.whl   # prebuilt wheel
-cargo build --release --locked -p goose-dataframe && pip install -e ./python   # from source
+uv pip install pygoose                                 # from PyPI (equivalent: pip install pygoose)
+uv pip install ./pygoose-<version>-py3-none-<platform>.whl   # prebuilt wheel
+cargo build --release --locked -p goose-dataframe && uv pip install -e ./python   # from source
 ```
 
-Lookup order: `GOOSE_LIB_PATH` → bundled `goose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
+Lookup order: `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
 ## Local Database, `Goosefile` & Sessions
 
 ```python
-import goose
-print(goose.version())
-q6 = goose.sql("CALL tpch(6)").to_pylist()
-with goose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
+import pygoose
+print(pygoose.version())
+q6 = pygoose.sql("CALL tpch(6)").to_pylist()
+with pygoose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", read_only=False,
                    tenant_id="analytics", tenant_weight=200) as db:
     res = db.sql(
@@ -42,7 +43,7 @@ with goose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_limi
 ```python
 import pyarrow as pa, polars as pl, goose
 
-with goose.connect(read_only=True) as db:
+with pygoose.connect(read_only=True) as db:
     db.import_arrow_stream("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
     arrow_table = pa.table(db.sql("SELECT id, OCTET_LENGTH(raw) AS nbytes FROM events ORDER BY id"))
     db.register("metrics", pl.DataFrame({"k": [1, 2], "v": [10, 20]}))
@@ -60,7 +61,7 @@ Pass an HTTP(S) URL to stream Arrow IPC via Python stdlib without loading `libgo
 ```python
 import os, goose
 
-with goose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"]) as db:
+with pygoose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"]) as db:
     job = db.submit("SELECT COUNT(*) AS regions FROM sample.tpch.region")
     print(job.wait(timeout=10).result().to_pydict())
 ```
@@ -73,8 +74,8 @@ Exports (`dir(goose) == sorted(goose.__all__)`): `GooseError`, `Database`, `Job`
 
 | Symbol | Contract |
 | --- | --- |
-| `goose.version()` / `goose.sql(sql, params=None)` | Linked library version / one-shot `:memory:` query |
-| `goose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`.goose`, dir, `sample://`) or HTTP(S) coordinator; `.session(...)` for CoW sessions |
+| `pygoose.version()` / `pygoose.sql(sql, params=None)` | Linked library version / one-shot `:memory:` query |
+| `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`.goose`, dir, `sample://`) or HTTP(S) coordinator; `.session(...)` for CoW sessions |
 | `sql(sql, params=None)` (`.execute`) / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async `Job` (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open DB-API `Cursor` (`execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`) |
 | `apply_workspace(ws)` / `mount(...)` / `unmount(...)` / `cancel()` / `progress()` / `close()` | Update workspace or remote mounts, cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream/array, `LazyFrame`, or `__dataframe__` producer on `Database` or `Session` |

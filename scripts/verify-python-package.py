@@ -31,7 +31,7 @@ def verify_wheel(path):
     }.get(sys.platform, "libgoose_dataframe.so")
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
-        if f"goose/_lib/{library}" not in names or any(".data/purelib/" in n for n in names):
+        if f"pygoose/_lib/{library}" not in names or any(".data/purelib/" in n for n in names):
             raise ValueError(f"Invalid platform library layout in {path.name}")
         (metadata_path,) = [n for n in names if n.endswith(".dist-info/WHEEL")]
         metadata = message_from_bytes(wheel.read(metadata_path))
@@ -45,7 +45,7 @@ def verify_wheel(path):
 def verify_sdist(path):
     with tarfile.open(path, "r:gz") as archive:
         names = archive.getnames()
-        if not any(n.endswith("/src/goose/__init__.py") for n in names):
+        if not any(n.endswith("/src/pygoose/__init__.py") for n in names):
             raise ValueError("Missing Python source in distribution")
         if any("/_lib/" in n or n.endswith((".so", ".dylib", ".dll")) or ".so." in n for n in names):
             raise ValueError("Source distribution contains a native library")

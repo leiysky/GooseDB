@@ -49,20 +49,63 @@ jobs:
       - name: Build the documentation site
         run: npm --prefix docs ci && npm --prefix docs run build
       - run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The host wheel is a layout/API smoke test only: it is built against this
+      # runner's glibc, so it cannot be tagged manylinux_2_28. The install gate
+      # job below builds and installs the wheel the way releases are built.
       - name: Build and verify the installed Python wheel
         env:
           GOOSE_LIB_PATH: ${{ github.workspace }}/target/debug/libgoose_dataframe.so
         run: |
-          python3 -m venv "$RUNNER_TEMP/goose-build"
-          build_bin="$RUNNER_TEMP/goose-build/bin"
-          "$build_bin/python" -m pip install build auditwheel patchelf
-          "$build_bin/python" -m build --wheel --outdir "$RUNNER_TEMP/wheels" python
-          PATH="$build_bin:$PATH" "$build_bin/auditwheel" repair --plat manylinux_2_39_x86_64 --only-plat \
-            -w "$RUNNER_TEMP/repaired" "$RUNNER_TEMP"/wheels/*.whl
-          scripts/verify-wheel.sh "$RUNNER_TEMP"/repaired/*.whl
-          GOOSE_NO_BUNDLE_LIB=1 "$build_bin/python" -m build --sdist --outdir "$RUNNER_TEMP/sdist" python
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels" python
+          scripts/verify-wheel.sh "$RUNNER_TEMP"/wheels/*.whl
+          GOOSE_NO_BUNDLE_LIB=1 uv build --sdist --out-dir "$RUNNER_TEMP/sdist" python
           python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/sdist/*.tar.gz
       - run: cargo x bench --quick
+
+  python-install-gate:
+    name: Python install gate on ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:22.04"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Build the wheel in the same baseline the release uses, then install it
+      # on distributions older than the runner: this is what keeps a newer
+      # glibc from silently coming back.
+      - name: Build the wheel in manylinux_2_28
+        shell: bash
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/tmp/cargo \
+            -e RUSTUP_HOME=/tmp/rustup \
+            -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64:2026.12.04-1 bash -euc '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              curl -LsSf https://astral.sh/uv/install.sh | sh
+              export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
+              cargo build -p goose-dataframe
+              mkdir -p dist
+              GOOSE_LIB_PATH="$PWD/target/debug/libgoose_dataframe.so" uv build --wheel --out-dir dist python
+              uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist dist/*.whl
+            '
+      - name: Install and query in ${{ matrix.image }}
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euc '
+            if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv ca-certificates curl
+            fi
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+            uv venv --quiet /tmp/venv
+            uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
+            /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print('pygoose', m.version('pygoose'), '| engine', pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
+          '
 
   test:
     strategy:
@@ -85,7 +128,7 @@ jobs:
 
   required:
     if: ${{ always() }}
-    needs: [check, test]
+    needs: [check, test, python-install-gate]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass
