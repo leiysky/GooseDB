@@ -87,14 +87,6 @@ fn read_expressions(sql: &str, tokens: &[Token<'_>]) -> exn::Result<Vec<ExprWith
         .collect()
 }
 
-fn read_expression(sql: &str, tokens: &[Token<'_>]) -> exn::Result<SqlExpr, SqlError> {
-    let mut expressions = read_expressions(sql, tokens)?;
-    if expressions.len() != 1 || expressions[0].alias.is_some() {
-        exn::bail!(SqlError::invalid_sql("Expected one expression"));
-    }
-    Ok(expressions.pop().expect("one expression").expr)
-}
-
 pub(crate) type ParsedExploratory = (Exploratory, Option<ast::QueryModifiers>);
 
 pub(crate) fn parse_exploratory(
@@ -208,7 +200,7 @@ pub(crate) fn parse_exploratory(
             }
             on = &on[..at];
         }
-        let on = read_expression(sql, on)?;
+        let on = crate::syntax::parser::expression(sql, on)?;
         let mut agg = &column_syntax[using + 1..];
         let group_by = top_level_where(agg, |i| {
             word(agg.get(i), "GROUP") && word(agg.get(i + 1), "BY")
@@ -223,7 +215,7 @@ pub(crate) fn parse_exploratory(
         } else {
             None
         };
-        let aggregate = read_expression(sql, agg)?;
+        let aggregate = crate::syntax::parser::expression(sql, agg)?;
         Ok(Some((
             Exploratory::Pivot {
                 input,

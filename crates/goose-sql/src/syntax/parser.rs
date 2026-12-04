@@ -57,6 +57,11 @@ pub(super) fn statement_body<'a>(
     complete(sql, tokens, end, statement::statement)
 }
 
+pub(super) fn expression<'a>(sql: &'a str, tokens: &[Token<'a>]) -> SqlResult<Expr> {
+    let end = tokens.last().map_or(sql.len(), |t| t.span.end);
+    complete(sql, tokens, end, production(Grammar::expr))
+}
+
 pub(crate) fn projection_list<'a>(
     sql: &'a str,
     tokens: &[Token<'a>],

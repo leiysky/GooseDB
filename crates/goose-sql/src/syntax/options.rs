@@ -19,70 +19,54 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 
+use super::Kind;
+use super::Token;
 use crate::error::SqlError;
 use crate::syntax::ast::{self};
-use crate::syntax::command::Token;
-use crate::syntax::command::TokenWithSpan;
 
-pub(crate) fn is_word_ci(tok: &Token, expected: &str) -> bool {
-    matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected))
+pub(super) fn token_as_ident(tok: &Token<'_>) -> Option<String> {
+    tok.is_identifier().then(|| tok.value())
 }
 
-pub(crate) fn token_as_ident(tok: &Token) -> Option<String> {
-    match tok {
-        Token::Word(w) => Some(w.value.clone()),
-        _ => None,
-    }
+pub(super) fn token_as_string_or_ident(tok: &Token<'_>) -> Option<String> {
+    (tok.is_identifier() || tok.is_option_string()).then(|| tok.value())
 }
 
-pub(crate) fn token_as_string_or_ident(tok: &Token) -> Option<String> {
-    match tok {
-        Token::String(s) => Some(s.clone()),
-        Token::Word(w) => Some(w.value.clone()),
-        _ => None,
-    }
-}
-
-fn partition_identifier(token: &Token) -> Option<ast::Ident> {
-    match token {
-        Token::Word(word) => Some(match word.quote_style {
-            Some(quote) => ast::Ident::with_quote(quote, &word.value),
-            None => ast::Ident::new(&word.value),
-        }),
-        Token::String(value) => Some(ast::Ident::new(value)),
-        _ => None,
-    }
+fn partition_identifier(token: &Token<'_>) -> Option<ast::Ident> {
+    let value = token_as_string_or_ident(token)?;
+    Some(ast::Ident {
+        value,
+        quote_style: (token.kind == Kind::Identifier).then(|| token.text.as_bytes()[0] as char),
+        span: Some(token.span),
+    })
 }
 
 pub(crate) fn parse_partition_list_tokens(
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
     mut idx: usize,
     out: &mut Vec<ast::Ident>,
 ) -> exn::Result<usize, SqlError> {
-    if tokens
-        .get(idx)
-        .is_some_and(|t| matches!(t.token, Token::LParen))
-    {
+    if tokens.get(idx).is_some_and(|t| t.text == "(") {
         let close_idx = find_matching_rparen(tokens, idx)
             .ok_or_else(|| SqlError::invalid_sql("Unmatched '(' in PARTITION_BY list"))?;
         let inner = &tokens[idx + 1..close_idx];
         let mut i = 0usize;
         while i < inner.len() {
-            let col_name = partition_identifier(&inner[i].token).ok_or_else(|| {
+            let col_name = partition_identifier(&inner[i]).ok_or_else(|| {
                 SqlError::invalid_sql(format!(
                     "Expected column name in PARTITION_BY list, got '{}'",
-                    inner[i].token
+                    inner[i]
                 ))
             })?;
             out.push(col_name);
             i += 1;
             if i < inner.len() {
-                if matches!(inner[i].token, Token::Comma) {
+                if inner[i].text == "," {
                     i += 1;
                 } else {
                     return Err(exn::Exn::new(SqlError::invalid_sql(format!(
                         "Expected ',' in PARTITION_BY list, got '{}'",
-                        inner[i].token
+                        inner[i]
                     ))));
                 }
             }
@@ -90,9 +74,9 @@ pub(crate) fn parse_partition_list_tokens(
         return Ok(close_idx + 1);
     }
 
-    match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::String(s)) => {
-            for part in s.split(',') {
+    match tokens.get(idx) {
+        Some(t) if t.is_option_string() => {
+            for part in t.value().split(',') {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
                     out.push(ast::Ident::new(trimmed));
@@ -345,23 +329,20 @@ impl EtlOptionBuilder {
 
     pub(crate) fn apply_tokens(
         &mut self,
-        tokens: &[&TokenWithSpan],
+        tokens: &[Token<'_>],
         ctx_name: &str,
     ) -> exn::Result<(), SqlError> {
         let mut idx = 0usize;
         while idx < tokens.len() {
-            let mut key = token_as_string_or_ident(&tokens[idx].token).ok_or_else(|| {
+            let mut key = token_as_string_or_ident(&tokens[idx]).ok_or_else(|| {
                 SqlError::invalid_sql(format!(
                     "Expected option name in {ctx_name} options, got '{}'",
-                    tokens[idx].token
+                    tokens[idx]
                 ))
             })?;
             idx += 1;
-            if tokens
-                .get(idx)
-                .is_some_and(|token| token.token == Token::Period)
-            {
-                let Some(Token::Word(word)) = tokens.get(idx + 1).map(|token| &token.token) else {
+            if tokens.get(idx).is_some_and(|token| token.text == ".") {
+                let Some(word) = tokens.get(idx + 1).filter(|t| t.is_identifier()) else {
                     exn::bail!(SqlError::invalid_sql(
                         "Missing column after dotted option prefix"
                     ));
@@ -373,23 +354,16 @@ impl EtlOptionBuilder {
                 key.make_ascii_lowercase();
             }
 
-            if key == "overwrite"
-                && tokens
-                    .get(idx)
-                    .is_none_or(|token| matches!(token.token, Token::Comma))
-            {
+            if key == "overwrite" && tokens.get(idx).is_none_or(|token| token.text == ",") {
                 self.apply_scalar(&key, "true", ctx_name)?;
                 idx += usize::from(idx < tokens.len());
                 continue;
             }
-            if key == "partition" && tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "BY")) {
+            if key == "partition" && tokens.get(idx).is_some_and(|t| t.word("BY")) {
                 key = "partition_by".to_string();
                 idx += 1;
             }
-            if tokens
-                .get(idx)
-                .is_some_and(|t| matches!(t.token, Token::Eq))
-            {
+            if tokens.get(idx).is_some_and(|t| t.text == "=") {
                 idx += 1;
             }
             if idx >= tokens.len() {
@@ -401,18 +375,18 @@ impl EtlOptionBuilder {
             if key == "partition_by" || key == "partition" {
                 idx = parse_partition_list_tokens(tokens, idx, &mut self.partition_by)?;
             } else {
-                let raw = scalar_option_token(&tokens[idx].token, &key)?;
+                let raw = scalar_option_token(&tokens[idx], &key)?;
                 self.apply_scalar(&key, &raw, ctx_name)?;
                 idx += 1;
             }
 
             if idx < tokens.len() {
-                if matches!(tokens[idx].token, Token::Comma) {
+                if tokens[idx].text == "," {
                     idx += 1;
                 } else {
                     return Err(exn::Exn::new(SqlError::invalid_sql(format!(
                         "Expected ',' between {ctx_name} options, got '{}'",
-                        tokens[idx].token
+                        tokens[idx]
                     ))));
                 }
             }
@@ -423,7 +397,7 @@ impl EtlOptionBuilder {
 
 pub(crate) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<String, SqlError> {
     match token {
-        Token::Number(s) => Ok(s.clone()),
+        n if n.kind == Kind::Number => Ok(n.value()),
         other => token_as_string_or_ident(other).ok_or_else(|| {
             SqlError::invalid_sql(format!(
                 "Option '{key}' expects a literal or identifier, got '{other}'"
@@ -433,12 +407,12 @@ pub(crate) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<Strin
     }
 }
 
-pub(crate) fn find_matching_rparen(tokens: &[&TokenWithSpan], open_idx: usize) -> Option<usize> {
+pub(crate) fn find_matching_rparen(tokens: &[Token<'_>], open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, tok) in tokens.iter().enumerate().skip(open_idx) {
-        match tok.token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
+        match tok.text {
+            "(" => depth += 1,
+            ")" => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(i);

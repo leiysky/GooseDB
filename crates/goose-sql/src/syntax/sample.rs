@@ -16,7 +16,8 @@ use std::collections::HashSet;
 
 use goose_ir::SinkFormat;
 
-use crate::syntax::command::Token;
+use super::Kind;
+use super::Token;
 use crate::SqlError;
 #[derive(Debug, Clone)]
 pub struct SampleLoadSpec {
@@ -47,29 +48,23 @@ pub(crate) struct SampleQueryCall {
     pub(crate) query_nr: i32,
 }
 
-fn is_word(token: Option<&Token>, expected: &str) -> bool {
-    matches!(token, Some(Token::Word(word))
-        if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected))
-}
-
-pub(super) fn parse_call(body: &[super::Token<'_>]) -> exn::Result<SampleCall, SqlError> {
-    let tokens: Vec<_> = super::command::spanned(body)
-        .into_iter()
-        .map(|t| t.token)
-        .collect();
-    let tokens = tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(&tokens);
-    let [_, Token::Word(procedure), Token::LParen, args @ .., Token::RParen] = tokens else {
+pub(super) fn parse_call(tokens: &[Token<'_>]) -> exn::Result<SampleCall, SqlError> {
+    let tokens = match tokens {
+        [body @ .., Token { text: ";", .. }] => body,
+        _ => tokens,
+    };
+    let [_, procedure, Token { text: "(", .. }, args @ .., Token { text: ")", .. }] = tokens else {
         exn::bail!(SqlError::invalid_sql("Expected CALL procedure(...)"));
     };
-    if procedure.quote_style.is_some() {
+    if procedure.kind != Kind::Word {
         exn::bail!(SqlError::invalid_sql(
             "Expected an unquoted sample procedure name"
         ));
     }
     let args = split_arguments(args)?;
-    let call = match procedure.value.to_ascii_lowercase().as_str() {
+    let call = match procedure.text.to_ascii_lowercase().as_str() {
         "dbgen" | "load_sample" => {
-            let (dataset, options) = if procedure.value.eq_ignore_ascii_case("dbgen") {
+            let (dataset, options) = if procedure.text.eq_ignore_ascii_case("dbgen") {
                 ("tpch".to_owned(), args.as_slice())
             } else {
                 let Some((dataset, options)) = args.split_first() else {
@@ -80,16 +75,14 @@ pub(super) fn parse_call(body: &[super::Token<'_>]) -> exn::Result<SampleCall, S
             SampleCall::Load(Box::new(parse_load_spec(dataset, options)?))
         }
         "tpch" | "sample_query" => {
-            let (dataset, query) = match (
-                procedure.value.eq_ignore_ascii_case("tpch"),
-                args.as_slice(),
-            ) {
-                (true, [query]) => ("tpch".to_owned(), *query),
-                (false, [dataset, query]) => (literal_sample_name(dataset, "dataset")?, *query),
-                _ => exn::bail!(SqlError::invalid_sql(
-                    "Expected CALL tpch(query_nr) or CALL sample_query('dataset', query_nr)"
-                )),
-            };
+            let (dataset, query) =
+                match (procedure.text.eq_ignore_ascii_case("tpch"), args.as_slice()) {
+                    (true, [query]) => ("tpch".to_owned(), *query),
+                    (false, [dataset, query]) => (literal_sample_name(dataset, "dataset")?, *query),
+                    _ => exn::bail!(SqlError::invalid_sql(
+                        "Expected CALL tpch(query_nr) or CALL sample_query('dataset', query_nr)"
+                    )),
+                };
             let query_nr = number_token(query, "query_nr")?
                 .parse::<i32>()
                 .ok()
@@ -104,7 +97,7 @@ pub(super) fn parse_call(body: &[super::Token<'_>]) -> exn::Result<SampleCall, S
     Ok(call)
 }
 
-fn split_arguments(tokens: &[Token]) -> exn::Result<Vec<&[Token]>, SqlError> {
+fn split_arguments<'a, 's>(tokens: &'a [Token<'s>]) -> exn::Result<Vec<&'a [Token<'s>]>, SqlError> {
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
@@ -112,22 +105,22 @@ fn split_arguments(tokens: &[Token]) -> exn::Result<Vec<&[Token]>, SqlError> {
     let mut expected = Vec::new();
     let mut start = 0;
     for (index, token) in tokens.iter().enumerate() {
-        match token {
-            Token::LParen => expected.push(Token::RParen),
-            Token::LBracket => expected.push(Token::RBracket),
-            Token::RParen | Token::RBracket => {
-                if expected.pop().as_ref() != Some(token) {
+        match token.text {
+            "(" => expected.push(")"),
+            "[" => expected.push("]"),
+            ")" | "]" => {
+                if expected.pop() != Some(token.text) {
                     exn::bail!(SqlError::invalid_sql("Unmatched sample argument delimiter"));
                 }
             }
-            Token::Comma if expected.is_empty() => {
+            "," if expected.is_empty() => {
                 if index == start {
                     exn::bail!(SqlError::invalid_sql("Empty sample argument"));
                 }
                 args.push(&tokens[start..index]);
                 start = index + 1;
             }
-            Token::SemiColon => {
+            ";" => {
                 exn::bail!(SqlError::invalid_sql("Expected a single CALL statement"))
             }
             _ => {}
@@ -142,7 +135,7 @@ fn split_arguments(tokens: &[Token]) -> exn::Result<Vec<&[Token]>, SqlError> {
 
 fn literal_sample_name(tokens: &[Token], arg: &str) -> exn::Result<String, SqlError> {
     match tokens {
-        [Token::String(name)] => scan_component(name, arg),
+        [t] if t.is_option_string() => scan_component(&t.value(), arg),
         _ => exn::bail!(SqlError::invalid_sql(format!(
             "Expected a string literal for {arg}"
         ))),
@@ -164,7 +157,16 @@ fn identifier_component(value: &str) -> bool {
 
 fn number_token<'a>(tokens: &'a [Token], key: &str) -> exn::Result<&'a str, SqlError> {
     match tokens {
-        [Token::Number(n)] | [Token::Plus, Token::Number(n)] => Ok(n),
+        [Token {
+            kind: Kind::Number,
+            text: n,
+            ..
+        }]
+        | [Token { text: "+", .. }, Token {
+            kind: Kind::Number,
+            text: n,
+            ..
+        }] => Ok(n),
         _ => exn::bail!(SqlError::invalid_sql(format!(
             "Expected a nonnegative numeric literal for {key}"
         ))),
@@ -184,7 +186,12 @@ pub(crate) fn parse_scale_factor(raw: &str) -> exn::Result<f64, SqlError> {
 
 fn scale_factor_token(tokens: &[Token]) -> exn::Result<f64, SqlError> {
     // Accept signed zero, which has the same scale as zero.
-    if let [Token::Minus, Token::Number(n)] = tokens {
+    if let [Token { text: "-", .. }, Token {
+        kind: Kind::Number,
+        text: n,
+        ..
+    }] = tokens
+    {
         return parse_scale_factor(&format!("-{n}"));
     }
     parse_scale_factor(number_token(tokens, "sf")?)
@@ -197,10 +204,10 @@ pub(crate) fn parse_seed(raw: &str) -> exn::Result<u64, SqlError> {
 
 fn bool_token(tokens: &[Token], key: &str) -> exn::Result<bool, SqlError> {
     if tokens.len() == 1 {
-        if is_word(tokens.first(), "TRUE") {
+        if tokens.first().is_some_and(|t| t.word("TRUE")) {
             return Ok(true);
         }
-        if is_word(tokens.first(), "FALSE") {
+        if tokens.first().is_some_and(|t| t.word("FALSE")) {
             return Ok(false);
         }
     }
@@ -209,27 +216,28 @@ fn bool_token(tokens: &[Token], key: &str) -> exn::Result<bool, SqlError> {
     )));
 }
 
-fn text_token<'a>(tokens: &'a [Token], key: &str) -> exn::Result<&'a str, SqlError> {
-    match tokens {
-        [Token::String(text)] => Ok(text),
-        [Token::Word(word)] => Ok(&word.value),
-        _ => exn::bail!(SqlError::invalid_sql(format!(
-            "Expected a name or string for {key}"
-        ))),
+fn text_token(tokens: &[Token<'_>], key: &str) -> exn::Result<String, SqlError> {
+    if let [t] = tokens {
+        if let Some(value) = super::options::token_as_string_or_ident(t) {
+            return Ok(value);
+        }
     }
+    exn::bail!(SqlError::invalid_sql(format!(
+        "Expected a name or string for {key}"
+    )));
 }
 
 fn name_option(tokens: &[Token], key: &str, allow_empty: bool) -> exn::Result<String, SqlError> {
     let name = text_token(tokens, key)?;
-    if (!allow_empty && name.is_empty()) || !identifier_component(name) {
+    if (!allow_empty && name.is_empty()) || !identifier_component(&name) {
         exn::bail!(SqlError::invalid_sql(format!("Invalid sample {key} name")));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 fn qualifier_option(tokens: &[Token], key: &str) -> exn::Result<String, SqlError> {
     let mut name = name_option(tokens, key, false)?;
-    if matches!(tokens, [Token::Word(word)] if word.quote_style.is_none()) {
+    if matches!(tokens, [t] if t.kind == Kind::Word) {
         name.make_ascii_lowercase();
     }
     Ok(name)
@@ -237,24 +245,27 @@ fn qualifier_option(tokens: &[Token], key: &str) -> exn::Result<String, SqlError
 
 fn parse_tables(mut tokens: &[Token]) -> exn::Result<Vec<String>, SqlError> {
     let mut tables = match tokens {
-        [Token::String(names)] => names
+        [t] if t.is_option_string() => t
+            .value()
             .split(',')
             .map(|name| scan_component(name.trim(), "table"))
             .collect::<exn::Result<Vec<_>, _>>()?,
         _ => {
-            if is_word(tokens.first(), "ARRAY") {
+            if tokens.first().is_some_and(|t| t.word("ARRAY")) {
                 tokens = &tokens[1..];
-                if tokens.first() != Some(&Token::LBracket) {
+                if tokens.first().is_none_or(|t| t.text != "[") {
                     exn::bail!(SqlError::invalid_sql("Expected an array of sample tables"));
                 }
             }
             let args = match tokens {
-                [Token::LParen, inner @ .., Token::RParen]
-                | [Token::LBracket, inner @ .., Token::RBracket] => split_arguments(inner)?,
+                [Token { text: "(", .. }, inner @ .., Token { text: ")", .. }]
+                | [Token { text: "[", .. }, inner @ .., Token { text: "]", .. }] => {
+                    split_arguments(inner)?
+                }
                 _ => vec![tokens],
             };
             args.into_iter()
-                .map(|arg| scan_component(text_token(arg, "table")?, "table"))
+                .map(|arg| scan_component(&text_token(arg, "table")?, "table"))
                 .collect::<exn::Result<Vec<_>, _>>()?
         }
     };
@@ -295,11 +306,13 @@ fn parse_load_spec(dataset: String, options: &[&[Token]]) -> exn::Result<SampleL
     let mut seen = HashSet::new();
     for (index, option) in options.iter().enumerate() {
         let (option_name, value) = match option {
-            [Token::Word(name), Token::Eq | Token::RArrow, value @ ..]
-                if name.quote_style.is_none() =>
-            {
-                (name.value.to_ascii_lowercase(), value)
-            }
+            [Token {
+                kind: Kind::Word,
+                text: name,
+                ..
+            }, Token {
+                text: "=" | "=>", ..
+            }, value @ ..] => (name.to_ascii_lowercase(), value),
             _ if index == 0 => ("sf".to_owned(), *option),
             _ => exn::bail!(SqlError::invalid_sql(
                 "Expected a sample load option in the form name = value"
@@ -325,7 +338,7 @@ fn parse_load_spec(dataset: String, options: &[&[Token]]) -> exn::Result<SampleL
                 let format = if format.trim().eq_ignore_ascii_case("temp") {
                     SinkFormat::Memory
                 } else {
-                    SinkFormat::from_str_or_custom(format).map_err(SqlError::from)?
+                    SinkFormat::from_str_or_custom(&format).map_err(SqlError::from)?
                 };
                 if matches!(format, SinkFormat::Csv | SinkFormat::Jsonl) {
                     exn::bail!(SqlError::invalid_sql("Unsupported sample load format"));
@@ -333,8 +346,8 @@ fn parse_load_spec(dataset: String, options: &[&[Token]]) -> exn::Result<SampleL
                 spec.format = Some(format);
             }
             "location" => match value {
-                [Token::String(location)] if !location.trim().is_empty() => {
-                    spec.location = Some(location.clone());
+                [t] if t.is_option_string() && !t.value().trim().is_empty() => {
+                    spec.location = Some(t.value());
                 }
                 _ => exn::bail!(SqlError::invalid_sql(
                     "LOCATION requires a nonempty string literal"

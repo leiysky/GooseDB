@@ -16,7 +16,6 @@
 
 pub use goose_ir::SourceSpan;
 pub(crate) mod ast;
-pub(crate) mod command;
 pub(crate) mod context;
 pub(crate) mod ddl;
 pub(crate) mod exploratory;
@@ -87,6 +86,17 @@ impl Token<'_> {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
     }
 
+    fn is_identifier(self) -> bool {
+        matches!(self.kind, Kind::Word | Kind::Identifier)
+    }
+
+    // Storage and CALL options accept quoted SQL literals, including E and N forms.
+    // Dollar-quoted text belongs to query expressions.
+    fn is_option_string(self) -> bool {
+        matches!(self.kind, Kind::EscapedString | Kind::NationalString)
+            || (self.kind == Kind::String && self.text.starts_with('\''))
+    }
+
     pub(super) fn value(self) -> String {
         if self.kind == Kind::NationalString {
             return self.text[2..self.text.len() - 1].replace("''", "'");
@@ -105,6 +115,12 @@ impl Token<'_> {
             return self.text[1..self.text.len() - 1].replace(&quote.repeat(2), quote);
         }
         self.text.to_owned()
+    }
+}
+
+impl std::fmt::Display for Token<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text)
     }
 }
 

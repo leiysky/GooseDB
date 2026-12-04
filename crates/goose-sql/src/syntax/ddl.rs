@@ -18,16 +18,15 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 
+use super::Kind;
+use super::Token;
 use crate::error::SqlError;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::Ident;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::Statement;
-use crate::syntax::command::Token;
-use crate::syntax::command::TokenWithSpan;
 use crate::syntax::options::find_matching_rparen;
 use crate::syntax::options::infer_copy_format_from_target;
-use crate::syntax::options::is_word_ci;
 use crate::syntax::options::parse_partition_list_tokens;
 use crate::syntax::options::scalar_option_token;
 use crate::syntax::options::token_as_ident;
@@ -80,8 +79,7 @@ pub(super) fn copy_statement(
     input: &super::SqlInput<'_>,
     body: &[super::Token<'_>],
 ) -> exn::Result<Statement, SqlError> {
-    let tokens = super::command::spanned(body);
-    parse_copy(input, &tokens.iter().collect::<Vec<_>>())
+    parse_copy(input, body)
 }
 
 pub(crate) fn parse_create_table(
@@ -89,60 +87,43 @@ pub(crate) fn parse_create_table(
     body: &[super::Token<'_>],
 ) -> exn::Result<Option<ParsedCreate>, SqlError> {
     let sql = input.sql;
-    let raw_tokens = super::command::spanned(body);
-    let tokens = &raw_tokens.iter().collect::<Vec<_>>()[..];
+    let tokens = body;
     let mut idx = 1usize;
     let mut or_replace = false;
-    if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "OR"))
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|t| is_word_ci(&t.token, "REPLACE"))
+    if tokens.get(idx).is_some_and(|t| t.word("OR"))
+        && tokens.get(idx + 1).is_some_and(|t| t.word("REPLACE"))
     {
         or_replace = true;
         idx += 2;
     }
 
-    let temporary = tokens.get(idx).is_some_and(|token| {
-        is_word_ci(&token.token, "TEMP") || is_word_ci(&token.token, "TEMPORARY")
-    });
+    let temporary = tokens
+        .get(idx)
+        .is_some_and(|token| token.word("TEMP") || token.word("TEMPORARY"));
     idx += usize::from(temporary);
     let mut format_explicit = false;
     let mut format = SinkFormat::Parquet;
-    if tokens
-        .get(idx)
-        .is_some_and(|t| is_word_ci(&t.token, "EXTERNAL"))
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
+    if tokens.get(idx).is_some_and(|t| t.word("EXTERNAL"))
+        && tokens.get(idx + 1).is_some_and(|t| t.word("TABLE"))
     {
         exn::bail!(SqlError::invalid_sql(
                 "CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)"
             ));
     }
-    if tokens
-        .get(idx)
-        .is_some_and(|t| is_word_ci(&t.token, "ICEBERG"))
-    {
+    if tokens.get(idx).is_some_and(|t| t.word("ICEBERG")) {
         format = SinkFormat::Iceberg;
         format_explicit = true;
         idx += 1;
     }
-    if !tokens
-        .get(idx)
-        .is_some_and(|t| is_word_ci(&t.token, "TABLE"))
-    {
+    if !tokens.get(idx).is_some_and(|t| t.word("TABLE")) {
         return Ok(None);
     }
     idx += 1;
 
     let mut if_not_exists = false;
-    if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "IF"))
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|t| is_word_ci(&t.token, "NOT"))
-        && tokens
-            .get(idx + 2)
-            .is_some_and(|t| is_word_ci(&t.token, "EXISTS"))
+    if tokens.get(idx).is_some_and(|t| t.word("IF"))
+        && tokens.get(idx + 1).is_some_and(|t| t.word("NOT"))
+        && tokens.get(idx + 2).is_some_and(|t| t.word("EXISTS"))
     {
         if_not_exists = true;
         idx += 3;
@@ -161,10 +142,7 @@ pub(crate) fn parse_create_table(
     let mut declared_columns = None;
     let mut partition_columns = Vec::new();
     let mut column_overrides = Vec::new();
-    if tokens
-        .get(idx)
-        .is_some_and(|t| matches!(t.token, Token::LParen))
-    {
+    if tokens.get(idx).is_some_and(|t| t.text == "(") {
         let close = find_matching_rparen(tokens, idx)
             .ok_or_else(|| SqlError::invalid_sql("Unmatched CREATE TABLE column list"))?;
         let columns = &tokens[idx + 1..close];
@@ -219,10 +197,7 @@ pub(crate) fn parse_create_table(
         let Some(schema) = declared_columns else {
             return Ok(None);
         };
-        if tokens[idx..]
-            .iter()
-            .any(|token| !matches!(token.token, Token::SemiColon))
-        {
+        if tokens[idx..].iter().any(|token| token.text != ";") {
             exn::bail!(SqlError::invalid_sql("Expected exactly 1 SQL statement"));
         }
         return Ok(Some(ParsedCreate {
@@ -263,7 +238,7 @@ pub(crate) fn parse_create_table(
 /// Strip storage modifiers at column-definition depth, leaving types and nullability to the column
 /// grammar.
 fn column_modifiers(
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
     options: &mut Vec<ColumnOverride>,
 ) -> exn::Result<Vec<crate::SourceSpan>, SqlError> {
     let mut omitted = Vec::new();
@@ -271,52 +246,50 @@ fn column_modifiers(
     let mut start = 0usize;
     let mut idx = 0usize;
     while idx < tokens.len() {
-        let token = &tokens[idx].token;
-        if depth == 0 && idx >= start + 2 {
-            if let Token::Word(word) = token {
-                if let Some(setting) = word
-                    .quote_style
-                    .is_none()
-                    .then(|| ColumnSetting::parse(&word.value))
-                    .flatten()
-                {
-                    let Some(Token::String(value)) = tokens.get(idx + 1).map(|t| &t.token) else {
-                        exn::bail!(SqlError::invalid_sql(
-                            "Column ENCODING/COMPRESSION expects a quoted string"
-                        ));
-                    };
-                    let Token::Word(name) = &tokens[start].token else {
-                        exn::bail!(SqlError::invalid_sql("Expected column identifier"));
-                    };
-                    let column = Ident::with_quote(
-                        '"',
-                        if name.quote_style.is_none() {
-                            name.value.to_ascii_lowercase()
-                        } else {
-                            name.value.clone()
-                        },
-                    );
-                    if value.trim().is_empty() {
-                        exn::bail!(SqlError::invalid_sql("Empty column write option"));
-                    }
-                    options.push(ColumnOverride {
-                        column,
-                        setting,
-                        value: value.trim().to_ascii_lowercase(),
-                    });
-                    omitted.push(crate::SourceSpan {
-                        start: tokens[idx].span.start,
-                        end: tokens[idx + 1].span.end,
-                    });
-                    idx += 2;
-                    continue;
+        let token = &tokens[idx];
+        if depth == 0 && idx >= start + 2 && token.kind == Kind::Word {
+            if let Some(setting) = ColumnSetting::parse(token.text) {
+                let Some(value) = tokens
+                    .get(idx + 1)
+                    .filter(|t| t.is_option_string())
+                    .map(|t| t.value())
+                else {
+                    exn::bail!(SqlError::invalid_sql(
+                        "Column ENCODING/COMPRESSION expects a quoted string"
+                    ));
+                };
+                let name = tokens[start];
+                if !name.is_identifier() {
+                    exn::bail!(SqlError::invalid_sql("Expected column identifier"));
+                };
+                let column = Ident::with_quote(
+                    '"',
+                    if name.kind == Kind::Word {
+                        name.text.to_ascii_lowercase()
+                    } else {
+                        name.value()
+                    },
+                );
+                if value.trim().is_empty() {
+                    exn::bail!(SqlError::invalid_sql("Empty column write option"));
                 }
+                options.push(ColumnOverride {
+                    column,
+                    setting,
+                    value: value.trim().to_ascii_lowercase(),
+                });
+                omitted.push(crate::SourceSpan {
+                    start: tokens[idx].span.start,
+                    end: tokens[idx + 1].span.end,
+                });
+                idx += 2;
+                continue;
             }
         }
-        match token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            Token::Comma if depth == 0 => start = idx + 1,
+        match token.text {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => start = idx + 1,
             _ => (),
         }
         idx += 1;
@@ -326,7 +299,7 @@ fn column_modifiers(
 
 fn parse_copy(
     input: &crate::syntax::SqlInput<'_>,
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
 ) -> exn::Result<Statement, SqlError> {
     let sql = input.sql;
     // tokens[0] is COPY
@@ -335,7 +308,7 @@ fn parse_copy(
         exn::bail!(SqlError::invalid_sql("COPY statement is incomplete"));
     }
 
-    let source = if matches!(tokens[idx].token, Token::LParen) {
+    let source = if tokens[idx].text == "(" {
         let (inner_sql, next_idx) = slice_paren_sql(
             sql,
             tokens,
@@ -362,7 +335,7 @@ fn parse_copy(
         // COPY <table_name> TO '<path>' ...
         let (name, folded) =
             parse_compound_ident(tokens, &mut idx).map_err(|(after_dot, tok)| {
-                let tok = TokenErr(tok);
+                let tok = tok.unwrap_or("<eof>");
                 if after_dot {
                     SqlError::invalid_sql(format!("Expected identifier after '.', got {tok}"))
                 } else {
@@ -374,10 +347,8 @@ fn parse_copy(
         CopySource::Table { name, folded }
     };
 
-    let from = tokens
-        .get(idx)
-        .is_some_and(|t| is_word_ci(&t.token, "FROM"));
-    if !from && !tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "TO")) {
+    let from = tokens.get(idx).is_some_and(|t| t.word("FROM"));
+    if !from && !tokens.get(idx).is_some_and(|t| t.word("TO")) {
         exn::bail!(SqlError::invalid_sql(
             "Expected TO '<path>' or FROM '<path>' in COPY statement"
         ));
@@ -389,9 +360,9 @@ fn parse_copy(
     };
     idx += 1;
 
-    let location = match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::String(s)) if !s.trim().is_empty() => s.clone(),
-        Some(Token::String(_)) => {
+    let location = match tokens.get(idx) {
+        Some(t) if t.is_option_string() && !t.value().trim().is_empty() => t.value(),
+        Some(t) if t.is_option_string() => {
             exn::bail!(SqlError::invalid_sql(format!(
                 "COPY {role} path cannot be empty"
             )));
@@ -409,17 +380,11 @@ fn parse_copy(
     };
     idx += 1;
 
-    if tokens
-        .get(idx)
-        .is_some_and(|t| is_word_ci(&t.token, "WITH"))
-    {
+    if tokens.get(idx).is_some_and(|t| t.word("WITH")) {
         idx += 1;
     }
 
-    let option_tokens = if tokens
-        .get(idx)
-        .is_some_and(|t| matches!(t.token, Token::LParen))
-    {
+    let option_tokens = if tokens.get(idx).is_some_and(|t| t.text == "(") {
         let close_idx = find_matching_rparen(tokens, idx)
             .ok_or_else(|| SqlError::invalid_sql("Unmatched '(' in COPY options list"))?;
         let options = &tokens[idx + 1..close_idx];
@@ -429,16 +394,13 @@ fn parse_copy(
         &[]
     };
 
-    if tokens
-        .get(idx)
-        .is_some_and(|t| matches!(t.token, Token::SemiColon))
-    {
+    if tokens.get(idx).is_some_and(|t| t.text == ";") {
         idx += 1;
     }
     if idx < tokens.len() {
         exn::bail!(SqlError::invalid_sql(format!(
             "Unexpected trailing token '{}' in COPY statement",
-            tokens[idx].token
+            tokens[idx]
         )));
     }
 
@@ -495,25 +457,24 @@ fn parse_copy(
 }
 
 fn parse_copy_from_options(
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
 ) -> exn::Result<(SinkFormat, BTreeMap<String, String>), SqlError> {
     let mut options = BTreeMap::new();
     if !tokens.is_empty() {
-        let len =
-            tokens.len() - usize::from(matches!(tokens[tokens.len() - 1].token, Token::Comma));
-        for pair in tokens[..len].split(|token| matches!(token.token, Token::Comma)) {
+        let len = tokens.len() - usize::from(tokens.last().is_some_and(|t| t.text == ","));
+        for pair in tokens[..len].split(|token| token.text == ",") {
             let (key, value) = match pair {
-                [key, equals, value] if matches!(equals.token, Token::Eq) => (key, value),
+                [key, equals, value] if equals.text == "=" => (key, value),
                 [key, value] => (key, value),
                 _ => exn::bail!(SqlError::invalid_sql(
                     "COPY FROM options require a name and a scalar value"
                 )),
             };
-            let name = token_as_ident(&key.token)
+            let name = token_as_ident(key)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| SqlError::invalid_sql("Expected a COPY FROM option name"))?
                 .to_ascii_lowercase();
-            let value = scalar_option_token(&value.token, &name)?;
+            let value = scalar_option_token(value, &name)?;
             if options.insert(name.clone(), value).is_some() {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "Duplicate COPY FROM option '{name}'"
@@ -533,24 +494,24 @@ fn parse_copy_from_options(
 
 fn parse_ctas_clauses(
     input: &crate::syntax::SqlInput<'_>,
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
     idx: &mut usize,
     etl_opts: &mut EtlOptionBuilder,
     partition_columns: &mut Vec<ColumnDef>,
 ) -> exn::Result<Option<usize>, SqlError> {
     while *idx < tokens.len() {
-        if matches!(tokens[*idx].token, Token::SemiColon) {
+        if tokens[*idx].text == ";" {
             return Ok(None);
         }
-        if is_word_ci(&tokens[*idx].token, "AS") {
+        if tokens[*idx].word("AS") {
             let as_pos = *idx;
             return Ok(Some(as_pos));
         }
-        if is_word_ci(&tokens[*idx].token, "LOCATION") {
+        if tokens[*idx].word("LOCATION") {
             *idx += 1;
-            match tokens.get(*idx).map(|t| &t.token) {
-                Some(Token::String(s)) => {
-                    etl_opts.location = Some(s.clone());
+            match tokens.get(*idx) {
+                Some(t) if t.is_option_string() => {
+                    etl_opts.location = Some(t.value());
                     *idx += 1;
                 }
                 other => {
@@ -559,39 +520,33 @@ fn parse_ctas_clauses(
                     )));
                 }
             }
-        } else if is_word_ci(&tokens[*idx].token, "USING") {
+        } else if tokens[*idx].word("USING") {
             *idx += 1;
             let val = tokens
                 .get(*idx)
-                .and_then(|t| token_as_string_or_ident(&t.token))
+                .and_then(token_as_string_or_ident)
                 .ok_or_else(|| SqlError::invalid_sql("Expected format after USING"))?;
             etl_opts.set_format(&val)?;
             *idx += 1;
-        } else if is_word_ci(&tokens[*idx].token, "STORED")
-            && tokens
-                .get(*idx + 1)
-                .is_some_and(|t| is_word_ci(&t.token, "AS"))
+        } else if tokens[*idx].word("STORED") && tokens.get(*idx + 1).is_some_and(|t| t.word("AS"))
         {
             *idx += 2;
             let val = tokens
                 .get(*idx)
-                .and_then(|t| token_as_string_or_ident(&t.token))
+                .and_then(token_as_string_or_ident)
                 .ok_or_else(|| SqlError::invalid_sql("Expected format after STORED AS"))?;
             etl_opts.set_format(&val)?;
             *idx += 1;
-        } else if (is_word_ci(&tokens[*idx].token, "PARTITION")
-            || is_word_ci(&tokens[*idx].token, "PARTITIONED"))
-            && tokens
-                .get(*idx + 1)
-                .is_some_and(|t| is_word_ci(&t.token, "BY"))
+        } else if (tokens[*idx].word("PARTITION") || tokens[*idx].word("PARTITIONED"))
+            && tokens.get(*idx + 1).is_some_and(|t| t.word("BY"))
         {
             *idx += 2;
             let open = *idx;
             if let Some(close) = find_matching_rparen(tokens, open)
-                .filter(|_| tokens.get(open).is_some_and(|t| t.token == Token::LParen))
+                .filter(|_| tokens.get(open).is_some_and(|t| t.text == "("))
             {
                 let inner = &tokens[open + 1..close];
-                if inner.get(1).is_some_and(|t| t.token != Token::Comma) {
+                if inner.get(1).is_some_and(|t| t.text != ",") {
                     let columns = crate::syntax::parser::column_definitions(
                         input,
                         tokens[open].span.end..tokens[close].span.start,
@@ -606,15 +561,12 @@ fn parse_ctas_clauses(
                 }
             }
             *idx = parse_partition_list_tokens(tokens, *idx, &mut etl_opts.partition_by)?;
-        } else if is_word_ci(&tokens[*idx].token, "OPTIONS")
-            || is_word_ci(&tokens[*idx].token, "WITH")
-            || is_word_ci(&tokens[*idx].token, "TBLPROPERTIES")
+        } else if tokens[*idx].word("OPTIONS")
+            || tokens[*idx].word("WITH")
+            || tokens[*idx].word("TBLPROPERTIES")
         {
             *idx += 1;
-            if !tokens
-                .get(*idx)
-                .is_some_and(|t| matches!(t.token, Token::LParen))
-            {
+            if !tokens.get(*idx).is_some_and(|t| t.text == "(") {
                 exn::bail!(SqlError::invalid_sql(
                     "Expected '(' after OPTIONS/WITH in CREATE TABLE"
                 ));
@@ -626,7 +578,7 @@ fn parse_ctas_clauses(
         } else {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Unexpected token '{}' in CREATE TABLE header",
-                tokens[*idx].token
+                tokens[*idx]
             )));
         }
     }
@@ -634,54 +586,37 @@ fn parse_ctas_clauses(
 }
 
 fn parse_compound_ident<'a>(
-    tokens: &[&'a TokenWithSpan],
+    tokens: &[Token<'a>],
     idx: &mut usize,
-) -> std::result::Result<(String, String), (bool, Option<&'a Token>)> {
-    let token = tokens.get(*idx).map(|t| &t.token);
-    let Some(Token::Word(first)) = token else {
-        return Err((false, token));
-    };
-    let mut word = first;
+) -> std::result::Result<(String, String), (bool, Option<&'a str>)> {
     let mut name = String::new();
     let mut folded = String::new();
     loop {
-        name.push_str(&word.value);
+        let part = tokens.get(*idx);
+        let Some(part) = part.filter(|t| t.is_identifier()) else {
+            return Err((!name.is_empty(), part.map(|t| t.text)));
+        };
+        let value = part.value();
+        name.push_str(&value);
         let start = folded.len();
-        folded.push_str(&word.value);
-        if word.quote_style.is_none() {
+        folded.push_str(&value);
+        if part.kind == Kind::Word {
             folded[start..].make_ascii_lowercase();
         }
         *idx += 1;
-        if *idx + 1 >= tokens.len() || !matches!(tokens[*idx].token, Token::Period) {
+        if !tokens.get(*idx).is_some_and(|t| t.text == ".") {
             break;
         }
         *idx += 1;
-        let Token::Word(part) = &tokens[*idx].token else {
-            return Err((true, Some(&tokens[*idx].token)));
-        };
-        word = part;
         name.push('.');
         folded.push('.');
     }
     Ok((name, folded))
 }
 
-// `parse_compound_ident` returns `(bool, Option<&Token>)` above; wrap Display cleanly in
-// `parse_copy`.
-impl std::fmt::Display for TokenErr<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(t) => write!(f, "{t}"),
-            None => write!(f, "<eof>"),
-        }
-    }
-}
-
-struct TokenErr<'a>(Option<&'a Token>);
-
 fn slice_paren_sql<'a>(
     sql: &'a str,
-    tokens: &[&TokenWithSpan],
+    tokens: &[Token<'_>],
     open_idx: usize,
     unmatched_msg: &str,
     span_msg: &str,
