@@ -712,6 +712,7 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
 }
 
 struct CountedRange {
+    planned_on: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
     source: goose_io::RangeTableSource,
     decoded_rows: std::sync::atomic::AtomicUsize,
     empty_at_open: Option<Arc<MemoryPool>>,
@@ -728,6 +729,7 @@ impl CountedRange {
             .unwrap(),
             decoded_rows: Default::default(),
             empty_at_open: None,
+            planned_on: None,
         }
     }
 
@@ -767,6 +769,9 @@ impl TableSource for CountedRange {
         (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
         goose_vector::IoError,
     > {
+        if let Some(sender) = &self.planned_on {
+            sender.send(std::thread::current().id()).unwrap();
+        }
         if let Some(pool) = &self.empty_at_open {
             assert_eq!(
                 pool.reserved_bytes(),
@@ -1323,6 +1328,60 @@ fn pull_stream_observes_ambient_query_deadline_and_shared_cancel() {
         .find_map(Result::err)
         .expect("shared cancel flag stops running pull stream");
     assert_eq!(cancelled.code, goose_ir::ErrorCode::Cancelled);
+}
+
+#[test]
+fn cancelled_result_worker_completes_the_next_scan_on_the_same_thread() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    // Isolate the engine's idle list from other queries in the parallel test suite.
+    let global = goose_ir::GlobalContext::builder_from_host()
+        .parallelism(1)
+        .build();
+    let _global = global.enter();
+    let (record, observed) = std::sync::mpsc::channel();
+    let mut source = CountedRange::new(1024);
+    source.planned_on = Some(record);
+    let plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new(source.name(), source.schema().clone()),
+    };
+    let catalog = HashMap::from([(
+        source.name().into(),
+        Arc::new(source) as Arc<dyn TableSource>,
+    )]);
+    let config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(16);
+    let ctx = ExecutionContext::local(&config, &catalog);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut first =
+        execute_physical_plan_stream(&plan, &ctx.with_shared_cancelled(cancelled.clone())).unwrap();
+    assert!(first.next().unwrap().is_ok());
+    let first_worker = observed.try_recv().unwrap();
+    assert_ne!(first_worker, std::thread::current().id());
+    cancelled.store(true, Ordering::Release);
+    assert_eq!(
+        first.find_map(Result::err).unwrap().code,
+        goose_ir::ErrorCode::Cancelled
+    );
+    drop(first);
+
+    let ctx = ExecutionContext::local(&config, &catalog);
+    let mut expected = 0_i64;
+    for batch in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+        let batch = batch.unwrap().compact();
+        for row in 0..batch.num_rows {
+            assert_eq!(
+                batch.column(0).get_scalar(row),
+                ScalarValue::Int64(expected)
+            );
+            expected += 1;
+        }
+    }
+    assert_eq!(expected, 1024);
+    assert_eq!(observed.try_recv().unwrap(), first_worker);
+    assert!(observed.try_recv().is_err());
 }
 
 #[test]

@@ -62,12 +62,39 @@ fn explain_analyze_reports_matched_cardinality_and_maximum() {
         panic!("expected profile")
     };
     assert!(
-        join.lines()
-            .any(|line| line.starts_with("operator=HashJoin")
-                && line.contains(" actual=2 q_error=")
-                && !line.contains("unknown")),
+        join.split("HashJoinExec").last().is_some_and(|part| part
+            .lines()
+            .take_while(|line| !line.contains("── ["))
+            .any(|line| line.contains(" actual=2 q_error="))),
         "{join}"
     );
+    let SqlOutput::Explain(verbose) = ctx
+        .fixture_output("EXPLAIN ANALYZE VERBOSE SELECT lhs.k FROM lhs JOIN rhs ON lhs.k = rhs.k")
+        .unwrap()
+    else {
+        panic!("expected verbose profile")
+    };
+    for reference in verbose
+        .lines()
+        .filter(|line| line.starts_with("executed scan "))
+    {
+        let (_, id) = reference.split_once("operator=").unwrap();
+        assert!(
+            verbose
+                .lines()
+                .any(|line| line.contains(id) && line.contains("ScanExec")),
+            "{verbose}"
+        );
+    }
+    assert_eq!(verbose.matches("executed scan ").count(), 2, "{verbose}");
+    assert!(!join.contains("join component="), "{join}");
+    let SqlOutput::Explain(repeated) = ctx
+        .fixture_output("EXPLAIN ANALYZE VERBOSE SELECT l.k FROM lhs l JOIN lhs r ON l.k = r.k")
+        .unwrap()
+    else {
+        panic!("expected self-join profile")
+    };
+    assert!(!repeated.contains("executed scan "), "{repeated}");
 }
 
 #[test]

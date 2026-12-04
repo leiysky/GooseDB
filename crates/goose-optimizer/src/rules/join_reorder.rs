@@ -325,7 +325,36 @@ fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<
 #[derive(Debug, Clone, Default)]
 pub struct JoinTrace {
     pub text: String,
-    components: usize,
+    /// Physical scan identities by component and leaf. Aliases are display names only.
+    pub(crate) scan_components: Vec<Vec<Option<String>>>,
+}
+
+impl JoinTrace {
+    pub fn append_to(&self, out: &mut String, operators: &HashMap<String, Option<usize>>) {
+        use std::fmt::Write;
+        out.push_str(&self.text);
+        for (component, leaves) in self.scan_components.iter().enumerate() {
+            let mut seen = HashSet::new();
+            let repeated: HashSet<_> = leaves
+                .iter()
+                .flatten()
+                .filter(|t| !seen.insert(*t))
+                .collect();
+            for (leaf, table) in leaves.iter().enumerate() {
+                if let Some(Some(id)) = table
+                    .as_ref()
+                    .filter(|t| !repeated.contains(t))
+                    .and_then(|t| operators.get(t))
+                {
+                    writeln!(
+                        out,
+                        "executed scan component={component} leaf={leaf} operator=[{id}]"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
 }
 
 enum SearchPath {
@@ -488,8 +517,13 @@ fn reorder_component(
     };
     if let Some(trace) = cx.trace {
         let mut trace = trace.borrow_mut();
-        let component = trace.components;
-        trace.components += 1;
+        let component = trace.scan_components.len();
+        trace.scan_components.push(
+            leaves
+                .iter()
+                .map(|p| scan_leaf(p).map(|(_, table)| table.to_owned()))
+                .collect(),
+        );
         writeln!(
             trace.text,
             "join component={component} path={} leaves={}",
@@ -1157,7 +1191,11 @@ fn join_work(rows: &[f64], left: usize, right: usize) -> f64 {
     rows[left] + 2.75 * rows[right] + rows[left | right]
 }
 
-fn admission_leaf(mut input: &LogicalPlan) -> Option<&str> {
+fn admission_leaf(input: &LogicalPlan) -> Option<&str> {
+    scan_leaf(input).map(|(name, _)| name)
+}
+
+fn scan_leaf(mut input: &LogicalPlan) -> Option<(&str, &str)> {
     let mut name = None;
     loop {
         match input {
@@ -1171,7 +1209,9 @@ fn admission_leaf(mut input: &LogicalPlan) -> Option<&str> {
                 name.get_or_insert(alias.as_str());
                 input = child;
             }
-            LogicalPlan::TableScan(s) => return Some(name.unwrap_or(&s.table_name)),
+            LogicalPlan::TableScan(s) => {
+                return Some((name.unwrap_or(&s.table_name), &s.table_name))
+            }
             _ => return None,
         }
     }

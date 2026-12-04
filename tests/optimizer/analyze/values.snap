@@ -1,0 +1,24 @@
+---
+source: crates/goose-dataframe/tests/it/optimizer_plans.rs
+---
+Execution Profile   elapsed <time> ms   peak reserved 744 B   spilled 0 B
+Timing is summed per operator across threads. A dash marks an unmeasured field.
+[1] SortExec · order by i ASC NULLS LAST
+    rows in 3   out 3   operator wall <time> ms
+    self CPU —   CPU/row —   wait —
+    estimated=3 actual=3 q_error=1 (exact)
+    upper bound 3 (satisfied)
+└── [2] ProjectExec
+        rows in 3   out 3   operator wall <time> ms
+        self CPU —   CPU/row —   wait —
+        estimated=3 actual=3 q_error=1 (exact)
+        upper bound 3 (satisfied)
+    └── [3] ValuesExec
+            rows in 0   out 3   operator wall <time> ms
+            self CPU —   CPU/row —   wait —
+            read 0 B   morsels 1   spilled=0 B files=0
+            estimated=3 actual=3 q_error=1 (exact)
+            upper bound 3 (satisfied)
+bound_violations=0
+max_q_error=1 matched=3 operators=3 zero_actual=0
+Output rows: 3

@@ -289,25 +289,29 @@ impl PlannedQuery<'_> {
     ) -> exn::Result<String, DataFrameError> {
         let _context = self.ctx.enter_context();
         let (logical, trace) = if verbose {
-            let trace = self.optimization_trace()?;
-            (trace.plan, trace.join_trace)
+            let mut result = self.optimization_trace()?;
+            let search = result.take_join_search();
+            (result.plan, search)
         } else {
-            (self.ctx.optimize_logical(&self.plan)?, String::new())
+            (self.ctx.optimize_logical(&self.plan)?, Default::default())
         };
         let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
         let estimates = goose_exec::CardinalityProfile::new(&logical, self.ctx);
         let (batches, profile) = self.ctx.execute_physical_with_catalog(&phys, catalog)?;
-        let plan_text = phys.display_tree();
         if matches!(&self.plan, LogicalPlan::Sink { .. }) {
             self.ctx.clear_adhoc_sources();
         }
         let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
-        Ok(format!(
-            "== Physical Plan ==\n{}\n== {}{}{trace}Output rows: {total_rows}\n",
-            plan_text,
-            profile.format_tree(),
-            estimates.format(&profile)
-        ))
+        let mut text = String::new();
+        if verbose {
+            text = format!("== Physical Plan ==\n{}\n", phys.display_tree());
+        }
+        text.push_str(
+            &estimates
+                .format_with_search(&profile, verbose, |out, scans| trace.append_to(out, scans)),
+        );
+        text.push_str(&format!("Output rows: {total_rows}\n"));
+        Ok(text)
     }
 }
 
