@@ -1024,6 +1024,33 @@ pub(crate) async fn read_parquet_footer(
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    match read_parquet_footer_inner(store, key, footer_only, listed_len, budget).await {
+        Ok(value) => Ok(value),
+        // A length taken from a manifest or a listing is a hint from another
+        // system. When the object does not match it, say so: a plain "invalid
+        // footer magic" or "out of bounds" would send the reader looking at the
+        // file instead of at the stale metadata.
+        Err(error) => Err(match listed_len {
+            Some(len) if error.code != goose_ir::ErrorCode::TableNotFound => {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Parquet footer of {} does not match the recorded length {len} bytes (from the \
+                     Iceberg manifest or listing): {}",
+                    crate::redact_uri(key),
+                    error.message
+                )))
+            }
+            _ => error,
+        }),
+    }
+}
+
+async fn read_parquet_footer_inner(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     const INITIAL_TAIL_BYTES: u64 = 64 * 1024;
     let limit = if footer_only { 8 } else { INITIAL_TAIL_BYTES };
     let suffix = if listed_len.is_none() {
