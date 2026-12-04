@@ -81,6 +81,22 @@ pub fn source_column<'a>(p: &'a LogicalPlan, expr: &Expr) -> Option<(&'a str, St
     Some((origin.table, origin.column))
 }
 
+/// Range of the source key when its values still describe the join input.
+pub fn key_range(
+    plan: &LogicalPlan,
+    key: &Expr,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    stats: &dyn StatisticsProvider,
+) -> Option<(crate::ScalarValue, crate::ScalarValue)> {
+    let origin = expression_origin(plan, key, ctes)?;
+    if origin.filtered || origin.null_padded || origin.domain.is_some() {
+        return None;
+    }
+    let column = stats.column_stats(origin.table, &origin.column)?;
+    let (lo, hi) = (column.min_value?, column.max_value?);
+    lo.sql_partial_cmp(&hi)?.is_le().then_some((lo, hi))
+}
+
 /// Grouping can duplicate a key through a join, but only NULL padding can add a
 /// value to the source domain. A row estimate or point sketch is not a hard cap.
 fn group_bound(

@@ -25,6 +25,7 @@ use goose_ir::split_conjunction;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::foreign_key_overlap;
 use goose_ir::stats::cardinality::key_domain;
+use goose_ir::stats::cardinality::key_range;
 use goose_ir::stats::cardinality::price_join_uncertainty;
 use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::cardinality::JoinEstimate;
@@ -906,9 +907,11 @@ fn uniform_join_estimate(ei: CardinalityEstimate, ej: CardinalityEstimate) -> f6
 fn single_key_factor(
     ei: CardinalityEstimate,
     ej: CardinalityEstimate,
-    a: u64,
-    b: u64,
+    left_ndv: Estimate<u64>,
+    right_ndv: Estimate<u64>,
+    ranges_overlap: impl FnOnce() -> bool,
 ) -> Option<(f64, FactorModel)> {
+    let (a, b) = (left_ndv.costing_value(), right_ndv.costing_value());
     let uniform = uniform_join_estimate(ei, ej);
     if let Some(fk) = foreign_key_overlap(ei, ej, a, b, uniform)
         .or_else(|| foreign_key_overlap(ej, ei, b, a, uniform))
@@ -918,7 +921,25 @@ fn single_key_factor(
     }
     let (a, b) = (a as f64, b as f64);
     if a * 2.0 < ei.base_rows && b * 2.0 < ej.base_rows {
-        let factor = (ei.base_rows.min(ej.base_rows) / a.max(b).max(1.0)).clamp(1.0, 1000.0);
+        // Without observed key populations and compatible ranges, the uniform
+        // frequency model has too little evidence to price extreme fanout.
+        const UNVERIFIED_FANOUT_CAP: f64 = 1_000.;
+        let fanout = ei.base_rows.min(ej.base_rows) / a.max(b).max(1.);
+        let observed = |ndv| {
+            matches!(
+                ndv,
+                Estimate::Exact { value: 1.., .. } | Estimate::Sketch { point: 1.., .. }
+            )
+        };
+        let factor = if fanout > UNVERIFIED_FANOUT_CAP
+            && observed(left_ndv)
+            && observed(right_ndv)
+            && ranges_overlap()
+        {
+            fanout
+        } else {
+            fanout.min(UNVERIFIED_FANOUT_CAP)
+        };
         return (factor > 1.05).then_some((factor, FactorModel::ManyToMany));
     }
     None
@@ -993,11 +1014,22 @@ fn price_join_pairs(
                 if capture {
                     inputs.push((l.to_string(), r.to_string(), a, b));
                 }
-                Some((a.costing_value(), b.costing_value()))
+                Some((a, b))
             };
             let (factor, model, fanout_key_cols) = if let [(l, r, values)] = keys.as_slice() {
                 let (a, b) = ndvs(l, r, *values)?;
-                let (factor, model) = single_key_factor(ei, ej, a, b)?;
+                let ranges_overlap = || {
+                    let Some(stats) = stats else {
+                        return false;
+                    };
+                    let pair = key_range(&leaves[i], l, cte_plans, stats)
+                        .zip(key_range(&leaves[j], r, cte_plans, stats));
+                    pair.is_some_and(|((a, b), (c, d))| {
+                        a.sql_partial_cmp(&d).is_some_and(|o| o.is_le())
+                            && c.sql_partial_cmp(&b).is_some_and(|o| o.is_le())
+                    })
+                };
+                let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
                 let cols = bare_column_key(l).zip(bare_column_key(r));
                 (factor, model, cols)
             } else {
@@ -1009,6 +1041,7 @@ fn price_join_pairs(
                         return None;
                     }
                     let (a, b) = ndvs(l, r, values)?;
+                    let (a, b) = (a.costing_value(), b.costing_value());
                     // A near-key often has dependent attributes. Avoid multiplying their domains.
                     if a as f64 * 2. >= ei.base_rows || b as f64 * 2. >= ej.base_rows {
                         return None;
@@ -1290,6 +1323,37 @@ mod tests {
     use goose_ir::col;
 
     use super::*;
+
+    #[test]
+    fn extreme_fanout_requires_two_observed_nonempty_domains_and_range_overlap() {
+        use goose_ir::stats::Provenance;
+        let rel = CardinalityEstimate {
+            est_rows: 100_000.,
+            base_rows: 100_000.,
+        };
+        let exact = Estimate::Exact {
+            value: 25,
+            source: Provenance::NativeCatalog,
+        };
+        let sketch = Estimate::Sketch {
+            point: 25,
+            interval: None,
+            source: Provenance::IcebergTheta { snapshot: 7 },
+        };
+        let model = Estimate::Point {
+            value: 25,
+            source: Provenance::Unspecified,
+        };
+        let factor = |a, b, overlap| single_key_factor(rel, rel, a, b, || overlap).unwrap().0;
+        assert_eq!(factor(exact, sketch, true), 4_000.);
+        assert_eq!(factor(exact, sketch, false), 1_000.);
+        assert_eq!(factor(model, sketch, true), 1_000.);
+        let empty = Estimate::Exact {
+            value: 0,
+            source: Provenance::NativeCatalog,
+        };
+        assert_eq!(factor(empty, sketch, true), 1_000.);
+    }
 
     fn chain(count: usize) -> Vec<EquiEdge> {
         (1..count)
