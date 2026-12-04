@@ -29,6 +29,34 @@ pub(crate) struct SqlDiagnostic {
     pub location: SqlLocation,
 }
 
+/// Legacy coordinator messages include statement-relative coordinates. The snippet
+/// supplies their file-relative replacements, including the related expression.
+pub(crate) fn remote_title(message: &str) -> &str {
+    fn coordinates(text: &str, separator: &str) -> bool {
+        text.split_once(separator).is_some_and(|(line, column)| {
+            line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok()
+        })
+    }
+
+    let mut title = message;
+    if let Some((prefix, tail)) = title.rsplit_once(" (related expression at line ") {
+        if tail
+            .strip_suffix(')')
+            .is_some_and(|pos| coordinates(pos, ", column "))
+        {
+            title = prefix;
+        }
+    }
+    for (start, separator) in [(" at line ", ", column "), (" at Line: ", ", Column: ")] {
+        if let Some((prefix, pos)) = title.rsplit_once(start) {
+            if coordinates(pos, separator) {
+                return prefix;
+            }
+        }
+    }
+    message
+}
+
 impl SqlDiagnostic {
     pub fn render(&self, source: &str, statement: Range<usize>, name: &str) -> Option<String> {
         let text = source.get(statement.clone())?;

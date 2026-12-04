@@ -329,10 +329,10 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
     for remote in [None, Some(endpoint.as_str())] {
         for (script, expected) in [
             (
-                "SELECT 1;\r\n\tSELECT '雪', 1 + )",
+                "SELECT 1;\nSELECT 2;\nSELECT 3;\r\n\tSELECT '雪', 1 + )",
                 &[
-                    "bad.sql:2:18",
-                    "2 |     SELECT '雪', 1 + )",
+                    "bad.sql:4:18",
+                    "4 |     SELECT '雪', 1 + )",
                     "|                      ^",
                 ][..],
             ),
@@ -363,6 +363,11 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
             let output = cli.output().unwrap();
             assert_eq!(output.status.code(), Some(1));
             let diagnostic = String::from_utf8(output.stderr).unwrap();
+            let title = diagnostic.lines().next().unwrap();
+            assert!(
+                !title.contains(" at Line: ") && !title.contains(" at line "),
+                "{diagnostic}"
+            );
             for expected in expected {
                 assert!(
                     diagnostic.contains(expected),

@@ -32,7 +32,6 @@ Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `g
 
 SQL diagnostics preserve half-open UTF-8 byte ranges through binding and parameter substitution. The CLI renders the source excerpt and aligns primary and related annotations for the terminal. Job failures can carry those locations back to the submitting client.
 
-
 The `goose-sql` lexer records half-open UTF-8 byte ranges in the submitted SQL. Syntax validation and statement binding enter through `syntax::parser::parse`. The catalog inspection API, `parse_context_sql`, calls `parser::catalog_command` and shares its catalog productions with the full statement grammar. Its grammar composes rules over the same token stream for statements, relations, storage clauses and query expressions. The Pratt parser handles scalar precedence. In set expressions, `INTERSECT` binds more tightly than `UNION` and `EXCEPT`.
 
 The binder resolves identifiers against the catalog, checks types and interprets storage options and sample arguments. A quoted column in `encoding."EventID"` retains its spelling through resolution. Diagnostics carry the source range through both phases and render line and column against the original SQL.

@@ -105,7 +105,7 @@ impl CliError {
         if let Some(site) = body.get("sql_location") {
             if let Ok(location) = serde::Deserialize::deserialize(site) {
                 self.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
-                    message: self.message.clone(),
+                    message: crate::diagnostic::remote_title(&self.message).to_owned(),
                     location,
                 }));
             }
