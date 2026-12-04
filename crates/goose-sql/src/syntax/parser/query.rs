@@ -25,9 +25,10 @@ fn relations(i: Grammar<'_>) -> Parsed<'_, Vec<TableWithJoins>> {
 }
 fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
     let table_alias = production(|p| p.alias(false));
-    let (rest,(alias,_,_,_,q,_))=rule!{
+    let (rest, (alias, _, _, _, q, _)) = rule! {
         #table_alias ~ ^"AS" ~ ("NOT"? ~ "MATERIALIZED")? ~ ^"(" ~ ^#query ~ ^")" : "common table expression"
-    }.parse(i)?;
+    }
+    .parse(i)?;
     Ok((
         rest,
         Cte {
@@ -60,7 +61,12 @@ fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, ()> {
     let quantity = rule! { !("ROW" | "ROWS") ~ #expression };
     let ties = rule! {"WITH" ~ ^"TIES"}.map(|_| ());
     let only = rule! {"ONLY"}.map(|_| ());
-    rule!{"FETCH" ~ ^("FIRST" | "NEXT") ~ #quantity? ~ "PERCENT"? ~ ^("ROWS" | "ROW") ~ ^(#ties | #only)}.map(|_|()).parse(i)
+    rule! {
+        "FETCH" ~ ^("FIRST" | "NEXT") ~ #quantity? ~ "PERCENT"?
+        ~ ^("ROWS" | "ROW") ~ ^(#ties | #only)
+    }
+    .map(|_| ())
+    .parse(i)
 }
 
 fn limits(mut i: Grammar<'_>) -> Parsed<'_, Option<LimitClause>> {
@@ -108,19 +114,40 @@ pub(super) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
 pub(super) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
     production(|p| {
         p.nested(|p| {
-            let body = production(|p| p.set_expr(0));
-            p.accept(rule! { #with_clause? ~ #body ~ #modifiers : "query" })
+            let (with, body) = p.accept(rule! { #with_clause? ~ #query_body : "query" })?;
+            Ok(with_scope(with, body))
         })
-    })
-    .map(|(with, body, modifiers)| Query {
-        with,
-        body: Box::new(body),
-        modifiers,
     })
     .parse(i)
 }
 
-/// The relation form of SUMMARIZE and PIVOT supplies an implicit wildcard.
+pub(super) fn query_body(i: Grammar<'_>) -> Parsed<'_, Query> {
+    let body = production(|p| p.set_expr(0));
+    rule! { #body ~ #modifiers }
+        .map(|(body, modifiers)| Query {
+            with: None,
+            body: Box::new(body),
+            modifiers,
+        })
+        .parse(i)
+}
+
+/// Preserve the inner scope when a full input query declares its own CTEs.
+pub(super) fn with_scope(outer: Option<With>, mut query: Query) -> Query {
+    let Some(outer) = outer else { return query };
+    if query.with.is_some() {
+        query = Query {
+            with: None,
+            body: Box::new(SetExpr::Query(Box::new(query))),
+            modifiers: QueryModifiers::default(),
+        };
+    }
+    query.with = Some(outer);
+    query
+}
+
+/// Relation input to prefix PIVOT, UNPIVOT and SUMMARIZE has an implicit wildcard.
+/// Its caller owns ORDER/LIMIT and decides whether they describe the input or output.
 pub(super) fn relation_query(i: Grammar<'_>) -> Parsed<'_, Query> {
     production(|p| {
         p.nested(|p| {
@@ -131,7 +158,7 @@ pub(super) fn relation_query(i: Grammar<'_>) -> Parsed<'_, Query> {
             Ok(Query {
                 with: None,
                 body: Box::new(body),
-                modifiers: p.accept(modifiers)?,
+                modifiers: QueryModifiers::default(),
             })
         })
     })

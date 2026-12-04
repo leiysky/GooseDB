@@ -14,7 +14,6 @@
 
 use super::ast::Statement;
 use super::context;
-use super::exploratory;
 use super::sample;
 use crate::SqlError;
 
@@ -75,10 +74,6 @@ fn parse_body(
         return sample::parse_call(body).map(Statement::Sample);
     } else if starts("COPY") {
         return super::ddl::copy_statement(input, body);
-    } else if starts("PIVOT") || starts("UNPIVOT") || starts("SUMMARIZE") || starts("WITH") {
-        if let Some(stmt) = exploratory::parse_exploratory(input.sql, body)? {
-            return Ok(Statement::Exploratory(Box::new(stmt)));
-        }
     } else {
         if [
             "CREATE", "DROP", "SHOW", "ATTACH", "DETACH", "USE", "OPTIMIZE", "SET",

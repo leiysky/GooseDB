@@ -298,3 +298,20 @@ true 0
 
 statement error InvalidSql Sample percentage must be between 0 and 100
 SELECT * FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(101 PERCENT)
+
+# The input join owns the first ON. The second ON introduces the pivot key.
+query III
+PIVOT (VALUES (1,'blue'),(2,'red')) l(a,k)
+JOIN (VALUES (1,7),(2,11)) r(b,v) ON a=b
+ON k IN ('blue','red') USING SUM(v) GROUP BY a ORDER BY a
+----
+1 7 NULL
+2 NULL 11
+
+# CASE owns its membership test. The outer IN names the two pivot columns.
+query II
+PIVOT (VALUES ('x',2),('y',3)) t(k,v)
+ON CASE WHEN k IN ('x') THEN 'left' ELSE 'right' END
+IN ('left','right') USING SUM(v)
+----
+2 3

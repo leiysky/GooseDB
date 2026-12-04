@@ -23,6 +23,7 @@ use crate::syntax::ast::Statement;
 use crate::syntax::ast::*;
 use crate::SqlError;
 
+mod exploratory;
 mod input;
 mod pratt;
 use pratt::Precedence;
@@ -55,56 +56,6 @@ pub(super) fn statement_body<'a>(
     end: usize,
 ) -> SqlResult<Statement> {
     complete(sql, tokens, end, statement::statement)
-}
-
-pub(super) fn expression<'a>(sql: &'a str, tokens: &[Token<'a>]) -> SqlResult<Expr> {
-    let end = tokens.last().map_or(sql.len(), |t| t.span.end);
-    complete(sql, tokens, end, production(Grammar::expr))
-}
-
-pub(crate) fn projection_list<'a>(
-    sql: &'a str,
-    tokens: &[Token<'a>],
-) -> SqlResult<Vec<SelectItem>> {
-    let end = tokens.last().map_or(sql.len(), |t| t.span.end);
-    complete(sql, tokens, end, production(|p| p.list(Grammar::item)))
-}
-
-pub(crate) fn exploratory_input<'a>(
-    sql: &'a str,
-    prefix: &[Token<'a>],
-    body: &[Token<'a>],
-    full_query: bool,
-) -> SqlResult<Box<Query>> {
-    let end = body.last().map_or(sql.len(), |t| t.span.end);
-    let grammar = if full_query {
-        query::query
-    } else {
-        query::relation_query
-    };
-    let mut input = complete(sql, body, end, grammar)?;
-    if let Some(last) = prefix.last() {
-        let with = complete(sql, prefix, last.span.end, query::with_clause)?;
-        // An inner WITH has its own name scope and may shadow an outer CTE.
-        if input.with.is_some() {
-            input = Query {
-                with: None,
-                body: Box::new(SetExpr::Query(Box::new(input))),
-                modifiers: QueryModifiers::default(),
-            };
-        }
-        input.with = Some(with);
-    }
-    Ok(Box::new(input))
-}
-
-pub(crate) fn query_modifiers<'a>(sql: &'a str, tokens: &[Token<'a>]) -> SqlResult<QueryModifiers> {
-    complete(
-        sql,
-        tokens,
-        tokens.last().map_or(sql.len(), |t| t.span.end),
-        query::modifiers,
-    )
 }
 
 pub(crate) fn column_definitions(

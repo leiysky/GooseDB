@@ -87,6 +87,16 @@ impl Grammar<'_> {
     }
 
     pub(super) fn subexpr(&mut self, floor: Precedence) -> Result<Expr> {
+        self.expr_until(floor, false)
+    }
+
+    /// At the top level of a prefix PIVOT key, IN introduces the output domain.
+    /// Nested expressions (parentheses, function arguments, CASE arms) own their IN.
+    pub(super) fn pivot_key(&mut self) -> Result<Expr> {
+        self.expr_until(Precedence::Root, true)
+    }
+
+    fn expr_until(&mut self, floor: Precedence, pivot_key: bool) -> Result<Expr> {
         self.nested(|p| {
             let start = p.pos;
             let mut kind = p.prefix()?;
@@ -98,8 +108,11 @@ impl Grammar<'_> {
                 let Some((binding, op, len)) = operator(*p).filter(|(b, _, _)| *b > floor) else {
                     return Ok(left);
                 };
+                if pivot_key && matches!(op, Operator::In(false)) {
+                    return Ok(left);
+                }
                 p.pos += len;
-                kind = p.apply_operator(left, binding, op)?;
+                kind = p.apply_operator(left, binding, op, pivot_key)?;
             }
         })
     }
@@ -109,13 +122,14 @@ impl Grammar<'_> {
         left: Expr,
         binding: Precedence,
         op: Operator,
+        pivot_key: bool,
     ) -> Result<ExprKind> {
         let left = Box::new(left);
         Ok(match op {
             Operator::Binary(op) => ExprKind::BinaryOp {
                 left,
                 op,
-                right: Box::new(self.subexpr(binding)?),
+                right: Box::new(self.expr_until(binding, pivot_key)?),
             },
             Operator::Cast => ExprKind::Cast {
                 kind: CastKind::DoubleColon,
@@ -149,7 +163,7 @@ impl Grammar<'_> {
                     }
                 } else {
                     self.accept(rule! {"DISTINCT" ~ ^"FROM"})?;
-                    let right = Box::new(self.subexpr(binding)?);
+                    let right = Box::new(self.expr_until(binding, pivot_key)?);
                     if negated {
                         ExprKind::IsNotDistinctFrom(left, right)
                     } else {
@@ -158,7 +172,7 @@ impl Grammar<'_> {
                 }
             }
             Operator::Between(negated) => {
-                let term = |p: &mut Self| p.subexpr(binding).map(Box::new);
+                let term = |p: &mut Self| p.expr_until(binding, pivot_key).map(Box::new);
                 let (low, _, high) =
                     self.accept(rule! {#production(term) ~ ^"AND" ~ ^#production(term)})?;
                 ExprKind::Between {
@@ -186,8 +200,11 @@ impl Grammar<'_> {
                 negated,
                 insensitive,
             } => {
-                let pattern = Box::new(self.subexpr(binding)?);
-                let escape = production(|p| p.subexpr(Precedence::Comparison).map(Box::new));
+                let pattern = Box::new(self.expr_until(binding, pivot_key)?);
+                let escape = production(|p| {
+                    p.expr_until(Precedence::Comparison, pivot_key)
+                        .map(Box::new)
+                });
                 let escape_char = self.accept(rule! {("ESCAPE" ~ ^#escape)?})?.map(|(_, v)| v);
                 if insensitive {
                     ExprKind::ILike {

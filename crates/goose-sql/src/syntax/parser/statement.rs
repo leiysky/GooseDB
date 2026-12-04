@@ -19,6 +19,9 @@ const TRANSACTION: &str =
     "Multi-statement transactions are not supported; each statement commits atomically";
 
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    if i.at("WITH") || exploratory::starts(i) {
+        return exploratory::statement(i);
+    }
     if i.query_start() || i.at("(") {
         return query.map(|q| Statement::Query(Box::new(q))).parse(i);
     }
@@ -61,9 +64,10 @@ fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let (rest,(_,temporary,_,if_exists,names,purge))=rule!{
+    let (rest, (_, temporary, _, if_exists, names, purge)) = rule! {
         "DROP" ~ ("TEMP" | "TEMPORARY")? ~ ^"TABLE" ~ ("IF" ~ ^"EXISTS")? ~ ^#names ~ "PURGE"? : "DROP TABLE"
-    }.parse(i)?;
+    }
+    .parse(i)?;
     Ok((
         rest,
         Statement::Drop {
@@ -118,13 +122,19 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
         rule! { "DELETE" ~ "FROM"? ~ ^#name ~ #alias ~ ("WHERE" ~ ^#expr)? }.map(|_| ROW_WRITE);
     let update = rule! { "UPDATE" ~ ^#name ~ ^"SET" ~ ^#assignments ~ ("WHERE" ~ ^#expr)? }
         .map(|_| ROW_WRITE);
-    let merge = rule! { "MERGE" ~ ^"INTO" ~ ^#name ~ ^"USING" ~ ^#name ~ ^"ON" ~ ^#expr ~ ^"WHEN" ~ ^"MATCHED" ~ ^"THEN" ~ ^"UPDATE" ~ ^"SET" ~ ^#assignments }.map(|_|ROW_WRITE);
+    let merge = rule! {
+        "MERGE" ~ ^"INTO" ~ ^#name ~ ^"USING" ~ ^#name ~ ^"ON" ~ ^#expr
+        ~ ^"WHEN" ~ ^"MATCHED" ~ ^"THEN" ~ ^"UPDATE" ~ ^"SET" ~ ^#assignments
+    }
+    .map(|_| ROW_WRITE);
     let create = rule! { "CREATE" ~ ^"VIEW" ~ ^#name ~ ^"AS" ~ ^#query }
         .map(|_| "Unsupported SQL statement: CREATE");
     let ty = production(Grammar::ty);
     let alter = rule! { "ALTER" ~ ^"TABLE" ~ ^#name ~ ^"ADD" ~ "COLUMN"? ~ ^#ident ~ ^#ty }
         .map(|_| "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE");
-    let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_|"TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE");
+    let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_| {
+        "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
+    });
     let simple = rule! { ("BEGIN" | "COMMIT" | "ROLLBACK") ~ "TRANSACTION"? }.map(|_| TRANSACTION);
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);

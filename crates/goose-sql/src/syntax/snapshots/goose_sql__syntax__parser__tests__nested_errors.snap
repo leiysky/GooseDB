@@ -4,7 +4,7 @@ expression: out
 ---
 WITH t AS (SELECT '大阪' +
   ) SELECT * FROM t
-SQL parse error: Expected an expression while parsing query in common table expression in query at line 2, column 3
+SQL parse error: Expected an expression while parsing query in common table expression at line 2, column 3
 bytes 31..32 ")"
 
 COPY (SELECT 'é' +
