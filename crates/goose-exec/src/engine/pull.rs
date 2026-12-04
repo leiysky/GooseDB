@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use fastant::Instant;
 use goose_ir::GlobalContext;
@@ -37,6 +36,8 @@ use parking_lot::Mutex;
 use super::finish_physical_profile;
 use super::grouping::partial::try_streaming_partial;
 use super::grouping::partial::PartialSink;
+use super::result_worker::ResultProducer;
+use super::result_worker::ResultWorkers;
 use super::root_streams_through_pipeline;
 use super::run_streaming_pipeline;
 use super::CteResults;
@@ -146,7 +147,7 @@ enum PullStep {
 enum PullSource {
     Buffered {
         receiver: mpsc::Receiver<PullItem>,
-        producer: JoinHandle<Option<Box<ExecutionProfile>>>,
+        producer: ResultProducer,
         slot: Arc<PullSlot>,
     },
     Inline(Box<dyn FnMut() -> exn::Result<PullStep, ExecError> + Send>),
@@ -181,7 +182,7 @@ impl PhysicalPlanStream {
         {
             slot.close();
             drop(receiver);
-            self.profile = producer.join().ok().flatten();
+            self.profile = producer.finish();
         }
     }
 }
@@ -615,9 +616,11 @@ impl LocalStreamContext {
                 send_gate: Arc::new(Mutex::new(())),
                 slot: Arc::clone(&slot),
             };
-            let producer = std::thread::Builder::new()
-                .name("goose-result".into())
-                .spawn(move || {
+            let workers = self
+                .global
+                .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
+            let producer = workers
+                .start(move || {
                     let result = self.run(&catalog, |ctx| {
                         let started = Instant::now();
                         let mut summary = None;
