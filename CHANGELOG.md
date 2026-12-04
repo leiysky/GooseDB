@@ -4,12 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Inline repeated scan CTEs so each consumer can push down its own filters and columns. Use `AS MATERIALIZED` to share an evaluation explicitly.
-
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 
 - Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.
+
+- Inline repeated scan CTEs so each consumer can push down its own filters and columns. Use `AS MATERIALIZED` to share an evaluation explicitly.
 
 - Underline the SQL expressions responsible for CLI syntax and binding errors in local and coordinator sessions. Script errors point to the original file and line, and type conflicts label both expressions.
 
