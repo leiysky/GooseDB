@@ -43,6 +43,11 @@ impl SqlError {
         }
     }
 
+    pub(crate) fn with_span(mut self, span: impl Into<Option<crate::SourceSpan>>) -> Self {
+        self.span = self.span.or(span.into());
+        self
+    }
+
     pub fn at(mut self, sql: &str, span: crate::SourceSpan) -> Self {
         if self.span.is_none() && sql.get(span.start..span.end).is_some() {
             self.span = Some(span);

@@ -27,32 +27,32 @@ pub enum OptimizeKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ContextTarget {
-    Name(Vec<String>),
+pub enum ContextTarget<Name = String> {
+    Name(Vec<Name>),
     Location(String),
 }
 
 #[derive(Clone)]
-pub enum CatalogStatement<Options> {
+pub enum CatalogStatement<Options, Name = String> {
     ShowDatabases,
     ShowSchemas {
-        database: Option<String>,
+        database: Option<Name>,
     },
     ShowTablesFrom {
-        database: String,
-        namespace: Option<String>,
+        database: Name,
+        namespace: Option<Name>,
     },
     Optimize {
         kind: OptimizeKind,
-        target: Option<ContextTarget>,
+        target: Option<ContextTarget<Name>>,
         options: Options,
     },
 }
 
 pub type ContextStatement = CatalogStatement<ContextOptions>;
-pub(crate) type CatalogCommand = CatalogStatement<Vec<SqlOption>>;
+pub(crate) type CatalogCommand = CatalogStatement<Vec<SqlOption>, super::ast::Ident>;
 
-impl<T> fmt::Debug for CatalogStatement<T> {
+impl<T, N> fmt::Debug for CatalogStatement<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ContextStatement([redacted])")
     }

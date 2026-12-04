@@ -48,6 +48,13 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ddl as syntax;
 use crate::syntax::ddl::OptionValue;
 
+fn copy_location((path, span): (String, crate::SourceSpan)) -> exn::Result<String, SqlError> {
+    if path.trim().is_empty() {
+        exn::bail!(SqlError::invalid_sql("COPY path cannot be empty").with_span(span));
+    }
+    Ok(path)
+}
+
 impl SqlBinder<'_> {
     pub(super) fn bind_drop_table(
         &self,
@@ -296,6 +303,7 @@ impl SqlBinder<'_> {
             target_path,
             options: raw_options,
         } = copy;
+        let target_path = copy_location(target_path)?;
         let mut options = EtlOptionBuilder::new(
             infer_copy_format_from_target(&target_path),
             false,
@@ -322,7 +330,9 @@ impl SqlBinder<'_> {
         self.validate_registered_format(&options.format)?;
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
-            CopySource::Table { name, folded } => {
+            CopySource::Table(id) => {
+                let name = super::expr::object_name_str(&id);
+                let folded = super::scope::fold_unquoted_parts(&id);
                 let (table, schema) = self.schema_for_etl(&name, &folded)?.ok_or_else(|| {
                     SqlError::table_not_found(self.provider.missing_table_message(&name))
                 })?;
@@ -354,19 +364,18 @@ impl SqlBinder<'_> {
         copy: ParsedCopyFrom,
     ) -> exn::Result<SqlStatement, SqlError> {
         let mut options = std::collections::BTreeMap::new();
+        let location = copy_location(copy.location)?;
         for opt in copy.options {
+            let key = opt.key_text().to_ascii_lowercase();
             let OptionValue::Scalar(value) = opt.value else {
                 exn::bail!(SqlError::invalid_sql(
                     "COPY FROM options require a name and a scalar value"
                 ));
             };
-            if options
-                .insert(opt.key.to_ascii_lowercase(), value.into_text())
-                .is_some()
-            {
+            if options.insert(key.clone(), value.into_text()).is_some() {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "Duplicate COPY FROM option '{}'",
-                    opt.key
+                    key
                 )));
             }
         }
@@ -378,10 +387,10 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("COPY FROM requires a custom FORMAT"));
         }
         self.validate_registered_format(&format)?;
-        let table_name = self.resolve_table_reference_parts(copy.name, copy.folded)?;
+        let table_name = self.resolve_table_reference(&copy.name)?;
         let target = self.resolve_insert_target(&table_name)?;
         self.provider.validate_source_read()?;
-        let source = custom_scan_uri(format.as_str(), &copy.location, &options)?;
+        let source = custom_scan_uri(format.as_str(), &location, &options)?;
         let schema = self
             .provider
             .table_schema_checked(&source)?
@@ -409,6 +418,14 @@ impl SqlBinder<'_> {
             or_replace,
             if_not_exists,
         } = create;
+        let span = table_name.0.first().and_then(|id| id.span);
+        let table_name = super::scope::fold_unquoted_parts(&table_name);
+        if table_name.is_empty() {
+            exn::bail!(
+                SqlError::invalid_sql("CREATE TABLE requires a non-empty table name")
+                    .with_span(span)
+            );
+        }
         let format = if iceberg {
             SinkFormat::Iceberg
         } else {

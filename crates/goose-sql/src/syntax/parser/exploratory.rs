@@ -16,64 +16,67 @@ use super::query::with_clause;
 use super::*;
 use crate::syntax::exploratory::Exploratory;
 
-pub(super) fn starts(i: Grammar<'_>) -> bool {
-    i.at("PIVOT") || i.at("UNPIVOT") || i.at("SUMMARIZE")
-}
-
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    // WITH belongs to the statement. Consume its CTEs once, then dispatch on
-    // the next token so a JOIN or a nested query can use its own clause names.
-    production(|p| {
+    fn head(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
+        rule! {"SUMMARIZE" | "PIVOT" | "UNPIVOT"}.parse(i)
+    }
+    let start = rule! {#head | "WITH"};
+    let body = production(|p| {
         p.nested(|p| {
-            let with = p.accept(rule! { #with_clause? })?;
-            if !starts(*p) {
-                let body = p.accept(query::query_body)?;
-                return Ok(Statement::Query(Box::new(query::with_scope(with, body))));
-            }
-            let operation = if p.eat("SUMMARIZE") {
-                let input = if p.query_start() {
-                    p.accept(query::query)?
-                } else {
-                    p.accept(query::relation_query)?
-                };
+            let (with, verb) = p.accept(rule! {#with_clause? ~ #head?})?;
+            let Some(verb) = verb else {
+                let query = p.accept(query::query_body)?;
+                return Ok(Statement::Query(Box::new(query::with_scope(with, query))));
+            };
+            let operation = if verb.word("SUMMARIZE") {
+                let input = p.accept(summary_input)?;
                 Exploratory::Summary(Box::new(query::with_scope(with, input)))
             } else {
-                let pivot = p.eat("PIVOT");
-                if !pivot {
-                    p.expect("UNPIVOT")?;
-                }
-                let mut input = p.accept(query::relation_query)?;
-                input.modifiers = p.accept(query::modifiers)?;
-                let input = Box::new(query::with_scope(with, input));
-                p.expect("ON")?;
-                if pivot {
+                let query = p.accept(pivot_input)?;
+                let input = Box::new(query::with_scope(with, query));
+                if verb.word("PIVOT") {
                     p.pivot_operation(input)?
                 } else {
                     p.unpivot_operation(input)?
                 }
             };
-            let start = p.pos;
-            let tail = p.accept(query::modifiers)?;
+            let (tail, span) = p.accept(spanned(query::modifiers))?;
             Ok(Statement::Exploratory(Box::new((
                 operation,
-                (p.pos != start).then_some(tail),
+                (span.start != span.end).then_some(tail),
             ))))
         })
-    })
-    .parse(i)
+    });
+    rule! {&#start ~ ^#body}.map(|(_, v)| v).parse(i)
+}
+fn summary_input(i: Grammar<'_>) -> Parsed<'_, Query> {
+    let query = query::query;
+    let q = rule! {&#query_start ~ ^#query}.map(|(_, q)| q);
+    let rel = query::relation_query;
+    rule! {#q | #rel}.parse(i)
+}
+fn pivot_input(i: Grammar<'_>) -> Parsed<'_, Query> {
+    let q = query::relation_query;
+    let mods = query::modifiers;
+    rule! {#q ~ #mods ~ ^"ON"}
+        .map(|(mut q, m, _)| {
+            q.modifiers = m;
+            q
+        })
+        .parse(i)
 }
 
 fn expressions_with_alias(i: Grammar<'_>) -> Parsed<'_, Vec<ExprWithAlias>> {
-    production(|p| {
-        p.list(|p| match p.item()? {
-            SelectItem::UnnamedExpr(expr) => Ok(ExprWithAlias { expr, alias: None }),
-            SelectItem::ExprWithAlias { expr, alias } => Ok(ExprWithAlias {
-                expr,
-                alias: Some(alias),
-            }),
-            _ => Err(p.error("Expected an expression")),
-        })
-    })(i)
+    fn element(i: Grammar<'_>) -> Parsed<'_, ExprWithAlias> {
+        let (rest, item) = query::item(i)?;
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            _ => return Err(nom::Err::Failure(i.error("Expected an expression"))),
+        };
+        Ok((rest, ExprWithAlias { expr, alias }))
+    }
+    comma1(element, true)(i)
 }
 
 impl Grammar<'_> {
@@ -100,23 +103,24 @@ impl Grammar<'_> {
         let columns = self.accept(expressions_with_alias)?;
         let nulls =
             || rule! { ("INCLUDE" | "EXCLUDE") ~ ^"NULLS" }.map(|(mode, _)| mode.word("INCLUDE"));
-        let ident = || production(Grammar::ident);
-        let names = rule! { "INTO" ~ ^"NAME" ~ ^#ident() ~ ^"VALUE" ~ ^#ident() }
+        let names = rule! { "INTO" ~ ^"NAME" ~ ^#ident ~ ^"VALUE" ~ ^#ident }
             .map(|(_, _, name, _, value)| (name, value));
-        let (before, names) = self.accept(rule! { #nulls()? ~ #names? })?;
-        if before.is_some() && (self.at("INCLUDE") || self.at("EXCLUDE")) {
-            return Err(self.error("Specify UNPIVOT null handling only once"));
+        let trailing =
+            rule! {("INCLUDE" | "EXCLUDE") ~ ^"NULLS"}.map(|(t, _)| (t.word("INCLUDE"), t.span));
+        let (before, names, after) = self.accept(rule! {#nulls()? ~ #names? ~ #trailing?})?;
+        if let (Some(_), Some((_, span))) = (before, after) {
+            return Err(SyntaxError::at_span(
+                span,
+                "Specify UNPIVOT null handling only once",
+            ));
         }
-        let (name, value, after) = match names {
-            Some((name, value)) => (name, value, self.accept(rule! { #nulls()? })?),
-            None => (Ident::new("name"), Ident::new("value"), None),
-        };
+        let (name, value) = names.unwrap_or_else(|| (Ident::new("name"), Ident::new("value")));
         Ok(Exploratory::Unpivot {
             input,
             columns,
             name,
             value,
-            include_nulls: before.or(after).unwrap_or(false),
+            include_nulls: before.or(after.map(|(v, _)| v)).unwrap_or(false),
         })
     }
 }

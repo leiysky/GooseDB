@@ -99,7 +99,7 @@ impl Grammar<'_> {
     fn expr_until(&mut self, floor: Precedence, pivot_key: bool) -> Result<Expr> {
         self.nested(|p| {
             let start = p.pos;
-            let mut kind = p.prefix()?;
+            let mut kind = p.accept(expression::prefix)?;
             loop {
                 let left = Expr {
                     kind,
@@ -134,16 +134,18 @@ impl Grammar<'_> {
             Operator::Cast => ExprKind::Cast {
                 kind: CastKind::DoubleColon,
                 expr: left,
-                data_type: self.ty()?,
+                data_type: self.accept(expression::ty)?,
             },
             Operator::Access => {
                 let mut access_chain = Vec::new();
                 loop {
                     if self.eat("[") {
-                        access_chain.push(AccessExpr::Subscript(self.subscript()?));
-                    } else if self.eat(".") {
                         access_chain
-                            .push(AccessExpr::Dot(ExprKind::Identifier(self.ident()?).into()));
+                            .push(AccessExpr::Subscript(self.accept(expression::subscript)?));
+                    } else if self.eat(".") {
+                        access_chain.push(AccessExpr::Dot(
+                            ExprKind::Identifier(self.accept(ident)?).into(),
+                        ));
                     } else {
                         break;
                     }
@@ -183,13 +185,11 @@ impl Grammar<'_> {
                 }
             }
             Operator::In(negated) => {
-                self.expect("(")?;
-                let target = if self.query_start() {
-                    InTarget::Subquery(Box::new(self.query()?))
-                } else {
-                    InTarget::List(self.list(Self::expr)?)
-                };
-                self.expect(")")?;
+                let query = query::query;
+                let sub =
+                    rule! {&#query_start ~ ^#query}.map(|(_, q)| InTarget::Subquery(Box::new(q)));
+                let list = comma1(expr, true).map(InTarget::List);
+                let (_, target, _) = self.accept(rule! {"(" ~ ^(#sub | #list) ~ ^")"})?;
                 ExprKind::In {
                     expr: left,
                     target,

@@ -39,4 +39,5 @@ pub(crate) struct SampleArgument {
 pub(crate) struct SampleCall {
     pub procedure: SampleProcedure,
     pub arguments: Vec<SampleArgument>,
+    pub arguments_span: SourceSpan,
 }

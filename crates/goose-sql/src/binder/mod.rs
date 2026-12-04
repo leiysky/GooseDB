@@ -48,6 +48,15 @@ use crate::syntax::ast::Statement;
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
 
+fn locate_error(sql: &str, err: exn::Exn<SqlError>) -> exn::Exn<SqlError> {
+    if err.span.is_none() {
+        return err;
+    }
+    let mut diagnostic = (*err).clone();
+    diagnostic.locate(sql);
+    err.raise(diagnostic)
+}
+
 fn declared_name(name: &crate::syntax::ast::Ident) -> String {
     if name.quote_style.is_some() {
         name.value.clone()
@@ -241,14 +250,7 @@ impl<'a> SqlBinder<'a> {
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
         self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
-            .map_err(|err| {
-                if err.span.is_none() {
-                    return err;
-                }
-                let mut located = (*err).clone();
-                located.locate(sql);
-                err.raise(located)
-            })
+            .map_err(|error| locate_error(sql, error))
     }
 
     fn resolve_table_reference(
@@ -281,7 +283,11 @@ impl<'a> SqlBinder<'a> {
         match stmt {
             Statement::Sample(call) => self.bind_sample_call(call),
             Statement::Catalog(command) => Ok(SqlStatement::Context(Box::new(command.bind()?))),
-            Statement::DescribeLocation(table_name) => {
+            Statement::DescribeLocation((raw, span)) => {
+                let table_name = crate::syntax::quoted_location(&raw).map_err(|e| {
+                    let err = (*e).clone().with_span(span);
+                    e.raise(err)
+                })?;
                 Ok(SqlStatement::DescribeTable { table_name })
             }
             Statement::Exploratory(parsed) => {
@@ -315,6 +321,19 @@ impl<'a> SqlBinder<'a> {
                 purge,
             } => self.bind_drop_table(if_exists, &names, purge, temporary),
             Statement::Explain { options, statement } => {
+                match statement.as_ref() {
+                    Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
+                        SqlError::invalid_sql("EXPLAIN cannot be used with sample loads")
+                    ),
+                    Statement::Create(c)
+                        if matches!(c.source, crate::syntax::ddl::CreateSource::Columns(_)) =>
+                    {
+                        exn::bail!(SqlError::invalid_sql(
+                            "EXPLAIN is not supported for empty CREATE TABLE statements"
+                        ))
+                    }
+                    _ => {}
+                }
                 let prior = self.explain_only;
                 self.explain_only |= !options.analyze;
                 let inner = self.bind_statement_inner(*statement, true);
@@ -358,6 +377,7 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
 }
 
 /// Returns whether execution would mutate session-local temporary tables.
+/// Classification only. The binder reports invalid options when the statement is submitted.
 pub fn mutates_temp_tables(sql: &str) -> bool {
     match crate::syntax::parser::parse(sql) {
         Ok(Statement::Sample(call)) => {

@@ -499,6 +499,64 @@ impl SqlBinder<'_> {
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        if let TableFactor::Table {
+            name,
+            args,
+            alias,
+            sample,
+            version: Some(id),
+        } = factor
+        {
+            use crate::syntax::ast::BinaryOperator;
+            use crate::syntax::ast::ExprKind;
+            use crate::syntax::ast::FunctionArg;
+            use crate::syntax::ast::FunctionArgExpr;
+            use crate::syntax::ast::Ident;
+            use crate::syntax::ast::TableFunctionArgs;
+            use crate::syntax::ast::Value;
+            let mut name = name.clone();
+            let mut args = args.clone();
+            let number = ExprKind::Value(id.clone()).into();
+            let positional = |expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr));
+            if let Some(args) = args.as_mut() {
+                if !["read_iceberg", "iceberg_scan"]
+                    .iter()
+                    .any(|n| name.to_string().eq_ignore_ascii_case(n))
+                {
+                    exn::bail!(
+                        SqlError::invalid_sql("VERSION AS OF requires Iceberg").with_span(id.span)
+                    );
+                }
+                args.args.push(positional(
+                    ExprKind::BinaryOp {
+                        left: Box::new(ExprKind::Identifier(Ident::new("snapshot_id")).into()),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(number),
+                    }
+                    .into(),
+                ));
+            } else {
+                let (function, target) = match name.0.as_slice() {
+                    [part] if part.quote_style == Some('\'') => (
+                        "read_iceberg",
+                        ExprKind::Value(Value::SingleQuotedString(part.value.clone()).into()),
+                    ),
+                    [part] => ("iceberg_snapshot", ExprKind::Identifier(part.clone())),
+                    _ => ("iceberg_snapshot", ExprKind::CompoundIdentifier(name.0)),
+                };
+                name = Ident::new(function).into();
+                args = Some(TableFunctionArgs {
+                    args: vec![positional(target.into()), positional(number)],
+                });
+            }
+            return self.bind_table_factor(&TableFactor::Table {
+                name,
+                args,
+                alias: alias.clone(),
+                sample: sample.clone(),
+                version: None,
+            });
+        }
         if matches!(
             factor,
             TableFactor::Table {

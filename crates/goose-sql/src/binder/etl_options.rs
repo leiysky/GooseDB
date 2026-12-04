@@ -236,6 +236,27 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
+    fn column_option(
+        &mut self,
+        ident: ast::Ident,
+        setting: ColumnSetting,
+        raw: &str,
+        span: SourceSpan,
+    ) -> exn::Result<(), SqlError> {
+        if ident.value.is_empty() || raw.trim().is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "Column option name and value must be nonempty"
+            ));
+        }
+        self.column_overrides.push(ColumnOverride {
+            column: ident,
+            setting,
+            value: raw.to_owned(),
+            span,
+        });
+        Ok(())
+    }
+
     fn apply_scalar(
         &mut self,
         key: &str,
@@ -257,18 +278,7 @@ impl EtlOptionBuilder {
                 } else {
                     ast::Ident::new(column)
                 };
-                if ident.value.is_empty() || raw.trim().is_empty() {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Column option name and value must be nonempty"
-                    ));
-                }
-                self.column_overrides.push(ColumnOverride {
-                    column: ident,
-                    setting,
-                    value: raw.to_owned(),
-                    span,
-                });
-                return Ok(());
+                return self.column_option(ident, setting, raw, span);
             }
         }
         let folded = key.to_ascii_lowercase();
@@ -378,8 +388,17 @@ impl EtlOptionBuilder {
         statement: &str,
     ) -> exn::Result<(), SqlError> {
         for option in options {
-            let key = &option.key;
+            let key = option.key_text().into_owned();
             let binding = (|| {
+                if let (Some(member), Some(setting)) = (option.member, column_setting(&option.key))
+                {
+                    let OptionValue::Scalar(value) = option.value else {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Option '{key}' expects a scalar value"
+                        )));
+                    };
+                    return self.column_option(member, setting, &value.into_text(), option.span);
+                }
                 if key.eq_ignore_ascii_case("partition_by") || key.eq_ignore_ascii_case("partition")
                 {
                     match option.value {
@@ -406,10 +425,10 @@ impl EtlOptionBuilder {
                 }
                 match option.value {
                     OptionValue::Scalar(value) => {
-                        self.apply_scalar(key, &value.into_text(), statement, option.span)
+                        self.apply_scalar(&key, &value.into_text(), statement, option.span)
                     }
                     OptionValue::Flag if key.eq_ignore_ascii_case("overwrite") => {
-                        self.apply_scalar(key, "true", statement, option.span)
+                        self.apply_scalar(&key, "true", statement, option.span)
                     }
                     _ => Err(SqlError::invalid_sql(format!(
                         "Option '{key}' expects a scalar value"

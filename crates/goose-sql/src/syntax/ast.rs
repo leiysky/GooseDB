@@ -28,7 +28,7 @@ pub(crate) enum Statement {
     Query(Box<Query>),
     Sample(super::sample::SampleCall),
     Catalog(Box<super::catalog::CatalogCommand>),
-    DescribeLocation(String),
+    DescribeLocation((String, crate::SourceSpan)),
     Exploratory(Box<super::exploratory::ParsedExploratory>),
     Copy(Box<super::ddl::ParsedCopy>),
     CopyFrom(Box<super::ddl::ParsedCopyFrom>),

@@ -339,6 +339,8 @@ mod tests {
             assert!(validate_read_only_sql(sql).is_err(), "{sql}");
         }
         for sql in [
+            "EXPLAIN CALL dbgen()",
+            "EXPLAIN ANALYZE CALL load_sample('market')",
             "CALL dbgen(sf = -1)",
             "CALL dbgen(sf = 1001)",
             "CALL dbgen(sf = 1e1000)",
@@ -371,8 +373,6 @@ mod tests {
             "CALL dbgen(tables = ['lineitem', 'orders'))",
             "CALL dbgen(); SELECT 1",
             "CALL dbgen() nonsense",
-            "EXPLAIN CALL dbgen()",
-            "EXPLAIN ANALYZE CALL load_sample('market')",
             "EXPLAIN VERBOSE VERBOSE CALL tpch(6)",
         ] {
             assert!(validate_sql_syntax(sql).is_err(), "{sql}");

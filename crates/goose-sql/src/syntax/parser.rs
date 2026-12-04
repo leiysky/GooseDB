@@ -31,6 +31,7 @@ mod storage;
 use pratt::Precedence;
 mod expression;
 mod query;
+mod relation;
 mod statement;
 
 type SqlResult<T> = exn::Result<T, SqlError>;
@@ -77,13 +78,6 @@ impl<'a> Grammar<'a> {
             false
         }
     }
-    fn expect(&mut self, text: &str) -> Result<()> {
-        if self.eat(text) {
-            Ok(())
-        } else {
-            Err(self.error(&format!("Expected {text}")))
-        }
-    }
     fn error(&self, message: &str) -> SyntaxError {
         SyntaxError::message(*self, message.to_owned())
     }
@@ -97,45 +91,116 @@ impl<'a> Grammar<'a> {
         self.depth -= 1;
         result
     }
-    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        let mut items = vec![item(self)?];
-        while self.eat(",") {
-            if self.at(")") || self.at("]") {
-                break;
+}
+
+#[derive(Clone, Copy)]
+enum NameRole {
+    Expression,
+    ImplicitAlias,
+}
+
+fn name_token<'a>(role: NameRole) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
+    token_if(
+        move |t| {
+            if t.kind != Kind::Word {
+                return t.kind == Kind::Identifier;
             }
-            items.push(item(self)?);
-        }
-        Ok(items)
-    }
-    fn ident(&mut self) -> Result<Ident> {
-        let Some(token) = self.peek().filter(|t| t.is_identifier()) else {
-            return Err(self.error("Expected identifier"));
-        };
-        let span = Some(token.span);
-        self.pos += 1;
-        Ok(Ident {
-            value: token.value(),
-            quote_style: (token.kind == Kind::Identifier)
-                .then(|| token.text.chars().next().unwrap()),
-            span,
+            let shared: &[&str] = &[
+                "AS",
+                "FROM",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "WINDOW",
+                "ORDER",
+                "LIMIT",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "JOIN",
+                "WITH",
+                "OVER",
+                "SELECT",
+                "WHEN",
+                "ELSE",
+                "THEN",
+            ];
+            let specific: &[&str] = match role {
+                NameRole::Expression => &["DISTINCT", "INTERVAL"],
+                NameRole::ImplicitAlias => &[
+                    "QUALIFY",
+                    "OFFSET",
+                    "FETCH",
+                    "INNER",
+                    "LEFT",
+                    "RIGHT",
+                    "FULL",
+                    "CROSS",
+                    "SEMI",
+                    "ANTI",
+                    "ASOF",
+                    "ON",
+                    "USING",
+                    "TABLESAMPLE",
+                    "FOR",
+                    "INTO",
+                    "FILTER",
+                    "ASC",
+                    "DESC",
+                    "NULLS",
+                    "PARTITION",
+                    "SETTINGS",
+                    "FORMAT",
+                    "MATCH_CONDITION",
+                    "PIVOT",
+                    "UNPIVOT",
+                    "PREWHERE",
+                    "LATERAL",
+                    "NATURAL",
+                    "CLUSTER",
+                    "DISTRIBUTE",
+                    "SORT",
+                    "CONNECT",
+                    "RETURNING",
+                    "EXCLUDE",
+                    "REPLACE",
+                    "RENAME",
+                    "INCLUDE",
+                    "REPEATABLE",
+                    "WITHIN",
+                    "END",
+                ],
+            };
+            !shared.iter().chain(specific).any(|w| t.word(w))
+        },
+        "Expected identifier",
+    )
+}
+
+fn word(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
+    token_if(|t| t.kind == Kind::Word, "Expected an unquoted name")(i)
+}
+fn query_start(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
+    rule! { "SELECT" | "WITH" | "VALUES" | "FROM" }.parse(i)
+}
+
+fn expr(i: Grammar<'_>) -> Parsed<'_, Expr> {
+    production(Grammar::expr)(i)
+}
+fn ident(i: Grammar<'_>) -> Parsed<'_, Ident> {
+    token_if(Token::is_identifier, "Expected identifier")
+        .map(|t| Ident {
+            value: t.value(),
+            quote_style: (t.kind == Kind::Identifier).then(|| t.text.chars().next().unwrap()),
+            span: Some(t.span),
         })
-    }
-    fn name(&mut self) -> Result<Vec<Ident>> {
-        let mut names = vec![self.ident()?];
-        while self.at(".")
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
-        {
-            self.pos += 1;
-            names.push(self.ident()?);
-        }
-        Ok(names)
-    }
-    fn query_start(&self) -> bool {
-        self.at("SELECT") || self.at("WITH") || self.at("VALUES") || self.at("FROM")
-    }
+        .parse(i)
+}
+fn name(i: Grammar<'_>) -> Parsed<'_, ObjectName> {
+    let more = rule! {"." ~ #ident}.map(|(_, id)| id);
+    rule! {#ident ~ #more*}
+        .map(|(first, tail)| ObjectName(std::iter::once(first).chain(tail).collect()))
+        .parse(i)
 }
 
 #[cfg(test)]

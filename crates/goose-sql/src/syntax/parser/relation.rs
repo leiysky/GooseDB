@@ -1,0 +1,377 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::query::expressions;
+use super::query::modifiers;
+use super::query::order;
+use super::query::query;
+use super::query::set_tail;
+use super::*;
+
+fn alias_columns(i: Grammar<'_>) -> Parsed<'_, Vec<TableAliasColumnDef>> {
+    rule! {"(" ~ ^#comma1(ident,true) ~ ^")"}
+        .map(|(_, v, _)| {
+            v.into_iter()
+                .map(|name| TableAliasColumnDef { name })
+                .collect()
+        })
+        .parse(i)
+}
+pub(super) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
+    rule! {#ident ~ #alias_columns?}
+        .map(|(name, cols)| TableAlias {
+            name,
+            columns: cols.unwrap_or_default(),
+        })
+        .parse(i)
+}
+fn implicit(i: Grammar<'_>) -> Parsed<'_, ()> {
+    nom::combinator::peek(name_token(NameRole::ImplicitAlias))
+        .map(drop)
+        .parse(i)
+}
+fn opt_alias(i: Grammar<'_>) -> Parsed<'_, Option<TableAlias>> {
+    rule! {(#alias_intro ~ ^#table_alias)?}
+        .map(|v| v.map(|(_, a)| a))
+        .parse(i)
+}
+pub(super) fn alias_intro(i: Grammar<'_>) -> Parsed<'_, ()> {
+    let explicit = rule! {"AS"}.map(|_| ());
+    rule! {#explicit | #implicit}.parse(i)
+}
+
+fn unnest(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let ord = rule! {"WITH" ~ ^"ORDINALITY"};
+    rule! {"UNNEST" ~ ^"(" ~ ^#expressions ~ ^")" ~ #ord? ~ #opt_alias}
+        .map(|(_, _, array_exprs, _, ord, alias)| TableFactor::Unnest {
+            alias,
+            array_exprs,
+            with_ordinality: ord.is_some(),
+        })
+        .parse(i)
+}
+fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let path = token_if(
+        |t| t.kind == Kind::String && t.text.starts_with('\''),
+        "Expected a quoted path",
+    )
+    .map(|t| Ident::with_quote('\'', t.value()).into());
+    let args = enclosed_list("(", ")", expression::function_argument, true)
+        .map(|args| TableFunctionArgs { args });
+    let snapshot = token_if(
+        |t| t.kind == Kind::Number && t.text.bytes().all(|b| b.is_ascii_digit()),
+        "Expected an Iceberg snapshot ID",
+    )
+    .map(|t| ValueWithSpan {
+        value: Value::Number(t.value()),
+        span: Some(t.span),
+    });
+    let version = rule! {"VERSION" ~ "AS" ~ "OF" ~ ^#snapshot}.map(|(_, _, _, id)| id);
+    rule! {(#path | #name) ~ #args? ~ #version? ~ #opt_alias}
+        .map(|(name, args, version, alias)| TableFactor::Table {
+            name,
+            args,
+            version,
+            alias,
+            sample: None,
+        })
+        .parse(i)
+}
+fn primary_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    // Parentheses can enclose a query, a grouped join or a parenthesized set operand.
+    let group = group_relation;
+    let lateral = rule! {"LATERAL" ~ ^(#group | #unnest)}.map(|(_, mut r)| {
+        if let TableFactor::Derived { lateral, .. } = &mut r {
+            *lateral = true;
+        }
+        r
+    });
+    rule! {#lateral | #group_relation | #unnest | #named_relation}.parse(i)
+}
+fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
+    let method = rule! {"BERNOULLI"|"ROW"|"SYSTEM"|"BLOCK"}.map(|t| {
+        if t.word("ROW") || t.word("BERNOULLI") {
+            TableSampleMethod::Bernoulli
+        } else {
+            TableSampleMethod::System
+        }
+    });
+    let unit = rule! {"PERCENT"|"ROWS"}.map(|t| {
+        if t.word("ROWS") {
+            TableSampleUnit::Rows
+        } else {
+            TableSampleUnit::Percent
+        }
+    });
+    let literal = expression::literal;
+    let seed = rule! {("REPEATABLE"|"SEED") ~ ^"(" ~ ^#literal ~ ^")"}.map(|(_, _, v, _)| v);
+    rule! {"TABLESAMPLE" ~ #method? ~ ^"(" ~ ^#expr ~ #unit? ~ ^")" ~ #seed?}
+        .map(|(_, name, _, value, unit, _, seed)| TableSample {
+            name,
+            quantity: TableSampleQuantity { value, unit },
+            seed,
+        })
+        .parse(i)
+}
+
+fn aliased_expr(i: Grammar<'_>) -> Parsed<'_, ExprWithAlias> {
+    let alias = rule! {#alias_intro ~ ^#ident}.map(|(_, a)| a);
+    rule! {#expr ~ #alias?}
+        .map(|(expr, alias)| ExprWithAlias { expr, alias })
+        .parse(i)
+}
+
+type RelationSuffix = Box<dyn FnOnce(TableFactor) -> TableFactor>;
+fn pivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
+    let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(order,true)}.map(|(_, _, v)| v);
+    let any = rule! {"ANY" ~ #order?}.map(|(_, o)| PivotValueSource::Any(o.unwrap_or_default()));
+    let sub = rule! {&#query_start ~ ^#query}.map(|(_, q)| PivotValueSource::Subquery(Box::new(q)));
+    let list = comma1(aliased_expr, true).map(PivotValueSource::List);
+    let key = production(|p| p.subexpr(Precedence::Comparison));
+    let values = rule! {"IN" ~ ^"(" ~ ^(#any | #sub | #list) ~ ^")"}.map(|(_, _, v, _)| v);
+    let (rest, (_, _, aggregate_functions, _, value, value_source, _, alias)) = rule! {
+        "PIVOT" ~ ^"(" ~ ^#comma1(aliased_expr,true) ~ ^"FOR" ~ ^#key ~ ^#values ~ ^")" ~ #opt_alias
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Box::new(move |table| TableFactor::Pivot {
+            table: Box::new(table),
+            aggregate_functions,
+            value_column: vec![value],
+            value_source,
+            alias,
+        }),
+    ))
+}
+fn unpivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
+    let nulls = rule! {("INCLUDE"|"EXCLUDE") ~ ^"NULLS"}.map(|(t, _)| {
+        if t.word("INCLUDE") {
+            NullInclusion::IncludeNulls
+        } else {
+            NullInclusion::ExcludeNulls
+        }
+    });
+    let list = rule! {"IN" ~ ^"(" ~ ^#comma1(aliased_expr,true) ~ ^")"}.map(|(_, _, cols, _)| cols);
+    let (rest, (_, null_inclusion, _, value, _, name, columns, _, alias)) = rule! {
+        "UNPIVOT" ~ #nulls? ~ ^"(" ~ ^#expr ~ ^"FOR" ~ ^#ident ~ ^#list ~ ^")" ~ #opt_alias
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Box::new(move |table| TableFactor::Unpivot {
+            table: Box::new(table),
+            value,
+            name,
+            columns,
+            null_inclusion,
+            alias,
+        }),
+    ))
+}
+fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let (mut rest, (mut table, spec)) = rule! {#primary_relation ~ #table_sample?}.parse(i)?;
+    if let Some(spec) = spec {
+        let (alias, sample) = match &mut table {
+            TableFactor::Table { alias, sample, .. }
+            | TableFactor::Derived { alias, sample, .. } => (alias, sample),
+            _ => {
+                return Err(nom::Err::Failure(
+                    i.error("Expected a table or a subquery before TABLESAMPLE"),
+                ))
+            }
+        };
+        if alias.is_none() {
+            (rest, *alias) = opt_alias(rest)?;
+        }
+        *sample = Some(Box::new(spec));
+    }
+    let (rest, ops) = rule! {(#pivot_suffix | #unpivot_suffix)*}.parse(rest)?;
+    Ok((rest, ops.into_iter().fold(table, |table, op| op(table))))
+}
+
+fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
+    let left = rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
+    let inner = rule! {"INNER"}.map(|_| false);
+    let pre = rule! {#left ~ "ASOF"}.map(|_| Some(true));
+    let left_join = rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
+    let post = rule! {"ASOF" ~ (#left_join | #inner)?}.map(|(_, side)| side);
+    let cond = rule! {"MATCH_CONDITION" ~ ^"(" ~ ^#expr ~ ^")"}.map(|(_, _, v, _)| v);
+    let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| v);
+    let (rest, (side, _, relation, cond, on)) =
+        rule! {(#pre | #post) ~ ^"JOIN" ~ ^#relation ~ #cond? ~ #on?}.parse(i)?;
+    let (match_condition, constraint) = match (side, cond, on) {
+        (None, Some(c), on) => (c, on.map_or(JoinConstraint::None, JoinConstraint::On)),
+        (side, cond, on) => {
+            let expr = match (cond, on) {
+                (Some(c), Some(o)) => ExprKind::BinaryOp {
+                    left: Box::new(c),
+                    op: BinaryOperator::And,
+                    right: Box::new(o),
+                }
+                .into(),
+                (Some(e), None) | (None, Some(e)) => e,
+                _ => {
+                    return Err(nom::Err::Failure(
+                        rest.error("ASOF requires a match condition"),
+                    ))
+                }
+            };
+            (
+                ExprKind::Value(Value::Boolean(side.unwrap_or(false)).into()).into(),
+                JoinConstraint::On(expr),
+            )
+        }
+    };
+    Ok((
+        rest,
+        Join {
+            relation,
+            join_operator: JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            },
+        },
+    ))
+}
+fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
+    type JoinKind = fn(JoinConstraint) -> JoinOperator;
+    let left = rule! {"LEFT" ~ ("SEMI"|"ANTI"|"OUTER")?}.map(|(_, mode)| match mode {
+        Some(t) if t.word("SEMI") => JoinOperator::LeftSemi as JoinKind,
+        Some(t) if t.word("ANTI") => JoinOperator::LeftAnti,
+        Some(_) => JoinOperator::LeftOuter,
+        None => JoinOperator::Left,
+    });
+    let right = rule! {"RIGHT" ~ "OUTER"?}.map(|(_, outer)| {
+        if outer.is_some() {
+            JoinOperator::RightOuter as JoinKind
+        } else {
+            JoinOperator::Right
+        }
+    });
+    let full = rule! {"FULL" ~ "OUTER"?}.map(|_| JoinOperator::FullOuter as JoinKind);
+    let simple = rule! {"INNER"|"CROSS"|"SEMI"|"ANTI"}.map(|t| {
+        if t.word("INNER") {
+            JoinOperator::Inner as JoinKind
+        } else if t.word("CROSS") {
+            JoinOperator::CrossJoin
+        } else if t.word("SEMI") {
+            JoinOperator::Semi
+        } else {
+            JoinOperator::Anti
+        }
+    });
+    let plain = rule! {&"JOIN"}.map(|_| JoinOperator::Join as JoinKind);
+    let kind = rule! {#left | #right | #full | #simple | #plain};
+    let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| JoinConstraint::On(v));
+    let using = rule! {"USING" ~ ^"(" ~ ^#comma1(name,true) ~ ^")"}
+        .map(|(_, _, v, _)| JoinConstraint::Using(v));
+    let (rest, (natural, make, _, relation)) =
+        rule! {"NATURAL"? ~ #kind ~ ^"JOIN" ~ ^#relation}.parse(i)?;
+    if natural.is_some() {
+        return Ok((
+            rest,
+            Join {
+                relation,
+                join_operator: make(JoinConstraint::Natural),
+            },
+        ));
+    }
+    let (rest, constraint) = rule! {(#on | #using)?}.parse(rest)?;
+    Ok((
+        rest,
+        Join {
+            relation,
+            join_operator: make(constraint.unwrap_or(JoinConstraint::None)),
+        },
+    ))
+}
+pub(super) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+    rule! {#relation ~ (#asof | #join)*}
+        .map(|(relation, joins)| TableWithJoins { relation, joins })
+        .parse(i)
+}
+
+fn group_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let nested = production(|p| p.nested(|p| p.accept(joined)));
+    let select = rule! {&#query_start ~ ^#query}.map(|(_, q)| TableWithJoins {
+        relation: derived(q),
+        joins: vec![],
+    });
+    let (rest, (_, mut table)) = rule! {"(" ~ ^(#select | #nested)}.parse(i)?;
+    let set_op = rule! {"INTERSECT"|"UNION"|"EXCEPT"};
+    let (rest, has_tail) = rule! {(&#set_op)?}.parse(rest)?;
+    let rest = if has_tail.is_some() {
+        let TableWithJoins {
+            relation:
+                TableFactor::Derived {
+                    subquery,
+                    alias: None,
+                    sample: None,
+                    lateral: false,
+                },
+            joins,
+        } = table
+        else {
+            return Err(nom::Err::Failure(
+                rest.error("Expected a query before the set operator"),
+            ));
+        };
+        if !joins.is_empty() {
+            return Err(nom::Err::Failure(
+                rest.error("Expected a query before the set operator"),
+            ));
+        }
+        let (rest, body) = set_tail(rest, SetExpr::Query(subquery))?;
+        let (rest, modifiers) = modifiers(rest)?;
+        table = TableWithJoins {
+            relation: derived(Query {
+                with: None,
+                body: Box::new(body),
+                modifiers,
+            }),
+            joins,
+        };
+        rest
+    } else {
+        rest
+    };
+    let (rest, (_, alias)) = rule! {^")" ~ #opt_alias}.parse(rest)?;
+    if table.joins.is_empty() {
+        if let TableFactor::Derived { alias: inner, .. } = &mut table.relation {
+            if inner.is_none() || alias.is_none() {
+                if alias.is_some() {
+                    *inner = alias;
+                }
+                return Ok((rest, table.relation));
+            }
+        }
+    }
+    Ok((
+        rest,
+        TableFactor::NestedJoin {
+            table_with_joins: Box::new(table),
+            alias,
+        },
+    ))
+}
+
+fn derived(query: Query) -> TableFactor {
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: None,
+        sample: None,
+    }
+}

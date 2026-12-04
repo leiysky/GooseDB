@@ -401,6 +401,16 @@ mod tests {
         );
 
         for (sql, offending) in [
+            ("COPY (SELECT '雪') TO\n  ''", "''"),
+            ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
+            ("DESCRIBE\n  ' '", "' '"),
+            ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
+            ("CALL tpch(0)", "0"),
+            ("CALL tpch()", "()"),
+            ("CALL sample_query()", "()"),
+            ("CALL tpch(1, 3)", "3"),
+            (r#"CREATE TABLE "" (a INT)"#, r#""""#),
+            ("CALL sample_query('tpch', 1.25)", "1.25"),
             ("CREATE TEMP TABLE t (id INT) OPTIONS ()", "OPTIONS ()"),
             ("CALL dbgen(prefix = 'ok', sf = 1001)", "sf = 1001"),
             (
@@ -433,6 +443,21 @@ mod tests {
             let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
             assert_eq!(&sql[span.start..span.end], offending, "{sql}: {error}");
         }
+        let sql = "OPTIMIZE TABLE t (dry_run true,\n  dry_run false)";
+        let err = parse_context_sql(sql).unwrap_err();
+        assert!(err.to_string().contains("line 2, column 3"), "{err}");
+        for sql in [
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "EXPLAIN CREATE TABLE t (a INT)",
+        ] {
+            validate_sql_syntax(sql).unwrap();
+            let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+            assert!(error.message.contains("CREATE"), "{error}");
+        }
+        let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' ("a"."b" = 'v', format bcol)"#;
+        let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+        assert_eq!(sink(&stmt).1.options.format_options["a.b"], "v");
         let sql = "COPY (SELECT 1 AS n) TO 't.bcol' (marker 'x', format bcol)";
         validate_sql_syntax(sql).unwrap();
         assert!(sql_to_plan(sql, &test_catalog()).is_err());

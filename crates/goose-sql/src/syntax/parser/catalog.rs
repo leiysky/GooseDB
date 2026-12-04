@@ -17,50 +17,29 @@ use crate::syntax::catalog::CatalogCommand;
 use crate::syntax::catalog::ContextTarget;
 use crate::syntax::catalog::OptimizeKind;
 
-fn catalog_ident(i: Grammar<'_>) -> Parsed<'_, String> {
-    production(|p| {
-        let name = p.ident()?;
-        if name.value.is_empty() {
-            return Err(p.error("Session identifiers cannot be empty"));
-        }
-        Ok(if name.quote_style.is_some() {
-            name.value
-        } else {
-            name.value.to_ascii_lowercase()
-        })
-    })(i)
-}
-
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let dbs = rule! { "SHOW" ~ ("DATABASES" | "CATALOGS") }.map(|_| CatalogCommand::ShowDatabases);
-    let schemas =
-        rule! { "SHOW" ~ ("SCHEMAS" | "NAMESPACES") ~ (("FROM" | "IN") ~ ^#catalog_ident)? }.map(
-            |(_, _, db)| CatalogCommand::ShowSchemas {
-                database: db.map(|(_, name)| name),
-            },
-        );
-    let tables =
-        rule! { "SHOW" ~ "TABLES" ~ ("FROM" | "IN") ~ ^#catalog_ident ~ ("." ~ ^#catalog_ident)? }
-            .map(|(_, _, _, database, ns)| CatalogCommand::ShowTablesFrom {
-                database,
-                namespace: ns.map(|(_, n)| n),
-            });
-    let location = production(Grammar::string_literal).map(|s| ContextTarget::Location(s.value));
-    let name = rule! { #catalog_ident ~ ("." ~ ^#catalog_ident)? ~ ("." ~ ^#catalog_ident)? }.map(
-        |(a, b, c)| {
-            ContextTarget::Name(
-                std::iter::once(a)
-                    .chain(b.map(|(_, v)| v))
-                    .chain(c.map(|(_, v)| v))
-                    .collect(),
-            )
+    let schemas = rule! { "SHOW" ~ ("SCHEMAS" | "NAMESPACES") ~ (("FROM" | "IN") ~ ^#ident)? }.map(
+        |(_, _, db)| CatalogCommand::ShowSchemas {
+            database: db.map(|(_, name)| name),
         },
     );
-    let options = |i| {
-        rule! { &"(" ~ ^#production(Grammar::option_list) }
-            .map(|(_, opts)| opts)
-            .parse(i)
-    };
+    let tables = rule! { "SHOW" ~ "TABLES" ~ ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }.map(
+        |(_, _, _, database, ns)| CatalogCommand::ShowTablesFrom {
+            database,
+            namespace: ns.map(|(_, n)| n),
+        },
+    );
+    let location = storage::string.map(ContextTarget::Location);
+    let name = rule! { #ident ~ ("." ~ ^#ident)? ~ ("." ~ ^#ident)? }.map(|(a, b, c)| {
+        ContextTarget::Name(
+            std::iter::once(a)
+                .chain(b.map(|(_, v)| v))
+                .chain(c.map(|(_, v)| v))
+                .collect(),
+        )
+    });
+    let options = storage::options;
     let optimize =
         rule! { "OPTIMIZE" ~ ("TABLE" | "DATABASE")? ~ (#location | #name)? ~ #options? }.map(
             |(_, kind, target, options)| CatalogCommand::Optimize {

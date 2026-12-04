@@ -56,17 +56,26 @@ impl ContextStatement {
     }
 }
 
+fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> {
+    if id.value.is_empty() {
+        exn::bail!(SqlError::invalid_sql("Session identifiers cannot be empty").with_span(id.span));
+    }
+    Ok(super::declared_name(&id))
+}
+
 impl CatalogCommand {
     pub(crate) fn bind(self) -> exn::Result<ContextStatement, SqlError> {
         Ok(match self {
             Self::ShowDatabases => ContextStatement::ShowDatabases,
-            Self::ShowSchemas { database } => ContextStatement::ShowSchemas { database },
+            Self::ShowSchemas { database } => ContextStatement::ShowSchemas {
+                database: database.map(catalog_name).transpose()?,
+            },
             Self::ShowTablesFrom {
                 database,
                 namespace,
             } => ContextStatement::ShowTablesFrom {
-                database,
-                namespace,
+                database: catalog_name(database)?,
+                namespace: namespace.map(catalog_name).transpose()?,
             },
             Self::Optimize {
                 kind,
@@ -75,6 +84,7 @@ impl CatalogCommand {
             } => {
                 let mut map = ContextOptions::new();
                 for option in options {
+                    let key = option.key_text().to_ascii_lowercase();
                     let value = match option.value {
                         OptionValue::Flag => "true".to_owned(),
                         OptionValue::Scalar(value) => value.into_text(),
@@ -84,15 +94,23 @@ impl CatalogCommand {
                             .collect::<Vec<_>>()
                             .join(","),
                     };
-                    if map.insert(option.key.to_ascii_lowercase(), value).is_some() {
-                        let mut error = SqlError::invalid_sql("Duplicate session option");
-                        error.span = Some(option.span);
-                        exn::bail!(error);
+                    if map.insert(key, value).is_some() {
+                        exn::bail!(SqlError::invalid_sql("Duplicate session option")
+                            .with_span(option.span));
                     }
                 }
                 ContextStatement::Optimize {
                     kind,
-                    target,
+                    target: match target {
+                        Some(ContextTarget::Location(s)) => Some(ContextTarget::Location(s)),
+                        Some(ContextTarget::Name(names)) => Some(ContextTarget::Name(
+                            names
+                                .into_iter()
+                                .map(catalog_name)
+                                .collect::<exn::Result<_, _>>()?,
+                        )),
+                        None => None,
+                    },
                     options: map,
                 }
             }
@@ -105,6 +123,7 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
     crate::syntax::parser::catalog_command(sql)?
         .map(CatalogCommand::bind)
         .transpose()
+        .map_err(|e| super::locate_error(sql, e))
 }
 
 #[cfg(test)]

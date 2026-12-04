@@ -60,7 +60,7 @@ fn explain_copy_keeps_projection_precedence_and_original_spans() {
     };
     let mut out = format!(
         "EXPLAIN analyze={} verbose={}\n  COPY TO {}\n    SELECT\n",
-        options.analyze, options.verbose, copy.target_path
+        options.analyze, options.verbose, copy.target_path.0
     );
     tree(&mut out, sql, expr, 3);
     insta::assert_snapshot!("explain_copy_precedence", out);
@@ -228,8 +228,13 @@ fn malformed_statements_stop_at_the_original_token() {
             "EXCLUDE",
         ),
         ("CALL dbgen(tables = ['a', '雪'§))", ")"),
+        ("CREATE TABLE t (a INT NOT NULL §NULL)", "NULL"),
+        ("CREATE TABLE t (a INT NULL §NOT NULL)", "NOT NULL"),
+        ("CREATE §SCHEMA app", "SCHEMA"),
+        ("SELECT CASE WHEN TRUE THEN end §", ""),
         ("SELECT '列' §)", ")"),
         ("EXPLAIN ANALYZE §ANALYZE SELECT 1", "ANALYZE"),
+        ("EXPLAIN VERBOSE §VERBOSE SELECT (", "VERBOSE"),
         ("EXPLAIN VERBOSE §VERBOSE CALL tpch(1)", "VERBOSE"),
         (
             "EXPLAIN ANALYZE COPY (SELECT '北',\r\n (1 + §)) TO 'out.parquet'",

@@ -338,3 +338,38 @@ WITH t AS (SELECT 1 AS a)
 SUMMARIZE (WITH t AS (SELECT 9 AS a) SELECT a FROM t) s
 ----
 a Int64 9 9 1 9 NULL 9 9 9 1 0
+
+# The offset applies after ordering, including when the limit is unbounded.
+query I nosort
+SELECT x FROM (VALUES (3),(1),(2)) t(x) ORDER BY x LIMIT ALL OFFSET 1 ROWS
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (3),(1),(2)) t(x) ORDER BY x OFFSET 1 ROW LIMIT 1
+----
+2
+
+query TTTTIRRRRRIR
+SUMMARIZE SELECT l.k FROM (VALUES (2),(9)) l(k) JOIN (VALUES (2),(2)) r(k) ON l.k=r.k
+----
+k Int64 2 2 1 2 0 2 2 2 2 0
+
+statement ok
+CREATE TEMP TABLE column_info (n BIGINT NOT NULL)
+
+query TTTT
+SHOW COLUMNS FROM column_info
+----
+n INT64 false false
+
+query II
+SELECT "end", end FROM (VALUES (7)) AS t("end")
+----
+7 7
+
+query I nosort
+SELECT * FROM (((SELECT 1 AS k) UNION SELECT 2 INTERSECT SELECT 3)) s ORDER BY k
+----
+1

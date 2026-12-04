@@ -18,17 +18,22 @@ use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::Statement;
 pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
     use super::sample_options::BoundSampleCall;
-    let statement = crate::syntax::parser::parse(sql).map_err(|err| {
-        let mut diagnostic = (*err).clone();
-        diagnostic.message = format!("Read-only guardrail: {}", diagnostic.message);
-        err.raise(diagnostic)
-    })?;
+    let diagnostic = |err: exn::Exn<SqlError>| {
+        let mut d = (*err).clone();
+        d.locate(sql);
+        d.message = format!("Read-only guardrail: {}", d.message);
+        err.raise(d)
+    };
+    let statement = crate::syntax::parser::parse(sql).map_err(diagnostic)?;
     let allowed = match statement {
         Statement::ShowTables | Statement::Describe(_) | Statement::DescribeLocation(_) => true,
         Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
             SqlError::invalid_sql("Read-only guardrail: sample loads write tables")
         ),
-        Statement::Sample(call) => matches!(call.bind()?, BoundSampleCall::Query(_)),
+        Statement::Sample(call) => {
+            call.bind().map_err(diagnostic)?;
+            true
+        }
         Statement::Catalog(c)
             if matches!(
                 c.as_ref(),
@@ -44,7 +49,9 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
         Statement::Query(q) => is_read_only_query(&q),
         Statement::Explain { statement, .. } => match *statement {
             Statement::Query(q) => is_read_only_query(&q),
-            Statement::Sample(call) => matches!(call.bind()?, BoundSampleCall::Query(_)),
+            Statement::Sample(call) => {
+                matches!(call.bind().map_err(diagnostic)?, BoundSampleCall::Query(_))
+            }
             Statement::Exploratory(p) => is_read_only_query(p.0.input()),
             _ => false,
         },

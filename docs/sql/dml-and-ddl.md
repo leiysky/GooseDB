@@ -33,9 +33,11 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 
 - `INSERT INTO` appends and `INSERT OVERWRITE` replaces; an optional column list must cover every target column and casts/reorders expressions to the target schema.
 - `COPY ... TO` defaults to `MODE OVERWRITE` and infers format from `.goose`, `.jsonl`/`.ndjson`, `.csv`, else `Parquet`; `COPY ... FROM` requires a registered custom format plugin (`INSERT INTO ... SELECT * FROM read_<fmt>(...)` for built-in formats).
-- All write statements support `EXPLAIN [ANALYZE] [VERBOSE]` and return `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+- `EXPLAIN [ANALYZE] [VERBOSE]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS`. Submission rejects `EXPLAIN` for a column-only `CREATE TABLE` or a sample load. Executing a sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
 
 ## Storage & Sink Options
+
+A column declaration accepts one nullability constraint. Writing both `NULL` and `NOT NULL` reports an error at the second constraint. In a per-column option such as `encoding."EventID"`, double quotes select the exact output column name.
 
 Pass options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
 

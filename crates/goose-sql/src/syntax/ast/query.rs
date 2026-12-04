@@ -215,6 +215,7 @@ pub enum TableFactor {
     Table {
         name: ObjectName,
         args: Option<TableFunctionArgs>,
+        version: Option<ValueWithSpan>,
         alias: Option<TableAlias>,
         sample: Option<Box<TableSample>>,
     },

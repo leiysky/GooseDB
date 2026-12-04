@@ -57,18 +57,27 @@ impl SampleCall {
         let (dataset, rest) = match self.procedure {
             SampleProcedure::Dbgen | SampleProcedure::Tpch => ("tpch".to_owned(), args),
             SampleProcedure::LoadSample | SampleProcedure::SampleQuery => {
-                let (arg, rest) = args
-                    .split_first()
-                    .ok_or_else(|| SqlError::invalid_sql("Expected sample dataset name"))?;
+                let (arg, rest) = args.split_first().ok_or_else(|| {
+                    SqlError::invalid_sql("Expected sample dataset name")
+                        .with_span(self.arguments_span)
+                })?;
                 let OptionValue::Scalar(OptionAtom::String(name)) = &arg.value else {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Expected a string literal for dataset"
-                    ));
+                    exn::bail!(
+                        SqlError::invalid_sql("Expected a string literal for dataset")
+                            .with_span(arg.span)
+                    );
                 };
                 if arg.name.is_some() {
-                    exn::bail!(SqlError::invalid_sql("Expected a positional dataset name"));
+                    exn::bail!(SqlError::invalid_sql("Expected a positional dataset name")
+                        .with_span(arg.span));
                 }
-                (scan_component(name, "dataset")?, rest)
+                (
+                    scan_component(name, "dataset").map_err(|e| {
+                        let err = (*e).clone().with_span(arg.span);
+                        e.raise(err)
+                    })?,
+                    rest,
+                )
             }
         };
         if self.procedure.writes_tables() {
@@ -77,7 +86,8 @@ impl SampleCall {
             )?)));
         }
         let [arg] = rest else {
-            exn::bail!(SqlError::invalid_sql("Expected a single query number"));
+            let span = rest.get(1).map_or(self.arguments_span, |arg| arg.span);
+            exn::bail!(SqlError::invalid_sql("Expected a single query number").with_span(span));
         };
         let query_nr = match &arg.value {
             OptionValue::Scalar(OptionAtom::Number(n)) if arg.name.is_none() => {
@@ -86,7 +96,9 @@ impl SampleCall {
             _ => None,
         }
         .filter(|n| *n > 0)
-        .ok_or_else(|| SqlError::invalid_sql("query_nr must be a positive 32-bit integer"))?;
+        .ok_or_else(|| {
+            SqlError::invalid_sql("query_nr must be a positive 32-bit integer").with_span(arg.span)
+        })?;
         Ok(BoundSampleCall::Query(SampleQueryCall {
             dataset,
             query_nr,

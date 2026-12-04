@@ -93,6 +93,14 @@ pub(super) struct SyntaxError {
 }
 
 impl SyntaxError {
+    pub(super) fn at_span(span: SourceSpan, message: &str) -> Self {
+        Self {
+            span,
+            expected: Vec::new(),
+            message: Some(message.into()),
+            context: Vec::new(),
+        }
+    }
     fn new(i: Grammar<'_>) -> Self {
         Self {
             span: i.peek().map_or(
@@ -166,6 +174,115 @@ pub(super) fn match_text<'a>(word: &'static str) -> impl Fn(Grammar<'a>) -> Pars
             expected: vec![word],
             ..SyntaxError::new(i)
         })),
+    }
+}
+
+/// A lexical terminal. Failing to recognize it leaves the input untouched.
+pub(super) fn token_if<'a>(
+    test: impl Fn(Token<'a>) -> bool,
+    expected: &'static str,
+) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
+    token_map(move |t| test(t).then_some(t), expected)
+}
+
+/// Map a single lexical token, leaving the input untouched when it does not match.
+pub(super) fn token_map<'a, T>(
+    convert: impl Fn(Token<'a>) -> Option<T>,
+    expected: &'static str,
+) -> impl Fn(Grammar<'a>) -> Parsed<'a, T> {
+    move |i| match i.peek().and_then(&convert) {
+        Some(value) => Ok((i.take_from(1), value)),
+        None => Err(Err::Error(i.error(expected))),
+    }
+}
+
+pub(super) fn spanned<'a, T>(
+    mut parser: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+) -> impl FnMut(Grammar<'a>) -> Parsed<'a, (T, SourceSpan)> {
+    move |i| {
+        let (rest, value) = parser.parse(i)?;
+        let start = i.peek().map_or(i.end, |t| t.span.start);
+        let end = if rest.pos == i.pos {
+            start
+        } else {
+            rest.tokens[rest.pos - 1].span.end
+        };
+        Ok((rest, (value, SourceSpan { start, end })))
+    }
+}
+
+/// A comma commits the next item. Some SQL lists allow a final comma before the closing delimiter.
+pub(super) fn comma1<'a, T>(
+    item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+    trailing: bool,
+) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
+    comma_list(item, move |i| trailing && (i.at(")") || i.at("]")))
+}
+
+pub(super) fn clause_list<'a, T>(
+    item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
+    comma_list(item, |i| {
+        i.peek().is_none()
+            || [
+                ")",
+                ";",
+                "FROM",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "WINDOW",
+                "QUALIFY",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "EXCEPT",
+                "INTERSECT",
+            ]
+            .iter()
+            .any(|kw| i.at(kw))
+    })
+}
+
+fn comma_list<'a, T>(
+    mut item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+    end: impl Fn(Grammar<'a>) -> bool,
+) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
+    move |i| {
+        let (mut rest, first) = item.parse(i)?;
+        let mut values = vec![first];
+        while let Ok((next, _)) = match_text(",")(rest) {
+            rest = next;
+            if end(rest) {
+                break;
+            }
+            let (next, value) = item.parse(rest).map_err(|e| match e {
+                Err::Error(err) => Err::Failure(err),
+                other => other,
+            })?;
+            values.push(value);
+            rest = next;
+        }
+        Ok((rest, values))
+    }
+}
+
+pub(super) fn enclosed_list<'a, T>(
+    open: &'static str,
+    close: &'static str,
+    item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+    trailing: bool,
+) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
+    let mut items = comma1(item, trailing);
+    move |i| {
+        let (rest, _) = match_text(open)(i)?;
+        if let Ok((rest, _)) = match_text(close)(rest) {
+            return Ok((rest, Vec::new()));
+        }
+        let (rest, values) = nom::combinator::cut(&mut items).parse(rest)?;
+        let (rest, _) = nom::combinator::cut(match_text(close)).parse(rest)?;
+        Ok((rest, values))
     }
 }
 

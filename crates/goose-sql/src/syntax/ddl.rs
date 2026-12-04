@@ -20,8 +20,18 @@ use crate::SourceSpan;
 #[derive(Debug)]
 pub(crate) struct SqlOption {
     pub key: String,
+    pub member: Option<Ident>,
     pub value: OptionValue,
     pub span: SourceSpan,
+}
+
+impl SqlOption {
+    pub(crate) fn key_text(&self) -> std::borrow::Cow<'_, str> {
+        match &self.member {
+            Some(id) => format!("{}.{}", self.key, id.value).into(),
+            None => self.key.as_str().into(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -64,21 +74,20 @@ pub(crate) struct ColumnOverride {
 #[derive(Debug)]
 pub(crate) enum CopySource {
     Query(Box<Query>),
-    Table { name: String, folded: String },
+    Table(super::ast::ObjectName),
 }
 
 #[derive(Debug)]
 pub(crate) struct ParsedCopy {
     pub(crate) source: CopySource,
-    pub(crate) target_path: String,
+    pub(crate) target_path: (String, SourceSpan),
     pub(crate) options: Vec<SqlOption>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ParsedCopyFrom {
-    pub(crate) name: String,
-    pub(crate) folded: String,
-    pub(crate) location: String,
+    pub(crate) name: super::ast::ObjectName,
+    pub(crate) location: (String, SourceSpan),
     pub(crate) options: Vec<SqlOption>,
 }
 
@@ -91,7 +100,7 @@ pub(crate) enum CreateSource {
 #[derive(Debug)]
 pub(crate) struct ParsedCreate {
     pub(crate) temporary: bool,
-    pub(crate) table_name: String,
+    pub(crate) table_name: super::ast::ObjectName,
     pub(crate) source: CreateSource,
     pub(crate) partition_columns: Vec<ColumnDef>,
     pub(crate) storage_span: Option<SourceSpan>,

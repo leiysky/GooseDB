@@ -15,11 +15,9 @@
 use super::*;
 
 fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    let expr = production(Grammar::expr);
-    let arm =
-        rule! { "WHEN" ~ ^#production(Grammar::expr) ~ ^"THEN" ~ ^#production(Grammar::expr) }
-            .map(|(_, condition, _, result)| CaseWhen { condition, result });
-    let otherwise = rule! { "ELSE" ~ ^#production(Grammar::expr) }.map(|(_, e)| Box::new(e));
+    let arm = rule! { "WHEN" ~ ^#expr ~ ^"THEN" ~ ^#expr }
+        .map(|(_, condition, _, result)| CaseWhen { condition, result });
+    let otherwise = rule! { "ELSE" ~ ^#expr }.map(|(_, e)| Box::new(e));
     rule! { "CASE" ~ #expr? ~ ^(#arm+) ~ #otherwise? ~ ^"END" : "CASE" }
         .map(|(_, operand, conditions, else_result, _)| ExprKind::Case {
             operand: operand.map(Box::new),
@@ -30,299 +28,237 @@ fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
 }
 
 fn cast_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    rule! { ("CAST" | "TRY_CAST" | "SAFE_CAST") ~ ^"(" ~ ^#production(Grammar::expr) ~ ^"AS" ~ ^#production(Grammar::ty) ~ ^")" : "cast" }
+    rule! { ("CAST" | "TRY_CAST" | "SAFE_CAST") ~ ^"(" ~ ^#expr ~ ^"AS" ~ ^#ty ~ ^")" : "cast" }
         .map(|(op, _, expr, _, data_type, _)| ExprKind::Cast {
-            kind: if op.word("CAST") { CastKind::Cast } else { CastKind::TryCast },
-            expr: Box::new(expr), data_type,
-        }).parse(i)
+            kind: if op.word("CAST") {
+                CastKind::Cast
+            } else {
+                CastKind::TryCast
+            },
+            expr: Box::new(expr),
+            data_type,
+        })
+        .parse(i)
 }
 
 fn temporal_literal(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    let string = production(|p| {
-        if p.peek().is_some_and(|t| {
+    let text = token_if(
+        |t| {
             matches!(
                 t.kind,
                 Kind::String | Kind::NationalString | Kind::EscapedString
             )
-        }) {
-            if let Some(value) = p.value()? {
-                return Ok(value);
-            }
-        }
-        Err(p.error("Expected a temporal string literal"))
-    });
-    rule! { #production(Grammar::ty) ~ #string }
+        },
+        "Expected a temporal string literal",
+    );
+    let string = rule! {&#text ~ #literal}.map(|(_, v)| v);
+    rule! { #ty ~ #string }
         .map(|(data_type, value)| ExprKind::TypedString(TypedString { data_type, value }))
         .parse(i)
 }
 
-impl Grammar<'_> {
-    pub(super) fn subscript(&mut self) -> Result<Subscript> {
-        let bound = |p: &mut Self| {
-            if p.at(":") || p.at("]") {
-                Ok(None)
-            } else {
-                p.expr().map(|e| Some(Box::new(e)))
-            }
-        };
-        let lower_bound = bound(self)?;
-        let value = if self.eat(":") {
-            let upper_bound = bound(self)?;
-            let stride = if self.eat(":") { bound(self)? } else { None };
-            Subscript::Slice {
-                lower_bound,
-                upper_bound,
-                stride,
-            }
-        } else {
-            Subscript::Index {
-                index: *lower_bound.ok_or_else(|| self.error("Expected an index"))?,
-            }
-        };
-        self.expect("]")?;
-        Ok(value)
-    }
-    pub(super) fn prefix(&mut self) -> Result<ExprKind> {
-        let start = self.pos;
-        let token = self
-            .peek()
-            .ok_or_else(|| self.error("Expected an expression"))?;
-        if self.eat("NOT") {
-            if self.eat("EXISTS") {
-                return self.exists(true);
-            }
-            return Ok(ExprKind::UnaryOp {
-                op: UnaryOperator::Not,
-                expr: Box::new(self.subexpr(Precedence::And)?),
-            });
+fn boxed(i: Grammar<'_>) -> Parsed<'_, Box<Expr>> {
+    expr.map(Box::new).parse(i)
+}
+fn orders(i: Grammar<'_>) -> Parsed<'_, Vec<OrderByExpr>> {
+    let order = query::order;
+    rule! {"ORDER" ~ ^"BY" ~ ^#comma1(order,true)}
+        .map(|(_, _, v)| v)
+        .parse(i)
+}
+
+fn unary(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let query = query::query;
+    let exists = rule! {"NOT"? ~ "EXISTS" ~ ^"(" ~ ^#query ~ ^")"}.map(|(not, _, _, q, _)| {
+        ExprKind::Exists {
+            subquery: Box::new(q),
+            negated: not.is_some(),
         }
-        if self.eat("EXISTS") {
-            return self.exists(false);
+    });
+    let logical = rule! {"NOT" ~ ^#production(|p|p.subexpr(Precedence::And))}.map(|(_, v)| {
+        ExprKind::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(v),
         }
-        if self.eat("~") {
-            return Ok(ExprKind::UnaryOp {
-                op: UnaryOperator::BitwiseNot,
-                expr: Box::new(self.subexpr(Precedence::Prefix)?),
-            });
-        }
-        if self.at("-") || self.at("+") {
-            let minus = self.eat("-");
-            if !minus {
-                self.pos += 1
-            };
-            return Ok(ExprKind::UnaryOp {
-                op: if minus {
-                    UnaryOperator::Minus
-                } else {
-                    UnaryOperator::Plus
+    });
+    let math =
+        rule! {("~"|"-"|"+") ~ ^#production(|p|p.subexpr(Precedence::Prefix))}.map(|(t, v)| {
+            ExprKind::UnaryOp {
+                op: match t.text {
+                    "~" => UnaryOperator::BitwiseNot,
+                    "-" => UnaryOperator::Minus,
+                    _ => UnaryOperator::Plus,
                 },
-                expr: Box::new(self.subexpr(Precedence::Prefix)?),
-            });
-        }
-        if self.eat("(") {
-            if self.query_start() {
-                let q = self.query()?;
-                self.expect(")")?;
-                return Ok(ExprKind::Subquery(Box::new(q)));
+                expr: Box::new(v),
             }
-            let values = self.list(Self::expr)?;
-            self.expect(")")?;
-            return Ok(if values.len() == 1 {
-                ExprKind::Nested(Box::new(values.into_iter().next().unwrap()))
-            } else {
-                ExprKind::Tuple(values)
-            });
+        });
+    rule! {#exists | #logical | #math}.parse(i)
+}
+fn parenthesized(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let query = query::query;
+    let nested_query = rule! {&("SELECT" | "WITH" | "VALUES" | "FROM") ~ ^#query}
+        .map(|(_, q)| ExprKind::Subquery(Box::new(q)));
+    let tuple = comma1(expr, true).map(|mut v| {
+        if v.len() == 1 {
+            ExprKind::Nested(Box::new(v.pop().unwrap()))
+        } else {
+            ExprKind::Tuple(v)
         }
-        let named_array =
-            self.at("ARRAY") && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "[");
-        if named_array || self.at("[") {
-            self.pos += usize::from(named_array) + 1;
-            let elem = if self.eat("]") {
-                vec![]
+    });
+    rule! {"(" ~ ^(#nested_query | #tuple) ~ ^")"}
+        .map(|(_, v, _)| v)
+        .parse(i)
+}
+fn special_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let needle = production(|p| p.subexpr(Precedence::Comparison));
+    let position = rule! {"POSITION" ~ "(" ~ ^#needle ~ ^"IN" ~ ^#boxed ~ ^")"}.map(
+        |(_, _, needle, _, haystack, _)| ExprKind::Position {
+            expr: Box::new(needle),
+            r#in: haystack,
+        },
+    );
+    let unit = rule! {"TO" ~ ^#date_field}.map(|(_, v)| v);
+    let round =
+        rule! {("FLOOR"|"CEIL") ~ "(" ~ ^#boxed ~ #unit? ~ ^")"}.map(|(t, _, expr, unit, _)| {
+            let field = unit.unwrap_or(DateTimeField::NoDateTime);
+            if t.word("FLOOR") {
+                ExprKind::Floor { expr, field }
             } else {
-                let items = self.list(Self::expr)?;
-                self.expect("]")?;
-                items
-            };
-            return Ok(ExprKind::Array(elem));
+                ExprKind::Ceil { expr, field }
+            }
+        });
+    let extract = rule! {"EXTRACT" ~ "(" ~ ^#date_field ~ ^(","|"FROM") ~ ^#boxed ~ ^")"}
+        .map(|(_, _, field, _, expr, _)| ExprKind::Extract { field, expr });
+    let from = rule! {(","|"FROM") ~ ^#boxed}.map(|(_, v)| v);
+    let len = rule! {(","|"FOR") ~ ^#boxed}.map(|(_, v)| v);
+    let substring = rule! {("SUBSTRING"|"SUBSTR") ~ "(" ~ ^#boxed ~ #from? ~ #len? ~ ^")"}.map(
+        |(_, _, expr, substring_from, substring_for, _)| ExprKind::Substring {
+            expr,
+            substring_from,
+            substring_for,
+        },
+    );
+    rule! {#position | #round | #extract | #substring | #trim_function}.parse(i)
+}
+fn trim_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let side = rule! {"BOTH"|"LEADING"|"TRAILING"}.map(|t| {
+        if t.word("BOTH") {
+            TrimWhereField::Both
+        } else if t.word("LEADING") {
+            TrimWhereField::Leading
+        } else {
+            TrimWhereField::Trailing
         }
-        let call = self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(");
-        if call && self.eat("POSITION") {
-            self.expect("(")?;
-            let expr = Box::new(self.subexpr(Precedence::Comparison)?);
-            self.expect("IN")?;
-            let haystack = Box::new(self.expr()?);
-            self.expect(")")?;
-            return Ok(ExprKind::Position {
-                expr,
-                r#in: haystack,
-            });
-        }
-        if call && self.eat("TRIM") {
-            self.expect("(")?;
-            let trim_where = if self.eat("BOTH") {
-                Some(TrimWhereField::Both)
-            } else if self.eat("LEADING") {
-                Some(TrimWhereField::Leading)
-            } else if self.eat("TRAILING") {
-                Some(TrimWhereField::Trailing)
-            } else {
-                None
-            };
-            let first = if self.at("FROM") {
-                None
-            } else {
-                Some(Box::new(self.expr()?))
-            };
-            let (trim_what, expr) = if self.eat("FROM") {
-                (first, Box::new(self.expr()?))
-            } else {
-                (
-                    None,
-                    first.ok_or_else(|| self.error("Expected TRIM argument"))?,
-                )
-            };
-            let trim_characters = if self.eat(",") {
-                Some(self.list(Self::expr)?)
-            } else {
-                None
-            };
-            self.expect(")")?;
-            return Ok(ExprKind::Trim {
+    });
+    let from = || rule! {"FROM" ~ ^#boxed}.map(|(_, v)| v);
+    let plain = rule! {#boxed ~ #from()?}.map(|(first, second)| match second {
+        Some(expr) => (Some(first), expr),
+        None => (None, first),
+    });
+    let from_only = from().map(|expr| (None, expr));
+    let chars = rule! {"," ~ ^#comma1(expr,true)}.map(|(_, v)| v);
+    rule! {"TRIM" ~ "(" ~ #side? ~ ^(#from_only | #plain) ~ #chars? ~ ^")"}
+        .map(
+            |(_, _, trim_where, (trim_what, expr), trim_characters, _)| ExprKind::Trim {
                 expr,
                 trim_where,
                 trim_what,
                 trim_characters,
-            });
-        }
-        if call && (self.at("FLOOR") || self.at("CEIL")) {
-            let floor = self.eat("FLOOR");
-            if !floor {
-                self.pos += 1;
-            }
-            self.expect("(")?;
-            let expr = Box::new(self.expr()?);
-            let field = if self.eat("TO") {
-                self.date_field()?
-            } else {
-                DateTimeField::NoDateTime
-            };
-            self.expect(")")?;
-            return Ok(if floor {
-                ExprKind::Floor { expr, field }
-            } else {
-                ExprKind::Ceil { expr, field }
-            });
-        }
-        if self.eat("INTERVAL") {
-            let value = Box::new(self.subexpr(Precedence::Prefix)?);
-            let leading_field = if self.peek().is_some_and(|t| {
-                [
-                    "YEAR",
-                    "MONTH",
-                    "WEEK",
-                    "DAY",
-                    "HOUR",
-                    "MINUTE",
-                    "SECOND",
-                    "QUARTER",
-                    "MILLISECOND",
-                    "MICROSECOND",
-                    "MILLISECONDS",
-                    "MICROSECONDS",
-                ]
-                .iter()
-                .any(|k| t.word(k))
-            }) {
-                Some(self.date_field()?)
-            } else {
-                None
-            };
-            return Ok(ExprKind::Interval(Interval {
-                value,
+            },
+        )
+        .parse(i)
+}
+fn interval(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let unit = rule! {
+        &("YEAR" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER"
+          | "MILLISECOND" | "MICROSECOND" | "MILLISECONDS" | "MICROSECONDS") ~ #date_field
+    }
+    .map(|(_, v)| v);
+    rule! {"INTERVAL" ~ ^#production(|p|p.subexpr(Precedence::Prefix)) ~ #unit?}
+        .map(|(_, v, leading_field)| {
+            ExprKind::Interval(Interval {
+                value: Box::new(v),
                 leading_field,
-            }));
-        }
-        if call && self.eat("EXTRACT") {
-            self.expect("(")?;
-            let field = self.date_field()?;
-            if !self.eat(",") {
-                self.expect("FROM")?;
-            }
-            let expr = Box::new(self.expr()?);
-            self.expect(")")?;
-            return Ok(ExprKind::Extract { field, expr });
-        }
-        if call && (self.at("SUBSTRING") || self.at("SUBSTR")) {
-            let shorthand = self.eat("SUBSTR");
-            if !shorthand {
-                self.pos += 1;
-            }
-            self.expect("(")?;
-            let expr = Box::new(self.expr()?);
+            })
+        })
+        .parse(i)
+}
 
-            let substring_from = if self.eat(",") || self.eat("FROM") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            let substring_for = if self.eat(",") || self.eat("FOR") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            self.expect(")")?;
-            return Ok(ExprKind::Substring {
-                expr,
-                substring_from,
-                substring_for,
-            });
+fn function_arguments(i: Grammar<'_>) -> Parsed<'_, FunctionArguments> {
+    let duplicate = rule! {"DISTINCT"|"ALL"}.map(|t| {
+        if t.word("ALL") {
+            DuplicateTreatment::All
+        } else {
+            DuplicateTreatment::Distinct
         }
-        if self.at("CASE") {
-            return self.accept(case_expr);
+    });
+    let args = rule! {!")" ~ ^#comma1(function_argument,true) ~ #orders?}.map(|(_, v, o)| {
+        (
+            v,
+            o.into_iter().map(FunctionArgumentClause::OrderBy).collect(),
+        )
+    });
+    rule! {"(" ~ #duplicate? ~ #args? ~ ^")"}
+        .map(|(_, duplicate_treatment, args, _)| {
+            let (args, clauses) = args.unwrap_or_default();
+            FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment,
+                args,
+                clauses,
+            })
+        })
+        .parse(i)
+}
+pub(super) fn function_argument(i: Grammar<'_>) -> Parsed<'_, FunctionArg> {
+    let wildcard = rule! {"*"}.map(|_| FunctionArg::Unnamed(FunctionArgExpr::Wildcard));
+    let named = rule! {#ident ~ ("=>"|":=") ~ ^#expr}.map(|(name, op, v)| FunctionArg::Named {
+        name,
+        operator: if op.text == "=>" {
+            FunctionArgOperator::RightArrow
+        } else {
+            FunctionArgOperator::Assignment
+        },
+        arg: FunctionArgExpr::Expr(v),
+    });
+    let ordinary = expr.map(|v| FunctionArg::Unnamed(FunctionArgExpr::Expr(v)));
+    rule! {#wildcard | #named | #ordinary}.parse(i)
+}
+fn named_expression(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let allowed = name_token(NameRole::Expression);
+    let (rest, (_, names)) = rule! {&#allowed ~ #name}.parse(i)?;
+    let names = names.0;
+    let within = rule! {"WITHIN" ~ ^"GROUP" ~ ^"(" ~ ^#orders ~ ^")"}.map(|(_, _, _, o, _)| o);
+    let filter = rule! {"FILTER" ~ ^"(" ~ ^"WHERE" ~ ^#boxed ~ ^")"}.map(|(_, _, _, v, _)| v);
+    let nulls = rule! {("IGNORE"|"RESPECT") ~ ^"NULLS"}.map(|(t, _)| {
+        if t.word("IGNORE") {
+            NullTreatment::IgnoreNulls
+        } else {
+            NullTreatment::RespectNulls
         }
-        if self.at("CAST") || self.at("TRY_CAST") || self.at("SAFE_CAST") {
-            return self.accept(cast_expr);
-        }
-        if self.at("DATE") || self.at("TIMESTAMP") {
-            if let Some(literal) = self.accept(rule! { #temporal_literal? })? {
-                return Ok(literal);
-            }
-        }
-        if let Some(v) = self.value()? {
-            return Ok(ExprKind::Value(v));
-        }
-        if !matches!(token.kind, Kind::Identifier | Kind::Word)
-            || [
-                "SELECT",
-                "FROM",
-                "WHERE",
-                "JOIN",
-                "WHEN",
-                "THEN",
-                "ELSE",
-                "AS",
-                "LIMIT",
-                "GROUP",
-                "ORDER",
-                "HAVING",
-                "UNION",
-                "INTERSECT",
-                "EXCEPT",
-                "DISTINCT",
-                "WITH",
-                "INTERVAL",
-                "OVER",
-                "WINDOW",
-            ]
-            .iter()
-            .any(|kw| token.word(kw))
-        {
-            return Err(self.error("Expected an expression"));
-        }
-        let names = self.name()?;
-        if names.len() == 1
-            && !self.at("(")
+    });
+    let over = rule! {"OVER" ~ ^#window}.map(|(_, v)| v);
+    let (rest, call) =
+        rule! {(#function_arguments ~ #within? ~ #filter? ~ #nulls? ~ #over?)?}.parse(rest)?;
+    if let Some((args, within, filter, null_treatment, over)) = call {
+        let window_name = over
+            .as_ref()
+            .map(|_| window_output_name(&i.tokens[i.pos..rest.pos]))
+            .unwrap_or_default();
+        return Ok((
+            rest,
+            ExprKind::Function(Box::new(Function {
+                name: names.into(),
+                args,
+                within_group: within.unwrap_or_default(),
+                filter,
+                null_treatment,
+                over,
+                window_name,
+            })),
+        ));
+    }
+    let value = match names.as_slice() {
+        [id] if id.quote_style.is_none()
             && [
                 "CURRENT_DATE",
                 "CURRENT_TIMESTAMP",
@@ -335,365 +271,239 @@ impl Grammar<'_> {
                 "CURRENT_SCHEMA",
             ]
             .iter()
-            .any(|k| token.word(k))
+            .any(|n| id.value.eq_ignore_ascii_case(n)) =>
         {
-            return Ok(ExprKind::Function(Box::new(Function {
+            ExprKind::Function(Box::new(Function {
                 name: names.into(),
                 args: FunctionArguments::None,
-
                 within_group: vec![],
                 filter: None,
                 null_treatment: None,
                 over: None,
                 window_name: String::new(),
-            })));
+            }))
         }
-        if self.eat("(") {
-            let duplicate_treatment = if self.eat("DISTINCT") {
-                Some(DuplicateTreatment::Distinct)
-            } else if self.eat("ALL") {
-                Some(DuplicateTreatment::All)
-            } else {
-                None
-            };
-            let mut clauses = vec![];
-            let args = if self.eat(")") {
-                vec![]
-            } else {
-                let a = self.list(|p| p.function_argument())?;
-                if self.eat("ORDER") {
-                    self.expect("BY")?;
-                    clauses.push(FunctionArgumentClause::OrderBy(self.list(Self::order)?));
-                }
-                self.expect(")")?;
-                a
-            };
-            let within_group = if self.eat("WITHIN") {
-                self.expect("GROUP")?;
-                self.expect("(")?;
-                self.expect("ORDER")?;
-                self.expect("BY")?;
-                let order = self.list(Self::order)?;
-                self.expect(")")?;
-                order
-            } else {
-                vec![]
-            };
-            let filter = if self.eat("FILTER") {
-                self.expect("(")?;
-                self.expect("WHERE")?;
-                let f = self.expr()?;
-                self.expect(")")?;
-                Some(Box::new(f))
-            } else {
-                None
-            };
-            let null_treatment = if self.eat("IGNORE") {
-                self.expect("NULLS")?;
-                Some(NullTreatment::IgnoreNulls)
-            } else if self.eat("RESPECT") {
-                self.expect("NULLS")?;
-                Some(NullTreatment::RespectNulls)
-            } else {
-                None
-            };
-            let over = if self.eat("OVER") {
-                Some(self.window()?)
-            } else {
-                None
-            };
-            let window_name = if over.is_some() {
-                window_output_name(&self.tokens[start..self.pos])
-            } else {
-                String::new()
-            };
-            return Ok(ExprKind::Function(Box::new(Function {
-                name: names.into(),
-                args: FunctionArguments::List(FunctionArgumentList {
-                    duplicate_treatment,
-                    args,
-                    clauses,
-                }),
-
-                within_group,
-                filter,
-                null_treatment,
-                over,
+        [_] => ExprKind::Identifier(names.into_iter().next().unwrap()),
+        _ => ExprKind::CompoundIdentifier(names),
+    };
+    Ok((rest, value))
+}
+pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let array =
+        rule! {"ARRAY"? ~ #enclosed_list("[","]",expr,true)}.map(|(_, v)| ExprKind::Array(v));
+    let temporal = rule! {&("DATE"|"TIMESTAMP") ~ #temporal_literal}.map(|(_, v)| v);
+    let literal = literal.map(ExprKind::Value);
+    rule! {
+        #unary | #parenthesized | #array | #special_function | #interval | #case_expr
+        | #cast_expr | #temporal | #literal | #named_expression
+    }
+    .parse(i)
+    .map_err(|err| match err {
+        nom::Err::Error(_) => nom::Err::Error(i.error("Expected an expression")),
+        other => other,
+    })
+}
+pub(super) fn window(i: Grammar<'_>) -> Parsed<'_, WindowType> {
+    let named = ident.map(WindowType::NamedWindow);
+    let base = rule! {!("PARTITION"|"ORDER"|"ROWS"|"RANGE"|"GROUPS"|")") ~ #ident}.map(|(_, v)| v);
+    let partition = rule! {"PARTITION" ~ ^"BY" ~ ^#comma1(expr,true)}.map(|(_, _, v)| v);
+    let spec = rule! {"(" ~ #base? ~ #partition? ~ #orders? ~ #window_frame? ~ ^")"}.map(
+        |(_, window_name, p, o, window_frame, _)| {
+            WindowType::WindowSpec(WindowSpec {
                 window_name,
-            })));
-        }
-        Ok(if names.len() == 1 {
-            ExprKind::Identifier(names.into_iter().next().unwrap())
+                partition_by: p.unwrap_or_default(),
+                order_by: o.unwrap_or_default(),
+                window_frame,
+            })
+        },
+    );
+    rule! {#spec | #named}.parse(i)
+}
+fn window_frame(i: Grammar<'_>) -> Parsed<'_, WindowFrame> {
+    let units = rule! {"ROWS"|"RANGE"|"GROUPS"}.map(|t| {
+        if t.word("ROWS") {
+            WindowFrameUnits::Rows
+        } else if t.word("RANGE") {
+            WindowFrameUnits::Range
         } else {
-            ExprKind::CompoundIdentifier(names)
+            WindowFrameUnits::Groups
+        }
+    });
+    let both = rule! {"BETWEEN" ~ ^#bound ~ ^"AND" ~ ^#bound}.map(|(_, a, _, b)| (a, Some(b)));
+    let one = bound.map(|a| (a, None));
+    rule! {#units ~ ^(#both | #one)}
+        .map(|(units, (start_bound, end_bound))| WindowFrame {
+            units,
+            start_bound,
+            end_bound,
         })
-    }
-    pub(super) fn function_argument(&mut self) -> Result<FunctionArg> {
-        if self.eat("*") {
-            return Ok(FunctionArg::Unnamed(FunctionArgExpr::Wildcard));
+        .parse(i)
+}
+fn bound(i: Grammar<'_>) -> Parsed<'_, WindowFrameBound> {
+    let current = rule! {"CURRENT" ~ ^"ROW"}.map(|_| WindowFrameBound::CurrentRow);
+    let unbounded = rule! {"UNBOUNDED"}.map(|_| None);
+    let n = boxed.map(Some);
+    let by = rule! {(#unbounded | #n) ~ ^("PRECEDING"|"FOLLOWING")}.map(|(n, t)| {
+        if t.word("PRECEDING") {
+            WindowFrameBound::Preceding(n)
+        } else {
+            WindowFrameBound::Following(n)
         }
-        if self
-            .peek()
-            .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| matches!(t.text, "=>" | ":="))
-        {
-            let name = self.ident()?;
-            let operator = if self.eat("=>") {
-                FunctionArgOperator::RightArrow
-            } else {
-                self.expect(":=")?;
-                FunctionArgOperator::Assignment
-            };
-            return Ok(FunctionArg::Named {
-                name,
-                operator,
-                arg: FunctionArgExpr::Expr(self.expr()?),
-            });
-        }
-        Ok(FunctionArg::Unnamed(FunctionArgExpr::Expr(self.expr()?)))
-    }
-    fn date_field(&mut self) -> Result<DateTimeField> {
-        let mut rest = *self;
-        let id = rest.ident()?;
-        use DateTimeField as D;
-        let field = match id.value.to_ascii_uppercase().as_str() {
-            "YEAR" => D::Year,
-            "MONTH" => D::Month,
-            "DAY" => D::Day,
-            "WEEK" => D::Week,
-            "HOUR" => D::Hour,
-            "MINUTE" => D::Minute,
-            "SECOND" => D::Second,
-            "QUARTER" => D::Quarter,
-            "ISOWEEK" => D::IsoWeek,
-            "DAYOFYEAR" => D::DayOfYear,
-            "DAYOFWEEK" => D::DayOfWeek,
-            "MILLISECONDS" => D::Milliseconds,
-            "MICROSECONDS" => D::Microseconds,
-            "DOW" => D::Dow,
-            "ISODOW" => D::Isodow,
-            "MILLISECOND" => D::Millisecond,
-            "MICROSECOND" => D::Microsecond,
-            "DOY" => D::Doy,
-            "EPOCH" => D::Epoch,
-            _ => {
-                return Err(self.error("Expected a date or time field"));
-            }
-        };
-        *self = rest;
-        Ok(field)
-    }
-    pub(super) fn window(&mut self) -> Result<WindowType> {
-        if !self.eat("(") {
-            return Ok(WindowType::NamedWindow(self.ident()?));
-        }
-        let window_name = if !self.at("PARTITION")
-            && !self.at("ORDER")
-            && !self.at("ROWS")
-            && !self.at("RANGE")
-            && !self.at("GROUPS")
-            && !self.at(")")
-        {
-            Some(self.ident()?)
-        } else {
-            None
-        };
-        let partition_by = if self.eat("PARTITION") {
-            self.expect("BY")?;
-            self.list(Self::expr)?
-        } else {
-            vec![]
-        };
-        let order_by = if self.eat("ORDER") {
-            self.expect("BY")?;
-            self.list(Self::order)?
-        } else {
-            vec![]
-        };
-        let units = if self.eat("ROWS") {
-            Some(WindowFrameUnits::Rows)
-        } else if self.eat("RANGE") {
-            Some(WindowFrameUnits::Range)
-        } else if self.eat("GROUPS") {
-            Some(WindowFrameUnits::Groups)
-        } else {
-            None
-        };
-        let window_frame = if let Some(units) = units {
-            let between = self.eat("BETWEEN");
-            let start_bound = self.bound()?;
-            let end_bound = if between {
-                self.expect("AND")?;
-                Some(self.bound()?)
-            } else {
-                None
-            };
-            Some(WindowFrame {
-                units,
-                start_bound,
-                end_bound,
+    });
+    rule! {#current | #by}.parse(i)
+}
+
+pub(super) fn subscript(i: Grammar<'_>) -> Parsed<'_, Subscript> {
+    let bound = || rule! {!(":"|"]") ~ #boxed}.map(|(_, e)| e);
+    let upper = || rule! {":" ~ #bound()?}.map(|(_, e)| e);
+    let (rest, (lower, range)) = rule! {#bound()? ~ (#upper() ~ #upper()? )?}.parse(i)?;
+    let value = match (lower, range) {
+        (lower_bound, Some((upper_bound, stride))) => Subscript::Slice {
+            lower_bound,
+            upper_bound,
+            stride: stride.flatten(),
+        },
+        (Some(index), None) => Subscript::Index { index: *index },
+        (None, None) => return Err(nom::Err::Failure(i.error("Expected an index"))),
+    };
+    let (rest, _) = rule! {^"]"}.parse(rest)?;
+    Ok((rest, value))
+}
+
+fn date_field(i: Grammar<'_>) -> Parsed<'_, DateTimeField> {
+    let (rest, id) = ident(i)?;
+    use DateTimeField as D;
+    let field = match id.value.to_ascii_uppercase().as_str() {
+        "YEAR" => D::Year,
+        "MONTH" => D::Month,
+        "DAY" => D::Day,
+        "WEEK" => D::Week,
+        "HOUR" => D::Hour,
+        "MINUTE" => D::Minute,
+        "SECOND" => D::Second,
+        "QUARTER" => D::Quarter,
+        "ISOWEEK" => D::IsoWeek,
+        "DAYOFYEAR" => D::DayOfYear,
+        "DAYOFWEEK" => D::DayOfWeek,
+        "MILLISECONDS" => D::Milliseconds,
+        "MICROSECONDS" => D::Microseconds,
+        "DOW" => D::Dow,
+        "ISODOW" => D::Isodow,
+        "MILLISECOND" => D::Millisecond,
+        "MICROSECOND" => D::Microsecond,
+        "DOY" => D::Doy,
+        "EPOCH" => D::Epoch,
+        _ => return Err(nom::Err::Error(i.error("Expected a date or time field"))),
+    };
+    Ok((rest, field))
+}
+
+pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
+    let string = token_if(
+        |t| t.kind == Kind::String && t.text.starts_with('\''),
+        "Expected a string",
+    );
+    let hex = nom::combinator::verify(rule! {"X" ~ #string}, |(x, s): &(Token, Token)| {
+        x.span.end == s.span.start
+    })
+    .map(|(x, s)| ValueWithSpan {
+        value: Value::HexStringLiteral(s.value()),
+        span: Some(x.span),
+    });
+    let named = rule! {":" ~ #word}.map(|(colon, name)| ValueWithSpan {
+        value: Value::Placeholder(format!(":{}", name.text)),
+        span: Some(colon.span),
+    });
+    let scalar = token_map(
+        |t| {
+            Some(match t.kind {
+                Kind::Hex => Value::HexStringLiteral(t.text[2..].to_owned()),
+                Kind::NationalString => Value::SingleQuotedString(t.value()),
+                Kind::EscapedString => Value::EscapedStringLiteral(t.value()),
+                Kind::Parameter => Value::Placeholder(t.text.to_owned()),
+                Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
+                Kind::String if t.text.starts_with('$') => Value::DollarQuotedString(t.value()),
+                Kind::Number => Value::Number(t.text.to_owned()),
+                Kind::String if t.text.starts_with('\'') => Value::SingleQuotedString(t.value()),
+                Kind::Word if t.word("NULL") => Value::Null,
+                Kind::Word if t.word("TRUE") || t.word("FALSE") => Value::Boolean(t.word("TRUE")),
+                _ => return None,
             })
-        } else {
-            None
-        };
-        self.expect(")")?;
-        Ok(WindowType::WindowSpec(WindowSpec {
-            window_name,
-            partition_by,
-            order_by,
-            window_frame,
-        }))
-    }
-    fn bound(&mut self) -> Result<WindowFrameBound> {
-        if self.eat("CURRENT") {
-            self.expect("ROW")?;
-            return Ok(WindowFrameBound::CurrentRow);
-        }
-        let n = if self.eat("UNBOUNDED") {
-            None
-        } else {
-            Some(Box::new(self.expr()?))
-        };
-        if self.eat("PRECEDING") {
-            Ok(WindowFrameBound::Preceding(n))
-        } else {
-            self.expect("FOLLOWING")?;
-            Ok(WindowFrameBound::Following(n))
-        }
-    }
-    fn exists(&mut self, negated: bool) -> Result<ExprKind> {
-        self.expect("(")?;
-        let subquery = Box::new(self.query()?);
-        self.expect(")")?;
-        Ok(ExprKind::Exists { subquery, negated })
-    }
-    pub(super) fn value(&mut self) -> Result<Option<ValueWithSpan>> {
-        let Some(t) = self.peek() else {
-            return Ok(None);
-        };
-        let span = Some(t.span);
-        if t.word("X")
-            && self.tokens.get(self.pos + 1).is_some_and(|n| {
-                n.kind == Kind::String && n.text.starts_with('\'') && n.span.start == t.span.end
+            .map(|value| ValueWithSpan {
+                value,
+                span: Some(t.span),
             })
-        {
-            let next = self.tokens[self.pos + 1];
-            self.pos += 2;
-            return Ok(Some(ValueWithSpan {
-                value: Value::HexStringLiteral(next.value()),
-                span,
-            }));
-        }
-        if t.text == ":"
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|n| n.kind == Kind::Word)
-        {
-            let next = self.tokens[self.pos + 1];
-            self.pos += 2;
-            return Ok(Some(ValueWithSpan {
-                value: Value::Placeholder(format!(":{}", next.text)),
-                span,
-            }));
-        }
-        let value = match t.kind {
-            Kind::Hex => Value::HexStringLiteral(t.text[2..].to_owned()),
-            Kind::NationalString => Value::SingleQuotedString(t.value()),
-            Kind::EscapedString => Value::EscapedStringLiteral(t.value()),
-            Kind::Parameter => Value::Placeholder(t.text.to_owned()),
-            Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
-            Kind::String if t.text.starts_with('$') => Value::DollarQuotedString(t.value()),
-            Kind::Number => Value::Number(t.text.to_owned()),
-            Kind::String if t.text.starts_with('\'') => Value::SingleQuotedString(t.value()),
-            Kind::Word if t.word("NULL") => Value::Null,
-            Kind::Word if t.word("TRUE") || t.word("FALSE") => Value::Boolean(t.word("TRUE")),
-            _ => return Ok(None),
-        };
-        let span = Some(t.span);
-        self.pos += 1;
-        Ok(Some(ValueWithSpan { value, span }))
+        },
+        "Expected a literal",
+    );
+    rule! {#hex | #named | #scalar}.parse(i)
+}
+
+pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
+    let (rest, id) = ident(i)?;
+    let mut name = id.value.to_ascii_uppercase();
+    let (rest, second) = match name.as_str() {
+        "DOUBLE" => rule! {"PRECISION"?}.parse(rest)?,
+        "CHARACTER" => rule! {"VARYING"?}.parse(rest)?,
+        _ => (rest, None),
+    };
+    if let Some(second) = second {
+        name.push(' ');
+        name.push_str(&second.text.to_ascii_uppercase());
     }
-    pub(super) fn ty(&mut self) -> Result<DataType> {
-        let start = self.pos;
-        let id = self.ident()?;
-        let mut name = id.value.to_ascii_uppercase();
-        if name == "DOUBLE" && self.eat("PRECISION") {
-            name.push_str(" PRECISION");
-        } else if name == "CHARACTER" && self.eat("VARYING") {
-            name.push_str(" VARYING");
-        }
-        let (precision, scale) = if self.eat("(") {
-            let precision = self.integer()?;
-            let scale = if self.eat(",") {
-                let neg = self.eat("-");
-                let n = i64::try_from(self.integer()?).map_err(|_| self.error("Invalid scale"))?;
-                Some(if neg { -n } else { n })
-            } else {
-                None
-            };
-            self.expect(")")?;
-            (Some(precision), scale)
-        } else {
-            (None, None)
-        };
-        let decimal = matches!(name.as_str(), "DECIMAL" | "DEC" | "NUMERIC");
-        let integer = matches!(
-            name.as_str(),
-            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
-        );
-        let single_precision = matches!(
-            name.as_str(),
-            "TIMESTAMP"
-                | "TIME"
-                | "CHAR"
-                | "CHARACTER"
-                | "VARCHAR"
-                | "CHARACTER VARYING"
-                | "FLOAT"
-                | "BINARY"
-                | "VARBINARY"
-        );
-        if (precision.is_some() && !(decimal || integer || single_precision))
-            || (scale.is_some() && !decimal)
-        {
-            return Err(self.error("Invalid type parameters"));
-        }
-        let unsigned = self.eat("UNSIGNED");
-        if unsigned && !integer {
-            return Err(self.error("UNSIGNED requires an integer type"));
-        }
-        let time_zone = if name == "TIMESTAMP" && (self.at("WITH") || self.at("WITHOUT")) {
-            let with = self.eat("WITH");
-            if !with {
-                self.expect("WITHOUT")?;
-            }
-            self.expect("TIME")?;
-            self.expect("ZONE")?;
-            Some(with)
-        } else {
-            None
-        };
-        Ok(DataType {
+    let integer = || token_map(|t| t.text.parse::<u64>().ok(), "Expected unsigned integer");
+    let signed = token_map(
+        |t| t.text.parse::<i64>().ok().filter(|n| *n >= 0),
+        "Invalid scale",
+    );
+    let scale =
+        rule! {"," ~ "-"? ~ ^#signed}.map(|(_, minus, n)| if minus.is_some() { -n } else { n });
+    let params = rule! {"(" ~ ^#integer() ~ #scale? ~ ^")"}.map(|(_, p, s, _)| (Some(p), s));
+    let (rest, (parameters, unsigned)) = rule! {#params? ~ "UNSIGNED"?}.parse(rest)?;
+    let (precision, scale) = parameters.unwrap_or_default();
+    let unsigned = unsigned.is_some();
+    let decimal = matches!(name.as_str(), "DECIMAL" | "DEC" | "NUMERIC");
+    let integer = matches!(
+        name.as_str(),
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
+    );
+    let single_precision = matches!(
+        name.as_str(),
+        "TIMESTAMP"
+            | "TIME"
+            | "CHAR"
+            | "CHARACTER"
+            | "VARCHAR"
+            | "CHARACTER VARYING"
+            | "FLOAT"
+            | "BINARY"
+            | "VARBINARY"
+    );
+    if (precision.is_some() && !(decimal || integer || single_precision))
+        || (scale.is_some() && !decimal)
+    {
+        return Err(nom::Err::Failure(rest.error("Invalid type parameters")));
+    }
+
+    if unsigned && !integer {
+        return Err(nom::Err::Failure(
+            rest.error("UNSIGNED requires an integer type"),
+        ));
+    }
+    let zone = rule! {("WITH"|"WITHOUT") ~ ^"TIME" ~ ^"ZONE"}.map(|(w, _, _)| w.word("WITH"));
+    let enabled = nom::combinator::cond(name == "TIMESTAMP", nom::combinator::opt(zone));
+    let (rest, time_zone) = enabled.map(Option::flatten).parse(rest)?;
+    Ok((
+        rest,
+        DataType {
             name,
             precision,
             scale,
             unsigned,
             time_zone,
-            span: self.span_from(start),
-        })
-    }
-    fn integer(&mut self) -> Result<u64> {
-        let n = self
-            .peek()
-            .and_then(|t| t.text.parse().ok())
-            .ok_or_else(|| self.error("Expected unsigned integer"))?;
-        self.pos += 1;
-        Ok(n)
-    }
+            span: rest.span_from(i.pos),
+        },
+    ))
 }
 
 /// The default window output name is part of a query's result schema. Format
