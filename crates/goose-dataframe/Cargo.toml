@@ -40,5 +40,16 @@ goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The embedded library is loaded after the Python process has started.
+tikv-jemallocator = { version = "0.7", features = [
+  "disable_initial_exec_tls",
+  "stats",
+] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
+tikv-jemalloc-sys = "0.7"
+
 [dev-dependencies]
 insta.workspace = true
