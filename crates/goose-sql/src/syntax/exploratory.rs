@@ -23,7 +23,6 @@ use crate::SqlError;
 fn word(token: Option<&Token<'_>>, expected: &str) -> bool {
     token.is_some_and(|t| t.word(expected))
 }
-pub(crate) type ExplainOptions = Option<(bool, bool)>;
 
 #[derive(Debug)]
 pub(crate) enum Exploratory {
@@ -96,32 +95,13 @@ fn read_expression(sql: &str, tokens: &[Token<'_>]) -> exn::Result<SqlExpr, SqlE
     Ok(expressions.pop().expect("one expression").expr)
 }
 
-pub(crate) type ParsedExploratory = (Exploratory, ExplainOptions, Option<Box<Query>>);
+pub(crate) type ParsedExploratory = (Exploratory, Option<ast::QueryModifiers>);
 
 pub(crate) fn parse_exploratory(
-    input: &crate::syntax::SqlInput<'_>,
+    sql: &str,
+    syntax: &[Token<'_>],
 ) -> exn::Result<Option<ParsedExploratory>, SqlError> {
-    let sql = input.sql;
-    let syntax = &input.tokens;
     let mut start = 0;
-    let mut explain = None;
-    if word(syntax.first(), "EXPLAIN") {
-        start = 1;
-        let mut analyze = false;
-        let mut verbose = false;
-        loop {
-            if word(syntax.get(start), "ANALYZE") {
-                analyze = true;
-            } else if word(syntax.get(start), "VERBOSE") {
-                verbose = true;
-            } else {
-                break;
-            }
-            start += 1;
-        }
-        explain = Some((verbose, analyze));
-    }
-    let prefix_start = start;
     if word(syntax.get(start), "WITH") {
         // Locate the outer body without parsing CTE expressions in a different dialect.
         let body = &syntax[start + 1..];
@@ -145,7 +125,7 @@ pub(crate) fn parse_exploratory(
         };
         start += 1 + index;
     }
-    let prefix = &syntax[prefix_start..start];
+    let prefix = &syntax[..start];
     let keyword = syntax.get(start);
     if !["SUMMARIZE", "PIVOT", "UNPIVOT"]
         .iter()
@@ -195,41 +175,17 @@ pub(crate) fn parse_exploratory(
     let (rest, tail) = match tail_at {
         Some(at) => (
             &rest[..at],
-            Some(crate::syntax::parser::query_fragment(
-                sql,
-                &[],
-                "SELECT 1",
-                &rest[at..],
-                "",
-            )?),
+            Some(crate::syntax::parser::query_modifiers(sql, &rest[at..])?),
         ),
         None => (rest, None),
     };
     if word(keyword, "SUMMARIZE") {
-        let query = if ["SELECT", "WITH", "VALUES"]
-            .iter()
-            .any(|kw| word(rest.first(), kw))
-        {
-            if !prefix.is_empty() && word(rest.first(), "WITH") {
-                crate::syntax::parser::query_fragment(
-                    sql,
-                    prefix,
-                    "SELECT * FROM (",
-                    rest,
-                    ") AS summary_input",
-                )?
-            } else {
-                crate::syntax::parser::query_fragment(sql, prefix, "", rest, "")?
-            }
-        } else {
-            crate::syntax::parser::query_fragment(sql, prefix, "SELECT * FROM", rest, "")?
-        };
-        return Ok(Some((Exploratory::Summary(query), explain, tail)));
+        let query = crate::syntax::parser::exploratory_input(sql, prefix, rest, summary_query)?;
+        return Ok(Some((Exploratory::Summary(query), tail)));
     }
     let on = top_level(rest, "ON")
         .ok_or_else(|| SqlError::invalid_sql("Expected ON after the input relation"))?;
-    let input =
-        crate::syntax::parser::query_fragment(sql, prefix, "SELECT * FROM", &rest[..on], "")?;
+    let input = crate::syntax::parser::exploratory_input(sql, prefix, &rest[..on], false)?;
     let column_syntax = &rest[on + 1..];
     if word(keyword, "PIVOT") {
         let using = top_level(column_syntax, "USING")
@@ -276,7 +232,6 @@ pub(crate) fn parse_exploratory(
                 aggregate: Box::new(aggregate),
                 groups,
             },
-            explain,
             tail,
         )))
     } else {
@@ -319,7 +274,6 @@ pub(crate) fn parse_exploratory(
                 value: names.1,
                 include_nulls,
             },
-            explain,
             tail,
         )))
     }

@@ -94,17 +94,14 @@ impl ContextStatement {
 }
 
 pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, SqlError> {
-    context_tokens(&crate::syntax::SqlInput::new(sql)?)
+    context_tokens(sql, &crate::syntax::SqlInput::new(sql)?.tokens)
 }
 
 pub(super) fn context_tokens(
-    input: &crate::syntax::SqlInput<'_>,
+    sql: &str,
+    tokens: &[crate::syntax::Token<'_>],
 ) -> exn::Result<Option<ContextStatement>, SqlError> {
-    let sql = input.sql;
-    let mut cursor = Cursor {
-        tokens: &input.tokens,
-        pos: 0,
-    };
+    let mut cursor = Cursor { tokens, pos: 0 };
     parse_context(&mut cursor).map_err(|err| {
         let span = cursor
             .tokens

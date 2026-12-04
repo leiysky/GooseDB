@@ -35,13 +35,14 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
             "Read-only guardrail: session operation cannot be applied"
         )),
         Statement::Context(_) => true,
-        Statement::Exploratory(p) => {
-            is_read_only_query(p.0.input()) && p.2.as_deref().is_none_or(is_read_only_query)
-        }
+        Statement::Exploratory(p) => is_read_only_query(p.0.input()),
         Statement::Query(q) => is_read_only_query(&q),
-        Statement::Explain { statement, .. } => {
-            matches!(*statement,Statement::Query(q) if is_read_only_query(&q))
-        }
+        Statement::Explain { statement, .. } => match *statement {
+            Statement::Query(q) => is_read_only_query(&q),
+            Statement::Sample(SampleCall::Query(_)) => true,
+            Statement::Exploratory(p) => is_read_only_query(p.0.input()),
+            _ => false,
+        },
         _ => false,
     };
     if !allowed {

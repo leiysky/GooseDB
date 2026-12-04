@@ -17,6 +17,12 @@ mod query;
 pub(crate) use expr::*;
 pub(crate) use query::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExplainOptions {
+    pub(crate) analyze: bool,
+    pub(crate) verbose: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum Statement {
     Query(Box<Query>),
@@ -29,8 +35,7 @@ pub(crate) enum Statement {
     Create(Box<super::ddl::ParsedCreate>),
     Explain {
         statement: Box<Statement>,
-        analyze: bool,
-        verbose: bool,
+        options: ExplainOptions,
     },
     Insert {
         table: ObjectName,

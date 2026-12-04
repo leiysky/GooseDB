@@ -64,7 +64,7 @@ impl SqlBinder<'_> {
     }
 
     fn bind_query_scoped(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
-        Self::validate_query_modifiers(query)?;
+        Self::validate_query_modifiers(&query.modifiers)?;
         let Some(with) = &query.with else {
             return self.bind_query_body(query);
         };
@@ -80,8 +80,10 @@ impl SqlBinder<'_> {
         result
     }
 
-    pub(super) fn validate_query_modifiers(query: &Query) -> exn::Result<(), SqlError> {
-        if query.fetch {
+    pub(super) fn validate_query_modifiers(
+        modifiers: &ast::QueryModifiers,
+    ) -> exn::Result<(), SqlError> {
+        if modifiers.fetch {
             exn::bail!(SqlError::invalid_sql(
                 "FETCH is not supported; use LIMIT for a fixed row count"
             ));
@@ -144,10 +146,13 @@ impl SqlBinder<'_> {
 
     fn bind_query_body(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
         let plan = match query.body.as_ref() {
-            SetExpr::Select(sel) => self.bind_select_with_order(sel, query.order_by.as_ref())?.0,
+            SetExpr::Select(sel) => {
+                self.bind_select_with_order(sel, query.modifiers.order_by.as_ref())?
+                    .0
+            }
             other => {
                 let mut p = self.bind_set_expr(other)?;
-                if let Some(order) = &query.order_by {
+                if let Some(order) = &query.modifiers.order_by {
                     let out_scope = BindScope::from_schema(None, &p.schema());
                     p = self.bind_order_by(p, &out_scope, order)?;
                 }
@@ -155,7 +160,7 @@ impl SqlBinder<'_> {
             }
         };
 
-        Self::apply_limit(plan, query.limit_clause.as_ref())
+        Self::apply_limit(plan, query.modifiers.limit_clause.as_ref())
     }
 
     pub(super) fn apply_limit(

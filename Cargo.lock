@@ -1457,6 +1457,7 @@ dependencies = [
  "exn",
  "goose-function",
  "goose-ir",
+ "insta",
  "nom",
  "nom-rule",
  "stacksafe",

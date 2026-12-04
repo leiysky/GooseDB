@@ -48,7 +48,6 @@ pub(crate) struct ParsedCopy {
     pub(crate) source: CopySource,
     pub(crate) target_path: String,
     pub(crate) options: EtlOptionBuilder,
-    pub(crate) explain: Option<(bool, bool)>,
 }
 
 #[derive(Debug)]
@@ -58,7 +57,6 @@ pub(crate) struct ParsedCopyFrom {
     pub(crate) location: String,
     pub(crate) format: SinkFormat,
     pub(crate) options: BTreeMap<String, String>,
-    pub(crate) explain: Option<(bool, bool)>,
 }
 
 #[derive(Debug)]
@@ -76,49 +74,23 @@ pub(crate) struct ParsedCreate {
     pub(crate) options: EtlOptionBuilder,
     pub(crate) or_replace: bool,
     pub(crate) if_not_exists: bool,
-    pub(crate) explain: Option<(bool, bool)>,
 }
 
-pub(crate) fn parse_custom_etl_sql(
-    input: &crate::syntax::SqlInput<'_>,
-) -> exn::Result<Option<Statement>, SqlError> {
-    let raw_tokens = crate::syntax::command::spanned(&input.tokens);
-    let sig = raw_tokens.iter().collect::<Vec<_>>();
-    if sig.is_empty() {
-        return Ok(None);
-    }
-
-    let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
-    if !sig
-        .get(start_idx)
-        .is_some_and(|t| is_word_ci(&t.token, "COPY"))
-    {
-        return Ok(None);
-    }
-
-    let explain = is_explain.then_some((analyze, verbose));
-    Ok(Some(parse_copy(input, &sig[start_idx..], explain)?))
+pub(super) fn copy_statement(
+    input: &super::SqlInput<'_>,
+    body: &[super::Token<'_>],
+) -> exn::Result<Statement, SqlError> {
+    let tokens = super::command::spanned(body);
+    parse_copy(input, &tokens.iter().collect::<Vec<_>>())
 }
 
 pub(crate) fn parse_create_table(
-    input: &crate::syntax::SqlInput<'_>,
+    input: &super::SqlInput<'_>,
+    body: &[super::Token<'_>],
 ) -> exn::Result<Option<ParsedCreate>, SqlError> {
     let sql = input.sql;
-    let raw_tokens = crate::syntax::command::spanned(&input.tokens);
-    let sig = raw_tokens.iter().collect::<Vec<_>>();
-    if sig.is_empty() {
-        return Ok(None);
-    }
-
-    let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
-    let tokens = &sig[start_idx..];
-    if !tokens
-        .first()
-        .is_some_and(|t| is_word_ci(&t.token, "CREATE"))
-    {
-        return Ok(None);
-    }
-
+    let raw_tokens = super::command::spanned(body);
+    let tokens = &raw_tokens.iter().collect::<Vec<_>>()[..];
     let mut idx = 1usize;
     let mut or_replace = false;
     if tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "OR"))
@@ -243,7 +215,6 @@ pub(crate) fn parse_create_table(
     } else if as_idx.is_none() && !etl_opts.format_explicit {
         etl_opts.format = SinkFormat::Iceberg;
     }
-    let explain = is_explain.then_some((analyze, verbose));
     let Some(as_pos) = as_idx else {
         let Some(schema) = declared_columns else {
             return Ok(None);
@@ -254,11 +225,6 @@ pub(crate) fn parse_create_table(
         {
             exn::bail!(SqlError::invalid_sql("Expected exactly 1 SQL statement"));
         }
-        if is_explain {
-            exn::bail!(SqlError::invalid_sql(
-                "EXPLAIN is not supported for empty CREATE TABLE statements"
-            ));
-        }
         return Ok(Some(ParsedCreate {
             table_name,
             temporary,
@@ -267,7 +233,6 @@ pub(crate) fn parse_create_table(
             options: etl_opts,
             or_replace,
             if_not_exists,
-            explain,
         }));
     };
     let as_tok = tokens[as_pos];
@@ -292,7 +257,6 @@ pub(crate) fn parse_create_table(
         options: etl_opts,
         or_replace,
         if_not_exists,
-        explain,
     }))
 }
 
@@ -363,7 +327,6 @@ fn column_modifiers(
 fn parse_copy(
     input: &crate::syntax::SqlInput<'_>,
     tokens: &[&TokenWithSpan],
-    explain: Option<(bool, bool)>,
 ) -> exn::Result<Statement, SqlError> {
     let sql = input.sql;
     // tokens[0] is COPY
@@ -492,7 +455,6 @@ fn parse_copy(
             location,
             format,
             options,
-            explain,
         })));
     }
 
@@ -529,7 +491,6 @@ fn parse_copy(
         source,
         target_path: location,
         options: etl_opts,
-        explain,
     })))
 }
 
@@ -735,25 +696,4 @@ fn slice_paren_sql<'a>(
         exn::bail!(SqlError::invalid_sql(span_msg));
     }
     Ok((sql[start_byte..end_byte].trim(), close_idx + 1))
-}
-
-fn parse_explain_prefix(sig: &[&TokenWithSpan]) -> (bool, bool, bool, usize) {
-    if !sig.first().is_some_and(|t| is_word_ci(&t.token, "EXPLAIN")) {
-        return (false, false, false, 0);
-    }
-    let mut idx = 1usize;
-    let mut analyze = false;
-    let mut verbose = false;
-    while let Some(tok) = sig.get(idx) {
-        if is_word_ci(&tok.token, "ANALYZE") {
-            analyze = true;
-            idx += 1;
-        } else if is_word_ci(&tok.token, "VERBOSE") {
-            verbose = true;
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    (true, analyze, verbose, idx)
 }

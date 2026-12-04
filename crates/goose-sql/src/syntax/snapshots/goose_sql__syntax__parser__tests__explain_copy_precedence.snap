@@ -1,0 +1,16 @@
+---
+source: crates/goose-sql/src/syntax/parser.rs
+expression: out
+---
+EXPLAIN analyze=false verbose=true
+  COPY TO out.parquet
+    SELECT
+      Or [29..55]
+        Eq [29..46]
+          Plus [29..42]
+            "列" [29..34]
+            Multiply [37..42]
+              2 [37..38]
+              3 [41..42]
+          9 [45..46]
+        FALSE [50..55]

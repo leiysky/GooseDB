@@ -22,7 +22,7 @@ pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
     if i.query_start() || i.at("(") {
         return query.map(|q| Statement::Query(Box::new(q))).parse(i);
     }
-    rule! { #explain | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+    rule! { #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
 }
 
 fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
@@ -39,23 +39,6 @@ fn name(i: Grammar<'_>) -> Parsed<'_, ObjectName> {
 }
 fn names(i: Grammar<'_>) -> Parsed<'_, Vec<ObjectName>> {
     production(|p| p.list(|p| p.name().map(Into::into)))(i)
-}
-
-fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let nested = production(|p| p.nested(|p| p.accept(statement)));
-    let modifiers = rule! { "ANALYZE" | "VERBOSE" };
-    let (i, (_, options, statement)) =
-        rule! { "EXPLAIN" ~ #modifiers* ~ ^#nested : "EXPLAIN" }.parse(i)?;
-    let analyze = options.iter().any(|t| t.word("ANALYZE"));
-    let verbose = options.iter().any(|t| t.word("VERBOSE"));
-    Ok((
-        i,
-        Statement::Explain {
-            statement: Box::new(statement),
-            analyze,
-            verbose,
-        },
-    ))
 }
 
 fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {

@@ -294,7 +294,6 @@ impl SqlBinder<'_> {
             source,
             target_path,
             mut options,
-            explain,
         } = copy;
         self.validate_registered_format(&options.format)?;
         let input = match source {
@@ -323,14 +322,7 @@ impl SqlBinder<'_> {
                 options: options.options,
             },
         };
-        Ok(match explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                analyze,
-                verbose,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 
     pub(super) fn bind_copy_from(
@@ -348,19 +340,13 @@ impl SqlBinder<'_> {
             .ok_or_else(|| SqlError::table_not_found("Could not resolve COPY FROM source"))?;
         let input = LogicalPlan::TableScan(TableScanSpec::new(source, schema.with_global_ids()));
         let plan = self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)?;
-        Ok(match copy.explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                analyze,
-                verbose,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 
     pub(super) fn bind_create_table(
         &mut self,
         create: ParsedCreate,
+        explaining: bool,
     ) -> exn::Result<SqlStatement, SqlError> {
         let declared = create.declared_schema()?;
         let ParsedCreate {
@@ -371,7 +357,6 @@ impl SqlBinder<'_> {
             mut options,
             or_replace,
             if_not_exists,
-            explain,
         } = create;
         self.provider.validate_table_write(&table_name, temporary)?;
         if !temporary
@@ -382,7 +367,7 @@ impl SqlBinder<'_> {
         }
         options.finish_format_options("CREATE TABLE")?;
         let already_exists = self.provider.catalog_table_exists(&table_name)?;
-        if temporary && if_not_exists && already_exists && explain.is_none() {
+        if temporary && if_not_exists && already_exists && !explaining {
             return Ok(SqlStatement::NoOp {
                 message: format!("Table '{table_name}' already exists; skipped"),
             });
@@ -421,7 +406,7 @@ impl SqlBinder<'_> {
         };
         self.validate_registered_format(&options.format)?;
         if if_not_exists && already_exists {
-            if explain.is_some() {
+            if explaining {
                 exn::bail!(SqlError::invalid_sql(
                     "EXPLAIN on skipped CTAS IF NOT EXISTS is not supported"
                 ));
@@ -451,14 +436,7 @@ impl SqlBinder<'_> {
             input: Box::new(input),
             spec,
         };
-        Ok(match explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                verbose,
-                analyze,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 }
 

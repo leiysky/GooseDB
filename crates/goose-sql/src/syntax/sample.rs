@@ -35,12 +35,6 @@ pub struct SampleLoadSpec {
     pub schema: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ExplainOptions {
-    pub(crate) analyze: bool,
-    pub(crate) verbose: bool,
-}
-
 #[derive(Debug)]
 pub(crate) enum SampleCall {
     Load(Box<SampleLoadSpec>),
@@ -51,7 +45,6 @@ pub(crate) enum SampleCall {
 pub(crate) struct SampleQueryCall {
     pub(crate) dataset: String,
     pub(crate) query_nr: i32,
-    pub(crate) explain: Option<ExplainOptions>,
 }
 
 fn is_word(token: Option<&Token>, expected: &str) -> bool {
@@ -59,42 +52,12 @@ fn is_word(token: Option<&Token>, expected: &str) -> bool {
         if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected))
 }
 
-pub(crate) fn parse_call_sql(
-    input: &crate::syntax::SqlInput<'_>,
-) -> exn::Result<Option<SampleCall>, SqlError> {
-    let significant: Vec<_> = crate::syntax::command::spanned(&input.tokens)
+pub(super) fn parse_call(body: &[super::Token<'_>]) -> exn::Result<SampleCall, SqlError> {
+    let tokens: Vec<_> = super::command::spanned(body)
         .into_iter()
         .map(|t| t.token)
         .collect();
-    let mut tokens = significant.as_slice();
-    let mut explain = None;
-    if is_word(tokens.first(), "EXPLAIN") {
-        tokens = &tokens[1..];
-        let mut opts = ExplainOptions::default();
-        let mut duplicate = false;
-        loop {
-            let flag = if is_word(tokens.first(), "ANALYZE") {
-                &mut opts.analyze
-            } else if is_word(tokens.first(), "VERBOSE") {
-                &mut opts.verbose
-            } else {
-                break;
-            };
-            duplicate |= *flag;
-            *flag = true;
-            tokens = &tokens[1..];
-        }
-        if is_word(tokens.first(), "CALL") && duplicate {
-            exn::bail!(SqlError::invalid_sql(
-                "Duplicate EXPLAIN option before CALL"
-            ));
-        }
-        explain = Some(opts);
-    }
-    if !is_word(tokens.first(), "CALL") {
-        return Ok(None);
-    }
-    let tokens = tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(tokens);
+    let tokens = tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(&tokens);
     let [_, Token::Word(procedure), Token::LParen, args @ .., Token::RParen] = tokens else {
         exn::bail!(SqlError::invalid_sql("Expected CALL procedure(...)"));
     };
@@ -106,11 +69,6 @@ pub(crate) fn parse_call_sql(
     let args = split_arguments(args)?;
     let call = match procedure.value.to_ascii_lowercase().as_str() {
         "dbgen" | "load_sample" => {
-            if explain.is_some() {
-                exn::bail!(SqlError::invalid_sql(
-                    "EXPLAIN cannot be used with sample loads"
-                ));
-            }
             let (dataset, options) = if procedure.value.eq_ignore_ascii_case("dbgen") {
                 ("tpch".to_owned(), args.as_slice())
             } else {
@@ -139,15 +97,11 @@ pub(crate) fn parse_call_sql(
                 .ok_or_else(|| {
                     SqlError::invalid_sql("query_nr must be a positive 32-bit integer")
                 })?;
-            SampleCall::Query(SampleQueryCall {
-                dataset,
-                query_nr,
-                explain,
-            })
+            SampleCall::Query(SampleQueryCall { dataset, query_nr })
         }
         _ => exn::bail!(SqlError::invalid_sql("Unknown CALL procedure")),
     };
-    Ok(Some(call))
+    Ok(call)
 }
 
 fn split_arguments(tokens: &[Token]) -> exn::Result<Vec<&[Token]>, SqlError> {

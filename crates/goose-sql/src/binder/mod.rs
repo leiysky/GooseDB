@@ -239,7 +239,7 @@ impl<'a> SqlBinder<'a> {
 
     pub fn sql_to_statement(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
         self.statement_time.set(None);
-        self.bind_statement_inner(crate::syntax::statement::parse(sql)?)
+        self.bind_statement_inner(crate::syntax::statement::parse(sql)?, false)
             .map_err(|err| {
                 if err.span.is_none() {
                     return err;
@@ -272,7 +272,11 @@ impl<'a> SqlBinder<'a> {
         }
     }
 
-    fn bind_statement_inner(&mut self, stmt: Statement) -> exn::Result<SqlStatement, SqlError> {
+    fn bind_statement_inner(
+        &mut self,
+        stmt: Statement,
+        explaining: bool,
+    ) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Sample(call) => self.bind_sample_call(call),
             Statement::Context(ctx) => Ok(SqlStatement::Context(ctx)),
@@ -280,12 +284,12 @@ impl<'a> SqlBinder<'a> {
                 Ok(SqlStatement::DescribeTable { table_name })
             }
             Statement::Exploratory(parsed) => {
-                let (stmt, explain, tail) = *parsed;
-                self.bind_exploratory(stmt, explain, tail)
+                let (stmt, tail) = *parsed;
+                self.bind_exploratory(stmt, tail)
             }
             Statement::Copy(copy) => self.bind_copy(*copy),
             Statement::CopyFrom(copy) => self.bind_copy_from(*copy),
-            Statement::Create(create) => self.bind_create_table(*create),
+            Statement::Create(create) => self.bind_create_table(*create, explaining),
             Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(&q)?)),
             Statement::Insert {
                 table,
@@ -309,22 +313,21 @@ impl<'a> SqlBinder<'a> {
                 if_exists,
                 purge,
             } => self.bind_drop_table(if_exists, &names, purge, temporary),
-            Statement::Explain {
-                analyze,
-                verbose,
-                statement,
-                ..
-            } => {
+            Statement::Explain { options, statement } => {
                 let prior = self.explain_only;
-                self.explain_only |= !analyze;
-                let inner = self.bind_statement_inner(*statement);
+                self.explain_only |= !options.analyze;
+                let inner = self.bind_statement_inner(*statement, true);
                 self.explain_only = prior;
                 match inner? {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
                         plan,
-                        verbose,
-                        analyze,
+                        verbose: options.verbose,
+                        analyze: options.analyze,
                     }),
+                    SqlStatement::DynamicPivot(mut pivot) => {
+                        pivot.explain = Some(options);
+                        Ok(SqlStatement::DynamicPivot(pivot))
+                    }
                     SqlStatement::Explain { .. } => Err(exn::Exn::new(SqlError::invalid_sql(
                         "Nested EXPLAIN is not supported",
                     ))),
@@ -350,7 +353,12 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     if crate::strip_leading_sql_comments(sql).trim().is_empty() {
         return Ok(());
     }
-    if let Statement::Create(create) = crate::syntax::statement::parse(sql)? {
+    let statement = crate::syntax::statement::parse(sql)?;
+    let inner = match &statement {
+        Statement::Explain { statement, .. } => statement.as_ref(),
+        other => other,
+    };
+    if let Statement::Create(create) = inner {
         create.declared_schema().map_err(|e| {
             let mut diagnostic = (*e).clone();
             diagnostic.locate(sql);
@@ -366,7 +374,7 @@ pub fn mutates_temp_tables(sql: &str) -> bool {
         Ok(Statement::Sample(crate::syntax::sample::SampleCall::Load(spec))) => {
             spec.temporary || spec.format == Some(SinkFormat::Memory)
         }
-        Ok(Statement::Create(create)) => create.temporary && create.explain.is_none(),
+        Ok(Statement::Create(create)) => create.temporary,
         Ok(Statement::Drop { temporary, .. }) => temporary,
         _ => false,
     }

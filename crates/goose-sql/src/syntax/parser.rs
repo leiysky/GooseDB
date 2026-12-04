@@ -16,7 +16,6 @@ use input::*;
 use nom::Parser;
 use nom_rule::rule;
 
-use super::lex;
 use super::Kind;
 use super::SourceSpan;
 use super::Token;
@@ -40,20 +39,22 @@ const MAX_NESTING: usize = 128;
 
 #[cfg(test)]
 pub(crate) fn parse(sql: &str) -> SqlResult<Statement> {
-    let input = super::SqlInput::new(sql)?;
-    parse_range(&input, 0..sql.len())
+    super::statement::parse(sql)
 }
 
 pub(crate) fn parse_range(
     input: &super::SqlInput<'_>,
     range: std::ops::Range<usize>,
 ) -> SqlResult<Statement> {
-    complete(
-        input.sql,
-        input.range(range.clone()),
-        range.end,
-        statement::statement,
-    )
+    statement_body(input.sql, input.range(range.clone()), range.end)
+}
+
+pub(super) fn statement_body<'a>(
+    sql: &'a str,
+    tokens: &[Token<'a>],
+    end: usize,
+) -> SqlResult<Statement> {
+    complete(sql, tokens, end, statement::statement)
 }
 
 pub(crate) fn projection_list<'a>(
@@ -64,29 +65,41 @@ pub(crate) fn projection_list<'a>(
     complete(sql, tokens, end, production(|p| p.list(Grammar::item)))
 }
 
-/// Prefix PIVOT/UNPIVOT/SUMMARIZE use the ordinary query grammar for their input.
-/// Inserted SELECT/FROM tokens occupy zero bytes; user expressions keep their original ranges.
-pub(crate) fn query_fragment<'a>(
+pub(crate) fn exploratory_input<'a>(
     sql: &'a str,
     prefix: &[Token<'a>],
-    before: &'static str,
     body: &[Token<'a>],
-    after: &'static str,
+    full_query: bool,
 ) -> SqlResult<Box<Query>> {
-    let mut tokens = prefix.to_vec();
-    let start = body.first().map_or(sql.len(), |t| t.span.start);
-    let end = body.last().map_or(start, |t| t.span.end);
-    let insert = |tokens: &mut Vec<Token<'a>>, text, at| -> SqlResult<()> {
-        for mut token in lex(text)?.into_iter().filter(|t| t.kind != Kind::Trivia) {
-            token.span = SourceSpan { start: at, end: at };
-            tokens.push(token);
-        }
-        Ok(())
+    let end = body.last().map_or(sql.len(), |t| t.span.end);
+    let grammar = if full_query {
+        query::query
+    } else {
+        query::relation_query
     };
-    insert(&mut tokens, before, start)?;
-    tokens.extend_from_slice(body);
-    insert(&mut tokens, after, end)?;
-    complete(sql, &tokens, end, production(Grammar::query)).map(Box::new)
+    let mut input = complete(sql, body, end, grammar)?;
+    if let Some(last) = prefix.last() {
+        let with = complete(sql, prefix, last.span.end, query::with_clause)?;
+        // An inner WITH has its own name scope and may shadow an outer CTE.
+        if input.with.is_some() {
+            input = Query {
+                with: None,
+                body: Box::new(SetExpr::Query(Box::new(input))),
+                modifiers: QueryModifiers::default(),
+            };
+        }
+        input.with = Some(with);
+    }
+    Ok(Box::new(input))
+}
+
+pub(crate) fn query_modifiers<'a>(sql: &'a str, tokens: &[Token<'a>]) -> SqlResult<QueryModifiers> {
+    complete(
+        sql,
+        tokens,
+        tokens.last().map_or(sql.len(), |t| t.span.end),
+        query::modifiers,
+    )
 }
 
 pub(crate) fn column_definitions(
@@ -239,6 +252,72 @@ mod tests {
             panic!("expected query")
         };
         assert!(query.with.is_some());
+    }
+
+    #[test]
+    fn explain_copy_keeps_projection_precedence_and_original_spans() {
+        use std::fmt::Write;
+
+        fn tree(out: &mut String, sql: &str, expr: &Expr, depth: usize) {
+            let span = expr.span.unwrap();
+            let text = &sql[span.start..span.end];
+            let indent = "  ".repeat(depth);
+            match &expr.kind {
+                ExprKind::BinaryOp { left, op, right } => {
+                    writeln!(out, "{indent}{op:?} [{}..{}]", span.start, span.end).unwrap();
+                    tree(out, sql, left, depth + 1);
+                    tree(out, sql, right, depth + 1);
+                }
+                _ => writeln!(out, "{indent}{text} [{}..{}]", span.start, span.end).unwrap(),
+            }
+        }
+
+        let sql = r#"EXPLAIN VERBOSE COPY (SELECT "列" + 2 * 3 = 9 OR FALSE) TO 'out.parquet'"#;
+        let Statement::Explain { options, statement } = parse(sql).unwrap() else {
+            panic!("expected EXPLAIN")
+        };
+        let Statement::Copy(copy) = *statement else {
+            panic!("expected COPY")
+        };
+        let super::super::ddl::CopySource::Query(query) = copy.source else {
+            panic!("expected COPY query")
+        };
+        let SetExpr::Select(select) = *query.body else {
+            panic!("expected SELECT")
+        };
+        let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
+            panic!("expected projection")
+        };
+        let mut out = format!(
+            "EXPLAIN analyze={} verbose={}\n  COPY TO {}\n    SELECT\n",
+            options.analyze, options.verbose, copy.target_path
+        );
+        tree(&mut out, sql, expr, 3);
+        insta::assert_snapshot!("explain_copy_precedence", out);
+    }
+
+    #[test]
+    fn syntax_errors_point_into_the_original_statement() {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for sql in [
+            "WITH t AS (SELECT '大阪' +\n  ) SELECT * FROM t",
+            "COPY (SELECT 'é' +\n ) TO 'result.parquet'",
+            "SUMMARIZE (SELECT 'é' AS x) AS t ORDER BY 1 +",
+        ] {
+            let error = parse(sql).unwrap_err();
+            let span = error.span.expect("positioned syntax error");
+            writeln!(
+                out,
+                "{sql}\n{}\nbytes {}..{} {:?}\n",
+                *error,
+                span.start,
+                span.end,
+                &sql[span.start..span.end]
+            )
+            .unwrap();
+        }
+        insta::assert_snapshot!("nested_errors", out);
     }
 
     #[test]

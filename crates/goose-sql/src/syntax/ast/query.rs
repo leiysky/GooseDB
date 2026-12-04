@@ -17,6 +17,10 @@ use super::expr::*;
 pub struct Query {
     pub with: Option<With>,
     pub body: Box<SetExpr>,
+    pub modifiers: QueryModifiers,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryModifiers {
     pub order_by: Option<OrderBy>,
     pub limit_clause: Option<LimitClause>,
     pub fetch: bool,

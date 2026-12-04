@@ -36,35 +36,22 @@ use super::query::allocate_cte_id;
 use super::scope::BindScope;
 use super::SqlBinder;
 use super::SqlStatement;
+use crate::syntax::ast::ExplainOptions;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::ExprWithAlias;
-use crate::syntax::ast::Query;
 use crate::syntax::ast::{self};
-use crate::syntax::exploratory::ExplainOptions;
 use crate::syntax::exploratory::Exploratory;
 use crate::SqlError;
 
 const PIVOT_MAX_VALUES: usize = 1024;
-fn query_statement(plan: LogicalPlan, explain: ExplainOptions) -> SqlStatement {
-    if let Some((verbose, analyze)) = explain {
-        SqlStatement::Explain {
-            plan,
-            verbose,
-            analyze,
-        }
-    } else {
-        SqlStatement::Query(plan)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DynamicPivot {
     input: LogicalPlan,
     on: Expr,
     aggregate: Expr,
     groups: Vec<Expr>,
-    explain: ExplainOptions,
+    pub(super) explain: Option<ExplainOptions>,
 }
 
 impl DynamicPivot {
@@ -103,7 +90,15 @@ impl DynamicPivot {
             .map(|scalar| (lit(scalar), None))
             .collect();
         let explain = self.explain;
-        Ok(query_statement(self.plan(values)?, explain))
+        let plan = self.plan(values)?;
+        Ok(match explain {
+            Some(opts) => SqlStatement::Explain {
+                plan,
+                analyze: opts.analyze,
+                verbose: opts.verbose,
+            },
+            None => SqlStatement::Query(plan),
+        })
     }
 
     fn template_plan(self) -> exn::Result<LogicalPlan, SqlError> {
@@ -192,14 +187,9 @@ impl SqlBinder<'_> {
     pub(super) fn bind_exploratory(
         &mut self,
         stmt: Exploratory,
-        explain: ExplainOptions,
-        tail: Option<Box<Query>>,
+        tail: Option<ast::QueryModifiers>,
     ) -> exn::Result<SqlStatement, SqlError> {
-        let prior = self.explain_only;
-        self.explain_only |= explain.is_some_and(|(_, analyze)| !analyze);
-        let input = self.bind_query(stmt.input());
-        self.explain_only = prior;
-        let input = input?;
+        let input = self.bind_query(stmt.input())?;
         let scope = BindScope::from_schema(None, &input.schema());
         let mut plan = match stmt {
             Exploratory::Summary(_) => summarize(input)?,
@@ -217,12 +207,11 @@ impl SqlBinder<'_> {
                 groups,
                 ..
             } => {
-                let mut pivot = self.pivot(input, &scope, &on, &aggregate, groups.as_deref())?;
-                pivot.explain = explain;
+                let pivot = self.pivot(input, &scope, &on, &aggregate, groups.as_deref())?;
                 if let Some(values) = values {
                     let values = self.pivot_values(&values)?;
                     pivot.plan(values)?
-                } else if explain.is_some_and(|(_, analyze)| !analyze) {
+                } else if self.explain_only {
                     pivot.template_plan()?
                 } else if tail.is_some() {
                     let values = self.discover_pivot(&pivot)?;
@@ -240,7 +229,7 @@ impl SqlBinder<'_> {
             }
             plan = Self::apply_limit(plan, tail.limit_clause.as_ref())?;
         }
-        Ok(query_statement(plan, explain))
+        Ok(SqlStatement::Query(plan))
     }
 
     fn discover_pivot(

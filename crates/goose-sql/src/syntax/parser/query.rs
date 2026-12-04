@@ -37,7 +37,7 @@ fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
     ))
 }
 
-fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
+pub(super) fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
     let tables = production(|p| p.list(|p| p.accept(cte)));
     rule! { "WITH" ~ "RECURSIVE"? ~ ^#tables }
         .map(|(_, recursive, cte_tables)| With {
@@ -95,21 +95,45 @@ fn limits(mut i: Grammar<'_>) -> Parsed<'_, Option<LimitClause>> {
     ))
 }
 
+pub(super) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
+    rule! { #ordering? ~ #limits ~ #fetch_clause? }
+        .map(|(order_by, limit_clause, fetch)| QueryModifiers {
+            order_by,
+            limit_clause,
+            fetch: fetch.is_some(),
+        })
+        .parse(i)
+}
+
 pub(super) fn query(i: Grammar<'_>) -> Parsed<'_, Query> {
     production(|p| {
         p.nested(|p| {
             let body = production(|p| p.set_expr(0));
-            p.accept(
-                rule! { #with_clause? ~ #body ~ #ordering? ~ #limits ~ #fetch_clause? : "query" },
-            )
+            p.accept(rule! { #with_clause? ~ #body ~ #modifiers : "query" })
         })
     })
-    .map(|(with, body, order_by, limit_clause, fetch)| Query {
+    .map(|(with, body, modifiers)| Query {
         with,
         body: Box::new(body),
-        order_by,
-        limit_clause,
-        fetch: fetch.is_some(),
+        modifiers,
+    })
+    .parse(i)
+}
+
+/// The relation form of SUMMARIZE and PIVOT supplies an implicit wildcard.
+pub(super) fn relation_query(i: Grammar<'_>) -> Parsed<'_, Query> {
+    production(|p| {
+        p.nested(|p| {
+            let from = p.accept(relations)?;
+            let select =
+                p.select_clauses(None, vec![SelectItem::Wildcard(Default::default())], from)?;
+            let body = p.set_operations(SetExpr::Select(Box::new(select)), 0)?;
+            Ok(Query {
+                with: None,
+                body: Box::new(body),
+                modifiers: p.accept(modifiers)?,
+            })
+        })
     })
     .parse(i)
 }
@@ -150,7 +174,7 @@ impl Grammar<'_> {
         self.accept(query)
     }
     fn set_expr(&mut self, min: u8) -> Result<SetExpr> {
-        let mut left = if self.eat("SELECT") {
+        let left = if self.eat("SELECT") {
             SetExpr::Select(Box::new(self.select(None)?))
         } else if self.eat("FROM") {
             let from = self.list(Self::joined)?;
@@ -170,6 +194,10 @@ impl Grammar<'_> {
         } else {
             return Err(self.error("Expected SELECT, VALUES or a subquery"));
         };
+        self.set_operations(left, min)
+    }
+
+    fn set_operations(&mut self, mut left: SetExpr, min: u8) -> Result<SetExpr> {
         loop {
             let (prec, op) = if self.at("UNION") {
                 (1, SetOperator::Union)
@@ -226,6 +254,15 @@ impl Grammar<'_> {
                 .map(|(_, tables)| tables)
                 .unwrap_or_default(),
         };
+        self.select_clauses(distinct, projection, from)
+    }
+
+    fn select_clauses(
+        &mut self,
+        distinct: Option<Distinct>,
+        projection: Vec<SelectItem>,
+        from: Vec<TableWithJoins>,
+    ) -> Result<Select> {
         let filter = rule! { "WHERE" ~ ^#expression }.map(|(_, e)| e);
         let having = rule! { "HAVING" ~ ^#expression }.map(|(_, e)| e);
         let (selection, groups, having) =

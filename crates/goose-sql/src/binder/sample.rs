@@ -26,7 +26,6 @@ use crate::syntax::sample::canonical_option;
 use crate::syntax::sample::parse_scale_factor;
 use crate::syntax::sample::parse_seed;
 use crate::syntax::sample::scan_component;
-use crate::syntax::sample::ExplainOptions;
 use crate::syntax::sample::SampleCall;
 
 pub fn load_sample_result_schema() -> Schema {
@@ -72,23 +71,13 @@ impl SqlBinder<'_> {
                 {
                     exn::bail!(SqlError::invalid_sql("Sample query must be a SELECT query"));
                 }
-                let prior = self.explain_only;
-                self.explain_only |= call.explain.is_some_and(|opts| !opts.analyze);
                 let previous_dataset = self.sample_fallback_dataset.replace(call.dataset);
                 let statement = self.sql_to_statement(sql);
                 self.sample_fallback_dataset = previous_dataset;
-                self.explain_only = prior;
                 let SqlStatement::Query(plan) = statement? else {
                     exn::bail!(SqlError::invalid_sql("Sample query must be a SELECT query"));
                 };
-                Ok(match call.explain {
-                    Some(ExplainOptions { analyze, verbose }) => SqlStatement::Explain {
-                        plan,
-                        analyze,
-                        verbose,
-                    },
-                    None => SqlStatement::Query(plan),
-                })
+                Ok(SqlStatement::Query(plan))
             }
         }
     }
