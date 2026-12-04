@@ -1080,6 +1080,7 @@ fn cte_collection_reuses_shared_batch_reservations() {
     let plan = PhysicalPlanner::new(&config, &catalog)
         .plan(&LogicalPlan::WithCtes {
             ctes: vec![CteDef {
+                materialized: false,
                 id: 1,
                 plan: LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone())),
             }],

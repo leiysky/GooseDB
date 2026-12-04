@@ -117,7 +117,11 @@ impl SqlBinder<'_> {
             let plan = rename_table_columns(plan, &cte.alias.columns)?;
             let id = allocate_cte_id();
             let schema = plan.schema();
-            self.cte_defs.push(goose_ir::CteDef { id, plan });
+            self.cte_defs.push(goose_ir::CteDef {
+                materialized: cte.materialized == Some(true),
+                id,
+                plan,
+            });
             self.ctes
                 .last_mut()
                 .expect("active WITH scope")

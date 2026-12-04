@@ -583,6 +583,7 @@ impl OptimizerRule for ExistentialSelfJoin {
                     scoped_cards.insert(cte.id, est);
                     defs.insert(cte.id, &cte.plan);
                     new_ctes.push(CteDef {
+                        materialized: cte.materialized,
                         id: cte.id,
                         plan: next_plan,
                     });

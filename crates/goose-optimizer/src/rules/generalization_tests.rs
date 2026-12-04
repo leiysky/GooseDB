@@ -272,6 +272,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
     let schema = a.schema();
     let root = LogicalPlan::WithCtes {
         ctes: vec![CteDef {
+            materialized: false,
             id: 7,
             plan: cte_plan,
         }],

@@ -507,6 +507,51 @@ fn column_id_self_join_without_renames_and_sum_collision() {
 }
 
 #[test]
+fn repeated_scan_ctes_reach_each_consumer_and_keep_complex_definitions_shared() {
+    let mut ctx = SessionContext::new();
+    register_i32_columns(&mut ctx, "items", &[("id", [1, 2, 2]), ("v", [10, 20, 30])]);
+    let sql = "WITH c AS (SELECT id, v AS n FROM items WHERE v >= 10)
+               SELECT a.n, b.n FROM c a JOIN c b ON a.id = b.id
+               WHERE a.n < b.n ORDER BY a.n, b.n";
+    let plan = ctx.fixture_query(sql).unwrap().optimized_plan().unwrap();
+    assert!(
+        !matches!(plan, LogicalPlan::WithCtes { .. }),
+        "{}",
+        plan.display_tree()
+    );
+    assert_eq!(
+        collect_formatted(&ctx, sql),
+        vec![vec!["20".to_owned(), "30".to_owned()]]
+    );
+
+    let forced = sql.replace("c AS (", "c AS MATERIALIZED (");
+    let shared = ctx
+        .fixture_query(&forced)
+        .unwrap()
+        .optimized_plan()
+        .unwrap();
+    assert!(matches!(shared, LogicalPlan::WithCtes { .. }));
+    assert_eq!(
+        collect_formatted(&ctx, &forced),
+        collect_formatted(&ctx, sql)
+    );
+
+    for definition in [
+        "SELECT id, MAX(v) AS n FROM items GROUP BY id",
+        "SELECT id, v AS n FROM items LIMIT 1",
+        "SELECT id, 100 / (v - 10) AS n FROM items",
+    ] {
+        let sql = format!("WITH c AS ({definition}) SELECT n FROM c UNION ALL SELECT n FROM c");
+        let plan = ctx.fixture_query(&sql).unwrap().optimized_plan().unwrap();
+        assert!(
+            matches!(plan, LogicalPlan::WithCtes { .. }),
+            "{}",
+            plan.display_tree()
+        );
+    }
+}
+
+#[test]
 fn chained_ctes_o_of_k_and_single_pass_order_by() {
     use goose_ir::LogicalPlan;
 

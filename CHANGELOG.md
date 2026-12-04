@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Inline repeated scan CTEs so each consumer can push down its own filters and columns. Use `AS MATERIALIZED` to share an evaluation explicitly.
+
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 

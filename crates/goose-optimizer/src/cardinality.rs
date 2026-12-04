@@ -255,6 +255,7 @@ mod tests {
         assert_eq!(evidence(&missing).output.source(), Provenance::DefaultBase);
         let cte = LogicalPlan::WithCtes {
             ctes: vec![CteDef {
+                materialized: false,
                 id: 99,
                 plan: aggregate,
             }],
@@ -305,6 +306,7 @@ mod tests {
         );
         let cte = LogicalPlan::WithCtes {
             ctes: vec![CteDef {
+                materialized: false,
                 id: 1,
                 plan: project,
             }],
@@ -393,6 +395,7 @@ mod tests {
                 &LogicalPlan::WithCtes {
                     ctes: vec![
                         CteDef {
+                            materialized: false,
                             id: 1,
                             plan: LogicalPlan::TableScan(TableScanSpec::new(
                                 "left",
@@ -400,6 +403,7 @@ mod tests {
                             )),
                         },
                         CteDef {
+                            materialized: false,
                             id: 2,
                             plan: LogicalPlan::TableScan(TableScanSpec::new(
                                 "right",

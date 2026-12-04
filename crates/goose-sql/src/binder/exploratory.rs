@@ -624,6 +624,7 @@ fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
     }
     Ok(LogicalPlan::WithCtes {
         ctes: vec![CteDef {
+            materialized: false,
             id,
             plan: aggregate,
         }],

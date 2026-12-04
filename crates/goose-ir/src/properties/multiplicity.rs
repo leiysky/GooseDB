@@ -326,8 +326,13 @@ mod tests {
         };
         let plan = LogicalPlan::WithCtes {
             ctes: vec![
-                CteDef { id: 1, plan: sort },
                 CteDef {
+                    materialized: false,
+                    id: 1,
+                    plan: sort,
+                },
+                CteDef {
+                    materialized: false,
                     id: 2,
                     plan: reference(1),
                 },

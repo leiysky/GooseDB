@@ -841,6 +841,7 @@ mod tests {
         sizes.record_cte(1, &relation(true));
         let inner = LogicalPlan::WithCtes {
             ctes: vec![goose_ir::CteDef {
+                materialized: false,
                 id: 1,
                 plan: relation(false),
             }],

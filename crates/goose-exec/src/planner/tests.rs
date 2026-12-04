@@ -256,7 +256,11 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         schema: agg.schema(),
     };
     let cte = L::WithCtes {
-        ctes: vec![goose_ir::CteDef { id: 7, plan: agg }],
+        ctes: vec![goose_ir::CteDef {
+            materialized: false,
+            id: 7,
+            plan: agg,
+        }],
         body: Box::new(cte_ref.clone()),
     };
     assert_eq!(s.size(&cte).est_rows, 2.);
@@ -391,6 +395,7 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
     let p = planner
         .plan(&L::WithCtes {
             ctes: vec![goose_ir::CteDef {
+                materialized: false,
                 id: 4,
                 plan: joined,
             }],
@@ -811,7 +816,11 @@ fn aligned_small_aggregates_and_cte_references_join_without_replication() {
         (join(grouped("a"), grouped("b"), JoinType::Left), 2),
         (
             L::WithCtes {
-                ctes: vec![goose_ir::CteDef { id: 5, plan: g }],
+                ctes: vec![goose_ir::CteDef {
+                    materialized: false,
+                    id: 5,
+                    plan: g,
+                }],
                 body: Box::new(join(c.clone(), c, JoinType::Inner)),
             },
             1,

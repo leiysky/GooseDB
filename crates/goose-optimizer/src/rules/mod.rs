@@ -39,7 +39,7 @@ pub use subquery::SubqueryDecorrelation;
 pub mod equivalence;
 pub use equivalence::EquivalencePropagation;
 pub mod cte;
-pub use cte::InlineSingleUseCte;
+pub use cte::InlineCte;
 
 pub mod window_topn;
 pub use window_topn::WindowTopNPushdown;

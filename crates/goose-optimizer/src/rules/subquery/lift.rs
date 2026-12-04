@@ -440,6 +440,7 @@ impl Rewrite {
                     }
                     let cte_plan = self.plan(cte.plan)?;
                     self.lifted_ctes.push(CteDef {
+                        materialized: cte.materialized,
                         id: cte.id,
                         plan: cte_plan,
                     });

@@ -623,6 +623,8 @@ pub enum SetOp {
 /// A single CTE definition stored once in a plan-root [`LogicalPlan::WithCtes`] table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CteDef {
+    /// An explicit MATERIALIZED definition retains one shared evaluation.
+    pub materialized: bool,
     pub id: u64,
     pub plan: LogicalPlan,
 }
@@ -1333,7 +1335,11 @@ impl LogicalPlan {
                     ctes: ctes
                         .iter()
                         .zip(children)
-                        .map(|(def, plan)| CteDef { id: def.id, plan })
+                        .map(|(def, plan)| CteDef {
+                            materialized: def.materialized,
+                            id: def.id,
+                            plan,
+                        })
                         .collect(),
                 }
             }

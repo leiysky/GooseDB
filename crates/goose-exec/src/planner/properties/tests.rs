@@ -250,6 +250,7 @@ fn compatible_memo_winners_are_scoped_and_exchange_invalidates_order() {
         .is_none());
     memo.in_cte_scope(
         &[goose_ir::CteDef {
+            materialized: false,
             id: 7,
             plan: query.clone(),
         }],

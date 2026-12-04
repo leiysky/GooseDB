@@ -164,9 +164,26 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
+/// Repeated consumers of a scan can each push their own predicates and projections.
+fn is_inlineable_scan(mut plan: &LogicalPlan) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::TableScan(scan) => {
+                return scan.limit.is_none() && scan.filters.iter().all(Expr::is_infallible);
+            }
+            LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+            LogicalPlan::Filter { input, predicate } if predicate.is_infallible() => plan = input,
+            LogicalPlan::Project { input, exprs, .. } if exprs.iter().all(Expr::is_infallible) => {
+                plan = input
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn replace_cte_refs_in_expr(
     expr: Expr,
-    inlined: &mut HashMap<u64, LogicalPlan>,
+    inlined: &mut HashMap<u64, (LogicalPlan, usize)>,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {
     if inlined.is_empty() {
         return Ok(Transformed::no(expr));
@@ -188,26 +205,32 @@ fn replace_cte_refs_in_expr(
 
 fn replace_cte_refs(
     plan: LogicalPlan,
-    inlined: &mut HashMap<u64, LogicalPlan>,
+    inlined: &mut HashMap<u64, (LogicalPlan, usize)>,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     if inlined.is_empty() {
         return Ok(Transformed::no(plan));
     }
     transform_plan_up(plan, &mut |node| {
         if let LogicalPlan::CteRef { id, .. } = &node {
-            return Ok(match inlined.remove(id) {
-                Some(def) => Transformed::yes(def),
-                None => Transformed::no(node),
-            });
+            if let Some((definition, remaining)) = inlined.get_mut(id) {
+                *remaining -= 1;
+                let replacement = if *remaining == 0 {
+                    inlined.remove(id).unwrap().0
+                } else {
+                    definition.clone()
+                };
+                return Ok(Transformed::yes(replacement));
+            }
+            return Ok(Transformed::no(node));
         }
         goose_ir::transform_plan_exprs(node, &mut |e| replace_cte_refs_in_expr(e, inlined))
     })
 }
 
-pub struct InlineSingleUseCte;
-impl OptimizerRule for InlineSingleUseCte {
+pub struct InlineCte;
+impl OptimizerRule for InlineCte {
     fn name(&self) -> &'static str {
-        "InlineSingleUseCte"
+        "InlineCte"
     }
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         if !contains_cte(&plan) {
@@ -221,35 +244,34 @@ impl OptimizerRule for InlineSingleUseCte {
             LogicalPlan::WithCtes { ctes, body } => {
                 let mut changed = false;
                 let mut kept: Vec<(usize, CteDef)> = Vec::with_capacity(ctes.len());
-                let mut to_inline: HashMap<u64, LogicalPlan> = HashMap::new();
+                let mut to_inline = HashMap::new();
                 let mut orig_pos: HashMap<u64, usize> = HashMap::with_capacity(ctes.len());
 
                 for (idx, cte) in std::mem::take(ctes).into_iter().enumerate() {
+                    let count = uses.get(&cte.id).copied().unwrap_or(0);
+                    if count == 0 {
+                        changed = true;
+                        continue;
+                    }
                     orig_pos.insert(cte.id, idx);
-                    // Inline any earlier single-use CTEs referenced inside this definition first.
+                    // Inline any earlier eligible CTEs referenced inside this definition first.
                     let mut cte_plan = cte.plan;
                     if !to_inline.is_empty() {
                         let r = replace_cte_refs(cte_plan, &mut to_inline)?;
                         changed |= r.transformed;
                         cte_plan = r.data;
                     }
-                    match uses.get(&cte.id).copied().unwrap_or(0) {
-                        0 => {
-                            // Dead CTE definition — drop it.
-                            changed = true;
-                        }
-                        1 => {
-                            to_inline.insert(cte.id, cte_plan);
-                        }
-                        _ => {
-                            kept.push((
-                                idx,
-                                CteDef {
-                                    id: cte.id,
-                                    plan: cte_plan,
-                                },
-                            ));
-                        }
+                    if !cte.materialized && (count == 1 || is_inlineable_scan(&cte_plan)) {
+                        to_inline.insert(cte.id, (cte_plan, count));
+                    } else {
+                        kept.push((
+                            idx,
+                            CteDef {
+                                materialized: cte.materialized,
+                                id: cte.id,
+                                plan: cte_plan,
+                            },
+                        ));
                     }
                 }
 
@@ -262,9 +284,16 @@ impl OptimizerRule for InlineSingleUseCte {
                 // Any remaining CTEs in `to_inline` were not consumed; reinsert in their original
                 // topological position so dependencies are never reordered.
                 if !to_inline.is_empty() {
-                    for (id, plan) in to_inline {
+                    for (id, (plan, _)) in to_inline {
                         let pos = orig_pos.get(&id).copied().unwrap_or(usize::MAX);
-                        kept.push((pos, CteDef { id, plan }));
+                        kept.push((
+                            pos,
+                            CteDef {
+                                materialized: false,
+                                id,
+                                plan,
+                            },
+                        ));
                     }
                     kept.sort_by_key(|(pos, _)| *pos);
                 }
@@ -446,14 +475,17 @@ mod tests {
         let plan = LogicalPlan::WithCtes {
             ctes: vec![
                 CteDef {
+                    materialized: false,
                     id: 1,
                     plan: scan("used"),
                 },
                 CteDef {
+                    materialized: false,
                     id: 2,
                     plan: scan("unused"),
                 },
                 CteDef {
+                    materialized: false,
                     id: 3,
                     plan: reference(1),
                 },
@@ -490,10 +522,12 @@ mod tests {
         assert_eq!(uses, HashMap::from([(1, 1)]));
         let sorted = topo_sort_ctes(vec![
             CteDef {
+                materialized: false,
                 id: 2,
                 plan: unnest,
             },
             CteDef {
+                materialized: false,
                 id: 1,
                 plan: LogicalPlan::default(),
             },

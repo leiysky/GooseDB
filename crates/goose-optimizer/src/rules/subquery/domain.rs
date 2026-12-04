@@ -100,6 +100,7 @@ impl Rewrite {
         }
         let schema = outer.schema();
         self.lifted_ctes.push(CteDef {
+            materialized: false,
             id,
             plan: outer.take(),
         });

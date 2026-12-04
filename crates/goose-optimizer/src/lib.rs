@@ -144,15 +144,16 @@ impl Optimizer {
                 workers,
                 broadcast_threshold,
             }),
-            // Stage 1: Decorrelate subqueries and inline single-use CTEs before RBO/CBO.
+            // Stage 1: Decorrelate subqueries and inline single-use and repeatable scan CTEs before
+            // RBO/CBO.
             normalize_rules: vec![
                 Box::new(rules::SubqueryDecorrelation),
-                Box::new(rules::InlineSingleUseCte),
+                Box::new(rules::InlineCte),
             ],
             // Stage 2: Main RBO/CBO fixed-point without CommonSubplans CTE barriers.
             rules: vec![
                 Box::new(rules::SubqueryDecorrelation),
-                Box::new(rules::InlineSingleUseCte),
+                Box::new(rules::InlineCte),
                 Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
                 Box::new(ConstantFolding),
                 Box::new(FilterMerge),

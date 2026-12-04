@@ -971,6 +971,7 @@ mod tests {
         };
         let dup = LogicalPlan::WithCtes {
             ctes: vec![goose_ir::CteDef {
+                materialized: false,
                 id: 1,
                 plan: LogicalPlan::TableScan(spec.clone()),
             }],

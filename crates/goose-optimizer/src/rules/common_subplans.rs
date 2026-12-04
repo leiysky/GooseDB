@@ -408,7 +408,11 @@ impl OptimizerRule for CommonSubplans {
             if id > original_last && uses.get(&id).copied().unwrap_or(0) <= 1 {
                 single_defs.insert(id, def_plan);
             } else {
-                multi_defs.push(CteDef { id, plan: def_plan });
+                multi_defs.push(CteDef {
+                    materialized: false,
+                    id,
+                    plan: def_plan,
+                });
             }
         }
         let shared = !multi_defs.is_empty();

@@ -1593,6 +1593,7 @@ mod tests {
         );
         let plan = LogicalPlan::WithCtes {
             ctes: vec![CteDef {
+                materialized: false,
                 id: 1,
                 plan: values,
             }],
