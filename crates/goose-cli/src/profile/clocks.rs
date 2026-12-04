@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Correlate one SQL execution with a system sampler and Linux scheduler accounting.
-use std::collections::BTreeMap;
-
+//! Correlate one SQL execution with a system sampler.
 use serde::Serialize;
 
 #[derive(Clone, Copy, Serialize)]
@@ -69,55 +67,4 @@ pub(super) fn tid() -> Option<u64> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn tid() -> Option<u64> {
     None
-}
-
-#[derive(Clone, Copy, Default, Serialize)]
-pub(super) struct Scheduling {
-    pub cpu_ns: u64,
-    pub runqueue_ns: u64,
-}
-pub(super) type Snapshot = BTreeMap<u64, Option<Scheduling>>;
-
-#[cfg(target_os = "linux")]
-pub(super) fn scheduler() -> Option<Snapshot> {
-    let mut snapshot = Snapshot::new();
-    for entry in std::fs::read_dir("/proc/self/task").ok()? {
-        let entry = entry.ok()?;
-        let tid = entry.file_name().to_str()?.parse().ok()?;
-        let counts = goose_ir::GlobalContext::current()
-            .read_host_to_string(entry.path().join("schedstat"))
-            .ok()
-            .and_then(|line| {
-                let mut fields = line.split_whitespace();
-                Some(Scheduling {
-                    cpu_ns: fields.next()?.parse().ok()?,
-                    runqueue_ns: fields.next()?.parse().ok()?,
-                })
-            });
-        snapshot.insert(tid, counts);
-    }
-    Some(snapshot)
-}
-#[cfg(not(target_os = "linux"))]
-pub(super) fn scheduler() -> Option<Snapshot> {
-    None
-}
-
-pub(super) fn delta(
-    start: Option<&Snapshot>,
-    end: Option<&Snapshot>,
-    tid: Option<u64>,
-) -> Option<Scheduling> {
-    let tid = tid?;
-    // A new thread has accumulated all its CPU in this window. An existing
-    // unreadable or exited thread has unknown counters.
-    let before = start?
-        .get(&tid)
-        .copied()
-        .unwrap_or(Some(Scheduling::default()))?;
-    let after = end?.get(&tid).copied().flatten()?;
-    Some(Scheduling {
-        cpu_ns: after.cpu_ns.checked_sub(before.cpu_ns)?,
-        runqueue_ns: after.runqueue_ns.checked_sub(before.runqueue_ns)?,
-    })
 }

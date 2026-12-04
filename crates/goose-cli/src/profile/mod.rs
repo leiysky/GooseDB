@@ -17,6 +17,7 @@ mod clocks;
 mod counters;
 mod recorder;
 mod samples;
+mod scheduler;
 use std::ffi::OsString;
 use std::fs;
 use std::io;

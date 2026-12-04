@@ -60,8 +60,13 @@ work becomes eligible and ends at dispatch.
 `profile.json` records the query window, OS thread IDs, physical operator
 instances, input and output row counts where observed, and exclusive thread CPU
 nanoseconds when available. A scan's per-row cost uses emitted rows. Linux also
-records each participating thread's scheduler CPU and runqueue time when
-`/proc` exposes them. macOS records process-wide instructions and cycles.
+reports per-thread scheduler CPU and runqueue nanoseconds, voluntary and involuntary
+context switch counts, and major page faults from two reads of procfs around
+execution. A new thread contributes its counts since creation. Exited or reused
+thread IDs yield null. The top-level `host_vcpu_steal` records steal ticks per
+logical CPU in the process leader's affinity mask and the number of ticks per
+second. Steal describes all workloads on those vCPUs during the sampling window.
+Context switches and faults are event counts and do not measure time blocked. macOS records process-wide instructions and cycles.
 Unavailable measurements appear as null. The timeline has a one-million-interval
 limit. Its summary includes every observed interval and reports the first
 omission and the number dropped.

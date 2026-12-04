@@ -42,7 +42,7 @@ thread_local! {
 
 struct Capture {
     clock_start: super::clocks::Clock,
-    scheduler_start: Option<super::clocks::Snapshot>,
+    scheduler_start: super::scheduler::Snapshot,
     origin: Instant,
     counters: Option<super::counters::Counts>,
     data: Mutex<Data>,
@@ -139,7 +139,7 @@ struct Lane {
 }
 
 pub(crate) fn start() -> Result<(), &'static str> {
-    let scheduler_start = super::clocks::scheduler();
+    let scheduler_start = super::scheduler::Snapshot::read();
     CAPTURE
         .set(Capture {
             scheduler_start,
@@ -358,7 +358,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         .zip(capture.counters)
         .and_then(|(end, start)| end.since(start));
     let query_wall_ns = capture.origin.elapsed().as_nanos() as u64;
-    let scheduler_end = super::clocks::scheduler();
+    let scheduler_end = super::scheduler::Snapshot::read();
     let pid = std::process::id();
     let driver_pid = pid ^ (1 << 30);
     let mut data = capture.data.lock().unwrap();
@@ -373,11 +373,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         .iter()
         .enumerate()
         .map(|(index, (name, tid))| {
-            let scheduler = super::clocks::delta(
-                capture.scheduler_start.as_ref(),
-                scheduler_end.as_ref(),
-                *tid,
-            );
+            let scheduler = scheduler_end.thread_since(&capture.scheduler_start, *tid);
             json!({"tid":thread_id(index),"os_tid":tid,"name":name,"scheduler":scheduler})
         })
         .collect();
@@ -451,6 +447,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     serde_json::to_writer(
         &mut out,
         &json!({"pid":pid,"query_id":query_id,"clock_start":capture.clock_start,"clock_end":clock_end,"threads":threads,"query_wall_ns":query_wall_ns,"process_counters":counters,
+        "host_vcpu_steal":scheduler_end.steal_since(&capture.scheduler_start),
         "groups":groups,"driver_intervals":driver_totals,"dropped_intervals":data.dropped,
         "first_dropped_ns":data.first_dropped_ns}),
     )?;
