@@ -28,7 +28,6 @@ concurrency:
 
 env:
   UV_VERSION: "0.13.13"
-  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   package:
@@ -56,7 +55,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"
-      RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+      RUSTUP_TOOLCHAIN: "1.100.1"
       WHEEL_PLATFORM: ${{ matrix.platform }}
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       TARGET: ${{ matrix.target }}
