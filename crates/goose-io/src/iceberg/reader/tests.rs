@@ -97,6 +97,23 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     let outcome = writer.finish().unwrap();
     commit_sink(&sink_cfg, &schema, vec![outcome]).unwrap();
 
+    // A scan grant covering the data directory alone does not authorize its manifests.
+    let data_only = crate::LocationPolicy::confined(vec![dir.join("data").canonicalize().unwrap()]);
+    let restricted = IcebergTableSource::open("parted", &dir, None)
+        .unwrap()
+        .with_storage_credentials(
+            crate::credentials::StorageCredentials::default().with_location_policy(data_only),
+        );
+    let denied = restricted
+        .plan_morsels(None, &[], 1024)
+        .expect_err("manifest outside the allowed root");
+    assert_eq!(denied.code, goose_ir::ErrorCode::AccessDenied);
+    assert!(
+        denied.to_string().contains("outside the configured roots"),
+        "{denied}"
+    );
+    assert_eq!(restricted.loaded_manifest_count(), 0);
+
     let src = IcebergTableSource::open("parted", &dir, None).unwrap();
     // Opening the table reads only the manifest list — zero manifests and zero deletes loaded.
     assert_eq!(src.loaded_manifest_count(), 0);
@@ -186,6 +203,36 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
             source: Provenance::IcebergDataFiles
         })
     );
+
+    let mut metadata = crate::IcebergTableMetadata::load_from_table_dir(&dir).unwrap();
+    let current = metadata.current_snapshot_id.unwrap();
+    let earlier = metadata
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id != current)
+        .unwrap()
+        .snapshot_id;
+    let field = metadata.schemas[0].fields[0].id;
+    metadata.extra.insert("statistics".into(), serde_json::json!([{
+        "snapshot-id": current, "blob-metadata": [
+            {"type":"apache-datasketches-theta-v1","snapshot-id":earlier,"fields":[field],"properties":{"ndv":"99"}},
+            {"type":"apache-datasketches-theta-v1","snapshot-id":current,"fields":[field],"properties":{"ndv":"6"}}
+        ]
+    }]));
+    for (snapshot, expected) in [(current, Some(6)), (earlier, None)] {
+        let table = IcebergTableSource::open_local_metadata(
+            "t".into(),
+            dir.clone(),
+            metadata.clone(),
+            Some(snapshot),
+        )
+        .unwrap();
+        table.prepare_statistics().unwrap();
+        assert_eq!(table.estimated_distinct_count("id"), expected);
+        assert!(table.column_stats("id").is_none());
+        assert_eq!(table.loaded_manifest_count(), 0);
+        assert_eq!(table.parquet_footer_reads(), 0);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

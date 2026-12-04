@@ -65,6 +65,10 @@ pub trait StatisticsProvider: Send + Sync {
             })
     }
 
+    /// Recorded during preparation and read only when explaining a plan.
+    fn ignored_statistics(&self, _table: &str) -> Vec<&'static str> {
+        Vec::new()
+    }
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
         None

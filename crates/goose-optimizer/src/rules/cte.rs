@@ -71,24 +71,42 @@ pub(super) fn wrap_or_merge_ctes(mut plan: LogicalPlan, new_defs: Vec<CteDef>) -
     }
 }
 
-/// Count `CteRef` uses within a plan tree, including inside nested expression subqueries.
-fn count_cte_refs_in_subtree(plan: &LogicalPlan, uses: &mut HashMap<u64, usize>) {
+/// Collect table sources whose statistics the executable query can use.
+pub fn statistics_tables(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
+    let mut tables = std::collections::BTreeSet::new();
+    visit_reachable(plan, &mut HashMap::new(), &mut |node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            tables.insert(scan.table_name.clone());
+        }
+    });
+    tables
+}
+
+/// Definitions are in dependency order. Walk backwards from the body so an
+/// unused CTE cannot trigger metadata I/O or count as a use of another CTE.
+#[stacksafe::stacksafe]
+fn visit_reachable(
+    plan: &LogicalPlan,
+    uses: &mut HashMap<u64, usize>,
+    visit: &mut impl FnMut(&LogicalPlan),
+) {
+    visit(plan);
     match plan {
         LogicalPlan::CteRef { id, .. } => {
             *uses.entry(*id).or_default() += 1;
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            count_cte_refs_in_subtree(body, uses);
+            visit_reachable(body, uses, visit);
             for cte in ctes.iter().rev() {
                 if uses.get(&cte.id).copied().unwrap_or(0) > 0 {
-                    count_cte_refs_in_subtree(&cte.plan, uses);
+                    visit_reachable(&cte.plan, uses, visit);
                 }
             }
         }
         _ => {
-            visit_direct_subqueries(plan, &mut |sub| count_cte_refs_in_subtree(sub, uses));
+            visit_direct_subqueries(plan, &mut |sub| visit_reachable(sub, uses, visit));
             for child in plan.children() {
-                count_cte_refs_in_subtree(child, uses);
+                visit_reachable(child, uses, visit);
             }
         }
     }
@@ -197,7 +215,7 @@ impl OptimizerRule for InlineSingleUseCte {
         }
 
         let mut uses = HashMap::new();
-        count_cte_refs_in_subtree(&plan, &mut uses);
+        visit_reachable(&plan, &mut uses, &mut |_| {});
 
         let res = transform_plan_up(plan, &mut |mut node| match &mut node {
             LogicalPlan::WithCtes { ctes, body } => {
@@ -419,6 +437,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn statistics_follow_live_cte_dependencies_and_expression_subqueries() {
+        let scan = |table| crate::test_utils::scan(table, &["key"]);
+        let reference = |id| LogicalPlan::CteRef {
+            id,
+            schema: scan("used").schema(),
+        };
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![
+                CteDef {
+                    id: 1,
+                    plan: scan("used"),
+                },
+                CteDef {
+                    id: 2,
+                    plan: scan("unused"),
+                },
+                CteDef {
+                    id: 3,
+                    plan: reference(1),
+                },
+            ],
+            body: Box::new(LogicalPlan::Filter {
+                input: Box::new(scan("body")),
+                predicate: Expr::Exists {
+                    subquery: Box::new(reference(3)),
+                    negated: false,
+                },
+            }),
+        };
+        assert_eq!(
+            statistics_tables(&plan).into_iter().collect::<Vec<_>>(),
+            ["body", "used"]
+        );
+    }
+
+    #[test]
     fn unnest_join_condition_contributes_cte_dependencies() {
         let schema = goose_ir::Schema::empty();
         let dependency = LogicalPlan::CteRef { id: 1, schema };
@@ -432,7 +486,7 @@ mod tests {
             }),
         };
         let mut uses = HashMap::new();
-        count_cte_refs_in_subtree(&unnest, &mut uses);
+        visit_reachable(&unnest, &mut uses, &mut |_| {});
         assert_eq!(uses, HashMap::from([(1, 1)]));
         let sorted = topo_sort_ctes(vec![
             CteDef {

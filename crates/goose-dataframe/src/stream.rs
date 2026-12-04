@@ -217,6 +217,7 @@ impl PlannedQuery<'_> {
         self.plan.schema()
     }
     pub fn optimization_trace(&self) -> exn::Result<OptimizationResult, DataFrameError> {
+        self.ctx.prepare_statistics(&self.plan)?;
         self.ctx
             .optimizer()
             .optimize_with_trace_and_stats(self.plan.clone(), Some(self.ctx))
