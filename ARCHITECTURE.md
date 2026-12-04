@@ -2,6 +2,10 @@
 
 goose is a vectorized, morsel-driven Rust SQL engine separating logical algebra, execution, storage I/O, and cluster control into 12 crates.
 
+## Local query profiling
+
+The CLI runs one SQL statement in a dedicated process and samples its CPU stacks externally. The execution engine reports synchronous operator boundaries and scheduler transitions to an optional observer in `goose-ir::timeline`. The recorder attributes nested spans exclusively, keeps runnable driver queues separate from physical thread waits, and correlates sampling with OS thread IDs and query clock anchors. [Capture files and units](docs/guide/cli-and-repl.md#capture-a-local-query)
+
 ## 1. Crate Boundaries
 
 Normal dependencies are verified by `cargo x lint` (`xtask/src/policy.rs`):

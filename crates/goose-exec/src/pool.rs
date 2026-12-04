@@ -1011,16 +1011,15 @@ mod tests {
             assert!(status.success());
             return;
         }
-        static ORIGIN: OnceLock<fastant::Instant> = OnceLock::new();
         static WAITS: Mutex<Vec<DriverInterval>> = Mutex::new(Vec::new());
         static BEGUN: AtomicU64 = AtomicU64::new(0);
         static MIDDLE: AtomicU64 = AtomicU64::new(0);
         static END: AtomicU64 = AtomicU64::new(0);
         fn now() -> u64 {
-            ORIGIN
-                .get_or_init(fastant::Instant::now)
-                .elapsed()
-                .as_nanos() as u64
+            // Advance the observer clock at each transition so OS scheduling
+            // delays cannot turn a signal wake into a profiler timer wake.
+            static TICK_NS: AtomicU64 = AtomicU64::new(1);
+            TICK_NS.fetch_add(1, Ordering::Relaxed)
         }
         assert!(
             timeline::install(Observer {
@@ -1054,14 +1053,8 @@ mod tests {
                     rows: 1,
                 });
                 BEGUN.store(now(), Ordering::Relaxed);
-                std::hint::black_box(
-                    (0u64..50000).fold(0u64, |a, x| std::hint::black_box(a).wrapping_add(x)),
-                );
                 MIDDLE.store(now(), Ordering::Relaxed);
                 signal.notify();
-                std::hint::black_box(
-                    (0u64..50000).fold(0u64, |a, x| std::hint::black_box(a).wrapping_add(x)),
-                );
                 END.store(now(), Ordering::Relaxed);
             }
             QuantumStep::Done

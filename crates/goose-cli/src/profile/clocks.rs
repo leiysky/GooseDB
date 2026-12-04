@@ -84,7 +84,8 @@ pub(super) fn scheduler() -> Option<Snapshot> {
     for entry in std::fs::read_dir("/proc/self/task").ok()? {
         let entry = entry.ok()?;
         let tid = entry.file_name().to_str()?.parse().ok()?;
-        let counts = std::fs::read_to_string(entry.path().join("schedstat"))
+        let counts = goose_ir::GlobalContext::current()
+            .read_host_to_string(entry.path().join("schedstat"))
             .ok()
             .and_then(|line| {
                 let mut fields = line.split_whitespace();

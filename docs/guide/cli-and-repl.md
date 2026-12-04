@@ -50,16 +50,32 @@ target/release/goose profile --file query.sql --threads 4 --out capture
 samply load capture/cpu.json
 ```
 
-Pass SQL directly or use `--file`. The output directory must be new. The
-child writes the query result to `result.json`; when sharing a capture,
-this file contains the returned rows. Open `trace.json` in Perfetto to see
-exclusive intervals on each recorded thread. The summary in `profile.json`
-uses thread CPU nanoseconds when the host provides them. A scan's cost per row
-uses emitted rows. CPU sampling covers the child process, including setup
-and output, at 199 Hz. Keep the executable with symbols available to samply;
-on macOS, also keep the symbol sidecar when present. On macOS, the capture
-reports the change in the child's instructions and cycles across query execution.
-Missing counters appear as null.
+Pass one SQL statement directly or use `--file`. Each capture needs a new
+directory. `result.json` contains the returned rows. Open `trace.json` in
+Perfetto to see exclusive intervals on OS threads and separate tracks for
+logical drivers. A driver waiting for input can share a time range with
+another driver computing on the same thread. Its queue time begins when
+work becomes eligible and ends at dispatch.
+
+`profile.json` records the query window, OS thread IDs, physical operator
+instances, input and output row counts where observed, and exclusive thread CPU
+nanoseconds when available. A scan's per-row cost uses emitted rows. Linux also
+records each participating thread's scheduler CPU and runqueue time when
+`/proc` exposes them. macOS records process-wide instructions and cycles.
+Unavailable measurements appear as null. The timeline has a one-million-interval
+limit. Its summary includes every observed interval and reports the first
+omission and the number dropped.
+
+`cpu.json` contains 199 Hz stack samples in the SQL execution window.
+`sample-window.json` records the clock mapping and sample counts per OS thread.
+Linux retains the original `perf.data` recording as `cpu.data`. Keep the
+executable with symbols available to samply. On macOS keep its symbol sidecar
+alongside the capture.
+
+To measure the instruction cost of interval recording on macOS, repeat the
+same profile with `GOOSE_PROFILE_COUNTERS_ONLY=1` and a fresh output directory.
+The calibration run skips interval recording and reads the same two process
+counters over the same execution window.
 
 ## Configuration Precedence & Sizes
 
@@ -193,8 +209,3 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 | **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit REPL |
 
 History saves to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).
-
-To measure the instruction cost of interval recording on macOS, repeat the
-same profile with `GOOSE_PROFILE_COUNTERS_ONLY=1` and a fresh output directory.
-The calibration run skips interval recording and reads the same two process
-counters over the same execution window.
