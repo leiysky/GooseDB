@@ -21,6 +21,8 @@ on:
 
 env:
   CARGO_INCREMENTAL: "0"
+  UV_VERSION: "0.13.13"
+  RUST_TOOLCHAIN: "1.100.1"
 
 permissions:
   contents: read
@@ -28,10 +30,6 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-
-env:
-  UV_VERSION: "0.13.13"
-  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   check:
