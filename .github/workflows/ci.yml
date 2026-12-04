@@ -109,7 +109,7 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
             uv venv --quiet /tmp/venv
             uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
-            /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print('pygoose', m.version('pygoose'), '| engine', pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
+            /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print(\"pygoose\", m.version(\"pygoose\"), \"|\", pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
           '
 
   test:
