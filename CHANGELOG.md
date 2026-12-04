@@ -4,9 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.
+
 - Underline the SQL expressions responsible for CLI syntax and binding errors in local and coordinator sessions. Script errors point to the original file and line, and type conflicts label both expressions.
 
 - Use jemalloc for Rust allocations on glibc Linux x86-64 and arm64. In three eight-thread SF10 Iceberg runs on x86-64, median idle RSS 30 seconds after Q18 fell from 591 MiB to 119 MiB. Other glibc architectures use glibc’s own arena and trimming defaults.
+- Reuse idle threads between local result streams. Concurrent streams keep independent producers, so one slow reader can hold its batch without delaying another reader.
 
 - Use Iceberg snapshot Theta statistics and small unpartitioned manifest bounds when planning queries. Verbose plans show when optional statistics could not be used.
 

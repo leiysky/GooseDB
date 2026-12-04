@@ -87,9 +87,17 @@ pub struct OptimizationResult {
     pub plan: LogicalPlan,
     pub trace: Vec<RuleTraceEntry>,
     pub join_trace: String,
+    join_scan_components: Vec<Vec<Option<String>>>,
 }
 
 impl OptimizationResult {
+    pub fn take_join_search(&mut self) -> JoinTrace {
+        JoinTrace {
+            text: std::mem::take(&mut self.join_trace),
+            scan_components: std::mem::take(&mut self.join_scan_components),
+        }
+    }
+
     pub fn format_trace(&self) -> String {
         let mut out = String::new();
         for entry in &self.trace {
@@ -203,10 +211,12 @@ impl Optimizer {
             Some(&join_trace),
             &mut observe,
         )?;
+        let join_trace = join_trace.into_inner();
         Ok(OptimizationResult {
             plan,
             trace,
-            join_trace: join_trace.into_inner().text,
+            join_trace: join_trace.text,
+            join_scan_components: join_trace.scan_components,
         })
     }
 
@@ -262,12 +272,14 @@ impl Optimizer {
                 }
             },
         )?;
+        let join_trace = join_trace
+            .map(std::cell::RefCell::into_inner)
+            .unwrap_or_default();
         Ok(OptimizationResult {
             plan,
             trace: trace.unwrap_or_default(),
-            join_trace: join_trace
-                .map(|trace| trace.into_inner().text)
-                .unwrap_or_default(),
+            join_trace: join_trace.text,
+            join_scan_components: join_trace.scan_components,
         })
     }
 

@@ -56,3 +56,28 @@ fn sql_optimizer_plans() {
         });
     }
 }
+
+#[test]
+fn explain_analyze_tree() {
+    let sql = include_str!("../../../../tests/optimizer/analyze/values.sql");
+    let SqlOutput::Explain(tree) = SessionContext::new().fixture_output(sql).unwrap() else {
+        panic!("expected an execution tree")
+    };
+    let lines = tree
+        .lines()
+        .map(|line| {
+            for label in ["elapsed ", "operator wall "] {
+                if let Some((prefix, tail)) = line.split_once(label) {
+                    let (time, rest) = tail.split_once(" ms").unwrap();
+                    assert!(time.parse::<f64>().unwrap() >= 0.0);
+                    return format!("{prefix}{label}<time> ms{rest}");
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::with_settings!({ snapshot_path => "../../../../tests/optimizer/analyze", prepend_module_to_snapshot => false, omit_expression => true }, {
+        insta::assert_snapshot!("values", lines);
+    });
+}

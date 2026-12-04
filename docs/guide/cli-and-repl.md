@@ -116,7 +116,18 @@ Read-only `information_schema.schemata`, `tables`, and `columns` cover all mount
 | `json` | Object with `query_id`, `routing_mode`, `wall_ms`, `total_rows`, `columns`, `rows`, `sink_summary`, `encode_report`, `profile` |
 | `jsonl` (`ndjson`) | One JSON object per row (`Variant` as JSON, `NULL` as `null`) |
 
-Local scan nodes in `EXPLAIN ANALYZE` and `--profile` report sampled thread CPU
+`EXPLAIN ANALYZE` prints one numbered execution tree. Each operator shows its
+input and output rows, accumulated wall time, and cardinality estimate when the
+logical and physical operators can be matched. The query header gives elapsed
+time. Parallel workers accumulate wall time simultaneously. A dash indicates
+that the corresponding CPU or wait measurement was unavailable.
+
+`EXPLAIN ANALYZE VERBOSE` adds full estimate provenance, certified bounds,
+scan timing samples, and join search details. An executed-scan reference maps a
+component and leaf in that search to the numbered scan in the tree when the
+underlying relation identifies one scan.
+
+Local scan nodes in analyzed text and `--profile` JSON report sampled thread CPU
 and elapsed time for the same source-read intervals. The scan pauses both clocks
 while a batch goes to a downstream operator. Sampling rotates across morsels and
 selects about one in 32 intervals. Divide `sampled_source_cpu_ms` by

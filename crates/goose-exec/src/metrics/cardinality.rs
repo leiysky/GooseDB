@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use goose_ir::stats::cardinality::profile_cardinalities;
@@ -34,6 +35,8 @@ pub struct CardinalityProfile {
     estimates: HashMap<Key, Option<Estimate<f64>>>,
     domains: HashMap<Key, usize>,
     result_rows: Option<Estimate<f64>>,
+    details: HashMap<Key, String>,
+    pushed_filters: HashSet<Key>,
 }
 
 type Key = (ProfileOperatorKind, Vec<usize>);
@@ -56,18 +59,30 @@ impl CardinalityProfile {
         let mut result = Self::default();
         let rows = profile_cardinalities(plan, stats);
         result.result_rows = rows.get(plan).map(|estimate| estimate.output);
-        result.collect(plan, &rows);
+        let mut scans = HashMap::new();
+        let _ = plan.try_visit(&mut |node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                *scans.entry(scan.table_name.as_str()).or_insert(0_usize) += 1;
+            }
+            Ok::<(), std::convert::Infallible>(())
+        });
+        result.collect(plan, &rows, &scans);
         result
     }
 
     #[stacksafe::stacksafe]
-    fn collect(&mut self, p: &LogicalPlan, rows: &LogicalCardinalities<'_>) -> usize {
+    fn collect(
+        &mut self,
+        p: &LogicalPlan,
+        rows: &LogicalCardinalities<'_>,
+        scans: &HashMap<&str, usize>,
+    ) -> usize {
         use LogicalPlan as L;
         use ProfileOperatorKind as K;
         let mut sources: Vec<_> = p
             .children()
             .into_iter()
-            .map(|c| self.collect(c, rows))
+            .map(|c| self.collect(c, rows, scans))
             .collect();
 
         let kind = match p {
@@ -102,7 +117,57 @@ impl CardinalityProfile {
             sources.sort_unstable();
         }
         let key = (kind, sources);
-        let domain = output_domain(&mut self.domains, &key);
+        fn expressions<T: ToString>(items: &[T]) -> String {
+            items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+        let detail = match p {
+            L::Sort { exprs, .. } | L::TopN { exprs, .. } => {
+                format!("order by {}", expressions(exprs))
+            }
+            L::Aggregate { group_exprs, .. } if !group_exprs.is_empty() => {
+                format!("group by {}", expressions(group_exprs))
+            }
+            L::Filter { predicate, .. } => predicate.to_string(),
+            L::TableScan(spec) => spec
+                .filters
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" AND "),
+            L::Join { on, filter, .. } => on
+                .iter()
+                .map(|(l, r)| format!("{l} = {r}"))
+                .chain(filter.iter().map(ToString::to_string))
+                .collect::<Vec<_>>()
+                .join(" AND "),
+            _ => String::new(),
+        };
+        if !detail.is_empty() {
+            self.details.entry(key.clone()).or_insert(detail);
+        }
+        // An exact pushed predicate can disappear from the physical pipeline. Its
+        // presence in both the logical filter and the scan leaves the same domain
+        // for the parent. Retain the filter's own estimate when it does execute.
+        if let L::Filter { input, predicate } = p {
+            if let L::TableScan(scan) = input.as_ref() {
+                if scans.get(scan.table_name.as_str()) == Some(&1)
+                    && goose_ir::split_conjunction(predicate.clone())
+                        .iter()
+                        .all(|e| scan.filters.contains(e))
+                {
+                    self.pushed_filters.insert(key.clone());
+                }
+            }
+        }
+        let domain = if self.pushed_filters.contains(&key) {
+            key.1[0]
+        } else {
+            output_domain(&mut self.domains, &key)
+        };
         self.estimates
             .entry(key)
             .and_modify(|v| *v = None)
@@ -117,9 +182,22 @@ impl CardinalityProfile {
         domain
     }
 
-    pub fn format(mut self, profile: &ExecutionProfile) -> String {
-        let mut records = vec![];
-        let mut counts = HashMap::<Key, usize>::new();
+    pub fn format(self, profile: &ExecutionProfile) -> String {
+        self.format_tree(profile, true)
+    }
+
+    pub fn format_tree(self, profile: &ExecutionProfile, verbose: bool) -> String {
+        self.format_with_search(profile, verbose, |_, _| {})
+    }
+
+    pub fn format_with_search(
+        mut self,
+        profile: &ExecutionProfile,
+        verbose: bool,
+        write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
+    ) -> String {
+        let mut records = Vec::new();
+        let mut counts = HashMap::new();
         if let Some(root) = &profile.root {
             observed(
                 root,
@@ -128,63 +206,45 @@ impl CardinalityProfile {
                 &profile.exchange_profiles,
                 &mut HashMap::new(),
                 &mut self.domains,
+                &self.pushed_filters,
             );
         }
-        let mut out = String::from("Cardinality estimates (optimizer rows vs observed rows)\n");
         let mut maximum: Option<f64> = None;
         let mut matched = 0;
         let mut zero_actual = 0;
-        let mut bound_violations = 0;
+        let mut violations = 0;
+        let mut by_node = HashMap::new();
         for (key, node) in &records {
-            let actual = node.metrics.rows_out;
-            zero_actual += usize::from(actual == 0);
-            let estimated = self
+            let root = profile
+                .root
+                .as_ref()
+                .is_some_and(|r| std::ptr::eq(r, *node));
+            let unique = counts.get(key) == Some(&1);
+            let logical = self
                 .estimates
                 .get(key)
                 .copied()
                 .flatten()
-                .filter(|_| counts.get(key) == Some(&1));
-            // The executed root emits the query result even when physical planning
-            // fuses or splits its logical operators.
-            let estimated = if profile
-                .root
-                .as_ref()
-                .is_some_and(|root| std::ptr::eq(root, *node))
-            {
-                self.result_rows
-            } else {
-                estimated
-            };
-            if let Some(estimate) = estimated {
-                write!(out, "operator={} ", node.operator).unwrap();
-                if let Some(rows) = estimate.point() {
-                    let error = q_error(rows, actual as f64);
-                    matched += 1;
-                    maximum = Some(maximum.map_or(error, |m| m.max(error)));
-                    write!(
-                        out,
-                        "estimated={rows} actual={actual} q_error={error} source={}",
-                        estimate.source()
-                    )
-                    .unwrap();
-                } else {
-                    write!(out, "actual={actual}").unwrap();
-                }
-                if let Some((limit, source)) = estimate.certificate() {
-                    let within = u128::from(actual) <= limit as u128;
-                    bound_violations += usize::from(!within);
-                    write!(
-                        out,
-                        " bound={limit} within_bound={within} bound_source={source}"
-                    )
-                    .unwrap();
-                }
-                out.push('\n');
-            } else {
-                writeln!(out,"operator={} estimated=unknown actual={actual} q_error=unknown source=unmatched",node.operator).unwrap();
+                .filter(|_| unique);
+            let estimate = if root { self.result_rows } else { logical };
+            let actual = node.metrics.rows_out;
+            zero_actual += usize::from(actual == 0);
+            if let Some(point) = estimate.and_then(Estimate::point) {
+                let error = q_error(point, actual as f64);
+                matched += 1;
+                maximum = Some(maximum.map_or(error, |m| m.max(error)));
             }
+            if let Some((upper, _)) = estimate.and_then(Estimate::certificate) {
+                violations += usize::from(u128::from(actual) > upper as u128);
+            }
+            let detail = logical
+                .and_then(|_| self.details.get(key))
+                .map(String::as_str);
+            by_node.insert(std::ptr::from_ref(*node), (estimate, detail));
         }
-        writeln!(out, "bound_violations={bound_violations}").unwrap();
+        let mut scans = HashMap::new();
+        let mut out = super::analysis_tree::render(profile, &by_node, verbose, &mut scans);
+        writeln!(out, "bound_violations={violations}").unwrap();
         writeln!(
             out,
             "max_q_error={} matched={matched} operators={} zero_actual={zero_actual}",
@@ -192,6 +252,9 @@ impl CardinalityProfile {
             records.len()
         )
         .unwrap();
+        if verbose {
+            write_search(&mut out, &scans);
+        }
         out
     }
 }
@@ -204,19 +267,28 @@ fn observed<'a>(
     stages: &'a HashMap<u64, ExecutionProfileNode>,
     visited: &mut HashMap<u64, usize>,
     domains: &mut HashMap<Key, usize>,
+    pushed_filters: &HashSet<Key>,
 ) -> usize {
     use ProfileOperatorKind as K;
     let mut children: Vec<_> = node
         .children
         .iter()
-        .map(|c| observed(c, records, counts, stages, visited, domains))
+        .map(|c| observed(c, records, counts, stages, visited, domains, pushed_filters))
         .collect();
     if let K::ExchangeSource { exchange_id } = node.kind {
         if let Some(&id) = visited.get(&exchange_id) {
             children.push(id);
         } else if let Some(stage) = stages.get(&exchange_id) {
             visited.insert(exchange_id, 0);
-            let id = observed(stage, records, counts, stages, visited, domains);
+            let id = observed(
+                stage,
+                records,
+                counts,
+                stages,
+                visited,
+                domains,
+                pushed_filters,
+            );
             visited.insert(exchange_id, id);
             children.push(id);
         }
@@ -233,13 +305,17 @@ fn observed<'a>(
         children.sort_unstable();
     }
     let key = (kind, children);
-    let domain = output_domain(domains, &key);
+    let domain = if pushed_filters.contains(&key) {
+        key.1[0]
+    } else {
+        output_domain(domains, &key)
+    };
     *counts.entry(key.clone()).or_default() += 1;
     records.push((key, node));
     domain
 }
 
-fn q_error(estimate: f64, actual: f64) -> f64 {
+pub(super) fn q_error(estimate: f64, actual: f64) -> f64 {
     let (estimate, actual) = (estimate.max(1.), actual.max(1.));
     estimate.max(actual) / estimate.min(actual)
 }
@@ -274,7 +350,7 @@ mod tests {
             limit: 25.,
             source: Provenance::GroupDomain,
         });
-        assert!(bound.contains("actual=5 bound=25 within_bound=true"));
+        assert!(bound.contains("actual=5") && bound.contains("bound=25 within_bound=true"));
         assert!(bound.contains("max_q_error=unknown matched=0"));
         let capped = render(Estimate::Capped {
             point: 2.,
@@ -320,6 +396,48 @@ mod tests {
             join,
             output_domain(&mut domains, &(K::HashJoin, vec![grouped, dimension]))
         );
+    }
+
+    #[test]
+    fn only_complete_pushdowns_to_an_unambiguous_scan_share_its_domain() {
+        struct Stats;
+        impl StatisticsProvider for Stats {
+            fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+                None
+            }
+        }
+        use goose_ir::col;
+        use goose_ir::is_not_null;
+        use goose_ir::is_null;
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::Schema;
+        use goose_ir::TableScanSpec;
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let mut scan = TableScanSpec::new("t", schema.clone());
+        let pushed = is_not_null(col("k"));
+        scan.filters.push(pushed.clone());
+        let filter = |predicate| LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::TableScan(scan.clone())),
+            predicate,
+        };
+        let full = filter(pushed.clone());
+        assert_eq!(
+            CardinalityProfile::new(&full, &Stats).pushed_filters.len(),
+            1
+        );
+        let partial = filter(pushed.and(is_null(col("k"))));
+        assert!(CardinalityProfile::new(&partial, &Stats)
+            .pushed_filters
+            .is_empty());
+        let repeated = LogicalPlan::Union {
+            inputs: vec![full, partial],
+            schema,
+            all: true,
+        };
+        assert!(CardinalityProfile::new(&repeated, &Stats)
+            .pushed_filters
+            .is_empty());
     }
 
     #[test]

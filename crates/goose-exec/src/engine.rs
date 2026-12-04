@@ -22,6 +22,7 @@ mod grouping;
 mod not_in;
 mod pipeline;
 mod pull;
+mod result_worker;
 pub(crate) use pull::execute_to_output;
 pub use pull::RootOutput;
 mod semi;

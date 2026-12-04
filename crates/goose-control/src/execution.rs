@@ -800,7 +800,7 @@ impl ControlPlane {
                     .routed(query_id, routing_mode, count, Some(est_bytes))?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
-            let opt_res = guard
+            let mut opt_res = guard
                 .optimizer()
                 .finalize_for_topology(
                     opt_res,
@@ -809,6 +809,7 @@ impl ControlPlane {
                     Some(guard),
                 )
                 .map_err(ControlError::from)?;
+            let final_search = opt_res.take_join_search();
             // TEMP planning removes the memory sink. Its original optimized tree
             // remains observable unless distributed routing replaces the plan.
             let temp_opt_tree = (logical_tree.is_some()
@@ -920,16 +921,12 @@ impl ControlPlane {
                 logical_tree,
                 opt_plan,
                 cardinality,
-                if let Some(trace) = admission_trace.filter(|trace| !trace.borrow().text.is_empty())
-                {
-                    format!(
-                        "Admission join search\n{}Final join search\n{}",
-                        trace.into_inner().text,
-                        opt_res.join_trace
-                    )
-                } else {
-                    opt_res.join_trace
-                },
+                (
+                    admission_trace
+                        .map(std::cell::RefCell::into_inner)
+                        .filter(|t| !t.text.is_empty()),
+                    final_search,
+                ),
                 temp_opt_tree,
                 rbo_trace,
                 phys_plan,
@@ -959,6 +956,15 @@ impl ControlPlane {
             (logical, optimized, physical)
         };
 
+        let write_search =
+            |out: &mut String, scans: &std::collections::HashMap<String, Option<usize>>| {
+                if let Some(admission) = &join_trace.0 {
+                    out.push_str("Admission join search\n");
+                    admission.append_to(out, scans);
+                    out.push_str("Final join search\n");
+                }
+                join_trace.1.append_to(out, scans);
+            };
         // Handle EXPLAIN / EXPLAIN VERBOSE without executing
         if let Some((verbose, analyze)) = explain_mode {
             if !analyze {
@@ -967,7 +973,9 @@ impl ControlPlane {
                     "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n"
                 );
                 if verbose {
-                    explain_text.push_str(&goose_io::redact_uri_in_text(&join_trace));
+                    let mut search = String::new();
+                    write_search(&mut search, &Default::default());
+                    explain_text.push_str(&goose_io::redact_uri_in_text(&search));
                     explain_text.push_str("\n== RBO Rule Trace ==\n");
                     for t in &rbo_trace {
                         if t.changed {
@@ -1116,12 +1124,20 @@ impl ControlPlane {
             sink_summary,
             ..QueryExecutionResponse::empty(query_id, routing_mode, wall_ms)
         };
-        if explain_mode.is_some_and(|(_, analyze)| analyze) {
-            response.explain_text = Some(format!(
-                "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({routing_mode:?}) ==\n{}\n== Execution Profile ==\n{}",
-                response.logical_plan, response.optimized_plan, response.physical_plan,
-                goose_io::redact_uri_in_text(&format!("{}{}{}",profile.format_tree(),cardinality.map(|c|c.format(&profile)).unwrap_or_default(),join_trace))
+        if let Some((verbose, true)) = explain_mode {
+            let mut text = String::new();
+            if verbose {
+                text = format!(
+                    "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({routing_mode:?}) ==\n{}\n",
+                    response.logical_plan, response.optimized_plan, response.physical_plan,
+                );
+            }
+            text.push_str(&cardinality.map_or_else(
+                || profile.format_tree(),
+                |c| c.format_with_search(&profile, verbose, write_search),
             ));
+
+            response.explain_text = Some(goose_io::redact_uri_in_text(&text));
         } else {
             (
                 response.columns,

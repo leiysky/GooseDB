@@ -343,6 +343,11 @@ impl ExecutionProfile {
         if let Some(root) = &self.root {
             Self::format_node(root, 0, &mut out);
         }
+        self.format_sink(&mut out);
+        out
+    }
+
+    fn format_sink(&self, out: &mut String) {
         if let Some(ref sink) = self.sink_summary {
             out.push_str(&format!(
                 "Sink Commit Summary [format={:?}, mode={:?}, rows={}, files={}, bytes={}, target={}",
@@ -364,7 +369,6 @@ impl ExecutionProfile {
                 out.push_str(detail);
             }
         }
-        out
     }
 
     fn format_node(node: &ExecutionProfileNode, indent: usize, out: &mut String) {
@@ -442,5 +446,6 @@ impl ExecutionProfile {
     }
 }
 
+mod analysis_tree;
 mod cardinality;
 pub use cardinality::CardinalityProfile;

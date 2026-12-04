@@ -609,7 +609,10 @@ fn distributed_self_join_distinct_partitions_and_broadcast_exact_rf_elision() {
         .unwrap();
     let tree = explain_analyze.explain_text.as_deref().unwrap_or("");
     assert!(
-        tree.contains("ShuffleExchangeExec: Broadcast"),
+        explain_analyze
+            .physical_plan
+            .contains("ShuffleExchangeExec: Broadcast")
+            && tree.contains("ExchangeSourceExec"),
         "Expected Broadcast exchange in distributed semi-join:\n{tree}"
     );
     assert!(
