@@ -20,12 +20,14 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use goose_exec::metrics::CardinalitySummary;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_optimizer::OptimizationResult;
+use goose_optimizer::PricedSubset;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 
@@ -199,6 +201,33 @@ impl Iterator for RecordBatchStream {
 }
 
 impl SessionContext {
+    /// Capture local subset prices and, optionally, measure that same optimized SELECT.
+    #[doc(hidden)]
+    pub fn assess_join_estimates(
+        &self,
+        sql: &str,
+        analyze: bool,
+    ) -> exn::Result<(Vec<PricedSubset>, Option<CardinalitySummary>), DataFrameError> {
+        let _context = self.enter_context();
+        let plan = self.query_logical_plan(sql)?;
+        if matches!(plan, LogicalPlan::Sink { .. }) {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Join assessment requires a read-only query"
+            ));
+        }
+        let query = PlannedQuery { ctx: self, plan };
+        let result = query.optimization_trace()?;
+        let summary = if analyze {
+            let (physical, catalog) = self.plan_optimized(&result.plan, false)?;
+            let estimates = goose_exec::CardinalityProfile::new(&result.plan, self);
+            let (_, profile) = self.execute_physical_with_catalog(&physical, catalog)?;
+            Some(estimates.summary(&profile))
+        } else {
+            None
+        };
+        Ok((result.join_subsets, summary))
+    }
+
     pub(crate) fn plan_optimized(
         &self,
         opt: &LogicalPlan,

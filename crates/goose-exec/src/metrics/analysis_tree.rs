@@ -24,7 +24,8 @@ use super::ExecutionProfile;
 use super::ExecutionProfileNode;
 use super::ProfileOperatorKind;
 
-type Estimates<'a> = HashMap<*const ExecutionProfileNode, (Option<Estimate<f64>>, Option<&'a str>)>;
+pub(super) type Estimates<'a> =
+    HashMap<*const ExecutionProfileNode, (Option<Estimate<f64>>, Option<&'a str>)>;
 
 fn count(n: u64) -> String {
     let digits = n.to_string();

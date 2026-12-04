@@ -27,6 +27,7 @@ use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 pub use rules::join_reorder::JoinTrace;
+pub use rules::join_reorder::PricedSubset;
 
 use crate::rules::ConstantFolding;
 use crate::rules::FilterMerge;
@@ -87,6 +88,7 @@ pub struct OptimizationResult {
     pub plan: LogicalPlan,
     pub trace: Vec<RuleTraceEntry>,
     pub join_trace: String,
+    pub join_subsets: Vec<PricedSubset>,
     join_scan_components: Vec<Vec<Option<String>>>,
 }
 
@@ -95,6 +97,7 @@ impl OptimizationResult {
         JoinTrace {
             text: std::mem::take(&mut self.join_trace),
             scan_components: std::mem::take(&mut self.join_scan_components),
+            subsets: std::mem::take(&mut self.join_subsets),
         }
     }
 
@@ -216,6 +219,7 @@ impl Optimizer {
             plan,
             trace,
             join_trace: join_trace.text,
+            join_subsets: join_trace.subsets,
             join_scan_components: join_trace.scan_components,
         })
     }
@@ -279,6 +283,7 @@ impl Optimizer {
             plan,
             trace: trace.unwrap_or_default(),
             join_trace: join_trace.text,
+            join_subsets: join_trace.subsets,
             join_scan_components: join_trace.scan_components,
         })
     }
@@ -573,6 +578,14 @@ mod tests {
             .optimize_with_trace_and_stats(root, Some(&stats))
             .unwrap();
         assert_eq!(res.join_trace, include_str!("tests/star_join.trace"));
+        assert!(res
+            .join_subsets
+            .iter()
+            .any(|s| s.cost_rows.is_none() && s.point.is_none()));
+        assert!(res
+            .join_subsets
+            .iter()
+            .any(|s| s.point.is_some() && s.mask.is_power_of_two()));
         assert!(
             res.trace.iter().any(|step| {
                 step.rule_name == "FinalProjectionPruning"

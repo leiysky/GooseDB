@@ -449,3 +449,4 @@ impl ExecutionProfile {
 mod analysis_tree;
 mod cardinality;
 pub use cardinality::CardinalityProfile;
+pub use cardinality::CardinalitySummary;

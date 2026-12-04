@@ -25,6 +25,18 @@ use super::*;
 use crate::sql_fixture::SqlFixture;
 
 #[test]
+fn join_assessment_only_measures_when_requested() {
+    let ctx = SessionContext::new();
+    let sql = "SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i";
+    assert!(ctx.assess_join_estimates(sql, false).unwrap().1.is_none());
+    let (_, measured) = ctx.assess_join_estimates(sql, true).unwrap();
+    let measured = measured.unwrap();
+    assert_eq!(measured.max_q_error, Some(1.));
+    assert_eq!(measured.bound_violations, 0);
+    assert!(measured.matched > 0 && measured.matched <= measured.operators);
+}
+
+#[test]
 fn explain_analyze_reports_matched_cardinality_and_maximum() {
     let mut ctx = SessionContext::new();
     let SqlOutput::Explain(text) = ctx

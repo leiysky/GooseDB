@@ -62,6 +62,31 @@ cargo x bench --query-suite suite.json --save-baseline before.json
 cargo x bench --query-suite suite.json --compare-baseline before.json
 ```
 
+### Compare join estimates across storage formats
+
+Build the probe and pass a read-only query to the comparison script.
+
+```sh
+cargo build -p goose-bench --example join-estimates
+python3 scripts/compare-join-estimates.py tables.json query.sql \
+  --probe target/debug/examples/join-estimates --output results --expect expected.json
+```
+
+Each entry in `tables.json` names one table and supplies its local `data` Parquet
+path, Iceberg `metadata` path and numeric `snapshot` ID. Store the same rows in
+both formats. The directory mount reads `<name>.parquet` for each table.
+Use distinct output column lists for the leaves of each join component so the
+script can verify which input each bit identifies across all three bindings.
+
+The report records each enumerated subset's price, point estimate, upper bound
+and source. The optional expectations file supplies `subset_count` and
+`observations`. Each observation has a `mode` (mounted, parquet or iceberg),
+`component`, `mask`, and `actual` row count. Set `max_q_error` for a point
+estimate or `max_cost_ratio` for a risk-adjusted price. A certified upper bound
+is checked whenever present. To execute a binding as well, supply
+`"profile_limits": {"iceberg": {"max_q_error": 10, "min_match_fraction": 0.5}}`.
+The executed plan must also have zero observed bound violations.
+
 ### Cold reference comparison
 
 An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.

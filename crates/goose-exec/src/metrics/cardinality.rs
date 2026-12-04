@@ -54,6 +54,16 @@ fn output_domain(domains: &mut HashMap<Key, usize>, key: &Key) -> usize {
     *domains.entry(key.clone()).or_insert(next)
 }
 
+/// Point errors and certificate violations require different evidence.
+#[derive(Default, Debug)]
+pub struct CardinalitySummary {
+    pub max_q_error: Option<f64>,
+    pub matched: usize,
+    pub operators: usize,
+    pub zero_actual: usize,
+    pub bound_violations: usize,
+}
+
 impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
@@ -196,6 +206,34 @@ impl CardinalityProfile {
         verbose: bool,
         write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
     ) -> String {
+        let (summary, by_node) = self.assess(profile);
+        let mut scans = HashMap::new();
+        let mut out = super::analysis_tree::render(profile, &by_node, verbose, &mut scans);
+        writeln!(out, "bound_violations={}", summary.bound_violations).unwrap();
+        writeln!(
+            out,
+            "max_q_error={} matched={} operators={} zero_actual={}",
+            summary
+                .max_q_error
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+            summary.matched,
+            summary.operators,
+            summary.zero_actual
+        )
+        .unwrap();
+        if verbose {
+            write_search(&mut out, &scans);
+        }
+        out
+    }
+    pub fn summary(mut self, profile: &ExecutionProfile) -> CardinalitySummary {
+        self.assess(profile).0
+    }
+
+    fn assess(
+        &mut self,
+        profile: &ExecutionProfile,
+    ) -> (CardinalitySummary, super::analysis_tree::Estimates<'_>) {
         let mut records = Vec::new();
         let mut counts = HashMap::new();
         if let Some(root) = &profile.root {
@@ -242,20 +280,16 @@ impl CardinalityProfile {
                 .map(String::as_str);
             by_node.insert(std::ptr::from_ref(*node), (estimate, detail));
         }
-        let mut scans = HashMap::new();
-        let mut out = super::analysis_tree::render(profile, &by_node, verbose, &mut scans);
-        writeln!(out, "bound_violations={violations}").unwrap();
-        writeln!(
-            out,
-            "max_q_error={} matched={matched} operators={} zero_actual={zero_actual}",
-            maximum.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
-            records.len()
+        (
+            CardinalitySummary {
+                max_q_error: maximum,
+                matched,
+                operators: records.len(),
+                zero_actual,
+                bound_violations: violations,
+            },
+            by_node,
         )
-        .unwrap();
-        if verbose {
-            write_search(&mut out, &scans);
-        }
-        out
     }
 }
 

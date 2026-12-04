@@ -322,10 +322,24 @@ fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<
         .then_some(*owner)
 }
 
+/// The price used for one enumerated subset, with independently supported row evidence.
+#[derive(Debug, Clone)]
+pub struct PricedSubset {
+    /// Output column names of a single leaf, in projection order.
+    pub leaf_columns: Option<Vec<String>>,
+    pub component: usize,
+    pub mask: usize,
+    pub cost_rows: Option<f64>,
+    pub point: Option<f64>,
+    pub upper: Option<f64>,
+    pub source: String,
+}
+
 /// Captures one search without inspecting its rendered output.
 #[derive(Debug, Clone, Default)]
 pub struct JoinTrace {
     pub text: String,
+    pub subsets: Vec<PricedSubset>,
     /// Physical scan identities by component and leaf. Aliases are display names only.
     pub(crate) scan_components: Vec<Vec<Option<String>>>,
 }
@@ -646,46 +660,60 @@ fn reorder_component(
             } else {
                 equivalent::common_rows(&graphs, select)
             };
-            report(&|out| {
-                for (mask, (&estimate, &origin)) in rows
-                    .iter()
-                    .zip(picked.as_ref().unwrap())
-                    .enumerate()
-                    .skip(1)
-                {
-                    if mask.is_power_of_two() {
-                        let i = mask.trailing_zeros() as usize;
-                        writeln!(
-                            out,
-                            "subset mask={mask} rows={estimate} source={}",
-                            sources[i].output
+            if let (Some(trace), Some(picked)) = (cx.trace, picked) {
+                let mut trace = trace.borrow_mut();
+                let component = trace.scan_components.len() - 1;
+                for (mask, (&price, origin)) in rows.iter().zip(picked).enumerate().skip(1) {
+                    let (cost_rows, point, upper, source) = if mask.is_power_of_two() {
+                        let evidence = sources[mask.trailing_zeros() as usize].output;
+                        (
+                            Some(price),
+                            evidence.point(),
+                            evidence.certificate().map(|c| c.0),
+                            evidence.to_string(),
                         )
-                        .unwrap();
                     } else {
-                        if matches!(origin, SubsetSource::Disconnected) {
-                            writeln!(out, "subset mask={mask} rows=n/a source={}", origin.label())
-                                .unwrap();
-                        } else {
-                            let rounded = estimate.round();
-                            // Remove floating point noise from products of selectivities near an
-                            // integer.
-                            let display = if (estimate - rounded).abs()
-                                <= f64::EPSILON * estimate.abs() * 2.0
+                        let cost = (!matches!(origin, SubsetSource::Disconnected)).then_some(price);
+                        let point = cost.filter(|_| !matches!(origin, SubsetSource::Uncertain));
+                        (cost, point, None, origin.label().to_owned())
+                    };
+                    let display = cost_rows.map_or_else(
+                        || "n/a".to_owned(),
+                        |n| {
+                            let rounded = n.round();
+                            if !mask.is_power_of_two()
+                                && (n - rounded).abs() <= f64::EPSILON * n.abs() * 2.0
                             {
-                                rounded
+                                rounded.to_string()
                             } else {
-                                estimate
-                            };
-                            writeln!(
-                                out,
-                                "subset mask={mask} rows={display} source={}",
-                                origin.label()
-                            )
-                            .unwrap();
-                        }
-                    }
+                                n.to_string()
+                            }
+                        },
+                    );
+                    writeln!(
+                        trace.text,
+                        "subset mask={mask} rows={display} source={source}"
+                    )
+                    .unwrap();
+                    let leaf_columns = mask.is_power_of_two().then(|| {
+                        leaves[mask.trailing_zeros() as usize]
+                            .schema()
+                            .fields
+                            .iter()
+                            .map(|field| field.name.clone())
+                            .collect()
+                    });
+                    trace.subsets.push(PricedSubset {
+                        leaf_columns,
+                        component,
+                        mask,
+                        cost_rows,
+                        point,
+                        upper,
+                        source,
+                    });
                 }
-            });
+            }
             let layouts = (cx.pool.workers > 1 && (3..=7).contains(&leaves.len()))
                 .then(|| {
                     graphs
