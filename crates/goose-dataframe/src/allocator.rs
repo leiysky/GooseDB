@@ -37,7 +37,36 @@ static MALLOC_CONF: &u8 = &OPTIONS[0];
 
 #[cfg(test)]
 mod tests {
+    use tikv_jemalloc_ctl::opt;
     use tikv_jemalloc_ctl::thread;
+    use tikv_jemalloc_ctl::Access;
+    use tikv_jemalloc_ctl::AsName;
+
+    #[test]
+    fn runtime_options_match_platform_policy() {
+        assert!(opt::background_thread::read().unwrap());
+        let dirty_ms: isize = b"opt.dirty_decay_ms\0".name().read().unwrap();
+        let muzzy_ms: isize = b"opt.muzzy_decay_ms\0".name().read().unwrap();
+        assert_eq!(
+            dirty_ms,
+            if cfg!(target_arch = "aarch64") {
+                1000
+            } else {
+                5000
+            }
+        );
+        assert_eq!(muzzy_ms, 0);
+
+        // jemalloc sizes its arena set from the CPU affinity mask at startup.
+        // A cgroup CPU-time quota can independently limit parallelism.
+        let cpus = rustix::thread::sched_getaffinity(None).unwrap();
+        assert_eq!(opt::narenas::read().unwrap(), cpus.count());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let page_bytes: usize = b"arenas.page\0".name().read().unwrap();
+            assert_eq!(page_bytes, 64 * 1024);
+        }
+    }
 
     #[test]
     fn rust_buffers_use_the_linked_allocator() {

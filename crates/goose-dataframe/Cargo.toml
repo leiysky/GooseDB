@@ -48,6 +48,7 @@ tikv-jemallocator = { version = "0.7", features = [
 ] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
 tikv-jemalloc-ctl = "0.7"
 
 [dev-dependencies]

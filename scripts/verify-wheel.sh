@@ -35,6 +35,30 @@ package = Path(pygoose.__file__).resolve().parent
 assert package.is_relative_to(Path(sys.prefix).resolve()), package
 assert _ffi._library_path().parent == package / "_lib", _ffi._library_path()
 print(pygoose.version())
+
+if sys.platform == "linux":
+    import os
+    import signal
+
+    def check_query():
+        with pygoose.connect() as db:
+            assert db.sql("SELECT 42").fetchall() == [(42,)]
+
+    check_query()
+    # Bound a failure inside the at-fork handlers as well.
+    signal.alarm(10)
+    pid = os.fork()
+    if pid == 0:
+        # A blocked native thread must terminate the test even with the GIL held.
+        signal.alarm(3)
+        try:
+            check_query()
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    signal.alarm(0)
+    assert os.waitstatus_to_exitcode(status) == 0, f"post-fork query failed: {status}"
 PYTHON
 uv pip install --quiet --python venv/bin/python pyarrow polars
 GOOSE_TEST_INSTALLED=1 venv/bin/python -m unittest discover -s "$repo/python/tests"

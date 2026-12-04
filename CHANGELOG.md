@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Use jemalloc for Rust allocations on glibc Linux x86-64 and arm64. In three eight-thread SF10 Iceberg runs on x86-64, median idle RSS 30 seconds after Q18 fell from 591 MiB to 119 MiB.
+- Use jemalloc for Rust allocations on glibc Linux x86-64 and arm64. In three eight-thread SF10 Iceberg runs on x86-64, median idle RSS 30 seconds after Q18 fell from 591 MiB to 119 MiB. Other glibc architectures use glibc’s own arena and trimming defaults.
 
 - Rename the Python distribution and import to `pygoose` (`goose` is taken on PyPI); the CLI, the C ABI and the crate names stay `goose`. `python/pyproject.toml` is at `0.0.0` until the first real release.
 - Build Linux release artifacts in `manylinux_2_28` instead of the runner image, so shipped binaries and wheels require glibc 2.28 rather than 2.39 and install on Debian 12 and Ubuntu 22.04.

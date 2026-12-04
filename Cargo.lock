@@ -1352,6 +1352,7 @@ dependencies = [
  "goose-sql",
  "goose-vector",
  "insta",
+ "rustix",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
 ]
