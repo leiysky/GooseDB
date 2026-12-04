@@ -86,7 +86,7 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
 - Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd`.
 - `goose-io`: Exclusively owns `arrow-ipc`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd` (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
-- `goose-dataframe`: Must not depend on `goose-control` or `goose-cli`.
+- `goose-dataframe` owns the Rust allocator shared by the CLI and embedded library. Linux glibc on x86-64 and arm64 uses prefixed jemalloc. macOS and other targets use the system allocator. This crate must not depend on `goose-control` or `goose-cli`.
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
 - `goose-cli`: Must not depend on `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
 

@@ -259,47 +259,20 @@ async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
 }
 
 async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: ControlPlane) {
-    let reclaim = cfg!(all(target_os = "linux", target_env = "gnu"))
-        && crate::platform::detect_cgroup_memory_limit_bytes().is_some();
-    let exit_after = idle_exit_secs.map(Duration::from_secs);
-    if exit_after.is_none() && !reclaim {
+    let Some(exit_after) = idle_exit_secs.map(Duration::from_secs) else {
         return std::future::pending().await;
-    }
-    let poll = if exit_after.is_some() {
-        Duration::from_millis(100)
-    } else {
-        Duration::from_secs(1)
     };
     let mut idle_since: Option<tokio::time::Instant> = None;
-    let mut reclaimed = true;
     loop {
-        tokio::time::sleep(poll).await;
-        let is_idle = control.cluster.active_queries() == 0 && control.jobs.active_job_count() == 0;
-        let elapsed = Duration::from_millis(control.cluster.idle_elapsed_ms());
-        if is_idle {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if control.cluster.active_queries() == 0 && control.jobs.active_job_count() == 0 {
             let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
-            if exit_after
-                .is_some_and(|threshold| since.elapsed() >= threshold && elapsed >= threshold)
-            {
+            let elapsed = Duration::from_millis(control.cluster.idle_elapsed_ms());
+            if since.elapsed() >= exit_after && elapsed >= exit_after {
                 return;
             }
         } else {
             idle_since = None;
-        }
-
-        if !is_idle || elapsed < Duration::from_secs(2) {
-            reclaimed = false;
-        } else if reclaim && !reclaimed {
-            // Once per burst, outside request threads. Only glibc free pages can
-            // be released; live buffers and mmap-backed cache data remain owned.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            let _ = tokio::task::spawn_blocking(|| {
-                // SAFETY: malloc_trim takes a size hint and operates on glibc's
-                // synchronized allocator state without borrowing any Rust allocation.
-                unsafe { libc::malloc_trim(0) }
-            })
-            .await;
-            reclaimed = true;
         }
     }
 }

@@ -16,6 +16,8 @@
 x = "run --package x --"
 
 [env]
+# One Linux arm64 binary supports 4, 16 and 64 KiB kernel pages.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
 
 # The Goose C library has its own export map. Keep rustc's generated map on other targets.

@@ -36,28 +36,7 @@ fn main() {
 
     let _ = logforth::starter_log::stderr().try_apply();
 
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if matches!(&cli.command, Command::Serve(_)) {
-        if let Some(limit) = platform::detect_cgroup_memory_limit_bytes() {
-            // Bound allocator fragmentation when several blocking threads run large
-            // jobs in succession. Preserve any arena count selected by the operator.
-            if limit <= 512 * 1024 * 1024
-                && config::non_empty_env("MALLOC_ARENA_MAX").is_none()
-                && !config::non_empty_env("GLIBC_TUNABLES").is_some_and(|tunables| {
-                    tunables
-                        .split(':')
-                        .any(|setting| setting.starts_with("glibc.malloc.arena_max="))
-                })
-            {
-                // SAFETY: mallopt accepts two integers. No runtime workers exist yet.
-                unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
-            }
-            // Let idle job threads release their allocator caches before trimming.
-            builder.thread_keep_alive(std::time::Duration::from_secs(1));
-        }
-    }
-    let rt = builder
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("Failed to create Tokio runtime");

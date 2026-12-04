@@ -98,6 +98,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "goose-sql",
             "goose-vector",
             "exn",
+            "tikv-jemallocator",
         ]),
         "goose-control" => Some(&[
             "asyncband",
