@@ -599,19 +599,37 @@ pub fn find_latest_metadata_location_in_store(
         Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let names = entries
+    let names: Vec<String> = entries
         .into_iter()
         .filter(|e| !e.is_dir)
-        .filter_map(|e| e.uri.rsplit('/').next().map(str::to_owned));
-    let hint = read(&format!("{prefix}version-hint.text"))?;
-    let hint = hint
+        .filter_map(|e| e.uri.rsplit('/').next().map(str::to_owned))
+        .collect();
+    // The hint decides between entries that share the highest version, and it is
+    // the only way to resolve names that carry no version. When a single entry
+    // has the highest version, reading the hint cannot change the outcome.
+    let versions: Vec<u64> = names
+        .iter()
+        .filter_map(|name| parse_metadata_filename_version(name))
+        .collect();
+    let highest = versions.iter().copied().max();
+    let highest_ties = versions.iter().filter(|v| Some(**v) == highest).count();
+    let hint_is_load_bearing = versions.is_empty() || highest_ties > 1;
+    // Highest version wins, so the hint can only matter when no entry carries a
+    // version in its name: reading it otherwise would be a round trip that
+    // cannot change the result.
+    let hinted = if hint_is_load_bearing {
+        read(&format!("{prefix}version-hint.text"))?
+    } else {
+        None
+    };
+    let hint = hinted
         .as_deref()
         .map(std::str::from_utf8)
         .transpose()
         .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg version hint: {e}")))?;
     let load = |uri: &str| parse(&crate::block_on_io(store.read_all(uri))?, uri);
     let selected = select_metadata_file(
-        names,
+        names.into_iter(),
         hint,
         |name| Ok(read(&format!("{prefix}{name}"))?.is_some()),
         |name| Ok(load(&format!("{prefix}{name}"))?.last_updated_ms),

@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Resolve an Iceberg table's current metadata in two object-store requests instead of five: the directory listing already names the newest metadata file, so `version-hint.text` is only read when the listing is ambiguous (no versioned name, or several entries share the highest version, where the hint is the tie-break), and discovery hands the metadata it parsed to the reader instead of letting it re-read the same object.
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 

@@ -464,7 +464,7 @@ impl IcebergTableSource {
             let metadata_location = if location.trim_end_matches('/').ends_with(".json") {
                 location.to_owned()
             } else {
-                let Some((_, meta_uri, _)) =
+                let Some((_, meta_uri, metadata)) =
                     crate::iceberg::metadata::find_latest_metadata_location_in_store(
                         &opendal, location,
                     )?
@@ -474,7 +474,17 @@ impl IcebergTableSource {
                         crate::redact_uri(location)
                     ))));
                 };
-                meta_uri
+                // Reuse the metadata that discovery just parsed instead of
+                // reading the same object a second time.
+                let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
+                return Self::open_loaded_metadata(
+                    name,
+                    &meta_uri,
+                    snapshot_id,
+                    store,
+                    credentials,
+                    metadata,
+                );
             };
             let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
             return Self::open_with_store(
