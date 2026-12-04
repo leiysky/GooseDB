@@ -29,7 +29,6 @@ from ._cursor import Cursor
 from ._ffi import GooseError
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
-from ._remote import Job, RemoteSession
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
 from ._workspace import read_workspace as _workspace
 
@@ -38,6 +37,16 @@ __all__ = ["GooseError", "Database", "Job", "QueryResult", "RemoteSession", "Sch
 
 def __dir__() -> list[str]:
     return sorted(__all__)
+
+
+def __getattr__(name: str):
+    # The remote client pulls in http.client, ssl and email; embedded sessions
+    # never need it, so it is imported on first use.
+    if name in ("Job", "RemoteSession"):
+        from . import _remote
+
+        return getattr(_remote, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _limit(name: str, value: int | None, bits: int) -> int:
@@ -401,6 +410,8 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
         if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
+        from ._remote import RemoteSession
+
         return RemoteSession(uri, workspace=workspace, token=token, tenant_id=tenant_id,
                              timeout=timeout, tls_ca_file=tls_ca_file, ssl_context=ssl_context)
     if any(v is not None for v in (token, tls_ca_file, ssl_context)):
@@ -414,3 +425,10 @@ def sql(sql, params=None) -> QueryResult:
     """Run SQL in a fresh in-memory database and return the last result."""
     with connect() as db:
         return db.sql(sql, params)
+
+
+# Load the bundled library at import time when there is one, so a wrong glibc or
+# a missing dependency fails here instead of at the first query. An install with
+# no native library (remote-only) still imports: it never loads one.
+if _ffi.find_library_path() is not None:
+    _ffi.library()

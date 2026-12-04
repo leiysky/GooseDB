@@ -102,7 +102,13 @@ class Progress(C.Structure):
     ]
 
 
-def _library_path() -> Path:
+def find_library_path() -> Path | None:
+    """Return the shared library to load, or None when this install has none.
+
+    A remote-only install (`GOOSE_NO_BUNDLE_LIB=1`) has no native library and
+    never needs one, so "not present" is not an error here; callers that do need
+    the library raise.
+    """
     override = os.environ.get("GOOSE_LIB_PATH")
     if override is not None:
         if not override:
@@ -126,10 +132,21 @@ def _library_path() -> Path:
     for path in candidates:
         if path.is_file():
             return path
-    raise GooseError(
-        f"Could not find {name}. Set GOOSE_LIB_PATH or run "
-        "cargo build --release --locked -p goose-dataframe in the Goose checkout."
-    )
+    return None
+
+
+def _library_path() -> Path:
+    path = find_library_path()
+    if path is None:
+        name = {
+            "darwin": "libgoose_dataframe.dylib",
+            "win32": "libgoose_dataframe.dll",
+        }.get(sys.platform, "libgoose_dataframe.so")
+        raise GooseError(
+            f"Could not find {name}. Set GOOSE_LIB_PATH or run "
+            "cargo build --release --locked -p goose-dataframe in the Goose checkout."
+        )
+    return path
 
 
 @lru_cache(maxsize=1)
@@ -138,7 +155,11 @@ def library() -> C.CDLL:
     try:
         lib = C.CDLL(str(path))
     except OSError as exc:
-        raise GooseError(f"Could not load Goose shared library {path}: {exc}") from exc
+        raise GooseError(
+            f"Could not load Goose shared library {path}: {exc}. "
+            "The wheel requires glibc 2.28 or newer on Linux; check the platform "
+            "against the wheel tag (manylinux_2_28) and that its dependencies are present."
+        ) from exc
 
     signatures = (
         ("goose_version", (), C.c_char_p),

@@ -1,0 +1,76 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""What importing the package must and must not do."""
+
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def run_python(code, **env):
+    environment = {k: v for k, v in os.environ.items() if k != "GOOSE_LIB_PATH"}
+    environment.update(env)
+    return subprocess.run([sys.executable, "-c", textwrap.dedent(code)],
+                          capture_output=True, text=True, env=environment)
+
+
+class ImportContractTest(unittest.TestCase):
+    def test_import_does_not_load_the_remote_client(self):
+        # The HTTP client, TLS and email are only needed for coordinator sessions.
+        result = run_python("""
+            import sys
+            sys.path.insert(0, %r)
+            import pygoose
+            loaded = [m for m in ("http.client", "ssl", "email.parser") if m in sys.modules]
+            print("loaded:" + ",".join(loaded))
+            print("names:" + ",".join(sorted(n for n in ("Job", "RemoteSession") if hasattr(pygoose, n))))
+        """ % str(SRC))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("loaded:", result.stdout)
+        self.assertEqual(result.stdout.strip().splitlines()[0], "loaded:")
+        self.assertIn("names:Job,RemoteSession", result.stdout)
+
+    def test_unloadable_library_fails_at_import_with_the_path(self):
+        missing = Path("/nonexistent/does-not-exist.so")
+        result = run_python("""
+            import sys
+            sys.path.insert(0, %r)
+            import pygoose
+            print("imported")
+        """ % str(SRC), GOOSE_LIB_PATH=str(missing))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does-not-exist.so", result.stderr)
+        self.assertNotIn("imported", result.stdout)
+
+    def test_import_without_any_library_is_allowed(self):
+        # A remote-only install ships no native library and never loads one.
+        result = run_python("""
+            import sys
+            sys.path.insert(0, %r)
+            import pygoose
+            print("imported")
+        """ % str(SRC))
+        # The source tree has no bundled library; GOOSE_LIB_PATH is unset here.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("imported", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
