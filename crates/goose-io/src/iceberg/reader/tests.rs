@@ -106,8 +106,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         );
     let denied = restricted
         .plan_morsels(None, &[], 1024)
-        .err()
-        .expect("manifest outside the allowed root");
+        .expect_err("manifest outside the allowed root");
     assert_eq!(denied.code, goose_ir::ErrorCode::AccessDenied);
     assert!(
         denied.to_string().contains("outside the configured roots"),
