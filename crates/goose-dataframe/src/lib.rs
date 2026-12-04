@@ -500,7 +500,13 @@ mod tests {
         let SqlOutput::Explain(exp_txt) = ctx.fixture_output(&exp_copy).unwrap() else {
             panic!("Expected Explain");
         };
-        assert!(exp_txt.contains("SinkExec:"));
+        assert!(
+            exp_txt.contains("Sink Commit Summary [format=Parquet"),
+            "{exp_txt}"
+        );
+        assert!(exp_txt.contains("rows=200, files=1"), "{exp_txt}");
+        assert!(exp_txt.contains("explain_copy.parquet"), "{exp_txt}");
+        assert!(dir.join("explain_copy.parquet").is_file());
         assert!(exp_txt.contains("Output rows: 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
