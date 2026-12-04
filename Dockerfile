@@ -19,14 +19,14 @@ FROM scratch AS cabi
 COPY --from=builder /out/libgoose_dataframe.so /out/libgoose_dataframe.a /lib/
 COPY --from=builder /src/crates/goose-dataframe/include/goose.h /include/goose.h
 
-FROM debian:bookworm-slim AS runtime
+# Shared runtime layer for both images: the CLI entry point is the same whether
+# the binary was compiled here or copied from a release archive.
+FROM debian:bookworm-slim AS base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home goose
-
-COPY --from=builder /out/goose /usr/local/bin/goose
 
 USER goose
 WORKDIR /home/goose
@@ -47,19 +47,11 @@ FROM scratch AS release-binaries
 ARG TARGETARCH
 COPY dist/${TARGETARCH}/goose /goose
 
-FROM debian:bookworm-slim AS release
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home goose
+FROM base AS release
 
 COPY --from=release-binaries /goose /usr/local/bin/goose
 
-USER goose
-WORKDIR /home/goose
+# The default target: compiled in this build.
+FROM base AS runtime
 
-EXPOSE 8080 9001
-
-ENTRYPOINT ["/usr/local/bin/goose"]
-CMD ["serve", "--http", "0.0.0.0:8080"]
+COPY --from=builder /out/goose /usr/local/bin/goose

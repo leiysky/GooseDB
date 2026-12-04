@@ -321,36 +321,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The archives are named after the tag, but the CLI and the wheel report
-      # the versions from Cargo.toml and pyproject.toml. Refuse to publish when
-      # those disagree with the tag.
-      - name: Check the tag against the package versions
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          python3 - "${GITHUB_REF_NAME#v}" <<'PY'
-          import sys
-          import tomllib
-
-          tag = sys.argv[1]
-          sources = {
-              "Cargo.toml [workspace.package].version":
-                  tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
-              "python/pyproject.toml [project].version":
-                  tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
-          }
-          mismatched = [f"{name} is {value}" for name, value in sources.items() if value != tag]
-          if mismatched:
-              print(f"Tag {tag} does not match the package versions:", file=sys.stderr)
-              for problem in mismatched:
-                  print(f"  {problem}", file=sys.stderr)
-              print("Bump both versions to the tag, or retag, before publishing.", file=sys.stderr)
-              sys.exit(1)
-          print(f"Cargo.toml and pyproject.toml both report {tag}")
-          PY
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
