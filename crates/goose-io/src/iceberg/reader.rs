@@ -67,7 +67,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
-use crate::object_store::load_parquet_metadata_from_store;
+use crate::object_store::load_parquet_metadata_from_store_with_len;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreChunkReader;
 use crate::parquet_reader::extract_rg_stats_with_metadata;
@@ -935,7 +935,7 @@ impl IcebergTableSource {
     ) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
         let resolved =
             resolve_iceberg_location(&self.table_dir, Some(&self.table_location), raw_file_path);
-        let footer = self.load_footer_cached(&resolved)?;
+        let footer = self.load_footer_cached(&resolved, None)?;
         Ok((footer.file_len, Arc::clone(&footer.metadata)))
     }
 
@@ -1032,6 +1032,7 @@ impl IcebergTableSource {
     fn load_footer_cached(
         &self,
         resolved_key: &str,
+        known_len: Option<u64>,
     ) -> exn::Result<Arc<CachedIcebergFooter>, IoError> {
         {
             let guard = self.footer_cache.read().unwrap_or_else(|e| e.into_inner());
@@ -1040,7 +1041,8 @@ impl IcebergTableSource {
             }
         }
         let footer = if let Some(ref store) = self.store {
-            let (file_len, metadata) = load_parquet_metadata_from_store(store, resolved_key)?;
+            let (file_len, metadata) =
+                load_parquet_metadata_from_store_with_len(store, resolved_key, known_len)?;
             Arc::new(CachedIcebergFooter {
                 indexes: PageIndexCache::default(),
                 file_len,
@@ -1684,7 +1686,10 @@ impl TableSource for IcebergTableSource {
 
             let delete_positions = pos_deletes.get(&file_key).cloned();
             let raw_eq_deletes = eq_deletes_map.get(&file_key);
-            let footer = self.load_footer_cached(&resolved_key)?;
+            // The manifest states the data file's length, so the footer range read
+            // needs no size probe. A zero means the writer did not record it.
+            let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
+            let footer = self.load_footer_cached(&resolved_key, known_len)?;
             let meta = footer.metadata.as_ref();
 
             let (target_schema, target_fields, bound_eq_deletes) =
