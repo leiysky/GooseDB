@@ -426,7 +426,10 @@ mod tests {
         frames
             .write(2, (1, 0, 0), Arc::new(vec![7; 65]), None, &cancelled)
             .unwrap();
-        assert!(inbox.push_wire(1, 1, 0, vec![1; 32], 100).is_err());
+        let error = inbox.push_wire(1, 1, 0, vec![1; 32], 100).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert!(error.message.contains("backing reservation refused"));
+        assert!(error.message.contains("currently reserved 65 bytes"));
         assert_eq!(pool.reserved_bytes(), 65);
         frames.clear(2);
         assert!(inbox.push_wire(1, 1, 0, vec![1; 32], 100).unwrap());

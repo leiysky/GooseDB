@@ -295,13 +295,11 @@ struct ExchangeQueue {
 }
 
 impl ExchangeQueue {
-    fn exceeds_credit_window(&self, cost: usize, ledger_bytes: usize, limit: usize) -> bool {
+    fn exceeds_credit_window(&self, cost: usize) -> bool {
         let hot_bytes = self.hot_bytes.load(Ordering::Acquire);
         self.streaming_open
             && hot_bytes > 0
-            && (hot_bytes >= self.credit_window_bytes
-                || hot_bytes.saturating_add(cost) > self.credit_window_bytes
-                || ledger_bytes.saturating_add(cost) > limit)
+            && hot_bytes.saturating_add(cost) > self.credit_window_bytes
     }
 
     fn candidate_buckets(&self, filter: Option<&[u16]>) -> Vec<u16> {
@@ -318,7 +316,7 @@ struct PipelineSeat {
 }
 
 struct Job {
-    mux_producers: HashMap<u64, BTreeSet<u16>>,
+    mux_producers: HashMap<u64, BTreeMap<u16, std::sync::Weak<credit::ReceiveWindow>>>,
     pipeline_tickets: HashMap<u64, PipelineSeat>,
     static_progress: goose_vector::ScanByteBudget,
     scan_charge: Option<goose_vector::RemoteScanCharge>,
@@ -347,6 +345,30 @@ impl Job {
     }
 }
 
+enum AdmissionRefusal {
+    InboxLimit {
+        attempted: usize,
+    },
+    Backing {
+        attempted: usize,
+        error: exn::Exn<ExecError>,
+    },
+}
+
+impl AdmissionRefusal {
+    fn into_error(self, limit: usize) -> DistributedError {
+        match self {
+            Self::InboxLimit { attempted } => DistributedError::memory_limit(format!(
+                "Worker shuffle inbox memory limit exceeded: {attempted} bytes, limit {limit}; pass --scratch-dir <DIR> to enable external disk spill"
+            )),
+            Self::Backing { attempted, error } => DistributedError::new(error.code, format!(
+                "Worker shuffle inbox backing reservation refused (inbox {attempted} bytes, limit {limit}): {}",
+                error.message
+            )),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Ledger {
     pool: Option<Arc<crate::memory_pool::MemoryPool>>,
@@ -356,17 +378,30 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn total_reserved(&self) -> usize {
-        self.pool
-            .as_ref()
-            .map_or(self.bytes, |pool| pool.reserved_bytes())
-    }
-
-    fn reserve(&mut self, donor: Option<&mut MemoryReservation>) -> bool {
-        self.reservation.as_mut().is_none_or(|r| match donor {
-            Some(donor) => r.try_adopt(donor, self.bytes).is_ok(),
-            None => r.try_resize(self.bytes).is_ok(),
-        })
+    /// Commit the payload and its physical reservation together or roll back both.
+    fn try_charge(
+        &mut self,
+        chunk: &HotChunk,
+        limit: usize,
+        donor: Option<&mut MemoryReservation>,
+    ) -> Result<usize, AdmissionRefusal> {
+        let added = self.charge_hot(chunk, true);
+        let attempted = self.bytes;
+        let failure = if attempted > limit {
+            AdmissionRefusal::InboxLimit { attempted }
+        } else {
+            let result = match (&mut self.reservation, donor) {
+                (Some(r), Some(donor)) => r.try_adopt(donor, attempted),
+                (Some(r), None) => r.try_resize(attempted),
+                (None, _) => Ok(()),
+            };
+            match result {
+                Ok(()) => return Ok(added),
+                Err(error) => AdmissionRefusal::Backing { attempted, error },
+            }
+        };
+        self.charge_hot(chunk, false);
+        Err(failure)
     }
 
     fn release(&mut self) {
@@ -454,6 +489,23 @@ impl InboxInner {
             ));
         }
         self.flag(job_id)
+    }
+
+    /// Grants awaiting delivery, ingress frames and queued live inputs can all be
+    /// released by another producer or consumer without clearing the job.
+    fn has_live_shuffle_memory(&self) -> bool {
+        self.jobs.values().any(|job| {
+            job.exchanges.iter().any(|(id, exchange)| {
+                exchange.streaming_open
+                    && (exchange.hot_bytes.load(Ordering::Acquire) != 0
+                        || job.mux_producers.get(id).is_some_and(|streams| {
+                            streams
+                                .values()
+                                .filter_map(std::sync::Weak::upgrade)
+                                .any(|window| window.has_funded_bytes())
+                        }))
+            })
+        })
     }
 
     fn soft_limit(limit: usize) -> usize {
@@ -897,6 +949,7 @@ impl WorkerInbox {
         let wire = matches!(chunk, HotChunk::WireBytes(_));
         let chunk = Arc::new(chunk);
         let mut inner = self.inner.lock();
+        let mut confirming_exhaustion = false;
         loop {
             if flag.load(Ordering::Acquire)
                 || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
@@ -915,91 +968,110 @@ impl WorkerInbox {
             }
             // HotCharge can return credit without holding the inbox lock.
             let observed = self.cv.drivers.generation();
-            let throttled = remote.is_none()
-                && runtime.is_none()
-                && ex.exceeds_credit_window(cost, ledger.lock().total_reserved(), limit);
+            let streaming = ex.streaming_open;
+            let throttled = remote.is_none() && runtime.is_none() && ex.exceeds_credit_window(cost);
             let queue = ex.buckets.entry(bucket_id).or_default();
-            if queue.writing || throttled {
-                if wire && remote.is_none() {
-                    return Ok(false);
-                }
-                drop(inner);
-                let ticket = crate::pool::DriverTicket::new(&self.cv.drivers, observed);
-                let resumed = crate::pool::credit::wait_for_credit(Some(ticket))?;
-                inner = self.inner.lock();
-                if !resumed {
-                    self.cv
-                        .wait_for(&mut inner, std::time::Duration::from_millis(2));
-                }
-                continue;
-            }
-            let mut accounts = ledger.lock();
-            let added = accounts.charge_hot(&chunk, true);
             let target = if runtime.is_some() {
                 InboxInner::soft_limit(limit)
             } else {
                 limit
             };
-            if accounts.bytes <= target
-                && accounts.reserve(remote.as_mut().and_then(|r| r.ingress.as_mut()))
-            {
-                if let Some(c) = remote.as_mut() {
-                    c.ingress.take();
-                }
-                ex.hot_bytes.fetch_add(added, Ordering::Relaxed);
-                queue.entries.push_back(Entry::Hot(Arc::new(HotCharge {
-                    chunk,
-                    ledger: ledger.clone(),
-                    credit: added,
-                    exchange_bytes: ex.hot_bytes.clone(),
-                    wake_credit: self.cv.clone(),
-                    _remote: if ex.streaming_open {
-                        remote.take()
-                    } else {
-                        None
-                    },
-                })));
-                self.cv.notify_all();
-                return Ok(true);
-            }
-            let attempted = accounts.bytes;
-            accounts.charge_hot(&chunk, false);
-            drop(accounts);
-            let Some(runtime) = runtime else {
-                return Err(DistributedError::memory_limit(format!(
-                    "Worker shuffle inbox memory limit exceeded: {attempted} bytes, limit {limit}; pass --scratch-dir <DIR> to enable external disk spill"
-                )));
-            };
-            let work = if let Some(work) = inner.evict(job_id, target) {
-                work
+            let refusal = if queue.writing || throttled {
+                None
             } else {
-                let job = inner.jobs.get_mut(&job_id).expect("job open");
-                let queue = job
-                    .exchanges
-                    .entry(exchange_id)
-                    .or_default()
-                    .buckets
-                    .entry(bucket_id)
-                    .or_default();
-                let slot = SpillSlot::default();
-                queue.writing = true;
-                queue.entries.push_back(Entry::Cold(slot.clone()));
-                SpillWork {
-                    exchange: exchange_id,
-                    bucket: bucket_id,
-                    chunk: chunk.clone(),
-                    slot,
-                    spool: queue.spool.clone(),
-                    evicted: None,
+                let admission = ledger.lock().try_charge(
+                    &chunk,
+                    target,
+                    remote.as_mut().and_then(|r| r.ingress.as_mut()),
+                );
+                match admission {
+                    Ok(added) => {
+                        if let Some(c) = remote.as_mut() {
+                            c.ingress.take();
+                        }
+                        ex.hot_bytes.fetch_add(added, Ordering::Relaxed);
+                        queue.entries.push_back(Entry::Hot(Arc::new(HotCharge {
+                            chunk,
+                            ledger: ledger.clone(),
+                            credit: added,
+                            exchange_bytes: ex.hot_bytes.clone(),
+                            wake_credit: self.cv.clone(),
+                            _remote: if streaming { remote.take() } else { None },
+                        })));
+                        self.cv.notify_all();
+                        return Ok(true);
+                    }
+                    Err(refusal) => Some(refusal),
                 }
             };
-            drop(inner);
-            let incoming = work.evicted.is_none();
-            self.write_spill(job_id, flag, runtime.as_ref(), work)?;
-            if incoming {
-                return Ok(true);
+            if let Some(refusal) = refusal {
+                if let Some(runtime) = runtime {
+                    let work = if let Some(work) = inner.evict(job_id, target) {
+                        work
+                    } else {
+                        let job = inner.jobs.get_mut(&job_id).expect("job open");
+                        let queue = job
+                            .exchanges
+                            .entry(exchange_id)
+                            .or_default()
+                            .buckets
+                            .entry(bucket_id)
+                            .or_default();
+                        let slot = SpillSlot::default();
+                        queue.writing = true;
+                        queue.entries.push_back(Entry::Cold(slot.clone()));
+                        SpillWork {
+                            exchange: exchange_id,
+                            bucket: bucket_id,
+                            chunk: chunk.clone(),
+                            slot,
+                            spool: queue.spool.clone(),
+                            evicted: None,
+                        }
+                    };
+                    drop(inner);
+                    let incoming = work.evicted.is_none();
+                    self.write_spill(job_id, flag, runtime.as_ref(), work)?;
+                    if incoming {
+                        return Ok(true);
+                    }
+                    inner = self.inner.lock();
+                    continue;
+                }
+                // Remote grants and local producers contend for the same backing pool.
+                // A live consumer can release a queued frame or a funded transfer.
+                let frame_limit = inner
+                    .ledger
+                    .lock()
+                    .pool
+                    .as_ref()
+                    .map_or(limit, |pool| limit.min(pool.limit_bytes()));
+                if remote.is_some() || !streaming || cost > frame_limit {
+                    return Err(refusal.into_error(limit));
+                }
+                if !inner.has_live_shuffle_memory() && observed == self.cv.drivers.generation() {
+                    // The last holder may have released its lease between the failed
+                    // reservation and this inspection. Retry the actual reservation
+                    // once with no holder observed before reporting a permanent limit.
+                    if confirming_exhaustion {
+                        return Err(refusal.into_error(limit));
+                    }
+                    confirming_exhaustion = true;
+                    continue;
+                }
             }
+            confirming_exhaustion = false;
+            if wire && remote.is_none() {
+                return Ok(false);
+            }
+            drop(inner);
+            let ticket = crate::pool::DriverTicket::new(&self.cv.drivers, observed);
+            let resumed = crate::pool::credit::wait_for_credit(Some(ticket))?;
             inner = self.inner.lock();
+            if !resumed {
+                self.cv
+                    .wait_for(&mut inner, std::time::Duration::from_millis(2));
+            }
         }
     }
 
