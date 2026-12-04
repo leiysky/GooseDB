@@ -1830,7 +1830,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data.as_ref(), b"cd");
-        assert_eq!(cache.bypasses.load(Ordering::Relaxed), 1);
+        // The bad entry must force a full-block refetch. A busy cache can
+        // independently bypass the best-effort write of that fresh block.
+        let origin = inner.metrics.snapshot();
+        assert_eq!(origin.get_requests, 1);
+        assert_eq!(origin.bytes_transferred, 6);
+        assert!(cache.bypasses.load(Ordering::Relaxed) >= 1);
         cache.close_warm().await.unwrap();
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
