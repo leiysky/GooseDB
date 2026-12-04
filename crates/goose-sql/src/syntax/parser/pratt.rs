@@ -137,40 +137,26 @@ impl Grammar<'_> {
                 data_type: self.accept(expression::ty)?,
             },
             Operator::Access => {
-                let mut access_chain = Vec::new();
-                loop {
-                    if self.eat("[") {
-                        access_chain
-                            .push(AccessExpr::Subscript(self.accept(expression::subscript)?));
-                    } else if self.eat(".") {
-                        access_chain.push(AccessExpr::Dot(
-                            ExprKind::Identifier(self.accept(ident)?).into(),
-                        ));
-                    } else {
-                        break;
-                    }
-                }
+                let subscript = expression::subscript;
+                let index = rule! {"[" ~ ^#subscript}.map(|(_, v)| AccessExpr::Subscript(v));
+                let dot = rule! {"." ~ ^#ident}
+                    .map(|(_, id)| AccessExpr::Dot(ExprKind::Identifier(id).into()));
+                let access_chain = self.accept(rule! {(#index | #dot)+})?;
                 ExprKind::CompoundFieldAccess {
                     root: left,
                     access_chain,
                 }
             }
             Operator::Is => {
-                let negated = self.eat("NOT");
-                if self.eat("NULL") {
-                    if negated {
-                        ExprKind::IsNotNull(left)
-                    } else {
-                        ExprKind::IsNull(left)
-                    }
-                } else {
-                    self.accept(rule! {"DISTINCT" ~ ^"FROM"})?;
-                    let right = Box::new(self.expr_until(binding, pivot_key)?);
-                    if negated {
-                        ExprKind::IsNotDistinctFrom(left, right)
-                    } else {
-                        ExprKind::IsDistinctFrom(left, right)
-                    }
+                let right = production(|p| p.expr_until(binding, pivot_key).map(Box::new));
+                let distinct = rule! {"DISTINCT" ~ ^"FROM" ~ ^#right}.map(|(_, _, e)| Some(e));
+                let null = rule! {"NULL"}.map(|_| None);
+                let (not, rhs) = self.accept(rule! {"NOT"? ~ ^(#null | #distinct)})?;
+                match (not.is_some(), rhs) {
+                    (false, None) => ExprKind::IsNull(left),
+                    (true, None) => ExprKind::IsNotNull(left),
+                    (false, Some(right)) => ExprKind::IsDistinctFrom(left, right),
+                    (true, Some(right)) => ExprKind::IsNotDistinctFrom(left, right),
                 }
             }
             Operator::Between(negated) => {

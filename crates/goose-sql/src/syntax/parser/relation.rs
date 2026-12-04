@@ -181,14 +181,16 @@ fn unpivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
     ))
 }
 fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
-    let (mut rest, (mut table, spec)) = rule! {#primary_relation ~ #table_sample?}.parse(i)?;
+    let (rest, mut table) = primary_relation(i)?;
+    let sample_start = rest;
+    let (mut rest, spec) = rule! {#table_sample?}.parse(rest)?;
     if let Some(spec) = spec {
         let (alias, sample) = match &mut table {
             TableFactor::Table { alias, sample, .. }
             | TableFactor::Derived { alias, sample, .. } => (alias, sample),
             _ => {
                 return Err(nom::Err::Failure(
-                    i.error("Expected a table or a subquery before TABLESAMPLE"),
+                    sample_start.error("Expected a table or a subquery before TABLESAMPLE"),
                 ))
             }
         };
@@ -202,11 +204,10 @@ fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
 }
 
 fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
-    let left = rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
+    let left = || rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
     let inner = rule! {"INNER"}.map(|_| false);
-    let pre = rule! {#left ~ "ASOF"}.map(|_| Some(true));
-    let left_join = rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
-    let post = rule! {"ASOF" ~ (#left_join | #inner)?}.map(|(_, side)| side);
+    let pre = rule! {#left() ~ "ASOF"}.map(|_| Some(true));
+    let post = rule! {"ASOF" ~ (#left() | #inner)?}.map(|(_, side)| side);
     let cond = rule! {"MATCH_CONDITION" ~ ^"(" ~ ^#expr ~ ^")"}.map(|(_, _, v, _)| v);
     let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| v);
     let (rest, (side, _, relation, cond, on)) =

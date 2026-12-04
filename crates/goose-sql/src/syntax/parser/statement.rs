@@ -42,11 +42,12 @@ fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
         }
         Ok((rest, options))
     }
-    let (rest, (_, options, _, body)) =
+    let (rest, (keyword, options, _, body)) =
         rule! {"EXPLAIN" ~ #flags ~ ^!"EXPLAIN" ~ ^#statement_body}.parse(i)?;
     Ok((
         rest,
         Statement::Explain {
+            keyword: keyword.span,
             options,
             statement: Box::new(body),
         },

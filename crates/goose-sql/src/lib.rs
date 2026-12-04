@@ -405,6 +405,8 @@ mod tests {
             ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
             ("DESCRIBE\n  ' '", "' '"),
             ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
+            ("  EXPLAIN CALL dbgen()", "EXPLAIN"),
+            ("\nEXPLAIN CREATE TABLE t (x INT)", "EXPLAIN"),
             ("CALL tpch(0)", "0"),
             ("CALL tpch()", "()"),
             ("CALL sample_query()", "()"),

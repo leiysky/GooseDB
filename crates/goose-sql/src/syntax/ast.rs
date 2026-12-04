@@ -34,6 +34,7 @@ pub(crate) enum Statement {
     CopyFrom(Box<super::ddl::ParsedCopyFrom>),
     Create(Box<super::ddl::ParsedCreate>),
     Explain {
+        keyword: crate::SourceSpan,
         statement: Box<Statement>,
         options: ExplainOptions,
     },

@@ -233,8 +233,8 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         ~ "TABLE" ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")?
     }
     .parse(i)?;
-    if storage.is_some_and(|t| t.word("EXTERNAL")) {
-        return Err(nom::Err::Failure(i.error("CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)")));
+    if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
+        return Err(nom::Err::Failure(SyntaxError::at_span(token.span,"CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)")));
     }
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);
     let body = query::query;

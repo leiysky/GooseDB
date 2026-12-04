@@ -291,21 +291,54 @@ fn named_expression(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     };
     Ok((rest, value))
 }
+/// Predict the word-led production from its first token. The selected parser still
+/// consumes the complete production, so its source spans and cut points are unchanged.
+macro_rules! word_choice {
+    ($i:expr, $t:expr; $( $($word:literal)|+ => $parser:expr, )+ _ => $fallback:expr) => {
+        $(if $($t.word($word))||+ { ($parser).parse($i) } else)+ { ($fallback).parse($i) }
+    };
+}
+
 pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    let array =
-        rule! {"ARRAY"? ~ #enclosed_list("[","]",expr,true)}.map(|(_, v)| ExprKind::Array(v));
-    let temporal = rule! {&("DATE"|"TIMESTAMP") ~ #temporal_literal}.map(|(_, v)| v);
-    let literal = literal.map(ExprKind::Value);
-    rule! {
-        #unary | #parenthesized | #array | #special_function | #interval | #case_expr
-        | #cast_expr | #temporal | #literal | #named_expression
-    }
-    .parse(i)
-    .map_err(|err| match err {
+    let Some(t) = i.peek() else {
+        return Err(nom::Err::Error(i.error("Expected an expression")));
+    };
+    let array = || {
+        rule! { "ARRAY"? ~ #enclosed_list("[", "]", expr, true) }.map(|(_, v)| ExprKind::Array(v))
+    };
+    let value = || literal.map(ExprKind::Value);
+    let mut special = rule! { #special_function | #named_expression };
+    let mut temporal = rule! { #temporal_literal | #named_expression };
+    let mut hex = rule! { #value() | #named_expression };
+    let mut named_array = rule! { #array() | #named_expression };
+    let result = match t.kind {
+        Kind::Word => word_choice! {i, t;
+            "CASE" => case_expr,
+            "CAST" | "TRY_CAST" | "SAFE_CAST" => cast_expr,
+            "INTERVAL" => interval,
+            "DATE" | "TIMESTAMP" => temporal,
+            "NOT" | "EXISTS" => unary,
+            "POSITION" | "FLOOR" | "CEIL" | "EXTRACT" | "SUBSTRING" | "SUBSTR" | "TRIM" => special,
+            "X" => hex,
+            "ARRAY" => named_array,
+            "TRUE" | "FALSE" | "NULL" => value(),
+            _ => named_expression
+        },
+        Kind::Identifier => named_expression(i),
+        Kind::Symbol => match t.text {
+            "(" => parenthesized(i),
+            "[" => array().parse(i),
+            "-" | "+" | "~" => unary(i),
+            _ => value().parse(i),
+        },
+        _ => value().parse(i),
+    };
+    result.map_err(|e| match e {
         nom::Err::Error(_) => nom::Err::Error(i.error("Expected an expression")),
         other => other,
     })
 }
+
 pub(super) fn window(i: Grammar<'_>) -> Parsed<'_, WindowType> {
     let named = ident.map(WindowType::NamedWindow);
     let base = rule! {!("PARTITION"|"ORDER"|"ROWS"|"RANGE"|"GROUPS"|")") ~ #ident}.map(|(_, v)| v);

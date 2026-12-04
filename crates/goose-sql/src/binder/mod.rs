@@ -320,17 +320,23 @@ impl<'a> SqlBinder<'a> {
                 if_exists,
                 purge,
             } => self.bind_drop_table(if_exists, &names, purge, temporary),
-            Statement::Explain { options, statement } => {
+            Statement::Explain {
+                keyword,
+                options,
+                statement,
+            } => {
                 match statement.as_ref() {
                     Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
                         SqlError::invalid_sql("EXPLAIN cannot be used with sample loads")
+                            .with_span(keyword)
                     ),
                     Statement::Create(c)
                         if matches!(c.source, crate::syntax::ddl::CreateSource::Columns(_)) =>
                     {
                         exn::bail!(SqlError::invalid_sql(
                             "EXPLAIN is not supported for empty CREATE TABLE statements"
-                        ))
+                        )
+                        .with_span(keyword))
                     }
                     _ => {}
                 }

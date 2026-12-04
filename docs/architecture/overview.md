@@ -46,7 +46,7 @@ PhysicalPlan
 
 `validate_sql_syntax` parses one statement without a catalog. `sql_to_statement` uses the same grammar, then binds the syntax tree against the session. For example, `CALL tpch(0)` has a valid argument list. Binding reports the invalid query number at `0`. Read-only submission also checks sample arguments before permitting a query.
 
-New productions belong in `goose-sql/src/syntax/parser/`. Compose token rules for statement and clause structure and use the Pratt precedence table for scalar operators. Preserve quoted names, option values and source ranges in the syntax tree. A new option's meaning belongs in its binder. For syntax changes, check the tree and original byte ranges in parser tests. For changes to SQL results, add a case under `tests/sqllogictest/` so the execution modes run the same SQL.
+New productions belong in `goose-sql/src/syntax/parser/`. Compose token rules for statement and clause structure and use the Pratt precedence table for scalar operators. The expression parser predicts its production from the leading token. A successful parse discards speculative errors without allocating messages. Rejected input replays the same rules over the same tokens to collect expected tokens and clause names. Preserve quoted names, option values and source ranges in the syntax tree. A new option's meaning belongs in its binder. For syntax changes, check the tree and original byte ranges in parser tests. For changes to SQL results, add a case under `tests/sqllogictest/` so the execution modes run the same SQL.
 
 ## 3. Quality Gates
 

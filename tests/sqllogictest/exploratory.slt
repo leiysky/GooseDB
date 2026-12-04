@@ -379,3 +379,19 @@ FROM (VALUES (2),(1),(2)) t(x) DISTINCT ORDER BY x
 ----
 1
 2
+
+statement ok
+INSERT INTO column_info VALUES (2),(2),(1)
+
+query I nosort
+FROM column_info DISTINCT ORDER BY n
+----
+1
+2
+
+query I nosort
+FROM column_info ALL ORDER BY n
+----
+1
+2
+2

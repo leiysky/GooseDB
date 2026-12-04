@@ -43,7 +43,10 @@ fn explain_copy_keeps_projection_precedence_and_original_spans() {
     }
 
     let sql = r#"EXPLAIN VERBOSE COPY (SELECT "列" + 2 * 3 = 9 OR FALSE) TO 'out.parquet'"#;
-    let Statement::Explain { options, statement } = parse(sql).unwrap() else {
+    let Statement::Explain {
+        options, statement, ..
+    } = parse(sql).unwrap()
+    else {
         panic!("expected EXPLAIN")
     };
     let Statement::Copy(copy) = *statement else {
@@ -231,6 +234,11 @@ fn malformed_statements_stop_at_the_original_token() {
         ("CREATE TABLE t (a INT NOT NULL §NULL)", "NULL"),
         ("CREATE TABLE t (a INT NULL §NOT NULL)", "NOT NULL"),
         ("CREATE §SCHEMA app", "SCHEMA"),
+        ("CREATE §EXTERNAL TABLE t", "EXTERNAL"),
+        (
+            "SELECT * FROM UNNEST(ARRAY[1]) §TABLESAMPLE(100 PERCENT)",
+            "TABLESAMPLE",
+        ),
         ("SELECT CASE WHEN TRUE THEN end §", ""),
         ("SELECT '列' §)", ")"),
         ("EXPLAIN ANALYZE §ANALYZE SELECT 1", "ANALYZE"),
@@ -377,7 +385,7 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
 
 #[test]
 fn temporal_literals_and_function_calls_have_distinct_trees() {
-    let sql="SELECT DATE('2024-01-01'), TIMESTAMP(x + 1), DATE '2024-01-01', TIMESTAMP(3) WITH TIME ZONE '2024-01-01'";
+    let sql="SELECT DATE('2024-01-01'), TIMESTAMP(x + 1), DATE '2024-01-01', TIMESTAMP(3) WITH TIME ZONE '2024-01-01', TIMESTAMP WITH TIME ZONE '2024-01-01', date FROM t";
     let Statement::Query(q) = parse(sql).unwrap() else {
         panic!("expected a query")
     };
@@ -389,7 +397,9 @@ fn temporal_literals_and_function_calls_have_distinct_trees() {
             panic!("expected an expression")
         };
         match (&e.kind, index) {
-            (ExprKind::Function(_), 0 | 1) | (ExprKind::TypedString(_), 2 | 3) => {}
+            (ExprKind::Function(_), 0 | 1)
+            | (ExprKind::TypedString(_), 2..=4)
+            | (ExprKind::Identifier(_), 5) => {}
             _ => panic!("unexpected projection at {index}: {item:?}"),
         }
     }

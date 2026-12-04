@@ -43,7 +43,7 @@ const MAX_NESTING: usize = 128;
 
 pub(crate) fn parse(sql: &str) -> SqlResult<Statement> {
     let tokens = super::grammar_tokens(sql)?;
-    complete(sql, &tokens, sql.len(), statement::statement)
+    complete(sql, &tokens, statement::statement)
 }
 
 pub(crate) fn catalog_command(sql: &str) -> SqlResult<Option<super::catalog::CatalogCommand>> {
@@ -78,8 +78,8 @@ impl<'a> Grammar<'a> {
             false
         }
     }
-    fn error(&self, message: &str) -> SyntaxError {
-        SyntaxError::message(*self, message.to_owned())
+    fn error(&self, message: &'static str) -> SyntaxError {
+        SyntaxError::message(*self, message)
     }
     #[stacksafe::stacksafe]
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -124,10 +124,12 @@ fn name_token<'a>(role: NameRole) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a
                 "WHEN",
                 "ELSE",
                 "THEN",
+                "DISTINCT",
             ];
             let specific: &[&str] = match role {
-                NameRole::Expression => &["DISTINCT", "INTERVAL"],
+                NameRole::Expression => &["INTERVAL"],
                 NameRole::ImplicitAlias => &[
+                    "ALL",
                     "QUALIFY",
                     "OFFSET",
                     "FETCH",

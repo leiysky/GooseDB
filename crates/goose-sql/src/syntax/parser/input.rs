@@ -34,6 +34,7 @@ pub(super) struct Grammar<'a> {
     pub(super) pos: usize,
     pub(super) depth: usize,
     end: usize,
+    diagnostics: bool,
 }
 
 pub(super) type Parsed<'a, T> = nom::IResult<Grammar<'a>, T, SyntaxError>;
@@ -84,55 +85,60 @@ impl<'a> Input for Grammar<'a> {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct SyntaxError {
-    span: SourceSpan,
+#[derive(Debug, Default)]
+struct Diagnostic {
     expected: Vec<&'static str>,
-    message: Option<String>,
+    message: Option<&'static str>,
     context: Vec<&'static str>,
 }
 
+#[derive(Debug)]
+pub(super) struct SyntaxError {
+    span: SourceSpan,
+    detail: Option<Box<Diagnostic>>,
+}
+
 impl SyntaxError {
-    pub(super) fn at_span(span: SourceSpan, message: &str) -> Self {
+    pub(super) fn at_span(span: SourceSpan, message: &'static str) -> Self {
         Self {
             span,
-            expected: Vec::new(),
-            message: Some(message.into()),
-            context: Vec::new(),
+            detail: Some(Box::new(Diagnostic {
+                message: Some(message),
+                ..Default::default()
+            })),
         }
     }
     fn new(i: Grammar<'_>) -> Self {
+        let span = i.peek().map_or(
+            SourceSpan {
+                start: i.end,
+                end: i.end,
+            },
+            |t| t.span,
+        );
         Self {
-            span: i.peek().map_or(
-                SourceSpan {
-                    start: i.end,
-                    end: i.end,
-                },
-                |t| t.span,
-            ),
-            expected: vec![],
-            message: None,
-            context: vec![],
+            span,
+            detail: i.diagnostics.then(Box::default),
         }
     }
-    pub(super) fn message(i: Grammar<'_>, message: String) -> Self {
-        Self {
-            message: Some(message),
-            ..Self::new(i)
+    pub(super) fn message(i: Grammar<'_>, message: &'static str) -> Self {
+        let mut e = Self::new(i);
+        if let Some(detail) = e.detail.as_mut() {
+            detail.message = Some(message);
         }
+        e
     }
     fn into_sql(self, sql: &str) -> SqlError {
-        let mut detail = self.message.unwrap_or_else(|| {
-            if self.expected.is_empty() {
-                "Unexpected token".to_owned()
-            } else {
-                format!("Expected {}", self.expected.join(" or "))
-            }
-        });
-        if !self.context.is_empty() {
-            detail.push_str(&format!(" while parsing {}", self.context.join(" in ")));
+        let detail = self.detail.unwrap_or_default();
+        let mut message = match detail.message {
+            Some(msg) => msg.to_owned(),
+            None if detail.expected.is_empty() => "Unexpected token".into(),
+            None => format!("Expected {}", detail.expected.join(" or ")),
+        };
+        if !detail.context.is_empty() {
+            message.push_str(&format!(" while parsing {}", detail.context.join(" in ")));
         }
-        SqlError::invalid_sql(format!("SQL parse error: {detail}")).at(sql, self.span)
+        SqlError::invalid_sql(format!("SQL parse error: {message}")).at(sql, self.span)
     }
 }
 
@@ -148,12 +154,14 @@ impl ParseError<Grammar<'_>> for SyntaxError {
             std::cmp::Ordering::Less => other,
             std::cmp::Ordering::Greater => self,
             std::cmp::Ordering::Equal => {
-                for token in other.expected {
-                    if !self.expected.contains(&token) {
-                        self.expected.push(token);
+                if let (Some(here), Some(next)) = (&mut self.detail, other.detail) {
+                    for token in next.expected {
+                        if !here.expected.contains(&token) {
+                            here.expected.push(token);
+                        }
                     }
+                    here.message = here.message.or(next.message);
                 }
-                self.message = self.message.or(other.message);
                 self
             }
         }
@@ -162,7 +170,9 @@ impl ParseError<Grammar<'_>> for SyntaxError {
 
 impl ContextError<Grammar<'_>> for SyntaxError {
     fn add_context(_: Grammar<'_>, ctx: &'static str, mut error: Self) -> Self {
-        error.context.push(ctx);
+        if let Some(detail) = error.detail.as_mut() {
+            detail.context.push(ctx);
+        }
         error
     }
 }
@@ -170,10 +180,13 @@ impl ContextError<Grammar<'_>> for SyntaxError {
 pub(super) fn match_text<'a>(word: &'static str) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
     move |i| match i.peek() {
         Some(t) if i.at(word) => Ok((i.take_from(1), t)),
-        _ => Err(Err::Error(SyntaxError {
-            expected: vec![word],
-            ..SyntaxError::new(i)
-        })),
+        _ => {
+            let mut error = SyntaxError::new(i);
+            if let Some(detail) = error.detail.as_mut() {
+                detail.expected.push(word);
+            }
+            Err(Err::Error(error))
+        }
     }
 }
 
@@ -286,6 +299,8 @@ pub(super) fn enclosed_list<'a, T>(
     }
 }
 
+/// Adapt a cursor-based production as a backtrackable alternative. Cuts within it select
+/// its local error. The enclosing rule owns commitment when this adapter returns.
 pub(super) fn production<'a, T>(
     mut parse: impl FnMut(&mut Grammar<'a>) -> Result<T>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, T> {
@@ -311,43 +326,55 @@ impl<'a> Grammar<'a> {
     }
 }
 
-pub(super) fn complete<'a, T>(
+/// Successful alternatives discard their failed siblings. First parse without allocating
+/// their diagnostics. Only a rejected statement replays the same grammar to render the error.
+fn diagnose<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
-    end: usize,
-    parser: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+    mut parse: impl FnMut(Grammar<'a>) -> Result<T>,
 ) -> SqlResult<T> {
-    let mut i = Grammar {
+    let input = Grammar {
         tokens,
         pos: 0,
         depth: 0,
-        end,
+        end: sql.len(),
+        diagnostics: false,
     };
-    let value = i.accept(parser).map_err(|e| e.into_sql(sql))?;
-    i.finish().map_err(|e| e.into_sql(sql))?;
-    Ok(value)
+    parse(input)
+        .or_else(|_| {
+            parse(Grammar {
+                diagnostics: true,
+                ..input
+            })
+        })
+        .map_err(|e| e.into_sql(sql).into())
+}
+
+pub(super) fn complete<'a, T>(
+    sql: &str,
+    tokens: &'a [Token<'a>],
+    parser: fn(Grammar<'a>) -> Parsed<'a, T>,
+) -> SqlResult<T> {
+    diagnose(sql, tokens, |mut i| {
+        let value = i.accept(parser)?;
+        i.finish()?;
+        Ok(value)
+    })
 }
 
 pub(super) fn optional_complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
-    parser: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
+    parser: fn(Grammar<'a>) -> Parsed<'a, T>,
 ) -> SqlResult<Option<T>> {
-    let mut i = Grammar {
-        tokens,
-        pos: 0,
-        depth: 0,
-        end: sql.len(),
-    };
-    let value = i
-        .accept(nom::combinator::opt(parser))
-        .map_err(|e| e.into_sql(sql))?;
-    if value.is_some() {
-        i.finish().map_err(|e| e.into_sql(sql))?;
-    }
-    Ok(value)
+    diagnose(sql, tokens, |mut i| {
+        let value = i.accept(nom::combinator::opt(parser))?;
+        if value.is_some() {
+            i.finish()?;
+        }
+        Ok(value)
+    })
 }
-
 impl Grammar<'_> {
     fn finish(&mut self) -> Result<()> {
         while self.eat(";") {}
