@@ -226,7 +226,7 @@ impl IcebergTableSource {
             scan.partition_specs.into_iter().collect();
 
         let mut data = Vec::with_capacity(scan.surviving_data.len());
-        let mut total_records = 0i64;
+        let mut total_records = Some(0i64);
         let mut total_bytes = 0i64;
         let mut first_remote: Option<String> =
             crate::is_remote_uri(&scan.table_location).then(|| scan.table_location.clone());
@@ -236,7 +236,14 @@ impl IcebergTableSource {
             if first_remote.is_none() && crate::is_remote_uri(&tracked.file.file_path) {
                 first_remote = Some(tracked.file.file_path.clone());
             }
-            total_records = total_records.saturating_add(tracked.file.record_count.max(0));
+            total_records = total_records.and_then(|sum| {
+                let count = tracked.file.record_count;
+                if count < 0 {
+                    None
+                } else {
+                    sum.checked_add(count)
+                }
+            });
             total_bytes = total_bytes.saturating_add(tracked.file.file_size_in_bytes.max(0));
             data.push((tracked, (entry.first_row_id, entry.sequence_number)));
         }
@@ -271,7 +278,9 @@ impl IcebergTableSource {
         };
 
         let mut active_snapshot_summary = HashMap::new();
-        active_snapshot_summary.insert("total-records".to_string(), total_records.to_string());
+        if let Some(rows) = total_records {
+            active_snapshot_summary.insert("total-records".to_string(), rows.to_string());
+        }
         active_snapshot_summary.insert("total-files-size".to_string(), total_bytes.to_string());
         let has_deletes = !pos_deletes.is_empty() || !eq_deletes.is_empty();
         active_snapshot_summary.insert(
@@ -296,7 +305,7 @@ impl IcebergTableSource {
                 added_files_count: data.len() as i32,
                 existing_files_count: 0,
                 deleted_files_count: 0,
-                added_rows_count: Some(total_records),
+                added_rows_count: total_records,
                 existing_rows_count: Some(0),
                 deleted_rows_count: 0,
                 partitions: None,
@@ -1270,6 +1279,40 @@ impl IcebergTableSource {
 }
 
 impl IcebergTableSource {
+    /// Live data-file rows bound the surviving rows even when the snapshot has deletes.
+    /// Use complete manifest-list counts or the already loaded files without opening objects.
+    fn manifest_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        let from_list = self
+            .data_manifest_indices
+            .iter()
+            .try_fold(0_u64, |sum, &idx| {
+                let manifest = &self.manifest_list[idx];
+                sum.checked_add(u64::try_from(manifest.added_rows_count?).ok()?)?
+                    .checked_add(u64::try_from(manifest.existing_rows_count?).ok()?)
+            });
+        if let Some(limit) = from_list {
+            return Some(goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::IcebergManifestList,
+            });
+        }
+        let guard = self
+            .all_data_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|files| {
+                files.iter().try_fold(0_u64, |n, f| {
+                    n.checked_add(u64::try_from(f.record_count).ok()?)
+                })
+            })
+            .map(|limit| goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::IcebergDataFiles,
+            })
+    }
+
     fn manifest_column_stats<'a>(
         &self,
         index: usize,
@@ -1524,35 +1567,11 @@ impl TableSource for IcebergTableSource {
                 source: goose_ir::stats::Provenance::IcebergSummary,
             });
         }
-        let from_list = self
-            .data_manifest_indices
-            .iter()
-            .try_fold(0_u64, |sum, &idx| {
-                let manifest = &self.manifest_list[idx];
-                sum.checked_add(u64::try_from(manifest.added_rows_count?).ok()?)?
-                    .checked_add(u64::try_from(manifest.existing_rows_count?).ok()?)
-            });
-        if let Some(limit) = from_list {
-            return Some(goose_ir::stats::Estimate::Upper {
-                limit,
-                source: goose_ir::stats::Provenance::IcebergManifestList,
-            });
-        }
-        let guard = self
-            .all_data_files
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .and_then(|files| {
-                files.iter().try_fold(0_u64, |n, f| {
-                    n.checked_add(u64::try_from(f.record_count).ok()?)
-                })
-            })
-            .map(|limit| goose_ir::stats::Estimate::Upper {
-                limit,
-                source: goose_ir::stats::Provenance::IcebergDataFiles,
-            })
+        self.manifest_row_count()
+    }
+
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        self.manifest_row_count()?.upper_bound()
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {

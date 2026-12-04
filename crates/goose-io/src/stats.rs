@@ -110,10 +110,11 @@ pub(crate) fn planning_stats(
     let distinct_count = match min_value.as_ref().zip(max_value.as_ref()) {
         Some((lo, hi)) if lo == hi && !lo.data_type().is_float() => Some(1),
         Some((lo, hi)) => lo.as_integer().zip(hi.as_integer()).and_then(|(a, b)| {
-            // A wide range does not imply uniqueness in sparse data.
+            // Retain a finite domain up to the row count as an upper bound, even with duplicate
+            // keys.
             u64::try_from(b.checked_sub(a)?.checked_add(1)?)
                 .ok()
-                .filter(|span| *span < rows)
+                .filter(|span| *span <= rows)
         }),
         None if nulls == Some(rows) => Some(0),
         _ => None,

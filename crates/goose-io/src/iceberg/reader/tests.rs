@@ -181,6 +181,11 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
             source: Provenance::IcebergSummary
         })
     );
+    // A writer summary can guide costing. The execution proof uses the manifests.
+    older
+        .active_snapshot_summary
+        .insert("total-records".into(), "1".into());
+    assert_eq!(older.row_count_upper_bound(), Some(6));
     older.active_snapshot_summary.remove("total-records");
     assert_eq!(
         older.estimated_row_count(),
@@ -194,8 +199,25 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     // manifests have known positive counts.
     older.manifest_list[older.data_manifest_indices[0]].added_rows_count = None;
     assert_eq!(older.estimated_row_count(), None);
+    assert_eq!(older.row_count_upper_bound(), None);
     assert_eq!(older.loaded_manifest_count(), 0);
-    older.try_data_files().unwrap();
+    let files = older.try_data_files().unwrap();
+    assert_eq!(older.row_count_upper_bound(), Some(6));
+    // The first file's key range spans three rows. Matching endpoints do not prove uniqueness.
+    let contiguous = files
+        .iter()
+        .find(|f| f.lower_bounds.get(&1).map(Vec::as_slice) == Some(1i64.to_le_bytes().as_slice()))
+        .unwrap();
+    let bounds = older
+        .manifest_column_stats(0, std::iter::once(contiguous))
+        .unwrap();
+    assert_eq!(
+        bounds.distinct_count,
+        Some(Estimate::Upper {
+            limit: 3,
+            source: Provenance::ColumnRange
+        })
+    );
     assert_eq!(
         older.estimated_row_count(),
         Some(Estimate::Upper {
