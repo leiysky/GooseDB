@@ -16,6 +16,7 @@ mod deletes;
 mod evolution;
 mod morsel;
 mod partition;
+mod statistics;
 #[cfg(test)]
 mod tests;
 
@@ -148,6 +149,7 @@ struct CachedIcebergFooter {
 
 pub struct IcebergTableSource {
     metadata_location: Option<String>,
+    statistics: Option<statistics::SnapshotStatistics>,
     properties: HashMap<String, String>,
     storage_credentials: crate::credentials::StorageCredentials,
     store: Option<Arc<dyn ObjectStore>>,
@@ -342,6 +344,7 @@ impl IcebergTableSource {
 
         Ok(Self {
             metadata_location: None,
+            statistics: None,
             properties: HashMap::new(),
             storage_credentials: credentials,
             store,
@@ -713,8 +716,12 @@ impl IcebergTableSource {
             }
         }
 
+        let statistics = snapshot
+            .filter(|_| allowed_keys.is_none() && !for_compaction)
+            .map(|snapshot| statistics::SnapshotStatistics::new(snapshot.snapshot_id, &metadata));
         Ok(Self {
             metadata_location: None,
+            statistics,
             properties: metadata.properties,
             storage_credentials,
             store,
@@ -925,6 +932,14 @@ impl IcebergTableSource {
         &self,
         manifest_idx: usize,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
+        self.load_manifest(manifest_idx, None)
+    }
+
+    fn load_manifest(
+        &self,
+        manifest_idx: usize,
+        expected_bytes: Option<usize>,
+    ) -> exn::Result<Arc<ParsedManifest>, IoError> {
         {
             let guard = self
                 .manifest_cache
@@ -940,7 +955,11 @@ impl IcebergTableSource {
             Some(&self.table_location),
             &manifest.manifest_path,
         );
-        let entries = read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest)?;
+        self.storage_credentials
+            .location_policy()
+            .check_read_path(&m_key)?;
+        let entries =
+            read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest, expected_bytes)?;
         let mut data = Vec::new();
         let mut pos_deletes = Vec::new();
         let mut eq_deletes = Vec::new();
@@ -1239,6 +1258,40 @@ impl IcebergTableSource {
     }
 }
 
+impl IcebergTableSource {
+    fn manifest_column_stats<'a>(
+        &self,
+        index: usize,
+        files: impl Iterator<Item = &'a DataFileEntry>,
+    ) -> Option<goose_ir::ColumnStatistics> {
+        // File bounds use the stored type. Evolved and subset scans cannot inherit them.
+        if self.all_schemas.len() != 1 || self.allowed_keys.is_some() {
+            return None;
+        }
+        let field = self.ice_fields.get(index)?;
+        let ty = &self.schema.field(index).data_type;
+        crate::stats::planning_stats(files.map(|file| {
+            Some((
+                u64::try_from(file.record_count).ok()?,
+                ColumnStats {
+                    min: file
+                        .lower_bounds
+                        .get(&field.id)
+                        .and_then(|v| decode_iceberg_bound(v, ty)),
+                    max: file
+                        .upper_bounds
+                        .get(&field.id)
+                        .and_then(|v| decode_iceberg_bound(v, ty)),
+                    null_count: file
+                        .null_value_counts
+                        .get(&field.id)
+                        .and_then(|n| u64::try_from(*n).ok()),
+                },
+            ))
+        }))
+    }
+}
+
 impl TableSource for IcebergTableSource {
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.store.is_some() {
@@ -1405,38 +1458,48 @@ impl TableSource for IcebergTableSource {
         })
     }
 
+    fn prepare_statistics(&self) -> exn::Result<(), IoError> {
+        if let Some(statistics) = &self.statistics {
+            statistics.prepare(self)?;
+        }
+        Ok(())
+    }
+
+    fn ignored_statistics(&self) -> &[&'static str] {
+        self.statistics
+            .as_ref()
+            .and_then(|s| s.get())
+            .map_or(&[], |s| s.ignored.as_slice())
+    }
+
+    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
+        self.distinct_estimate(name)
+            .map(goose_ir::stats::Estimate::costing_value)
+    }
+
+    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        let field = self.ice_fields.get(self.schema.index_of(name)?)?;
+        let prepared = self.statistics.as_ref().and_then(|s| s.get());
+        prepared
+            .and_then(|s| s.distinct_counts.get(&field.id).copied())
+            .or_else(|| self.column_stats(name)?.distinct_count)
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
-        let field = self.ice_fields.get(index)?;
-        let ty = &self.schema.field(index).data_type;
-        // Manifest bounds use the file's stored type. Only use single-schema snapshots
-        // here, so promoted or defaulted columns cannot inherit the wrong range.
-        if self.all_schemas.len() != 1 || self.allowed_keys.is_some() {
-            return None;
+        if let Some(stats) = self
+            .statistics
+            .as_ref()
+            .and_then(|s| s.get())
+            .and_then(|s| s.bounds.get(&index))
+        {
+            return Some(stats.clone());
         }
         let files = self
             .all_data_files
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        crate::stats::planning_stats(files.as_ref()?.iter().map(|file| {
-            Some((
-                u64::try_from(file.record_count).ok()?,
-                ColumnStats {
-                    min: file
-                        .lower_bounds
-                        .get(&field.id)
-                        .and_then(|v| decode_iceberg_bound(v, ty)),
-                    max: file
-                        .upper_bounds
-                        .get(&field.id)
-                        .and_then(|v| decode_iceberg_bound(v, ty)),
-                    null_count: file
-                        .null_value_counts
-                        .get(&field.id)
-                        .and_then(|n| u64::try_from(*n).ok()),
-                },
-            ))
-        }))
+        self.manifest_column_stats(index, files.as_ref()?.iter())
     }
 
     fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {

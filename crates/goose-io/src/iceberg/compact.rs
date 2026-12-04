@@ -622,7 +622,7 @@ impl CompactBackend {
         let mut deletes = Vec::new();
         for manifest in &mlist {
             let m_key = self.resolve_key(table_location, &manifest.manifest_path)?;
-            for mut entry in read_snapshot_manifest_at(store, &m_key, manifest)? {
+            for mut entry in read_snapshot_manifest_at(store, &m_key, manifest, None)? {
                 if entry.status == 2 {
                     continue;
                 }

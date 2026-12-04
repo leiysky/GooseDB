@@ -21,6 +21,8 @@ pub mod rules;
 #[cfg(test)]
 mod test_utils;
 
+use std::fmt::Write;
+
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
@@ -341,6 +343,17 @@ impl Optimizer {
         join_trace: Option<&std::cell::RefCell<JoinTrace>>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
+        if let (Some(trace), Some(stats)) = (join_trace, stats) {
+            for table in plan.referenced_tables() {
+                for reason in stats.ignored_statistics(&table) {
+                    writeln!(
+                        trace.borrow_mut().text,
+                        "statistics table={table} ignored={reason}"
+                    )
+                    .unwrap();
+                }
+            }
+        }
         if let Some(rule) = pool {
             let (next, changed) = rule.search(plan, stats, join_trace)?;
             observe(next_iter, rule.name(), changed, &next);

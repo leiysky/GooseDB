@@ -600,6 +600,9 @@ impl ControlPlane {
             .then(|| goose_io::redact_uri_in_text(&logical.display_tree()));
         let need_rbo_trace = capture == PlanCapture::Trace
             || (capture != PlanCapture::None && explain.is_some_and(|(verbose, _)| verbose));
+        session
+            .prepare_statistics(&logical)
+            .map_err(ControlError::from_dataframe)?;
         let optimized = session
             .optimizer()
             .optimize_pre_routing(logical, Some(session), need_rbo_trace)

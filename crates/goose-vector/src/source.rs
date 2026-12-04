@@ -434,6 +434,16 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    /// Prepare optional statistics for the bound query before the optimizer looks them up.
+    fn prepare_statistics(&self) -> exn::Result<(), IoError> {
+        Ok(())
+    }
+
+    /// Reasons why a prepared snapshot could not use some of its optional statistics.
+    fn ignored_statistics(&self) -> &[&'static str] {
+        &[]
+    }
+
     /// Marginal statistics from resident metadata. Planning must never open a file here.
     fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
         None
