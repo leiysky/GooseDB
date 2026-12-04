@@ -116,8 +116,7 @@ impl SqlBinder<'_> {
             ExprKind::TypedString(ts) => bind_typed_string(ts).map_err(|err| {
                 let mut diagnostic = (*err).clone();
                 diagnostic.diagnostic = Some(goose_ir::TypeDiagnostic::InvalidLiteral);
-                diagnostic.span = ts.value.span;
-                err.raise(diagnostic)
+                err.raise(diagnostic.with_span(ts.value.span))
             }),
             ExprKind::Trim {
                 expr,
@@ -729,9 +728,10 @@ fn bind_typed_string(ts: &ast::TypedString) -> exn::Result<UntypedExpr, SqlError
                 .ok_or_else(|| SqlError::invalid_sql("Invalid UTC timestamp literal"))?;
             Ok(UntypedExpr::Literal(ScalarValue::TimestampMicros(micros)))
         }
-        other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-            "Unsupported typed string literal: {other}"
-        )))),
+        other => Err(exn::Exn::new(
+            SqlError::invalid_sql(format!("Unsupported typed string literal: {other}"))
+                .with_span(ts.data_type.span),
+        )),
     }
 }
 

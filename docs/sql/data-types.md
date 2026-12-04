@@ -27,6 +27,8 @@ goose uses a typed columnar system with checked arithmetic, `Decimal128`, `Binar
 
 Integers bind as `Int64`, decimals/large ints as `Decimal(p, s)`, scientific notation (`1e5`, `2.5E-3`) as `Float64`, `X'deadbeef'` as `Binary`, `DATE '2026-01-15'` as `Date32`, and `TIMESTAMP '2026-01-15 09:30:00.123456'` as `TimestampMicros`.
 
+The binder reports an unsupported type for `TIME '12:00'` and `TIMESTAMPTZ '2026-01-15 12:00:00+00'`. To give a column named `time` an alias, write `time AS "start"`.
+
 ## Type Promotion & Comparisons
 
 - **Integer widening**: Same-signedness widens to the larger width; mixed signed/unsigned promotes to the next wider signed type when unsigned `>=` signed, or **`Decimal(20, 0)`** when mixing `UInt64` with signed integers.

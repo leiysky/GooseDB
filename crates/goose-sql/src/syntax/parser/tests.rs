@@ -385,22 +385,39 @@ fn predicate_prefix_and_postfix_operators_keep_their_operands() {
 
 #[test]
 fn temporal_literals_and_function_calls_have_distinct_trees() {
-    let sql="SELECT DATE('2024-01-01'), TIMESTAMP(x + 1), DATE '2024-01-01', TIMESTAMP(3) WITH TIME ZONE '2024-01-01', TIMESTAMP WITH TIME ZONE '2024-01-01', date FROM t";
-    let Statement::Query(q) = parse(sql).unwrap() else {
-        panic!("expected a query")
-    };
-    let SetExpr::Select(s) = *q.body else {
-        panic!("expected SELECT")
-    };
-    for (index, item) in s.projection.iter().enumerate() {
-        let SelectItem::UnnamedExpr(e) = item else {
-            panic!("expected an expression")
+    for (sql_expression, expected) in [
+        ("DATE('2024-01-01')", "function"),
+        ("TIMESTAMP(x + 1)", "function"),
+        ("TIME(x)", "function"),
+        ("TIMESTAMPTZ(x)", "function"),
+        ("DATE '2024-01-01'", "literal"),
+        ("TIMESTAMP(3) WITH TIME ZONE '2024-01-01'", "literal"),
+        ("TIMESTAMP WITH TIME ZONE '2024-01-01'", "literal"),
+        ("TIME '12:00'", "literal"),
+        ("TIMESTAMPTZ '2001-02-03 04:05:06+00'", "literal"),
+        ("date", "identifier"),
+        ("time", "identifier"),
+        ("timestamptz", "identifier"),
+    ] {
+        let sql = format!("SELECT {sql_expression} FROM t");
+        let Statement::Query(q) = parse(&sql).unwrap() else {
+            panic!("expected a query");
         };
-        match (&e.kind, index) {
-            (ExprKind::Function(_), 0 | 1)
-            | (ExprKind::TypedString(_), 2..=4)
-            | (ExprKind::Identifier(_), 5) => {}
-            _ => panic!("unexpected projection at {index}: {item:?}"),
-        }
+        let SetExpr::Select(s) = *q.body else {
+            panic!("expected SELECT");
+        };
+        let [SelectItem::UnnamedExpr(e)] = s.projection.as_slice() else {
+            panic!(
+                "unexpected projection for {sql_expression}: {:?}",
+                s.projection
+            );
+        };
+        let actual = match e.kind {
+            ExprKind::Function(_) => "function",
+            ExprKind::TypedString(_) => "literal",
+            ExprKind::Identifier(_) => "identifier",
+            _ => panic!("unexpected expression for {sql_expression}: {e:?}"),
+        };
+        assert_eq!(actual, expected, "{sql_expression}");
     }
 }

@@ -108,6 +108,19 @@ mod tests {
                 None,
                 Some("T0103"),
             ),
+            ("SELECT TIME '12:00'", "TIME", None, Some("T0103")),
+            (
+                "SELECT TIME(3) WITHOUT TIME ZONE '12:00:01.123'",
+                "TIME(3) WITHOUT TIME ZONE",
+                None,
+                Some("T0103"),
+            ),
+            (
+                "SELECT TIMESTAMPTZ(3) '2001-02-03 04:05:06+00'",
+                "TIMESTAMPTZ(3)",
+                None,
+                Some("T0103"),
+            ),
             ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
             (
                 "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",

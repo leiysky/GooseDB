@@ -316,7 +316,7 @@ pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
             "CASE" => case_expr,
             "CAST" | "TRY_CAST" | "SAFE_CAST" => cast_expr,
             "INTERVAL" => interval,
-            "DATE" | "TIMESTAMP" => temporal,
+            "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" => temporal,
             "NOT" | "EXISTS" => unary,
             "POSITION" | "FLOOR" | "CEIL" | "EXTRACT" | "SUBSTRING" | "SUBSTR" | "TRIM" => special,
             "X" => hex,
@@ -506,6 +506,7 @@ pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
     let single_precision = matches!(
         name.as_str(),
         "TIMESTAMP"
+            | "TIMESTAMPTZ"
             | "TIME"
             | "CHAR"
             | "CHARACTER"
@@ -527,7 +528,10 @@ pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
         ));
     }
     let zone = rule! {("WITH"|"WITHOUT") ~ ^"TIME" ~ ^"ZONE"}.map(|(w, _, _)| w.word("WITH"));
-    let enabled = nom::combinator::cond(name == "TIMESTAMP", nom::combinator::opt(zone));
+    let enabled = nom::combinator::cond(
+        matches!(name.as_str(), "TIME" | "TIMESTAMP"),
+        nom::combinator::opt(zone),
+    );
     let (rest, time_zone) = enabled.map(Option::flatten).parse(rest)?;
     Ok((
         rest,
