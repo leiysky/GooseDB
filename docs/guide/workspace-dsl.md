@@ -60,6 +60,23 @@ mount demo sample "tpch" { sf = 0.1 }
 | `auth.passthrough` | Forwards or exchanges the caller JWT to Iceberg REST | **Yes** |
 | `auth.oidc_sts` | Requests temporary S3 credentials via `AssumeRoleWithWebIdentity` | **Yes** |
 
+### AWS workload credentials
+
+On an EC2 coordinator with an attached instance role, select IMDSv2 explicitly.
+
+```hcl
+secret warehouse s3 {
+  scope = "s3://analytics/warehouse/"
+  region = "us-east-1"
+  auth = aws_chain()
+  sources = ["imds"]
+}
+```
+
+With an explicit `sources` list, Goose tries `env`, `profile`, `web_identity`, `container` and `imds` in the order you specify. The list controls which providers may run. For an OIDC workload, set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` on the host and select `["web_identity"]`. For EKS Pod Identity or ECS task roles, select `["container"]`. For cross-account access, add `role_arn` and optionally `external_id`, `role_session_name`, or `duration = "1h"`. A named profile can also specify `source_profile` and a role ARN.
+
+The default refresh lead is five minutes, capped at half the credential lifetime. Override it with `refresh_before = "2m"`. A transient refresh error can use the previous lease until it expires. Each worker receives a scoped credential snapshot with its expiration. Sources and refresh handles stay on the trusted host. Omitting `sources` preserves the existing environment and shared-profile behavior.
+
 ## Secret Kinds
 
 | `kind` | Target Schemes / Catalogs | Supported Properties |

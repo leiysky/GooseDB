@@ -23,6 +23,8 @@ use crate::aws_credentials::chain::expiry;
 use crate::aws_credentials::chain::Resolver;
 use crate::error::IoError;
 
+type GrantEntry = (ScopedGrant, Option<i64>);
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct StorageCredentials(
     Vec<(ScopedGrant, Option<i64>)>,
@@ -320,7 +322,7 @@ impl StorageCredentials {
     fn active_entry<'a>(
         &self,
         entry: &'a (ScopedGrant, Option<i64>),
-    ) -> exn::Result<Cow<'a, (ScopedGrant, Option<i64>)>, IoError> {
+    ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
         let Some(provider) = &self.3 else {
             return Ok(Cow::Borrowed(entry));
         };
@@ -582,7 +584,7 @@ impl StorageCredentials {
     pub(crate) fn lookup_enclosing(
         &self,
         location: &str,
-    ) -> exn::Result<Option<Cow<'_, (ScopedGrant, Option<i64>)>>, IoError> {
+    ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
         if self.0.is_empty() {
             return Ok(None);
         }

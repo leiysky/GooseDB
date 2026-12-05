@@ -180,3 +180,43 @@ fn metadata_transports_are_disjoint_and_do_not_follow_url_overrides() {
         assert!(!Target::Sts.permits(&http::Method::POST, &uri));
     }
 }
+
+#[tokio::test]
+async fn proactive_refresh_falls_back_only_until_hard_expiry() {
+    let (mut resolver, calls) = fixture(&[Source::Container]);
+    let hard = EXPIRY
+        .parse::<reqsign_core::time::Timestamp>()
+        .unwrap()
+        .as_second()
+        * 1000;
+    let first = resolver.get_with_clock(|| hard - 900_000).await.unwrap();
+    assert_eq!(first.generation, 1);
+    assert_eq!(
+        resolver
+            .get_with_clock(|| hard - 300_001)
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resolver
+            .get_with_clock(|| hard - 300_000)
+            .await
+            .unwrap()
+            .generation,
+        2
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    resolver.ctx.container = Context::new();
+    assert_eq!(
+        resolver
+            .get_with_clock(|| hard - 1)
+            .await
+            .unwrap()
+            .generation,
+        2
+    );
+    assert!(resolver.get_with_clock(|| hard).await.is_err());
+}

@@ -533,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn workload_sources_are_trusted_configuration_only() {
+        let dsl =
+            r#"secret test s3 { sources = ["imds"] auth = aws_chain() region = "us-east-1" }"#;
+        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(
+            json["secrets"]["test"]["sources"],
+            serde_json::json!(["imds"])
+        );
+        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
+        let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
+        assert!(copy.validate(RemoteUntrusted).is_err());
+        assert_eq!(copy.fingerprint(), spec.fingerprint());
+        for sources in ["[]", r#"["url"]"#, r#"["env","env"]"#] {
+            assert!(
+                WorkspaceSpec::parse(&dsl.replace(r#"["imds"]"#, sources), File, TrustedHost)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn existing_aws_chain_fingerprint_matches_static_workspace() {
         let host = goose_ir::GlobalContext::isolated()
             .env("AWS_ACCESS_KEY_ID", "fixture-id")

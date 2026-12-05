@@ -327,14 +327,22 @@ impl SecretSpec {
         } else {
             None
         };
+        let region = opts
+            .get("region")
+            .map(String::as_str)
+            .unwrap_or("us-east-1");
+        if region.is_empty()
+            || region.len() > 64
+            || !region
+                .bytes()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+        {
+            exn::bail!(IoError::invalid_sql("Invalid AWS workload region"));
+        }
         let chain = Chain {
             sources,
+            region: region.to_owned(),
             profile: opts.remove("profile"),
-            region: opts
-                .get("region")
-                .cloned()
-                .or_else(crate::aws_credentials::resolve_aws_region)
-                .unwrap_or_else(|| "us-east-1".into()),
             role,
             refresh_before_ms: i64::from(before) * 1000,
         };

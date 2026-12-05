@@ -228,7 +228,7 @@ pub(crate) struct Resolver {
     pub config: Chain,
     ctx: Contexts,
     host: Arc<goose_ir::GlobalContext>,
-    state: tokio::sync::Mutex<State>,
+    state: asyncband::mutex::Mutex<State>,
 }
 
 impl Resolver {
@@ -242,14 +242,18 @@ impl Resolver {
     }
 
     pub async fn get(&self) -> reqsign_core::Result<Lease> {
+        self.get_with_clock(|| self.host.now_unix_millis()).await
+    }
+
+    async fn get_with_clock(&self, now_ms: impl Fn() -> i64) -> reqsign_core::Result<Lease> {
         let mut state = self.state.lock().await;
         if let Some(lease) = &state.active {
-            if self.host.now_unix_millis() < state.next_refresh {
+            if now_ms() < state.next_refresh {
                 return Ok(lease.clone());
             }
         }
         let result = self.config.resolve(&self.ctx).await;
-        let now = self.host.now_unix_millis();
+        let now = now_ms();
         match result {
             Ok(value) if expiry(&value) > now => {
                 state.generation += 1;
