@@ -629,6 +629,8 @@ mod tests {
                 right_value: 0,
                 comparison: BinaryOp::NotEq,
                 witness_rows: 4096,
+                candidate_rows: 1,
+                candidate_width: 16,
                 can_filter_scan: true,
             },
             groups: WitnessGroups::default(),
