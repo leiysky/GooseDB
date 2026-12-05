@@ -628,11 +628,17 @@ SELECT TYPEOF(COALESCE(a,b,c)),TYPEOF(COALESCE(c,b,a)),TYPEOF(COALESCE(COALESCE(
 Decimal(11,1) Decimal(11,1) Decimal(20,1)
 
 query I nosort
-WITH q(k,v) AS (VALUES (11,-0.25e0),(7,0.25e0),(3,1.25e0))
+WITH q(k,v) AS (VALUES (11,-0.25e0),(7,0.25e0),(3,1.25e0),(13,0.5e0),(17,-0.5e0))
 SELECT k FROM q WHERE CAST(v AS INT)=0 ORDER BY v DESC
 ----
 7
 11
+
+query II nosort
+SELECT k,CAST(v AS INT) FROM (VALUES (17,-0.5e0),(13,0.5e0)) q(k,v) ORDER BY k
+----
+13 1
+17 -1
 
 statement error TypeMismatch
 SELECT k FROM (VALUES (8),(17)) q(k) WHERE k>'9'
@@ -698,9 +704,9 @@ FROM q ORDER BY k
 
 query I nosort
 WITH q(d) AS (VALUES (DATE '312345-06-10'),(DATE '1700-07-18'))
-SELECT COUNT(*) FROM q WHERE EXTRACT(YEAR FROM d)=9999999
+SELECT COUNT(*) FROM q WHERE EXTRACT(YEAR FROM d)=312345
 ----
-0
+1
 
 query TT nosort
 WITH q AS (SELECT DATE '312345-06-10' a,DATE '1500-07-01' b)

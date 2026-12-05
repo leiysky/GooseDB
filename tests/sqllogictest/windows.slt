@@ -430,6 +430,7 @@ SELECT COUNT(*) FROM q WHERE filtered<>counted
 ----
 0
 
+# At k=3 the successor exists, so the division in the default must not be evaluated.
 query II nosort
 SELECT k,LEAD(k,1,72 DIV (k-3)) OVER (ORDER BY k) FROM (VALUES (3),(7),(11)) q(k) ORDER BY k
 ----
