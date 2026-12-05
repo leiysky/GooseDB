@@ -1026,32 +1026,26 @@ pub(crate) async fn read_parquet_footer(
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     match read_parquet_footer_inner(store, key, footer_only, listed_len, budget).await {
         Ok(value) => Ok(value),
-        // A length taken from a manifest or a listing is a hint from another
-        // system. When the object does not match it, say so: a plain "invalid
-        // footer magic" or "out of bounds" would send the reader looking at the
-        // file instead of at the stale metadata.
         // A length taken from a manifest or a listing is another system's hint.
         // When the object does not match it, point at the hint instead of at the
-        // file — but only for outcomes that are about the bytes: a cancelled or
-        // timed-out read must keep its code so callers still retry, and a short
-        // or out-of-bounds read (a recorded length that is too large) is a
-        // transport failure whose code matters to the retry policy.
+        // file, but only for outcomes that are about the bytes: a corrupted
+        // footer is re-framed, a short or out-of-bounds read stays `Transport`
+        // so callers keep retrying with the recorded length named, and anything
+        // else (cancelled, expired) is passed through so it is not misreported.
         Err(error) => Err(match (listed_len, error.code) {
             (Some(len), goose_ir::ErrorCode::DataCorruption) => {
-                exn::Exn::new(IoError::data_corruption(format!(
+                error.raise(IoError::data_corruption(format!(
                     "Parquet footer of {} does not match the recorded length {len} bytes (from the \
-                     Iceberg manifest or listing): {}",
-                    crate::redact_uri(key),
-                    error.message
+                     Iceberg manifest or listing)",
+                    crate::redact_uri(key)
                 )))
             }
             (Some(len), goose_ir::ErrorCode::Transport) => {
-                exn::Exn::new(IoError::transport(format!(
-                "reading {} with the recorded length {len} bytes (from the Iceberg manifest or \
-                 listing) failed: {}",
-                crate::redact_uri(key),
-                error.message
-            )))
+                error.raise(IoError::transport(format!(
+                    "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
+                     or listing) failed",
+                    crate::redact_uri(key)
+                )))
             }
             _ => error,
         }),
