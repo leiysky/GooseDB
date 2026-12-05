@@ -828,6 +828,36 @@ async fn reopened_http_suffix_revalidates_the_etag_before_using_persisted_bytes(
 
 #[test]
 fn a_scoped_secret_wins_over_the_environment() {
+    // The host environment must not be mutated in-process: other tests read it in
+    // parallel, and a developer machine may already have a profile configured. The
+    // cases that depend on the environment run in a child with AWS_* removed.
+    const CHILD: &str = "GOOSE_TEST_AMBIENT_SCOPED_WINS";
+    if goose_ir::GlobalContext::current()
+        .env_var_os(CHILD)
+        .is_none()
+    {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opendal_store::tests::a_scoped_secret_wins_over_the_environment",
+            ])
+            .env(CHILD, "1")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_PROFILE")
+            .env_remove("GOOSE_AMBIENT_CREDENTIALS")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     // With a scoped secret the environment is never consulted, so the two are
     // never merged; without one, ambient credentials are used only when the
     // session was allowed to read them.
@@ -838,12 +868,15 @@ fn a_scoped_secret_wins_over_the_environment() {
     assert!(super::s3_ambient_credentials(false, false)
         .unwrap()
         .is_none());
-    // (false, true) reads the environment. With nothing configured it stays
-    // unsigned so public buckets keep working; a half-set key pair is a mistake
-    // and must be reported rather than signed with an empty secret.
+    // Allowed, but nothing configured: the request stays unsigned, so a public
+    // bucket keeps working.
     assert!(super::s3_ambient_credentials(false, true)
         .unwrap()
         .is_none());
+
+    // A half-set key pair is a mistake and is reported rather than signed with an
+    // empty secret; the child process owns this environment, so mutating it here
+    // cannot affect anything else.
     std::env::set_var("AWS_ACCESS_KEY_ID", "half-set");
     let error = super::s3_ambient_credentials(false, true).unwrap_err();
     std::env::remove_var("AWS_ACCESS_KEY_ID");
