@@ -710,3 +710,111 @@ true true
 
 statement error Overflow
 SELECT DATEDIFF('microsecond',DATE '1500-07-01',DATE '312345-06-10')
+
+query TTTTTT nosort
+SELECT CEIL(-8.25)=-8,CHAR_LENGTH('界🌙')=2,LOWER('GoOsE')='goose',
+       POW(-3e0,3e0)=-27e0,DATE_ADD('month',1,DATE '2016-01-31')=DATE '2016-02-29',
+       -17 DIV 5=-3
+----
+true true true true true true
+
+query TTTTTT nosort
+SELECT CEIL(NULL) IS NULL,CHAR_LENGTH(NULL) IS NULL,LOWER(NULL) IS NULL,
+ POW(2e0,CAST(NULL AS DOUBLE)) IS NULL,DATE_ADD('day',1,CAST(NULL AS DATE)) IS NULL,
+ CAST(NULL AS INT) DIV 3 IS NULL
+----
+true true true true true true
+
+query TTTTTT nosort
+SELECT CEIL(0e0)=0e0,CHAR_LENGTH('')=0,LOWER('')='',POW(5e0,0e0)=1e0,
+ DATE_ADD('day',-1,DATE '2016-03-01')=DATE '2016-02-29',17 DIV -5=-3
+----
+true true true true true true
+
+query RITRTI nosort
+SELECT CEIL(x),CHAR_LENGTH(s),LOWER(s),POW(x,2e0),DATE_ADD('day',1,d),n DIV 3
+FROM (VALUES (3e0,'Go',DATE '2016-02-29',7)) q(x,s,d,n) WHERE n<0
+----
+
+query IIIIIII nosort
+WITH q(ts) AS (VALUES (TIMESTAMP '2016-01-03 23:59:58'),(TIMESTAMP '2016-02-29 01:02:03'),(TIMESTAMP '2019-12-31 00:00:00'))
+SELECT EXTRACT(DOW FROM ts),EXTRACT(DOY FROM ts),EXTRACT(ISOWEEK FROM ts),EXTRACT(QUARTER FROM ts),
+       EXTRACT(HOUR FROM ts),EXTRACT(MINUTE FROM ts),EXTRACT(SECOND FROM ts)
+FROM q ORDER BY ts
+----
+0 3 53 1 23 59 58
+1 60 9 1 1 2 3
+2 365 1 4 0 0 0
+
+query T nosort
+WITH q(v) AS (VALUES ('t')), typed AS (SELECT v,CAST(v AS BOOLEAN) AS c FROM q)
+SELECT TYPEOF(CAST(v AS BOOL))=TYPEOF(c) AND CAST(v AS BOOL)=c FROM typed
+----
+true
+
+query TT nosort
+WITH q(v) AS (VALUES ('界')), typed AS (SELECT v,CAST(v AS VARCHAR) AS c FROM q)
+SELECT TYPEOF(CAST(v AS CHAR))=TYPEOF(c) AND CAST(v AS CHAR)=c,
+       TYPEOF(CAST(v AS STRING))=TYPEOF(c) AND CAST(v AS STRING)=c FROM typed
+----
+true true
+
+query TT nosort
+WITH q(v) AS (VALUES (-7.125)), typed AS (SELECT v,CAST(v AS DECIMAL(8,2)) AS c FROM q)
+SELECT TYPEOF(CAST(v AS DEC(8,2)))=TYPEOF(c) AND CAST(v AS DEC(8,2))=c,
+       TYPEOF(CAST(v AS NUMERIC(8,2)))=TYPEOF(c) AND CAST(v AS NUMERIC(8,2))=c FROM typed
+----
+true true
+
+query T nosort
+WITH q(v) AS (VALUES (X'00FF')), typed AS (SELECT v,CAST(v AS BINARY) AS c FROM q)
+SELECT TYPEOF(CAST(v AS VARBINARY))=TYPEOF(c) AND CAST(v AS VARBINARY)=c FROM typed
+----
+true
+
+query TT nosort
+WITH q(v) AS (VALUES (PARSE_JSON('[7,null]'))), typed AS (SELECT v,CAST(v AS VARIANT) AS c FROM q)
+SELECT TYPEOF(CAST(v AS JSON))=TYPEOF(c) AND CAST(v AS JSON)=c,
+       TYPEOF(CAST(v AS JSONB))=TYPEOF(c) AND CAST(v AS JSONB)=c FROM typed
+----
+true true
+
+query TT nosort
+WITH q(v) AS (VALUES (1.25)), typed AS (SELECT v,CAST(v AS REAL) AS c FROM q)
+SELECT TYPEOF(CAST(v AS FLOAT4))=TYPEOF(c) AND CAST(v AS FLOAT4)=c,
+       TYPEOF(CAST(v AS FLOAT32))=TYPEOF(c) AND CAST(v AS FLOAT32)=c FROM typed
+----
+true true
+
+query TT nosort
+WITH q(v) AS (VALUES (-2.5)), typed AS (SELECT v,CAST(v AS DOUBLE) AS c FROM q)
+SELECT TYPEOF(CAST(v AS FLOAT8))=TYPEOF(c) AND CAST(v AS FLOAT8)=c,
+       TYPEOF(CAST(v AS FLOAT64))=TYPEOF(c) AND CAST(v AS FLOAT64)=c FROM typed
+----
+true true
+
+query T nosort
+WITH q(v) AS (VALUES (-32768)), typed AS (SELECT v,CAST(v AS SMALLINT) AS c FROM q)
+SELECT TYPEOF(CAST(v AS INT2))=TYPEOF(c) AND CAST(v AS INT2)=c FROM typed
+----
+true
+
+query TT nosort
+WITH q(v) AS (VALUES (2147483647)), typed AS (SELECT v,CAST(v AS INT) AS c FROM q)
+SELECT TYPEOF(CAST(v AS INT4))=TYPEOF(c) AND CAST(v AS INT4)=c,
+       TYPEOF(CAST(v AS INT32))=TYPEOF(c) AND CAST(v AS INT32)=c FROM typed
+----
+true true
+
+query TT nosort
+WITH q(v) AS (VALUES (4294967297)), typed AS (SELECT v,CAST(v AS BIGINT) AS c FROM q)
+SELECT TYPEOF(CAST(v AS INT8))=TYPEOF(c) AND CAST(v AS INT8)=c,
+       TYPEOF(CAST(v AS INT64))=TYPEOF(c) AND CAST(v AS INT64)=c FROM typed
+----
+true true
+
+query T nosort
+WITH q(v) AS (VALUES (4294967295)), typed AS (SELECT v,CAST(v AS UINTEGER) AS c FROM q)
+SELECT TYPEOF(CAST(v AS UINT))=TYPEOF(c) AND CAST(v AS UINT)=c FROM typed
+----
+true

@@ -608,3 +608,22 @@ SELECT 123,COUNT(*) FROM q WHERE x<0 HAVING TRUE
 
 statement error InvalidSql HAVING without GROUP BY
 SELECT 73 FROM (VALUES (8),(11)) q(x) WHERE x<0 HAVING TRUE
+
+# Aggregate aliases ignore null arguments. Distinct keys make both selected labels deterministic.
+query TTTT nosort
+WITH q(k,s,b) AS (VALUES (11,'lo',true),(23,'hi',false),(NULL,NULL,NULL))
+SELECT ARG_MAX(s,k),MIN_BY(s,k),EVERY(b),LISTAGG(s,',' ORDER BY k DESC) FROM q
+----
+hi lo false hi,lo
+
+query TTTT nosort
+WITH q(k,s,b) AS (VALUES (CAST(NULL AS INT),CAST(NULL AS VARCHAR),CAST(NULL AS BOOL)))
+SELECT ARG_MAX(s,k),MIN_BY(s,k),EVERY(b),LISTAGG(s,',') FROM q
+----
+NULL NULL NULL NULL
+
+query TTTT nosort
+WITH q(k,s,b) AS (VALUES (11,'x',true))
+SELECT ARG_MAX(s,k),MIN_BY(s,k),EVERY(b),LISTAGG(s,',') FROM q WHERE k<0
+----
+NULL NULL NULL NULL
