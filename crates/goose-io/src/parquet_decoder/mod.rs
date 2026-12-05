@@ -700,6 +700,69 @@ fn fixed_elem_size(dt: &DataType) -> usize {
     }
 }
 
+/// Inspect encoded page sizes and row counts before choosing a bounded native
+/// gather. A long RLE run can expand to a page of u32 IDs or definition
+/// levels even when the on-disk page is only a few bytes.
+pub(crate) fn window_decode_bounds(
+    bytes: &[u8],
+    dt: &DataType,
+    scratch_budget: usize,
+) -> Option<(usize, usize)> {
+    let mut pages = FastPageScanner::new(bytes);
+    let mut dictionary = 0usize;
+    let mut max_string = 0;
+    while let Some(page) = pages.next_page().ok()? {
+        let (count, encoding) = match page.kind {
+            RawPageKind::Dictionary { num_values } => {
+                dictionary = num_values
+                    .checked_mul(dt.nominal_byte_width())?
+                    .checked_add(page.uncompressed_size)?;
+                if dictionary > scratch_budget {
+                    return None;
+                }
+                if *dt == DataType::Utf8 {
+                    max_string = page
+                        .uncompressed_size
+                        .checked_sub(num_values.checked_mul(4)?)?;
+                }
+                continue;
+            }
+            RawPageKind::DataV1 {
+                num_values,
+                encoding,
+                ..
+            }
+            | RawPageKind::DataV2 {
+                num_values,
+                encoding,
+                ..
+            } => (num_values, encoding),
+            RawPageKind::Index => continue,
+        };
+        let encoded_dict = matches!(
+            encoding,
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+        );
+        if *dt == DataType::Utf8 && (!encoded_dict || dictionary == 0) {
+            return None;
+        }
+        // Definition levels and dictionary IDs are decoded into u32 buffers;
+        // allow another byte per row for validity and word offsets.
+        let mut width = 2 * size_of::<u32>() + 1;
+        if !encoded_dict && !matches!(dt, DataType::Decimal(..)) {
+            width += 2 * dt.nominal_byte_width();
+        }
+        let needed = count
+            .checked_mul(width)?
+            .checked_add(page.uncompressed_size)?
+            .checked_add(dictionary)?;
+        if needed > scratch_budget {
+            return None;
+        }
+    }
+    Some((dictionary, max_string))
+}
+
 #[inline]
 pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.dictionary_page_offset().is_none() {
