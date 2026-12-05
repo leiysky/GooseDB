@@ -43,14 +43,9 @@ pub(super) fn order_witnesses(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) {
     plan.for_each_child_mut(|child| order_witnesses(child, catalog));
-    let PhysicalPlan::HashJoin {
-        left, build_side, ..
-    } = plan
-    else {
+    let PhysicalPlan::HashJoin { left, .. } = plan else {
         return;
     };
-    // Candidate slot mappings are selected after ordering and projection pruning.
-    debug_assert!(matches!(build_side, BuildSide::Right));
     let Some(inner) = witness_survival(left, catalog) else {
         return;
     };
@@ -63,6 +58,7 @@ pub(super) fn order_witnesses(
     let PhysicalPlan::HashJoin {
         left,
         right,
+        build_side: outer_side,
         join_type,
         on,
         filter,
@@ -73,6 +69,7 @@ pub(super) fn order_witnesses(
         unreachable!()
     };
     let PhysicalPlan::HashJoin {
+        build_side: inner_side,
         right: other,
         join_type: other_kind,
         on: other_keys,
@@ -83,6 +80,9 @@ pub(super) fn order_witnesses(
     else {
         unreachable!()
     };
+    // Witness slot mappings for this pair are selected after projection pruning.
+    debug_assert!(matches!(inner_side, BuildSide::Right));
+    debug_assert!(matches!(outer_side, BuildSide::Right));
     std::mem::swap(right, other);
     std::mem::swap(join_type, other_kind);
     std::mem::swap(on, other_keys);
