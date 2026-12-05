@@ -32,6 +32,16 @@ struct Backing {
     hot: usize,
     pending: Option<Demand>,
     streaming: bool,
+    wake: Arc<InboxWake>,
+}
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if self.streaming && self.grant.bytes() > 0 {
+            // A producer can disconnect before sending its funded frame.
+            self.grant.clear();
+            self.wake.notify_all();
+        }
+    }
 }
 struct Demand {
     first: usize,
@@ -40,6 +50,13 @@ struct Demand {
     generation: Option<u64>,
 }
 impl ReceiveWindow {
+    pub(super) fn funded_bytes(&self) -> (usize, usize) {
+        self.backing.as_ref().map_or((0, 0), |backing| {
+            let backing = backing.lock();
+            (backing.grant.bytes(), backing.hot)
+        })
+    }
+
     pub(in crate::distributed) fn initial(&self) -> usize {
         if self.backing.is_some() {
             0
@@ -190,12 +207,17 @@ pub(super) struct CreditReturn {
 }
 impl Drop for CreditReturn {
     fn drop(&mut self) {
-        self.ingress = None;
+        let unpublished = self.ingress.take().is_some();
         let Some(window) = self.window.upgrade() else {
             return;
         };
         if let Some(b) = &window.backing {
-            b.lock().hot -= self.bytes;
+            let mut b = b.lock();
+            b.hot -= self.bytes;
+            if unpublished && b.streaming {
+                // An empty or rejected frame released ingress without queuing a HotCharge.
+                b.wake.notify_all();
+            }
             return;
         }
         window
@@ -235,7 +257,7 @@ impl WorkerInbox {
         } else {
             producers
         };
-        if seen.len() >= usize::from(owners) || !seen.insert(id.producer) {
+        if seen.len() >= usize::from(owners) || seen.contains_key(&id.producer) {
             return Err(DistributedError::data_corruption(
                 "Duplicate or excessive shuffle producers",
             ));
@@ -247,7 +269,7 @@ impl WorkerInbox {
         };
         let window =
             (total / usize::from(owners.max(1))).clamp(1, super::super::transport::MAX_FRAME_BYTES);
-        Ok(Arc::new(ReceiveWindow {
+        let receiver = Arc::new(ReceiveWindow {
             id,
             window,
             cancelled,
@@ -258,11 +280,14 @@ impl WorkerInbox {
                     hot: 0,
                     pending: None,
                     streaming: ex.streaming_open,
+                    wake: self.cv.clone(),
                 })
             }),
             remaining: std::sync::atomic::AtomicI64::new(window as i64),
             consumed: Box::new(consumed),
-        }))
+        });
+        seen.insert(id.producer, Arc::downgrade(&receiver));
+        Ok(receiver)
     }
 
     pub(in crate::distributed) fn mux_push(
@@ -332,6 +357,122 @@ impl WorkerInbox {
 mod tests {
     use super::*;
     use crate::distributed::retained::RetainedFrames;
+
+    #[test]
+    fn unfunded_frame_waits_for_another_streams_prepaid_frame() {
+        let limit = 512;
+        let pool = MemoryPool::new(limit);
+        let inbox = WorkerInbox::with_pool(pool.clone());
+        inbox.open(1);
+        inbox.open_stream_exchange(1, 2, 2, limit).unwrap();
+        inbox.open_stream_exchange(1, 3, 1, limit).unwrap();
+        let open_peer = |producer| {
+            inbox
+                .mux_open(
+                    ShuffleStreamId {
+                        job: 1,
+                        exchange: 2,
+                        producer,
+                    },
+                    2,
+                    limit,
+                    |_| {},
+                )
+                .unwrap()
+        };
+        let offer = || inbox.push_wire(1, 3, 0, vec![2; 256], limit);
+        let frame = vec![3; 256];
+        let cost = wire_chunk_cost(frame.len());
+
+        // A disconnect returns an unused grant and wakes any producer waiting for it.
+        let disconnected = open_peer(0);
+        disconnected.request(cost as u64, cost as u64).unwrap();
+        assert!(!disconnected.fund(&inbox).unwrap());
+        assert!(!offer().unwrap());
+        let observed = inbox.cv.drivers.generation();
+        drop(disconnected);
+        assert_ne!(inbox.cv.drivers.generation(), observed);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // The second peer is funded, holds ingress, then publishes. All three
+        // states occupy the same physical bytes in the worker.
+        let remote = open_peer(1);
+        remote.request(cost as u64, cost as u64).unwrap();
+        assert!(!remote.fund(&inbox).unwrap());
+        assert!(!offer().unwrap());
+        // Even after this grant drains, the larger frame cannot fit the worker pool.
+        let oversized = inbox.push_wire(1, 3, 0, vec![2; limit], 2 * limit);
+        assert_eq!(
+            oversized.unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        let ingress = remote.ingress(&inbox, frame.len()).unwrap();
+        assert!(!offer().unwrap());
+        inbox
+            .mux_push(
+                &remote,
+                0,
+                ReceivedChunk::Bytes(frame.clone()),
+                limit,
+                ingress,
+            )
+            .unwrap();
+        assert!(!offer().unwrap());
+        assert_eq!(pool.reserved_bytes(), cost);
+        assert_eq!(
+            inbox.drain_exchange_wire_chunks(1, 2).unwrap(),
+            vec![(0, frame)]
+        );
+        assert!(offer().unwrap());
+        inbox.clear(1).unwrap();
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(pool.peak_bytes() <= limit);
+    }
+
+    #[test]
+    fn unfunded_frame_reports_a_stalled_consumer() {
+        let limit = 512;
+        let pool = MemoryPool::new(limit);
+        let inbox = WorkerInbox::with_pool(pool);
+        inbox.open(1);
+        for exchange in [2, 3] {
+            inbox.open_stream_exchange(1, exchange, 1, limit).unwrap();
+        }
+        let push = |exchange| inbox.push_wire(1, exchange, 0, vec![1; 256], limit * 2);
+        assert!(push(2).unwrap());
+        assert!(!push(3).unwrap());
+
+        // No consumer runs for exchange 2. Advance the observed deadline and
+        // send a wake with no memory release, as another pipeline might do.
+        inbox
+            .inner
+            .lock()
+            .jobs
+            .get_mut(&1)
+            .unwrap()
+            .exchanges
+            .get_mut(&3)
+            .unwrap()
+            .buckets
+            .get_mut(&0)
+            .unwrap()
+            .capacity_wait
+            .as_mut()
+            .unwrap()
+            .deadline = fastant::Instant::now();
+        inbox.cv.notify_all();
+        let error = push(3).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert!(error
+            .message
+            .contains("shuffle inbox backing reservation refused"));
+        assert!(error
+            .message
+            .contains(&format!("exchange=2 inbox={}", wire_chunk_cost(256))));
+
+        inbox.drain_exchange_wire_chunks(1, 2).unwrap();
+        assert!(push(3).unwrap());
+    }
 
     #[test]
     fn credit_wait_distinguishes_live_consumers_from_sealed_frames() {

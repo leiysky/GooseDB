@@ -1024,6 +1024,41 @@ pub(crate) async fn read_parquet_footer(
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    match read_parquet_footer_inner(store, key, footer_only, listed_len, budget).await {
+        Ok(value) => Ok(value),
+        // A length taken from a manifest or a listing is another system's hint.
+        // When the object does not match it, point at the hint instead of at the
+        // file, but only for outcomes that are about the bytes: a corrupted
+        // footer is re-framed, a short or out-of-bounds read stays `Transport`
+        // so callers keep retrying with the recorded length named, and anything
+        // else (cancelled, expired) is passed through so it is not misreported.
+        Err(error) => Err(match (listed_len, error.code) {
+            (Some(len), goose_ir::ErrorCode::DataCorruption) => {
+                error.raise(IoError::data_corruption(format!(
+                    "Parquet footer of {} does not match the recorded length {len} bytes (from the \
+                     Iceberg manifest or listing)",
+                    crate::redact_uri(key)
+                )))
+            }
+            (Some(len), goose_ir::ErrorCode::Transport) => {
+                error.raise(IoError::transport(format!(
+                    "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
+                     or listing) failed",
+                    crate::redact_uri(key)
+                )))
+            }
+            _ => error,
+        }),
+    }
+}
+
+async fn read_parquet_footer_inner(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     const INITIAL_TAIL_BYTES: u64 = 64 * 1024;
     let limit = if footer_only { 8 } else { INITIAL_TAIL_BYTES };
     let suffix = if listed_len.is_none() {

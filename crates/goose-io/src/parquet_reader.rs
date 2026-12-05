@@ -1745,7 +1745,7 @@ impl TableSource for ParquetTableSource {
             .iter()
             .any(|&col| col >= self.physical_schema.len())
         {
-            return Err(exn::Exn::new(IoError::data_corruption(
+            return Err(exn::Exn::new(IoError::internal(
                 "Parquet projection index is outside the table schema",
             )));
         }
@@ -2037,7 +2037,7 @@ impl ParquetTableSource {
             None => (0..self.schema().len()).collect(),
         };
         if full_proj.iter().any(|&col| col >= self.schema.len()) {
-            return Err(exn::Exn::new(IoError::data_corruption(
+            return Err(exn::Exn::new(IoError::internal(
                 "Parquet projection index is outside the table schema",
             )));
         }

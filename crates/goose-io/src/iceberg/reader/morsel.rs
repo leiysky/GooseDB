@@ -505,36 +505,3 @@ fn eval_lineage_column(
     }
     Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)
 }
-
-pub(super) fn collect_expr_col_indices(expr: &Expr, schema: &Schema, out: &mut Vec<usize>) {
-    match expr {
-        Expr::Column { name, .. } => {
-            if let Some(ci) = schema.index_of(name) {
-                out.push(ci);
-            }
-        }
-        Expr::BinaryExpr { left, right, .. } => {
-            collect_expr_col_indices(left, schema, out);
-            collect_expr_col_indices(right, schema, out);
-        }
-        Expr::UnaryExpr { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Alias { expr, .. } => collect_expr_col_indices(expr, schema, out),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_col_indices(expr, schema, out);
-            collect_expr_col_indices(low, schema, out);
-            collect_expr_col_indices(high, schema, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_expr_col_indices(expr, schema, out);
-            for item in list {
-                collect_expr_col_indices(item, schema, out);
-            }
-        }
-        _ => {}
-    }
-}

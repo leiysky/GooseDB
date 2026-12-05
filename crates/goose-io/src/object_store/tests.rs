@@ -376,3 +376,203 @@ async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
     .await
     .unwrap();
 }
+
+/// Writes a small but not tiny Parquet object so length tests have room above and below.
+fn write_rows(schema: Arc<parquet::schema::types::Type>) -> Vec<u8> {
+    use parquet::file::writer::SerializedFileWriter;
+
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    while let Some(mut column) = group.next_column().unwrap() {
+        let values: Vec<i32> = (0..2_000).collect();
+        column
+            .typed::<parquet::data_type::Int32Type>()
+            .write_batch(&values, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
+    group.close().unwrap();
+    writer.into_inner().unwrap()
+}
+
+/// Counts size probes (`file_len`) so a test can assert when a known length was used.
+struct StatCountingStore {
+    inner: Arc<dyn ObjectStore>,
+    stats: Arc<AtomicU64>,
+    gets: Arc<AtomicU64>,
+}
+
+impl ObjectStore for StatCountingStore {
+    fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        self.stats.fetch_add(1, Ordering::Relaxed);
+        self.inner.file_len(key)
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_range(key, start, len)
+    }
+}
+
+#[test]
+fn a_known_length_skips_the_size_probe_and_an_unknown_one_probes_once() {
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(parse_message_type("message test { REQUIRED INT32 value; }").unwrap());
+    let data = write_rows(schema);
+    let len = data.len() as u64;
+    let inner: Arc<dyn ObjectStore> = Arc::new(MemObjectStore {
+        data: data.into(),
+        metrics: ObjectStoreMetrics::new(),
+    });
+
+    // Known length: read the footer from the recorded size, no probe.
+    let stats = Arc::new(AtomicU64::new(0));
+    let gets = Arc::new(AtomicU64::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(StatCountingStore {
+        inner: Arc::clone(&inner),
+        stats: Arc::clone(&stats),
+        gets: Arc::clone(&gets),
+    });
+    let (file_len, _) =
+        load_parquet_metadata_from_store_with_len(&store, "known.parquet", Some(len)).unwrap();
+    assert_eq!(file_len, len);
+    assert_eq!(
+        stats.load(Ordering::Relaxed),
+        0,
+        "a known length must not probe the object"
+    );
+    assert_eq!(gets.load(Ordering::Relaxed), 1);
+
+    // No recorded length (a manifest that stores 0 maps to None) means one probe.
+    let stats = Arc::new(AtomicU64::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(StatCountingStore {
+        inner,
+        stats: Arc::clone(&stats),
+        gets: Arc::new(AtomicU64::new(0)),
+    });
+    let (file_len, _) =
+        load_parquet_metadata_from_store_with_len(&store, "known.parquet", None).unwrap();
+    assert_eq!(file_len, len);
+    assert_eq!(
+        stats.load(Ordering::Relaxed),
+        1,
+        "an unknown length probes once"
+    );
+}
+
+#[test]
+fn a_recorded_length_that_disagrees_with_the_object_is_reported() {
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(parse_message_type("message test { REQUIRED INT32 value; }").unwrap());
+    let data: Bytes = write_rows(schema).into();
+    let actual = data.len() as u64;
+    let store: Arc<dyn ObjectStore> = Arc::new(MemObjectStore {
+        data: data.clone(),
+        metrics: ObjectStoreMetrics::new(),
+    });
+
+    assert!(
+        actual > 512,
+        "the fixture must be large enough to shorten: {actual}"
+    );
+
+    // Too small: the footer window starts past the real end of the file, so the
+    // magic check fails. That is a corruption report about the bytes.
+    let error =
+        load_parquet_metadata_from_store_with_len(&store, "stale.parquet", Some(actual - 100))
+            .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::DataCorruption,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("does not match the recorded length"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("stale.parquet"), "{}", error.message);
+
+    // Too large: the range read runs past the object. Keeping Transport keeps
+    // the retry policy intact; the message still points at the recorded length.
+    let error =
+        load_parquet_metadata_from_store_with_len(&store, "stale.parquet", Some(actual + 512))
+            .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Transport,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("recorded length"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains(&(actual + 512).to_string()),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("stale.parquet"), "{}", error.message);
+}
+
+/// Fails every range read with the error it was built from.
+struct FailingStore {
+    error: IoError,
+}
+
+impl ObjectStore for FailingStore {
+    fn file_len<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async { Ok(4096) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _start: u64,
+        _len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        let error = self.error.clone();
+        Box::pin(async move { Err(exn::Exn::new(error)) })
+    }
+}
+
+#[test]
+fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
+    let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
+        error: IoError::new(goose_ir::ErrorCode::Cancelled, "query cancelled"),
+    });
+    let error = load_parquet_metadata_from_store_with_len(&store, "cancelled.parquet", Some(4096))
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Cancelled,
+        "a cancelled read must stay cancellable: {}",
+        error.message
+    );
+    assert!(!error.message.contains("does not match the recorded length"));
+
+    // A deadline that expired surfaces as Timeout from the read path; a recorded
+    // length must not rewrite it either.
+    let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
+        error: IoError::new(goose_ir::ErrorCode::Expired, "deadline expired"),
+    });
+    let error = load_parquet_metadata_from_store_with_len(&store, "deadline.parquet", Some(4096))
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Expired,
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("does not match the recorded length"));
+}

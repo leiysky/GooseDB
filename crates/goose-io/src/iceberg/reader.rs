@@ -38,7 +38,6 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::RowVector;
-use morsel::collect_expr_col_indices;
 use morsel::stream_adapted_iceberg_morsel;
 pub use morsel::IcebergAdaptedMorsel;
 use parquet::file::metadata::ParquetMetaData;
@@ -1627,7 +1626,7 @@ impl TableSource for IcebergTableSource {
             None => (0..self.schema.len()).collect(),
         };
         if proj_indices.iter().any(|&col| col >= self.schema.len()) {
-            return Err(exn::Exn::new(IoError::data_corruption(
+            return Err(exn::Exn::new(IoError::internal(
                 "Iceberg projection index is outside the table schema",
             )));
         }
@@ -1696,18 +1695,6 @@ impl TableSource for IcebergTableSource {
         let mut morsel_slot_ids: Vec<Option<usize>> = Vec::new();
         let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
-
-        let mut prefetch_cols = proj_indices.clone();
-        for expr in filters {
-            collect_expr_col_indices(expr, &self.schema, &mut prefetch_cols);
-        }
-        for rf in runtime_filters {
-            if let Some(ci) = self.schema.index_of(&rf.column_name) {
-                prefetch_cols.push(ci);
-            }
-        }
-        prefetch_cols.sort_unstable();
-        prefetch_cols.dedup();
 
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
@@ -1837,11 +1824,6 @@ impl TableSource for IcebergTableSource {
                 pread: footer.local.as_ref().map(|(file, _)| file),
                 tail_bytes: None,
             };
-            let index_cols = prefetch_cols
-                .iter()
-                .copied()
-                .filter_map(direct)
-                .collect::<Vec<_>>();
             let mut rg_offset = 0u64;
             let mut surviving_groups = Vec::new();
             for rg_idx in 0..meta.num_row_groups() {
@@ -1871,7 +1853,7 @@ impl TableSource for IcebergTableSource {
                     footer.indexes.plan(
                         &index_file,
                         rg_idx,
-                        &index_cols,
+                        &planned_leaves,
                         Some(&page_predicates),
                         self.store.as_ref(),
                         self.object_store_opts.coalesce,
@@ -1904,7 +1886,7 @@ impl TableSource for IcebergTableSource {
                 let slot_id_opt =
                     if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
                     {
-                        let cols = prefetch_cols
+                        let cols = planned_leaves
                             .iter()
                             .map(|&ci| {
                                 let (start, len) = rg_meta.column(ci).byte_range();
