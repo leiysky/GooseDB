@@ -234,8 +234,16 @@ impl DiskSpillRuntime {
             .collect();
         let path = self.inner.dir.join(format!("{safe_tag}_{file_seq}.gsf"));
         let file = File::create(&path).map_err(|e| {
+            let category = if tag == "exchange" {
+                "sender_retained_frame"
+            } else if tag.starts_with("inbox_") {
+                "receiver_batch"
+            } else {
+                "operator_spill"
+            };
+            crate::execution_log::resource_error(category, "create", &e);
             exn::Exn::new(IoError::internal(format!(
-                "Failed to create spill file {}: {e}",
+                "Failed to create spill file {}: {e} [resource={category}]",
                 path.display()
             )))
         })?;

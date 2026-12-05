@@ -162,9 +162,19 @@ impl ControlPlane {
         bytes: u64,
         state: &catalog::CatalogState,
         session: &SessionContext,
+        roster: Option<&[WorkerEntry]>,
     ) -> (RoutingMode, Vec<String>) {
         if state.can_distribute_with_session(plan, session) {
-            let workers = self.cluster.healthy_workers();
+            let workers = roster.map_or_else(
+                || self.cluster.healthy_workers(),
+                |entries| {
+                    entries
+                        .iter()
+                        .filter(|w| w.state == crate::cluster::WorkerLifecycleState::Healthy)
+                        .cloned()
+                        .collect()
+                },
+            );
             let cfg = session.config();
             let threshold = self.cluster.scale_out_threshold_bytes();
             if !workers.is_empty()
@@ -289,7 +299,7 @@ impl ControlPlane {
             }
             return (RoutingMode::LocalScaleUp, ExecutionMode::Local);
         }
-        let (mode, worker_addrs) = self.choose_routing(plan, bytes, state, session);
+        let (mode, worker_addrs) = self.choose_routing(plan, bytes, state, session, None);
         match mode {
             RoutingMode::DistributedCluster => {
                 (mode, ExecutionMode::DistributedTcp { worker_addrs })

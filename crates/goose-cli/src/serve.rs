@@ -602,6 +602,13 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .map(|host| host.trim().to_owned())
         .filter(|host| !host.is_empty());
     let threads = resolved.common_threads.unwrap_or_else(default_threads);
+    crate::execution_log::startup(
+        "serve",
+        None,
+        threads,
+        resolved.memory_limit_bytes,
+        resolved.scratch_dir.as_deref(),
+    );
     let config = ControlPlaneConfig {
         mode: "serve".into(),
         coordinator_advertise_host: advertised_host.clone(),

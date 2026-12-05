@@ -21,6 +21,7 @@ use crate::common::CliFixture;
 fn cli_idle_exit_secs_exits_cleanly_zero() {
     let bin = env!("CARGO_BIN_EXE_goose");
     let output = Command::new(bin)
+        .env_remove("RUST_LOG")
         .args([
             "serve",
             "--http",
@@ -32,6 +33,20 @@ fn cli_idle_exit_secs_exits_cleanly_zero() {
         ])
         .output()
         .expect("spawn goose serve --idle-exit-secs 1");
+    let startup = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "startup")
+        .expect("structured startup event");
+    assert_eq!(startup["role"], "serve");
+    assert_eq!(startup["level"], "INFO");
+    for key in ["job_id", "stage", "fragment", "attempt", "worker_id"] {
+        assert!(startup.get(key).is_some_and(serde_json::Value::is_null));
+    }
+    #[cfg(unix)]
+    assert!(
+        startup["fd_soft_limit"].as_u64().unwrap() <= startup["fd_hard_limit"].as_u64().unwrap()
+    );
     assert!(
         output.status.success(),
         "goose serve --idle-exit-secs 1 failed: status={:?}, stderr={}",

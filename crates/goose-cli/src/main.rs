@@ -19,6 +19,7 @@ mod client;
 mod config;
 mod diagnostic;
 mod error;
+mod execution_log;
 mod job;
 mod output;
 mod platform;
@@ -41,7 +42,11 @@ fn main() {
         Err(e) => e.exit(),
     };
 
-    let _ = logforth::starter_log::stderr().try_apply();
+    if matches!(&cli.command, Command::Serve(_) | Command::Worker(_)) {
+        execution_log::install();
+    } else {
+        let _ = logforth::starter_log::stderr().try_apply();
+    }
 
     if let Command::Workspace(args) = &cli.command {
         std::process::exit(workspace_tools::run(args));

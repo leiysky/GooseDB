@@ -48,6 +48,7 @@ use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
+pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 
 use super::protocol::EncodedStageScan;
