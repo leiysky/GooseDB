@@ -387,6 +387,19 @@ mod maintenance_tests {
             &entries,
         )
         .unwrap();
+        // Rewriting the manifest changes its length; the manifest list records it,
+        // so keep the two consistent or the reader (rightly) reports a mismatch.
+        let mut list = read_manifest_list(&ml_path).unwrap();
+        list[0].manifest_length = std::fs::metadata(&m_path).unwrap().len() as i64;
+        goose_io::iceberg::manifest::write_manifest_list_with_meta(
+            &ml_path,
+            &list,
+            meta.format_version as u8,
+            snap.snapshot_id,
+            snap.parent_snapshot_id,
+            snap.sequence_number,
+        )
+        .unwrap();
         std::fs::rename(&orig, &moved).unwrap();
 
         let catalog = ControlCatalog::new(ExecutionConfig::default());
