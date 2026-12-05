@@ -600,6 +600,15 @@ fn nan_footer_bounds_preserve_finite_and_nan_rows() {
             .unwrap();
         fs::write(&fixture.0, bytes).unwrap();
 
+        let reader = SerializedFileReader::new(File::open(&fixture.0).unwrap()).unwrap();
+        let Some(Statistics::Double(bounds)) =
+            reader.metadata().row_group(0).column(0).statistics()
+        else {
+            panic!("expected explicit floating-point bounds");
+        };
+        assert_eq!(bounds.min_opt().unwrap().to_bits(), min.to_bits());
+        assert_eq!(bounds.max_opt().unwrap().to_bits(), max.to_bits());
+
         let source = ParquetTableSource::open("readings", vec![fixture.0.clone()]).unwrap();
         for (op, value, expected) in [
             (BinaryOp::Gt, 24.0, 1),
