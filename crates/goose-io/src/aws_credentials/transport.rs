@@ -37,7 +37,7 @@ pub(crate) struct WorkloadTransport {
     pub resolver: Arc<Resolver>,
 }
 
-struct SavedBody(Option<Buffer>);
+pub(super) struct SavedBody(pub(super) Option<Buffer>);
 impl Stream for SavedBody {
     type Item = opendal::Result<Buffer>;
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {

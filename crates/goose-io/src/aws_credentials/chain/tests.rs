@@ -115,6 +115,7 @@ fn fixture(sources: &[Source]) -> (Resolver, Arc<AtomicUsize>) {
         Chain {
             sources: sources.to_vec(),
             region: "us-east-1".into(),
+            regional_sts: true,
             profile: None,
             role: None,
             refresh_before_ms: 300000,
@@ -219,4 +220,75 @@ async fn proactive_refresh_falls_back_only_until_hard_expiry() {
         2
     );
     assert!(resolver.get_with_clock(|| hard).await.is_err());
+}
+
+#[tokio::test]
+async fn s3_replays_once_only_on_explicit_expiration() {
+    use http::Request;
+    use http::Response;
+    use http::StatusCode;
+    use opendal::Buffer;
+    use opendal::HttpBody;
+    use opendal::HttpTransport;
+    use opendal::HttpTransporter;
+
+    use crate::aws_credentials::transport::WorkloadTransport;
+    struct Endpoint {
+        code: StatusCode,
+        xml: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+    impl HttpTransport for Endpoint {
+        async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            assert!(req.headers().contains_key("authorization"));
+            assert_eq!(req.body().to_bytes().as_ref(), b"test content");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = Buffer::from(self.xml.as_bytes());
+            Ok(Response::builder()
+                .status(self.code)
+                .body(HttpBody::new(
+                    crate::aws_credentials::transport::SavedBody(Some(body)),
+                    Some(self.xml.len() as u64),
+                ))
+                .unwrap())
+        }
+    }
+    let expired = "<Error><Code>ExpiredToken</Code></Error>";
+    for (code, xml, attempts) in [
+        (StatusCode::UNAUTHORIZED, "", 2),
+        (StatusCode::BAD_REQUEST, expired, 2),
+        (
+            StatusCode::BAD_REQUEST,
+            "<Error><Code>InvalidArgument</Code></Error>",
+            1,
+        ),
+        (StatusCode::FORBIDDEN, expired, 1),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (resolver, identity_calls) = fixture(&[Source::Container]);
+        let transport = WorkloadTransport {
+            inner: HttpTransporter::new(Endpoint {
+                code,
+                xml,
+                calls: calls.clone(),
+            }),
+            resolver: Arc::new(resolver),
+        };
+        let req = Request::put("https://example.s3.us-east-1.amazonaws.com/object")
+            .body(Buffer::from("test content".as_bytes()))
+            .unwrap();
+        let mut resp = transport.fetch(req).await.unwrap();
+        assert_eq!(resp.status(), code);
+        assert_eq!(
+            resp.body_mut()
+                .to_buffer()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            xml.as_bytes()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        assert_eq!(identity_calls.load(Ordering::SeqCst), attempts);
+    }
 }

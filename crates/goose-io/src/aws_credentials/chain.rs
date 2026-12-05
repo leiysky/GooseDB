@@ -59,6 +59,7 @@ impl Role {
         ctx: &Context,
         base: Credential,
         region: &str,
+        regional_sts: bool,
     ) -> reqsign_core::Result<Credential> {
         let mut source =
             StaticCredentialProvider::new(&base.access_key_id, &base.secret_access_key);
@@ -67,8 +68,10 @@ impl Role {
         }
         let signer = Signer::new(ctx.clone(), source, RequestSigner::new("sts", region));
         let mut role = AssumeRoleCredentialProvider::new(self.arn.clone(), signer)
-            .with_region(region.to_owned())
-            .with_regional_sts_endpoint();
+            .with_region(region.to_owned());
+        if regional_sts {
+            role = role.with_regional_sts_endpoint();
+        }
         if let Some(id) = &self.external_id {
             role = role.with_external_id(id.clone());
         }
@@ -88,6 +91,7 @@ async fn profile_chain(
     ctx: &Context,
     name: Option<&str>,
     region: &str,
+    regional_sts: bool,
 ) -> reqsign_core::Result<Option<Credential>> {
     let mut name = name
         .map(str::to_owned)
@@ -132,7 +136,7 @@ async fn profile_chain(
             ));
         };
         for role in roles.iter().rev() {
-            base = role.assume(ctx, base, region).await?;
+            base = role.assume(ctx, base, region, regional_sts).await?;
         }
         return Ok(Some(base));
     }
@@ -143,6 +147,7 @@ pub(crate) struct Chain {
     pub sources: Vec<Source>,
     pub profile: Option<String>,
     pub region: String,
+    pub regional_sts: bool,
     pub role: Option<Role>,
     pub refresh_before_ms: i64,
 }
@@ -158,14 +163,21 @@ impl Chain {
             let found = match source {
                 Source::Env => EnvCredentialProvider::new().provide_credential(ctx).await?,
                 Source::Profile => {
-                    profile_chain(ctx, self.profile.as_deref(), &self.region).await?
+                    profile_chain(
+                        ctx,
+                        self.profile.as_deref(),
+                        &self.region,
+                        self.regional_sts,
+                    )
+                    .await?
                 }
                 Source::WebIdentity => {
-                    AssumeRoleWithWebIdentityCredentialProvider::new()
-                        .with_region(self.region.clone())
-                        .with_regional_sts_endpoint()
-                        .provide_credential(ctx)
-                        .await?
+                    let mut provider = AssumeRoleWithWebIdentityCredentialProvider::new()
+                        .with_region(self.region.clone());
+                    if self.regional_sts {
+                        provider = provider.with_regional_sts_endpoint();
+                    }
+                    provider.provide_credential(ctx).await?
                 }
                 Source::Container
                     if ctx.env_var("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_none()
@@ -184,7 +196,10 @@ impl Chain {
             };
             if let Some(base) = found {
                 return match &self.role {
-                    Some(role) => role.assume(&contexts.sts, base, &self.region).await,
+                    Some(role) => {
+                        role.assume(&contexts.sts, base, &self.region, self.regional_sts)
+                            .await
+                    }
                     None => Ok(base),
                 };
             }

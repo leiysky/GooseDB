@@ -281,6 +281,7 @@ impl SecretSpec {
                     | "role_arn"
                     | "external_id"
                     | "role_session_name"
+                    | "sts_endpoint"
                     | "refresh_before"
                     | "duration"
             ) {
@@ -327,6 +328,7 @@ impl SecretSpec {
         } else {
             None
         };
+        let endpoint = opts.remove("sts_endpoint");
         let region = opts
             .get("region")
             .map(String::as_str)
@@ -339,7 +341,28 @@ impl SecretSpec {
         {
             exn::bail!(IoError::invalid_sql("Invalid AWS workload region"));
         }
+        let suffix = if region.starts_with("cn-") {
+            "amazonaws.com.cn"
+        } else {
+            "amazonaws.com"
+        };
+        let regional_sts = match endpoint
+            .as_deref()
+            .map(|s| s.strip_suffix('/').unwrap_or(s))
+        {
+            None => true,
+            Some(url) if url == format!("https://sts.{region}.{suffix}") => true,
+            Some(url)
+                if url == format!("https://sts.{suffix}") && !region.starts_with("us-gov-") =>
+            {
+                false
+            }
+            _ => exn::bail!(IoError::invalid_sql(
+                "Expected an AWS STS endpoint for the workload region"
+            )),
+        };
         let chain = Chain {
+            regional_sts,
             sources,
             region: region.to_owned(),
             profile: opts.remove("profile"),
