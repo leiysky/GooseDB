@@ -370,6 +370,52 @@ mod tests {
     use goose_vector::Vector;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_producer_frames_bound_descriptors_and_survive_inflight_cleanup() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        let store = RetainedFrames::new(MemoryPool::new(256));
+        let cancelled = AtomicBool::new(false);
+        for seq in 0..1024u64 {
+            let mut bytes = Vec::with_capacity(512);
+            bytes.extend_from_slice(&seq.to_le_bytes());
+            store
+                .write(1, (7, 1, seq), Arc::new(bytes), Some(&spill), &cancelled)
+                .unwrap();
+        }
+        assert_eq!(spill.files_created(), 1024);
+        for seq in (0..1024u64).rev() {
+            assert_eq!(
+                store.read(1, (7, 1, seq)).unwrap().as_deref(),
+                Some(seq.to_le_bytes().as_slice())
+            );
+        }
+        let open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|path| {
+                path.starts_with(disk.query_dir())
+                    && path.extension().is_some_and(|ext| ext == "gsf")
+            })
+            .count();
+        assert!(open <= 1, "{open} open retained spill files");
+        let key = (7, 1, 431);
+        let inflight = store.jobs.lock()[&1][&key].clone();
+        store.clear(1);
+        assert!(store.read(1, key).unwrap().is_none());
+        let Frame::Spilled { reader, .. } = inflight.as_ref() else {
+            panic!("expected cold frame")
+        };
+        assert_eq!(reader.read_wire_chunk(0).unwrap(), 431u64.to_le_bytes());
+        drop(inflight);
+        assert_eq!(std::fs::read_dir(disk.query_dir()).unwrap().count(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn committed_local_rows_share_vectors_and_encode_once_for_remote_readers() {
         let pool = MemoryPool::new(1 << 20);

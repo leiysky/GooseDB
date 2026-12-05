@@ -45,6 +45,7 @@ const SPILL_DIR_PREFIX: &str = ".goose-spill-";
 
 struct SpillQueryDir {
     dir: PathBuf,
+    last_read: Mutex<Option<(PathBuf, PreadFile)>>,
     owner: Mutex<Option<SpillOwner>>,
     bytes_spilled: AtomicU64,
     files_created: AtomicU64,
@@ -149,6 +150,7 @@ impl DiskSpillRuntime {
         Self {
             inner: Arc::new(SpillQueryDir {
                 dir,
+                last_read: Mutex::default(),
                 owner: Mutex::default(),
                 bytes_spilled: AtomicU64::new(0),
                 files_created: AtomicU64::new(0),
@@ -298,8 +300,40 @@ struct SpillFile {
     pages: IoMemoryCharge,
 }
 
+impl SpillFile {
+    // Consecutive blocks of a run share one descriptor. A concurrent read
+    // holds its own Arc even if another reader replaces this cache entry.
+    fn reader(&self) -> exn::Result<PreadFile, IoError> {
+        let cache = &self.query_dir.last_read;
+        {
+            let last = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((path, reader)) = last.as_ref() {
+                if path == &self.path {
+                    return Ok(reader.clone());
+                }
+            }
+        }
+        let reader = PreadFile::open(&self.path)?;
+        let previous = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((self.path.clone(), reader.clone()));
+        drop(previous);
+        Ok(reader)
+    }
+}
+
 impl Drop for SpillFile {
     fn drop(&mut self) {
+        let mut last = self
+            .query_dir
+            .last_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_some_and(|(path, _)| path == &self.path) {
+            *last = None;
+        }
+        drop(last);
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -338,10 +372,10 @@ impl DiskSpillFileWriter {
                 .map_err(|e| exn::Exn::new(crate::local_access_error(&self.file.path, e)))?;
         }
         drop(self.writer);
-        let pread = PreadFile::open(&self.file.path)?;
+        // Queued runs retain the file and index. Reads share the runtime’s bounded descriptor
+        // cache.
         Ok(DiskSpillFileReader {
             file: self.file,
-            pread,
             index: self.index,
         })
     }
@@ -490,7 +524,6 @@ impl SpillFileWriter for DiskSpillFileWriter {
 /// Thread-safe random-access spill reader decompressing LZ4 blocks directly into 64B-aligned
 /// [`goose_vector::AlignedSlab`]s and mounting [`RowVector`]s with zero extra payload copy.
 pub struct DiskSpillFileReader {
-    pread: PreadFile,
     file: SpillFile,
     index: Vec<BatchIndex>,
 }
@@ -539,7 +572,9 @@ impl SpillFileReader for DiskSpillFileReader {
         let mut bytes = vec![0; entry.total_uncompressed_len];
         {
             let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-            self.pread.read_exact_at(block.file_offset, &mut bytes)?;
+            self.file
+                .reader()?
+                .read_exact_at(block.file_offset, &mut bytes)?;
         }
         if crc32fast::hash(&bytes) != block.crc32 {
             exn::bail!(IoError::data_corruption("Spill wire chunk CRC32 mismatch"));
@@ -561,14 +596,14 @@ impl SpillFileReader for DiskSpillFileReader {
         let dst_all = slab.as_mut_slice();
         let mut dst_pos = 0usize;
         let mut compressed = Vec::with_capacity(entry.compressed_scratch_bytes());
+        let pread = self.file.reader()?;
         for chunk in &entry.chunks {
             let comp_len = chunk.compressed_len as usize;
             let ulen = chunk.uncompressed_len as usize;
             compressed.resize(comp_len, 0);
             {
                 let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-                self.pread
-                    .read_exact_at(chunk.file_offset, &mut compressed)?;
+                pread.read_exact_at(chunk.file_offset, &mut compressed)?;
             }
             let actual_crc = crc32fast::hash(&compressed);
             if actual_crc != chunk.crc32 {

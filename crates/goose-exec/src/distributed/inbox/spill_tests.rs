@@ -368,3 +368,36 @@ fn drain_keeps_earlier_hot_wire_charged_while_encoding_later_batches() {
     assert_eq!(frames.len(), 2);
     assert_eq!(worker.reserved_bytes(), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paused_consumers_do_not_pin_a_descriptor_per_sealed_run() {
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    let disk = Arc::new(DiskSpillRuntime::new(&root));
+    let inbox = WorkerInbox::default();
+    inbox.open_with_spill(1, Some(disk.clone()));
+    let wire = encode_row_vector_chunk(&[batch(7)]);
+    for round in 1..=8 {
+        for bucket in 0..4 {
+            for _ in 0..32 {
+                assert!(inbox.push_wire(1, 7, bucket, wire.clone(), 1).unwrap());
+            }
+        }
+        assert!(disk.files_created() >= round * 4);
+        let open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|path| {
+                path.starts_with(disk.query_dir())
+                    && path.extension().is_some_and(|ext| ext == "gsf")
+            })
+            .count();
+        assert!(open <= 4, "{open} descriptors after round {round}");
+    }
+    let chunks = inbox.drain_exchange_wire_chunks(1, 7).unwrap();
+    assert_eq!(chunks.len(), 4 * 8 * 32);
+    assert!(chunks.iter().all(|(_, bytes)| *bytes == wire));
+    inbox.clear(1).unwrap();
+    drop(disk);
+    std::fs::remove_dir_all(root).unwrap();
+}
