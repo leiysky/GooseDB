@@ -136,6 +136,47 @@ mod tests {
     }
 
     #[test]
+    fn a_single_sql_scan_outlives_its_first_aws_session() {
+        use goose_io::aws_credentials::rotation_fixture::RotatingStore;
+        use goose_io::write_parquet_file;
+        use goose_io::ObjectStoreScanMode;
+        use goose_io::ObjectStoreScanOptions;
+        use goose_io::ParquetTableSource;
+        let tmp =
+            std::env::temp_dir().join(format!("goose-rotation-{}.parquet", std::process::id()));
+        let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+        let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap();
+        let row = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        write_parquet_file(&tmp, &schema, &[row], 1).unwrap();
+        let store = Arc::new(RotatingStore::new(std::fs::read(&tmp).unwrap()));
+        std::fs::remove_file(tmp).unwrap();
+        let keys = (0..8).map(|i| format!("part-{i}.parquet")).collect();
+        let table = ParquetTableSource::open_keys_with_object_store(
+            "input",
+            keys,
+            store.clone(),
+            ObjectStoreScanOptions {
+                mode: ObjectStoreScanMode::NaiveSerial,
+                io_concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.register_table("input", Arc::new(table));
+        let start = store.elapsed_ms();
+        let issued = store.issued();
+        let rows = ctx
+            .fixture_query("SELECT MAX(n + 1) AS largest FROM input")
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert_eq!(rows[0].get_row(0)[0], ScalarValue::Int64(8));
+        assert!(store.elapsed_ms() - start > 900_000);
+        assert!(store.issued() > issued);
+    }
+
+    #[test]
     fn test_object_store_sql_join_agg_and_limit_cancellation() {
         use goose_exec::ExecutionConfig;
         use goose_io::write_parquet_file;

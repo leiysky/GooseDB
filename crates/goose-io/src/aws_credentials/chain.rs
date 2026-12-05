@@ -224,9 +224,9 @@ struct State {
 }
 
 pub(crate) struct Contexts {
-    sts: Context,
-    container: Context,
-    imds: Context,
+    pub(super) sts: Context,
+    pub(super) container: Context,
+    pub(super) imds: Context,
 }
 
 impl Contexts {
@@ -263,7 +263,10 @@ impl Resolver {
         self.get_with_clock(|| self.host.now_unix_millis()).await
     }
 
-    async fn get_with_clock(&self, now_ms: impl Fn() -> i64) -> reqsign_core::Result<Lease> {
+    pub(super) async fn get_with_clock(
+        &self,
+        now_ms: impl Fn() -> i64,
+    ) -> reqsign_core::Result<Lease> {
         let mut state = self.state.lock().await;
         if let Some(lease) = &state.active {
             if now_ms() < state.next_refresh {

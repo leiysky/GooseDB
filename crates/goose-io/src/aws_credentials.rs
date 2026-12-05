@@ -16,6 +16,8 @@
 
 pub(crate) mod chain;
 mod host;
+#[cfg(feature = "credential-test-fixtures")]
+pub mod rotation_fixture;
 pub(crate) mod transport;
 
 use std::path::Path;
