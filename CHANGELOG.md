@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. Preserve the backing pool’s reservation error when admission cannot proceed.
+- Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. After 15 seconds without additional capacity, an unfunded input reports the memory error and the exchanges holding bytes.
 
 - Resolve an Iceberg table's current metadata in two object-store requests instead of five: the directory listing already names the newest metadata file, so `version-hint.text` is only read when the listing is ambiguous (no versioned name, or several entries share the highest version, where the hint is the tie-break), and discovery hands the metadata it parsed to the reader instead of letting it re-read the same object.
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.

@@ -50,10 +50,10 @@ struct Demand {
     generation: Option<u64>,
 }
 impl ReceiveWindow {
-    pub(super) fn has_funded_bytes(&self) -> bool {
-        self.backing.as_ref().is_some_and(|backing| {
+    pub(super) fn funded_bytes(&self) -> (usize, usize) {
+        self.backing.as_ref().map_or((0, 0), |backing| {
             let backing = backing.lock();
-            backing.grant.bytes() != 0 || backing.hot != 0
+            (backing.grant.bytes(), backing.hot)
         })
     }
 
@@ -427,6 +427,51 @@ mod tests {
         inbox.clear(1).unwrap();
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(pool.peak_bytes() <= limit);
+    }
+
+    #[test]
+    fn unfunded_frame_reports_a_stalled_consumer() {
+        let limit = 512;
+        let pool = MemoryPool::new(limit);
+        let inbox = WorkerInbox::with_pool(pool);
+        inbox.open(1);
+        for exchange in [2, 3] {
+            inbox.open_stream_exchange(1, exchange, 1, limit).unwrap();
+        }
+        let push = |exchange| inbox.push_wire(1, exchange, 0, vec![1; 256], limit * 2);
+        assert!(push(2).unwrap());
+        assert!(!push(3).unwrap());
+
+        // No consumer runs for exchange 2. Advance the observed deadline and
+        // send a wake with no memory release, as another pipeline might do.
+        inbox
+            .inner
+            .lock()
+            .jobs
+            .get_mut(&1)
+            .unwrap()
+            .exchanges
+            .get_mut(&3)
+            .unwrap()
+            .buckets
+            .get_mut(&0)
+            .unwrap()
+            .capacity_wait
+            .as_mut()
+            .unwrap()
+            .deadline = fastant::Instant::now();
+        inbox.cv.notify_all();
+        let error = push(3).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert!(error
+            .message
+            .contains("shuffle inbox backing reservation refused"));
+        assert!(error
+            .message
+            .contains(&format!("exchange=2 inbox={}", wire_chunk_cost(256))));
+
+        inbox.drain_exchange_wire_chunks(1, 2).unwrap();
+        assert!(push(3).unwrap());
     }
 
     #[test]

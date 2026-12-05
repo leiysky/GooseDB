@@ -269,12 +269,33 @@ fn wire_chunk_cost(capacity: usize) -> usize {
 struct BucketQueue {
     entries: VecDeque<Entry>,
     spool: Arc<BucketSpill>,
+    // Wire retries arrive as separate RPCs for the same destination.
+    capacity_wait: Option<CapacityWait>,
     writing: bool,
     spilled_bytes: u64,
     spill_files: u64,
 }
 
+/// An admission retry has made progress only when more memory is available
+/// for the frame. Unrelated wakeups must not restart the frame timeout.
+struct CapacityWait {
+    available: usize,
+    deadline: fastant::Instant,
+}
+
 impl BucketQueue {
+    fn stalled(&mut self, available: usize, now: fastant::Instant) -> bool {
+        let wait = self.capacity_wait.get_or_insert_with(|| CapacityWait {
+            available,
+            deadline: now + super::transport::FRAME_TIMEOUT,
+        });
+        if available > wait.available {
+            wait.available = available;
+            wait.deadline = now + super::transport::FRAME_TIMEOUT;
+        }
+        now >= wait.deadline
+    }
+
     fn take_spill_stats(&mut self) -> (u64, u64) {
         let stats = (self.spilled_bytes, self.spill_files);
         self.spilled_bytes = 0;
@@ -493,19 +514,45 @@ impl InboxInner {
 
     /// Grants awaiting delivery, ingress frames and queued live inputs can all be
     /// released by another producer or consumer without clearing the job.
-    fn has_live_shuffle_memory(&self) -> bool {
-        self.jobs.values().any(|job| {
-            job.exchanges.iter().any(|(id, exchange)| {
-                exchange.streaming_open
-                    && (exchange.hot_bytes.load(Ordering::Acquire) != 0
-                        || job.mux_producers.get(id).is_some_and(|streams| {
-                            streams
-                                .values()
-                                .filter_map(std::sync::Weak::upgrade)
-                                .any(|window| window.has_funded_bytes())
-                        }))
+    fn live_holders(&self) -> impl Iterator<Item = (u64, u64, usize, usize, usize)> + '_ {
+        self.jobs.iter().flat_map(|(&job_id, job)| {
+            job.exchanges.iter().filter_map(move |(&id, ex)| {
+                if !ex.streaming_open {
+                    return None;
+                }
+                let inbox = ex.hot_bytes.load(Ordering::Acquire);
+                let (grants, remote) = job
+                    .mux_producers
+                    .get(&id)
+                    .into_iter()
+                    .flat_map(|streams| streams.values())
+                    .filter_map(std::sync::Weak::upgrade)
+                    .map(|window| window.funded_bytes())
+                    .fold((0, 0), |(g, r), (grant, hot)| (g + grant, r + hot));
+                (inbox != 0 || grants != 0 || remote != 0)
+                    .then_some((job_id, id, inbox, grants, remote))
             })
         })
+    }
+
+    fn stalled_error(&self, refusal: AdmissionRefusal, limit: usize) -> DistributedError {
+        use std::fmt::Write;
+        let mut error = refusal.into_error(limit);
+        let mut holders: Vec<_> = self.live_holders().collect();
+        holders.sort_unstable();
+        let _ = write!(
+            error.message,
+            ". No additional capacity for {:?}. Live holders (bytes):",
+            super::transport::FRAME_TIMEOUT
+        );
+        for (job, exchange, inbox, grants, remote) in holders {
+            // Published remote frames also appear in the inbox count.
+            let _ = write!(
+                error.message,
+                " [job={job} exchange={exchange} inbox={inbox} grant={grants} remote={remote}]"
+            );
+        }
+        error
     }
 
     fn soft_limit(limit: usize) -> usize {
@@ -976,16 +1023,20 @@ impl WorkerInbox {
             } else {
                 limit
             };
+            let mut stalled = false;
             let refusal = if queue.writing || throttled {
                 None
             } else {
-                let admission = ledger.lock().try_charge(
+                let mut accounts = ledger.lock();
+                let admission = accounts.try_charge(
                     &chunk,
                     target,
                     remote.as_mut().and_then(|r| r.ingress.as_mut()),
                 );
                 match admission {
                     Ok(added) => {
+                        drop(accounts);
+                        queue.capacity_wait = None;
                         if let Some(c) = remote.as_mut() {
                             c.ingress.take();
                         }
@@ -1001,7 +1052,17 @@ impl WorkerInbox {
                         self.cv.notify_all();
                         return Ok(true);
                     }
-                    Err(refusal) => Some(refusal),
+                    Err(refusal) => {
+                        if streaming && runtime.is_none() && remote.is_none() {
+                            let logical = target.saturating_sub(accounts.bytes);
+                            let available = accounts
+                                .pool
+                                .as_ref()
+                                .map_or(logical, |pool| logical.min(pool.available_bytes()));
+                            stalled = queue.stalled(available, fastant::Instant::now());
+                        }
+                        Some(refusal)
+                    }
                 }
             };
             if let Some(refusal) = refusal {
@@ -1049,7 +1110,11 @@ impl WorkerInbox {
                 if remote.is_some() || !streaming || cost > frame_limit {
                     return Err(refusal.into_error(limit));
                 }
-                if !inner.has_live_shuffle_memory() && observed == self.cv.drivers.generation() {
+                if stalled {
+                    return Err(inner.stalled_error(refusal, limit));
+                }
+                if inner.live_holders().next().is_none() && observed == self.cv.drivers.generation()
+                {
                     // The last holder may have released its lease between the failed
                     // reservation and this inspection. Retry the actual reservation
                     // once with no holder observed before reporting a permanent limit.
