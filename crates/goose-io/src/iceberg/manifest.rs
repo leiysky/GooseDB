@@ -526,9 +526,11 @@ fn parse_manifest_list_reader<R: std::io::Read>(
             sequence_number: get_i64(&map, "sequence_number").unwrap_or(0),
             min_sequence_number: get_i64(&map, "min_sequence_number").unwrap_or(0),
             added_snapshot_id: get_i64(&map, "added_snapshot_id").unwrap_or(0),
-            added_files_count: get_i32(&map, "added_files_count").unwrap_or(0),
-            existing_files_count: get_i32(&map, "existing_files_count").unwrap_or(0),
-            deleted_files_count: get_i32(&map, "deleted_files_count").unwrap_or(0),
+            // The counts are optional in a v1 manifest list; -1 means "not stated",
+            // which is different from a writer that recorded zero.
+            added_files_count: get_i32(&map, "added_files_count").unwrap_or(-1),
+            existing_files_count: get_i32(&map, "existing_files_count").unwrap_or(-1),
+            deleted_files_count: get_i32(&map, "deleted_files_count").unwrap_or(-1),
             added_rows_count: get_i64(&map, "added_rows_count").filter(|&n| n >= 0),
             existing_rows_count: get_i64(&map, "existing_rows_count").filter(|&n| n >= 0),
             deleted_rows_count: get_i64(&map, "deleted_rows_count").unwrap_or(0),
@@ -867,12 +869,14 @@ fn check_manifest_entry_count(
         return Ok(());
     }
     let expected = (added + existing + deleted) as usize;
-    if entries.len() != expected {
+    if entries.len() < expected {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
             "Iceberg manifest {key} has {} entries, but the manifest list records {expected}",
             entries.len()
         ))));
     }
+    // More entries than recorded is a writer's inaccurate count, not evidence that
+    // data is missing, so it is accepted rather than refusing the table.
     Ok(())
 }
 
@@ -1430,6 +1434,56 @@ mod manifest_length_tests {
     }
 
     #[test]
+    fn a_manifest_list_without_counts_reports_them_as_unstated() {
+        // A v1 manifest list may omit the per-status file counts. A missing field must
+        // read as "not stated" (-1), not as zero files, or every v1 table would look
+        // truncated to the count check.
+        let schema = AvroSchema::parse_str(
+            r#"{
+            "type": "record",
+            "name": "manifest_file",
+            "fields": [
+                {"name": "manifest_path", "type": "string"},
+                {"name": "manifest_length", "type": "long"},
+                {"name": "partition_spec_id", "type": "int"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut writer = AvroWriter::new(&schema, Vec::new()).unwrap();
+        writer
+            .append_value(apache_avro::types::Value::Record(vec![
+                (
+                    "manifest_path".into(),
+                    apache_avro::types::Value::String("snap-1.avro".into()),
+                ),
+                (
+                    "manifest_length".into(),
+                    apache_avro::types::Value::Long(128),
+                ),
+                (
+                    "partition_spec_id".into(),
+                    apache_avro::types::Value::Int(0),
+                ),
+            ]))
+            .unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let dir = std::env::temp_dir().join(format!("goose_v1_list_{}", crate::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap-1.avro");
+        std::fs::write(&path, bytes).unwrap();
+        let entries = read_manifest_list(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.manifest_length, 128);
+        assert_eq!(entry.added_files_count, -1);
+        assert_eq!(entry.existing_files_count, -1);
+        assert_eq!(entry.deleted_files_count, -1);
+        // And the count check is skipped for it instead of failing.
+        check_manifest_entry_count("snap-1.avro", entry, &[]).unwrap();
+    }
+
+    #[test]
     fn a_truncated_manifest_is_reported_against_the_recorded_counts() {
         // A manifest cut at a stale length can still parse when the cut lands on a
         // block boundary, so the recorded counts — checked on every parsed manifest —
@@ -1450,10 +1504,19 @@ mod manifest_length_tests {
             "{}",
             error.message
         );
-        // Matching counts are accepted, and an unknown count (-1) skips the check.
+        // Matching counts are accepted, and an unknown count (-1) skips the check:
+        // a v1 manifest list may carry no counts at all, which must not be read as
+        // "zero files recorded".
         list_entry.added_files_count = 0;
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
         list_entry.added_files_count = -1;
+        list_entry.existing_files_count = -1;
+        list_entry.deleted_files_count = -1;
+        check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
+        // More entries than recorded does not mean data was lost.
+        list_entry.added_files_count = 0;
+        list_entry.existing_files_count = 0;
+        list_entry.deleted_files_count = 0;
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
     }
 }
