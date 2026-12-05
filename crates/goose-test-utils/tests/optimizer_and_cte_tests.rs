@@ -2432,4 +2432,32 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
     let plan = ctx.fixture_query(ranks).unwrap().optimized_plan().unwrap();
     assert!(has_pair(&plan), "{}", plan.display_tree());
     assert_eq!(collect_formatted(&ctx, ranks), vec![vec!["2".to_owned()]]);
+
+    struct PointOnly;
+    impl goose_ir::StatisticsProvider for PointOnly {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Point {
+                    value: 1,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+    }
+    // A point estimate of one would make this addition appear safe, but the
+    // actual second rank overflows. Neither missing stats nor a point is a cap.
+    let near_max = ranks.replace("b.rn+1", "b.rn+9223372036854775806");
+    let query = ctx.fixture_query(&near_max).unwrap();
+    for stats in [None, Some(&PointOnly as &dyn goose_ir::StatisticsProvider)] {
+        let plan = goose_optimizer::Optimizer::new()
+            .optimize_with_stats(query.logical_plan().clone(), stats)
+            .unwrap();
+        assert!(
+            !has_pair(&plan) && has_offset_filter(&plan),
+            "{}",
+            plan.display_tree()
+        );
+    }
+    assert!(query.collect().is_err());
 }

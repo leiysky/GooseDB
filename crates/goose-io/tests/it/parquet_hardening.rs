@@ -478,11 +478,14 @@ fn missing_parquet_statistics_preserve_extrema_and_null_rows() {
         file.close().unwrap();
     }
 
+    let complete = ParquetTableSource::open("readings", vec![with_stats.0.clone()]).unwrap();
+    assert_eq!(complete.integer_bounds("reading"), Some((18, 32)));
     let source = ParquetTableSource::open(
         "readings",
         vec![with_stats.0.clone(), without_stats.0.clone()],
     )
     .unwrap();
+    assert_eq!(source.integer_bounds("reading"), None);
     assert!(source.column_stats("reading").is_none_or(|stats| {
         stats.min_value.is_none() && stats.max_value.is_none() && stats.null_count.is_none()
     }));
