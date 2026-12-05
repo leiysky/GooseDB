@@ -476,3 +476,56 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("unused", DataType::Int64, false),
+    ]);
+    let ids: Vec<_> = (0..2048).map(|i| ScalarValue::Int64(i % 4)).collect();
+    let payload: Vec<_> = (0..2048)
+        .map(|i| ScalarValue::Utf8(format!("repeated-{}", i % 8)))
+        .collect();
+    let columns = vec![
+        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Utf8, &payload).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+    ];
+    let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
+    IcebergTableWriter::write_table(&dir, &schema, &[batch], None, 1024, &[]).unwrap();
+    let file = dir.join("data/part-00000.parquet");
+    let reader = SerializedFileReader::new(std::fs::File::open(&file).unwrap()).unwrap();
+    let chunks = |cols: &[usize]| -> u64 {
+        reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|rg| {
+                cols.iter()
+                    .map(move |&col| rg.column(col).compressed_size() as u64)
+            })
+            .sum()
+    };
+    let direct = crate::ParquetTableSource::open("t", vec![file]).unwrap();
+    let snapshot = IcebergTableSource::open("t", &dir, None).unwrap();
+    let predicate = [col("id").eq(lit(ScalarValue::Int64(2)))];
+    for source in [&direct as &dyn TableSource, &snapshot] {
+        for (projection, filters, bytes) in [
+            (None, &[][..], chunks(&[0, 1, 2])),
+            (Some(&[1][..]), &[][..], chunks(&[1])),
+            (Some(&[1][..]), predicate.as_slice(), chunks(&[0, 1])),
+            (Some(&[0, 1, 0][..]), predicate.as_slice(), chunks(&[0, 1])),
+            (Some(&[][..]), &[][..], 0),
+        ] {
+            let (_, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
+            assert_eq!(stats.bytes_scanned, bytes, "{projection:?} {filters:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

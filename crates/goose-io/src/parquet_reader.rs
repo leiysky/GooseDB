@@ -256,11 +256,12 @@ impl CachedParquetFile {
     }
 
     fn projected_bytes(&self, rg: &RowGroupMetaData, file_projection: &[usize]) -> u64 {
-        file_projection
-            .iter()
-            .flat_map(|&root| self.root_leaf_ranges[root].clone())
-            .map(|leaf| rg.column(leaf).compressed_size().max(0) as u64)
-            .fold(0, u64::saturating_add)
+        metadata::compressed_leaf_bytes(
+            rg,
+            file_projection
+                .iter()
+                .flat_map(|&root| self.root_leaf_ranges[root].clone()),
+        )
     }
 }
 

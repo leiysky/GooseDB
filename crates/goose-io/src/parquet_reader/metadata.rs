@@ -710,13 +710,20 @@ impl ScalarEncoding {
 
 pub fn rg_compressed_bytes(rg: &RowGroupMetaData, projection: Option<&[usize]>) -> u64 {
     match projection {
-        Some(idxs) => idxs
-            .iter()
-            .filter_map(|&i| rg.columns().get(i))
-            .map(|c| c.compressed_size() as u64)
-            .sum(),
-        None => rg.total_byte_size() as u64,
+        Some(leaves) => compressed_leaf_bytes(rg, leaves.iter().copied()),
+        None => compressed_leaf_bytes(rg, 0..rg.num_columns()),
     }
+}
+
+pub(super) fn compressed_leaf_bytes(
+    rg: &RowGroupMetaData,
+    leaves: impl IntoIterator<Item = usize>,
+) -> u64 {
+    leaves
+        .into_iter()
+        .filter_map(|leaf| rg.columns().get(leaf))
+        .map(|chunk| chunk.compressed_size().max(0) as u64)
+        .fold(0, u64::saturating_add)
 }
 
 pub fn extract_rg_stats(rg: &RowGroupMetaData, schema: &Schema) -> Vec<Option<ColumnStats>> {

@@ -964,7 +964,18 @@ pub fn load_parquet_metadata_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
-    let (file_len, meta, _) = load_parquet_metadata_with_footer_from_store(store, key)?;
+    load_parquet_metadata_from_store_with_len(store, key, None)
+}
+
+/// Loads Parquet metadata for an object whose length the caller already knows, so reading it
+/// needs no size probe (`HEAD`) before the footer range read.
+pub fn load_parquet_metadata_from_store_with_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    known_len: Option<u64>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
+    let (file_len, meta, _, _) =
+        load_parquet_metadata_and_tail_with_len(store, key, false, known_len)?;
     Ok((file_len, meta))
 }
 
@@ -984,12 +995,23 @@ pub(crate) fn load_parquet_metadata_and_tail_from_store(
     key: &str,
     footer_only: bool,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    load_parquet_metadata_and_tail_with_len(store, key, footer_only, None)
+}
+
+/// Same as [`load_parquet_metadata_and_tail_from_store`], but the caller already knows the
+/// object length (from an Iceberg manifest or a listing), so no size probe is needed.
+pub(crate) fn load_parquet_metadata_and_tail_with_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
     block_on_io(before_deadline(io_deadline(), async {
         let io = crate::IoGlobalContext::current();
         io.read(
             store.as_ref(),
             64 * 1024,
-            read_parquet_footer(store, key, footer_only, None, None),
+            read_parquet_footer(store, key, footer_only, listed_len, None),
         )
         .await
     }))

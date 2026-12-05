@@ -382,30 +382,25 @@ pub(super) fn adapted_rg_stats(
         .collect()
 }
 
-pub(super) fn adapted_rg_compressed_bytes(
-    column_sources: &[FileColumnSource],
-    rg_meta: &RowGroupMetaData,
-    projection: Option<&[usize]>,
-) -> u64 {
-    match projection {
-        Some(idxs) => idxs
-            .iter()
-            .map(|&ti| match &column_sources[ti] {
-                FileColumnSource::Direct { file_col_idx }
-                | FileColumnSource::Promoted { file_col_idx, .. } => {
-                    rg_meta.column(*file_col_idx).compressed_size() as u64
-                }
-                FileColumnSource::Nested { leaves, .. } => leaves
-                    .iter()
-                    .map(|&i| rg_meta.column(i).compressed_size() as u64)
-                    .sum(),
-                FileColumnSource::Lineage {
-                    file_col_idx: Some(ci),
-                    ..
-                } => rg_meta.column(*ci).compressed_size() as u64,
-                FileColumnSource::Constant(_) | FileColumnSource::Lineage { .. } => 0,
-            })
-            .sum(),
-        None => rg_meta.total_byte_size() as u64,
+/// Physical Parquet leaves required by the scan, after resolving Iceberg field IDs
+/// and virtual columns. A leaf used by both a filter and the output is charged once.
+pub(super) fn planned_leaves(
+    sources: &[FileColumnSource],
+    columns: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let mut leaves = Vec::new();
+    for column in columns {
+        match &sources[column] {
+            FileColumnSource::Direct { file_col_idx }
+            | FileColumnSource::Promoted { file_col_idx, .. } => leaves.push(*file_col_idx),
+            FileColumnSource::Nested {
+                leaves: selected, ..
+            } => leaves.extend_from_slice(selected),
+            FileColumnSource::Lineage { file_col_idx, .. } => leaves.extend(file_col_idx),
+            FileColumnSource::Constant(_) => {}
+        }
     }
+    leaves.sort_unstable();
+    leaves.dedup();
+    leaves
 }

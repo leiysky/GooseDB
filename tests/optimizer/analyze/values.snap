@@ -16,7 +16,7 @@ Timing is summed per operator across threads. A dash marks an unmeasured field.
     └── [3] ValuesExec
             rows in 0   out 3   operator wall <time> ms
             self CPU —   CPU/row —   wait —
-            read 0 B   morsels 1   spilled=0 B files=0
+            planned_bytes 0 B   morsels 1   spilled=0 B files=0
             estimated=3 actual=3 q_error=1 (exact)
             upper bound 3 (satisfied)
 bound_violations=0

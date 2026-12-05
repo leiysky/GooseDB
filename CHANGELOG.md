@@ -6,11 +6,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. After 15 seconds without additional capacity, an unfunded input reports the memory error and the exchanges holding bytes.
 
+- Read an Iceberg data file's Parquet footer with the length the manifest already records (`file_size_in_bytes`) instead of probing the object first, which removes one `HEAD` per data file from a scan; a manifest that records `0` still probes.
 - Resolve an Iceberg table's current metadata in two object-store requests instead of five: the directory listing already names the newest metadata file, so `version-hint.text` is only read when the listing is ambiguous (no versioned name, or several entries share the highest version, where the hint is the tie-break), and discovery hands the metadata it parsed to the reader instead of letting it re-read the same object.
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 
 - Import `pygoose` without pulling in the coordinator HTTP client (`http.client`, `ssl`, `email`), and load the native library at import so a wrong glibc or a missing dependency fails with the library path instead of at the first query. Measured on one machine, `import` plus first-query CPU falls from 79.1 ms to 61.7 ms and the first query after import from 26.0 ms to 2.9 ms.
+- Report planned compressed column-chunk bytes consistently for Iceberg and direct Parquet scans, including filter-only columns.
 - Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.
 
 - Inline repeated scan CTEs so each consumer can push down its own filters and columns. Use `AS MATERIALIZED` to share an evaluation explicitly.

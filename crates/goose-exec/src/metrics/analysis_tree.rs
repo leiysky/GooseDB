@@ -259,7 +259,7 @@ impl Tree<'_, '_> {
         {
             writeln!(
                 self.out,
-                "{prefix}    read {}   morsels {}   spilled={} files={}",
+                "{prefix}    planned_bytes {}   morsels {}   spilled={} files={}",
                 bytes(m.bytes_scanned),
                 count(m.morsels_processed),
                 bytes(m.spilled_bytes),
