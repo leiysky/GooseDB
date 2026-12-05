@@ -121,6 +121,7 @@ fn duplicate_mux_frames_reset_only_the_offending_stream() {
     write_frame(
         &mut socket,
         &WireMessage::MuxStreamOpen {
+            receiver: 0,
             stream,
             producers: 1,
         },
@@ -177,6 +178,7 @@ fn duplicate_mux_frames_reset_only_the_offending_stream() {
     write_frame(
         &mut socket,
         &WireMessage::MuxStreamOpen {
+            receiver: 0,
             stream,
             producers: 1,
         },

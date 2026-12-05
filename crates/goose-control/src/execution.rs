@@ -855,9 +855,10 @@ impl ControlPlane {
                             .with_spill_dir(self.spill_dir.clone())
                             .with_format_registry(Arc::clone(guard.format_registry()));
                     let mut post = if let Some(table) = &spec.table_name {
-                        if guard
-                            .mounted_goose_table_name(table, &spec.target_path)
-                            .is_some()
+                        if spec.options.iceberg_catalog.is_some()
+                            || guard
+                                .mounted_goose_table_name(table, &spec.target_path)
+                                .is_some()
                         {
                             None
                         } else {
@@ -1104,7 +1105,7 @@ impl ControlPlane {
         let spilled_bytes = profile.aggregate_spilled_bytes();
         self.spilled_bytes
             .fetch_add(spilled_bytes, std::sync::atomic::Ordering::Relaxed);
-        let profile_dto = profile.root.as_ref().map(profile_node_to_dto);
+        let profile_dto = crate::execution_profile_to_dto(&profile);
         let sink_summary = profile
             .sink_summary
             .as_ref()

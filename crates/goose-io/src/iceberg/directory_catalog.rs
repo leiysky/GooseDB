@@ -66,6 +66,76 @@ impl DirectoryCatalog {
         })
     }
 
+    /// Computes a portable warehouse child for each identifier component.
+    pub fn default_location(warehouse: &str, id: &TableIdentifier) -> String {
+        let mut path = warehouse.trim_end_matches('/').to_owned();
+        for component in id.namespace.iter().chain([&id.name]) {
+            path.push('/');
+            for byte in location_key(component).bytes() {
+                if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+                {
+                    path.push(char::from(byte));
+                } else {
+                    use std::fmt::Write;
+                    write!(path, "~{byte:02x}").expect("writing to a String");
+                }
+            }
+        }
+        path
+    }
+
+    /// Validates the physical target before any worker stages files at this location.
+    pub fn bind_write(
+        &self,
+        id: &TableIdentifier,
+        location: &str,
+        replace: bool,
+    ) -> exn::Result<goose_ir::plan::IcebergCatalogWrite, IoError> {
+        check_name(id)?;
+        let location = canonical(location)?;
+        self.check_write_root(&location)?;
+        let base = match self.lookup(id)? {
+            Some((entry, head)) if replace && entry.location == location => {
+                Some((head.commit_id, head.metadata_location))
+            }
+            Some(_) => exn::bail!(IoError::cas_conflict(
+                "Table already exists at its registered location"
+            )),
+            None => {
+                let key = location_key(&location);
+                for entry in self.entries()? {
+                    if intersects(&key, &location_key(&entry.location))
+                        && !self.read_head(&entry)?.dropped
+                    {
+                        exn::bail!(IoError::cas_conflict(format!(
+                            "Location already registered to {}",
+                            entry.identifier.name
+                        )));
+                    }
+                }
+                self.store.check_empty_table_root(&location)?;
+                None
+            }
+        };
+        Ok(goose_ir::plan::IcebergCatalogWrite {
+            warehouse: self.store.root().to_owned(),
+            namespace: id.namespace.clone(),
+            name: id.name.clone(),
+            base,
+        })
+    }
+
+    fn check_write_root(&self, root: &str) -> exn::Result<(), IoError> {
+        self.check_warehouse_location(root)?;
+        for child in ["metadata", "data"] {
+            let candidate = crate::child_uri(root, child);
+            if canonical(&candidate)? != candidate {
+                exn::bail!(IoError::access_denied("Catalog table data and metadata directories must stay under the registered root"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn tables(&self) -> exn::Result<Vec<NamedTable>, IoError> {
         let mut visible = Vec::new();
         for entry in self.entries()? {
@@ -173,7 +243,15 @@ impl DirectoryCatalog {
             }
         }
         names.tables.push(table.clone());
-        self.publish_names(before.as_ref(), &mut names)?;
+        if let Err(error) = self.publish_names(before.as_ref(), &mut names) {
+            // A successful conditional write can lose its response.
+            let observed = self.lookup(&table.identifier)?;
+            if !observed.is_some_and(|(entry, _)| {
+                entry.table_uuid == table.table_uuid && entry.location == table.location
+            }) {
+                return Err(error);
+            }
+        }
         Ok(table)
     }
 
@@ -406,6 +484,99 @@ impl DirectoryCatalog {
             ));
         }
         Ok(())
+    }
+}
+
+pub(super) fn pinned_write_metadata(
+    root: &str,
+    metadata: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<super::metadata::IcebergTableMetadata, IoError> {
+    let root = canonical(root)?;
+    let path = canonical(metadata)?;
+    check_metadata_location(&root, &path)?;
+    CatalogStorage::open(&root, credentials.clone())?.metadata(&path)
+}
+
+pub(super) struct CatalogCommit {
+    catalog: DirectoryCatalog,
+    identifier: TableIdentifier,
+    root: String,
+    previous: Option<(NamedTable, TableRevision)>,
+}
+
+impl CatalogCommit {
+    pub fn open(
+        target: &goose_ir::plan::IcebergCatalogWrite,
+        location: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let catalog = DirectoryCatalog::open(&target.warehouse, credentials.clone())?;
+        let identifier = TableIdentifier {
+            namespace: target.namespace.clone(),
+            name: target.name.clone(),
+        };
+        let root = canonical(location)?;
+        catalog.check_write_root(&root)?;
+        let previous = catalog.lookup(&identifier)?;
+        let matches = match (&previous, &target.base) {
+            (None, None) => true,
+            (Some((entry, head)), Some((id, metadata))) => {
+                entry.location == root
+                    && head.commit_id == *id
+                    && head.metadata_location == *metadata
+            }
+            _ => false,
+        };
+        if !matches {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg catalog table changed since binding"
+            ));
+        }
+        Ok(Self {
+            catalog,
+            identifier,
+            root,
+            previous,
+        })
+    }
+
+    pub fn existing(
+        &self,
+    ) -> exn::Result<Option<(u64, String, super::metadata::IcebergTableMetadata)>, IoError> {
+        self.previous
+            .as_ref()
+            .map(|(_, head)| {
+                let meta = self.catalog.store.metadata(&head.metadata_location)?;
+                let uri = if crate::is_remote_uri(&head.metadata_location) {
+                    head.metadata_location.clone()
+                } else {
+                    super::metadata::path_to_file_uri(std::path::Path::new(
+                        &head.metadata_location,
+                    ))?
+                };
+                let version = head
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| IoError::overflow("Iceberg catalog generation exhausted"))?;
+                Ok((version, uri, meta))
+            })
+            .transpose()
+    }
+
+    pub fn publish(&self, commit_id: &str, bytes: Vec<u8>) -> exn::Result<String, IoError> {
+        check_id(commit_id)?;
+        let key = crate::child_uri(
+            &self.root,
+            &format!("metadata/catalog-{commit_id}.metadata.json"),
+        );
+        self.catalog.store.write_immutable_metadata(&key, bytes)?;
+        if let Some((entry, head)) = &self.previous {
+            self.catalog.commit(entry, head, &key, commit_id)?;
+        } else {
+            self.catalog.register(self.identifier.clone(), &key)?;
+        }
+        Ok(key)
     }
 }
 

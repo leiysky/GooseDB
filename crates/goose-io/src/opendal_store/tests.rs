@@ -825,3 +825,31 @@ async fn reopened_http_suffix_revalidates_the_etag_before_using_persisted_bytes(
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scoped_gcs_credential_file_reaches_opendal_configuration() {
+    use crate::workspace::WorkspaceParseMode;
+    use crate::workspace::WorkspacePosture;
+    use crate::workspace::WorkspaceSpec;
+    let path = std::env::temp_dir().join(crate::new_run_id());
+    std::fs::create_dir(&path).unwrap();
+    let fixture = br#"{"type":"service_account","client_email":"fixture@example.invalid"}"#;
+    std::fs::write(path.join("account.json"), fixture).unwrap();
+    let spec = WorkspaceSpec::parse_with_base_dir(
+        r#"secret storage gcs {credential_path="account.json"}"#,
+        WorkspaceParseMode::File,
+        WorkspacePosture::TrustedHost,
+        Some(&path),
+    )
+    .unwrap();
+    let secret = spec.secrets["storage"]
+        .compile("storage", WorkspacePosture::TrustedHost)
+        .unwrap();
+    let uri = "gs://example/data";
+    let credentials = secret.storage_credentials(uri).unwrap();
+    let grant = credentials.for_location_now(uri).unwrap();
+    let cfg = super::gcs_config("example", Some(grant), grant.endpoint_policy()).unwrap();
+    assert_eq!(cfg.credential.as_deref(), Some("eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwiY2xpZW50X2VtYWlsIjoiZml4dHVyZUBleGFtcGxlLmludmFsaWQifQ=="));
+    assert!(cfg.disable_config_load && cfg.disable_vm_metadata && !cfg.skip_signature);
+    std::fs::remove_dir_all(path).unwrap();
+}

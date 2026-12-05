@@ -229,7 +229,7 @@ fn concurrent_registration_publishes_only_one_table_for_a_name() {
     });
     let winner = match (one, two) {
         (Ok(entry), Err(e)) | (Err(e), Ok(entry)) => {
-            assert_eq!(e.code, goose_ir::ErrorCode::CasConflict);
+            assert_eq!(e.code, goose_ir::ErrorCode::CasConflict, "{e}");
             entry
         }
         _ => panic!("only one UUID can occupy the name"),
@@ -305,6 +305,48 @@ async fn object_store_publishes_one_winner_per_generation() {
         )
         .unwrap();
         let open = || DirectoryCatalog::open(root, creds.clone()).unwrap();
+        let created = name("writable");
+        let location = format!("{root}/writable");
+        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+            "id",
+            goose_ir::DataType::Int64,
+            true,
+        )]);
+        let create = |target| {
+            crate::IcebergTableWriter::create_empty_table_with_options(
+                &location,
+                &schema,
+                &[],
+                &goose_ir::SinkOptions {
+                    iceberg_catalog: Some(target),
+                    ..Default::default()
+                },
+                false,
+                &creds,
+            )
+        };
+        create(open().bind_write(&created, &location, false).unwrap()).unwrap();
+        let append = open().bind_write(&created, &location, true).unwrap();
+        let options = goose_ir::SinkOptions {
+            iceberg_catalog: Some(append),
+            ..Default::default()
+        };
+        let commit = || {
+            crate::IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &schema,
+                &[],
+                &[],
+                crate::sink::SinkWriteMode::Append,
+                &options,
+                &creds,
+            )
+        };
+        let first = commit().unwrap();
+        assert_eq!(commit().unwrap_err().code, goose_ir::ErrorCode::CasConflict);
+        let (_, head) = open().lookup(&created).unwrap().unwrap();
+        let current = open().store.metadata(&head.metadata_location).unwrap();
+        assert_eq!(current.current_snapshot_id, Some(first.snapshot_id));
         let meta = |id: &str| format!("{root}/events/metadata/{id}.metadata.json");
         let cat = open();
         let id = name("events");

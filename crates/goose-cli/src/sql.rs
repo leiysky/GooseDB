@@ -115,6 +115,15 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
     if let Some(target) = settings.target()? {
+        if crate::profile::capture_path().is_some()
+            && script
+                .as_deref()
+                .is_none_or(|s| split_sql_statement_ranges(s).len() != 1)
+        {
+            exn::bail!(CliError::invalid_arg(
+                "profiling requires one SQL statement"
+            ));
+        }
         if settings.connection_label == "endpoint (environment)" && !interactive {
             crate::output::stderr_line(format_args!("Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."))?;
         }
@@ -246,8 +255,15 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 }
                 let result = local.execute_interruptible(sql, cfg.mode.explain, &mut interrupt);
                 if let Some(path) = &capture {
-                    crate::profile::finish(path)
-                        .map_err(|error| CliError::internal(error.to_string()))?;
+                    crate::profile::finish(
+                        path,
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|output| output.profile.as_ref())
+                            .and_then(|root| root.shuffle.as_ref()),
+                    )
+                    .map_err(|error| CliError::internal(error.to_string()))?;
                 }
                 let result =
                     result.map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
@@ -362,10 +378,7 @@ impl LocalSql {
             bytes_scanned: goose_control::aggregate_bytes_scanned(&profile),
             pruned_files: profile.aggregate_pruned_files(),
             pruned_row_groups: profile.aggregate_pruned_row_groups(),
-            profile: profile
-                .root
-                .as_ref()
-                .map(goose_control::profile_node_to_dto),
+            profile: goose_control::execution_profile_to_dto(&profile),
             sink_summary: profile
                 .sink_summary
                 .as_ref()

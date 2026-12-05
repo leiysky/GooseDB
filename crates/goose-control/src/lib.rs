@@ -90,6 +90,7 @@ use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 pub use history::aggregate_bytes_scanned;
 pub use history::batches_to_json_rows;
+pub use history::execution_profile_to_dto;
 pub use history::metrics_to_dto;
 pub use history::now_epoch_ms;
 pub use history::profile_node_to_dto;
@@ -102,6 +103,7 @@ pub use history::QueryRecord;
 pub use history::QueryStatus;
 pub use history::RboTraceDto;
 pub use history::RoutingMode;
+pub use history::ShuffleProfileDto;
 pub use http_client::http_post_json;
 pub use http_client::http_request;
 pub use http_client::http_request_with_timeout;
@@ -141,8 +143,7 @@ pub struct ControlPlaneConfig {
     /// Default scoped storage credentials used for remote object-storage sinks, discovery, and
     /// compaction when a table does not carry its own vended grants.
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
-    /// Optional per-query memory cap in bytes enforced by `MemoryPool` locally and propagated
-    /// to distributed workers via `WireMessage::RunStage*`.
+    /// Local coordinator memory ceiling. Each remote worker has an independent budget.
     pub memory_limit_bytes: Option<usize>,
     /// Distributed shuffle transfer strategy (`Auto` / `DirectTcp` / `ObjectStore`).
     pub shuffle_mode: goose_exec::ShuffleMode,

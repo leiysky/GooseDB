@@ -403,6 +403,9 @@ fn finish_physical_profile(
         .map(|rt| (rt.bytes_spilled(), rt.files_created()))
         .unwrap_or((0, 0));
     let mut profile = ExecutionProfile {
+        shuffle: None,
+        task_tails: None,
+        missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
         root: Some(profile_node),
         sink_summary,

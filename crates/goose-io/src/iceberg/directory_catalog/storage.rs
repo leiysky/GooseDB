@@ -87,6 +87,45 @@ impl CatalogStorage {
         }
     }
 
+    pub fn check_empty_table_root(&self, root: &str) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(root)?;
+        let occupied = if crate::is_remote_uri(root) {
+            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            !block_on_io(store.list_entries(&format!("{root}/"), false))?.is_empty()
+        } else {
+            match fs::read_dir(root) {
+                Ok(mut entries) => entries.next().transpose().map_err(io_error)?.is_some(),
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(io_error(error).into()),
+            }
+        };
+        if occupied {
+            exn::bail!(IoError::cas_conflict("Table directory already contains files. Use REGISTER TABLE for an existing Iceberg table"));
+        }
+        Ok(())
+    }
+
+    pub fn write_immutable_metadata(&self, key: &str, bytes: Vec<u8>) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        if crate::is_remote_uri(key) {
+            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            return block_on_io(store.write_if_not_exists(key, bytes));
+        }
+        let path = Path::new(key);
+        let parent = path
+            .parent()
+            .ok_or_else(|| IoError::invalid_sql("Missing metadata directory"))?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let mut file = File::create_new(path).map_err(io_error)?;
+        file.write_all(&bytes).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        #[cfg(unix)]
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io_error)?;
+        Ok(())
+    }
+
     pub fn discover_metadata(
         &self,
         root: &str,

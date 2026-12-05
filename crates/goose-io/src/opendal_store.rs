@@ -50,6 +50,33 @@ use crate::object_store::ObjectReadMetadata;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
 
+fn gcs_config(
+    bucket: &str,
+    grant: Option<&ScopedGrant>,
+    policy: crate::HttpUrlPolicy,
+) -> exn::Result<opendal::services::GcsConfig, IoError> {
+    let prop = |key| {
+        grant
+            .and_then(|g| g.config.get(key))
+            .filter(|s| !s.is_empty())
+            .cloned()
+    };
+    let mut config = opendal::services::GcsConfig::default();
+    config.bucket = bucket.into();
+    config.disable_config_load = true;
+    config.disable_vm_metadata = true;
+    config.endpoint = prop("gcs.service.host");
+    if let Some(endpoint) = &config.endpoint {
+        policy.validate_http_url(endpoint)?;
+    }
+    config.token = prop("gcs.oauth2.token");
+    if config.token.is_none() {
+        config.credential = prop("gcs.credential");
+    }
+    config.skip_signature = config.token.is_none() && config.credential.is_none();
+    Ok(config)
+}
+
 mod http_range;
 #[cfg(test)]
 mod tests;
@@ -473,21 +500,8 @@ impl OpenDalObjectStore {
                 Operator::new(builder).map_err(|e| map_opendal_error(e, "init(s3)", raw_key))?
             }
             ParsedScheme::Gcs { bucket } => {
-                let mut builder = opendal::services::Gcs::default()
-                    .bucket(bucket)
-                    .disable_config_load()
-                    .disable_vm_metadata();
-                if let Some(endpoint) = prop("gcs.service.host") {
-                    endpoint_policy.validate_http_url(endpoint)?;
-                    builder = builder.endpoint(endpoint);
-                }
-                if let Some(token) = prop("gcs.oauth2.token").filter(|s| !s.is_empty()) {
-                    builder = builder.token(token.to_owned());
-                } else if let Some(credential) = prop("gcs.credential").filter(|s| !s.is_empty()) {
-                    builder = builder.credential(credential);
-                } else {
-                    builder = builder.skip_signature();
-                }
+                use opendal::Configurator;
+                let builder = gcs_config(bucket, grant, endpoint_policy)?.into_builder();
                 Operator::new(builder).map_err(|e| map_opendal_error(e, "init(gcs)", raw_key))?
             }
             ParsedScheme::Azblob { container, account } => {

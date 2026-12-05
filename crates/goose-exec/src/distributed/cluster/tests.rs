@@ -86,6 +86,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     let rpc = |msg: &WireMessage| send_rpc(&addr, msg);
     let stage = super::PREPARED_STAGE | 1;
     let open_job = WireMessage::OpenJob {
+        profile_shuffle: false,
         scan_credit: None,
         job_id: 81,
         read_limits: Default::default(),
@@ -174,6 +175,7 @@ fn draining_one_job_reports_other_worker_reservations() {
     let rpc = |msg| send_rpc(&worker.addr(), &msg).unwrap();
     for job_id in [71, 72] {
         rpc(WireMessage::OpenJob {
+            profile_shuffle: false,
             scan_credit: None,
             job_id,
             read_limits: Default::default(),
@@ -455,6 +457,7 @@ fn first_worker_error_cancels_sibling_before_its_stage_returns() {
     send_rpc(
         &addr,
         &WireMessage::OpenJob {
+            profile_shuffle: false,
             scan_credit: None,
             job_id: 77,
             read_limits: Default::default(),
@@ -488,6 +491,7 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
     send_rpc(
         &addr,
         &WireMessage::OpenJob {
+            profile_shuffle: false,
             scan_credit: None,
             job_id: 5,
             read_limits: Default::default(),
@@ -835,6 +839,7 @@ fn a_repeated_job_open_keeps_one_read_limit_per_worker() {
         stores: [("s3://logs".to_owned(), 1u32.try_into().unwrap())].into(),
     };
     let open = WireMessage::OpenJob {
+        profile_shuffle: false,
         scan_credit: None,
         job_id: 91,
         read_limits: limits.clone(),
@@ -877,7 +882,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         socket.write_all(bytes).unwrap();
     }
 
-    for layout in [None, Some(*b"X3P1")] {
+    for layout in [None, Some(*b"X3P1"), Some(*b"X3C1"), Some(*b"X3T1")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let old_peer = std::thread::spawn(move || {
@@ -908,7 +913,13 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     let mut open = vec![24];
     open.extend(job.to_le_bytes());
     open.extend([0, 0]); // no credit endpoint or read limits
-    for marker in [None, Some(*b"DIFF"), Some(*b"X3P1")] {
+    for marker in [
+        None,
+        Some(*b"DIFF"),
+        Some(*b"X3P1"),
+        Some(*b"X3C1"),
+        Some(*b"X3T1"),
+    ] {
         let mut bytes = open.clone();
         if let Some(marker) = marker {
             bytes.extend(marker);
@@ -928,6 +939,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     let response = send_rpc(
         &worker.addr(),
         &WireMessage::OpenJob {
+            profile_shuffle: false,
             job_id: job,
             scan_credit: None,
             read_limits: Default::default(),
@@ -936,4 +948,73 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     .unwrap();
     assert!(matches!(response, WireMessage::Ack));
     assert!(worker.state.inbox.flag(job).is_ok());
+}
+
+#[test]
+fn two_workers_return_exchange_profile_by_peer() {
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+
+    use crate::metrics::shuffle::ShuffleMetric as M;
+    let base = ExecutionConfig::default().with_num_drivers(2);
+    let workers: Vec<_> = (0..2)
+        .map(|_| WorkerNode::start("127.0.0.1:0", base.clone()).unwrap())
+        .collect();
+    let mut cfg = base.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+    });
+    cfg.stage_execution_mode = crate::StageExecutionMode::Interactive;
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let plan = PhysicalPlan::Exchange {
+        input: Box::new(PhysicalPlan::Values {
+            schema,
+            rows: (0..8192).map(|v| vec![ScalarValue::Int64(v)]).collect(),
+        }),
+        partitioning: Partitioning::Hash(vec![col("k")], 2),
+    };
+    let (batches, profile) = Coordinator::execute(&plan, &cfg, &HashMap::new()).unwrap();
+    let mut values: Vec<_> = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+        .collect();
+    values.sort();
+    assert_eq!(
+        values,
+        (0..8192)
+            .map(|v| vec![ScalarValue::Int64(v)])
+            .collect::<Vec<_>>()
+    );
+    assert!(profile.missing_shuffle_workers.is_empty());
+    let tails = profile.task_tails.as_ref().unwrap();
+    assert!(!tails.stages.is_empty());
+    for stage in tails.stages.values() {
+        assert_eq!(stage.elapsed.n, stage.inputs.n);
+        assert!(!stage.slowest.is_empty());
+        assert!(stage.detail.is_empty());
+        for attempt in &stage.slowest {
+            assert_eq!(attempt.parts.iter().sum::<u64>(), attempt.wall());
+            assert!(attempt.success);
+        }
+    }
+    let edges = profile.shuffle.unwrap();
+    let mut wire_bytes = 0;
+    for counts in edges.edges.values() {
+        assert_eq!(counts.get(&M::SentFrames), counts.get(&M::ReceivedFrames));
+        assert_eq!(counts.get(&M::SentBytes), counts.get(&M::ReceivedBytes));
+        assert_eq!(
+            counts.get(&M::SentWireBytes),
+            counts.get(&M::ReceivedWireBytes)
+        );
+        if let Some(&frames) = counts.get(&M::SentFrames) {
+            assert_eq!(
+                counts[&M::SentWireBytes],
+                counts[&M::SentBytes] + 37 * frames
+            );
+        }
+        wire_bytes += counts.get(&M::SentBytes).copied().unwrap_or_default();
+    }
+    assert!(wire_bytes > 0);
 }

@@ -40,6 +40,7 @@ use crate::MemoryPool;
 /// An incoming encoded RPC frame can expose its body without copying it.
 #[derive(Clone)]
 pub struct ChunkPayload {
+    pub(in crate::distributed) send_profile: Option<crate::metrics::shuffle::PeerCounters>,
     owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
     offset: usize,
 }
@@ -50,6 +51,7 @@ impl ChunkPayload {
     ) -> Self {
         Self {
             owner: Arc::new(owner),
+            send_profile: None,
             offset: 0,
         }
     }
@@ -307,6 +309,13 @@ pub struct OutgoingExchange {
 }
 
 impl OutgoingExchange {
+    pub(in crate::distributed) fn profile_receiver(&self, bucket: usize) -> Option<u32> {
+        if matches!(self.partitioning, Partitioning::Broadcast) {
+            None
+        } else {
+            self.bucket_owners.get(bucket).copied().map(u32::from)
+        }
+    }
     pub fn for_targets(
         exchange_id: u64,
         partitioning: Partitioning,
@@ -388,6 +397,7 @@ pub enum WireMessage {
     OpenShuffleMux,
     OpenShuffleMuxAck,
     MuxStreamOpen {
+        receiver: u32,
         stream: ShuffleStreamId,
         producers: u16,
     },
@@ -431,7 +441,13 @@ pub enum WireMessage {
         worker: String,
         bytes: u64,
     },
+    ShuffleProfile {
+        instance_id: u64,
+        active_tasks: u32,
+        edges: crate::metrics::shuffle::ShuffleProfile,
+    },
     OpenJob {
+        profile_shuffle: bool,
         job_id: u64,
         scan_credit: Option<(String, ScanCreditEndpoint)>,
         read_limits: goose_vector::ReadLimits,
@@ -463,10 +479,12 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     StageResult {
+        task_path: Option<[u64; 4]>,
         progress: [u64; 5],
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        effective_memory_limit_bytes: Option<u64>,
         bucket_stats: Vec<BucketStat>,
     },
     ReadStaticProgress {
@@ -488,6 +506,7 @@ pub enum WireMessage {
         version: u32,
     },
     ReadCommittedChunk {
+        route: Option<(u64, u32, u32)>,
         job: u64,
         attempt: u64,
         bucket: u16,
@@ -535,10 +554,12 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
+        task_path: Option<[u64; 4]>,
         progress: [u64; 5],
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        effective_memory_limit_bytes: Option<u64>,
     },
     RunCompactionTask {
         job_id: u64,
@@ -984,9 +1005,42 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+fn write_shuffle_counters(w: &mut BufWriter, counters: &crate::metrics::shuffle::ShuffleCounters) {
+    w.u32(counters.len() as u32);
+    for (metric, value) in counters {
+        w.u8(*metric as u8);
+        w.u64(*value);
+    }
+}
+
+fn read_shuffle_counters(
+    r: &mut BufReader,
+) -> exn::Result<crate::metrics::shuffle::ShuffleCounters, DistributedError> {
+    use crate::metrics::shuffle::ShuffleCounters;
+    use crate::metrics::shuffle::ShuffleMetric;
+    let mut counters = ShuffleCounters::new();
+    let count = r.collection_len()?;
+    if count > ShuffleMetric::ALL.len() {
+        exn::bail!(DistributedError::data_corruption(
+            "Too many shuffle metrics"
+        ));
+    }
+    for _ in 0..count {
+        let metric = *ShuffleMetric::ALL
+            .get(usize::from(r.u8()?))
+            .ok_or_else(|| DistributedError::data_corruption("Unknown shuffle metric"))?;
+        if counters.insert(metric, r.u64()?).is_some() {
+            exn::bail!(DistributedError::data_corruption(
+                "Duplicate shuffle metric"
+            ));
+        }
+    }
+    Ok(counters)
+}
+
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3C1 identifies XXH3 pair hashing with an encoded optional CTE identifier.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3C1");
+/// X3M1 includes the worker stage pool limit in read and sink replies.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M1");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1100,6 +1154,7 @@ impl WireMessage {
     const COMPACTION_TASK_RESULT_TAG: u8 = 21;
     pub(crate) const PUSH_SHUFFLE_CHUNK_TAG: u8 = 22;
     const CANCEL_JOB_TAG: u8 = 23;
+    const SHUFFLE_PROFILE_TAG: u8 = 80;
     const OPEN_JOB_TAG: u8 = 24;
     const TAKE_EXCHANGE_CHUNKS_TAG: u8 = 44;
     const EXCHANGE_CHUNKS_TAG: u8 = 45;
@@ -1152,6 +1207,7 @@ impl WireMessage {
         }
         let bytes = ChunkPayload {
             owner: Arc::new(owner),
+            send_profile: None,
             offset: 5,
         };
         Ok(if tag == Some(Self::RESULT_BATCH_TAG) {
@@ -1188,10 +1244,15 @@ impl WireMessage {
             Self::OpenShuffleMuxAck => {
                 w.u8(Self::OPEN_SHUFFLE_MUX_ACK_TAG);
             }
-            Self::MuxStreamOpen { stream, producers } => {
+            Self::MuxStreamOpen {
+                stream,
+                producers,
+                receiver,
+            } => {
                 w.u8(Self::MUX_STREAM_OPEN_TAG);
                 stream.write(&mut w);
                 w.u16(*producers);
+                w.u32(*receiver);
             }
             Self::MuxShuffleChunk {
                 stream,
@@ -1261,12 +1322,36 @@ impl WireMessage {
                 w.str(worker);
                 w.u64(*bytes);
             }
+            WireMessage::ShuffleProfile {
+                instance_id,
+                active_tasks,
+                edges,
+            } => {
+                w.u8(Self::SHUFFLE_PROFILE_TAG);
+                w.u64(*instance_id);
+                w.u32(*active_tasks);
+                w.u32(edges.edges.len() as u32);
+                for (edge, counters) in &edges.edges {
+                    w.u64(edge.exchange);
+                    w.write_opt(edge.sender, BufWriter::u32);
+                    w.write_opt(edge.receiver, BufWriter::u32);
+                    write_shuffle_counters(&mut w, counters);
+                }
+                write_shuffle_counters(&mut w, &edges.omitted);
+                w.bool(edges.omitted_edges.approximate);
+                w.u32(edges.omitted_edges.smallest.len() as u32);
+                for &hash in &edges.omitted_edges.smallest {
+                    w.u64(hash);
+                }
+            }
             WireMessage::OpenJob {
+                profile_shuffle,
                 job_id,
                 scan_credit,
                 read_limits,
             } => {
                 w.u8(Self::OPEN_JOB_TAG);
+                w.bool(*profile_shuffle);
                 w.u64(*job_id);
                 w.write_opt(scan_credit.as_ref(), |w, (worker, endpoint)| {
                     w.str(worker);
@@ -1326,20 +1411,28 @@ impl WireMessage {
                 );
             }
             WireMessage::StageResult {
+                task_path,
                 progress,
                 batches_bytes,
                 profile,
                 peak_memory_bytes,
+                effective_memory_limit_bytes,
                 bucket_stats,
             } => {
                 w.u8(Self::STAGE_RESULT_TAG);
                 w.bytes(batches_bytes);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
+                w.opt_u64(*effective_memory_limit_bytes);
                 write_bucket_stats(&mut w, bucket_stats);
                 for value in progress {
                     w.u64(*value);
                 }
+                w.write_opt(task_path.as_ref(), |w, parts| {
+                    for &duration in parts {
+                        w.u64(duration);
+                    }
+                });
             }
             WireMessage::ReadStaticProgress { job_id } => {
                 w.u8(Self::READ_STATIC_PROGRESS_TAG);
@@ -1363,12 +1456,18 @@ impl WireMessage {
             }
             WireMessage::Shutdown => w.u8(Self::SHUTDOWN_TAG),
             WireMessage::ReadCommittedChunk {
+                route,
                 job,
                 attempt,
                 bucket,
                 seq,
             } => {
                 w.u8(Self::READ_COMMITTED_CHUNK_TAG);
+                w.write_opt(*route, |w, (e, s, d)| {
+                    w.u64(e);
+                    w.u32(s);
+                    w.u32(d);
+                });
                 w.u64(*job);
                 w.u64(*attempt);
                 w.u16(*bucket);
@@ -1472,18 +1571,26 @@ impl WireMessage {
                 );
             }
             WireMessage::SinkStageResult {
+                task_path,
                 progress,
                 outcomes_json,
                 profile,
                 peak_memory_bytes,
+                effective_memory_limit_bytes,
             } => {
                 w.u8(Self::SINK_STAGE_RESULT_TAG);
                 w.bytes(outcomes_json);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
+                w.opt_u64(*effective_memory_limit_bytes);
                 for value in progress {
                     w.u64(*value);
                 }
+                w.write_opt(task_path.as_ref(), |w, parts| {
+                    for &duration in parts {
+                        w.u64(duration);
+                    }
+                });
             }
             WireMessage::RunCompactionTask { job_id, task_json } => {
                 w.u8(Self::RUN_COMPACTION_TASK_TAG);
@@ -1550,6 +1657,7 @@ impl WireMessage {
             Self::MUX_STREAM_OPEN_TAG => Ok(Self::MuxStreamOpen {
                 stream: ShuffleStreamId::read(&mut r)?,
                 producers: r.u16()?,
+                receiver: r.u32()?,
             }),
             Self::CREDITED_CHUNK_TAG => Ok(Self::MuxShuffleChunk {
                 stream: ShuffleStreamId::read(&mut r)?,
@@ -1586,7 +1694,55 @@ impl WireMessage {
                 bucket_id: r.u16()?,
                 chunk_bytes: r.bytes()?,
             }),
+            Self::SHUFFLE_PROFILE_TAG => {
+                use crate::metrics::shuffle::ShuffleEdge;
+                use crate::metrics::shuffle::ShuffleProfile;
+                use crate::metrics::shuffle::HASH_SAMPLE;
+                use crate::metrics::shuffle::MAX_PEERS;
+                let instance_id = r.u64()?;
+                let active_tasks = r.u32()?;
+                let mut edges = ShuffleProfile::default();
+                let count = r.collection_len()?;
+                if count > MAX_PEERS {
+                    exn::bail!(DistributedError::data_corruption("Too many shuffle edges"));
+                }
+                for _ in 0..count {
+                    let edge = ShuffleEdge {
+                        exchange: r.u64()?,
+                        sender: r.read_opt(BufReader::u32)?,
+                        receiver: r.read_opt(BufReader::u32)?,
+                    };
+                    if edges
+                        .edges
+                        .insert(edge, read_shuffle_counters(&mut r)?)
+                        .is_some()
+                    {
+                        exn::bail!(DistributedError::data_corruption("Duplicate shuffle edge"));
+                    }
+                }
+                edges.omitted = read_shuffle_counters(&mut r)?;
+                edges.omitted_edges.approximate = r.bool()?;
+                let count = r.collection_len()?;
+                if count > HASH_SAMPLE || edges.omitted_edges.approximate && count != HASH_SAMPLE {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid omitted-edge sample"
+                    ));
+                }
+                for _ in 0..count {
+                    edges.omitted_edges.insert(r.u64()?);
+                }
+                Ok(Self::ShuffleProfile {
+                    instance_id,
+                    active_tasks,
+                    edges,
+                })
+            }
+            // Reject older admissions before interpreting the version-specific fields.
+            Self::OPEN_JOB_TAG if !data.ends_with(&WORKER_LAYOUT.to_le_bytes()) => {
+                Err(DistributedError::data_corruption("Incompatible worker layout").into())
+            }
             Self::OPEN_JOB_TAG => Ok(WireMessage::OpenJob {
+                profile_shuffle: r.bool()?,
                 job_id: r.u64()?,
                 scan_credit: r.read_opt(|r| Ok((r.str()?, read_credit_endpoint(r)?)))?,
                 read_limits: r.read_opt(read_limits)?.unwrap_or_default(),
@@ -1648,8 +1804,10 @@ impl WireMessage {
                 batches_bytes: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
+                effective_memory_limit_bytes: r.opt_u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
                 progress: read_stage_snapshot(&mut r)?,
+                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
             }),
             Self::READ_STATIC_PROGRESS_TAG => {
                 Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
@@ -1684,6 +1842,7 @@ impl WireMessage {
             }
             Self::PIPELINE_BUSY_TAG => Ok(WireMessage::PipelineBusy),
             Self::READ_COMMITTED_CHUNK_TAG => Ok(WireMessage::ReadCommittedChunk {
+                route: r.read_opt(|r| Ok((r.u64()?, r.u32()?, r.u32()?)))?,
                 job: r.u64()?,
                 attempt: r.u64()?,
                 bucket: r.u16()?,
@@ -1829,7 +1988,9 @@ impl WireMessage {
                 outcomes_json: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
+                effective_memory_limit_bytes: r.opt_u64()?,
                 progress: read_stage_snapshot(&mut r)?,
+                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
             }),
             Self::RUN_COMPACTION_TASK_TAG => Ok(WireMessage::RunCompactionTask {
                 job_id: r.u64()?,

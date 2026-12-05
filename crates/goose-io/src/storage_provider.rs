@@ -269,8 +269,21 @@ impl SinkRuntime for IoStorageProvider {
         cleanup_staging_dir(staging_dir);
     }
 
-    fn sink_credentials_wire(&self, _spec: &SinkSpec) -> Vec<WireGrantEntry> {
-        self.credentials.to_wire_entries()
+    fn sink_credentials_wire(&self, spec: &SinkSpec) -> Vec<WireGrantEntry> {
+        self.try_sink_credentials_wire(spec).unwrap_or_default()
+    }
+
+    fn try_sink_credentials_wire(
+        &self,
+        spec: &SinkSpec,
+    ) -> exn::Result<Vec<WireGrantEntry>, IoError> {
+        if spec.options.iceberg_catalog.is_some() {
+            if !crate::is_remote_uri(&spec.target_path) {
+                return Ok(Vec::new());
+            }
+            return self.credentials.wire_entries_for_root(&spec.target_path);
+        }
+        Ok(self.credentials.to_wire_entries())
     }
 
     fn prepare_remote_sink(&self, spec: &SinkSpec, schema: &Schema) -> exn::Result<(), IoError> {
@@ -463,6 +476,31 @@ mod tests {
     use goose_vector::COMPRESSED_CHUNK_FLAG;
 
     use super::*;
+
+    #[test]
+    fn named_iceberg_workers_receive_only_the_table_prefix() {
+        let warehouse = "s3://fixture/lake";
+        let table = "s3://fixture/lake/sales/events";
+        let credentials =
+            StorageCredentials::from_wire_entries(vec![(warehouse.into(), Vec::new(), None)])
+                .unwrap();
+        let provider = IoStorageProvider::with_credentials(credentials);
+        let mut spec = SinkSpec::new(
+            table,
+            goose_ir::SinkFormat::Iceberg,
+            goose_ir::SinkWriteMode::Append,
+        );
+        spec.options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+            warehouse: warehouse.into(),
+            namespace: vec!["sales".into()],
+            name: "events".into(),
+            base: None,
+        });
+        assert_eq!(
+            provider.try_sink_credentials_wire(&spec).unwrap(),
+            vec![(table.into(), Vec::new(), None)]
+        );
+    }
 
     #[test]
     fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {

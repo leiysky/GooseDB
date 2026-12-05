@@ -22,6 +22,8 @@ use super::*;
 use crate::distributed::inbox::credit::ReceiveWindow;
 use crate::distributed::inbox::WorkerInbox;
 use crate::distributed::protocol::ShuffleStreamId;
+use crate::metrics::shuffle::ShuffleMetric as M;
+use crate::metrics::shuffle::{self};
 
 const MAX_PEERS: usize = 256;
 const MAX_STREAMS: usize = 4096;
@@ -267,6 +269,7 @@ impl MuxServer {
                     });
                 let answer = match grant {
                     Ok(((window, seq), charge)) => {
+                        let started = window.profile.as_ref().and_then(|_| shuffle::cpu_now());
                         let bytes = with_scheduled_transfer(
                             Some(header.tag),
                             size,
@@ -296,6 +299,17 @@ impl MuxServer {
                                 }
                             },
                         )?;
+                        if let Some(peer) = &window.profile {
+                            shuffle::record(
+                                peer,
+                                &[
+                                    (M::ReceivedFrames, 1),
+                                    (M::ReceivedBytes, size as u64),
+                                    (M::ReceivedWireBytes, (header.len + 4) as u64),
+                                    shuffle::cpu_delta(M::ReceiveCpuNs, started),
+                                ],
+                            );
+                        }
                         self.inbox
                             .mux_push(window, bucket, bytes, self.limit, charge)
                             .map(|()| {
@@ -323,17 +337,27 @@ impl MuxServer {
                     ));
                 }
                 match read_body(socket, header)? {
-                    WireMessage::MuxStreamOpen { stream, producers } => {
+                    WireMessage::MuxStreamOpen {
+                        stream,
+                        producers,
+                        receiver,
+                    } => {
                         let weak = Arc::downgrade(replies);
                         let result = if streams.len() >= MAX_STREAMS {
                             Err(DistributedError::memory_limit("Too many shuffle streams"))
                         } else {
                             self.inbox
-                                .mux_open(stream, producers, self.window, move |bytes| {
-                                    if let Some(r) = weak.upgrade() {
-                                        r.grant(stream, bytes, 0)
-                                    }
-                                })
+                                .mux_open_profiled(
+                                    stream,
+                                    producers,
+                                    receiver,
+                                    self.window,
+                                    move |bytes| {
+                                        if let Some(r) = weak.upgrade() {
+                                            r.grant(stream, bytes, 0)
+                                        }
+                                    },
+                                )
                                 .map(|w| {
                                     replies
                                         .inner

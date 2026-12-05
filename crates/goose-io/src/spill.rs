@@ -331,9 +331,12 @@ impl DiskSpillFileWriter {
     }
 
     pub fn finish_disk(mut self) -> exn::Result<DiskSpillFileReader, IoError> {
-        self.writer
-            .flush()
-            .map_err(|e| exn::Exn::new(crate::local_access_error(&self.file.path, e)))?;
+        {
+            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            self.writer
+                .flush()
+                .map_err(|e| exn::Exn::new(crate::local_access_error(&self.file.path, e)))?;
+        }
         drop(self.writer);
         let pread = PreadFile::open(&self.file.path)?;
         Ok(DiskSpillFileReader {
@@ -355,9 +358,12 @@ impl DiskSpillFileWriter {
             .and_then(|b| usize::try_from(b).ok())
             .unwrap_or(usize::MAX);
         self.file.pages.grow_to(pages, "Memory-backed spill")?;
-        self.writer
-            .write_all(bytes)
-            .map_err(|e| crate::local_access_error(&self.file.path, e))?;
+        {
+            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            self.writer
+                .write_all(bytes)
+                .map_err(|e| crate::local_access_error(&self.file.path, e))?;
+        }
         self.file_pos = end;
         Ok(ChunkIndex {
             file_offset: offset,
@@ -531,7 +537,10 @@ impl SpillFileReader for DiskSpillFileReader {
         };
         let block = &entry.chunks[0];
         let mut bytes = vec![0; entry.total_uncompressed_len];
-        self.pread.read_exact_at(block.file_offset, &mut bytes)?;
+        {
+            let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+            self.pread.read_exact_at(block.file_offset, &mut bytes)?;
+        }
         if crc32fast::hash(&bytes) != block.crc32 {
             exn::bail!(IoError::data_corruption("Spill wire chunk CRC32 mismatch"));
         }
@@ -556,8 +565,11 @@ impl SpillFileReader for DiskSpillFileReader {
             let comp_len = chunk.compressed_len as usize;
             let ulen = chunk.uncompressed_len as usize;
             compressed.resize(comp_len, 0);
-            self.pread
-                .read_exact_at(chunk.file_offset, &mut compressed)?;
+            {
+                let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                self.pread
+                    .read_exact_at(chunk.file_offset, &mut compressed)?;
+            }
             let actual_crc = crc32fast::hash(&compressed);
             if actual_crc != chunk.crc32 {
                 exn::bail!(IoError::data_corruption(format!(

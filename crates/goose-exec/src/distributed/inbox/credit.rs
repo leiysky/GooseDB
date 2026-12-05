@@ -15,8 +15,10 @@
 //! Exchange-specific grants return after the owning inbox or spill handoff.
 use super::*;
 use crate::distributed::protocol::ShuffleStreamId;
+use crate::metrics::shuffle;
 
 pub(in crate::distributed) struct ReceiveWindow {
+    pub(in crate::distributed) profile: Option<shuffle::PeerCounters>,
     pub(in crate::distributed) id: ShuffleStreamId,
     pub(in crate::distributed) window: usize,
     pub(in crate::distributed) cancelled: Arc<AtomicBool>,
@@ -201,6 +203,7 @@ impl ReceiveWindow {
 }
 
 pub(super) struct CreditReturn {
+    pub(super) profile: Option<shuffle::PeerCounters>,
     window: std::sync::Weak<ReceiveWindow>,
     bytes: usize,
     pub(super) ingress: Option<MemoryReservation>,
@@ -236,10 +239,22 @@ impl WorkerInbox {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::distributed) fn mux_open(
         &self,
         id: ShuffleStreamId,
         producers: u16,
+        configured: usize,
+        consumed: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Result<Arc<ReceiveWindow>, DistributedError> {
+        self.mux_open_profiled(id, producers, 0, configured, consumed)
+    }
+
+    pub(in crate::distributed) fn mux_open_profiled(
+        &self,
+        id: ShuffleStreamId,
+        producers: u16,
+        receiver_id: u32,
         configured: usize,
         consumed: impl Fn(usize) + Send + Sync + 'static,
     ) -> Result<Arc<ReceiveWindow>, DistributedError> {
@@ -270,6 +285,13 @@ impl WorkerInbox {
         let window =
             (total / usize::from(owners.max(1))).clamp(1, super::super::transport::MAX_FRAME_BYTES);
         let receiver = Arc::new(ReceiveWindow {
+            profile: job.shuffle_profile.as_ref().map(|profile| {
+                profile.peer(shuffle::ShuffleEdge {
+                    exchange: id.exchange,
+                    sender: Some(u32::from(id.producer)),
+                    receiver: Some(receiver_id),
+                })
+            }),
             id,
             window,
             cancelled,
@@ -316,6 +338,7 @@ impl WorkerInbox {
             }
         }
         let credit = CreditReturn {
+            profile: window.profile.clone(),
             window: Arc::downgrade(window),
             bytes: cost,
             ingress: Some(ingress),

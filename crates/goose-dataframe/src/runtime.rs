@@ -128,7 +128,7 @@ impl RuntimeContext {
     }
 }
 
-fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
+pub(super) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
     TableIdentifier {
         namespace: namespace
             .unwrap_or("default")
@@ -204,6 +204,15 @@ impl SessionContext {
     ) -> exn::Result<StorageCredentials, IoError> {
         let _context = self.enter_context();
         if let Some((mount, _, _)) = table.and_then(|name| self.runtime.name_parts(name)) {
+            if mount.kind == MountKind::IcebergDirectory {
+                if !location_within_directory(&mount.source, location) {
+                    exn::bail!(IoError::access_denied(
+                        "Table location is outside its Iceberg mount"
+                    ));
+                }
+                // The publisher accesses both the table and its pointer at the warehouse root.
+                return self.mount_credentials(mount, &mount.source);
+            }
             if goose_io::same_storage_location(location, &mount.source)
                 || (mount.kind == MountKind::Directory
                     && location_within_directory(&mount.source, location))

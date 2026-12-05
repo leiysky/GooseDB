@@ -152,6 +152,66 @@ fn directory_warehouse_and_startup_sql_are_available_to_local_queries() {
 }
 
 #[test]
+fn named_iceberg_writes_survive_independent_cli_processes() {
+    let fixture = CliFixture::new();
+    let workspace = fixture.0.join("Goosefile");
+    let root = fixture.0.join("lake");
+    std::fs::write(
+        &workspace,
+        format!(
+            "mount lake iceberg {}; use lake.sales",
+            serde_json::to_string(&root).unwrap()
+        ),
+    )
+    .unwrap();
+    let query = |sql: &str| {
+        goose()
+            .args([
+                "sql",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "-c",
+                sql,
+                "--format",
+                "jsonl",
+            ])
+            .output()
+            .unwrap()
+    };
+    stdout(query("CREATE TABLE events (id BIGINT)"));
+    stdout(query("INSERT INTO events VALUES (41)"));
+    stdout(query("INSERT INTO lake.sales.events VALUES (1)"));
+    let copy = root.join("imports/archive");
+    stdout(query(&format!(
+        "CREATE TABLE archive LOCATION '{}' AS SELECT SUM(id) AS total FROM events",
+        copy.display()
+    )));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout(query("SELECT total FROM archive"))).unwrap(),
+        json!({"total":42})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout(query("SELECT COUNT(*) AS n FROM events"))).unwrap(),
+        json!({"n":2})
+    );
+    let outside = fixture.0.join("outside");
+    assert!(!query(&format!(
+        "CREATE TABLE invalid(id BIGINT) LOCATION '{}'",
+        outside.display()
+    ))
+    .status
+    .success());
+    assert!(!outside.exists());
+    assert!(!query(&format!(
+        "CREATE TABLE overlap(id BIGINT) LOCATION '{}/child'",
+        copy.display()
+    ))
+    .status
+    .success());
+    assert!(!copy.join("child").exists());
+}
+
+#[test]
 fn wildcard_with_filename_matches_cli_output_across_sources() {
     let fixture = CliFixture::new();
     let csv = fixture.0.join("events.csv");

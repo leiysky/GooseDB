@@ -20,13 +20,18 @@ use std::net::Shutdown;
 use super::*;
 use crate::distributed::protocol::ShuffleStreamId;
 use crate::distributed::shuffle::Frame;
+use crate::metrics::shuffle::ShuffleMetric as M;
+use crate::metrics::shuffle::{self};
 
 #[derive(Clone)]
 struct Owner {
+    profile: Option<shuffle::PeerCounters>,
+    receiver: u32,
     host: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
 }
 struct Flow {
+    credit_blocked: Option<Instant>,
     producers: u16,
     owner: Owner,
     queue: VecDeque<Frame>,
@@ -80,10 +85,22 @@ impl MuxStream {
         &self.peer.credit
     }
 
+    #[cfg(test)]
     pub(in crate::distributed) fn open(
         addr: &str,
         id: ShuffleStreamId,
         producers: u16,
+        limit: usize,
+    ) -> Result<Self, DistributedError> {
+        Self::open_profiled(addr, id, producers, 0, None, limit)
+    }
+
+    pub(in crate::distributed) fn open_profiled(
+        addr: &str,
+        id: ShuffleStreamId,
+        producers: u16,
+        receiver: u32,
+        profile: Option<shuffle::PeerCounters>,
         limit: usize,
     ) -> Result<Self, DistributedError> {
         let pool = crate::ExecGlobalContext::current().rpc_pool();
@@ -136,7 +153,10 @@ impl MuxStream {
             id,
             Flow {
                 producers,
+                credit_blocked: None,
                 owner: Owner {
+                    receiver,
+                    profile,
                     host: goose_ir::GlobalContext::current(),
                     tenant: goose_ir::TenantTag::current(),
                 },
@@ -269,6 +289,7 @@ impl State {
                 return Some(Send::Control(Box::new(WireMessage::MuxStreamOpen {
                     stream: id,
                     producers: f.producers,
+                    receiver: f.owner.receiver,
                 })));
             }
             if let Some(frame) = f.queue.front() {
@@ -286,6 +307,9 @@ impl State {
                     f.sent += 1;
                     f.flight.push_back(frame.clone());
                     return Some(Send::Chunk(f.owner.clone(), id, seq, frame));
+                }
+                if f.owner.profile.is_some() {
+                    f.credit_blocked.get_or_insert_with(Instant::now);
                 }
                 if f.managed == Some(true) && !f.requested {
                     f.requested = true;
@@ -407,6 +431,7 @@ impl Peer {
                 Send::Chunk(owner, id, seq, frame) => {
                     let _host = owner.host.enter();
                     let _tenant = owner.tenant.enter();
+                    let started = owner.profile.as_ref().and_then(|_| shuffle::cpu_now());
                     let len = 33 + frame.bytes.len();
                     let mut h = [0u8; 37];
                     h[..4].copy_from_slice(&(len as u32).to_le_bytes());
@@ -426,7 +451,20 @@ impl Peer {
                         ))
                     });
                     match write {
-                        Ok(result) => result.map_err(|e| frame_error("Mux shuffle write", e))?,
+                        Ok(result) => {
+                            result.map_err(|e| frame_error("Mux shuffle write", e))?;
+                            if let Some(peer) = &owner.profile {
+                                shuffle::record(
+                                    peer,
+                                    &[
+                                        (M::SentFrames, 1),
+                                        (M::SentBytes, frame.bytes.len() as u64),
+                                        (M::SentWireBytes, (len + 4) as u64),
+                                        shuffle::cpu_delta(M::SendCpuNs, started),
+                                    ],
+                                );
+                            }
+                        }
                         Err(error) => {
                             let mut state = self.state.lock();
                             if let Some(f) = state.streams.get_mut(&id) {
@@ -520,6 +558,23 @@ impl Peer {
                             .ok_or_else(|| {
                                 DistributedError::data_corruption("Excess shuffle credit")
                             })?;
+                        let ready = f.queue.front().is_some_and(|frame| {
+                            let cost = (size_of::<Vec<u8>>() + frame.bytes.len()) as i64;
+                            f.credit >= cost
+                                || (!managed
+                                    && f.credit > 0
+                                    && f.credit == f.window
+                                    && acked_seq == f.sent)
+                        });
+                        if let (true, Some(peer), Some(_)) =
+                            (ready, &f.owner.profile, f.credit_blocked)
+                        {
+                            let start = f.credit_blocked.take().expect("credit timer");
+                            shuffle::record(
+                                peer,
+                                &[(M::CreditWaitNs, start.elapsed().as_nanos() as u64)],
+                            );
+                        }
                         if f.acked < acked_seq || f.sent == 0 {
                             f.waiting_since =
                                 (f.finish_sent || f.sent > acked_seq).then(Instant::now);

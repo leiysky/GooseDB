@@ -240,7 +240,15 @@ pub(crate) fn resolve_iceberg_write_field_ids_location(
     schema: &Schema,
     write_mode: SinkWriteMode,
     credentials: &StorageCredentials,
+    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
 ) -> exn::Result<Vec<i32>, IoError> {
+    if let Some(target) = catalog {
+        let Some((_, path)) = &target.base else {
+            return Ok((1..=schema.len() as i32).collect());
+        };
+        let meta = super::directory_catalog::pinned_write_metadata(location, path, credentials)?;
+        return resolve_field_ids_from_metadata(&meta, schema, write_mode);
+    }
     if !is_remote_uri(location) {
         let path = local_path_from_location(location)?;
         return resolve_iceberg_write_field_ids(&path, schema, write_mode);
@@ -512,6 +520,7 @@ impl IcebergTableWriter {
             staged_files,
             mode,
             &SinkOptions::default().with_format_version(requested_format_version),
+            &StorageCredentials::default(),
         )
     }
 
@@ -522,7 +531,16 @@ impl IcebergTableWriter {
         staged_files: &[IcebergStagedFile],
         mode: IcebergCommitMode,
         options: &SinkOptions,
+        credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
+        let table_uri = path_to_file_uri(table_dir)?;
+        let catalog = options
+            .iceberg_catalog
+            .as_ref()
+            .map(|target| {
+                super::directory_catalog::CatalogCommit::open(target, &table_uri, credentials)
+            })
+            .transpose()?;
         validate_format_version(options.effective_iceberg_format_version())?;
         crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
         validate_distinct_staged_files(staged_files)?;
@@ -530,19 +548,23 @@ impl IcebergTableWriter {
         let meta_dir = table_dir.join("metadata");
         ensure_directories(table_dir, Path::new("data"))?;
         ensure_directories(table_dir, Path::new("metadata"))?;
-        let table_uri = path_to_file_uri(table_dir)?;
-
-        let existing = load_existing_metadata_version(table_dir)?;
-        if existing.is_none() && !crate::sink::discover_parquet_files(table_dir)?.is_empty() {
+        let existing_uri = if let Some(catalog) = &catalog {
+            catalog.existing()?
+        } else {
+            match load_existing_metadata_version(table_dir)? {
+                Some((ver, path, meta)) => Some((ver, path_to_file_uri(&path)?, meta)),
+                None => None,
+            }
+        };
+        if catalog.is_none()
+            && existing_uri.is_none()
+            && !crate::sink::discover_parquet_files(table_dir)?.is_empty()
+        {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "Cannot publish a new Iceberg table over an existing Parquet dataset",
             )));
         }
         let now_ms = current_timestamp_ms();
-        let existing_uri = match existing {
-            Some((ver, path, meta)) => Some((ver, path_to_file_uri(&path)?, meta)),
-            None => None,
-        };
         let state = prepare_commit_state(
             existing_uri,
             None,
@@ -620,8 +642,15 @@ impl IcebergTableWriter {
             },
         )?;
 
-        write_metadata_and_hint(&meta_dir, next_ver, &metadata, prior_log)?;
-        artifacts.paths.clear();
+        if let Some(catalog) = catalog {
+            let bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
+            // Publication may succeed before its response is lost.
+            artifacts.paths.clear();
+            catalog.publish(&commit_id, bytes)?;
+        } else {
+            write_metadata_and_hint(&meta_dir, next_ver, &metadata, prior_log)?;
+            artifacts.paths.clear();
+        }
         Ok(result)
     }
 
@@ -660,6 +689,35 @@ impl IcebergTableWriter {
         validate_format_version(format_version)?;
         crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
         let now_ms = current_timestamp_ms();
+
+        if let Some(target) = &options.iceberg_catalog {
+            let catalog =
+                super::directory_catalog::CatalogCommit::open(target, location, credentials)?;
+            let remote = is_remote_uri(location);
+            let table_uri = if remote {
+                location.trim_end_matches('/').to_owned()
+            } else {
+                path_to_file_uri(&local_path_from_location(location)?)?
+            };
+            let built = build_empty_table_metadata(
+                catalog.existing()?,
+                EmptyTableBuildSpec {
+                    table_uri,
+                    options,
+                    force_file_uri_location: !remote,
+                    schema,
+                    partition_by,
+                    format_version,
+                    replace,
+                    now_ms,
+                    conflict_label: &redact_uri(location),
+                },
+            )?;
+            return catalog.publish(
+                &new_run_id(),
+                serialize_iceberg_metadata_json(&built.metadata, built.prior_log)?,
+            );
+        }
 
         if !is_remote_uri(location) {
             let table_dir = local_path_from_location(location)?;
@@ -776,6 +834,7 @@ impl IcebergTableWriter {
                 staged_files,
                 mode,
                 options,
+                credentials,
             );
         }
 
@@ -804,7 +863,17 @@ impl IcebergTableWriter {
                 .iter()
                 .filter_map(|file| file.remote_uri.as_deref())
         };
-        if error_if_exists && find_latest_metadata_location_in_store(&store, &base_uri)?.is_some() {
+        let catalog = options
+            .iceberg_catalog
+            .as_ref()
+            .map(|target| {
+                super::directory_catalog::CatalogCommit::open(target, &base_uri, credentials)
+            })
+            .transpose()?;
+        if catalog.is_none()
+            && error_if_exists
+            && find_latest_metadata_location_in_store(&store, &base_uri)?.is_some()
+        {
             // A replay can refer to worker files that the existing table already publishes.
             crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
@@ -864,7 +933,7 @@ impl IcebergTableWriter {
             });
         }
 
-        let max_attempts = if mode == IcebergCommitMode::Append {
+        let max_attempts = if catalog.is_none() && mode == IcebergCommitMode::Append {
             MAX_REMOTE_CAS_ATTEMPTS
         } else {
             1
@@ -874,7 +943,9 @@ impl IcebergTableWriter {
             let mut attempt_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
             // Create-only commits use the absent state validated before adoption. The
             // conditional write still rejects a concurrent creator of version 1.
-            let existing = if error_if_exists {
+            let existing = if let Some(catalog) = &catalog {
+                catalog.existing()?
+            } else if error_if_exists {
                 None
             } else {
                 find_latest_metadata_location_in_store(&store, &base_uri)?
@@ -936,6 +1007,15 @@ impl IcebergTableWriter {
             )?;
 
             let meta_bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
+            if let Some(catalog) = &catalog {
+                attempt_artifacts.keys.clear();
+                uploaded_data_artifacts.keys.clear();
+                if let Err(err) = catalog.publish(&attempt_id, meta_bytes) {
+                    crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                    return Err(err);
+                }
+                return Ok(result);
+            }
             let meta_uri = child_uri(
                 &metadata.location,
                 &format!("metadata/v{next_ver}.metadata.json"),

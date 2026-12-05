@@ -108,6 +108,8 @@ REGISTER TABLE lake.sales.events USING ICEBERG LOCATION './warehouse/events';
 SELECT * FROM lake.sales.events LIMIT 10;
 ```
 
+To create a table in the same warehouse, run `CREATE TABLE lake.sales.clicks (id BIGINT)` and `INSERT INTO lake.sales.clicks VALUES (42)`. A new CLI process with the same Goosefile can read the row by name.
+
 Registration records the current metadata revision. To inspect a table directly by path, use `iceberg_scan('path/to/table')`.
 
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)

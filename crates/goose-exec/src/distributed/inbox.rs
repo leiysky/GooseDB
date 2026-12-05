@@ -46,6 +46,9 @@ use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::metrics::shuffle::PeerCounters;
+use crate::metrics::shuffle::ShuffleMetric as M;
+use crate::metrics::shuffle::{self};
 
 const MAX_SOFT_HOT_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) mod credit;
@@ -125,6 +128,7 @@ impl ReceivedChunk {
 // Snapshots and in-flight eviction keep the original charge until their last
 // reference drops, even when ClearJob has already removed the bucket.
 struct HotCharge {
+    profile: Option<PeerCounters>,
     chunk: Arc<HotChunk>,
     ledger: Arc<Mutex<Ledger>>,
     credit: usize,
@@ -216,6 +220,10 @@ impl Entry {
 
     fn decode(self, pool: &Arc<MemoryPool>) -> exn::Result<VecDeque<ReadyBatch>, ExecError> {
         let mut workspace = MemoryReservation::new(Some(pool.clone()), "ShuffleDecode");
+        let peer = match &self {
+            Self::Hot(hot) => hot.profile.clone(),
+            Self::Cold(slot) => slot.get().and_then(|record| record.profile.clone()),
+        };
         let input = self.read(Some(&mut workspace)).map_err(ExecError::from)?;
         let mut ready = VecDeque::new();
         match input.chunk() {
@@ -245,7 +253,11 @@ impl Entry {
                     0
                 };
                 workspace.try_resize(decode.saturating_add(wire))?;
+                let start = peer.as_ref().and_then(|_| shuffle::cpu_now());
                 let batches = bytes.mount()?;
+                if let Some(peer) = &peer {
+                    shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, start)]);
+                }
                 drop(input);
                 for batch in batches.into_iter().filter(|b| b.num_rows != 0) {
                     let mut held = MemoryReservation::new(Some(pool.clone()), "ShuffleReady");
@@ -306,6 +318,9 @@ impl BucketQueue {
 
 #[derive(Default)]
 struct ExchangeQueue {
+    // Union of periods when a consumer wants input and no eligible bucket is ready.
+    input_peer: Option<PeerCounters>,
+    waiting_input: Option<(fastant::Instant, Option<Vec<u16>>)>,
     buckets: BTreeMap<u16, BucketQueue>,
     hot_bytes: Arc<AtomicUsize>,
     streaming_open: bool,
@@ -316,6 +331,17 @@ struct ExchangeQueue {
 }
 
 impl ExchangeQueue {
+    fn available(&mut self, bucket: Option<u16>) {
+        if let Some((start, filter)) = &self.waiting_input {
+            if bucket.is_none_or(|bucket| filter.as_ref().is_none_or(|ids| ids.contains(&bucket))) {
+                if let Some(peer) = &self.input_peer {
+                    shuffle::record(peer, &[(M::InputWaitNs, start.elapsed().as_nanos() as u64)]);
+                }
+                self.waiting_input = None;
+            }
+        }
+    }
+
     fn exceeds_credit_window(&self, cost: usize) -> bool {
         let hot_bytes = self.hot_bytes.load(Ordering::Acquire);
         self.streaming_open
@@ -337,6 +363,7 @@ struct PipelineSeat {
 }
 
 struct Job {
+    shuffle_profile: Option<Arc<crate::metrics::shuffle::ShuffleRecorder>>,
     mux_producers: HashMap<u64, BTreeMap<u16, std::sync::Weak<credit::ReceiveWindow>>>,
     pipeline_tickets: HashMap<u64, PipelineSeat>,
     static_progress: goose_vector::ScanByteBudget,
@@ -351,6 +378,7 @@ impl Job {
     fn new(spill_runtime: Option<Arc<dyn SpillRuntime>>) -> Self {
         let cancelled = Arc::<AtomicBool>::default();
         Self {
+            shuffle_profile: None,
             mux_producers: HashMap::new(),
             pipeline_tickets: HashMap::new(),
             active_stages: 0,
@@ -580,6 +608,7 @@ impl InboxInner {
                     };
                     queue.writing = true;
                     return Some(SpillWork {
+                        profile: hot.profile.clone(),
                         exchange,
                         bucket,
                         chunk: hot.chunk.clone(),
@@ -601,6 +630,7 @@ impl InboxInner {
 }
 
 struct SpillWork {
+    profile: Option<PeerCounters>,
     exchange: u64,
     bucket: u16,
     chunk: Arc<HotChunk>,
@@ -779,6 +809,27 @@ impl WorkerInbox {
             .and_then(|j| j.scan_charge.clone())
     }
 
+    pub(super) fn profile_consumer(&self, job: u64, exchange: u64, receiver: u32) {
+        let mut inner = self.inner.lock();
+        if let Some(job) = inner.jobs.get_mut(&job) {
+            if let Some(recorder) = &job.shuffle_profile {
+                job.exchanges.entry(exchange).or_default().input_peer =
+                    Some(recorder.peer(shuffle::ShuffleEdge {
+                        exchange,
+                        sender: None,
+                        receiver: Some(receiver),
+                    }));
+            }
+        }
+    }
+
+    pub(super) fn shuffle_profile(
+        &self,
+        id: u64,
+    ) -> Option<Arc<crate::metrics::shuffle::ShuffleRecorder>> {
+        self.inner.lock().jobs.get(&id)?.shuffle_profile.clone()
+    }
+
     pub fn static_progress(&self, id: u64) -> Option<goose_vector::ScanByteBudget> {
         self.inner
             .lock()
@@ -823,7 +874,7 @@ impl WorkerInbox {
 
     #[cfg(test)]
     pub fn open_with_spill(&self, job_id: u64, spill_runtime: Option<Arc<dyn SpillRuntime>>) {
-        self.open_with_read_limits(job_id, spill_runtime, None, Default::default())
+        self.open_with_read_limits(job_id, spill_runtime, None, Default::default(), false)
             .unwrap();
     }
 
@@ -833,6 +884,7 @@ impl WorkerInbox {
         spill_runtime: Option<Arc<dyn SpillRuntime>>,
         scan_charge: Option<goose_vector::RemoteScanCharge>,
         limits: goose_vector::ReadLimits,
+        profile_shuffle: bool,
     ) -> exn::Result<(), goose_vector::IoError> {
         let mut guard = self.inner.lock();
         let job = guard
@@ -840,6 +892,9 @@ impl WorkerInbox {
             .entry(job_id)
             .or_insert_with(|| Job::new(spill_runtime));
         job.static_progress.set_read_limits(limits)?;
+        if profile_shuffle {
+            job.shuffle_profile.get_or_insert_with(Default::default);
+        }
         if scan_charge.is_some() {
             job.scan_charge = scan_charge;
         }
@@ -908,6 +963,9 @@ impl WorkerInbox {
             .entry(exchange_id)
             .or_default();
         ex.finished_producers.insert(producer_id);
+        if ex.finished_producers.len() == usize::from(ex.expected_producers) {
+            ex.available(None);
+        }
         self.cv.notify_all();
         Ok(())
     }
@@ -989,6 +1047,7 @@ impl WorkerInbox {
         flag: &AtomicBool,
         mut remote: Option<credit::CreditReturn>,
     ) -> Result<bool, DistributedError> {
+        let peer = remote.as_ref().and_then(|c| c.profile.clone());
         let cost = match &chunk {
             HotChunk::LocalBatch(batch) => batch.approx_memory_bytes(),
             HotChunk::WireBytes(buf) => wire_chunk_cost(buf.capacity()),
@@ -1047,8 +1106,10 @@ impl WorkerInbox {
                             credit: added,
                             exchange_bytes: ex.hot_bytes.clone(),
                             wake_credit: self.cv.clone(),
+                            profile: peer,
                             _remote: if streaming { remote.take() } else { None },
                         })));
+                        ex.available(Some(bucket_id));
                         self.cv.notify_all();
                         return Ok(true);
                     }
@@ -1082,6 +1143,7 @@ impl WorkerInbox {
                         queue.writing = true;
                         queue.entries.push_back(Entry::Cold(slot.clone()));
                         SpillWork {
+                            profile: peer.clone(),
                             exchange: exchange_id,
                             bucket: bucket_id,
                             chunk: chunk.clone(),
@@ -1168,7 +1230,11 @@ impl WorkerInbox {
         queue.writing = false;
         let status =
             match result {
-                Ok((record, bytes, files)) => {
+                Ok((mut record, bytes, files)) => {
+                    record.profile = work.profile;
+                    if let Some(peer) = &record.profile {
+                        shuffle::record(peer, &[(M::InboxSpillBytes, bytes)]);
+                    }
                     queue.spilled_bytes += bytes;
                     queue.spill_files += files;
                     assert!(work.slot.set(record).is_ok(), "single spill writer");
@@ -1189,6 +1255,9 @@ impl WorkerInbox {
                     Err(error)
                 }
             };
+        if status.is_ok() {
+            ex.available(Some(work.bucket));
+        }
         let closed = if ex.consumer_closed {
             ex.buckets.remove(&work.bucket)
         } else {
@@ -1460,6 +1529,7 @@ impl Drop for ConsumingInboxStream {
             .and_then(|j| j.exchanges.get_mut(&self.exchange_id))
         {
             if ex.streaming_open {
+                ex.available(None);
                 ex.consumer_closed = true;
                 for bid in ex.candidate_buckets(self.bucket_ids.as_deref()) {
                     if let Some(queue) = ex.buckets.get_mut(&bid) {
@@ -1539,6 +1609,12 @@ impl ConsumingInboxStream {
                     && !ex.consumer_closed
                     && ex.finished_producers.len() < usize::from(ex.expected_producers)
                 {
+                    if self.in_flight_decodes.load(Ordering::Acquire) == 0
+                        && ex.input_peer.is_some()
+                        && ex.waiting_input.is_none()
+                    {
+                        ex.waiting_input = Some((fastant::Instant::now(), self.bucket_ids.clone()));
+                    }
                     should_wait = true;
                 }
             }
@@ -1575,6 +1651,7 @@ impl ExchangeBatchStream for ConsumingInboxStream {
             if let std::task::Poll::Ready(next) = self.poll_batch()? {
                 return Ok(next);
             }
+            let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
             self.inbox.cv.wait_for(
                 &mut self.inbox.inner.lock(),
                 std::time::Duration::from_millis(2),

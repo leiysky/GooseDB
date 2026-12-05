@@ -140,33 +140,50 @@ pub trait WorkerActivityObserver: Send + Sync {
 }
 
 fn broadcast_job_control(addrs: &[String], msg: &WireMessage) -> bool {
-    broadcast_job_control_observed(addrs, msg, None)
+    broadcast_job_control_observed(addrs, msg, None, |_, _| {})
 }
 
 fn broadcast_job_control_observed(
     addrs: &[String],
     msg: &WireMessage,
     observer: Option<&dyn WorkerActivityObserver>,
+    collect: impl Fn(&str, Option<&crate::metrics::shuffle::ShuffleProfile>) + Sync,
 ) -> bool {
+    let collect = &collect;
     let all_acked = AtomicBool::new(true);
     let all_acked_ref = &all_acked;
     std::thread::scope(|scope| {
         for addr in addrs {
             spawn_rpc(scope, move || {
                 let started = fastant::Instant::now();
-                match send_rpc(addr, msg) {
+                let reply = send_rpc(addr, msg);
+                let mut edges = None;
+                let activity = match &reply {
                     Ok(WireMessage::Pong {
                         instance_id,
                         active_tasks,
                         ..
-                    }) if matches!(msg, WireMessage::ClearJob { .. }) => {
-                        if let Some(observer) = observer {
-                            observer.observe(addr, instance_id, started, active_tasks as usize);
-                        }
+                    }) => Some((*instance_id, *active_tasks)),
+                    Ok(WireMessage::ShuffleProfile {
+                        instance_id,
+                        active_tasks,
+                        edges: counters,
+                    }) => {
+                        edges = Some(counters);
+                        Some((*instance_id, *active_tasks))
                     }
-                    Ok(WireMessage::Ack) => {}
-                    _ => all_acked_ref.store(false, Ordering::Relaxed),
+                    _ => None,
+                };
+                if let Some((instance, active)) =
+                    activity.filter(|_| matches!(msg, WireMessage::ClearJob { .. }))
+                {
+                    if let Some(observer) = observer {
+                        observer.observe(addr, instance, started, active as usize);
+                    }
+                } else if !matches!(reply, Ok(WireMessage::Ack)) {
+                    all_acked_ref.store(false, Ordering::Relaxed);
                 }
+                collect(addr, edges);
             });
         }
     });
@@ -315,6 +332,7 @@ fn worker_stage_sample(
     peak_memory_bytes: u64,
 ) -> WorkerStageSample {
     WorkerStageSample {
+        remote_memory: None,
         worker_addr,
         wall_ms,
         bytes_scanned: profile.sum_metric(|n| n.metrics.bytes_scanned),

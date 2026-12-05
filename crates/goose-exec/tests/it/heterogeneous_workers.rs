@@ -118,6 +118,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
         send_rpc(
             addr,
             &WireMessage::OpenJob {
+                profile_shuffle: false,
                 scan_credit: None,
                 job_id,
                 read_limits: Default::default(),

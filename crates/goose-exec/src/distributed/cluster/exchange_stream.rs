@@ -42,6 +42,8 @@ use crate::engine::ExchangeStreamOverride;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::metrics::shuffle::ShuffleMetric as M;
+use crate::metrics::shuffle::{self};
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::StageExecutionSummary;
 use crate::planner::PhysicalPlan;
@@ -50,7 +52,7 @@ pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>
 
 struct CommittedCursor {
     chunks: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
-    encoded: std::collections::VecDeque<ChunkPayload>,
+    encoded: std::collections::VecDeque<(u32, ChunkPayload)>,
     ready: std::collections::VecDeque<(RowVector, MemoryReservation)>,
     in_flight: usize,
 }
@@ -143,6 +145,8 @@ impl ChunkSource {
     fn read(
         &self,
         job: u64,
+        route: Option<(u64, u32, u32)>,
+        peer: Option<&shuffle::PeerCounters>,
         run: ChunkRun,
         seq: u64,
         pool: &Arc<MemoryPool>,
@@ -172,16 +176,33 @@ impl ChunkSource {
                     .ok_or_else(|| ExecError::internal("Missing committed fragment location"))?;
                 let _auth = transport::RpcAuthScope::enter(auth.as_ref());
                 let msg = WireMessage::ReadCommittedChunk {
+                    route,
                     job,
                     attempt: run.attempt,
                     bucket: run.bucket,
                     seq,
                 };
                 let _read = reads.begin();
-                let response =
-                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?;
+                let clock = peer.and_then(|_| shuffle::cpu_now());
+                let since = peer.map(|_| fastant::Instant::now());
+                let response = {
+                    let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
+                };
                 match response {
                     WireMessage::CommittedChunk { bytes } => {
+                        if let (Some(peer), Some(since)) = (peer, since) {
+                            shuffle::record(
+                                peer,
+                                &[
+                                    (M::ReceivedFrames, 1),
+                                    (M::ReceivedBytes, bytes.len() as u64),
+                                    (M::ReceivedWireBytes, bytes.len() as u64 + 9),
+                                    (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                    shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
+                                ],
+                            );
+                        }
                         reads.0.lock().payload += bytes.len() as u64;
                         Ok(bytes)
                     }
@@ -196,7 +217,7 @@ impl ChunkSource {
 }
 
 enum ReadRequest {
-    Buffered(ChunkPayload),
+    Buffered(u32, ChunkPayload),
     Single(ChunkRun, u64),
     Packed(ChunkRun, Vec<std::ops::Range<u64>>, MemoryReservation),
 }
@@ -207,8 +228,8 @@ impl ChunkSource {
         cursor: &mut CommittedCursor,
         pool: &Arc<MemoryPool>,
     ) -> exn::Result<Option<ReadRequest>, ExecError> {
-        if let Some(chunk) = cursor.encoded.pop_front() {
-            return Ok(Some(ReadRequest::Buffered(chunk)));
+        if let Some((fragment, chunk)) = cursor.encoded.pop_front() {
+            return Ok(Some(ReadRequest::Buffered(fragment, chunk)));
         }
         let Some(&(run, seq)) = cursor.chunks.peek() else {
             return Ok(None);
@@ -264,6 +285,8 @@ impl ChunkSource {
 }
 
 struct CommittedStream {
+    peers: HashMap<u32, shuffle::PeerCounters>,
+    route: (u64, u32),
     pool: Arc<MemoryPool>,
     job: u64,
     source: ChunkSource,
@@ -316,8 +339,13 @@ impl ExchangeBatchStream for CommittedStream {
                 }
             };
             let decode_guard = DecodeGuard(self);
+            let fragment = match &request {
+                ReadRequest::Buffered(fragment, _) => *fragment,
+                ReadRequest::Single(run, _) | ReadRequest::Packed(run, ..) => run.fragment,
+            };
+            let peer = self.peers.get(&fragment);
             let chunk = match request {
-                ReadRequest::Buffered(chunk) => chunk,
+                ReadRequest::Buffered(_, chunk) => chunk,
                 ReadRequest::Single(run, seq) => {
                     if let ChunkSource::Worker { retained, .. } = &self.source {
                         if let Some(batch) =
@@ -326,17 +354,36 @@ impl ExchangeBatchStream for CommittedStream {
                             return Ok(Some(batch));
                         }
                     }
-                    self.source.read(self.job, run, seq, &self.pool)?
+                    self.source.read(
+                        self.job,
+                        peer.map(|_| (self.route.0, fragment, self.route.1)),
+                        peer,
+                        run,
+                        seq,
+                        &self.pool,
+                    )?
                 }
                 ReadRequest::Packed(run, ranges, charge) => {
                     let ChunkSource::Store { segments, .. } = &self.source else {
                         unreachable!()
                     };
-                    let mut chunks = segments[&(run.attempt, run.fragment)]
-                        .read_charged(&ranges, charge)?
-                        .into_iter();
+                    let start = peer.map(|_| fastant::Instant::now());
+                    let chunks = {
+                        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                        segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
+                    };
+                    if let (Some(peer), Some(start)) = (peer, start) {
+                        shuffle::record(
+                            peer,
+                            &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
+                        );
+                    }
+                    let mut chunks = chunks?.into_iter();
                     let first = chunks.next().expect("nonempty extent window");
-                    self.cursor.lock().encoded.extend(chunks);
+                    self.cursor
+                        .lock()
+                        .encoded
+                        .extend(chunks.map(|chunk| (fragment, chunk)));
                     first
                 }
             };
@@ -345,7 +392,11 @@ impl ExchangeBatchStream for CommittedStream {
                 goose_vector::row_vector_chunk_decode_reservation(&chunk)
                     .map_err(ExecError::from_vector)?,
             )?;
+            let clock = peer.and_then(|_| shuffle::cpu_now());
             let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
+            if let Some(peer) = peer {
+                shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, clock)]);
+            }
             drop(chunk);
             decoded.retain(|b| b.num_rows > 0);
             let mut iter = decoded.into_iter();
@@ -370,6 +421,7 @@ impl ExchangeBatchStream for CommittedStream {
 }
 
 pub(super) struct StageStreamParams<'a> {
+    pub(super) worker_id: u32,
     pub(super) pool: Arc<MemoryPool>,
     pub(super) reads: Arc<RemoteReads>,
     pub(super) storage: Option<&'a Arc<dyn WorkerStorageProvider>>,
@@ -387,6 +439,7 @@ pub(super) fn build_stage_exchange_stream_override(
     params: StageStreamParams<'_>,
 ) -> Result<ExchangeStreamOverride, DistributedError> {
     let StageStreamParams {
+        worker_id,
         pool,
         reads,
         storage,
@@ -432,8 +485,16 @@ pub(super) fn build_stage_exchange_stream_override(
                         if let std::collections::hash_map::Entry::Vacant(e) =
                             segments.entry((run.attempt, run.fragment))
                         {
+                            let peer = inbox.shuffle_profile(job_id).map(|p| {
+                                p.peer(crate::metrics::shuffle::ShuffleEdge {
+                                    exchange: *exchange_id,
+                                    sender: Some(run.fragment),
+                                    receiver: Some(worker_id),
+                                })
+                            });
+                            let observed = crate::metrics::shuffle::observe_store(store, peer);
                             e.insert(crate::distributed::packed::Segment::open(
-                                store,
+                                &observed,
                                 job_id,
                                 run,
                                 &directories,
@@ -449,7 +510,21 @@ pub(super) fn build_stage_exchange_stream_override(
                     auth: auth.clone(),
                 },
             };
+            let mut peers = HashMap::new();
+            if let Some(recorder) = inbox.shuffle_profile(job_id) {
+                for run in &spec.committed {
+                    peers.entry(run.fragment).or_insert_with(|| {
+                        recorder.peer(shuffle::ShuffleEdge {
+                            exchange: *exchange_id,
+                            sender: Some(run.fragment),
+                            receiver: Some(worker_id),
+                        })
+                    });
+                }
+            }
             return Ok(Some(Arc::new(CommittedStream {
+                peers,
+                route: (*exchange_id, worker_id),
                 pool: pool.clone(),
                 job: job_id,
                 source,
@@ -463,6 +538,7 @@ pub(super) fn build_stage_exchange_stream_override(
                 cv: Default::default(),
             })));
         }
+        inbox.profile_consumer(job_id, *exchange_id, worker_id);
         let stream = inbox
             .open_stream(job_id, *exchange_id, bucket_filter, shared, pool.clone())
             .map_err(|e| ExecError::new(e.code, e.message))?;
@@ -585,6 +661,9 @@ pub(super) struct StageExchanges<'a> {
     pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     pub(super) next_exchange: AtomicU64,
     pub(super) next_stage: AtomicU64,
+    pub(super) task_origin: fastant::Instant,
+    pub(super) task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
+    pub(super) task_details: bool,
     pub(super) single: Mutex<HashSet<u64>>,
     pub(super) failure: Mutex<Option<DistributedError>>,
     pub(super) cancelled: Arc<AtomicBool>,
@@ -615,6 +694,12 @@ impl<'a> StageExchanges<'a> {
             static_progress: Mutex::default(),
             next_exchange: 1.into(),
             next_stage: 1.into(),
+            task_origin: fastant::Instant::now(),
+            task_tails: shuffle::enabled().then(Mutex::default),
+            task_details: goose_ir::GlobalContext::current()
+                .env_var("GOOSE_PROFILE_TASK_DETAILS")
+                .as_deref()
+                == Some("1"),
             single: Mutex::default(),
             failure: Mutex::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -817,6 +902,8 @@ mod replay_tests {
         let segment = Segment::open(&store, 7, run, &pool).unwrap();
         let chunks = (0u64..3).map(move |seq| (run, seq));
         let stream = CommittedStream {
+            peers: HashMap::new(),
+            route: (0, 0),
             pool: pool.clone(),
             job: 7,
             cancelled: Default::default(),
@@ -893,6 +980,8 @@ mod replay_tests {
             })
             .unwrap();
         let stream = |attempt| CommittedStream {
+            peers: HashMap::new(),
+            route: (0, 0),
             pool: MemoryPool::new(1 << 20),
             job: 1,
             cancelled: Default::default(),
@@ -956,6 +1045,8 @@ mod replay_tests {
             .write(1, key, Arc::new(payload), None, &cancelled)
             .unwrap();
         let stream = |pool| CommittedStream {
+            peers: HashMap::new(),
+            route: (0, 0),
             pool,
             job: 1,
             cancelled: cancelled.clone(),

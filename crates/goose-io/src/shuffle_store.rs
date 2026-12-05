@@ -32,13 +32,15 @@ use crate::opendal_store::OpenDalObjectStore;
 use crate::ObjectStore;
 
 /// Immutable attempt segments and their committed index and response.
+#[derive(Clone)]
 pub struct OpenDalShuffleStore {
+    observer: Option<goose_vector::source::ShuffleRequestObserver>,
     root_uri: String,
-    store: OpenDalObjectStore,
+    store: Arc<OpenDalObjectStore>,
     io: Arc<crate::IoGlobalContext>,
     cancelled: Option<Arc<AtomicBool>>,
-    read_latency: Mutex<[RangeLatency; 2]>,
-    attempts: Mutex<std::collections::HashMap<u64, Vec<ShuffleSegmentId>>>,
+    read_latency: Arc<Mutex<[RangeLatency; 2]>>,
+    attempts: Arc<Mutex<std::collections::HashMap<u64, Vec<ShuffleSegmentId>>>>,
 }
 
 impl OpenDalShuffleStore {
@@ -53,7 +55,8 @@ impl OpenDalShuffleStore {
             .with_metrics(io.shuffle_metrics.clone());
         Ok(Self {
             root_uri: trimmed,
-            store,
+            store: Arc::new(store),
+            observer: None,
             io,
             cancelled: None,
             read_latency: Default::default(),
@@ -72,17 +75,24 @@ impl OpenDalShuffleStore {
         &self,
         future: impl Future<Output = exn::Result<T, IoError>>,
     ) -> exn::Result<T, IoError> {
-        let Some(cancelled) = &self.cancelled else {
-            return future.await;
+        let run = async {
+            let Some(cancelled) = &self.cancelled else {
+                return future.await;
+            };
+            let error = || IoError::new(ErrorCode::Cancelled, "Object shuffle job cancelled");
+            if cancelled.load(Ordering::Acquire) {
+                exn::bail!(error());
+            }
+            tokio::select! {
+                biased;
+                result = future => result,
+                () = crate::object_store::wait_for_cancellation(cancelled) => Err(error().into()),
+            }
         };
-        let error = || IoError::new(ErrorCode::Cancelled, "Object shuffle job cancelled");
-        if cancelled.load(Ordering::Acquire) {
-            exn::bail!(error());
-        }
-        tokio::select! {
-            biased;
-            result = future => result,
-            () = crate::object_store::wait_for_cancellation(cancelled) => Err(error().into()),
+        if let Some(observer) = &self.observer {
+            SHUFFLE_OBSERVER.scope(observer.clone(), run).await
+        } else {
+            run.await
         }
     }
 
@@ -92,6 +102,7 @@ impl OpenDalShuffleStore {
 }
 
 tokio::task_local! {
+    pub(crate) static SHUFFLE_OBSERVER: goose_vector::source::ShuffleRequestObserver;
     pub(crate) static UPLOAD_CANCEL: Arc<AtomicBool>;
     pub(crate) static ABORT_DEADLINE: goose_vector::QueryDeadline;
 }
@@ -278,6 +289,16 @@ fn parse_index_len(header: &[u8]) -> exn::Result<u64, IoError> {
 }
 
 impl ShuffleStore for OpenDalShuffleStore {
+    fn with_request_observer(
+        &self,
+        observer: goose_vector::source::ShuffleRequestObserver,
+    ) -> Option<Arc<dyn ShuffleStore>> {
+        Some(Arc::new(Self {
+            observer: Some(observer),
+            ..self.clone()
+        }))
+    }
+
     fn segment_block_bytes(&self) -> usize {
         if crate::opendal_store::is_local_location(&self.root_uri) {
             64 << 10

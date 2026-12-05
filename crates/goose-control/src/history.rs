@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod task_tails;
+
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -59,6 +61,10 @@ pub struct MetricsDto {
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
+    #[serde(default)]
+    pub spilled_bytes: u64,
+    #[serde(default)]
+    pub spill_files: u64,
     pub rows_in: u64,
     pub rows_out: u64,
     pub batches_in: u64,
@@ -82,7 +88,51 @@ pub struct ScanTimingDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShuffleEdgeDto {
+    pub exchange: String,
+    pub sender: Option<u32>,
+    pub receiver: Option<u32>,
+    pub counters: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShuffleProfileDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<Value>,
+    #[serde(default)]
+    pub truncated: bool,
+    pub edges: Vec<ShuffleEdgeDto>,
+    #[serde(default)]
+    pub omitted_edge_count: u64,
+    #[serde(default)]
+    pub omitted_edge_count_estimated: bool,
+    #[serde(default)]
+    pub omitted_counters: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub prior_attempt_missing: bool,
+    pub missing_workers: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageMemoryDto {
+    pub stage_id: u64,
+    pub dispatched_bytes: Option<u64>,
+    /// Distinct pool limits reported by participating workers, including unbounded (null).
+    pub effective_bytes: std::collections::BTreeSet<Option<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_memory: Vec<StageMemoryDto>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_stage_memory_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<ShuffleProfileDto>,
     /// Process-local recorder identities. Strings preserve all 64 bits in JSON viewers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_operator_ids: Vec<String>,
@@ -201,6 +251,8 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
                 claim_ms: t.claim_ns as f64 / 1e6,
             }
         }),
+        spilled_bytes: m.spilled_bytes,
+        spill_files: m.spill_files,
         rows_in: m.rows_in,
         rows_out: m.rows_out,
         batches_in: m.batches_in,
@@ -212,8 +264,84 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
     }
 }
 
+pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNodeDto> {
+    let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
+    let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
+    for stage in &profile.stage_telemetry {
+        let mut reports = stage
+            .worker_samples
+            .iter()
+            .filter_map(|sample| sample.remote_memory);
+        if let Some(first) = reports.next() {
+            root.stage_memory.push(StageMemoryDto {
+                stage_id: stage.stage_id,
+                dispatched_bytes: first.dispatched_bytes,
+                effective_bytes: std::iter::once(first)
+                    .chain(reports)
+                    .map(|m| m.effective_bytes)
+                    .collect(),
+            });
+        }
+    }
+    root.stage_memory
+        .sort_unstable_by_key(|entry| entry.stage_id);
+    root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
+        stages: Vec::new(),
+        truncated: false,
+        prior_attempt_missing: edges.prior_attempt_missing,
+        omitted_edge_count: edges.omitted_edges.count(),
+        omitted_edge_count_estimated: edges.omitted_edges.is_estimate(),
+        omitted_counters: edges
+            .omitted
+            .iter()
+            .map(|(m, n)| (m.label().to_owned(), *n))
+            .collect(),
+        edges: edges
+            .edges
+            .iter()
+            .map(|(edge, counters)| ShuffleEdgeDto {
+                exchange: edge.exchange.to_string(),
+                sender: edge.sender,
+                receiver: edge.receiver,
+                counters: counters
+                    .iter()
+                    .map(|(metric, n)| (metric.label().to_owned(), *n))
+                    .collect(),
+            })
+            .collect(),
+        missing_workers: profile.missing_shuffle_workers.clone(),
+    });
+    if let Some(shuffle) = &mut root.shuffle {
+        if let Some(tails) = &profile.task_tails {
+            task_tails::collect(shuffle, tails);
+        }
+        task_tails::limit_tree(&mut root);
+    }
+    Some(root)
+}
+
 pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
+    build_profile_tree(node, &mut Default::default())
+}
+
+fn build_profile_tree(
+    node: &ExecutionProfileNode,
+    stages: &mut std::collections::HashMap<&u64, &ExecutionProfileNode>,
+) -> ProfileNodeDto {
+    let mut children: Vec<_> = node
+        .children
+        .iter()
+        .map(|child| build_profile_tree(child, stages))
+        .collect();
+    if let goose_exec::ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+        if let Some(stage) = stages.remove(&exchange_id) {
+            children.push(build_profile_tree(stage, stages));
+        }
+    }
     ProfileNodeDto {
+        stage_memory: Vec::new(),
+        omitted_stage_memory_count: 0,
+        shuffle: None,
         local_operator_ids: if node.metrics.incomplete_local_cost {
             Vec::new()
         } else {
@@ -225,7 +353,7 @@ pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
         },
         operator: goose_io::redact_uri_in_text(&node.operator),
         metrics: metrics_to_dto(&node.metrics),
-        children: node.children.iter().map(profile_node_to_dto).collect(),
+        children,
     }
 }
 

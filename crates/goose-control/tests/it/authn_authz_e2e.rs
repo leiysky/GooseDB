@@ -643,6 +643,20 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                     json!({"access_token":"catalog-fixture","token_type":"Bearer","expires_in":300})
                         .to_string()
                 }
+                "/wrong-token-type" => {
+                    assert!(form.contains(&format!("subject_token={incoming}")));
+                    json!({"access_token":"test-value","token_type":"Basic"}).to_string()
+                }
+                "/sts-error" | "/sts-expired" => {
+                    assert!(form.contains("Action=AssumeRoleWithWebIdentity"));
+                    assert!(form.contains(&format!("WebIdentityToken={incoming}")));
+                    if path == "/sts-error" {
+                        "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>"
+                            .into()
+                    } else {
+                        "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>test</AccessKeyId><SecretAccessKey>test</SecretAccessKey><SessionToken>test</SessionToken><Expiration>2000-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>".into()
+                    }
+                }
                 "/sts" => {
                     assert!(
                         form.contains("Action=AssumeRoleWithWebIdentity")
@@ -672,8 +686,13 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 }
                 _ => panic!("Unexpected test request path"),
             };
+            let status = if path == "/sts-error" {
+                "403 Forbidden"
+            } else {
+                "200 OK"
+            };
             let wire = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply.len(),
                 reply
             );
@@ -743,6 +762,39 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             }
             assert_eq!(exchanges.load(Ordering::SeqCst), 1);
             assert_eq!(assumes.load(Ordering::SeqCst), 1);
+            let mut invalid_exchange = spec.mounts["exchanged"].clone();
+            invalid_exchange.options.insert(
+                "token_exchange_uri".into(),
+                json!(format!("{endpoint}/wrong-token-type")),
+            );
+            let invalid_exchange = invalid_exchange
+                .compile(
+                    "exchanged",
+                    WorkspacePosture::TrustedHost,
+                    &Default::default(),
+                )
+                .unwrap();
+            let error = invalid_exchange
+                .rest_client_for(&Default::default(), Some(&identity))
+                .expect_err("invalid token type rejected");
+            assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+            for (path, message) in [
+                ("sts-error", "Credential exchange rejected"),
+                ("sts-expired", "Invalid or expired STS credentials"),
+            ] {
+                let mut cloud = spec.mounts["cloud"].clone();
+                cloud
+                    .options
+                    .insert("sts_endpoint".into(), json!(format!("{endpoint}/{path}")));
+                let cloud = cloud
+                    .compile("cloud", WorkspacePosture::TrustedHost, &Default::default())
+                    .unwrap();
+                let error = cloud
+                    .delegated_storage(Some(&identity), "s3://bucket/events/data")
+                    .unwrap_err();
+                assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+                assert_eq!(error.message, message);
+            }
             let mut second_role = spec.mounts["cloud"].clone();
             second_role.options.insert(
                 "role_arn".into(),

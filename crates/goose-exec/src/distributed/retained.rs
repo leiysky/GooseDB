@@ -271,6 +271,17 @@ impl RetainedFrames {
         job: u64,
         key: FrameKey,
     ) -> Result<Option<ChunkPayload>, DistributedError> {
+        self.read_profiled(job, key, None)
+    }
+
+    pub(super) fn read_profiled(
+        &self,
+        job: u64,
+        key: FrameKey,
+        peer: Option<&crate::metrics::shuffle::PeerCounters>,
+    ) -> Result<Option<ChunkPayload>, DistributedError> {
+        use crate::metrics::shuffle::ShuffleMetric as M;
+        use crate::metrics::shuffle::{self};
         let Some(frame) = self
             .jobs
             .lock()
@@ -292,11 +303,23 @@ impl RetainedFrames {
                 let bytes = if let Some(bytes) = cached.as_ref() {
                     bytes.clone()
                 } else {
+                    let started = peer.and_then(|_| shuffle::cpu_now());
                     let mut encoder = goose_vector::RowVectorChunkEncoder::default();
                     encoder
                         .try_push(batch)
                         .map_err(|e| DistributedError::from_vector_value(&e))?;
                     let bytes = Arc::new(encoder.finish_maybe_compressed(false));
+                    if let Some(peer) = peer {
+                        shuffle::record(
+                            peer,
+                            &[
+                                (M::EncodedFrames, 1),
+                                (M::RawBytes, bytes.len() as u64),
+                                (M::EncodedBytes, bytes.len() as u64),
+                                shuffle::cpu_delta(M::EncodeCpuNs, started),
+                            ],
+                        );
+                    }
                     wire_charge
                         .lock()
                         .try_resize(bytes.capacity())

@@ -42,6 +42,8 @@ A directory catalog lets a query refer to an Iceberg table by its SQL name. The 
 
 The name index, `_goose_catalog/names.json`, maps each namespace and table name to a stable table identifier (UUID) and location. Each table has its own `current.json` file under that identifier. Publishing a new revision conditionally replaces this file, so two writers can advance different tables independently. If two writers start at the same revision of one table, only one can publish a different successor.
 
+Named CREATE and CREATE TABLE AS write a unique metadata file before publishing the name. INSERT uses the metadata selected when the statement was bound, including its column IDs. Readers resolve subsequent queries through the per-table pointer. A conflict or a lost publication response can leave unreferenced files under the table directory. The writer preserves those files when it cannot establish which revision readers can see. For an existing table, REGISTER transfers publication to the catalog while preserving the imported metadata and data files.
+
 On a local disk the writer locks the catalog file, checks its previous contents and atomically renames its replacement into place. On object storage the writer uses a conditional request with the object's version identifier (ETag). Renaming a table changes its name index entry. Dropping a table first marks its revision as dropped, which prevents an older writer from publishing to it.
 
 ## The native `.goose` format

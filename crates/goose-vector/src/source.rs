@@ -923,7 +923,19 @@ pub trait ShuffleSegmentWriter: Send {
     fn finish(&mut self) -> exn::Result<(), IoError>;
 }
 
+/// Observes each GET or PUT sent by the HTTP transport, including retries.
+/// GET bytes are consumed response bytes. PUT bytes are submitted request-body bytes.
+pub type ShuffleRequestObserver = Arc<dyn Fn(bool, u64, std::time::Duration, bool) + Send + Sync>;
+
 pub trait ShuffleStore: Send + Sync {
+    /// Bind an observer to a view of this store while sharing the original cache,
+    /// credentials, admission budgets, and cancellation state.
+    fn with_request_observer(
+        &self,
+        _observer: ShuffleRequestObserver,
+    ) -> Option<Arc<dyn ShuffleStore>> {
+        None
+    }
     /// Maximum size of each upload block. At most two blocks coexist during a write.
     fn segment_block_bytes(&self) -> usize;
     fn segment_writer(
@@ -995,6 +1007,13 @@ pub trait SinkRuntime: Send + Sync {
     /// Returns scoped wire credentials to ship to distributed sink workers for `spec`.
     fn sink_credentials_wire(&self, _spec: &SinkSpec) -> Vec<WireGrantEntry> {
         Vec::new()
+    }
+    /// Resolves the worker's grant before dispatch; an invalid grant aborts the stage.
+    fn try_sink_credentials_wire(
+        &self,
+        spec: &SinkSpec,
+    ) -> exn::Result<Vec<WireGrantEntry>, IoError> {
+        Ok(self.sink_credentials_wire(spec))
     }
     /// Pre-validates remote sink preconditions (such as `ErrorIfExists` or `Append` schema
     /// compatibility) on the Coordinator before dispatching remote workers.

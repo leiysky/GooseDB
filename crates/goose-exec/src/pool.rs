@@ -211,17 +211,28 @@ impl DriverBlock {
             UNNOTIFIED_POLL
         }
     }
+    fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {
+        use goose_ir::task_path::wait;
+        use goose_ir::task_path::Wait;
+        match self {
+            Self::ScanIo => None,
+            Self::ExchangeInput(_) => Some(wait(Wait::Input)),
+            Self::OutputCredit(_) => Some(wait(Wait::Credit)),
+        }
+    }
     pub(crate) fn wait_local(&self) {
         if let Some(t) = self.ticket() {
             let mut guard = t.signal.pools.lock();
             if !t.changed() {
                 let _wait =
                     goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
+                let _sample = self.sampled_wait();
                 t.signal.local.wait_for(&mut guard, self.timeout());
             }
         } else {
             let _wait =
                 goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
+            let _sample = self.sampled_wait();
             std::thread::sleep(self.timeout());
         }
     }
@@ -621,6 +632,8 @@ impl MorselThreadPool {
         if num_drivers == 0 {
             return;
         }
+        let path = goose_ir::task_path::Fork::detach();
+        let branch = path.branch();
         let tenant = goose_ir::TenantTag::current();
         let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
         let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
@@ -683,7 +696,9 @@ impl MorselThreadPool {
                     driver: 0,
                     owner: profile_owner,
                 });
-                with_driver(shared, &tenant, || step(0, init(0), &budget))
+                with_driver(shared, &tenant, || {
+                    branch.run(0, || step(0, init(0), &budget))
+                })
             }));
             queue = shared.queue.lock();
             if self.worker_node {
@@ -722,23 +737,25 @@ impl MorselThreadPool {
             .map(|_| Mutex::new(initial.take()))
             .collect();
         let run = |driver: usize, budget: &QuantumBudget<'_>| {
-            let saved = slots[driver].lock().take();
-            let state = saved.unwrap_or_else(|| init(driver));
-            match step(driver, state, budget) {
-                QuantumStep::Continue(next) => {
-                    *slots[driver].lock() = Some(next);
-                    QuantumStep::Continue(())
+            branch.run(driver, || {
+                let saved = slots[driver].lock().take();
+                let state = saved.unwrap_or_else(|| init(driver));
+                match step(driver, state, budget) {
+                    QuantumStep::Continue(next) => {
+                        *slots[driver].lock() = Some(next);
+                        QuantumStep::Continue(())
+                    }
+                    QuantumStep::Wait(next, delay) => {
+                        *slots[driver].lock() = Some(next);
+                        QuantumStep::Wait((), delay)
+                    }
+                    QuantumStep::Blocked(next, reason) => {
+                        *slots[driver].lock() = Some(next);
+                        QuantumStep::Blocked((), reason)
+                    }
+                    QuantumStep::Done => QuantumStep::Done,
                 }
-                QuantumStep::Wait(next, delay) => {
-                    *slots[driver].lock() = Some(next);
-                    QuantumStep::Wait((), delay)
-                }
-                QuantumStep::Blocked(next, reason) => {
-                    *slots[driver].lock() = Some(next);
-                    QuantumStep::Blocked((), reason)
-                }
-                QuantumStep::Done => QuantumStep::Done,
-            }
+            })
         };
         let dyn_ref: &(dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) = &run;
         // Safety: completion is signalled only after the last borrowed invocation exits.

@@ -111,6 +111,29 @@ The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_
 
 The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch at eight threads and archives both the first report and any repeat for 30 days. A slowdown must exceed the percentage threshold and three times the sum of the baseline and current median absolute deviations. The same workload must cross both thresholds on an automatic second run to fail. Configuration or answer mismatches fail immediately. A maintainer promotes a report only after reviewing its input revision, answers, execution settings and timings. Preserve the prior version and record the source commit and run ID when switching the runner baseline. Nightly runs never replace it automatically. An empty manifest variable leaves the nightly job disabled.
 
+### Replaying seeded SQL checks
+
+Each optimizer direction has an independent seed stream. To replay a failing
+seed, use the direction and starting seed printed by the test. For example:
+
+```sh
+GOOSE_SQL_DIRECTION=subqueries GOOSE_SQL_TEST_SEED=17 GOOSE_SQL_TEST_CASES=1 \
+  cargo test -p goose-test-utils --test optimizer_shapes -- --nocapture
+```
+
+Choose `joins`, `subqueries`, `aggregate_window`, `sets_ctes`, or `predicates`.
+For a coverage failure, replay the whole reported interval so the denominator
+matches. The tests count a seed once per rule that actually changed a plan.
+They compare result rows against the bound-plan interpreter and repeat the
+comparison with each rule disabled in turn. NoREC compares two equivalent
+counts. CERT reports when adding a predicate increases a comparable
+cardinality estimate.
+
+The nightly GitHub-hosted workflow builds the test binaries once and divides
+100,000 consecutive seeds per direction into 32 shards. It also runs the
+original `seeded_sql` suite across the same seed interval. The workflow run
+number selects the starting offset, so rerunning a job repeats its interval.
+
 ## Crate Dependency Boundaries
 
 Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:

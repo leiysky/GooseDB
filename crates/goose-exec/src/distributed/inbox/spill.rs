@@ -53,6 +53,7 @@ impl Run {
     }
 }
 pub(super) struct Record {
+    pub(super) profile: Option<crate::metrics::shuffle::PeerCounters>,
     bucket: Arc<BucketSpill>,
     sealed: Sealed,
     index: usize,
@@ -98,6 +99,7 @@ impl BucketSpill {
             }
         };
         let record = Record {
+            profile: None,
             bucket: self.clone(),
             sealed: run.sealed.clone(),
             index: run.count,

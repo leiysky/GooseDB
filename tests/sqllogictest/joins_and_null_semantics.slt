@@ -285,3 +285,267 @@ NULL 17
 statement error InvalidSql Unsupported subquery or outer reference after decorrelation
 SELECT a.k,b.k FROM (VALUES (17)) a(k) JOIN (VALUES (31)) b(k)
 ON NOT EXISTS (SELECT 1 WHERE FALSE)
+
+# With ordinary equality every NULL key is unmatched. Null-safe equality gives 2 x 3 matches.
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l INNER JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l INNER JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l INNER JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l INNER JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+6
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l LEFT JOIN r ON l.k = r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l LEFT JOIN r ON l.k = r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l LEFT JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l LEFT JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+6
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l RIGHT JOIN r ON l.k = r.k
+----
+3
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l RIGHT JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l RIGHT JOIN r ON l.k = r.k
+----
+3
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l RIGHT JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+6
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l FULL JOIN r ON l.k = r.k
+----
+5
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l FULL JOIN r ON l.k = r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l FULL JOIN r ON l.k = r.k
+----
+3
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l FULL JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+6
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l SEMI JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l SEMI JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l SEMI JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l SEMI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l ANTI JOIN r ON l.k = r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i) WHERE false)
+SELECT COUNT(*) FROM l ANTI JOIN r ON l.k = r.k
+----
+2
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i) WHERE false),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l ANTI JOIN r ON l.k = r.k
+----
+0
+
+query I nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (1),(2)) x(i)),
+     r(k) AS (SELECT CAST(NULL AS INT) FROM (VALUES (3),(4),(5)) x(i))
+SELECT COUNT(*) FROM l ANTI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+0
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k AND l.v<6
+----
+3 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k WHERE l.v<6
+----
+2 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k AND r.v>6
+----
+3 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k WHERE r.v>6
+----
+1 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k AND r.v>l.v
+----
+3 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k WHERE r.v IS NULL
+----
+2 1
+
+query II nosort
+WITH l(k,v) AS (VALUES (1,5),(2,8),(3,2)),
+     r(k,v) AS (VALUES (1,7),(2,CAST(NULL AS INT)))
+SELECT COUNT(*),COUNT(r.k) FROM l LEFT JOIN r ON l.k=r.k WHERE r.k IS NULL
+----
+1 0
+
+query II nosort
+WITH l(k) AS (SELECT i%3 FROM generate_series(1,90) g(i)),
+     r(k) AS (SELECT i%3 FROM generate_series(1,60) g(i))
+SELECT COUNT(*),SUM(l.k) FROM l JOIN r ON l.k=r.k
+----
+1800 1800
+
+query II nosort
+WITH l(i,k,b) AS (VALUES (1,1,NULL),(2,NULL,2),(3,3,3)), r(i,k,b) AS (VALUES (4,1,NULL),(5,NULL,2),(6,3,4))
+SELECT l.i,r.i FROM l FULL JOIN r ON l.k IS NOT DISTINCT FROM r.k AND l.b IS NOT DISTINCT FROM r.b
+ORDER BY l.i NULLS LAST,r.i
+----
+1 4
+2 5
+3 NULL
+NULL 6
+
+query II nosort
+WITH l(i,b) AS (VALUES (1,true),(2,false),(3,NULL)), r(i) AS (VALUES (1),(2),(3))
+SELECT l.i,r.i FROM l LEFT JOIN r ON l.i=r.i AND NOT l.b ORDER BY l.i
+----
+1 NULL
+2 2
+3 NULL
+
+query II nosort
+SELECT l.i,r.i FROM (VALUES (1,4,CAST(NULL AS INT)),(2,NULL,5),(3,7,7)) l(i,k,b)
+LEFT JOIN (VALUES (6,4,CAST(NULL AS INT)),(8,NULL,5),(9,7,2)) r(i,k,b)
+ON l.k=r.k AND l.b IS NOT DISTINCT FROM r.b ORDER BY l.i
+----
+1 6
+2 NULL
+3 NULL
+
+query II nosort
+WITH l(k,i) AS (SELECT 8,i FROM range(300) t(i)), r(k) AS (SELECT 8 FROM range(2000) t(i))
+SELECT COUNT(*),SUM(l.i) FROM l INNER JOIN r ON l.k=r.k
+----
+600000 89700000
+
+query II nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM range(5000) t(i)), r(k) AS (SELECT 8 WHERE false)
+SELECT COUNT(*),COUNT(r.k) FROM l FULL JOIN r ON l.k=r.k
+----
+5000 0

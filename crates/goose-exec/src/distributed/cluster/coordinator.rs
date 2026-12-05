@@ -352,7 +352,25 @@ fn finalize_execution_profile(
     sink_summary: Option<SinkCommitInfo>,
     stages: StageExchanges<'_>,
 ) -> ExecutionProfile {
+    let task_tails = stages.task_tails.map(|tails| {
+        let mut tails = tails.into_inner();
+        let completed = stages.completed_exchanges.lock();
+        for id in tails.stages.values().filter_map(|stage| stage.exchange) {
+            if let Some(edge) = completed.get(&id) {
+                tails.buckets.entry(id).or_insert_with(|| {
+                    crate::metrics::tails::BucketSummary::new(
+                        &edge.per_bucket_rows,
+                        &edge.per_bucket_bytes,
+                    )
+                });
+            }
+        }
+        tails
+    });
     let mut profile = ExecutionProfile {
+        task_tails,
+        shuffle: None,
+        missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
         root: Some(root),
         sink_summary,
@@ -489,6 +507,84 @@ pub(super) fn send_tracked_stage(
     env: &TcpExecEnv<'_>,
     addr: &str,
     msg: &WireMessage,
+    attempt_id: Option<u64>,
+    replay: bool,
+) -> Result<WireMessage, DistributedError> {
+    let Some(tails) = &env.stages.task_tails else {
+        return send_stage_rpc(env, addr, msg);
+    };
+    let start_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let response = send_stage_rpc(env, addr, msg);
+    let end_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let (stage, shard, exchange) = match msg {
+        WireMessage::RunStage {
+            stage_id,
+            worker_id,
+            outgoing,
+            ..
+        } => (
+            *stage_id,
+            *worker_id,
+            outgoing.as_ref().map(|out| out.exchange_id),
+        ),
+        WireMessage::RunSinkStage {
+            stage_id,
+            worker_id,
+            ..
+        } => (*stage_id, *worker_id, None),
+        _ => return response,
+    };
+    let (success, path, rows) = match &response {
+        Ok(
+            WireMessage::StageResult {
+                task_path, profile, ..
+            }
+            | WireMessage::SinkStageResult {
+                task_path, profile, ..
+            },
+        ) => (
+            true,
+            *task_path,
+            Some(profile.sum_metric(|n| {
+                if n.children.is_empty() {
+                    n.metrics.rows_out
+                } else {
+                    0
+                }
+            })),
+        ),
+        _ => (false, None, None),
+    };
+    let mut tails = tails.lock();
+    let stage = stage & !super::PREPARED_STAGE;
+    if tails.stages.len() >= crate::metrics::tails::MAX_STAGES && !tails.stages.contains_key(&stage)
+    {
+        tails.truncated = true;
+        return response;
+    }
+    let summary = tails.stages.entry(stage).or_default();
+    summary.exchange = exchange;
+    summary.record(
+        crate::metrics::tails::Attempt {
+            id: attempt_id,
+            shard,
+            worker: addr.chars().take(128).collect(),
+            start_ns,
+            end_ns,
+            input_rows: rows,
+            success,
+            replay,
+            parts: crate::metrics::tails::partition(end_ns - start_ns, path),
+        },
+        env.stages.task_details,
+    );
+    response
+}
+
+fn send_stage_rpc(
+    env: &TcpExecEnv<'_>,
+    addr: &str,
+    msg: &WireMessage,
 ) -> Result<WireMessage, DistributedError> {
     if goose_vector::ScanByteBudget::current().progress().is_some() {
         env.stages
@@ -544,6 +640,7 @@ pub(super) fn send_tracked_stage(
                 match send_rpc_typed(
                     addr,
                     &WireMessage::ReadCommittedChunk {
+                        route: None,
                         job: env.job_id,
                         attempt,
                         bucket,
@@ -583,14 +680,6 @@ impl Coordinator {
     ) -> Self {
         self.worker_activity = Some(observer);
         self
-    }
-
-    pub(super) fn clear_job(&self, peers: &[String], job_id: u64) {
-        super::broadcast_job_control_observed(
-            peers,
-            &WireMessage::ClearJob { job_id },
-            self.worker_activity.as_deref(),
-        );
     }
 
     /// Sets the host advertised to direct workers for coordinator-owned split jobs.
@@ -1003,9 +1092,26 @@ impl Coordinator {
                     run()
                 };
                 drop(credit_server);
-                // Clean up job inbox state on all workers unless CancelJob already cleared it.
+                let collect_shuffle = res.is_ok() && crate::metrics::shuffle::enabled();
+                let totals =
+                    parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::default());
+                let missing = parking_lot::Mutex::new(Vec::new());
                 if !cancelled_broadcast.load(Ordering::Acquire) {
-                    self.clear_job(&roster.opened(), job_id);
+                    super::broadcast_job_control_observed(
+                        &roster.opened(),
+                        &WireMessage::ClearJob { job_id },
+                        self.worker_activity.as_deref(),
+                        |addr, edges| {
+                            if collect_shuffle {
+                                match edges {
+                                    Some(edges) => {
+                                        crate::metrics::shuffle::merge(&mut totals.lock(), edges)
+                                    }
+                                    None => missing.lock().push(addr.to_owned()),
+                                }
+                            }
+                        },
+                    );
                 }
                 // Both participants and the progress sampler have joined. Discard
                 // all exchange state before restarting this unpublished root pair.
@@ -1045,7 +1151,7 @@ impl Coordinator {
                             drop(stages);
                             drop(_shuffle_cleanup);
                             goose_vector::ScanByteBudget::current().restore_checkpoint(checkpoint);
-                            return self.execute_plan_with_output(
+                            let (rows, mut profile) = self.execute_plan_with_output(
                                 plan,
                                 &retry,
                                 catalog,
@@ -1053,15 +1159,22 @@ impl Coordinator {
                                 effective_sink_runtime,
                                 membership,
                                 output,
-                            );
+                            )?;
+                            if let Some(shuffle) = &mut profile.shuffle {
+                                shuffle.prior_attempt_missing = true;
+                            }
+                            return Ok((rows, profile));
                         }
                     }
                 }
                 let (batches, prof_root, sink_summary) = res.map_err(Exn::new)?;
-                Ok((
-                    batches,
-                    finalize_execution_profile(t0, prof_root, sink_summary, stages),
-                ))
+                let mut profile = finalize_execution_profile(t0, prof_root, sink_summary, stages);
+                if collect_shuffle {
+                    profile.shuffle = Some(totals.into_inner());
+                    profile.missing_shuffle_workers = missing.into_inner();
+                    profile.missing_shuffle_workers.sort();
+                }
+                Ok((batches, profile))
             }
         }
     }
@@ -1482,7 +1595,7 @@ impl Coordinator {
                 deadline: env.config.query_deadline,
                 tenant: goose_ir::TenantTag::current(),
                 max_scan_bytes: goose_vector::ScanByteBudget::current().remaining(),
-                memory_limit_bytes: env.memory_limit_bytes,
+                memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 } };
             }
             let msg = if let Some(sink) = sink {
@@ -1494,14 +1607,18 @@ impl Coordinator {
             let (actual, resp) = if materialized {
                 env.roster.run_fragment(env, stage_id, addr, msg, pinned)?
             } else {
-                (addr.to_owned(), send_tracked_stage(env, addr, &msg)?)
+                (
+                    addr.to_owned(),
+                    send_tracked_stage(env, addr, &msg, None, false)?,
+                )
             };
 
-            let (batches, stats, outcome, profile, peak) = match resp {
+            let (batches, stats, outcome, profile, peak, effective_limit) = match resp {
                 WireMessage::StageResult {
                     batches_bytes,
                     profile,
                     peak_memory_bytes,
+                    effective_memory_limit_bytes,
                     bucket_stats,
                     ..
                 } if sink.is_none() => {
@@ -1516,10 +1633,18 @@ impl Coordinator {
                         decode_row_vector_chunk(&batches_bytes)
                             .map_err(|e| DistributedError::from_vector_value(&e))?
                     };
-                    (batches, bucket_stats, None, profile, peak_memory_bytes)
+                    (
+                        batches,
+                        bucket_stats,
+                        None,
+                        profile,
+                        peak_memory_bytes,
+                        effective_memory_limit_bytes,
+                    )
                 }
                 WireMessage::SinkStageResult {
                     outcomes_json,
+                    effective_memory_limit_bytes,
                     profile,
                     peak_memory_bytes,
                     ..
@@ -1529,6 +1654,7 @@ impl Coordinator {
                     Some((wid, outcomes_json)),
                     profile,
                     peak_memory_bytes,
+                    effective_memory_limit_bytes,
                 ),
                 other => {
                     return Err(DistributedError::transport(format!(
@@ -1536,8 +1662,12 @@ impl Coordinator {
                     )))
                 }
             };
-            let sample =
+            let mut sample =
                 worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
+            sample.remote_memory = Some(crate::metrics::RemoteStageMemory {
+                dispatched_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
+                effective_bytes: effective_limit,
+            });
             Ok((batches, stats, outcome, profile, sample))
         };
         let responses = run_workers(
@@ -1597,7 +1727,9 @@ impl Coordinator {
             pipeline,
         } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
         run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
-            let credentials = sink_runtime.sink_credentials_wire(spec);
+            let credentials = sink_runtime
+                .try_sink_credentials_wire(spec)
+                .map_err(|error| DistributedError::from_io_value(&error))?;
             let ((_, profile, _), outcomes) = Self::run_tcp_fragment(
                 &stage_plan,
                 pipeline,

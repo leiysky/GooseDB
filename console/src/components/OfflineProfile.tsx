@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ProfileNodeDto } from "../types";
+import type { ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
 import { ProfileDag } from "./ProfileDag";
 
 interface Details { operator_id?: string; input_rows?: number; output_rows?: number; pipeline?: number; driver?: number }
@@ -203,6 +203,30 @@ function Measurements({ selection, report, locate }: { selection: Selection; rep
   </section>;
 }
 
+const phaseNames = ["Execution CPU", "Upstream wait", "Send credit wait", "Spill I/O", "Unobserved"];
+const ms = (ns: number | null | undefined) => ns == null ? "–" : number(ns / 1e6);
+function AttemptTable({attempts}: {attempts: TaskAttempt[]}) {
+  return <table className="goose-table"><thead><tr><th>Worker / shard</th><th>Start–end (ms)</th><th>Input rows</th><th>Wall (ms)</th>{phaseNames.map(p=><th key={p}>{p} (ms)</th>)}</tr></thead>
+    <tbody>{attempts.map(a=><tr key={a.attempt ?? a.worker + "/" + a.shard + "/" + a.start_ns}><td>{a.worker} / {a.shard}{a.replay && " · replay"}{!a.success && " · failed"}</td>
+      <td>{ms(a.start_ns)}–{ms(a.end_ns)}</td><td>{a.input_rows == null ? "–" : number(a.input_rows)}</td><td>{ms(a.wall_ns)}</td>
+      {a.phase_ns.map((n,i)=><td key={i}>{ms(n)}</td>)}</tr>)}</tbody></table>;
+}
+function StageTails({stage}: {stage: TaskStage}) {
+  const wall=stage.wall_ns, buckets=stage.buckets;
+  return <details><summary>Stage {stage.stage}{wall && ` · ${wall.n} attempts · max/p50 ${stage.max_p50?.toFixed(2) ?? "–"}`}{stage.long_tail && " · long tail"}{stage.truncated && " · detail truncated"}</summary>
+    {wall && <><p>{stage.evidence}. {stage.replays} replays, {stage.failures} failed attempts.</p>
+      <table className="goose-table"><thead><tr><th>Duration (ms)</th><th>p50</th><th>p90</th><th>Max</th></tr></thead>
+      <tbody>{[wall,...(stage.phase_ns ?? [])].map((v,i)=><tr key={i}><th>{i===0 ? "Attempt wall" : phaseNames[i-1]}</th><td>{ms(v.p50)}</td><td>{ms(v.p90)}</td><td>{ms(v.max)}</td></tr>)}</tbody></table>
+      {wall.approximate && <p>Quantiles use upper bounds within 12.5% of the observed value. Max/p50 is a lower bound.</p>}</>}
+    {(stage.unobserved_fraction ?? 0)>0.1 && <p>{number((stage.unobserved_fraction ?? 0)*100)}% of attempt wall time is unobserved. This includes dispatch, scheduling and work outside the sampled driver path.</p>}
+    {stage.slowest && <><h4>Slowest attempts</h4><AttemptTable attempts={stage.slowest}/></>}
+    {stage.details && <details><summary>Sampled attempts</summary><AttemptTable attempts={stage.details}/></details>}
+    {buckets && <><h4>Exchange buckets</h4><table className="goose-table"><thead><tr><th>Measure</th><th>p50</th><th>p90</th><th>Max</th><th>Max/mean</th></tr></thead>
+      <tbody>{(["rows","bytes"] as const).map(k=><tr key={k}><th>{k}</th><td>{number(buckets[k].p50 ?? 0)}</td><td>{number(buckets[k].p90 ?? 0)}</td><td>{number(buckets[k].max)}</td><td>{(k==="rows" ? buckets.row_max_mean : buckets.byte_max_mean)?.toFixed(2) ?? "–"}</td></tr>)}</tbody></table>
+      <table className="goose-table"><thead><tr><th>Largest buckets by bytes</th><th>Rows</th><th>Bytes</th></tr></thead><tbody>{buckets.largest_by_bytes.map(([id,r,b])=><tr key={id}><th>{id}</th><td>{number(r)}</td><td>{number(b)}</td></tr>)}</tbody></table></>}
+  </details>;
+}
+
 export function OfflineProfile({ report }: { report: OfflineReport }) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [focus, setFocus] = useState<Focus>();
@@ -218,6 +242,26 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
     <h1>Query {report.query_id} profile</h1>
     <p>Query wall time · {number(report.wall_ms)} ms</p>
     {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
+    {report.profile?.shuffle && <section>
+      {report.profile.shuffle.truncated && <p>Profile detail was truncated to fit its size budget.</p>}
+      {Boolean(report.profile.shuffle.stages?.length) && <><h2>Fragment task durations</h2>{report.profile.shuffle.stages?.map(stage=><StageTails key={stage.stage} stage={stage}/>)}</>}
+      <h2>Shuffle exchanges</h2>
+      {report.profile.shuffle.prior_attempt_missing && <p>Shuffle CPU is incomplete because an earlier query attempt was discarded.</p>}
+      {Boolean(report.profile.shuffle.omitted_edge_count) && <p>Detail limit reached. {report.profile.shuffle.omitted_edge_count_estimated ? "Approximately " : ""}{number(report.profile.shuffle.omitted_edge_count)} edge identities contributed to the overflow totals.</p>}
+      {report.profile.shuffle.missing_workers.length > 0 && <p>Missing measurements from {report.profile.shuffle.missing_workers.length} workers.</p>}
+      {report.profile.shuffle.edges.length === 0 && <p>No shuffle measurements recorded.</p>}
+      {report.profile.shuffle.edges.map(({exchange, sender, receiver, counters}) =>
+        <details key={`${exchange}/${sender}/${receiver}`}>
+          <summary>Exchange {exchange} · worker {sender ?? "shared"} → {receiver ?? "shared"}</summary>
+          <table className="goose-table"><thead><tr><th>Measurement</th><th>Value</th></tr></thead>
+            <tbody>{Object.entries(counters).map(([metric, value]) => {
+              const duration = metric.endsWith("_ns");
+              const label = (duration ? metric.slice(0, -3) : metric).replaceAll("_", " ");
+              return <tr key={metric}><th scope="row">{label}</th><td>{duration ? number(value / 1e6) + " ms" : number(value)}</td></tr>;
+            })}</tbody>
+          </table>
+        </details>)}
+    </section>}
     <h2>Operators</h2>
     {report.profile && <ProfileDag profile={report.profile} unknownAttributionLabel={unknownAttribution} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
     {report.groups.length > 0 && <label className="offline-picker">Recorded operator groups

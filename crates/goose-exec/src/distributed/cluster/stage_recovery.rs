@@ -406,7 +406,13 @@ impl<'a> StageRoster<'a> {
                 };
             }
             let (shard, width) = (*worker_id, *num_workers);
-            let response = send_tracked_stage(env, &addr, &message);
+            let response = send_tracked_stage(
+                env,
+                &addr,
+                &message,
+                Some(attempt),
+                replay || last.is_some(),
+            );
             let (committed, scanned_splits, output_chunks) = match &response {
                 Ok(WireMessage::StageResult {
                     profile,
@@ -717,7 +723,7 @@ mod tests {
         let _scope = budget.enter();
         for plan in [root_pair(), interior_pair()] {
             lost.store(false, Ordering::Release);
-            let (rows, _) = crate::Coordinator::default()
+            let (rows, profile) = crate::Coordinator::default()
                 .execute_plan_with_stage_membership(
                     &plan,
                     &cfg,
@@ -727,6 +733,7 @@ mod tests {
                     Some(membership),
                 )
                 .unwrap();
+            assert!(profile.shuffle.as_ref().unwrap().prior_attempt_missing);
             assert!(lost.load(Ordering::Acquire));
             assert_ne!(
                 first.load(Ordering::Relaxed),

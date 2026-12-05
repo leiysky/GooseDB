@@ -1,0 +1,81 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Seeded SQL correctness
+
+on:
+  schedule:
+    - cron: "40 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.range.outputs.shards }}
+      count: ${{ steps.range.outputs.count }}
+      start: ${{ steps.range.outputs.start }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - id: range
+        run: |
+          python3 -c 'import json; print("shards="+json.dumps(list(range(32))))' >> "$GITHUB_OUTPUT"
+          echo 'count=3125' >> "$GITHUB_OUTPUT"
+          echo "start=$(( GITHUB_RUN_NUMBER * 100000 ))" >> "$GITHUB_OUTPUT"
+      - name: Build both test executables
+        run: |
+          cargo test --locked --release -p goose-test-utils --test seeded_sql --test optimizer_shapes --no-run --message-format=json-render-diagnostics > build.jsonl
+          python3 - <<'PY'
+          import json, shutil
+          for line in open("build.jsonl"):
+              record = json.loads(line)
+              if record.get("executable") and record["target"]["kind"] == ["test"]:
+                  shutil.copy(record["executable"], record["target"]["name"])
+          PY
+          tar czf tests.tgz seeded_sql optimizer_shapes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tests
+          path: tests.tgz
+          retention-days: 1
+  sweep:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        direction: [seeded_sql, joins, subqueries, aggregate_window, sets_ctes, predicates]
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tests
+      - name: Run seed interval
+        env:
+          GOOSE_SQL_DIRECTION: ${{ matrix.direction }}
+          GOOSE_SQL_TEST_CASES: ${{ needs.build.outputs.count }}
+          START: ${{ needs.build.outputs.start }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          tar xzf tests.tgz
+          export GOOSE_SQL_TEST_SEED=$(( START + SHARD * GOOSE_SQL_TEST_CASES ))
+          binary=optimizer_shapes
+          if [[ "$GOOSE_SQL_DIRECTION" == seeded_sql ]]; then binary=seeded_sql; fi
+          echo "$binary direction=$GOOSE_SQL_DIRECTION start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
+          "./$binary" --nocapture

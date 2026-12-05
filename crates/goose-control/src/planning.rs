@@ -183,6 +183,17 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.default_table_format()
     }
 
+    fn iceberg_catalog_for_create(
+        &self,
+        name: &str,
+        location: &str,
+        format: &SinkFormat,
+        replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::IcebergCatalogWrite>, goose_sql::SqlError> {
+        self.session
+            .iceberg_catalog_for_create(name, location, format, replace)
+    }
+
     fn default_table_location(&self, name: &str) -> Option<String> {
         if self.session.runtime_mount_for_table(name).is_some()
             || self.session.runtime_context().database().is_some()

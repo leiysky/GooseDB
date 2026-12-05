@@ -59,6 +59,7 @@ pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
 pub(super) struct ScheduledTransport {
+    shuffle_observer: Option<goose_vector::source::ShuffleRequestObserver>,
     inner: HttpTransporter,
     deadline: goose_vector::QueryDeadline,
     queue: Arc<WeightedIoLimiter>,
@@ -90,6 +91,9 @@ impl ScheduledTransport {
     ) -> Self {
         Self {
             inner,
+            shuffle_observer: crate::shuffle_store::SHUFFLE_OBSERVER
+                .try_with(Clone::clone)
+                .ok(),
             deadline: crate::object_store::io_deadline(),
             tenant: TenantTag::current(),
             metrics: store.metrics.clone(),
@@ -302,6 +306,19 @@ impl HttpTransport for ScheduledTransport {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Scope starts after admission. A dropped attempt (including a losing hedge)
+        // still contributes an attempted request and its consumed bytes.
+        let mut sample = self
+            .shuffle_observer
+            .as_ref()
+            .filter(|_| is_get || req.method() == http::Method::PUT)
+            .map(|observe| ShuffleHttpSample {
+                observe: observe.clone(),
+                get: is_get,
+                start: fastant::Instant::now(),
+                bytes: if is_get { 0 } else { sent },
+                success: false,
+            });
         let response = tokio::select! {
             biased;
             e = stopped(&mut stop) => return Err(e),
@@ -384,9 +401,23 @@ impl HttpTransport for ScheduledTransport {
                 }
             }
         }
+        let successful = response.status().is_success();
+        let expected_bytes = response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if !is_get || expected_bytes == Some(0) {
+            if let Some(sample) = &mut sample {
+                sample.success = successful;
+            }
+            drop(sample.take());
+        }
         Ok(response.map(|body| {
             body.map_inner(|stream| {
                 Box::new(AdmittedBody {
+                    sample,
+                    successful,
+                    expected_bytes,
                     stop,
                     stream,
                     inflight,
@@ -412,7 +443,22 @@ fn transfer_timeout(retry_safe: bool) -> opendal::Error {
         error
     }
 }
+struct ShuffleHttpSample {
+    observe: goose_vector::source::ShuffleRequestObserver,
+    get: bool,
+    start: fastant::Instant,
+    bytes: u64,
+    success: bool,
+}
+impl Drop for ShuffleHttpSample {
+    fn drop(&mut self) {
+        (self.observe)(self.get, self.bytes, self.start.elapsed(), self.success);
+    }
+}
 struct AdmittedBody<S> {
+    sample: Option<ShuffleHttpSample>,
+    successful: bool,
+    expected_bytes: Option<u64>,
     stop: Option<Interrupted>,
     retry_safe: bool,
     timeout: Duration,
@@ -450,6 +496,15 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
                 return Poll::Ready(Some(Err(transfer_timeout(self.retry_safe))));
             }
             Poll::Ready(Some(Ok(buffer))) => {
+                let expected = self.expected_bytes;
+                let successful = self.successful;
+                if let Some(sample) = &mut self.sample {
+                    sample.bytes = sample.bytes.saturating_add(buffer.len() as u64);
+                    if expected == Some(sample.bytes) && successful {
+                        sample.success = true;
+                        self.sample.take();
+                    }
+                }
                 self.bytes = self.bytes.saturating_add(buffer.len() as u64);
                 let bytes = self.bytes;
                 if let Some(permit) = &mut self.permit {
@@ -457,6 +512,11 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
                 }
             }
             Poll::Ready(_) => {
+                let ok = matches!(next, Poll::Ready(None)) && self.successful;
+                if let Some(mut sample) = self.sample.take() {
+                    sample.success =
+                        ok && self.expected_bytes.is_none_or(|len| len == sample.bytes);
+                }
                 self.inflight.take();
                 self.permit.take();
             }

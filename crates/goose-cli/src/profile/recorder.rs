@@ -388,7 +388,10 @@ pub(crate) fn capture_id() -> Option<String> {
         .map(|capture| format!("{}-{}", std::process::id(), capture.clock_start.unix_ns))
 }
 
-pub(crate) fn finish(dir: &Path) -> io::Result<()> {
+pub(crate) fn finish(
+    dir: &Path,
+    shuffle: Option<&goose_control::ShuffleProfileDto>,
+) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
     let clock_end = super::clocks::Clock::now();
     let counters = super::counters::read()
@@ -483,7 +486,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(dir.join("profile.json"))?);
     serde_json::to_writer(
         &mut out,
-        &json!({"pid":pid,"query_id":query_id,"clock_start":capture.clock_start,"clock_end":clock_end,"threads":threads,"query_wall_ns":query_wall_ns,"process_counters":counters,
+        &json!({"shuffle":shuffle,"pid":pid,"query_id":query_id,"clock_start":capture.clock_start,"clock_end":clock_end,"threads":threads,"query_wall_ns":query_wall_ns,"process_counters":counters,
         "host_vcpu_steal":scheduler_end.steal_since(&capture.scheduler_start),
         "groups":groups,"driver_intervals":driver_totals,"dropped_intervals":data.dropped,
         "first_dropped_ns":data.first_dropped_ns}),

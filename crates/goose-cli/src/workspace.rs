@@ -17,7 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_io::credentials::StorageCredentials;
-use goose_io::secrets::SecretSpec;
+use goose_io::secrets::SecretRegistry;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -92,7 +92,8 @@ pub async fn load(
         return Ok(WorkspaceSpec::default());
     };
     if goose_io::is_remote_uri(location) {
-        let source = read_remote_script(location)
+        let credentials = remote_script_credentials(location, posture)?;
+        let source = read_remote_script(location, credentials)
             .await
             .map_err(CliError::from_io)?;
         WorkspaceSpec::parse(&source, WorkspaceParseMode::File, posture).map_err(CliError::from_io)
@@ -211,44 +212,79 @@ fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
     })
 }
 
-async fn read_remote_script(location: &str) -> exn::Result<String, IoError> {
-    async fn read(location: &str, credentials: StorageCredentials) -> exn::Result<String, IoError> {
-        let store = OpenDalObjectStore::from_uri(location, credentials)?;
-        let len = store.file_len(location).await?;
-        if len > MAX_SCRIPT_BYTES as u64 {
-            exn::bail!(IoError::invalid_sql("Workspace exceeds 8 MiB"));
-        }
-        if len == 0 {
-            return Ok(String::new());
-        }
-        let bytes = store.get_range(location, 0, len as usize).await?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| IoError::invalid_sql("Workspace must be valid UTF-8").into())
+fn remote_script_credentials(
+    location: &str,
+    posture: WorkspacePosture,
+) -> exn::Result<StorageCredentials, CliError> {
+    if posture == WorkspacePosture::RemoteUntrusted {
+        return Ok(StorageCredentials::default());
     }
+    let Some(path) = crate::config::non_empty_env("GOOSE_WORKSPACE_AUTH_FILE") else {
+        return Ok(StorageCredentials::default());
+    };
+    let spec = parse_local_file(Path::new(&path), posture)?;
+    let mut registry = SecretRegistry::default();
+    for (name, definition) in &spec.secrets {
+        registry.insert(
+            definition
+                .compile(name, posture)
+                .map_err(CliError::from_io)?,
+        );
+    }
+    let secret = registry
+        .for_object_location(location, true)
+        .ok_or_else(|| {
+            CliError::invalid_arg("Workspace authentication file has no matching scoped secret")
+        })?;
+    secret
+        .storage_credentials(location)
+        .map_err(CliError::from_io)
+}
 
-    let error = match read(location, StorageCredentials::default()).await {
-        Ok(script) => return Ok(script),
-        Err(error) if error.code == goose_ir::ErrorCode::AuthRequired => error,
-        Err(error) => return Err(error),
-    };
-    // Only operator-specified workspace files may use the host's credential provider.
-    let scheme = location
-        .split("://")
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let (kind, provider) = match scheme.as_str() {
-        "s3" | "s3a" | "s3n" => ("s3", "credential_chain"),
-        "gs" | "gcs" => ("gcs", "env"),
-        "az" | "azblob" | "abfs" | "abfss" => ("azure", "env"),
-        _ => return Err(error),
-    };
-    let secret = SecretSpec::new(
-        "startup",
-        [
-            ("type".into(), kind.into()),
-            ("provider".into(), provider.into()),
-        ],
-    )?;
-    read(location, secret.storage_credentials(location)?).await
+async fn read_remote_script(
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<String, IoError> {
+    let store = OpenDalObjectStore::from_uri(location, credentials)?;
+    let len = store.file_len(location).await?;
+    if len > MAX_SCRIPT_BYTES as u64 {
+        exn::bail!(IoError::invalid_sql("Workspace exceeds 8 MiB"));
+    }
+    if len == 0 {
+        return Ok(String::new());
+    }
+    let bytes = store.get_range(location, 0, len as usize).await?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| IoError::invalid_sql("Workspace must be valid UTF-8").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_WORKSPACE_AUTH_FILE", "/etc/goose/bootstrap.goose")
+            .host_file("/etc/goose/bootstrap.goose", r#"secret bootstrap s3 {scope="s3://config/workspaces" key_id="fixture-id" secret="fixture-key"}"#)
+            .build();
+        let _guard = host.enter();
+        let uri = "s3://config/workspaces/production";
+        let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost).unwrap();
+        assert_eq!(
+            credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
+            "fixture-id"
+        );
+        assert!(remote_script_credentials(
+            "s3://other/workspaces/file",
+            WorkspacePosture::TrustedHost
+        )
+        .is_err());
+        assert!(
+            remote_script_credentials(uri, WorkspacePosture::RemoteUntrusted)
+                .unwrap()
+                .for_location_now(uri)
+                .is_none()
+        );
+    }
 }

@@ -648,6 +648,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_request_reads_current_token_file() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = std::env::temp_dir().join(crate::new_run_id());
+        let client = IcebergRestClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_prefix("catalog")
+            .with_auth(RestCatalogAuth::BearerFile(path.clone()));
+        let server = tokio::spawn(async move {
+            for token in ["first-test-token", "second-test-token"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_headers(&mut socket).await;
+                assert!(request.starts_with("GET /v1/catalog/namespaces "));
+                assert!(request.lines().any(
+                    |line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
+                ));
+                send_json(&mut socket, r#"{"namespaces":[]}"#).await;
+            }
+        });
+        for token in ["first-test-token", "second-test-token"] {
+            std::fs::write(&path, token).unwrap();
+            assert!(client.list_namespaces().await.unwrap().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn lazily_discovers_and_reuses_catalog_prefix_override() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mount = crate::mounts::MountSpec::new(

@@ -26,6 +26,48 @@ The recorder attributes nested spans exclusively: time in a child is not also co
 
 File formats and units of the capture are in the [CLI guide](../guide/cli-and-repl.md#capture-a-local-query).
 
+## Distributed shuffle
+
+Run a query on a coordinator and save its worker measurements with
+`goose profile --endpoint http://localhost:8080 --out capture 'SELECT …'`.
+The capture contains the answer in `result.json`, the operator tree in
+`profile.json`, and an offline operator report. The distributed capture uses
+process-local counters and does not require a stack sampler.
+
+The root's `shuffle.edges` array groups additive counters by exchange ID,
+logical sending worker and logical receiving worker. A null endpoint means
+shared work. A broadcast can encode once for several destinations, a packed
+object can contain several destination buckets, and a consumer can wait for
+any producer. Count those shared observations once. `EXPLAIN ANALYZE` shows
+producer measurements at `ShuffleExchange` and consumer measurements at
+`ExchangeSource`. A missing worker marks the collection as incomplete. A root retry which discards an earlier attempt also
+invalidates the CPU percentage. Each worker and coordinator retains at most
+eight detailed peers per exchange and 192 across the query. Excess records
+contribute to `omitted_counters`; include these exactly once in query totals.
+The omitted identity count is exact through 256 distinct hashes; beyond that
+the smallest-256-hash estimate has about 6.3% relative standard error.
+A partially retained edge can also contribute to the overflow totals.
+
+| Counter | Unit and scope |
+| --- | --- |
+| `encoded_frames`, `raw_bytes`, `encoded_bytes` | Finalized chunks, bytes before compression and bytes after the compression decision. Local batches sent by reference skip encoding. |
+| `sent_frames`, `received_frames` | Complete data messages in each direction. Count either side to obtain transferred frames. |
+| `sent_bytes`, `received_bytes` | Encoded TCP payload. The corresponding `*_wire_bytes` also include the GooseDB message envelope and length prefix. Control messages and TCP/IP headers have separate scope. |
+| `*_cpu_ns` | Thread CPU nanoseconds in encoding, attempted compression, decoding, mux data sends and receives, or retained-frame RPC sends and receives. Socket blocking and descheduled time consume no thread CPU. An unavailable clock increments `unavailable_cpu_samples`. |
+| `credit_wait_ns`, `input_wait_ns` | Time a sender had a queued frame awaiting credit, and time a streaming consumer had unmet demand. Each stream or consumer records its own intervals. Concurrent intervals can overlap. |
+| `pull_read_ns`, `object_read_wait_ns` | Elapsed time spent fetching committed frames through a worker RPC or reading a packed object window, inclusive of transport and local handling. |
+| `inbox_spill_bytes`, `retained_spill_bytes` | Data written to receiver inbox spill or sender retention spill. Operator spill is also available on the individual plan nodes. |
+| `object_get_*`, `object_put_*` | Physical GET/PUT attempts, elapsed nanoseconds after admission, bytes and six exclusive latency buckets bounded at 1, 5, 20, 100 and 500 ms. GET includes range reads and counts consumed bytes. PUT includes multipart parts and counts submitted payload. Incomplete attempts contribute to counts and latency. Multipart initiation and completion use POST. |
+
+For a dedicated Linux benchmark, wrap the capture with
+`python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose profile …`.
+It divides measured shuffle CPU by the combined user and system CPU consumed by
+those processes during the command. Run one query at a time and keep the object
+service in its own process. Validate the saved answer on each run. Compare with
+the same coordinator binary started with `GOOSE_SHUFFLE_PROFILE=0` to measure
+collection overhead. A disabled or incomplete capture has no CPU percentage.
+A concurrent production workload needs independent query-level CPU attribution.
+
 ## Metrics
 
 Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics use the `goose_tenant_*` prefix. I/O scheduler metrics are listed in [Storage and formats](storage.md#io-scheduling).
@@ -36,3 +78,15 @@ Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics
 - `crates/goose-cli/src/profile/`: `goose profile`.
 - `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
 - `crates/goose-control/src/metrics.rs`: Prometheus endpoint.
+
+### Fragment long tails
+
+The offline report shows fragment dispatch attempts by stage. Start and end are offsets from one monotonic coordinator clock. Input rows sum the rows emitted by the fragment's leaf operators. A failed attempt with no reply has unknown input rows. A replay counts as another dispatch. A whole-query restart marks the surviving capture as incomplete.
+
+The report flags a stage when its maximum duration exceeds 1.5 times its median. Compare the slowest fragment's input rows with the stage median and its phase durations with its wall time. A skewed input and slow I/O can occur together. The report gives the observed difference and leaves the cause open when coverage is insufficient.
+
+Each fragment follows the worker service thread and driver zero through synchronous parallel scopes. This samples one serial path through the work. The five entries of `phase_ns` are execution CPU, upstream wait, send-credit wait, spill I/O and unobserved time, in nanoseconds. Synchronous waits end when the sampled thread resumes. A parked quantum without a measured wake time stays unattributed. The five entries sum to the coordinator's dispatch duration for each attempt. The residual includes dispatch and return, runnable queues, work after the sampled driver finishes, and intervals without a usable clock. Missing or inconsistent worker durations leave the entire attempt unobserved. Phase quantiles describe separate populations and need not add up.
+
+Each stage keeps counts, p50, p90, maximum and five slowest attempts. Row and byte distributions cover all logical output buckets, including empty ones, and retain the five largest by bytes. Quantiles use exact nearest ranks for up to 32 observations. Larger populations use eight bins per power of two. The reported upper value is within 12.5% of the corresponding order statistic, so a max/p50 ratio is a conservative estimate. Counts, maxima and means use all measured values.
+
+Set `GOOSE_PROFILE_TASK_DETAILS=1` on the coordinator to retain the first 24 completed attempts per stage as additional detail. Up to 64 stages are recorded. Stage and exchange detail share 16 KiB per stage. The serialized distributed capture has a 1 MiB budget. A truncated capture marks the omitted detail and keeps the SQL result available separately in `result.json`.

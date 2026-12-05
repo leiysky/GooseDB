@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Standalone local query capture. Sampling happens outside the SQL process.
+//! Local query sampling and remote coordinator profile capture.
 mod clocks;
 mod counters;
 pub(crate) mod export;
@@ -54,6 +54,9 @@ pub(crate) struct Args {
     /// Omit SQL text and SQL details in operator labels from the report.
     #[arg(long)]
     no_sql: bool,
+    /// Collect the remote coordinator's operator tree and per-worker shuffle measurements.
+    #[arg(long, value_name = "URL", conflicts_with_all = ["threads", "memory_limit", "scratch_dir", "svg"])]
+    endpoint: Option<String>,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -68,7 +71,7 @@ pub(crate) struct Args {
 enum ProfileCommand {
     /// Open an existing capture and export an offline HTML report or static SVG.
     Export {
-        /// Directory containing profile.json and trace.json.
+        /// Directory containing a saved query profile.
         capture: PathBuf,
         /// Destination file (.html or .svg).
         #[arg(long)]
@@ -121,6 +124,48 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         sql_args.extend(["--file".into(), file.as_os_str().to_owned()]);
     } else if let Some(sql) = &args.sql {
         sql_args.extend(["--command".into(), sql.into()]);
+    }
+    if let Some(endpoint) = &args.endpoint {
+        sql_args.extend(["--endpoint".into(), endpoint.into()]);
+        let status = Command::new(exe)
+            .args(sql_args)
+            .env(CAPTURE_DIR, &out)
+            .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("distributed query capture failed"));
+        }
+        #[derive(serde::Deserialize)]
+        struct ResultProfile {
+            query_id: u64,
+            wall_ms: f64,
+            profile: Option<goose_control::ProfileNodeDto>,
+        }
+        let result: ResultProfile = serde_json::from_reader(std::io::BufReader::new(
+            fs::File::open(out.join("result.json"))?,
+        ))?;
+        let mut tree = result.profile;
+        let shuffle = tree.as_mut().and_then(|root| root.shuffle.take());
+        serde_json::to_writer(
+            fs::File::create(out.join("profile.json"))?,
+            &serde_json::json!({
+                "kind": "distributed", "query_id": result.query_id.to_string(), "wall_ms": result.wall_ms, "operators": tree, "shuffle": shuffle
+            }),
+        )?;
+        if !args.no_sql {
+            if let Some(sql) = &args.sql {
+                fs::write(out.join("query.sql"), sql)?;
+            } else if let Some(file) = &args.file {
+                fs::copy(file, out.join("query.sql"))?;
+            }
+        }
+        if let Err(error) = export::from_capture(&out, &out.join("profile.html"), args.no_sql) {
+            writeln!(
+                io::stderr(),
+                "warning: could not export offline report: {error}"
+            )?;
+        }
+        return Ok(());
     }
     let cpu = out.join("cpu.json");
     let mut cmd;

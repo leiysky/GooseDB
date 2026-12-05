@@ -86,8 +86,27 @@ pub(super) fn time_remaining(deadline: Instant) -> io::Result<Duration> {
 }
 
 pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(), DistributedError> {
+    use crate::metrics::shuffle::ShuffleMetric as M;
+    use crate::metrics::shuffle::{self};
+    let peer = match msg {
+        WireMessage::CommittedChunk { bytes } => bytes.send_profile.as_ref(),
+        _ => None,
+    };
+    let start = peer.and_then(|_| shuffle::cpu_now());
     let (prefix, body) = msg.payload_parts();
-    write_payload_parts(stream, &prefix, body)
+    write_payload_parts(stream, &prefix, body)?;
+    if let Some(peer) = peer {
+        shuffle::record(
+            peer,
+            &[
+                (M::SentFrames, 1),
+                (M::SentBytes, body.len() as u64),
+                (M::SentWireBytes, (4 + prefix.len() + body.len()) as u64),
+                shuffle::cpu_delta(M::PullSendCpuNs, start),
+            ],
+        );
+    }
+    Ok(())
 }
 
 fn write_payload(stream: &mut TcpStream, payload: &[u8]) -> exn::Result<(), DistributedError> {
@@ -1656,6 +1675,7 @@ mod tests {
         })
         .unwrap();
         let request = WireMessage::ReadCommittedChunk {
+            route: None,
             job: 1,
             attempt: 0,
             bucket: 0,

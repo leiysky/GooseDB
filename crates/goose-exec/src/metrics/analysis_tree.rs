@@ -103,6 +103,26 @@ pub(super) fn render(
     out.push_str(
         "Timing is summed per operator across threads. A dash marks an unmeasured field.\n",
     );
+    if let Some(shuffle) = &profile.shuffle {
+        if shuffle.prior_attempt_missing {
+            out.push_str("Shuffle CPU incomplete: an earlier query attempt was discarded.\n");
+        }
+        if shuffle.omitted_edges.count() != 0 {
+            writeln!(out, "Shuffle edge details truncated ({} omitted identities{}); aggregate overflow counters follow.",
+                shuffle.omitted_edges.count(), if shuffle.omitted_edges.is_estimate() { ", estimated" } else { "" }).unwrap();
+            for (metric, value) in &shuffle.omitted {
+                writeln!(out, "    {}={}", metric.label(), value).unwrap();
+            }
+        }
+    }
+    if !profile.missing_shuffle_workers.is_empty() {
+        writeln!(
+            out,
+            "Shuffle profile incomplete: {} worker(s) did not return counters.",
+            profile.missing_shuffle_workers.len()
+        )
+        .unwrap();
+    }
     if let Some(root) = &profile.root {
         let mut tree = Tree {
             profile,
@@ -114,6 +134,25 @@ pub(super) fn render(
             out: &mut out,
         };
         tree.node(root, "", "", "");
+    }
+    if let Some(tails) = &profile.task_tails {
+        for (id, stage) in &tails.stages {
+            let ratio = stage
+                .max_p50()
+                .map_or_else(|| "–".into(), |r| format!("{r:.2}"));
+            writeln!(out,"Stage {id}: {} fragment attempts, p50 {:.3} ms, p90 {:.3} ms, max {:.3} ms, max/p50 {ratio}. {}",
+                stage.elapsed.n,stage.elapsed.quantile(50).unwrap_or(0) as f64 / 1e6,
+                stage.elapsed.quantile(90).unwrap_or(0) as f64 / 1e6,stage.elapsed.max as f64 / 1e6,stage.evidence()).unwrap();
+            if let Some(slow) = stage.slowest.first() {
+                writeln!(out,"    slowest shard {} on {}, input rows {:?}, execution/input/credit/spill/unobserved ns {:?}",slow.shard,slow.worker,slow.input_rows,slow.parts).unwrap();
+            }
+            if stage.unobserved_fraction().is_some_and(|f| f > 0.1) {
+                out.push_str("    Unobserved includes dispatch, ready-queue time and waits outside the sampled driver path.\n");
+            }
+        }
+        if tails.truncated {
+            out.push_str("Task stage detail truncated.\n");
+        }
     }
     profile.format_sink(&mut out);
     out
@@ -285,6 +324,9 @@ impl Tree<'_, '_> {
             }
         }
         self.estimate(&prefix, estimate, m.rows_out);
+        if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+            self.exchange(exchange_id, &prefix, true);
+        }
         let stage = match node.kind {
             ProfileOperatorKind::ExchangeSource { exchange_id }
                 if self.stages.insert(exchange_id) =>
@@ -300,7 +342,47 @@ impl Tree<'_, '_> {
             } else {
                 ("├── ", "│   ")
             };
+            if i == node.children.len() && self.profile.shuffle.is_some() {
+                if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+                    writeln!(
+                        self.out,
+                        "{prefix}{branch}ShuffleExchange (exchange {exchange_id})"
+                    )
+                    .unwrap();
+                    let stage_prefix = format!("{prefix}{continuation}");
+                    self.exchange(exchange_id, &stage_prefix, false);
+                    self.node(child, &stage_prefix, "└── ", "    ");
+                    continue;
+                }
+            }
             self.node(child, &prefix, branch, continuation);
+        }
+    }
+    fn exchange(&mut self, id: u64, prefix: &str, receiver: bool) {
+        let Some(profile) = &self.profile.shuffle else {
+            return;
+        };
+        for (edge, counters) in profile.edges.iter().filter(|(edge, _)| edge.exchange == id) {
+            let mut values = counters
+                .iter()
+                .filter(|(metric, _)| metric.receiver_side() == receiver)
+                .peekable();
+            if values.peek().is_none() {
+                continue;
+            }
+            let label =
+                |worker: Option<u32>| worker.map_or_else(|| "shared".to_owned(), |n| n.to_string());
+            write!(
+                self.out,
+                "{prefix}    exchange {id} worker {} → {}",
+                label(edge.sender),
+                label(edge.receiver)
+            )
+            .unwrap();
+            for (metric, value) in values {
+                write!(self.out, " {}={value}", metric.label()).unwrap();
+            }
+            writeln!(self.out).unwrap();
         }
     }
 }

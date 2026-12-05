@@ -145,6 +145,39 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
             ))
         }
     };
+    // Local captures can predate the kind field. Keep their validation path intact.
+    if !dir.join("trace.json").exists() {
+        #[derive(Deserialize)]
+        struct Distributed {
+            kind: String,
+            query_id: String,
+            wall_ms: f64,
+            operators: Option<ProfileNodeDto>,
+            shuffle: Option<goose_control::ShuffleProfileDto>,
+        }
+        if let Ok(mut remote) = read::<Distributed>(&dir.join("profile.json")) {
+            if remote.kind == "distributed" {
+                if svg {
+                    return Err(io::Error::other("distributed captures support HTML export"));
+                }
+                if let Some(root) = &mut remote.operators {
+                    root.shuffle = remote.shuffle;
+                    prepare_tree(root, no_sql, false);
+                }
+                return write_report(
+                    path,
+                    Report {
+                        query_id: remote.query_id,
+                        wall_ms: remote.wall_ms,
+                        sql: capture_sql(dir, no_sql)?,
+                        profile: remote.operators,
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+        }
+    }
     let summary: Summary = read(&dir.join("profile.json"))?;
     let trace: timeline::Trace = read(&dir.join("trace.json"))?;
     let dropped_intervals = trace.dropped;
@@ -182,20 +215,7 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
             prepare_tree(root, no_sql, result.capture_id.is_some());
         }
     }
-    let sql = if no_sql || svg {
-        None
-    } else if let Some(file) = optional(File::open(dir.join("query.sql")))? {
-        let mut sql = Vec::new();
-        file.take(LIMIT as u64 + 1).read_to_end(&mut sql)?;
-        if sql.len() > LIMIT {
-            return Err(io::Error::other(
-                "SQL alone exceeds 16 MiB; export with --no-sql",
-            ));
-        }
-        Some(String::from_utf8(sql).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?)
-    } else {
-        None
-    };
+    let sql = capture_sql(dir, no_sql || svg)?;
     write_report(
         path,
         Report {
@@ -211,6 +231,23 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
         },
         svg,
     )
+}
+
+fn capture_sql(dir: &Path, omit: bool) -> io::Result<Option<String>> {
+    Ok(if omit {
+        None
+    } else if let Some(file) = optional(File::open(dir.join("query.sql")))? {
+        let mut sql = Vec::new();
+        file.take(LIMIT as u64 + 1).read_to_end(&mut sql)?;
+        if sql.len() > LIMIT {
+            return Err(io::Error::other(
+                "SQL alone exceeds 16 MiB; export with --no-sql",
+            ));
+        }
+        Some(String::from_utf8(sql).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?)
+    } else {
+        None
+    })
 }
 
 fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {

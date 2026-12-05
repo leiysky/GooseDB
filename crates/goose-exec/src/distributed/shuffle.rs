@@ -34,6 +34,8 @@ use super::DistributedError;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::metrics::shuffle::ShuffleMetric as M;
+use crate::metrics::shuffle::{self};
 
 mod outbox;
 use outbox::Outbox;
@@ -87,6 +89,7 @@ impl Frame {
 }
 
 pub(crate) struct StreamingShuffle<'a> {
+    encoding: Vec<shuffle::PeerCounters>,
     codec_workspace: Option<RwLock<()>>,
     retain_local: Option<&'a RetainLocal<'a>>,
     inline_retained: Option<&'a RetainFrame<'a>>,
@@ -133,6 +136,7 @@ type RetainLocal<'a> =
 type RetainFrame<'a> = dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
 
 pub(super) struct ShuffleTransport<'a> {
+    pub(super) profile: Option<&'a shuffle::ShuffleRecorder>,
     pub(super) memory_only: bool,
     pub(super) mux_producers: Option<u16>,
     pub(super) retain_local: Option<&'a RetainLocal<'a>>,
@@ -184,6 +188,7 @@ pub(super) fn with_streaming_shuffle<T>(
         job,
         cancelled,
         ShuffleTransport {
+            profile: None,
             memory_only: false,
             mux_producers: None,
             stage_limit: usize::MAX,
@@ -260,10 +265,18 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         for (idx, addr) in exchange.target_addrs.iter().enumerate() {
             let endpoint = (Some(idx) != exchange.local_target_idx)
                 .then(|| {
-                    super::transport::mux_client::MuxStream::open(
+                    super::transport::mux_client::MuxStream::open_profiled(
                         addr,
                         stream,
                         producers,
+                        idx as u32,
+                        transport.profile.map(|profile| {
+                            profile.peer(shuffle::ShuffleEdge {
+                                exchange: exchange.exchange_id,
+                                sender: Some(producer_worker_id as u32),
+                                receiver: Some(idx as u32),
+                            })
+                        }),
                         (transport.pool.limit_bytes() / n.max(1) / 8).clamp(64 << 10, 4 << 20),
                     )
                 })
@@ -317,6 +330,20 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         let failed = &failed;
         let error = &error;
         let shuffle = StreamingShuffle {
+            encoding: transport
+                .profile
+                .map(|profile| {
+                    (0..num_buckets)
+                        .map(|bucket| {
+                            profile.peer(shuffle::ShuffleEdge {
+                                exchange: exchange.exchange_id,
+                                sender: Some(producer_worker_id as u32),
+                                receiver: exchange.profile_receiver(bucket),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             codec_workspace: (transport.pool.limit_bytes() != usize::MAX).then(RwLock::default),
             retain_local: transport.retain_local,
             inline_retained,
@@ -512,6 +539,7 @@ fn check_shuffle(cancelled: &AtomicBool, failed: &AtomicBool) -> Result<(), Dist
 fn wait_for_shuffle_credit(
     ticket: Option<crate::pool::DriverTicket>,
 ) -> Result<(), DistributedError> {
+    let _wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::Credit);
     if !crate::pool::credit::wait_for_credit(ticket.clone())? {
         crate::pool::DriverBlock::OutputCredit(ticket).wait_local();
     }
@@ -832,6 +860,8 @@ impl DriverShuffleWriter<'_> {
                 encoding = Some(RwLockWriteGuard::downgrade(exclusive));
             }
             let chunk = &mut self.chunks[bucket];
+            let peer = s.encoding.get(bucket);
+            let started = peer.and_then(|_| shuffle::cpu_now());
             let accepted = if let Some(budget) = s.decode_budget {
                 if take == 1 && chunk.rows == 0 {
                     // A row is indivisible. The reader checks its actual decode charge.
@@ -843,6 +873,9 @@ impl DriverShuffleWriter<'_> {
                 chunk.encoder.try_push(&piece).map(|()| true)
             }
             .map_err(|e| DistributedError::from_vector_value(&e))?;
+            if let Some(peer) = peer {
+                shuffle::record(peer, &[shuffle::cpu_delta(M::EncodeCpuNs, started)]);
+            }
             if !accepted && chunk.rows == 0 {
                 // The failed trial may have grown the empty encoder.
                 chunk.encoder = RowVectorChunkEncoder::default();
@@ -885,7 +918,28 @@ impl DriverShuffleWriter<'_> {
             && charge
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();
+        let raw_bytes = encoder.encoded_bytes();
+        let peer = s.encoding.get(bucket);
+        let started = peer.and_then(|_| shuffle::cpu_now());
         let bytes = encoder.finish_maybe_compressed(compress);
+        if let Some(peer) = peer {
+            shuffle::record(
+                peer,
+                &[
+                    (M::EncodedFrames, 1),
+                    (M::RawBytes, raw_bytes as u64),
+                    (M::EncodedBytes, bytes.len() as u64),
+                    shuffle::cpu_delta(
+                        if compress {
+                            M::CompressCpuNs
+                        } else {
+                            M::EncodeCpuNs
+                        },
+                        started,
+                    ),
+                ],
+            );
+        }
         charge
             .try_resize(bytes.capacity())
             .map_err(|e| DistributedError::from_exec_value(&e))?;
@@ -1328,6 +1382,7 @@ mod tests {
             1,
             &AtomicBool::new(false),
             ShuffleTransport {
+                profile: None,
                 memory_only: false,
                 mux_producers: None,
                 stage_limit: usize::MAX,
@@ -1390,6 +1445,7 @@ mod tests {
                 1,
                 &AtomicBool::new(false),
                 ShuffleTransport {
+                    profile: None,
                     memory_only: false,
                     mux_producers: None,
                     stage_limit: usize::MAX,
@@ -1451,6 +1507,7 @@ mod tests {
                 1,
                 &AtomicBool::new(false),
                 ShuffleTransport {
+                    profile: None,
                     memory_only,
                     mux_producers: None,
                     stage_limit: limit,
@@ -1536,6 +1593,7 @@ mod tests {
             1,
             &cancelled,
             ShuffleTransport {
+                profile: None,
                 memory_only: true,
                 mux_producers: None,
                 stage_limit: 4 << 20,
@@ -1590,6 +1648,7 @@ mod tests {
             1,
             &AtomicBool::new(false),
             ShuffleTransport {
+                profile: None,
                 memory_only: false,
                 mux_producers: None,
                 stage_limit: usize::MAX,

@@ -459,6 +459,7 @@ fn dispatch_worker_request(
         }
         WireMessage::Ping { .. } => state.status_reply(state.active_tasks()),
         WireMessage::OpenJob {
+            profile_shuffle,
             job_id,
             scan_credit: Some((worker, endpoint)),
             read_limits,
@@ -488,10 +489,11 @@ fn dispatch_worker_request(
             });
             state
                 .inbox
-                .open_with_read_limits(job_id, spill, Some(charge), read_limits)
+                .open_with_read_limits(job_id, spill, Some(charge), read_limits, profile_shuffle)
                 .map_or_else(io_err, |()| WireMessage::Ack)
         }
         WireMessage::OpenJob {
+            profile_shuffle,
             job_id,
             scan_credit: None,
             read_limits,
@@ -502,10 +504,11 @@ fn dispatch_worker_request(
             };
             state
                 .inbox
-                .open_with_read_limits(job_id, spill_rt, None, read_limits)
+                .open_with_read_limits(job_id, spill_rt, None, read_limits, profile_shuffle)
                 .map_or_else(io_err, |()| WireMessage::Ack)
         }
         WireMessage::ClearJob { job_id } | WireMessage::CancelJob { job_id } => {
+            let profile = state.inbox.shuffle_profile(job_id);
             let drained = state.inbox.clear(job_id);
             state.retained.clear(job_id);
             clear_credit_connections(job_id);
@@ -515,7 +518,14 @@ fn dispatch_worker_request(
                     let active = state
                         .active_tasks()
                         .max(usize::from(state.slots.has_demand()));
-                    state.status_reply(active)
+                    match profile {
+                        Some(recorder) => WireMessage::ShuffleProfile {
+                            instance_id: state.instance_id,
+                            active_tasks: u32::try_from(active).unwrap_or(u32::MAX),
+                            edges: recorder.snapshot(),
+                        },
+                        None => state.status_reply(active),
+                    }
                 } else {
                     WireMessage::Ack
                 }
@@ -528,18 +538,36 @@ fn dispatch_worker_request(
             chunk_bytes,
         } => push_remote(state, job_id, exchange_id, bucket_id, chunk_bytes),
         WireMessage::ReadCommittedChunk {
+            route,
             job,
             attempt,
             bucket,
             seq,
-        } => match state.retained.read(job, (attempt, bucket, seq)) {
-            Ok(Some(bytes)) => WireMessage::CommittedChunk { bytes },
-            Ok(None) => WireMessage::error(
-                ErrorCode::Transport,
-                "Committed producer output is unavailable",
-            ),
-            Err(e) => wire_err(e),
-        },
+        } => {
+            let peer = route.and_then(|(exchange, sender, receiver)| {
+                state.inbox.shuffle_profile(job).map(|recorder| {
+                    recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+                        exchange,
+                        sender: Some(sender),
+                        receiver: Some(receiver),
+                    })
+                })
+            });
+            match state
+                .retained
+                .read_profiled(job, (attempt, bucket, seq), peer.as_ref())
+            {
+                Ok(Some(mut bytes)) => {
+                    bytes.send_profile = peer;
+                    WireMessage::CommittedChunk { bytes }
+                }
+                Ok(None) => WireMessage::error(
+                    ErrorCode::Transport,
+                    "Committed producer output is unavailable",
+                ),
+                Err(e) => wire_err(e),
+            }
+        }
         WireMessage::TakeExchangeChunks {
             job_id,
             exchange_id,
@@ -758,11 +786,23 @@ fn prepare_worker_stage_env(
     params
         .plan
         .visit(&mut |p| needs_exchange |= matches!(p, PhysicalPlan::ExchangeSource { .. }));
-    let shuffle_writer_store = params
+    let mut shuffle_writer_store = params
         .outgoing
         .and_then(|out| out.object_store.as_ref())
         .map(|spec| open_worker_shuffle_store(state.storage.as_ref(), spec, cancelled.clone()))
         .transpose()?;
+    if let (Some(store), Some(out), Some(recorder)) = (
+        &shuffle_writer_store,
+        params.outgoing,
+        state.inbox.shuffle_profile(params.job_id),
+    ) {
+        let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+            exchange: out.exchange_id,
+            sender: Some(params.worker_id as u32),
+            receiver: None,
+        });
+        shuffle_writer_store = Some(crate::metrics::shuffle::observe_store(store, Some(peer)));
+    }
     let limit = pool.limit_bytes();
     let mut headroom = 0;
     if limit != usize::MAX {
@@ -791,6 +831,7 @@ fn prepare_worker_stage_env(
     local_cfg.memory_limit_bytes =
         (operator_pool.limit_bytes() != usize::MAX).then_some(operator_pool.limit_bytes());
     let stream_override = build_stage_exchange_stream_override(StageStreamParams {
+        worker_id: params.worker_id as u32,
         reads: state.reads.clone(),
         pool: pool.clone(),
         storage: state.storage.as_ref(),
@@ -823,6 +864,18 @@ fn execute_worker_stage(
     mut message: WireMessage,
     socket: Option<std::net::TcpStream>,
 ) -> Result<WireMessage, DistributedError> {
+    let task_clock = message
+        .stage_identity()
+        .and_then(|(job, _)| state.inbox.shuffle_profile(job))
+        .map(|_| {
+            goose_ir::task_path::Attempt::begin(|| {
+                static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
+                ORIGIN
+                    .get_or_init(fastant::Instant::now)
+                    .elapsed()
+                    .as_nanos() as u64
+            })
+        });
     // Extract only the output-specific fields before destructuring the common stage envelope.
     let stream_results = matches!(
         &message,
@@ -981,6 +1034,8 @@ fn execute_worker_stage(
             .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
         (rows, root, peak, Vec::new(), None)
     };
+    let limit = env.pool.limit_bytes();
+    let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
     if let Some(cleanup) = cleanup {
         let outcomes = ctx.staged_sink_outcomes.expect("staged collector");
         let outcomes = std::mem::take(&mut *outcomes.lock());
@@ -989,8 +1044,10 @@ fn execute_worker_stage(
             .encode_worker_outcomes(&outcomes)
             .map_err(|e| DistributedError::from_io_value(&e))?;
         return Ok(WireMessage::SinkStageResult {
+            task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
             progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
             outcomes_json,
+            effective_memory_limit_bytes,
             profile,
             peak_memory_bytes,
         });
@@ -1002,8 +1059,10 @@ fn execute_worker_stage(
             .map_err(|e| DistributedError::from_vector_value(&e))?
     };
     let response = WireMessage::StageResult {
+        task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
         progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
         batches_bytes,
+        effective_memory_limit_bytes,
         profile,
         peak_memory_bytes,
         bucket_stats,
@@ -1032,11 +1091,13 @@ fn execute_worker_shuffle(
 > {
     let spilled = std::sync::atomic::AtomicU64::new(0);
     let files = std::sync::atomic::AtomicU64::new(0);
+    let recorder = state.inbox.shuffle_profile(job_id);
     let (mut profile, bucket_stats, sealed) = with_streaming_shuffle_with_transport(
         out,
         job_id,
         &env.cancelled,
         ShuffleTransport {
+            profile: recorder.as_deref(),
             memory_only: ctx.spill_runtime.is_none(),
             mux_producers: Some(
                 u16::try_from(ctx.worker_shard.expect("worker stage").1)
@@ -1067,6 +1128,20 @@ fn execute_worker_shuffle(
                     )
                     .map(|n| {
                         if n > 0 {
+                            if let Some(recorder) = &recorder {
+                                let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+                                    exchange: out.exchange_id,
+                                    sender: Some(worker_id as u32),
+                                    receiver: out.profile_receiver(usize::from(bucket)),
+                                });
+                                crate::metrics::shuffle::record(
+                                    &peer,
+                                    &[(
+                                        crate::metrics::shuffle::ShuffleMetric::RetainedSpillBytes,
+                                        n,
+                                    )],
+                                );
+                            }
                             spilled.fetch_add(n, Ordering::Relaxed);
                             files.fetch_add(1, Ordering::Relaxed);
                         }

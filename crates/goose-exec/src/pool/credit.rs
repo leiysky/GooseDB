@@ -102,6 +102,7 @@ pub(crate) fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecEr
     CURRENT.with_borrow(|slot| {
         if let Some(c) = slot {
             let ready = if let Some(reason) = blocked {
+                let _sample = reason.sampled_wait();
                 c.suspend(Event::Blocked(reason))
             } else if c.pool.state.contended()
                 && c.start.get().elapsed().as_nanos() >= u128::from(DEFAULT_CPU_QUANTUM_NS)
@@ -124,6 +125,8 @@ pub(crate) fn run<T: Send>(
     count: usize,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
 ) -> exn::Result<Vec<T>, ExecError> {
+    let path = goose_ir::task_path::Fork::detach();
+    let branch = path.branch();
     let pool = MorselThreadPool::global();
     let host = goose_ir::GlobalContext::current();
     let tenant = goose_ir::TenantTag::current();
@@ -143,6 +146,7 @@ pub(crate) fn run<T: Send>(
                 pool.clone(),
                 &work,
             );
+            let branch = &branch;
             let handle = std::thread::Builder::new()
                 .name("goose-shuffle-driver".into())
                 .spawn_scoped(scope, move || {
@@ -167,7 +171,9 @@ pub(crate) fn run<T: Send>(
                         .into());
                     }
                     CURRENT.set(Some(continuation.clone()));
-                    let result = with_driver(&continuation.pool.state, &tenant, || work(driver));
+                    let result = with_driver(&continuation.pool.state, &tenant, || {
+                        branch.run(driver, || work(driver))
+                    });
                     CURRENT.set(None);
                     continuation.report(Event::Done);
                     result

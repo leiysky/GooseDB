@@ -533,6 +533,32 @@ mod tests {
     }
 
     #[test]
+    fn trusted_workload_resolves_and_cannot_be_confined() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_ACCESS_KEY_ID", "fixture-id")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+            .build();
+        let _guard = host.enter();
+        let spec = WorkspaceSpec::parse(
+            r#"secret data s3 { auth = aws_chain() sources = ["env"] }"#,
+            File,
+            TrustedHost,
+        )
+        .unwrap();
+        let secret = spec.secrets["data"].compile("data", TrustedHost).unwrap();
+        let uri = "s3://fixture/object";
+        let credentials = secret.storage_credentials(uri).unwrap();
+        assert_eq!(
+            credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
+            "fixture-id"
+        );
+        assert!(secret.confined().is_err());
+        assert!(spec.secrets["data"]
+            .compile("data", RemoteUntrusted)
+            .is_err());
+    }
+
+    #[test]
     fn workload_sources_are_trusted_configuration_only() {
         let dsl =
             r#"secret test s3 { sources = ["imds"] auth = aws_chain() region = "us-east-1" }"#;

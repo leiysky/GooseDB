@@ -119,6 +119,7 @@ fn flushes_largest_buffer_on_pressure_and_holds_frame_charge_through_delivery() 
         1,
         &AtomicBool::new(false),
         ShuffleTransport {
+            profile: None,
             memory_only: false,
             mux_producers: None,
             stage_limit: usize::MAX,
@@ -171,6 +172,7 @@ fn cancellation_during_retry_releases_queued_frame_charge() {
         1,
         &cancelled,
         ShuffleTransport {
+            profile: None,
             memory_only: false,
             mux_producers: None,
             stage_limit: pool.limit_bytes(),
@@ -219,6 +221,7 @@ fn mixed_retained_frames_keep_bucket_order_while_sender_is_busy() {
         1,
         &AtomicBool::new(false),
         ShuffleTransport {
+            profile: None,
             memory_only: false,
             mux_producers: None,
             retain_local: Some(&|_, sequence, batch| {
@@ -282,6 +285,7 @@ fn one_row_encoder_waits_for_a_competing_driver_to_settle_its_workspace() {
         1,
         &AtomicBool::new(false),
         ShuffleTransport {
+            profile: None,
             memory_only: false,
             mux_producers: None,
             retain_local: None,

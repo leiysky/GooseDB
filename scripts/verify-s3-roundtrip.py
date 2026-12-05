@@ -119,6 +119,17 @@ mount lake goose "s3://{bucket}"
                 f"'s3://{bucket}/events' AS SELECT * FROM (VALUES (1, 2), (3, 4)) AS t(a, b)"
             )
 
+        catalog_workspace = workspace + f'\nmount catalog iceberg "s3://{bucket}/warehouse" {{ auth = secret.local }}'
+        with pygoose.connect(workspace=catalog_workspace) as db:
+            db.sql("CREATE TABLE catalog.sales.named (id BIGINT)")
+        with pygoose.connect(workspace=catalog_workspace) as db:
+            db.sql("INSERT INTO catalog.sales.named VALUES (19), (23)")
+        with pygoose.connect(workspace=catalog_workspace) as db:
+            db.sql("CREATE TABLE catalog.sales.archive AS SELECT SUM(id) AS total FROM catalog.sales.named")
+        with pygoose.connect(workspace=catalog_workspace) as db:
+            if query_count(db, "SELECT total FROM catalog.sales.archive") != 42:
+                raise AssertionError("Named Iceberg CTAS did not read back the two appended rows")
+
         measured_cases = {}
         with pygoose.connect(workspace=workspace) as db:
             # Each way of reaching the same table is measured on its own, because each
@@ -208,7 +219,7 @@ mount lake goose "s3://{bucket}"
         )
     for name in CASES:
         if name not in measured_cases:
-            print(f"{name}: not measured, the engine cannot read it this way yet")
+            print(f"{name}: not measured in this request budget")
     for failure in failures:
         print(f"FAILED: {failure}", file=sys.stderr)
     return 1 if failures else 0

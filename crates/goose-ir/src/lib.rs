@@ -21,6 +21,7 @@ pub mod display;
 pub mod error;
 pub mod expr;
 mod global;
+pub mod task_path;
 pub mod timeline;
 pub use global::sample_bits;
 pub mod hash;

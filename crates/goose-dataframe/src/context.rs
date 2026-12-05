@@ -182,6 +182,36 @@ impl SessionContext {
                     options,
                 }))
             }
+            goose_io::mounts::MountKind::IcebergDirectory => {
+                let credentials = self.mount_credentials(mount, &mount.source)?;
+                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+                    &mount.source,
+                    credentials.clone(),
+                )?;
+                let id = runtime::directory_table_id(namespace, table);
+                let Some((entry, head)) = catalog.lookup(&id)? else {
+                    return Ok(None);
+                };
+                let source = goose_io::IcebergTableSource::open_location(
+                    name,
+                    &head.metadata_location,
+                    None,
+                    credentials,
+                )?;
+                let mut options = source.write_options()?;
+                options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+                    warehouse: mount.source.clone(),
+                    namespace: id.namespace,
+                    name: id.name,
+                    base: Some((head.commit_id, head.metadata_location)),
+                });
+                Ok(Some(SinkTableTarget {
+                    path: entry.location,
+                    format: SinkFormat::Iceberg,
+                    partition_by: source.partition_columns(),
+                    options,
+                }))
+            }
             goose_io::mounts::MountKind::Directory => {
                 let Some(resolved) =
                     self.inspect_mount_table(&mount.alias, namespace, table, name)?
@@ -388,10 +418,49 @@ impl SchemaProvider for SessionContext {
 
     fn default_table_format_for(&self, name: &str) -> Option<SinkFormat> {
         let (mount, namespace, _) = self.runtime_mount_for_table(name)?;
+        if !mount.read_only && mount.kind == goose_io::mounts::MountKind::IcebergDirectory {
+            return Some(SinkFormat::Iceberg);
+        }
         (!mount.read_only
             && mount.kind == goose_io::mounts::MountKind::Goose
             && namespace.is_none_or(|ns| matches!(ns, "main" | "default")))
         .then_some(SinkFormat::Goose)
+    }
+
+    fn iceberg_catalog_for_create(
+        &self,
+        name: &str,
+        location: &str,
+        format: &SinkFormat,
+        replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::IcebergCatalogWrite>, goose_sql::SqlError> {
+        let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
+            return Ok(None);
+        };
+        if mount.kind != goose_io::mounts::MountKind::IcebergDirectory {
+            return Ok(None);
+        }
+        if mount.read_only || *format != SinkFormat::Iceberg {
+            exn::bail!(goose_sql::SqlError::invalid_sql(
+                "A writable Iceberg mount and the Iceberg format are required"
+            ));
+        }
+        let credentials = self
+            .mount_credentials(mount, &mount.source)
+            .map_err(io_to_sql)?;
+        let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+            &mount.source,
+            credentials,
+        )
+        .map_err(io_to_sql)?;
+        catalog
+            .bind_write(
+                &runtime::directory_table_id(namespace, table),
+                location,
+                replace,
+            )
+            .map(Some)
+            .map_err(io_to_sql)
     }
 
     fn default_table_location(&self, name: &str) -> Option<String> {
@@ -407,6 +476,12 @@ impl SchemaProvider for SessionContext {
             MountKind::Goose if namespace.is_none_or(|ns| matches!(ns, "main" | "default")) => {
                 Some(mount.source.clone())
             }
+            MountKind::IcebergDirectory => Some(
+                goose_io::iceberg::directory_catalog::DirectoryCatalog::default_location(
+                    &mount.source,
+                    &runtime::directory_table_id(namespace, table),
+                ),
+            ),
             MountKind::Directory => {
                 let parent = match namespace {
                     Some(namespace) => safe_child(&mount.source, namespace).ok()?,
@@ -758,6 +833,11 @@ impl SessionContext {
 
     /// Applies a per-request ceiling to the session and each of its scheduled stages.
     pub fn clamp_memory_limit(&mut self, ceiling: usize) {
+        self.config.remote_stage_memory_limit_bytes = Some(
+            self.config
+                .remote_stage_memory_limit_bytes
+                .map_or(ceiling, |current| current.min(ceiling)),
+        );
         self.config.memory_limit_bytes = Some(
             self.config
                 .memory_limit_bytes

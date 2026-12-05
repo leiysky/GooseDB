@@ -58,6 +58,7 @@ impl CreditJob {
         let read_limits = budget.read_limits().cloned().unwrap_or_default();
         if budget.remaining().is_none() {
             return Ok(WireMessage::OpenJob {
+                profile_shuffle: crate::metrics::shuffle::enabled(),
                 job_id,
                 scan_credit: None,
                 read_limits,
@@ -75,6 +76,7 @@ impl CreditJob {
             .expect("registered credit job")
             .insert(addr.to_owned());
         Ok(WireMessage::OpenJob {
+            profile_shuffle: crate::metrics::shuffle::enabled(),
             job_id,
             scan_credit: Some((addr.into(), job.server.endpoint.clone())),
             read_limits,
