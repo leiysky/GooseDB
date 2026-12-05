@@ -15,6 +15,28 @@ FROM (VALUES
   (4, NULL, NULL, NULL)
 )
 
+# Delimit empty slices so they remain visible in the expected output.
+query ITT nosort
+WITH v(id,s,n) AS (VALUES
+  (1,'a界🌙z',2),(2,'a界🌙z',-1),(3,'界',0),(4,'',5),
+  (5,'界',9223372036854775807),(6,'界',CAST('-9223372036854775808' AS BIGINT)),
+  (7,NULL,-1),(8,'abc',NULL))
+SELECT id, '[' || LEFT(s,n) || ']', '[' || RIGHT(s,n) || ']' FROM v ORDER BY id
+----
+1 [a界] [🌙z]
+2 [a界🌙] [界🌙z]
+3 [] []
+4 [] []
+5 [界] [界]
+6 [] []
+7 NULL NULL
+8 NULL NULL
+
+query TTTT nosort
+SELECT LEFT(NULL,-2), RIGHT(NULL,-2), LEFT('abc',NULL), RIGHT('abc',NULL)
+----
+NULL NULL NULL NULL
+
 # High-precision DECIMAL(38, 4) sum cancellation & ROUND
 query TT nosort
 SELECT SUM(dec_val) AS total_dec,

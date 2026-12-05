@@ -270,6 +270,8 @@ scalar_functions! {
     Lpad => "LPAD",
     Rpad => "RPAD",
     Reverse => "REVERSE",
+    Left => "LEFT",
+    Right => "RIGHT",
     Repeat => "REPEAT",
     ConcatWs => "CONCAT_WS",
     RegexpMatches => "REGEXP_MATCHES",
@@ -564,6 +566,8 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::SplitPart
         | ScalarFunc::Lpad
         | ScalarFunc::Rpad
+        | ScalarFunc::Left
+        | ScalarFunc::Right
         | ScalarFunc::Reverse
         | ScalarFunc::Repeat
         | ScalarFunc::ConcatWs
