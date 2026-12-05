@@ -50,7 +50,10 @@ const HELP: &[(&str, &str)] = &[
     (".nullvalue [text]", "Set or show the display text for NULL"),
     (".headers [on|off]", "Set or show column headers"),
     (".timer [on|off]", "Set or show statement timing"),
-    (".profile [on|off]", "Set or show execution profiles"),
+    (
+        ".profile [on|off|--export FILE]",
+        "Set or show execution profiles",
+    ),
     (".explain [on|off]", "Set or show query plans"),
     (".echo [on|off]", "Set or show SQL echo"),
     (

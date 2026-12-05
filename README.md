@@ -2,7 +2,7 @@
 
 GooseDB is an analytical SQL engine built from scratch in Rust. It runs inside an application process or as a cluster of coordinators and workers. Local and distributed queries use the same operators and SQL semantics.
 
-- Use `goose sql` to query files or connect to a coordinator, `goose serve` to start a coordinator and `goose worker` to join one. Use `goose profile` to capture a local query timeline and sampled stacks.
+- Use `goose sql` to query files or connect to a coordinator, `goose serve` to start a coordinator and `goose worker` to join one. Open the `profile.html` written by `goose profile --out DIR` to inspect the operator tree, execution timeline and sampled CPU stacks.
 - The Python package runs queries in process, declares `dependencies = []`, and exposes results through the Apache Arrow C Stream interface.
 - The engine reads Parquet, JSONL, CSV and Iceberg on local disk or object storage. Native tables can be stored in a `.goose` file.
 - Workers exchange partitions directly over TCP by default. Credits bound the number of bytes in flight. Jobs can also exchange partitions through object storage.

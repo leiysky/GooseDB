@@ -15,6 +15,7 @@
 //! Standalone local query capture. Sampling happens outside the SQL process.
 mod clocks;
 mod counters;
+pub(crate) mod export;
 mod recorder;
 mod samples;
 mod scheduler;
@@ -41,6 +42,9 @@ pub(crate) struct Args {
     /// New directory for this capture
     #[arg(long)]
     out: PathBuf,
+    /// Also write a static vector image of the query timeline and sampled CPU stacks.
+    #[arg(long)]
+    svg: bool,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -146,6 +150,8 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         }
     }
     samples::clip(&out)?;
+    export::capture_report(&out, args.svg)?;
+    eprintln!("Offline report: {}", out.join("profile.html").display());
     eprintln!(
         "Timeline: {}\nCPU flame graph: samply load {}",
         out.join("trace.json").display(),

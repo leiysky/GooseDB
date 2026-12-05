@@ -443,6 +443,14 @@ pub struct SqlArgs {
     /// Print white-box operator execution profile
     #[arg(help_heading = "Execution & Output", long)]
     pub profile: bool,
+    /// Save the operator profile of the last completed query as an offline HTML file.
+    #[arg(
+        help_heading = "Execution & Output",
+        long,
+        requires = "profile",
+        value_name = "FILE"
+    )]
+    pub export: Option<PathBuf>,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",

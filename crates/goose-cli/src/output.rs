@@ -68,6 +68,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 
 #[derive(Clone)]
 pub(crate) struct RenderOptions {
+    pub(crate) profile_export: Option<std::path::PathBuf>,
     pub(crate) format: OutputFormat,
     pub(crate) max_rows: usize,
     pub(crate) max_width: usize,
@@ -81,6 +82,7 @@ pub(crate) struct RenderOptions {
 impl RenderOptions {
     pub(crate) fn new(format: OutputFormat) -> Self {
         Self {
+            profile_export: None,
             format,
             max_rows: 0,
             max_width: 0,
@@ -932,6 +934,9 @@ pub(crate) fn render_sql_output(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> io::Result<()> {
+    if let Some(path) = options.profile_export.as_deref().filter(|_| show_profile) {
+        crate::profile::export::operator_report(path, res)?;
+    }
     if show_explain && !res.plans.is_empty() {
         out.flush()?;
         writeln!(err, "{}", res.plans)?;

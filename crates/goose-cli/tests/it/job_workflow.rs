@@ -67,15 +67,25 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
     std::fs::write(&path, "qty\n1\n2\n3\n").unwrap();
     let sql = format!("SELECT SUM(qty) FROM '{}'", path.display());
     let run = |args: &[&str]| checked_output(command(&home.0).args(args).output().unwrap());
+    let exported = home.0.join("operators.html");
     let output = run(&[
         "sql",
         "--no-workspace",
         "--profile",
+        "--export",
+        exported.to_str().unwrap(),
         "--format",
         "json",
         &sql,
     ]);
     let json: Value = serde_json::from_str(&output).unwrap();
+    let report = std::fs::read_to_string(exported).unwrap();
+    let (_, data) = report
+        .split_once("<script id=\"goose-profile\" type=\"application/json\">")
+        .unwrap();
+    let exported: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(exported["profile"], json["profile"]);
+    assert!(exported.get("rows").is_none());
     fn scan(node: &Value) -> Option<&Value> {
         node["metrics"]
             .get("scan_timing")

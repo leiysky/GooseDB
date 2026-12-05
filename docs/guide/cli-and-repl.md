@@ -62,6 +62,16 @@ and constructing the lookup table. Child intervals contribute CPU once. Input
 rows are counted when the build begins. Exclusive wall intervals use fastant;
 the system monotonic and Unix clocks align those intervals with external samples.
 
+Open `capture/profile.html` in a browser to inspect the Console operator tree, the execution timeline and the CPU stacks sampled during the query. The HTML contains the data and viewer. Hover over an interval or frame for its details, click it to zoom and use the slider to move through the visible range. Add `--svg` to write `capture/profile.svg` for a static figure.
+
+For the operator tree of an ordinary local or remote query, save it from the same execution:
+
+```sh
+goose sql --profile --export operators.html 'SELECT count(*) FROM sample.tpch.orders'
+```
+
+In the REPL, enter `.profile --export operators.html` and run a query. Each completed query replaces the profile in that file. Use `.profile off` to stop exporting. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
+
 `profile.json` records the query window, OS thread IDs, physical operator
 instances, input and output row counts where observed, and exclusive thread CPU
 nanoseconds when available. A scan's per-row cost uses emitted rows. Linux also
@@ -247,7 +257,7 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 | **Display** | `.nullvalue [text]` | — | Override `NULL` string (default `"NULL"` human, `""` CSV/TSV) |
 | **Display** | `.headers [on\|off]` | — | Toggle column headers |
 | **Display** | `.timer [on\|off]` | `\timing` | Toggle `Time: <ms> ms` line |
-| **Display** | `.profile [on\|off]` | — | Toggle operator profile |
+| **Display** | `.profile [on\|off\|--export FILE]` | — | Toggle operator profile |
 | **Display** | `.explain [on\|off]` | — | Toggle plan output |
 | **Display** | `.echo [on\|off]` | — | Echo SQL before execution |
 | **Session** | `.connect <target> [--token <tok> \| --token-file <path>]` | — | Switch live between `:memory:`, local `.goose`/dir, or HTTP(S) coordinator |

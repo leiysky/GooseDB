@@ -73,6 +73,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    mode.render.profile_export = args.export;
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;

@@ -622,6 +622,16 @@ impl Session {
                 }
             }
             ".timer" => toggle(value, &mut self.settings.timer, output)?,
+            ".profile" if value.split_whitespace().next() == Some("--export") => {
+                let path = commands::unquote(value["--export".len()..].trim());
+                if path.is_empty() {
+                    exn::bail!(CliError::invalid_arg(
+                        ".profile --export requires a file path"
+                    ));
+                }
+                self.settings.render.profile_export = Some(commands::expand_path(path));
+                self.settings.profile = true;
+            }
             ".profile" => toggle(value, &mut self.settings.profile, output)?,
             ".explain" => toggle(value, &mut self.settings.explain, output)?,
             ".echo" => toggle(value, &mut self.settings.echo, output)?,

@@ -36,7 +36,8 @@ use crate::http_protocol::ParsedHttpRequest;
 use crate::ControlError;
 use crate::ControlPlane;
 
-const CONSOLE_HTML: &str = include_str!("../assets/console.html");
+/// Self-contained Console bundle, also used for offline query profiles.
+pub const CONSOLE_HTML: &str = include_str!("../assets/console.html");
 pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 256;
 

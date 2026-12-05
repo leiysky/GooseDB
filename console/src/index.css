@@ -973,3 +973,16 @@ dialog#auth-dialog::backdrop {
     animation: none !important;
   }
 }
+
+.offline-report {
+  max-width: 1440px; margin: 0 auto; padding: clamp(16px, 3vw, 48px);
+  color: var(--ink); background: var(--bg);
+}
+.offline-report h1 { font-size: 2rem; font-weight: 700; }
+.offline-report h2 { margin: 1.5rem 0 .5rem; font-size: 1.25rem; font-weight: 650; }
+.offline-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: .5rem 0; }
+.offline-tools button { padding: .25rem .65rem; background: var(--surface); border: 1px solid var(--border-soft); }
+.offline-tools button:disabled { opacity: .45; }
+.offline-lanes { max-height: 70vh; overflow: auto; background: white; }
+.offline-lanes canvas { display: block; cursor: crosshair; }
+.offline-caption { min-height: 1.5rem; font-size: .85rem; color: var(--ink-2); overflow-wrap: anywhere; }
