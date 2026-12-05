@@ -535,7 +535,7 @@ impl SecretSpec {
                 if let Some((chain, cell)) = &self.workload {
                     if cell.get().is_none() {
                         let host = goose_ir::GlobalContext::current();
-                        let contexts = Contexts::new(&host).map_err(|_| {
+                        let contexts = Contexts::new(&host, &chain.sources).map_err(|_| {
                             IoError::auth_required("Cannot initialize AWS workload")
                         })?;
                         let _ = cell.set(Arc::new(Resolver::new(chain.clone(), contexts, host)));

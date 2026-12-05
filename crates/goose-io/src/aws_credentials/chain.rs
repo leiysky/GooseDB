@@ -215,11 +215,14 @@ pub(crate) struct Contexts {
 }
 
 impl Contexts {
-    pub fn new(host: &Arc<goose_ir::GlobalContext>) -> reqsign_core::Result<Self> {
+    pub fn new(
+        host: &Arc<goose_ir::GlobalContext>,
+        sources: &[Source],
+    ) -> reqsign_core::Result<Self> {
         Ok(Self {
-            sts: context(host, Target::Sts)?,
-            container: context(host, Target::Container)?,
-            imds: context(host, Target::Imds)?,
+            sts: context(host, Target::Sts, sources)?,
+            container: context(host, Target::Container, sources)?,
+            imds: context(host, Target::Imds, sources)?,
         })
     }
 }

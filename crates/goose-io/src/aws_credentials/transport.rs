@@ -23,6 +23,7 @@ use futures_core::Stream;
 use http::Request;
 use http::Response;
 use http::StatusCode;
+use opendal::raw::oio::ReadStream;
 use opendal::Buffer;
 use opendal::HttpBody;
 use opendal::HttpTransport;
@@ -78,12 +79,25 @@ impl HttpTransport for WorkloadTransport {
                         #[serde(rename = "Code")]
                         code: String,
                     }
-                    let body = response.body_mut().to_buffer().await?;
-                    let expired = body.len() <= 64 * 1024
-                        && quick_xml::de::from_reader::<_, AwsError>(body.to_bytes().as_ref())
-                            .is_ok_and(|err| err.code == "ExpiredToken");
+                    let mut bytes = Vec::new();
+                    loop {
+                        let chunk = response.body_mut().read().await?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        if chunk.len() > 64 * 1024 - bytes.len() {
+                            return Err(opendal::Error::new(
+                                opendal::ErrorKind::Unexpected,
+                                "S3 error response exceeds size limit",
+                            ));
+                        }
+                        bytes.extend_from_slice(&chunk.to_bytes());
+                    }
+                    let expired = quick_xml::de::from_reader::<_, AwsError>(bytes.as_slice())
+                        .is_ok_and(|err| err.code == "ExpiredToken");
                     if !expired {
-                        let len = body.len() as u64;
+                        let len = bytes.len() as u64;
+                        let body = Buffer::from(bytes);
                         return Ok(
                             response.map(|_| HttpBody::new(SavedBody(Some(body)), Some(len)))
                         );

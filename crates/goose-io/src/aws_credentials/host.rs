@@ -29,7 +29,7 @@ use reqsign_core::StaticEnv;
 
 const LIMIT: usize = 1024 * 1024;
 
-struct HostFiles(Arc<GlobalContext>);
+pub(super) struct HostFiles(pub(super) Arc<GlobalContext>);
 
 impl fmt::Debug for HostFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,6 +39,11 @@ impl fmt::Debug for HostFiles {
 
 impl FileRead for HostFiles {
     async fn file_read(&self, path: &str) -> reqsign_core::Result<Vec<u8>> {
+        if !self.0.host_file_is_regular(std::path::Path::new(path)) {
+            return Err(Error::config_invalid(
+                "Expected a regular AWS configuration file",
+            ));
+        }
         let data = self
             .0
             .read_host_file_limited(std::path::Path::new(path), LIMIT + 1)
@@ -159,40 +164,80 @@ impl HttpSend for Transport {
     }
 }
 
-pub(super) fn context(host: &Arc<GlobalContext>, target: Target) -> reqsign_core::Result<Context> {
-    let keys: &[&str] = match target {
-        Target::Sts => &[
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_REGION",
-            "AWS_PROFILE",
-            "AWS_CONFIG_FILE",
-            "AWS_SHARED_CREDENTIALS_FILE",
-            "AWS_DEFAULT_REGION",
-            "AWS_ROLE_ARN",
-            "AWS_ROLE_SESSION_NAME",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
-            "AWS_STS_REGIONAL_ENDPOINTS",
-        ],
-        Target::Container => &[
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-        ],
-        Target::Imds => &[
-            "AWS_EC2_METADATA_DISABLED",
-            "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
-        ],
-    };
-    let env = StaticEnv {
-        home_dir: host.home_dir(),
+const PROFILE_KEYS: &[&str] = &[
+    "AWS_PROFILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+];
+
+fn env_for(host: &GlobalContext, keys: &[&str], profile: bool) -> StaticEnv {
+    StaticEnv {
+        home_dir: if profile { host.home_dir() } else { None },
         envs: keys
             .iter()
             .filter_map(|key| host.non_empty_env(key).map(|v| (key.to_string(), v)))
             .collect(),
-    };
+    }
+}
+
+pub(super) fn profile_context(host: &Arc<GlobalContext>) -> Context {
+    Context::new()
+        .with_env(env_for(host, PROFILE_KEYS, true))
+        .with_file_read(HostFiles(host.clone()))
+}
+
+pub(super) fn context(
+    host: &Arc<GlobalContext>,
+    target: Target,
+    sources: &[super::chain::Source],
+) -> reqsign_core::Result<Context> {
+    use super::chain::Source;
+    let mut keys = Vec::new();
+    let mut files = false;
+    match target {
+        Target::Sts => {
+            if sources.contains(&Source::Env) {
+                keys.extend([
+                    "AWS_ACCESS_KEY_ID",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "AWS_SESSION_TOKEN",
+                ]);
+            }
+            if sources.contains(&Source::Profile) {
+                keys.extend_from_slice(PROFILE_KEYS);
+                files = true;
+            }
+            if sources.contains(&Source::WebIdentity) {
+                keys.extend([
+                    "AWS_ROLE_ARN",
+                    "AWS_ROLE_SESSION_NAME",
+                    "AWS_WEB_IDENTITY_TOKEN_FILE",
+                ]);
+                files = true;
+            }
+        }
+        Target::Container if sources.contains(&Source::Container) => {
+            keys.extend([
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            ]);
+            files = true;
+        }
+        Target::Imds if sources.contains(&Source::Imds) => keys.extend([
+            "AWS_EC2_METADATA_DISABLED",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+        ]),
+        _ => return Ok(Context::new()),
+    }
+    let env = env_for(
+        host,
+        &keys,
+        matches!(target, Target::Sts) && sources.contains(&Source::Profile),
+    );
     let builder = reqwest::Client::builder();
     let builder = if matches!(target, Target::Sts) {
         crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback.configure_client(builder)
@@ -204,8 +249,12 @@ pub(super) fn context(host: &Arc<GlobalContext>, target: Target) -> reqsign_core
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| Error::config_invalid("cannot initialize AWS credential transport"))?;
-    Ok(Context::new()
+    let ctx = Context::new()
         .with_env(env)
-        .with_file_read(HostFiles(host.clone()))
-        .with_http_send(Transport { target, client }))
+        .with_http_send(Transport { target, client });
+    Ok(if files {
+        ctx.with_file_read(HostFiles(host.clone()))
+    } else {
+        ctx
+    })
 }

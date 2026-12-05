@@ -467,7 +467,7 @@ impl OpenDalObjectStore {
                     (Some(_), Some(_)) => exn::bail!(IoError::invalid_sql(
                         "This location sets an endpoint and the session is also allowed to use AWS \
                          credentials from the environment; drop the endpoint or unset \
-                         GOOSE_AMBIENT_CREDENTIALS so the keys are never sent to a configured host"
+                         ambient credential access so the keys are never sent to a configured host"
                     )),
                     (Some(_), None) => ambient_aws_endpoint(),
                     (None, endpoint) => endpoint,

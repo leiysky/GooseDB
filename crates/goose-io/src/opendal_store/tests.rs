@@ -846,7 +846,6 @@ fn a_scoped_secret_wins_over_the_environment() {
             .env_remove("AWS_SECRET_ACCESS_KEY")
             .env_remove("AWS_SESSION_TOKEN")
             .env_remove("AWS_PROFILE")
-            .env_remove("GOOSE_AMBIENT_CREDENTIALS")
             .output()
             .unwrap();
         assert!(
@@ -903,7 +902,6 @@ fn a_workspace_endpoint_is_refused_when_ambient_credentials_are_used() {
                 "opendal_store::tests::a_workspace_endpoint_is_refused_when_ambient_credentials_are_used",
             ])
             .env(CHILD, "1")
-            .env("GOOSE_AMBIENT_CREDENTIALS", "1")
             .env("AWS_ACCESS_KEY_ID", "user-key-id")
             .env("AWS_SECRET_ACCESS_KEY", "user-secret")
             .env("AWS_SESSION_TOKEN", "user-session-token")
