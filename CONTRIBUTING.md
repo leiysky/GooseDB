@@ -173,6 +173,12 @@ Name types for their role. Use `Options` for unvalidated caller input and `Confi
 
 Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
 
+### Seeded SQL correctness tests
+
+The workspace tests run 12 reproducible cases with one and four drivers. Each case generates nullable integer relations, a nested predicate and a join, checks the typed results against the row interpreter, and verifies that the true, false and unknown partitions together preserve every original row. Grouped counts and sums exercise duplicate and null handling after the join.
+
+Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 cargo test -p goose-test-utils --test seeded_sql`. To replay a failure, use the reported seed and set `GOOSE_SQL_TEST_CASES=1`. The failure includes SQL with the input rows inline.
+
 ### Optimizer plan snapshots
 
 SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot
