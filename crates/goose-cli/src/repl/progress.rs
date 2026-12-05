@@ -196,7 +196,12 @@ impl DisplayState {
         } else {
             format!("{time}  read {}", crate::output::bytes(p.bytes_scanned))
         };
-        let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
+        // Execution discovers stages as it goes. Only the terminal snapshot has the final count.
+        let stage = if finished {
+            format!("stage {}/{}", p.current_stage, p.total_stages)
+        } else {
+            format!("stage {}", p.current_stage)
+        };
         let speed = if finishing && !finished {
             "—".to_owned()
         } else {
@@ -222,17 +227,17 @@ impl DisplayState {
             self.cpu.reading().map(|reading| format!("cpu {reading}"))
         };
         let dots = (styled && !finished && cpu.is_some()).then(|| self.cpu.dots());
-        Some(render_line(
-            &position,
-            &stage,
-            cpu.as_deref(),
-            dots.as_deref(),
-            &speed,
-            rows.as_deref(),
-            width,
-            styled,
-            finished,
-        ))
+        Some(
+            LineFields {
+                position: &position,
+                stage: &stage,
+                cpu: cpu.as_deref(),
+                dots: dots.as_deref(),
+                speed: &speed,
+                rows: rows.as_deref(),
+            }
+            .render(width, styled, finished),
+        )
     }
 }
 
@@ -262,64 +267,72 @@ fn row_rate(mut n: f64) -> String {
     unreachable!()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_line(
-    position: &str,
-    stage: &str,
-    cpu: Option<&str>,
-    dots: Option<&str>,
-    speed: &str,
-    rows: Option<&str>,
-    width: usize,
-    styled: bool,
-    finished: bool,
-) -> String {
-    // Build and measure plain text first. ANSI escapes take no terminal columns.
-    let cpu_dots = cpu
-        .zip(dots)
-        .map(|(cpu, dots)| format!("cpu {dots} {}", &cpu[4..]));
-    let mut parts = if finished {
-        [Some(position), Some(speed), cpu, Some(stage), None]
-    } else {
-        [
-            Some(position),
-            Some(stage),
-            cpu_dots.as_deref().or(cpu),
-            Some(speed),
+struct LineFields<'a> {
+    position: &'a str,
+    stage: &'a str,
+    cpu: Option<&'a str>,
+    dots: Option<&'a str>,
+    speed: &'a str,
+    rows: Option<&'a str>,
+}
+
+impl LineFields<'_> {
+    fn render(self, width: usize, styled: bool, finished: bool) -> String {
+        let Self {
+            position,
+            stage,
+            cpu,
+            dots,
+            speed,
             rows,
-        ]
-    };
-    let visible_width = |parts: &[Option<&str>]| {
-        let fields = parts.iter().flatten();
-        fields.clone().map(|s| s.chars().count()).sum::<usize>()
-            + 2 * fields.count().saturating_sub(1)
-    };
-    let order = if finished { [4, 3, 2, 1] } else { [4, 1, 2, 3] };
-    for i in order {
-        if visible_width(&parts) <= width {
-            break;
+        } = self;
+        // Build and measure plain text first. ANSI escapes take no terminal columns.
+        let cpu_dots = cpu
+            .zip(dots)
+            .map(|(cpu, dots)| format!("cpu {dots} {}", &cpu[4..]));
+        let mut parts = if finished {
+            [Some(position), Some(speed), cpu, Some(stage), None]
+        } else {
+            [
+                Some(position),
+                Some(stage),
+                cpu_dots.as_deref().or(cpu),
+                Some(speed),
+                rows,
+            ]
+        };
+        let visible_width = |parts: &[Option<&str>]| {
+            let fields = parts.iter().flatten();
+            fields.clone().map(|s| s.chars().count()).sum::<usize>()
+                + 2 * fields.count().saturating_sub(1)
+        };
+        let order = if finished { [4, 3, 2, 1] } else { [4, 1, 2, 3] };
+        for i in order {
+            if visible_width(&parts) <= width {
+                break;
+            }
+            parts[i] = if i == 2 && !finished { cpu } else { None };
         }
-        parts[i] = if i == 2 && !finished { cpu } else { None };
+        if visible_width(&parts) > width {
+            parts[2] = None;
+        }
+        let plain = parts.into_iter().flatten().collect::<Vec<_>>().join("  ");
+        let visible: String = plain.chars().take(width).collect();
+        if !styled {
+            return visible;
+        }
+        if finished {
+            return format!("\x1b[32m{visible}\x1b[0m");
+        }
+        let mut painted = visible.replace("finishing", "\x1b[33mfinishing\x1b[0m");
+        for label in ["scan", "read", "stage", "cpu", "—"] {
+            painted = painted.replace(label, &format!("\x1b[2m{label}\x1b[0m"));
+        }
+        if let Some(dots) = dots.filter(|s| !s.trim().is_empty()) {
+            painted = painted.replace(dots, &format!("\x1b[36m{dots}\x1b[0m"));
+        }
+        painted
     }
-    if visible_width(&parts) > width {
-        parts[2] = None;
-    }
-    let plain = parts.into_iter().flatten().collect::<Vec<_>>().join("  ");
-    let visible: String = plain.chars().take(width).collect();
-    if !styled {
-        return visible;
-    }
-    if finished {
-        return format!("\x1b[32m{visible}\x1b[0m");
-    }
-    let mut painted = visible.replace("finishing", "\x1b[33mfinishing\x1b[0m");
-    for label in ["scan", "read", "stage", "cpu", "—"] {
-        painted = painted.replace(label, &format!("\x1b[2m{label}\x1b[0m"));
-    }
-    if let Some(dots) = dots.filter(|s| !s.trim().is_empty()) {
-        painted = painted.replace(dots, &format!("\x1b[36m{dots}\x1b[0m"));
-    }
-    painted
 }
 
 pub(crate) struct ProgressLine {
@@ -427,7 +440,7 @@ mod tests {
         let first = line(&mut state, 3000, 5_000_000, false).unwrap();
         assert!(
             first.contains("scan  50%")
-                && first.contains("stage 2/3")
+                && first.contains("stage 2  ")
                 && first.contains("3.00 MB/s")
                 && first.contains("3.00k rows/s"),
             "{first}"
@@ -484,17 +497,15 @@ mod tests {
     #[test]
     fn narrow_terminals_drop_optional_fields_before_clipping() {
         let line = |width| {
-            render_line(
-                " 0:12  scan  57%",
-                "stage 3/7",
-                Some("cpu 6.4/8"),
-                None,
-                "86.7 MB/s",
-                Some("1.20M rows/s"),
-                width,
-                false,
-                false,
-            )
+            LineFields {
+                position: " 0:12  scan  57%",
+                stage: "stage 3",
+                cpu: Some("cpu 6.4/8"),
+                dots: None,
+                speed: "86.7 MB/s",
+                rows: Some("1.20M rows/s"),
+            }
+            .render(width, false, false)
         };
         assert!(line(120).contains("rows/s"));
         assert!(!line(55).contains("rows/s"));
@@ -502,6 +513,25 @@ mod tests {
         for w in 1..80 {
             assert!(line(w).chars().count() <= w);
         }
+    }
+
+    #[test]
+    fn only_finished_queries_show_the_final_stage_count() {
+        let mut state = DisplayState::default();
+        let mut p = snapshot(0, None);
+        for (n, seconds) in [(1, 4), (2, 5)] {
+            p.current_stage = n;
+            p.total_stages = n;
+            let line = state
+                .line(Duration::from_secs(seconds), &p, false, false, 120)
+                .unwrap();
+            assert!(line.contains(&format!("stage {n}  ")));
+            assert!(!line.contains(&format!("stage {n}/")));
+        }
+        assert!(state
+            .line(Duration::from_secs(6), &p, true, false, 120)
+            .unwrap()
+            .contains("stage 2/2"));
     }
 
     #[test]
