@@ -1437,6 +1437,8 @@ dependencies = [
  "quick-xml",
  "rand 0.10.4",
  "rand_pcg",
+ "reqsign-aws-v4",
+ "reqsign-core",
  "reqwest",
  "roaring",
  "s1",

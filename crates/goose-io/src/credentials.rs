@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::aws_credentials::chain::expiry;
+use crate::aws_credentials::chain::Resolver;
 use crate::error::IoError;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -24,7 +28,17 @@ pub struct StorageCredentials(
     Vec<(ScopedGrant, Option<i64>)>,
     crate::LocationPolicy,
     AmbientCredentials,
+    Option<Workload>,
 );
+
+#[derive(Clone)]
+struct Workload(Arc<Resolver>);
+impl PartialEq for Workload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Workload {}
 
 /// Whether a *local* session may fall back to credentials already present in the
 /// environment (`AWS_ACCESS_KEY_ID` and friends, or `AWS_PROFILE`).
@@ -271,6 +285,7 @@ pub fn local_session_credentials_from(
 ) -> StorageCredentials {
     credentials.2 = AmbientCredentials::default();
     if posture == crate::workspace::WorkspacePosture::RemoteUntrusted {
+        credentials.3 = None;
         return credentials;
     }
     if goose_ir::GlobalContext::current()
@@ -284,6 +299,51 @@ pub fn local_session_credentials_from(
 }
 
 impl StorageCredentials {
+    pub(crate) fn aws_workload(&self) -> Option<&Arc<Resolver>> {
+        self.3.as_ref().map(|w| &w.0)
+    }
+
+    pub(crate) fn with_aws_workload(
+        mut self,
+        provider: Arc<Resolver>,
+    ) -> exn::Result<Self, IoError> {
+        self.3 = Some(Workload(provider));
+        let entry = self
+            .0
+            .first()
+            .ok_or_else(|| IoError::auth_required("Missing AWS workload scope"))?;
+        let snapshot = self.active_entry(entry)?.into_owned();
+        self.0 = vec![snapshot];
+        Ok(self)
+    }
+
+    fn active_entry<'a>(
+        &self,
+        entry: &'a (ScopedGrant, Option<i64>),
+    ) -> exn::Result<Cow<'a, (ScopedGrant, Option<i64>)>, IoError> {
+        let Some(provider) = &self.3 else {
+            return Ok(Cow::Borrowed(entry));
+        };
+        let lease = crate::object_store::block_on_io(provider.0.get())
+            .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?;
+        let mut grant = entry.0.clone();
+        let props = &mut grant.config.0;
+        let expires = lease.value.expires_in.map(|_| expiry(&lease.value));
+        if let Some(t) = expires {
+            props.insert("expiration-time".into(), t.to_string());
+        } else {
+            props.remove("expiration-time");
+        }
+        props.insert("s3.access-key-id".into(), lease.value.access_key_id);
+        props.insert("s3.secret-access-key".into(), lease.value.secret_access_key);
+        if let Some(token) = lease.value.session_token {
+            props.insert("s3.session-token".into(), token);
+        } else {
+            props.remove("s3.session-token");
+        }
+        Ok(Cow::Owned((grant, expires)))
+    }
+
     pub fn from_catalog(
         mut grants: Vec<ScopedGrant>,
         prefix: String,
@@ -308,6 +368,7 @@ impl StorageCredentials {
             parsed,
             Default::default(),
             AmbientCredentials::default(),
+            None,
         ))
     }
 
@@ -324,6 +385,7 @@ impl StorageCredentials {
         root: &str,
         expiry_ms: i64,
     ) -> exn::Result<Self, IoError> {
+        self.3 = None;
         let root = canonicalize_location_for_prefix(root)
             .ok_or_else(|| IoError::auth_required("Invalid delegated table location"))?;
         let within = |location: &str, prefix: &str| {
@@ -359,9 +421,10 @@ impl StorageCredentials {
 
     /// Exports only the enclosing grant, narrowed to the requested shuffle namespace.
     pub fn wire_entries_for_root(&self, root: &str) -> exn::Result<Vec<WireGrantEntry>, IoError> {
-        let Some((grant, expires)) = self.lookup_enclosing(root)? else {
+        let Some(entry) = self.lookup_enclosing(root)? else {
             return Ok(Vec::new());
         };
+        let (grant, expires) = entry.as_ref();
         let mut pairs: Vec<_> = grant
             .config
             .iter()
@@ -379,7 +442,13 @@ impl StorageCredentials {
     pub fn to_wire_entries(&self) -> Vec<WireGrantEntry> {
         self.0
             .iter()
-            .map(|(grant, exp)| {
+            .map(|entry| {
+                // An unavailable source still exports a scoped, expired grant. Workers
+                // must fail closed instead of falling back to anonymous access.
+                let active = self
+                    .active_entry(entry)
+                    .unwrap_or_else(|_| Cow::Owned((entry.0.clone(), Some(0))));
+                let (grant, exp) = active.as_ref();
                 let mut pairs: Vec<(String, String)> = grant
                     .config
                     .iter()
@@ -424,6 +493,7 @@ impl StorageCredentials {
             parsed,
             Default::default(),
             AmbientCredentials::default(),
+            None,
         ))
     }
 
@@ -498,16 +568,21 @@ impl StorageCredentials {
     pub fn lookup_location_now(
         &self,
         location: &str,
-    ) -> exn::Result<Option<(&ScopedGrant, u64)>, IoError> {
-        Ok(self
-            .lookup_enclosing(location)?
-            .map(|(grant, _)| (grant, grant_fingerprint(grant))))
+    ) -> exn::Result<Option<(Cow<'_, ScopedGrant>, u64)>, IoError> {
+        Ok(self.lookup_enclosing(location)?.map(|entry| {
+            let fp = grant_fingerprint(&entry.0);
+            let grant = match entry {
+                Cow::Borrowed((g, _)) => Cow::Borrowed(g),
+                Cow::Owned((g, _)) => Cow::Owned(g),
+            };
+            (grant, fp)
+        }))
     }
 
     pub(crate) fn lookup_enclosing(
         &self,
         location: &str,
-    ) -> exn::Result<Option<&(ScopedGrant, Option<i64>)>, IoError> {
+    ) -> exn::Result<Option<Cow<'_, (ScopedGrant, Option<i64>)>>, IoError> {
         if self.0.is_empty() {
             return Ok(None);
         }
@@ -532,6 +607,7 @@ impl StorageCredentials {
                 crate::redact_uri(location)
             ))));
         };
+        let entry = self.active_entry(entry)?;
         if entry.1.is_some_and(|t| t <= now_ms) {
             return Err(exn::Exn::new(IoError::auth_required(format!(
                 "Scoped storage credential grant for '{}' has expired",

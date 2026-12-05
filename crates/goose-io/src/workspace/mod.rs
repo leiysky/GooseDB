@@ -182,6 +182,16 @@ impl WorkspaceSecret {
         name: &str,
         posture: WorkspacePosture,
     ) -> exn::Result<SecretSpec, IoError> {
+        if self.options.contains_key("sources") {
+            if posture != WorkspacePosture::TrustedHost
+                || self.options.get("auth").and_then(Value::as_str) != Some("aws_chain")
+            {
+                exn::bail!(IoError::access_denied(
+                    "AWS sources require a trusted aws_chain secret"
+                ));
+            }
+            return SecretSpec::aws_workload(name, &self.kind, &self.options);
+        }
         let mut props = options(&self.options)?;
         props.insert("type".into(), self.kind.clone());
         let secret = SecretSpec::new(name, props)?;

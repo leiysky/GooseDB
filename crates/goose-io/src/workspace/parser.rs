@@ -205,6 +205,7 @@ impl<'a> Parser<'a> {
         let mut values = BTreeMap::new();
         let mut auth = None;
         let mut seen = std::collections::BTreeSet::new();
+        let mut aws = None;
         while !self.eat("}")? {
             let key = self.word(false)?;
             if !seen.insert(key.clone()) {
@@ -232,20 +233,7 @@ impl<'a> Parser<'a> {
                     if mount || key != "auth" || !matches!(kind, "s3" | "r2" | "aws") {
                         exn::bail!(self.error("aws_chain requires secret auth"));
                     }
-                    let c = crate::aws_credentials::resolve_aws_credentials(arg.as_deref())
-                        .map_err(|_| self.error("Could not resolve AWS credentials"))?;
-                    for (k, v) in [
-                        ("key_id", Some(c.access_key_id)),
-                        ("secret", Some(c.secret_access_key)),
-                        ("session_token", c.session_token),
-                        ("region", c.region),
-                    ] {
-                        if let Some(v) = v {
-                            if values.insert(k.into(), Value::String(v)).is_some() {
-                                exn::bail!(self.error("Duplicate credential field"));
-                            }
-                        }
-                    }
+                    aws = Some(arg);
                     continue;
                 }
                 let host = goose_ir::GlobalContext::current();
@@ -286,6 +274,32 @@ impl<'a> Parser<'a> {
                 };
                 if values.insert(key, value).is_some() {
                     exn::bail!(self.error("Duplicate property"));
+                }
+            }
+        }
+        if let Some(profile) = aws {
+            if values.contains_key("sources") {
+                if values.contains_key("provider") || values.contains_key("profile") {
+                    exn::bail!(self.error("Duplicate AWS provider or profile"));
+                }
+                values.insert("auth".into(), Value::String("aws_chain".into()));
+                if let Some(profile) = profile {
+                    values.insert("profile".into(), Value::String(profile));
+                }
+            } else {
+                let c = crate::aws_credentials::resolve_aws_credentials(profile.as_deref())
+                    .map_err(|_| self.error("Could not resolve AWS credentials"))?;
+                for (k, v) in [
+                    ("key_id", Some(c.access_key_id)),
+                    ("secret", Some(c.secret_access_key)),
+                    ("session_token", c.session_token),
+                    ("region", c.region),
+                ] {
+                    if let Some(v) = v {
+                        if values.insert(k.into(), Value::String(v)).is_some() {
+                            exn::bail!(self.error("Duplicate credential field"));
+                        }
+                    }
                 }
             }
         }

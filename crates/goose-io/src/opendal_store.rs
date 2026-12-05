@@ -500,6 +500,9 @@ impl OpenDalObjectStore {
                         None => builder = builder.skip_signature(),
                     },
                 }
+                if self.credentials.aws_workload().is_some() {
+                    builder = builder.skip_signature();
+                }
                 Operator::new(builder).map_err(|e| map_opendal_error(e, "init(s3)", raw_key))?
             }
             ParsedScheme::Gcs { bucket } => {
@@ -621,7 +624,7 @@ impl OpenDalObjectStore {
         if let ParsedScheme::HttpDirect { url } = parsed.scheme {
             return Ok(ResolvedTarget::HttpDirect(url));
         }
-        let (grant, cred_fingerprint, expiry) = match resolved_cred {
+        let (grant, cred_fingerprint, expiry) = match resolved_cred.as_deref() {
             Some((grant, expiry)) => (
                 Some(grant),
                 crate::credentials::grant_fingerprint(grant),
@@ -667,16 +670,28 @@ impl OpenDalObjectStore {
         }
         let probe_allowed = matches!(parsed.scheme, ParsedScheme::Http { .. })
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let workload = self
+            .credentials
+            .aws_workload()
+            .filter(|_| matches!(parsed.scheme, ParsedScheme::S3 { .. }));
         let transport = transport::ScheduledTransport::new(
             op.context().http_transport().clone(),
             self,
             &parsed.base_uri,
             probe_allowed.clone(),
-            expiry,
+            if workload.is_some() { None } else { expiry },
         );
-        let context = op
-            .context()
-            .with_http_transport(HttpTransporter::new(transport));
+        let transport = HttpTransporter::new(transport);
+        let transport = match workload {
+            Some(resolver) => {
+                HttpTransporter::new(crate::aws_credentials::transport::WorkloadTransport {
+                    inner: transport,
+                    resolver: resolver.clone(),
+                })
+            }
+            None => transport,
+        };
+        let context = op.context().with_http_transport(transport);
         ResolvedTarget::OpenDal(op.with_context(context), parsed, probe_allowed)
     }
 
@@ -1398,7 +1413,10 @@ impl ObjectStore for OpenDalObjectStore {
         self.credentials.location_policy().check_read_path(key)?;
         let parsed = parse_location(key)?;
         let credential = self.credentials.lookup_location_now(key)?;
-        Ok(self.namespace_for(parsed.scheme, credential))
+        Ok(self.namespace_for(
+            parsed.scheme,
+            credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)),
+        ))
     }
 
     fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {

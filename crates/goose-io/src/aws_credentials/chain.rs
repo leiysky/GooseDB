@@ -1,0 +1,308 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Ordered AWS providers for an explicitly trusted workload. No ambient fallback
+//! is appended to a caller's source list.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use reqsign_aws_v4::AssumeRoleCredentialProvider;
+use reqsign_aws_v4::AssumeRoleWithWebIdentityCredentialProvider;
+use reqsign_aws_v4::Credential;
+use reqsign_aws_v4::ECSCredentialProvider;
+use reqsign_aws_v4::EnvCredentialProvider;
+use reqsign_aws_v4::IMDSv2CredentialProvider;
+use reqsign_aws_v4::ProfileCredentialProvider;
+use reqsign_aws_v4::RequestSigner;
+use reqsign_aws_v4::SharedConfig;
+use reqsign_aws_v4::StaticCredentialProvider;
+use reqsign_core::Context;
+use reqsign_core::Error;
+use reqsign_core::ProvideCredential;
+use reqsign_core::Signer;
+
+use super::host::context;
+use super::host::Target;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    Env,
+    WebIdentity,
+    Profile,
+    Container,
+    Imds,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Role {
+    pub arn: String,
+    pub external_id: Option<String>,
+    pub session_name: Option<String>,
+    pub duration: Option<u32>,
+}
+
+impl Role {
+    async fn assume(
+        &self,
+        ctx: &Context,
+        base: Credential,
+        region: &str,
+    ) -> reqsign_core::Result<Credential> {
+        let mut source =
+            StaticCredentialProvider::new(&base.access_key_id, &base.secret_access_key);
+        if let Some(token) = base.session_token {
+            source = source.with_session_token(&token);
+        }
+        let signer = Signer::new(ctx.clone(), source, RequestSigner::new("sts", region));
+        let mut role = AssumeRoleCredentialProvider::new(self.arn.clone(), signer)
+            .with_region(region.to_owned())
+            .with_regional_sts_endpoint();
+        if let Some(id) = &self.external_id {
+            role = role.with_external_id(id.clone());
+        }
+        if let Some(name) = &self.session_name {
+            role = role.with_role_session_name(name.clone());
+        }
+        if let Some(duration) = self.duration {
+            role = role.with_duration_seconds(duration);
+        }
+        role.provide_credential(ctx)
+            .await?
+            .ok_or_else(|| Error::credential_invalid("AssumeRole returned no credentials"))
+    }
+}
+
+async fn profile_chain(
+    ctx: &Context,
+    name: Option<&str>,
+    region: &str,
+) -> reqsign_core::Result<Option<Credential>> {
+    let mut name = name
+        .map(str::to_owned)
+        .or_else(|| ctx.env_var("AWS_PROFILE"))
+        .unwrap_or_else(|| "default".into());
+    let mut seen = HashSet::new();
+    let mut roles = Vec::new();
+    loop {
+        if seen.len() == 32 || !seen.insert(name.clone()) {
+            return Err(Error::config_invalid(
+                "AWS source_profile chain is cyclic or too long",
+            ));
+        }
+        let profile = SharedConfig::new().with_profile(&name).load(ctx).await?;
+        if let Some(arn) = profile.get("role_arn") {
+            let source = profile.get("source_profile").ok_or_else(|| {
+                Error::config_invalid("AssumeRole profile requires source_profile")
+            })?;
+            roles.push(Role {
+                arn: arn.into(),
+                external_id: profile.get("external_id").map(str::to_owned),
+                session_name: profile.get("role_session_name").map(str::to_owned),
+                duration: profile
+                    .get("duration_seconds")
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| Error::config_invalid("invalid role duration"))?,
+            });
+            name = source.to_owned();
+            continue;
+        }
+        let Some(mut base) = ProfileCredentialProvider::new()
+            .with_profile(name)
+            .provide_credential(ctx)
+            .await?
+        else {
+            if roles.is_empty() {
+                return Ok(None);
+            }
+            return Err(Error::credential_invalid(
+                "source profile is missing credentials",
+            ));
+        };
+        for role in roles.iter().rev() {
+            base = role.assume(ctx, base, region).await?;
+        }
+        return Ok(Some(base));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Chain {
+    pub sources: Vec<Source>,
+    pub profile: Option<String>,
+    pub region: String,
+    pub role: Option<Role>,
+    pub refresh_before_ms: i64,
+}
+
+impl Chain {
+    async fn resolve(&self, contexts: &Contexts) -> reqsign_core::Result<Credential> {
+        for source in &self.sources {
+            let ctx = match source {
+                Source::Container => &contexts.container,
+                Source::Imds => &contexts.imds,
+                _ => &contexts.sts,
+            };
+            let found = match source {
+                Source::Env => EnvCredentialProvider::new().provide_credential(ctx).await?,
+                Source::Profile => {
+                    profile_chain(ctx, self.profile.as_deref(), &self.region).await?
+                }
+                Source::WebIdentity => {
+                    AssumeRoleWithWebIdentityCredentialProvider::new()
+                        .with_region(self.region.clone())
+                        .with_regional_sts_endpoint()
+                        .provide_credential(ctx)
+                        .await?
+                }
+                Source::Container
+                    if ctx.env_var("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_none()
+                        && ctx
+                            .env_var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+                            .is_none() =>
+                {
+                    None
+                }
+                Source::Container => ECSCredentialProvider::new().provide_credential(ctx).await?,
+                Source::Imds => {
+                    IMDSv2CredentialProvider::new()
+                        .provide_credential(ctx)
+                        .await?
+                }
+            };
+            if let Some(base) = found {
+                return match &self.role {
+                    Some(role) => role.assume(&contexts.sts, base, &self.region).await,
+                    None => Ok(base),
+                };
+            }
+        }
+        Err(Error::credential_invalid(
+            "configured AWS sources returned no credentials",
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Lease {
+    pub value: Credential,
+    pub generation: u64,
+}
+
+#[derive(Default)]
+struct State {
+    active: Option<Lease>,
+    next_refresh: i64,
+    generation: u64,
+}
+
+pub(crate) struct Contexts {
+    sts: Context,
+    container: Context,
+    imds: Context,
+}
+
+impl Contexts {
+    pub fn new(host: &Arc<goose_ir::GlobalContext>) -> reqsign_core::Result<Self> {
+        Ok(Self {
+            sts: context(host, Target::Sts)?,
+            container: context(host, Target::Container)?,
+            imds: context(host, Target::Imds)?,
+        })
+    }
+}
+
+pub(crate) struct Resolver {
+    pub config: Chain,
+    ctx: Contexts,
+    host: Arc<goose_ir::GlobalContext>,
+    state: tokio::sync::Mutex<State>,
+}
+
+impl Resolver {
+    pub fn new(config: Chain, ctx: Contexts, host: Arc<goose_ir::GlobalContext>) -> Self {
+        Self {
+            config,
+            ctx,
+            host,
+            state: Default::default(),
+        }
+    }
+
+    pub async fn get(&self) -> reqsign_core::Result<Lease> {
+        let mut state = self.state.lock().await;
+        if let Some(lease) = &state.active {
+            if self.host.now_unix_millis() < state.next_refresh {
+                return Ok(lease.clone());
+            }
+        }
+        let result = self.config.resolve(&self.ctx).await;
+        let now = self.host.now_unix_millis();
+        match result {
+            Ok(value) if expiry(&value) > now => {
+                state.generation += 1;
+                let hard = expiry(&value);
+                let lead = self
+                    .config
+                    .refresh_before_ms
+                    .min(hard.saturating_sub(now) / 2);
+                state.next_refresh = hard.saturating_sub(lead);
+                let lease = Lease {
+                    value,
+                    generation: state.generation,
+                };
+                state.active = Some(lease.clone());
+                Ok(lease)
+            }
+            _ => {
+                if let Some(old) = state.active.clone().filter(|l| expiry(&l.value) > now) {
+                    state.next_refresh = expiry(&old.value).min(now.saturating_add(1000));
+                    return Ok(old);
+                }
+                Err(Error::credential_invalid("AWS credential refresh failed"))
+            }
+        }
+    }
+
+    pub async fn invalidate(&self, generation: u64) {
+        let mut state = self.state.lock().await;
+        if state.generation == generation {
+            state.active = None;
+            state.next_refresh = 0;
+        }
+    }
+}
+
+pub(crate) fn expiry(c: &Credential) -> i64 {
+    c.expires_in.map_or(i64::MAX, |t| {
+        t.as_second().saturating_mul(1000) + i64::from(t.subsec_nanosecond()) / 1_000_000
+    })
+}
+
+impl Source {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "env" => Some(Self::Env),
+            "profile" => Some(Self::Profile),
+            "web_identity" => Some(Self::WebIdentity),
+            "container" => Some(Self::Container),
+            "imds" => Some(Self::Imds),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

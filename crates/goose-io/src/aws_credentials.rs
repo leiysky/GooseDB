@@ -14,6 +14,10 @@
 
 //! Explicit AWS environment and shared-file credential resolution.
 
+pub(crate) mod chain;
+mod host;
+pub(crate) mod transport;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;

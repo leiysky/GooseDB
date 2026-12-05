@@ -19,8 +19,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::aws_credentials::aws_credentials_from_file;
+use crate::aws_credentials::chain::Chain;
+use crate::aws_credentials::chain::Contexts;
+use crate::aws_credentials::chain::Resolver;
+use crate::aws_credentials::chain::Role;
+use crate::aws_credentials::chain::Source;
 use crate::aws_credentials::resolve_aws_credentials;
 use crate::aws_credentials::resolve_aws_environment;
 use crate::aws_credentials::AwsCredentials;
@@ -124,6 +131,7 @@ pub struct SecretSpec {
     scope: Option<String>,
     options: BTreeMap<String, String>,
     http_policy: HttpUrlPolicy,
+    workload: Option<(Chain, Arc<OnceLock<Arc<Resolver>>>)>,
 }
 
 impl fmt::Debug for SecretSpec {
@@ -229,8 +237,111 @@ impl SecretSpec {
             scope,
             options,
             http_policy: HttpUrlPolicy::default(),
+            workload: None,
         };
         spec.validate_endpoints()?;
+        Ok(spec)
+    }
+
+    pub(crate) fn aws_workload(
+        name: &str,
+        kind: &str,
+        values: &BTreeMap<String, serde_json::Value>,
+    ) -> exn::Result<Self, IoError> {
+        let mut values = values.clone();
+        values.remove("auth");
+        let raw = values
+            .remove("sources")
+            .ok_or_else(|| IoError::invalid_sql("Missing AWS sources"))?;
+        let mut sources = Vec::new();
+        for item in raw
+            .as_array()
+            .ok_or_else(|| IoError::invalid_sql("AWS sources must be a list"))?
+        {
+            let source = item
+                .as_str()
+                .and_then(Source::parse)
+                .ok_or_else(|| IoError::invalid_sql("Unknown AWS credential source"))?;
+            if sources.contains(&source) {
+                exn::bail!(IoError::invalid_sql("Repeated AWS credential source"));
+            }
+            sources.push(source);
+        }
+        if sources.is_empty() {
+            exn::bail!(IoError::invalid_sql("AWS sources list is empty"));
+        }
+        let mut opts = BTreeMap::new();
+        for (key, value) in values {
+            if !matches!(
+                key.as_str(),
+                "scope"
+                    | "region"
+                    | "profile"
+                    | "url_style"
+                    | "role_arn"
+                    | "external_id"
+                    | "role_session_name"
+                    | "refresh_before"
+                    | "duration"
+            ) {
+                exn::bail!(IoError::invalid_sql(
+                    "Unsupported property on an AWS workload secret"
+                ));
+            }
+            opts.insert(
+                key,
+                value
+                    .as_str()
+                    .ok_or_else(|| IoError::invalid_sql("AWS property requires a string"))?
+                    .to_owned(),
+            );
+        }
+        let seconds = |s: &str| -> exn::Result<u32, IoError> {
+            let (n, scale) = if let Some(n) = s.strip_suffix('h') {
+                (n, 3600)
+            } else if let Some(n) = s.strip_suffix('m') {
+                (n, 60)
+            } else if let Some(n) = s.strip_suffix('s') {
+                (n, 1)
+            } else {
+                exn::bail!(IoError::invalid_sql("Expected AWS duration in h, m, or s"));
+            };
+            n.parse::<u32>()
+                .ok()
+                .and_then(|v| v.checked_mul(scale))
+                .filter(|v| *v > 0)
+                .ok_or_else(|| IoError::invalid_sql("Invalid AWS duration").into())
+        };
+        let before = opts
+            .remove("refresh_before")
+            .map(|s| seconds(&s))
+            .transpose()?
+            .unwrap_or(300);
+        let role = if let Some(arn) = opts.remove("role_arn") {
+            Some(Role {
+                arn,
+                external_id: opts.remove("external_id"),
+                session_name: opts.remove("role_session_name"),
+                duration: opts.remove("duration").map(|v| seconds(&v)).transpose()?,
+            })
+        } else {
+            None
+        };
+        let chain = Chain {
+            sources,
+            profile: opts.remove("profile"),
+            region: opts
+                .get("region")
+                .cloned()
+                .or_else(crate::aws_credentials::resolve_aws_region)
+                .unwrap_or_else(|| "us-east-1".into()),
+            role,
+            refresh_before_ms: i64::from(before) * 1000,
+        };
+        opts.insert("type".into(), kind.into());
+        opts.insert("provider".into(), "credential_chain".into());
+        let mut spec = Self::new(name, opts)?;
+        spec.workload = Some((chain, Arc::new(OnceLock::new())));
         Ok(spec)
     }
 
@@ -403,6 +514,7 @@ impl SecretSpec {
                 "Secret type does not match object storage"
             ));
         }
+        let mut resolver = None;
         let mut props = HashMap::new();
         let mut put = |key: &str, value: Option<String>| {
             if let Some(value) = value {
@@ -412,7 +524,17 @@ impl SecretSpec {
         match self.kind {
             SecretType::S3 | SecretType::Aws | SecretType::R2 => {
                 let region = self.option("region").map(str::to_owned);
-                if let Some(credentials) = self.optional_aws_identity()? {
+                if let Some((chain, cell)) = &self.workload {
+                    if cell.get().is_none() {
+                        let host = goose_ir::GlobalContext::current();
+                        let contexts = Contexts::new(&host).map_err(|_| {
+                            IoError::auth_required("Cannot initialize AWS workload")
+                        })?;
+                        let _ = cell.set(Arc::new(Resolver::new(chain.clone(), contexts, host)));
+                    }
+                    resolver = cell.get().cloned();
+                    put("s3.region", Some(chain.region.clone()));
+                } else if let Some(credentials) = self.optional_aws_identity()? {
                     put("s3.access-key-id", Some(credentials.access_key_id));
                     put("s3.secret-access-key", Some(credentials.secret_access_key));
                     put("s3.session-token", credentials.session_token);
@@ -422,7 +544,11 @@ impl SecretSpec {
                 }
                 put(
                     "s3.endpoint",
-                    self.option_or_env("endpoint", "AWS_ENDPOINT_URL"),
+                    if resolver.is_some() {
+                        None
+                    } else {
+                        self.option_or_env("endpoint", "AWS_ENDPOINT_URL")
+                    },
                 );
                 put(
                     "s3.path-style-access",
@@ -486,8 +612,12 @@ impl SecretSpec {
                 })?;
             &root[..root.len() - path.len() + authority.len()]
         };
-        Ok(StorageCredentials::from_properties(prefix, props)?
-            .with_endpoint_policy(self.http_policy))
+        let credentials = StorageCredentials::from_properties(prefix, props)?
+            .with_endpoint_policy(self.http_policy);
+        match resolver {
+            Some(provider) => credentials.with_aws_workload(provider),
+            None => Ok(credentials),
+        }
     }
 }
 
