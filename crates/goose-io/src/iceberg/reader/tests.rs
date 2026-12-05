@@ -515,17 +515,54 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
     let direct = crate::ParquetTableSource::open("t", vec![file]).unwrap();
     let snapshot = IcebergTableSource::open("t", &dir, None).unwrap();
     let predicate = [col("id").eq(lit(ScalarValue::Int64(2)))];
+    let residual = [goose_ir::binary(
+        goose_ir::binary(col("id"), goose_ir::BinaryOp::Add, col("unused")),
+        goose_ir::BinaryOp::Gt,
+        lit(ScalarValue::Int64(5)),
+    )];
     for source in [&direct as &dyn TableSource, &snapshot] {
         for (projection, filters, bytes) in [
             (None, &[][..], chunks(&[0, 1, 2])),
             (Some(&[1][..]), &[][..], chunks(&[1])),
             (Some(&[1][..]), predicate.as_slice(), chunks(&[0, 1])),
             (Some(&[0, 1, 0][..]), predicate.as_slice(), chunks(&[0, 1])),
+            (Some(&[1][..]), residual.as_slice(), chunks(&[1])),
+            (
+                Some(&[0, 1, 2][..]),
+                residual.as_slice(),
+                chunks(&[0, 1, 2]),
+            ),
             (Some(&[][..]), &[][..], 0),
         ] {
             let (_, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
             assert_eq!(stats.bytes_scanned, bytes, "{projection:?} {filters:?}");
         }
+    }
+    let remote = IcebergTableSource::open_with_store(
+        "t",
+        snapshot.metadata_location.as_deref().unwrap(),
+        None,
+        Arc::new(crate::LocalFileStore::default()),
+        Default::default(),
+    )
+    .unwrap();
+    // An upper operator evaluates this residual. Its inputs enter the scan through
+    // the projection. The ticket covers all live row groups in this scan.
+    for projection in [&[1][..], &[0, 1, 2][..]] {
+        let (morsels, stats) = remote
+            .plan_morsels(Some(projection), &residual, 1024)
+            .unwrap();
+        let ticket = morsels[0]
+            .downcast_custom::<crate::ParquetMorsel>()
+            .unwrap()
+            .object_store
+            .as_ref()
+            .unwrap()
+            .prefetch_ticket
+            .as_ref()
+            .unwrap();
+        assert_eq!(stats.bytes_scanned, chunks(projection));
+        assert_eq!(ticket.planned_bytes(), stats.bytes_scanned);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
