@@ -34,6 +34,59 @@ use std::io::IsTerminal;
 use crate::cli::Command;
 use crate::cli::ConfigCommand;
 
+#[cfg(unix)]
+fn raise_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit points to writable storage of the required type.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        eprintln!(
+            "Warning: cannot read file descriptor limit: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let previous = limit.rlim_cur;
+    let target = limit.rlim_max;
+    #[cfg(target_os = "macos")]
+    let target = {
+        let mut maximum: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&maximum);
+        // SAFETY: the read-only sysctl writes one integer to the supplied buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut maximum).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || maximum <= 0 {
+            eprintln!("Warning: could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}");
+            return;
+        }
+        target.min(maximum as libc::rlim_t)
+    };
+    if previous < target {
+        limit.rlim_cur = target;
+        // SAFETY: limit contains the existing hard limit and the desired soft limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            eprintln!(
+                "Warning: cannot raise file descriptor limit from {previous} to {target}: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+    }
+    eprintln!(
+        "File descriptor limit: soft={}, hard={} (inherited soft={previous})",
+        limit.rlim_cur, limit.rlim_max
+    );
+}
+
 fn main() {
     let cli = match cli::parse_cli_from(std::env::args_os()) {
         Ok(c) => c,
@@ -48,6 +101,10 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Serve(_) | Command::Worker(_)) {
+        raise_file_limit();
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
