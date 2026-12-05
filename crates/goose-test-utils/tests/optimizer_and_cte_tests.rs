@@ -756,7 +756,7 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
     .unwrap();
     ctx.register_memory("nums", schema, vec![batch]);
 
-    // 1. Exact Int64 vs Float64 / Decimal coercion in BETWEEN, IN, and CASE (SELECT & WHERE).
+    // 1. Exact comparisons and literal coercions at the Float64 integer boundary.
     assert_eq!(
         collect_formatted(
             &ctx,
@@ -778,7 +778,7 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
     );
     assert!(collect_formatted(
         &ctx,
-        "SELECT f FROM nums WHERE f IN (9007199254740993, 9007199254740995)"
+        "SELECT f FROM nums WHERE f IN (9007199254740994, 9007199254740996)"
     )
     .is_empty());
     assert_eq!(
@@ -791,10 +791,25 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
     assert_eq!(
         collect_formatted(
             &ctx,
-            "SELECT CASE f WHEN 9007199254740993 THEN 'eq' ELSE 'ne' END FROM nums"
+            "SELECT CASE f WHEN 9007199254740994 THEN 'eq' ELSE 'ne' END FROM nums"
         ),
         vec![vec!["ne".to_string()]]
     );
+
+    // 2^53 + 1 cannot be represented in a Float64 column's type.
+    for sql in [
+        "SELECT f FROM nums WHERE f IN (9007199254740993, 9007199254740995)",
+        "SELECT CASE f WHEN 9007199254740993 THEN 'eq' ELSE 'ne' END FROM nums",
+    ] {
+        let error = ctx.query_logical_plan(sql).expect_err("inexact literal");
+        let diagnostic = error.sql_error.as_ref().expect("SQL diagnostic");
+        assert_eq!(
+            diagnostic.diagnostic,
+            Some(goose_ir::TypeDiagnostic::NoCommonType)
+        );
+        let span = diagnostic.span.expect("inexact integer literal");
+        assert_eq!(&sql[span.start..span.end], "9007199254740993");
+    }
 
     // 2. Missing type validation & commutative INT + DATE & fallible NULLIF.
     for bad in [
