@@ -147,3 +147,47 @@ query III nosort
 SELECT COUNT(*), MIN(id), MAX(id) FROM read_parquet('{root}/empty_result.parquet')
 ----
 0 NULL NULL
+
+# Numeric, temporal and floating predicates retain their meaning across row groups.
+statement ok
+COPY (
+ SELECT k,d,x FROM (VALUES
+  (3, DATE '2015-12-31', CAST('-0' AS DOUBLE)),
+  (7, DATE '2016-01-01', 0e0),
+  (13, DATE '2016-12-31', CAST('NaN' AS DOUBLE)),
+  (31, DATE '2017-01-01', CAST('NaN' AS DOUBLE)),
+  (83, CAST(NULL AS DATE), CAST(NULL AS DOUBLE)),
+  (89, CAST(NULL AS DATE), CAST(NULL AS DOUBLE))) q(k,d,x) ORDER BY k
+) TO '{root}/boundary_ranges.parquet' (row_group_rows=2)
+
+query II nosort
+SELECT COUNT(*),SUM(k) FROM read_parquet('{root}/boundary_ranges.parquet') WHERE x>1e300
+----
+2 44
+
+query III nosort
+SELECT COUNT(*),COUNT(x),SUM(k) FROM read_parquet('{root}/boundary_ranges.parquet') WHERE x=0e0
+----
+2 2 10
+
+query II nosort
+SELECT COUNT(*),SUM(k) FROM read_parquet('{root}/boundary_ranges.parquet') WHERE x IS NULL
+----
+2 172
+
+query I nosort
+SELECT k FROM read_parquet('{root}/boundary_ranges.parquet')
+WHERE EXTRACT(YEAR FROM d) IS DISTINCT FROM 2016 ORDER BY k
+----
+3
+31
+83
+89
+
+query I nosort
+SELECT k FROM read_parquet('{root}/boundary_ranges.parquet')
+WHERE CAST(CAST(k AS VARCHAR) AS BIGINT)>30 ORDER BY k
+----
+31
+83
+89

@@ -121,7 +121,7 @@ SELECT SUM(v) FILTER (WHERE id=1) OVER () FROM win LIMIT 1
 statement error InvalidSql GROUPS window frames
 SELECT COUNT(*) OVER (ORDER BY k GROUPS CURRENT ROW) FROM win
 
-statement error
+statement error InvalidSql Offsets in RANGE
 SELECT SUM(v) OVER (ORDER BY k RANGE 1 PRECEDING) FROM win
 
 statement error
@@ -326,3 +326,148 @@ SELECT 1 AS duplicate, 2 AS duplicate ORDER BY duplicate
 
 statement error Overflow
 SELECT SUM(n) OVER () FROM (VALUES (9223372036854775807), (1)) AS numbers(n)
+
+# Huge offsets and partition endpoints keep empty frames empty.
+query IIIII nosort
+WITH q(p,k,v) AS (VALUES (2,1,7),(2,4,11),(3,2,19),(3,NULL,31))
+SELECT v, COUNT(*) OVER (w ROWS BETWEEN 9223372036854775807 FOLLOWING AND 9223372036854775807 FOLLOWING),
+       SUM(v) OVER (w ROWS 9223372036854775807 PRECEDING),
+       SUM(v) OVER (w ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING),
+       SUM(v) OVER (w ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)
+FROM q WINDOW w AS (PARTITION BY p ORDER BY k NULLS LAST) ORDER BY v
+----
+7 0 7 18 11
+11 0 18 11 NULL
+19 0 19 50 31
+31 0 50 31 NULL
+
+# NULL peers form a single group even when their measure differs.
+query IIII nosort
+WITH q(k,v) AS (VALUES (NULL,3),(NULL,8),(2,19),(5,23),(5,29))
+SELECT v, SUM(v) OVER (ORDER BY k DESC NULLS LAST),
+       SUM(v) OVER (ORDER BY k DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+       SUM(v) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM q ORDER BY v
+----
+3 82 11 11
+8 82 11 11
+19 71 30 19
+23 52 82 52
+29 52 82 52
+
+# A missing target uses the default; a target containing NULL keeps its value.
+query IIII nosort
+WITH q(k,v) AS (VALUES (3,12),(5,NULL),(7,34))
+SELECT k, LAG(v,1,81) OVER (ORDER BY k), LEAD(v,9223372036854775807,87) OVER (ORDER BY k),
+       LAG(v,9223372036854775807,89) OVER (ORDER BY k) FROM q ORDER BY k
+----
+3 81 87 89
+5 12 87 89
+7 NULL 87 89
+
+# Composite peers span an empty UNION branch.
+query IIII nosort
+WITH q(a,b,id) AS (VALUES (4,NULL,11),(4,9,13),(4,NULL,17),(8,9,21)),
+src AS (SELECT * FROM q WHERE id<0 UNION ALL SELECT * FROM q)
+SELECT id,RANK() OVER (ORDER BY a,b NULLS FIRST),DENSE_RANK() OVER (ORDER BY a,b NULLS FIRST),
+       RANK() OVER () FROM src ORDER BY id
+----
+11 1 1 1
+13 3 2 1
+17 1 1 1
+21 4 3 1
+
+# Filtering an aggregate leaves the physical frame boundaries intact.
+query III nosort
+WITH q(k,keep) AS (VALUES (3,true),(5,NULL),(8,false),(13,true),(21,false))
+SELECT k,COUNT(*) FILTER (WHERE keep) OVER w,SUM(k) FILTER (WHERE keep) OVER w
+FROM q WINDOW w AS (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY k
+----
+3 1 3
+5 1 3
+8 0 NULL
+13 1 13
+21 1 13
+
+# A partition predicate and a limit both apply after evaluating the global window.
+query IIIII nosort
+WITH q(p,k) AS (VALUES (2,7),(3,11),(2,19),(2,29)), w AS (
+ SELECT p,k,SUM(k) OVER (PARTITION BY p) AS part,SUM(k) OVER () AS total,
+        LEAD(k) OVER (ORDER BY k) AS following FROM q)
+SELECT p,k,part,total,following FROM w WHERE p=2 ORDER BY k LIMIT 2
+----
+2 7 55 66 11
+2 19 55 66 29
+
+query III nosort
+WITH q(x) AS (VALUES (43),(47))
+SELECT COUNT(*),SUM(COUNT(x)) OVER (),RANK() OVER (ORDER BY COUNT(*)) FROM q WHERE x<0
+----
+0 0 1
+
+query II nosort
+WITH q(g,a,b) AS (VALUES (3,2,5),(3,4,7),(5,11,7),(7,2,3))
+SELECT g,RANK() OVER (ORDER BY SUM(a)+SUM(b) DESC) FROM q GROUP BY g ORDER BY g
+----
+3 1
+5 1
+7 3
+
+query III nosort
+WITH q AS (SELECT i,LEAD(i) OVER w AS successor,
+ SUM(i) OVER (w ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING) AS frame_sum,
+ RANK() OVER (ORDER BY i%4) AS r FROM range(4100) t(i) WINDOW w AS (PARTITION BY i%5 ORDER BY i))
+SELECT COUNT(*) FILTER (WHERE frame_sum IS DISTINCT FROM successor),
+       COUNT(*) FILTER (WHERE successor IS NULL),MAX(r) FROM q
+----
+0 5 3076
+
+query I nosort
+WITH q AS (SELECT i,COUNT(*) FILTER (WHERE i%7=1) OVER w AS filtered,
+ SUM(CASE WHEN i%7=1 THEN 1 ELSE 0 END) OVER w AS counted FROM range(2101) t(i)
+ WINDOW w AS (ORDER BY i ROWS BETWEEN 7 PRECEDING AND 3 FOLLOWING))
+SELECT COUNT(*) FROM q WHERE filtered<>counted
+----
+0
+
+query II nosort
+SELECT k,LEAD(k,1,72 DIV (k-3)) OVER (ORDER BY k) FROM (VALUES (3),(7),(11)) q(k) ORDER BY k
+----
+3 7
+7 11
+11 9
+
+query II nosort
+SELECT k,COUNT(*) OVER (ORDER BY k DESC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS n
+FROM (VALUES (23),(5),(9),(13)) q(k) QUALIFY n<=2 ORDER BY k
+----
+5 1
+9 2
+
+query I nosort
+WITH q(k,v) AS (VALUES (1,5),(1,7),(NULL,9),(NULL,13)),
+w AS (SELECT k,LAST_VALUE(v) OVER (ORDER BY k NULLS LAST) lv FROM q)
+SELECT MAX(n) FROM (SELECT k,COUNT(DISTINCT lv) n FROM w GROUP BY k) t
+----
+1
+
+statement error InvalidSql
+SELECT SUM(k) OVER (ORDER BY k ROWS BETWEEN NULL PRECEDING AND CURRENT ROW) FROM (VALUES (8)) t(k)
+
+statement error InvalidSql
+SELECT SUM(k) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND -3 FOLLOWING) FROM (VALUES (8)) t(k)
+
+query II nosort
+WITH t(a,b,c) AS (VALUES (3,4,11),(2,5,13),(5,6,17))
+SELECT a+b,FIRST_VALUE(MAX(c)) OVER (ORDER BY a+b) FROM t GROUP BY a+b ORDER BY a+b
+----
+7 13
+11 13
+
+query IT nosort
+WITH q(k) AS (VALUES (11),(13),(17))
+SELECT k,TYPEOF(LAG(k,1,CAST(7.5 AS DECIMAL(3,1))) OVER (ORDER BY k)) FROM q ORDER BY k
+----
+11 Decimal(20,1)
+13 Decimal(20,1)
+17 Decimal(20,1)

@@ -38,12 +38,14 @@ use goose_vector::Vector;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::column::writer::ColumnWriter;
+use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::properties::WriterVersion;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
+use parquet::file::statistics::Statistics;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
@@ -546,6 +548,78 @@ fn parquet_float_predicates_keep_nan_above_numeric_bounds() {
                 }
             }
             assert_eq!(count, 1, "dictionary={dictionary}, op={op}");
+        }
+    }
+}
+
+#[test]
+fn nan_footer_bounds_preserve_finite_and_nan_rows() {
+    for (min, max) in [(f64::NAN, 23.0), (-11.0, f64::NAN)] {
+        let fixture = Fixture::new("nan-bound.parquet");
+        let mut file = writer(
+            &fixture.0,
+            "message r { REQUIRED DOUBLE x; }",
+            WriterProperties::builder()
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .build(),
+        );
+        let mut group = file.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let ColumnWriter::DoubleColumnWriter(w) = column.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&[-11.0, -0.0, 0.0, 23.0, f64::NAN], None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        let mut metadata = file.close().unwrap().into_builder();
+        let mut group = metadata.take_row_groups().pop().unwrap().into_builder();
+        let column = group
+            .take_columns()
+            .pop()
+            .unwrap()
+            .into_builder()
+            .set_statistics(Statistics::double(
+                Some(min),
+                Some(max),
+                None,
+                Some(0),
+                false,
+            ))
+            .build()
+            .unwrap();
+        let group = group.set_column_metadata(vec![column]).build().unwrap();
+        let metadata = metadata.set_row_groups(vec![group]).build();
+        // Keep the generated data pages and replace their footer with the explicit bounds.
+        let mut bytes = fs::read(&fixture.0).unwrap();
+        let end = bytes.len() - 8;
+        let footer_len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+        bytes.truncate(end - footer_len);
+        ParquetMetaDataWriter::new(&mut bytes, &metadata)
+            .finish()
+            .unwrap();
+        fs::write(&fixture.0, bytes).unwrap();
+
+        let source = ParquetTableSource::open("readings", vec![fixture.0.clone()]).unwrap();
+        for (op, value, expected) in [
+            (BinaryOp::Gt, 24.0, 1),
+            (BinaryOp::Eq, f64::NAN, 1),
+            (BinaryOp::Lt, 0.0, 1),
+            (BinaryOp::Eq, 0.0, 2),
+        ] {
+            let filter = Expr::BinaryExpr {
+                left: Box::new(col("x")),
+                op,
+                right: Box::new(lit(ScalarValue::Float64(value))),
+                data_type: DataType::Boolean,
+            };
+            let (morsels, _) = source.plan_morsels(None, &[filter], 2).unwrap();
+            let count: usize = morsels
+                .iter()
+                .flat_map(|m| source.read_morsel(m, 2).unwrap())
+                .map(|batch| batch.active_rows())
+                .sum();
+            assert_eq!(count, expected, "min={min}, max={max}, op={op:?}");
         }
     }
 }

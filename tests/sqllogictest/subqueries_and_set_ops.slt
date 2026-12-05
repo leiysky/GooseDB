@@ -528,3 +528,56 @@ SELECT route.id,
        (SELECT MIN(item.id) FROM item WHERE item.pair=
          (SELECT code.pair FROM code WHERE code.id=route.code_id))
 FROM route ORDER BY route.id
+
+query III nosort
+WITH q(x) AS (VALUES (4),(4),(NULL)), u AS (
+ SELECT x FROM q UNION SELECT x FROM q WHERE false UNION SELECT CAST(NULL AS BIGINT))
+SELECT COUNT(*),COUNT(x),SUM(x) FROM u
+----
+2 1 4
+
+query III nosort
+WITH a(k) AS (VALUES (7),(7),(7),(11),(NULL),(NULL)), b(k) AS (VALUES (7),(NULL),(19)),
+d AS (SELECT k FROM a EXCEPT ALL SELECT k FROM b)
+SELECT COUNT(*),COUNT(k),SUM(k) FROM d
+----
+4 3 25
+
+query I nosort
+WITH a(k) AS (VALUES (5),(NULL)), b(k) AS (VALUES (29),(NULL))
+SELECT k FROM a INTERSECT SELECT k FROM b
+----
+NULL
+
+query I nosort
+SELECT 31 UNION ALL SELECT 37 INTERSECT SELECT 43
+----
+31
+
+query I nosort
+(SELECT 31 UNION ALL SELECT 37) INTERSECT SELECT 43
+----
+
+query I nosort
+SELECT COUNT(*) FROM (SELECT CAST('NaN' AS DOUBLE) EXCEPT SELECT CAST('nan' AS DOUBLE)) q
+----
+0
+
+query II nosort
+WITH t(x) AS (VALUES (17),(17),(19)), q AS (
+ (SELECT x FROM t ORDER BY x DESC LIMIT 1) UNION ALL (SELECT x FROM t ORDER BY x LIMIT 1)
+ ORDER BY x LIMIT 1)
+SELECT COUNT(*),SUM(x) FROM q
+----
+1 17
+
+query I nosort
+WITH a(x) AS (VALUES (CAST('-0' AS DOUBLE)),(8e0)), b(x) AS (VALUES (0e0),(16e0))
+SELECT COUNT(*) FROM (SELECT x FROM a INTERSECT SELECT x FROM b) t WHERE CAST(x AS VARCHAR) LIKE '-%'
+----
+1
+
+query I nosort
+SELECT COUNT(*) FROM (SELECT CAST(NULL AS INT) AS k EXCEPT ALL SELECT CAST(NULL AS INT) WHERE FALSE) q
+----
+1
