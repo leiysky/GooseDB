@@ -90,10 +90,7 @@ async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Res
                 if (configured.is_none() || matches!(mode, ProfileLookup::Legacy { .. }))
                     && e.source()
                         .and_then(|e| e.downcast_ref::<std::io::Error>())
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                ()
-            }
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
             Err(e) => return Err(e),
         }
     }
