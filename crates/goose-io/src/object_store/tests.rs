@@ -560,4 +560,19 @@ fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
         error.message
     );
     assert!(!error.message.contains("does not match the recorded length"));
+
+    // A deadline that expired surfaces as Timeout from the read path; a recorded
+    // length must not rewrite it either.
+    let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
+        error: IoError::new(goose_ir::ErrorCode::Expired, "deadline expired"),
+    });
+    let error = load_parquet_metadata_from_store_with_len(&store, "deadline.parquet", Some(4096))
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Expired,
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("does not match the recorded length"));
 }
