@@ -29,7 +29,6 @@ type GrantEntry = (ScopedGrant, Option<i64>);
 pub struct StorageCredentials(
     Vec<(ScopedGrant, Option<i64>)>,
     crate::LocationPolicy,
-    AmbientCredentials,
     Option<Workload>,
 );
 
@@ -41,26 +40,6 @@ impl PartialEq for Workload {
     }
 }
 impl Eq for Workload {}
-
-/// Whether a *local* session may fall back to credentials already present in the
-/// environment (`AWS_ACCESS_KEY_ID` and friends, or `AWS_PROFILE`).
-///
-/// This is deliberately not part of any wire format: [`StorageCredentials::from_wire_entries`]
-/// never sets it, so a worker or a remote workspace cannot obtain it from a coordinator, and
-/// the only way to turn it on is `StorageCredentials::with_ambient_credentials`, which is
-/// crate-private and called only by the local session entry point.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct AmbientCredentials(bool);
-
-impl AmbientCredentials {
-    pub(crate) fn enabled() -> Self {
-        Self(true)
-    }
-
-    pub fn is_enabled(self) -> bool {
-        self.0
-    }
-}
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -271,29 +250,27 @@ pub fn local_session_credentials(
     local_session_credentials_from(StorageCredentials::default(), posture)
 }
 
-/// Re-derives the ambient flag on credentials a session already holds, so the rest
-/// of them (location and endpoint policies) survive a workspace change.
+/// Remove host resolution capability when switching to an untrusted workspace.
 pub fn local_session_credentials_from(
     mut credentials: StorageCredentials,
     posture: crate::workspace::WorkspacePosture,
 ) -> StorageCredentials {
-    credentials.2 = AmbientCredentials::default();
     if posture == crate::workspace::WorkspacePosture::RemoteUntrusted {
-        credentials.3 = None;
+        credentials.2 = None;
     }
     credentials
 }
 
 impl StorageCredentials {
     pub(crate) fn aws_workload(&self) -> Option<&Arc<Resolver>> {
-        self.3.as_ref().map(|w| &w.0)
+        self.2.as_ref().map(|w| &w.0)
     }
 
     pub(crate) fn with_aws_workload(
         mut self,
         provider: Arc<Resolver>,
     ) -> exn::Result<Self, IoError> {
-        self.3 = Some(Workload(provider));
+        self.2 = Some(Workload(provider));
         let entry = self
             .0
             .first()
@@ -307,7 +284,7 @@ impl StorageCredentials {
         &self,
         entry: &'a (ScopedGrant, Option<i64>),
     ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
-        let Some(provider) = &self.3 else {
+        let Some(provider) = &self.2 else {
             return Ok(Cow::Borrowed(entry));
         };
         let lease = crate::object_store::block_on_io(provider.0.get())
@@ -350,12 +327,7 @@ impl StorageCredentials {
             parsed.push((grant, exp));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(
-            parsed,
-            Default::default(),
-            AmbientCredentials::default(),
-            None,
-        ))
+        Ok(Self(parsed, Default::default(), None))
     }
 
     pub fn from_properties(
@@ -371,7 +343,7 @@ impl StorageCredentials {
         root: &str,
         expiry_ms: i64,
     ) -> exn::Result<Self, IoError> {
-        self.3 = None;
+        self.2 = None;
         let root = canonicalize_location_for_prefix(root)
             .ok_or_else(|| IoError::auth_required("Invalid delegated table location"))?;
         let within = |location: &str, prefix: &str| {
@@ -475,32 +447,12 @@ impl StorageCredentials {
             ));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(
-            parsed,
-            Default::default(),
-            AmbientCredentials::default(),
-            None,
-        ))
+        Ok(Self(parsed, Default::default(), None))
     }
 
     pub fn with_location_policy(mut self, policy: crate::LocationPolicy) -> Self {
         self.1 = policy;
         self
-    }
-
-    /// Lets this session fall back to credentials already in the environment.
-    ///
-    /// Crate-private on purpose: `local_session_credentials_from` is the only caller outside
-    /// tests, and `from_wire_entries` / `from_properties` never set it, so nothing that arrives
-    /// over the wire can enable it.
-    pub(crate) fn with_ambient_credentials(mut self) -> Self {
-        self.2 = AmbientCredentials::enabled();
-        self
-    }
-
-    /// Whether the session may read credentials from the environment.
-    pub fn allows_ambient_credentials(&self) -> bool {
-        self.2.is_enabled()
     }
 
     /// Applies endpoint confinement to these grants, including on workers.
@@ -634,38 +586,11 @@ mod ambient_tests {
     }
 
     #[test]
-    fn ambient_credentials_are_off_by_default() {
-        assert!(!StorageCredentials::default().allows_ambient_credentials());
-        assert!(
-            !local_session_credentials(WorkspacePosture::TrustedHost).allows_ambient_credentials()
-        );
-    }
-
-    #[test]
-    fn an_untrusted_posture_never_enables_them() {
-        assert!(
-            !local_session_credentials(WorkspacePosture::RemoteUntrusted)
-                .allows_ambient_credentials()
-        );
-    }
-
-    #[test]
-    fn the_wire_format_cannot_carry_them() {
-        let credentials = StorageCredentials::default().with_ambient_credentials();
-        let restored =
-            StorageCredentials::from_wire_entries(credentials.to_wire_entries()).unwrap();
-        assert!(
-            !restored.allows_ambient_credentials(),
-            "a worker built from wire credentials must not read the environment"
-        );
-    }
-
-    #[test]
     fn re_deriving_the_flag_keeps_the_rest_of_the_credentials() {
         let policy = crate::LocationPolicy::confined(Vec::new());
         let credentials = StorageCredentials::default().with_location_policy(policy.clone());
         let derived = local_session_credentials_from(credentials, WorkspacePosture::TrustedHost);
         assert_eq!(derived.location_policy().http, policy.http);
-        assert!(!derived.allows_ambient_credentials());
+        assert!(derived.aws_workload().is_none());
     }
 }

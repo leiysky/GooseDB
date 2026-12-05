@@ -248,6 +248,11 @@ impl SecretSpec {
         kind: &str,
         values: &BTreeMap<String, serde_json::Value>,
     ) -> exn::Result<Self, IoError> {
+        if !matches!(kind, "s3" | "aws") {
+            exn::bail!(IoError::invalid_sql(
+                "AWS workload sources require an AWS S3 secret"
+            ));
+        }
         let mut values = values.clone();
         values.remove("auth");
         let raw = values

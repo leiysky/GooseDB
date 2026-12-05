@@ -22,10 +22,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use goose_ir::GlobalContext;
 use reqsign_core::Context;
+use reqsign_core::Env;
 use reqsign_core::Error;
 use reqsign_core::FileRead;
 use reqsign_core::HttpSend;
-use reqsign_core::StaticEnv;
 
 const LIMIT: usize = 1024 * 1024;
 
@@ -172,19 +172,43 @@ const PROFILE_KEYS: &[&str] = &[
     "AWS_DEFAULT_REGION",
 ];
 
-fn env_for(host: &GlobalContext, keys: &[&str], profile: bool) -> StaticEnv {
-    StaticEnv {
-        home_dir: if profile { host.home_dir() } else { None },
-        envs: keys
+struct HostEnv {
+    host: Arc<GlobalContext>,
+    keys: Vec<&'static str>,
+    profile: bool,
+}
+
+impl fmt::Debug for HostEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostEnv")
+    }
+}
+
+impl Env for HostEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        self.keys
+            .contains(&key)
+            .then(|| self.host.non_empty_env(key))
+            .flatten()
+    }
+    fn vars(&self) -> std::collections::HashMap<String, String> {
+        self.keys
             .iter()
-            .filter_map(|key| host.non_empty_env(key).map(|v| (key.to_string(), v)))
-            .collect(),
+            .filter_map(|key| self.var(key).map(|v| (key.to_string(), v)))
+            .collect()
+    }
+    fn home_dir(&self) -> Option<std::path::PathBuf> {
+        self.profile.then(|| self.host.home_dir()).flatten()
     }
 }
 
 pub(super) fn profile_context(host: &Arc<GlobalContext>) -> Context {
     Context::new()
-        .with_env(env_for(host, PROFILE_KEYS, true))
+        .with_env(HostEnv {
+            host: host.clone(),
+            keys: PROFILE_KEYS.to_vec(),
+            profile: true,
+        })
         .with_file_read(HostFiles(host.clone()))
 }
 
@@ -233,11 +257,11 @@ pub(super) fn context(
         ]),
         _ => return Ok(Context::new()),
     }
-    let env = env_for(
-        host,
-        &keys,
-        matches!(target, Target::Sts) && sources.contains(&Source::Profile),
-    );
+    let env = HostEnv {
+        host: host.clone(),
+        keys,
+        profile: matches!(target, Target::Sts) && sources.contains(&Source::Profile),
+    };
     let builder = reqwest::Client::builder();
     let builder = if matches!(target, Target::Sts) {
         crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback.configure_client(builder)

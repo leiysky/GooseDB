@@ -546,6 +546,14 @@ mod tests {
         let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
         assert!(copy.validate(RemoteUntrusted).is_err());
         assert_eq!(copy.fingerprint(), spec.fingerprint());
+        for endpoint in [
+            "https://example.invalid",
+            "http://169.254.169.254",
+            "https://sts.eu-west-1.amazonaws.com",
+        ] {
+            let configured = dsl.replace(" }", &format!(" sts_endpoint = \"{endpoint}\" }}"));
+            assert!(WorkspaceSpec::parse(&configured, File, TrustedHost).is_err());
+        }
         for sources in ["[]", r#"["url"]"#, r#"["env","env"]"#] {
             assert!(
                 WorkspaceSpec::parse(&dsl.replace(r#"["imds"]"#, sources), File, TrustedHost)
