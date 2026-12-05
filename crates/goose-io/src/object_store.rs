@@ -1030,14 +1030,28 @@ pub(crate) async fn read_parquet_footer(
         // system. When the object does not match it, say so: a plain "invalid
         // footer magic" or "out of bounds" would send the reader looking at the
         // file instead of at the stale metadata.
-        Err(error) => Err(match listed_len {
-            Some(len) if error.code != goose_ir::ErrorCode::TableNotFound => {
+        // A length taken from a manifest or a listing is another system's hint.
+        // When the object does not match it, point at the hint instead of at the
+        // file — but only for outcomes that are about the bytes: a cancelled or
+        // timed-out read must keep its code so callers still retry, and a short
+        // or out-of-bounds read (a recorded length that is too large) is a
+        // transport failure whose code matters to the retry policy.
+        Err(error) => Err(match (listed_len, error.code) {
+            (Some(len), goose_ir::ErrorCode::DataCorruption) => {
                 exn::Exn::new(IoError::data_corruption(format!(
                     "Parquet footer of {} does not match the recorded length {len} bytes (from the \
                      Iceberg manifest or listing): {}",
                     crate::redact_uri(key),
                     error.message
                 )))
+            }
+            (Some(len), goose_ir::ErrorCode::Transport) => {
+                exn::Exn::new(IoError::transport(format!(
+                "reading {} with the recorded length {len} bytes (from the Iceberg manifest or \
+                 listing) failed: {}",
+                crate::redact_uri(key),
+                error.message
+            )))
             }
             _ => error,
         }),

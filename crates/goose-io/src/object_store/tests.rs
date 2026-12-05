@@ -482,29 +482,82 @@ fn a_recorded_length_that_disagrees_with_the_object_is_reported() {
         actual > 512,
         "the fixture must be large enough to shorten: {actual}"
     );
-    for recorded in [actual + 512, actual - 100] {
-        let error =
-            load_parquet_metadata_from_store_with_len(&store, "stale.parquet", Some(recorded))
-                .unwrap_err();
-        assert_eq!(
-            error.code,
-            goose_ir::ErrorCode::DataCorruption,
-            "recorded {recorded}"
-        );
-        assert!(
-            error.message.contains("does not match the recorded length"),
-            "recorded {recorded}: {}",
-            error.message
-        );
-        assert!(
-            error.message.contains(&recorded.to_string()),
-            "the message names the recorded length: {}",
-            error.message
-        );
-        assert!(
-            error.message.contains("stale.parquet"),
-            "the message names the object: {}",
-            error.message
-        );
+
+    // Too small: the footer window starts past the real end of the file, so the
+    // magic check fails. That is a corruption report about the bytes.
+    let error =
+        load_parquet_metadata_from_store_with_len(&store, "stale.parquet", Some(actual - 100))
+            .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::DataCorruption,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("does not match the recorded length"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("stale.parquet"), "{}", error.message);
+
+    // Too large: the range read runs past the object. Keeping Transport keeps
+    // the retry policy intact; the message still points at the recorded length.
+    let error =
+        load_parquet_metadata_from_store_with_len(&store, "stale.parquet", Some(actual + 512))
+            .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Transport,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("recorded length"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains(&(actual + 512).to_string()),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("stale.parquet"), "{}", error.message);
+}
+
+/// Fails every range read with the error it was built from.
+struct FailingStore {
+    error: IoError,
+}
+
+impl ObjectStore for FailingStore {
+    fn file_len<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async { Ok(4096) })
     }
+
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _start: u64,
+        _len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        let error = self.error.clone();
+        Box::pin(async move { Err(exn::Exn::new(error)) })
+    }
+}
+
+#[test]
+fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
+    let store: Arc<dyn ObjectStore> = Arc::new(FailingStore {
+        error: IoError::new(goose_ir::ErrorCode::Cancelled, "query cancelled"),
+    });
+    let error = load_parquet_metadata_from_store_with_len(&store, "cancelled.parquet", Some(4096))
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        goose_ir::ErrorCode::Cancelled,
+        "a cancelled read must stay cancellable: {}",
+        error.message
+    );
+    assert!(!error.message.contains("does not match the recorded length"));
 }
