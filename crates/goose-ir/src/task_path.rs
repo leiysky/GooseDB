@@ -31,13 +31,44 @@ enum State {
     Waiting(Wait),
 }
 
+/// First-to-last completion spread of one parallel scope. Driver IDs are local to that scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverSkew {
+    pub span_ns: u64,
+    pub last_driver: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    /// Execution CPU, input wait, credit wait and spill wait on the sampled path.
+    pub phases: [u64; 4],
+    /// Exclusive time after driver zero completes, summed over observed scopes.
+    pub driver_tail_ns: u64,
+    /// Widest complete scope on the sampled path.
+    pub skew: Option<DriverSkew>,
+}
+
+impl Sample {
+    fn merge(&mut self, other: Self) {
+        for (total, ns) in self.phases.iter_mut().zip(other.phases) {
+            *total += ns;
+        }
+        self.driver_tail_ns += other.driver_tail_ns;
+        if let Some(skew) = other.skew {
+            if self.skew.is_none_or(|old| old.span_ns < skew.span_ns) {
+                self.skew = Some(skew);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Clock {
     state: State,
     now_ns: fn() -> u64,
     since: u64,
     cpu: Option<u64>,
-    times: [u64; 4],
+    sample: Sample,
 }
 thread_local! {static CLOCK: Cell<Option<Clock>> = const { Cell::new(None) };}
 
@@ -60,7 +91,7 @@ impl Clock {
             State::Waiting(Wait::Credit) => (2, elapsed),
             State::Waiting(Wait::Spill) => (3, elapsed),
         };
-        self.times[idx] += amount;
+        self.sample.phases[idx] += amount;
         self.since = now;
         self.cpu = cpu;
         self.state = next;
@@ -76,15 +107,15 @@ impl Attempt {
                 now_ns,
                 since: now_ns(),
                 cpu: clock_cpu(),
-                times: [0; 4],
+                sample: Sample::default(),
             })),
             PhantomData,
         )
     }
-    pub fn finish(self) -> [u64; 4] {
+    pub fn finish(self) -> Sample {
         let mut clock = CLOCK.get().expect("active attempt clock");
         clock.tick(State::Running);
-        clock.times
+        clock.sample
     }
 }
 impl Drop for Attempt {
@@ -118,25 +149,72 @@ impl Drop for Interval {
 
 /// A synchronous fork/join detaches its outer clock. Only driver zero follows
 /// the recorded path, even when its quanta migrate between pool threads.
+#[derive(Default)]
+struct ScopeMeasurement {
+    sample: Sample,
+    completed: usize,
+    first: Option<u64>,
+    zero: Option<u64>,
+    last: Option<(u64, usize)>,
+}
+
+impl ScopeMeasurement {
+    fn complete(&mut self, driver: usize, now: u64) {
+        self.completed += 1;
+        self.first = Some(self.first.map_or(now, |first| first.min(now)));
+        if driver == 0 {
+            self.zero = Some(now);
+        }
+        if self
+            .last
+            .is_none_or(|(last, prior)| now > last || (now == last && driver < prior))
+        {
+            self.last = Some((now, driver));
+        }
+    }
+
+    fn sample(&self, drivers: usize) -> Sample {
+        let mut result = self.sample;
+        if drivers > 1 && self.completed == drivers {
+            if let (Some(first), Some(zero), Some((last, driver))) =
+                (self.first, self.zero, self.last)
+            {
+                result.merge(Sample {
+                    driver_tail_ns: last - zero,
+                    skew: Some(DriverSkew {
+                        span_ns: last - first,
+                        last_driver: driver as u64,
+                    }),
+                    ..Default::default()
+                });
+            }
+        }
+        result
+    }
+}
+
 pub struct Fork {
     outer: Option<Clock>,
-    measured: std::sync::Mutex<[u64; 4]>,
+    drivers: usize,
+    measured: std::sync::Mutex<ScopeMeasurement>,
     // The outer clock must be restored on the thread that detached it.
     same_thread: PhantomData<*mut ()>,
 }
 
 pub struct Branch<'a> {
     now: Option<fn() -> u64>,
-    measured: &'a std::sync::Mutex<[u64; 4]>,
+    drivers: usize,
+    measured: &'a std::sync::Mutex<ScopeMeasurement>,
 }
 impl Fork {
-    pub fn detach() -> Self {
+    pub fn detach(drivers: usize) -> Self {
         let outer = CLOCK.take().map(|mut c| {
             c.tick(c.state);
             c
         });
         Self {
             outer,
+            drivers,
             measured: Default::default(),
             same_thread: PhantomData,
         }
@@ -144,6 +222,7 @@ impl Fork {
     pub fn branch(&self) -> Branch<'_> {
         Branch {
             now: self.outer.map(|c| c.now_ns),
+            drivers: self.drivers,
             measured: &self.measured,
         }
     }
@@ -160,19 +239,28 @@ impl Branch<'_> {
         let result = work();
         let durations = scope.finish();
         let mut total = self.measured.lock().unwrap_or_else(|p| p.into_inner());
-        for (sum, ns) in total.iter_mut().zip(durations) {
-            *sum += ns;
-        }
+        total.sample.merge(durations);
         result
+    }
+
+    /// A yield or park leaves the logical driver live and does not count as completion.
+    pub fn completed(&self, driver: usize) {
+        if self.drivers > 1 {
+            if let Some(now) = self.now {
+                let timestamp = now();
+                self.measured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .complete(driver, timestamp);
+            }
+        }
     }
 }
 impl Drop for Fork {
     fn drop(&mut self) {
         if let Some(mut c) = self.outer {
             let sums = self.measured.get_mut().unwrap_or_else(|p| p.into_inner());
-            for (total, measured) in c.times.iter_mut().zip(*sums) {
-                *total += measured;
-            }
+            c.sample.merge(sums.sample(self.drivers));
             c.since = (c.now_ns)();
             c.cpu = clock_cpu();
             CLOCK.set(Some(c));
@@ -186,6 +274,40 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    #[test]
+    fn completion_spread_and_exclusive_tail_have_different_boundaries() {
+        let mut scope = ScopeMeasurement::default();
+        scope.complete(2, 20);
+        scope.complete(0, 30);
+        assert_eq!(scope.sample(3), Sample::default());
+        scope.complete(1, 50);
+        let sample = scope.sample(3);
+        assert_eq!(sample.driver_tail_ns, 20);
+        assert_eq!(
+            sample.skew,
+            Some(DriverSkew {
+                span_ns: 30,
+                last_driver: 1
+            })
+        );
+
+        let mut outer = ScopeMeasurement {
+            sample,
+            ..Default::default()
+        };
+        outer.complete(0, 90);
+        outer.complete(1, 40);
+        let nested = outer.sample(2);
+        assert_eq!(nested.driver_tail_ns, 20);
+        assert_eq!(
+            nested.skew,
+            Some(DriverSkew {
+                span_ns: 50,
+                last_driver: 0
+            })
+        );
+    }
+
     #[test]
     fn nested_waits_and_parallel_quanta_count_only_one_path() {
         static NOW: AtomicU64 = AtomicU64::new(0);
@@ -202,7 +324,7 @@ mod tests {
             let spill = wait(Wait::Spill);
             step(4);
             drop(spill);
-            let fork = Fork::detach();
+            let fork = Fork::detach(2);
             let branch = fork.branch();
             std::thread::scope(|scope| {
                 scope
@@ -228,7 +350,7 @@ mod tests {
         step(6);
         drop(input);
         let times = attempt.finish();
-        assert_eq!(times[1..], [16, 9, 4]);
+        assert_eq!(times.phases[1..], [16, 9, 4]);
         assert!(CLOCK.get().is_none());
     }
 }

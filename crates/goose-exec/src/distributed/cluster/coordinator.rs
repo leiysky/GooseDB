@@ -574,6 +574,7 @@ pub(super) fn send_tracked_stage(
             input_rows: rows,
             success,
             replay,
+            skew: path.and_then(|p| p.skew),
             parts: crate::metrics::tails::partition(end_ns - start_ns, path),
         },
         env.stages.task_details,

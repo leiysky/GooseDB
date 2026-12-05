@@ -144,7 +144,15 @@ pub(super) fn render(
                 stage.elapsed.n,stage.elapsed.quantile(50).unwrap_or(0) as f64 / 1e6,
                 stage.elapsed.quantile(90).unwrap_or(0) as f64 / 1e6,stage.elapsed.max as f64 / 1e6,stage.evidence()).unwrap();
             if let Some(slow) = stage.slowest.first() {
-                writeln!(out,"    slowest shard {} on {}, input rows {:?}, execution/input/credit/spill/unobserved ns {:?}",slow.shard,slow.worker,slow.input_rows,slow.parts).unwrap();
+                writeln!(out,"    slowest shard {} on {}, input rows {:?}, execution/input/credit/spill/unobserved/driver-tail ns {:?}",slow.shard,slow.worker,slow.input_rows,slow.parts).unwrap();
+                if let Some(skew) = slow.skew {
+                    writeln!(
+                        out,
+                        "    Largest driver completion spread {} ns, last driver {}",
+                        skew.span_ns, skew.last_driver
+                    )
+                    .unwrap();
+                }
             }
             if stage.unobserved_fraction().is_some_and(|f| f > 0.1) {
                 out.push_str("    Unobserved includes dispatch, ready-queue time and waits outside the sampled driver path.\n");

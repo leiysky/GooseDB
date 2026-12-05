@@ -479,7 +479,7 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     StageResult {
-        task_path: Option<[u64; 4]>,
+        task_path: Option<goose_ir::task_path::Sample>,
         progress: [u64; 5],
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -553,7 +553,7 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
-        task_path: Option<[u64; 4]>,
+        task_path: Option<goose_ir::task_path::Sample>,
         progress: [u64; 5],
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -725,6 +725,32 @@ fn read_incoming_exchanges(
             assigned_buckets,
             skew_slices,
         })
+    })
+}
+
+fn write_task_path(w: &mut BufWriter, sample: goose_ir::task_path::Sample) {
+    for ns in sample.phases {
+        w.u64(ns);
+    }
+    w.u64(sample.driver_tail_ns);
+    w.write_opt(sample.skew, |w, skew| {
+        w.u64(skew.span_ns);
+        w.u64(skew.last_driver);
+    });
+}
+
+fn read_task_path(
+    r: &mut BufReader<'_>,
+) -> exn::Result<goose_ir::task_path::Sample, DistributedError> {
+    Ok(goose_ir::task_path::Sample {
+        phases: [r.u64()?, r.u64()?, r.u64()?, r.u64()?],
+        driver_tail_ns: r.u64()?,
+        skew: r.read_opt(|r| {
+            Ok(goose_ir::task_path::DriverSkew {
+                span_ns: r.u64()?,
+                last_driver: r.u64()?,
+            })
+        })?,
     })
 }
 
@@ -1037,8 +1063,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3T1 includes optional exclusive task-path durations in both stage replies.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3T1");
+/// X3T2 includes parallel driver completion spread in both stage replies.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3T2");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1424,11 +1450,7 @@ impl WireMessage {
                 for value in progress {
                     w.u64(*value);
                 }
-                w.write_opt(task_path.as_ref(), |w, parts| {
-                    for &duration in parts {
-                        w.u64(duration);
-                    }
-                });
+                w.write_opt(*task_path, write_task_path);
             }
             WireMessage::ReadStaticProgress { job_id } => {
                 w.u8(Self::READ_STATIC_PROGRESS_TAG);
@@ -1580,11 +1602,7 @@ impl WireMessage {
                 for value in progress {
                     w.u64(*value);
                 }
-                w.write_opt(task_path.as_ref(), |w, parts| {
-                    for &duration in parts {
-                        w.u64(duration);
-                    }
-                });
+                w.write_opt(*task_path, write_task_path);
             }
             WireMessage::RunCompactionTask { job_id, task_json } => {
                 w.u8(Self::RUN_COMPACTION_TASK_TAG);
@@ -1800,7 +1818,7 @@ impl WireMessage {
                 peak_memory_bytes: r.u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
                 progress: read_stage_snapshot(&mut r)?,
-                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
+                task_path: r.read_opt(read_task_path)?,
             }),
             Self::READ_STATIC_PROGRESS_TAG => {
                 Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
@@ -1982,7 +2000,7 @@ impl WireMessage {
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
                 progress: read_stage_snapshot(&mut r)?,
-                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
+                task_path: r.read_opt(read_task_path)?,
             }),
             Self::RUN_COMPACTION_TASK_TAG => Ok(WireMessage::RunCompactionTask {
                 job_id: r.u64()?,

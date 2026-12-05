@@ -632,7 +632,7 @@ impl MorselThreadPool {
         if num_drivers == 0 {
             return;
         }
-        let path = goose_ir::task_path::Fork::detach();
+        let path = goose_ir::task_path::Fork::detach(num_drivers);
         let branch = path.branch();
         let tenant = goose_ir::TenantTag::current();
         let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
@@ -737,7 +737,7 @@ impl MorselThreadPool {
             .map(|_| Mutex::new(initial.take()))
             .collect();
         let run = |driver: usize, budget: &QuantumBudget<'_>| {
-            branch.run(driver, || {
+            let result = branch.run(driver, || {
                 let saved = slots[driver].lock().take();
                 let state = saved.unwrap_or_else(|| init(driver));
                 match step(driver, state, budget) {
@@ -755,7 +755,11 @@ impl MorselThreadPool {
                     }
                     QuantumStep::Done => QuantumStep::Done,
                 }
-            })
+            });
+            if matches!(result, QuantumStep::Done) {
+                branch.completed(driver);
+            }
+            result
         };
         let dyn_ref: &(dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) = &run;
         // Safety: completion is signalled only after the last borrowed invocation exits.

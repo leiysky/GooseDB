@@ -93,15 +93,17 @@ impl Distribution {
 }
 
 /// An absent or inconsistent worker sample leaves the entire dispatch unobserved.
-pub(crate) fn partition(wall: u64, path: Option<[u64; 4]>) -> [u64; 5] {
-    let [cpu, input, credit, spill] = path.unwrap_or_default();
-    match [cpu, input, credit, spill]
+pub(crate) fn partition(wall: u64, path: Option<goose_ir::task_path::Sample>) -> [u64; 6] {
+    let path = path.unwrap_or_default();
+    let [cpu, input, credit, spill] = path.phases;
+    let tail = path.driver_tail_ns;
+    match [cpu, input, credit, spill, tail]
         .into_iter()
         .try_fold(0u64, u64::checked_add)
         .and_then(|sum| wall.checked_sub(sum))
     {
-        Some(rest) => [cpu, input, credit, spill, rest],
-        None => [0, 0, 0, 0, wall],
+        Some(rest) => [cpu, input, credit, spill, rest, tail],
+        None => [0, 0, 0, 0, wall, 0],
     }
 }
 
@@ -115,7 +117,8 @@ pub struct Attempt {
     pub end_ns: u64,
     pub input_rows: Option<u64>,
     pub success: bool,
-    pub parts: [u64; 5],
+    pub parts: [u64; 6],
+    pub skew: Option<goose_ir::task_path::DriverSkew>,
 }
 impl Attempt {
     pub fn wall(&self) -> u64 {
@@ -128,7 +131,7 @@ pub struct TaskStage {
     pub exchange: Option<u64>,
     pub elapsed: Distribution,
     pub inputs: Distribution,
-    pub parts: [Distribution; 5],
+    pub parts: [Distribution; 6],
     pub slowest: Vec<Attempt>,
     pub detail: Vec<Attempt>,
     pub failures: u64,
@@ -168,6 +171,9 @@ impl TaskStage {
         }
         if u128::from(slow.parts[4]) * 10 > u128::from(slow.wall()) {
             return "Insufficient serial-path coverage to assign a cause";
+        }
+        if u128::from(slow.parts[5]) * 2 > u128::from(slow.wall()) {
+            return "Waiting for the last driver dominates the slowest fragment";
         }
         let labels = [
             "Execution CPU dominates the slowest fragment",
@@ -286,6 +292,7 @@ mod tests {
                     replay: i > 0,
                     input_rows: success.then_some(i),
                     parts: partition(i, None),
+                    skew: None,
                 },
                 true,
             );
@@ -301,8 +308,27 @@ mod tests {
             vec![99, 98, 97, 96, 95]
         );
         assert!(stage.long_tail());
-        assert_eq!(partition(10, Some([2, 1, 3, 0])), [2, 1, 3, 0, 4]);
-        assert_eq!(partition(10, Some([u64::MAX, 1, 0, 0])), [0, 0, 0, 0, 10]);
+        assert_eq!(
+            partition(
+                10,
+                Some(goose_ir::task_path::Sample {
+                    phases: [2, 1, 3, 0],
+                    driver_tail_ns: 3,
+                    skew: None
+                })
+            ),
+            [2, 1, 3, 0, 1, 3]
+        );
+        assert_eq!(
+            partition(
+                10,
+                Some(goose_ir::task_path::Sample {
+                    phases: [u64::MAX, 1, 0, 0],
+                    ..Default::default()
+                })
+            ),
+            [0, 0, 0, 0, 10, 0]
+        );
         let buckets = BucketSummary::new(&[0, 0, 0, 9, 0, 0, 0, 0], &[0, 0, 0, 90, 0, 0, 0, 0]);
         assert_eq!(buckets.rows.max_mean(), Some(8.0));
         assert_eq!(buckets.bytes.quantile(50), Some(0));

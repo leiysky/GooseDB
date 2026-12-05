@@ -125,7 +125,7 @@ pub(crate) fn run<T: Send>(
     count: usize,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
 ) -> exn::Result<Vec<T>, ExecError> {
-    let path = goose_ir::task_path::Fork::detach();
+    let path = goose_ir::task_path::Fork::detach(count);
     let branch = path.branch();
     let pool = MorselThreadPool::global();
     let host = goose_ir::GlobalContext::current();
@@ -174,6 +174,9 @@ pub(crate) fn run<T: Send>(
                     let result = with_driver(&continuation.pool.state, &tenant, || {
                         branch.run(driver, || work(driver))
                     });
+                    if result.is_ok() {
+                        branch.completed(driver);
+                    }
                     CURRENT.set(None);
                     continuation.report(Event::Done);
                     result

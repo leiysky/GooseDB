@@ -168,7 +168,7 @@ export interface ShuffleEdge {
 export interface TaskDistribution { n: number; p50: number | null; p90: number | null; max: number; approximate: boolean }
 export interface TaskAttempt {
   shard: number; worker: string; attempt: string | null; start_ns: number; end_ns: number;
-  wall_ns: number; input_rows: number | null; phase_ns: number[]; replay: boolean; success: boolean;
+  wall_ns: number; input_rows: number | null; phase_ns: number[]; driver_skew_ns?: number | null; slowest_driver?: number | null; replay: boolean; success: boolean;
 }
 export interface TaskStage {
   stage: string; truncated: boolean; wall_ns?: TaskDistribution; max_p50?: number | null;

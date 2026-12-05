@@ -56,7 +56,8 @@ fn distribution(d: &Distribution) -> Value {
 
 fn attempt(a: &Attempt) -> Value {
     json!({"attempt":a.id.map(|id|id.to_string()),"shard":a.shard,"worker":a.worker,"replay":a.replay,
-        "start_ns":a.start_ns,"end_ns":a.end_ns,"wall_ns":a.wall(),"input_rows":a.input_rows,"success":a.success,"phase_ns":a.parts})
+        "start_ns":a.start_ns,"end_ns":a.end_ns,"wall_ns":a.wall(),"input_rows":a.input_rows,"success":a.success,"phase_ns":a.parts,
+        "driver_skew_ns":a.skew.map(|s|s.span_ns), "slowest_driver":a.skew.map(|s|s.last_driver)})
 }
 
 fn stage_row(id: u64, stage: &TaskStage, tails: &TaskTails) -> Value {
@@ -180,7 +181,8 @@ mod tests {
                 worker: "w".repeat(128),
                 start_ns: 10,
                 end_ns: 16,
-                parts: [2, 1, 1, 1, 1],
+                parts: [2, 1, 1, 1, 1, 0],
+                skew: None,
                 success: true,
                 input_rows: Some(u64::MAX),
                 replay: false,
