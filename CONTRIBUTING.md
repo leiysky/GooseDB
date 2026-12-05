@@ -175,7 +175,7 @@ Exercise the public entry point for observable behavior. Put a private invariant
 
 ### Seeded SQL correctness tests
 
-The workspace tests run 12 reproducible cases with one and four drivers. Each case generates nullable integer relations, a nested predicate and a join, checks the typed results against the row interpreter, and verifies that the true, false and unknown partitions together preserve every original row. Grouped counts and sums exercise duplicate and null handling after the join.
+The workspace tests run 12 reproducible cases with one and four drivers. Each case generates nullable integer relations, a nested predicate and a join, checks the typed results against the row interpreter, and verifies that the true, false and unknown partitions together preserve every original row. Each seed includes matching keys, duplicate rows, and an unmatched left key. The test checks that at least one predicate keeps a group of two or more rows while filtering out other joined rows. For left joins it also checks the NULL-padded row. It compares every attempted predicate, including ones that filter out all rows. After eight random predicates it uses a predicate with known passing and failing rows. Run with `-- --nocapture` to see coverage counts for each driver configuration.
 
 Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 cargo test -p goose-test-utils --test seeded_sql`. To replay a failure, use the reported seed and set `GOOSE_SQL_TEST_CASES=1`. The failure includes SQL with the input rows inline.
 
