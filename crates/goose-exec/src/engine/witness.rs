@@ -221,14 +221,27 @@ fn repeated_probes_favor_exact(
 
 /// Price candidate replay and index growth against the currently free pool. The index
 /// retains one key and two extrema per slot and temporarily owns both tables on growth.
-pub(super) fn estimated_build_bytes(spec: &Spec) -> usize {
-    let index = WitnessGroups::slots_for(spec.candidate_rows)
+pub(super) fn admitted(spec: &Spec, ctx: &ExecutionContext<'_>) -> bool {
+    if ctx.spill_runtime.is_some() {
+        return true;
+    }
+    let Some(pool) = &ctx.memory_pool else {
+        return true;
+    };
+    if pool.limit_bytes() == usize::MAX {
+        return true;
+    }
+    let Some(rows) = spec.candidate_rows else {
+        return false;
+    };
+    let index = WitnessGroups::slots_for(rows)
         .unwrap_or(usize::MAX)
         .saturating_mul(size_of::<(i64, Extrema)>());
-    spec.candidate_rows
+    let bytes = rows
         .saturating_mul(spec.candidate_width)
         .saturating_add(index)
-        .saturating_add(index / 2)
+        .saturating_add(index / 2);
+    bytes <= pool.available_bytes() / 2
 }
 
 impl CandidateIndex {
@@ -611,6 +624,30 @@ mod tests {
     }
 
     #[test]
+    fn finite_pool_without_scratch_requires_a_candidate_estimate() {
+        let config = ExecutionConfig::default();
+        let catalog = HashMap::new();
+        let ctx =
+            ExecutionContext::local(&config, &catalog).with_memory_pool(MemoryPool::new(8192));
+        let mut spec = Spec {
+            left_key: 0,
+            right_key: 0,
+            left_value: 1,
+            right_value: 1,
+            comparison: BinaryOp::NotEq,
+            witness_rows: 4096,
+            candidate_rows: None,
+            candidate_width: 16,
+            can_filter_scan: false,
+        };
+        assert!(!admitted(&spec, &ctx));
+        spec.candidate_rows = Some(0);
+        assert!(admitted(&spec, &ctx));
+        spec.candidate_rows = Some(usize::MAX);
+        assert!(!admitted(&spec, &ctx));
+    }
+
+    #[test]
     fn optional_membership_refuses_low_headroom_and_unselective_domains() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
         let table = MemoryTableSource::new("t", schema.clone(), Vec::new());
@@ -629,7 +666,7 @@ mod tests {
                 right_value: 0,
                 comparison: BinaryOp::NotEq,
                 witness_rows: 4096,
-                candidate_rows: 1,
+                candidate_rows: Some(1),
                 candidate_width: 16,
                 can_filter_scan: true,
             },

@@ -1655,13 +1655,7 @@ fn decompose_for_sink<'plan>(
             {
                 use crate::planner::LeftBuild;
                 let admitted = match build {
-                    LeftBuild::Witness(spec) => {
-                        ctx.spill_runtime.is_some()
-                            || ctx.memory_pool.as_ref().is_none_or(|p| {
-                                super::witness::estimated_build_bytes(spec)
-                                    <= p.available_bytes() / 2
-                            })
-                    }
+                    LeftBuild::Witness(spec) => super::witness::admitted(spec, ctx),
                     LeftBuild::Membership { replay_bytes, .. } => {
                         ctx.spill_runtime.is_none()
                             || ctx

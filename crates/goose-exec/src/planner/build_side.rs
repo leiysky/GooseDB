@@ -89,7 +89,7 @@ pub struct WitnessSpec {
     pub(crate) right_value: usize,
     pub(crate) comparison: BinaryOp,
     pub(crate) witness_rows: u64,
-    pub(crate) candidate_rows: usize,
+    pub(crate) candidate_rows: Option<usize>,
     pub(crate) candidate_width: usize,
     pub(crate) can_filter_scan: bool,
 }
@@ -260,7 +260,7 @@ impl WitnessSpec {
             right_value,
             comparison,
             witness_rows,
-            candidate_rows: preserved.unwrap_or_default().ceil() as usize,
+            candidate_rows: preserved.map(|rows| rows.ceil() as usize),
             candidate_width: l.nominal_row_bytes(),
             can_filter_scan: can_filter_scan
                 && spec.limit.is_none()
@@ -402,7 +402,7 @@ mod tests {
                     right_value: 1,
                     comparison: op,
                     witness_rows: 0,
-                    candidate_rows: 0,
+                    candidate_rows: None,
                     candidate_width: 0,
                     can_filter_scan: true,
                 };
