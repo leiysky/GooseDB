@@ -185,6 +185,8 @@ change, run the affected test with `INSTA_UPDATE=always`, review the resulting
 
 ## Documentation and release notes
 
+Follow the [documentation style guide](docs/contributing/doc-style.md) when writing guides, architecture pages, and changelog entries.
+
 Describe observable results, errors, and resource ownership at the API boundary. Link to files with repository-relative paths. Keep setup and operating instructions current in [the guides](docs/). Put historical changes in [CHANGELOG.md](CHANGELOG.md).
 
 Maintain the Unreleased section against the last published version. Group related changes by their effect on callers. A performance entry names the workload and data scale; a breaking change describes what the caller must update. Fold fixes made during development into the final description of that feature. Internal tooling changes belong in the PR description.
