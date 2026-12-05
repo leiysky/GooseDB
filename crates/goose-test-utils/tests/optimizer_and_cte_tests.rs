@@ -1864,6 +1864,14 @@ fn semi_and_anti_preserve_candidate_multiplicity_with_unequal_witnesses() {
         let ctx = ctx.with_spill_dir(dir.path());
         let profile = ctx.fixture_query(probe).unwrap().explain_analyze().unwrap();
         assert!(profile.contains("candidate extrema"), "{profile}");
+        // Both predicates see the same candidate row, even when duplicates survive.
+        // The anti join rejects a candidate only if that key has a smaller witness.
+        let both = "SELECT c.id FROM candidates c
+            WHERE EXISTS (SELECT 1 FROM witnesses a WHERE a.k=c.k AND a.x<>c.x)
+            AND NOT EXISTS (SELECT 1 FROM witnesses b WHERE b.k=c.k AND b.x<c.x)
+            ORDER BY c.id";
+        let expected = [4, 4, 9].map(|id| vec![id.to_string()]);
+        assert_eq!(collect_formatted(&ctx, both), expected);
         // This disjunction can match NULL witnesses, so an extrema summary cannot represent it.
         let general = "SELECT c.id FROM candidates c WHERE EXISTS (SELECT 1 FROM witnesses w WHERE c.k=w.k AND (c.x<>w.x OR w.x IS NULL)) ORDER BY c.id";
         let expected = [1, 1, 3, 4, 4, 8, 9, 10].map(|id| vec![id.to_string()]);
