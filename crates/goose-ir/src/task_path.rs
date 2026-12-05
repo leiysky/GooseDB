@@ -147,8 +147,6 @@ impl Drop for Interval {
     }
 }
 
-/// A synchronous fork/join detaches its outer clock. Only driver zero follows
-/// the recorded path, even when its quanta migrate between pool threads.
 #[derive(Default)]
 struct ScopeMeasurement {
     sample: Sample,
@@ -193,6 +191,8 @@ impl ScopeMeasurement {
     }
 }
 
+/// A synchronous fork/join detaches its outer clock. Only driver zero follows
+/// the recorded path, even when its quanta migrate between pool threads.
 pub struct Fork {
     outer: Option<Clock>,
     drivers: usize,
@@ -332,7 +332,8 @@ mod tests {
                         branch.run(0, || {
                             let _credit = wait(Wait::Credit);
                             step(9);
-                        })
+                        });
+                        branch.completed(0);
                     })
                     .join()
                     .unwrap();
@@ -341,7 +342,8 @@ mod tests {
                         branch.run(1, || {
                             let _credit = wait(Wait::Credit);
                             step(80);
-                        })
+                        });
+                        branch.completed(1);
                     })
                     .join()
                     .unwrap();
@@ -350,6 +352,8 @@ mod tests {
         step(6);
         drop(input);
         let times = attempt.finish();
+        assert_eq!(times.driver_tail_ns, 80);
+        assert_eq!(times.skew.unwrap().last_driver, 1);
         assert_eq!(times.phases[1..], [16, 9, 4]);
         assert!(CLOCK.get().is_none());
     }
