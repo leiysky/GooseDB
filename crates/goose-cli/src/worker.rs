@@ -132,15 +132,37 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         return Err(CliError::auth_required("Non-loopback worker RPC requires a cluster credential or explicit GOOSE_INSECURE_NO_AUTH=true").into());
     }
     let worker_spill = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
-    let mut worker = WorkerNode::start_with_storage_and_token(
+    let observer = if goose_io::execution_log::enabled() {
+        Some(crate::execution_log::observe(wid.clone()))
+    } else {
+        None
+    };
+    let mut worker = WorkerNode::start_with_optional_observer(
         &bind.to_string(),
         exec_cfg,
         goose_io::io_storage_provider_with_spill_dir(worker_spill),
         coord_token
             .as_deref()
             .map(goose_exec::distributed::transport::RpcAuthToken::new),
+        observer,
     )
     .map_err(CliError::from_distributed)?;
+    crate::execution_log::startup(
+        "worker",
+        Some(&wid),
+        worker.cpu_cores(),
+        || {
+            let (pool, shuffle, stage) = worker.memory_limits();
+            let finite = |n| (n != usize::MAX).then_some(n);
+            crate::execution_log::StartupMemory {
+                limit: resolved.memory_limit_bytes,
+                stage: finite(stage),
+                shuffle: finite(shuffle),
+                worker_pool: finite(pool),
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+    );
     refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
     let bound = worker
         .addr()
@@ -208,13 +230,22 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                 let hb_url = format!("{}/api/v1/internal/worker/heartbeat", coord_url.trim_end_matches('/'));
                 let needs_reattach = match worker_post(&hb_url, &heartbeat, coord_token.as_deref()).await {
                     Ok(response) if response.status == 200 => false,
-                    Ok(response) if matches!(response.status, 404 | 409 | 503) => true,
+                    Ok(response) if matches!(response.status, 404 | 409 | 503) => {
+                        goose_io::execution_log::event("heartbeat_failed", || json!({
+                            "worker_id":wid,"http_status":response.status,"recovery":"register_again"
+                        }));
+                        true
+                    },
                     Ok(response) => {
-                        eprintln!("Worker '{wid}' heartbeat returned HTTP {}", response.status);
+                        goose_io::execution_log::event("heartbeat_failed", || json!({
+                            "worker_id":wid,"http_status":response.status,"recovery":"next_heartbeat"
+                        }));
                         false
                     }
-                    Err(e) => {
-                        eprintln!("Worker '{wid}' heartbeat failed ({e}); rediscovering leader...");
+                    Err(error) => {
+                        goose_io::execution_log::warning("heartbeat_failed", || json!({
+                            "worker_id":wid,"reason":"transport","errno":goose_io::execution_log::os_errno(&error.message),"file_category":"socket","recovery":"rediscover_leader"
+                        }));
                         true
                     }
                 };
@@ -226,9 +257,9 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                     match register_worker_session(&new_reg_url, &reg_payload, coord_token.as_deref()).await {
                         Ok(new_generation) => {
                             generation = new_generation;
-                            eprintln!("Worker '{wid}' re-attached to {coord_url} (gen={generation})");
+                            goose_io::execution_log::event("worker_reattached", || json!({"worker_id":wid,"generation":generation}));
                         }
-                        Err(e) => eprintln!("Worker '{wid}' could not re-register at {coord_url}: {e}"),
+                        Err(_) => continue,
                     }
                 }
             }
@@ -330,7 +361,19 @@ async fn register_worker_session(
     payload: &serde_json::Value,
     token: Option<&str>,
 ) -> exn::Result<u64, CliError> {
-    let response = worker_post(url, payload, token).await?;
+    let response = worker_post(url, payload, token).await.inspect_err(|e| {
+        goose_io::execution_log::warning("registration_failed", || json!({
+            "worker_id":payload["worker_id"],"reason":e.code.as_str(),"errno":goose_io::execution_log::os_errno(&e.message),"file_category":"socket"
+        }));
+    })?;
+    if response.status != 200 {
+        goose_io::execution_log::warning("registration_failed", || {
+            json!({
+                "worker_id":payload["worker_id"],"http_status":response.status,
+                "errno":goose_io::execution_log::os_errno(&String::from_utf8_lossy(&response.body))
+            })
+        });
+    }
     if matches!(response.status, 401 | 403) {
         return Err(CliError::from_http_status(response.status, format!(
             "Worker registration returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.", response.status)).into());

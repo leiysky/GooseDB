@@ -647,6 +647,22 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
 
     reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
 
+    crate::execution_log::startup(
+        "serve",
+        None,
+        threads,
+        || {
+            let session = control.catalog.read_session();
+            let cfg = session.config();
+            crate::execution_log::StartupMemory {
+                limit: cfg.memory_limit_bytes,
+                stage: cfg.remote_stage_memory_limit_bytes,
+                shuffle: None,
+                worker_pool: None,
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+    );
     let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
         .await
         .map_err(CliError::from_control)?;

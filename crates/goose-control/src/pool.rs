@@ -337,8 +337,11 @@ pub(super) enum WarmAdmission<'a> {
 impl Pool {
     // Rank the same worker snapshot used to grant capacity. A local publication
     // covers the gap before worker heartbeat activity becomes visible.
-    fn ranked_workers(&self, state: &State, cluster: &ClusterState) -> (Vec<WorkerEntry>, usize) {
-        let mut workers = cluster.healthy_workers();
+    fn ranked_workers(
+        &self,
+        state: &State,
+        mut workers: Vec<WorkerEntry>,
+    ) -> (Vec<WorkerEntry>, usize) {
         let busy = |w: &WorkerEntry| state.slots_on(&w.worker_id) > 0 || !w.idle_for_extra_work();
         workers.sort_by_cached_key(|w| {
             (
@@ -364,7 +367,7 @@ impl Pool {
             return 0;
         }
         let state = self.state.lock();
-        let (workers, idle) = self.ranked_workers(&state, cluster);
+        let (workers, idle) = self.ranked_workers(&state, cluster.healthy_workers());
         if workers.is_empty() {
             demand.cold
         } else {
@@ -381,7 +384,30 @@ impl Pool {
         retry: bool,
     ) -> WarmAdmission<'a> {
         let mut state = self.state.lock();
-        let (workers, idle) = self.ranked_workers(&state, cluster);
+        let snapshot = cluster.list_workers();
+        let limit = self.cfg.slots_per_worker.max(1);
+        let reason = |w: &WorkerEntry| match w.state {
+            crate::cluster::WorkerLifecycleState::Offline => w.offline_reason.or(Some("offline")),
+            crate::cluster::WorkerLifecycleState::Joining => Some("joining"),
+            crate::cluster::WorkerLifecycleState::Draining => Some("draining"),
+            _ if state.slots_on(&w.worker_id) >= limit => Some("slots_leased"),
+            _ if limit == 1 && w.active_tasks > 0 => Some("active_tasks"),
+            _ => None,
+        };
+        goose_io::execution_log::event("admission_candidates", || {
+            serde_json::json!({
+                "job_id":id,"requested_workers":required,"retry":retry,"candidates":snapshot.iter().map(|w| {
+                    serde_json::json!({"worker_id":w.worker_id,"state":w.state,"excluded_reason":reason(w),
+                        "rpc_addr":w.rpc_addr,"instance_id":w.instance_id,
+                        "leased_slots":state.slots_on(&w.worker_id),"active_tasks":w.active_tasks,"slot_limit":limit})
+                }).collect::<Vec<_>>()
+            })
+        });
+        let healthy = snapshot
+            .into_iter()
+            .filter(|w| w.state == crate::cluster::WorkerLifecycleState::Healthy)
+            .collect();
+        let (workers, idle) = self.ranked_workers(&state, healthy);
         // Cold provisioning can continue while a smaller, already-warm cluster runs
         // its first attempt. Busy workers and retries still require the full grant.
         let minimum = if retry {
@@ -389,7 +415,6 @@ impl Pool {
         } else {
             required.min(workers.len())
         };
-        let limit = self.cfg.slots_per_worker.max(1);
         let workers: Vec<_> = workers
             .into_iter()
             .filter(|w| state.slots_on(&w.worker_id) < limit && (limit > 1 || w.active_tasks == 0))
@@ -408,6 +433,14 @@ impl Pool {
         let width = demand.warm_width(&self.cfg, &workers, idle.min(room), required);
         if width == 0 {
             return WarmAdmission::Local;
+        }
+        if width < required {
+            goose_io::execution_log::warning("reduced_worker_count", || {
+                serde_json::json!({
+                    "job_id":id,"requested_workers":required,"needed_workers":width,
+                    "available_workers":workers.len(),"reason":"partial_warm_grant"
+                })
+            });
         }
         let tenant = goose_ir::TenantTag::current();
         state.clock.activate(&tenant);

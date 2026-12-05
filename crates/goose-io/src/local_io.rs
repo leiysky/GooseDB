@@ -138,7 +138,10 @@ impl AdmittedFile {
         Self::create(path)?.write_all(bytes.as_ref())
     }
     pub(crate) fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
-        Self::new(File::open(path)?)
+        Self::new(
+            File::open(path)
+                .inspect_err(|e| crate::execution_log::resource_error("data_file", "open", e))?,
+        )
     }
 
     pub(crate) fn with_device<T>(

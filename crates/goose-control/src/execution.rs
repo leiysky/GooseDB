@@ -320,6 +320,11 @@ impl ControlPlane {
                         .as_ref()
                         .is_err_and(|err| err.code == ErrorCode::Transport)
                 {
+                    goose_io::execution_log::event("job_recovery", || {
+                        serde_json::json!({
+                            "job_id":query_id,"decision":"retry_transport"
+                        })
+                    });
                     scan_budget.restore_checkpoint(&checkpoint);
                     return attempt(ExecutionDispatch::Auto, None, &mut chosen_route);
                 }
@@ -330,6 +335,12 @@ impl ControlPlane {
                 self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?;
             let bytes = prepared.prepared.bytes();
             let need = demand.cold;
+            goose_io::execution_log::event("pool_demand", || {
+                serde_json::json!({
+                    "job_id":query_id,"needed_workers":need,"needed_workers_source":"cold_pool_estimate",
+                    "estimated_scan_bytes":bytes,"max_workers":pool.cfg.max_workers
+                })
+            });
             if need == 0 {
                 return attempt(
                     ExecutionDispatch::FixedWorkers {
@@ -398,6 +409,12 @@ impl ControlPlane {
                     .as_ref()
                     .map_or(&[][..], |lease| lease.addrs.as_slice());
                 used.set(addrs.len());
+                goose_io::execution_log::event("pool_admission", || {
+                    serde_json::json!({
+                        "job_id":query_id,"requested_workers":req_need,"leased_workers":addrs.len(),
+                        "retry":is_retry,"oom_retry":oom_retry
+                    })
+                });
                 let result = attempt(
                     ExecutionDispatch::FixedWorkers {
                         addrs,
@@ -429,6 +446,11 @@ impl ControlPlane {
                     },
                     err.code,
                 ) {
+                    goose_io::execution_log::event("job_recovery", || {
+                        serde_json::json!({
+                            "job_id":query_id,"decision":"retry_with_pool","error_code":err.code.as_str(),"requested_workers":next
+                        })
+                    });
                     scan_budget.restore_checkpoint(&checkpoint);
                     let (_, retry_res) = acquire_fixed(
                         next,
@@ -447,6 +469,13 @@ impl ControlPlane {
         } else {
             run()
         };
+        if let Err(error) = &res {
+            goose_io::execution_log::event("job_failed", || {
+                serde_json::json!({
+                    "job_id":query_id, "error_code":error.code.as_str(), "decision":"return_error"
+                })
+            });
+        }
         let response = res.as_ref().ok();
         let tenant = goose_ir::TenantTag::current();
         self.history.record(QueryRecord {
@@ -761,6 +790,7 @@ impl ControlPlane {
             }
 
             let admission_trace = admission_trace.map(std::cell::RefCell::new);
+            let roster = goose_io::execution_log::enabled().then(|| self.cluster.list_workers());
             let (routing_mode, mode) = if explain_mode.is_some_and(|(_, analyze)| !analyze) {
                 self.preview_route(plan, est_bytes, state, guard, admission_trace.as_ref())
             } else {
@@ -782,7 +812,7 @@ impl ControlPlane {
                     }
                     ExecutionDispatch::Auto => {
                         let (routing, worker_addrs) =
-                            self.choose_routing(plan, est_bytes, state, guard);
+                            self.choose_routing(plan, est_bytes, state, guard, roster.as_deref());
                         let mode = match routing {
                             RoutingMode::LocalScaleUp => ExecutionMode::Local,
                             RoutingMode::DistributedCluster => {
@@ -793,6 +823,36 @@ impl ControlPlane {
                     }
                 }
             };
+            goose_io::execution_log::event("scheduling_decision", || {
+                let addrs: &[String] = match &mode {
+                    ExecutionMode::DistributedTcp { worker_addrs } => worker_addrs,
+                    _ => &[],
+                };
+                let candidates: Vec<_> = roster.as_deref().unwrap_or_default().iter().map(|w| serde_json::json!({
+                    "worker_id":w.worker_id, "instance_id":w.instance_id, "state":w.state, "rpc_addr":w.rpc_addr,
+                    "excluded_reason":w.offline_reason, "selected":addrs.contains(&w.rpc_addr),
+                    "last_heartbeat_ms":w.last_heartbeat_ms
+                })).collect();
+                serde_json::json!({"job_id":query_id, "needed_workers":addrs.len(), "candidates":candidates,
+                    "needed_workers_source": match dispatch { ExecutionDispatch::Auto => "automatic_routing",
+                        ExecutionDispatch::FixedWorkers { .. } => "admission_lease" },
+                    "estimated_scan_bytes":est_bytes,"route":routing_mode})
+            });
+            if let (Some(roster), ExecutionMode::DistributedTcp { worker_addrs }) = (&roster, &mode)
+            {
+                if roster.iter().any(|w| w.offline_reason.is_some())
+                    && worker_addrs.len() < roster.len()
+                {
+                    goose_io::execution_log::warning("worker_unavailable_at_dispatch", || {
+                        serde_json::json!({
+                            "job_id":query_id,"registered_workers":roster.len(),"selected_workers":worker_addrs.len(),
+                            "unavailable":roster.iter().filter_map(|w| w.offline_reason.map(|reason| serde_json::json!({
+                                "worker_id":w.worker_id,"reason":reason
+                            }))).collect::<Vec<_>>()
+                        })
+                    });
+                }
+            }
             *chosen_route = routing_mode;
             if track_job {
                 let count = match &mode {
@@ -803,6 +863,12 @@ impl ControlPlane {
                     .routed(query_id, routing_mode, count, Some(est_bytes))?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
+            if goose_io::execution_log::enabled() {
+                exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
+                    job: query_id,
+                    emit: log_dispatch,
+                });
+            }
             let mut opt_res = guard
                 .optimizer()
                 .finalize_for_topology(
@@ -1221,6 +1287,39 @@ pub(crate) fn summarize_batches(
     } else {
         let total: usize = batches.iter().map(|b| b.active_rows()).sum();
         (catalog::schema_to_field_dtos(schema), vec![], total, false)
+    }
+}
+
+fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
+    use goose_exec::config::DispatchEvent;
+    match observation {
+        DispatchEvent::Started => goose_io::execution_log::event("execution_started", || {
+            serde_json::json!({
+                "job_id":job, "execution_id":execution
+            })
+        }),
+        DispatchEvent::Restart {
+            reason,
+            error,
+            remaining_workers,
+        } => goose_io::execution_log::warning("job_recovery", || {
+            serde_json::json!({
+                "job_id":job,"execution_id":execution,"decision":"restart_batch","reason":reason,
+                "error_code":error.as_str(),"remaining_workers":remaining_workers
+            })
+        }),
+        DispatchEvent::Fragment {
+            stage,
+            shard,
+            attempt,
+            address,
+            replay,
+        } => goose_io::execution_log::event("fragment_dispatch", || {
+            serde_json::json!({
+                "job_id":job,"execution_id":execution,"stage":stage,"fragment":shard,
+                "attempt":attempt,"rpc_addr":address,"replay":replay
+            })
+        }),
     }
 }
 

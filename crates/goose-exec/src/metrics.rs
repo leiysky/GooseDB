@@ -310,7 +310,7 @@ pub struct ExecutionProfileNode {
 }
 
 impl ExecutionProfileNode {
-    pub(crate) fn sum_metric(&self, field: impl Fn(&Self) -> u64 + Copy) -> u64 {
+    pub fn sum_metric(&self, field: impl Fn(&Self) -> u64 + Copy) -> u64 {
         self.children.iter().fold(field(self), |sum, child| {
             sum.saturating_add(child.sum_metric(field))
         })

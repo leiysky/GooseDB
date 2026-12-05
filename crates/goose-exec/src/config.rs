@@ -47,8 +47,34 @@ pub struct StageSplitPolicy {
     pub target_drivers: usize,
 }
 
+/// Coordinator events emitted only at distributed execution and fragment boundaries.
+#[derive(Debug)]
+pub enum DispatchEvent<'a> {
+    Started,
+    Restart {
+        reason: &'static str,
+        error: goose_ir::ErrorCode,
+        remaining_workers: usize,
+    },
+    Fragment {
+        stage: u64,
+        shard: usize,
+        attempt: Option<u64>,
+        address: &'a str,
+        replay: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchObserver {
+    pub job: u64,
+    pub emit: fn(u64, u64, DispatchEvent<'_>),
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
+    /// Correlate an external job with each distributed execution, including restarts.
+    pub dispatch_observer: Option<DispatchObserver>,
     pub num_drivers: usize,
     pub morsel_size: usize,
     pub batch_size: usize,
@@ -91,6 +117,7 @@ impl Default for ExecutionConfig {
     fn default() -> Self {
         let cpus = goose_ir::GlobalContext::current().available_parallelism();
         Self {
+            dispatch_observer: None,
             num_drivers: cpus,
             morsel_size: 65_536,
             batch_size: 4_096,
