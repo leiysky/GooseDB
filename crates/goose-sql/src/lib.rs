@@ -168,8 +168,8 @@ mod tests {
 
     #[test]
     fn sql_numeric_type_declarations() {
-        let sql =
-            "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(24), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";
+        let sql = "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(1), 1::FLOAT(24), 1::FLOAT(25),
+                          1::FLOAT(53), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";
         let SqlStatement::Query(plan) = sql_to_plan(sql, &test_catalog()).unwrap() else {
             panic!("expected a query")
         };
@@ -185,11 +185,61 @@ mod tests {
                 DataType::Float64,
                 DataType::Float32,
                 DataType::Float32,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::Float64,
                 DataType::Float64,
                 DataType::Decimal(10, 0),
                 DataType::Decimal(10, 2)
             ]
         );
+        for ty in ["FLOAT(0)", "FLOAT(54)"] {
+            let sql = format!("SELECT CAST(1 AS {ty})");
+            let error = sql_to_plan(&sql, &test_catalog()).unwrap_err();
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], ty);
+            assert!(error.message.contains("between 1 and 53 bits"), "{error}");
+        }
+    }
+
+    #[test]
+    fn timestamp_precision_matches_storage_in_every_declaration() {
+        let catalog = test_catalog();
+        for ty in [
+            "TIMESTAMP",
+            "TIMESTAMPTZ",
+            "TIMESTAMP(6)",
+            "TIMESTAMPTZ(6)",
+            "TIMESTAMP(6) WITH TIME ZONE",
+        ] {
+            for sql in [
+                format!("SELECT {ty} '2024-01-01'"),
+                format!("SELECT CAST('2024-01-01' AS {ty})"),
+                format!("CREATE TEMP TABLE t (v {ty})"),
+            ] {
+                sql_to_plan(&sql, &catalog).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+        }
+        for ty in [
+            "TIMESTAMPTZ(3)",
+            "TIMESTAMP(0)",
+            "TIMESTAMP(7) WITH TIME ZONE",
+        ] {
+            for sql in [
+                format!("SELECT {ty} '2024-01-01'"),
+                format!("SELECT TRY_CAST('2024-01-01' AS {ty})"),
+                format!("CREATE TEMP TABLE t (v {ty})"),
+            ] {
+                let error = sql_to_plan(&sql, &catalog).unwrap_err();
+                let span = error.span.unwrap();
+                assert_eq!(&sql[span.start..span.end], ty);
+                assert_eq!(error.diagnostic, None);
+                assert!(
+                    error.message.contains("microsecond precision (6)"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

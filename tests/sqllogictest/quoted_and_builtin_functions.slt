@@ -366,8 +366,14 @@ statement error InvalidSql Unsupported typed string literal: TIME
 SELECT time '12:00' FROM (VALUES (7)) t(time)
 
 query TT
+SELECT CAST(16777217 AS FLOAT(53)) = 16777217,
+       CAST(16777217 AS FLOAT(24)) = 16777216
+----
+true true
+
+query TT
 SELECT timestamptz '2001-02-03 04:05:06+00' = TIMESTAMP '2001-02-03 04:05:06',
-       CAST('2001-02-03 04:05:06+02:30' AS TIMESTAMPTZ) = TIMESTAMP '2001-02-03 01:35:06'
+       CAST('2001-02-03 04:05:06.123456+02:30' AS TIMESTAMPTZ(6)) = TIMESTAMP(6) '2001-02-03 01:35:06.123456'
 FROM (VALUES (8)) t(timestamptz)
 ----
 true true

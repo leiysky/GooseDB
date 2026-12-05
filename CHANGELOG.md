@@ -11,7 +11,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Import `pygoose` without pulling in the coordinator HTTP client (`http.client`, `ssl`, `email`), and load the native library at import so a wrong glibc or a missing dependency fails with the library path instead of at the first query. Measured on one machine, `import` plus first-query CPU falls from 79.1 ms to 61.7 ms and the first query after import from 26.0 ms to 2.9 ms.
 - Report planned compressed column-chunk bytes consistently for Iceberg and direct Parquet scans, including filter-only columns.
-- Bare `FLOAT` is double precision. Decimal type names require an explicit precision, and a missing precision is reported at the type name (T0107). Timestamp literals and casts accept UTC offsets and reject more than six fractional digits.
+- Bare `FLOAT` is double precision. `FLOAT(p)` selects single precision for 1–24 bits and double precision for 25–53 bits. Decimal type names require an explicit precision, and a missing precision is reported at the type name (T0107). `TIMESTAMP` and `TIMESTAMPTZ` accept bare declarations or explicit microsecond precision `(6)`. Literals and casts normalize UTC offsets and reject more than six fractional digits.
 - Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.
 
 - Inline repeated scan CTEs so each consumer can push down its own filters and columns. Use `AS MATERIALIZED` to share an evaluation explicitly.

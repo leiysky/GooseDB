@@ -113,11 +113,7 @@ impl SqlBinder<'_> {
             )),
             ExprKind::Nested(inner) => self.lower_expr(inner, scope, aliases),
             ExprKind::Value(val_span) => bind_value_untyped(&val_span.value),
-            ExprKind::TypedString(ts) => bind_typed_string(ts).map_err(|err| {
-                let mut diagnostic = (*err).clone();
-                diagnostic.diagnostic = Some(goose_ir::TypeDiagnostic::InvalidLiteral);
-                err.raise(diagnostic.with_span(ts.value.span))
-            }),
+            ExprKind::TypedString(ts) => bind_typed_string(ts),
             ExprKind::Trim {
                 expr,
                 trim_where,
@@ -713,26 +709,31 @@ fn fold_unary_minus(raw_expr: &SqlExpr, bound: UntypedExpr) -> exn::Result<Untyp
 }
 
 fn bind_typed_string(ts: &ast::TypedString) -> exn::Result<UntypedExpr, SqlError> {
-    let raw = ts
-        .value
-        .clone()
-        .into_string()
-        .ok_or_else(|| SqlError::invalid_sql("Expected a string in a typed literal"))?;
-    match ts.data_type.name.as_str() {
-        "DATE" => {
-            let days = parse_date32(&raw).map_err(SqlError::from)?;
-            Ok(UntypedExpr::Literal(ScalarValue::Date32(days)))
-        }
+    let invalid_literal = |mut error: SqlError| {
+        error.diagnostic = Some(goose_ir::TypeDiagnostic::InvalidLiteral);
+        error.with_span(ts.value.span)
+    };
+    let raw = ts.value.clone().into_string().ok_or_else(|| {
+        invalid_literal(SqlError::invalid_sql(
+            "Expected a string in a typed literal",
+        ))
+    })?;
+    let value = match ts.data_type.name.as_str() {
+        "DATE" => parse_date32(&raw)
+            .map(ScalarValue::Date32)
+            .map_err(SqlError::from),
         "TIMESTAMP" | "TIMESTAMPTZ" => {
-            let micros = goose_function::temporal::parse_timestamp_literal(&raw)
-                .ok_or_else(|| SqlError::invalid_sql("Invalid UTC timestamp literal"))?;
-            Ok(UntypedExpr::Literal(ScalarValue::TimestampMicros(micros)))
+            bind_timestamp_type(&ts.data_type)?;
+            goose_function::temporal::parse_timestamp_literal(&raw)
+                .map(ScalarValue::TimestampMicros)
+                .ok_or_else(|| SqlError::invalid_sql("Invalid UTC timestamp literal"))
         }
-        other => Err(exn::Exn::new(
+        other => Err(
             SqlError::invalid_sql(format!("Unsupported typed string literal: {other}"))
                 .with_span(ts.data_type.span),
-        )),
-    }
+        ),
+    };
+    Ok(UntypedExpr::Literal(value.map_err(invalid_literal)?))
 }
 
 pub(super) fn alias_if_renamed(expr: Expr, name: &str) -> Expr {
@@ -803,6 +804,18 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
     }
 }
 
+fn bind_timestamp_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
+    match dt.precision {
+        None | Some(6) => Ok(DataType::TimestampMicros),
+        Some(p) => Err(SqlError::invalid_sql(format!(
+            "{} supports only microsecond precision (6), got {p}",
+            dt.name
+        ))
+        .with_span(dt.span)
+        .into()),
+    }
+}
+
 pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
     use DataType as D;
     let name = dt.name.as_str();
@@ -826,8 +839,18 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "UINT" | "UINTEGER" | "UINT32" => D::UInt32,
         "UBIGINT" | "UINT64" => D::UInt64,
         "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => D::Binary,
-        "FLOAT" if dt.precision.is_none() => D::Float64,
-        "FLOAT" | "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,
+        "FLOAT" => match dt.precision {
+            Some(1..=24) => D::Float32,
+            None | Some(25..=53) => D::Float64,
+            Some(p) => {
+                return Err(SqlError::invalid_sql(format!(
+                    "FLOAT precision must be between 1 and 53 bits, got {p}"
+                ))
+                .with_span(dt.span)
+                .into())
+            }
+        },
+        "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,
         "DOUBLE" | "DOUBLE PRECISION" | "FLOAT64" | "FLOAT8" => D::Float64,
         "DEC" | "DECIMAL" | "NUMERIC" => {
             let precision = dt.precision.ok_or_else(|| {
@@ -850,7 +873,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         }
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
         "DATE" => D::Date32,
-        "TIMESTAMP" | "TIMESTAMPTZ" => D::TimestampMicros,
+        "TIMESTAMP" | "TIMESTAMPTZ" => bind_timestamp_type(dt)?,
         "JSON" | "JSONB" | "VARIANT" => D::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })
