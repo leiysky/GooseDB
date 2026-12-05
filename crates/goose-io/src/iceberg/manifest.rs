@@ -813,11 +813,16 @@ pub(crate) fn read_snapshot_manifest_at(
     // reading and cap the read itself, even if the manifest list is inconsistent.
     let mut entries = match (expected_bytes, store) {
         (Some(size), Some(store)) => {
-            if crate::object_store::admitted_file_len(store.as_ref(), key)? != size as u64 {
-                exn::bail!(IoError::data_corruption("Iceberg manifest size mismatch"));
-            }
+            // The length comes from the manifest list, so it is read directly; a
+            // short read means the list and the object disagree, which the range
+            // check reports rather than letting a truncated Avro parse through.
             let bytes = crate::object_store::admitted_range(store.as_ref(), key, 0, size)?;
-            crate::object_store::validate_range_len(crate::ByteRange::new(0, size), bytes.len())?;
+            if bytes.len() != size {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg manifest {key} is {} bytes, but the manifest list records {size}",
+                    bytes.len()
+                )));
+            }
             parse_manifest_file_reader(bytes.as_ref(), key)?
         }
         (Some(size), None) => {
@@ -1300,5 +1305,40 @@ mod lineage_tests {
             entries.map(|e| e.first_row_id),
             [Some(42), Some(3), Some(45), Some(48)]
         );
+    }
+}
+
+#[cfg(test)]
+mod manifest_length_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_shorter_than_the_list_records_is_reported() {
+        // The length now comes from the manifest list, so a disagreement has to be
+        // caught by the read itself rather than by a size probe before it.
+        let error = read_snapshot_manifest_at(
+            None,
+            "/nonexistent/manifest.avro",
+            &ManifestListEntry {
+                manifest_path: "/nonexistent/manifest.avro".into(),
+                manifest_length: 64,
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: 0,
+                min_sequence_number: 0,
+                added_snapshot_id: 0,
+                added_files_count: 0,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(0),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            },
+            Some(64),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
     }
 }

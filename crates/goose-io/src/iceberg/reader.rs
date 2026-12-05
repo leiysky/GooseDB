@@ -950,7 +950,12 @@ impl IcebergTableSource {
         &self,
         manifest_idx: usize,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
-        self.load_manifest(manifest_idx, None)
+        // The manifest list states every manifest's length, so the read needs no
+        // size probe. A zero means the writer did not record it.
+        let expected = self.manifest_list.get(manifest_idx).and_then(|entry| {
+            (entry.manifest_length > 0).then_some(entry.manifest_length as usize)
+        });
+        self.load_manifest(manifest_idx, expected)
     }
 
     fn load_manifest(
