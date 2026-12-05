@@ -610,6 +610,8 @@ impl FuncRegistry {
             scalar_entry!(string Strpos, Coerce(&[Text]), (2, Some(2)), false),
             scalar_entry!(string Lpad, Coerce(&[Text,BigInt,Text]), (2, Some(3)), true),
             scalar_entry!(string Rpad, Coerce(&[Text,BigInt,Text]), (2, Some(3)), true),
+            scalar_entry!(string Left, Coerce(&[NullableText, NullableBigInt]), (2, Some(2)), false),
+            scalar_entry!(string Right, Coerce(&[NullableText, NullableBigInt]), (2, Some(2)), false),
             scalar_entry!(string Reverse, Coerce(&[Text]), (1, Some(1)), false),
             scalar_entry!(string Repeat, Coerce(&[Text,BigInt,Text]), (2, Some(2)), true),
             scalar_entry!(string ConcatWs, Coerce(&[Text]), (1, None), true),

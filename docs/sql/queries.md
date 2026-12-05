@@ -32,6 +32,8 @@ FROM trades t LEFT ASOF JOIN quotes q
 - **Regex (2 MiB limit; flags `'i'`, `'c'`, plus `'g'` for replace)**: `~`, `~*`, `!~`, `!~*`, `REGEXP_MATCHES`/`REGEXP_LIKE`, `REGEXP_EXTRACT(s, pat[, grp[, flags]])`, `REGEXP_REPLACE`.
 - **Math & conditional**: `ABS`, `ROUND(x[, digits])` (half-away-from-zero), `FLOOR`, `CEIL`/`CEILING`, `TRUNC(x)` (toward zero), `SIGN`, `MOD`, `POWER`/`POW`, `SQRT`, `EXP`, `LN`, `LOG10`, `LOG2`, `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`, `IF`, `CASE`.
 
+`LEFT(text, n)` and `RIGHT(text, n)` take up to `n` Unicode scalar values from the named end. A negative count drops that many characters from the opposite end. Zero yields an empty string. A NULL argument yields NULL.
+
 A query can start with `FROM events WHERE ...` to return all columns. Use `SELECT * RENAME (old_name AS new_name)` to rename projected fields or `SELECT * ILIKE 'event_%'` to select fields by name. Define a reusable window with `WINDOW w AS (PARTITION BY region ORDER BY ts)` and reference it with `OVER w`.
 
 Array subscripts start at one. `[10, 20][1]` yields `10`, a zero subscript yields `NULL`, and negative indices count from the end. Slice endpoints are inclusive. JSON operators and JSON paths use zero-based offsets, so `PARSE_JSON('[10,20]') -> 0` selects the first element. `UNNEST(arr) WITH ORDINALITY` emits a one-based position for each element.

@@ -4,9 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Export an offline operator profile with `goose sql --profile --export FILE`. View live or saved local captures offline with exact operator wait summaries and a size-bounded timeline. Share HTML reports with `--no-sql` or export a static SVG.
-
-
+- Add LEFT and RIGHT for taking a Unicode prefix or suffix by character count.
 - Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Use `goose sql` for piped input. Query timing (including `.timer`) goes to stderr in every output format. The REPL accepts `?` for help, and an invalid statement start points to the offending SQL. Shared deployment files keep the SQL database and workspace under `[client]` and server defaults under `[server]`.
 - Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.
 
@@ -20,6 +18,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Resolve an Iceberg table's current metadata in two object-store requests instead of five: the directory listing already names the newest metadata file, so `version-hint.text` is only read when the listing is ambiguous (no versioned name, or several entries share the highest version, where the hint is the tie-break), and discovery hands the metadata it parsed to the reader instead of letting it re-read the same object.
 - Charge parallel operator work to its submitting operator in local query profiles, with named hash build phases.
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
+- Export an offline operator profile with `goose sql --profile --export FILE`. View live or saved local captures offline with exact operator wait summaries and a size-bounded timeline. Share HTML reports with `--no-sql` or export a static SVG.
 
 - Import `pygoose` without pulling in the coordinator HTTP client (`http.client`, `ssl`, `email`), and load the native library at import so a wrong glibc or a missing dependency fails with the library path instead of at the first query. Measured on one machine, `import` plus first-query CPU falls from 79.1 ms to 61.7 ms and the first query after import from 26.0 ms to 2.9 ms.
 - Report planned compressed column-chunk bytes consistently for Iceberg and direct Parquet scans, including filter-only columns. Query history, progress reports, and the C ABI expose this count as `bytes_scanned`. Iceberg object-store prefetch uses the same physical columns.

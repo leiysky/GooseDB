@@ -226,6 +226,8 @@ tagged_codec!(encode_scalar_func, decode_scalar_func, ScalarFunc, "ScalarFunc", 
     79 => ScalarFunc::Range,
     80 => ScalarFunc::MakeMap,
     81 => ScalarFunc::Trunc,
+    82 => ScalarFunc::Left,
+    83 => ScalarFunc::Right,
 });
 
 tagged_codec!(encode_window_func, decode_window_func, WindowFunc, "window function", {

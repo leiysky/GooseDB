@@ -207,6 +207,22 @@ fn skip_chars(text: &str, count: usize) -> &str {
     }
 }
 
+fn edge_slice(text: &str, count: i64, left: bool) -> &str {
+    let n = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
+    let boundary = if left == (count >= 0) {
+        text.len() - skip_chars(text, n).len()
+    } else if n == 0 {
+        text.len()
+    } else {
+        text.char_indices().rev().nth(n - 1).map_or(0, |(at, _)| at)
+    };
+    if left {
+        &text[..boundary]
+    } else {
+        &text[boundary..]
+    }
+}
+
 fn substring_slice(text: &str, offset: i64, length: Option<i64>) -> &str {
     let start = if offset < 0 {
         text.chars().count() as i128 + i128::from(offset)
@@ -425,6 +441,10 @@ fn eval_string_scalar(
     }
     match (func, args) {
         (ScalarFunc::ConcatStrict, [_, _]) => concat_values(args),
+        (ScalarFunc::Left | ScalarFunc::Right, [ScalarValue::Utf8(s), count]) => {
+            let result = edge_slice(s, scalar_i64(count)?, func == ScalarFunc::Left);
+            Ok(ScalarValue::Utf8(result.to_owned()))
+        }
         (ScalarFunc::Substring, [ScalarValue::Utf8(s), start, ..])
             if args.len() == 2 || args.len() == 3 =>
         {
