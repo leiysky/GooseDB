@@ -286,21 +286,26 @@ mod tests {
                     && matches!(right.as_ref(), Expr::Cast { data_type: DataType::Float64, .. })
         ));
 
-        // CASE with Int32 and Float64 branches inserts Cast to Float64
-        let case_expr = UntypedExpr::Case {
+        // CASE widens integer branches and requires an explicit cast across numeric families.
+        let case_expr = |else_col| UntypedExpr::Case {
             operand: None,
             when_then: vec![(
                 UntypedExpr::Literal(ScalarValue::Boolean(true)),
                 ucol("i32_col"),
             )],
-            else_expr: Some(Box::new(ucol("f64_col"))),
+            else_expr: Some(Box::new(ucol(else_col))),
         };
-        let checked_case = type_check(case_expr, &schema).unwrap();
-        assert_eq!(checked_case.get_type(), DataType::Float64);
+        let error = type_check(case_expr("f64_col"), &schema).expect_err("integer and float");
+        assert_eq!(
+            error.diagnostic,
+            Some(goose_ir::TypeDiagnostic::NoCommonType)
+        );
+        let checked_case = type_check(case_expr("i64_col"), &schema).unwrap();
+        assert_eq!(checked_case.get_type(), DataType::Int64);
         assert!(matches!(
             &checked_case,
             Expr::Case { when_then, .. }
-                if matches!(&when_then[0].1, Expr::Cast { data_type: DataType::Float64, .. })
+                if matches!(&when_then[0].1, Expr::Cast { data_type: DataType::Int64, .. })
         ));
     }
 
