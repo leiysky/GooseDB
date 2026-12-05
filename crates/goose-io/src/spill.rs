@@ -304,18 +304,21 @@ impl SpillFile {
     // Consecutive blocks of a run share one descriptor. A concurrent read
     // holds its own Arc even if another reader replaces this cache entry.
     fn reader(&self) -> exn::Result<PreadFile, IoError> {
-        let mut last = self
-            .query_dir
-            .last_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((path, reader)) = last.as_ref() {
-            if path == &self.path {
-                return Ok(reader.clone());
+        let cache = &self.query_dir.last_read;
+        {
+            let last = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((path, reader)) = last.as_ref() {
+                if path == &self.path {
+                    return Ok(reader.clone());
+                }
             }
         }
         let reader = PreadFile::open(&self.path)?;
-        *last = Some((self.path.clone(), reader.clone()));
+        let previous = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((self.path.clone(), reader.clone()));
+        drop(previous);
         Ok(reader)
     }
 }
