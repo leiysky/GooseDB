@@ -325,6 +325,17 @@ impl WorkspaceSpec {
         Ok(limits)
     }
 
+    /// Whether this workspace lets the local session read credentials from the environment.
+    pub fn allows_ambient_credentials(&self) -> bool {
+        self.settings
+            .get("allow_ambient_credentials")
+            .is_some_and(|value| match value {
+                Value::Bool(flag) => *flag,
+                Value::String(text) => text.eq_ignore_ascii_case("true"),
+                _ => false,
+            })
+    }
+
     /// Optional distributed execution preference declared by this workspace.
     pub fn stage_execution_mode(
         &self,

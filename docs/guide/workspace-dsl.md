@@ -47,7 +47,7 @@ mount demo sample "tpch" { sf = 0.1 }
 | `unmount <alias>` | REPL only | Remove a mount (restores built-in `sample` if shadowed) |
 | `unset <key>` | REPL only | Clear a session setting |
 
-`set` configures session settings such as `timezone` and `stage_execution_mode` (`"auto"` default, `"interactive"` low-latency pipelined MPP, or `"batch"` stage-materialized replay & AQE), and rejects startup resource keys (`threads`, `num_threads`, `memory_limit`, `memory_limit_bytes`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `scale_out_threshold`, including `goose.`/`GOOSE_` prefixes) and tenant keys (`tenant`, `tenant_id`, `tenant_weight`, `goose.tenant*`, `goose_tenant*`).
+`set` configures session settings such as `timezone`, `allow_ambient_credentials` (with `GOOSE_AMBIENT_CREDENTIALS=1`, lets a local session read AWS credentials from the environment instead of requiring a `secret` block), and `stage_execution_mode` (`"auto"` default, `"interactive"` low-latency pipelined MPP, or `"batch"` stage-materialized replay & AQE), and rejects startup resource keys (`threads`, `num_threads`, `memory_limit`, `memory_limit_bytes`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `scale_out_threshold`, including `goose.`/`GOOSE_` prefixes) and tenant keys (`tenant`, `tenant_id`, `tenant_weight`, `goose.tenant*`, `goose_tenant*`).
 
 ### Value & Reference Expressions (scalars, `[scalar, ...]` lists, or references)
 

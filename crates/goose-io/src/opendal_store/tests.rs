@@ -825,3 +825,28 @@ async fn reopened_http_suffix_revalidates_the_etag_before_using_persisted_bytes(
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_scoped_secret_wins_over_the_environment() {
+    // With a scoped secret the environment is never consulted, so the two are
+    // never merged; without one, ambient credentials are used only when the
+    // session was allowed to read them.
+    assert!(super::s3_ambient_credentials(true, true).unwrap().is_none());
+    assert!(super::s3_ambient_credentials(true, false)
+        .unwrap()
+        .is_none());
+    assert!(super::s3_ambient_credentials(false, false)
+        .unwrap()
+        .is_none());
+    // (false, true) reads the environment, which this process does not configure
+    // for the test; it must fail with a message that names what is missing rather
+    // than signing with an empty key.
+    let error = super::s3_ambient_credentials(false, true).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
+    assert!(
+        error.message.contains("no scoped secret")
+            || error.message.contains("Incomplete AWS environment"),
+        "{}",
+        error.message
+    );
+}
