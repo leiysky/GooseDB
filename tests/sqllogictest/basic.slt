@@ -345,3 +345,112 @@ ORDER BY score DESC LIMIT 2 OFFSET 1
 ----
 20
 30
+
+# Ordering determines which rows OFFSET and LIMIT consume.
+query I nosort
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
+ORDER BY rank_key NULLS FIRST LIMIT 10
+----
+29
+
+query I nosort
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
+ORDER BY rank_key NULLS LAST
+----
+29
+
+query I nosort
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
+ORDER BY rank_key NULLS LAST LIMIT 0
+----
+
+query TI rowsort
+WITH slots(id, n, label) AS (VALUES
+    (9, 5e0, 'z'), (12, NULL, 'd'), (18, 3e0, NULL),
+    (27, 1e0, 'a'), (31, NULL, NULL), (46, -3e0, 'e'))
+SELECT 'numeric-first', id FROM (SELECT id FROM slots ORDER BY n ASC NULLS FIRST, id LIMIT 2) q
+UNION ALL SELECT 'numeric-last', id FROM (SELECT id FROM slots ORDER BY n DESC NULLS LAST, id LIMIT 2) q
+UNION ALL SELECT 'text-first', id FROM (SELECT id FROM slots ORDER BY label DESC NULLS FIRST, id LIMIT 2) q
+UNION ALL SELECT 'text-last', id FROM (SELECT id FROM slots ORDER BY label ASC NULLS LAST, id LIMIT 2) q
+----
+numeric-first 12
+numeric-first 31
+numeric-last 9
+numeric-last 18
+text-first 18
+text-first 31
+text-last 27
+text-last 12
+
+# The outer offset is applied after reordering the surviving inner rows.
+query I nosort
+SELECT id FROM (
+  SELECT * FROM (VALUES (4,9,1),(8,7,4),(13,5,3),(21,1,9)) t(id,x,y)
+  ORDER BY x DESC LIMIT 3
+) subset ORDER BY y DESC OFFSET 1
+----
+13
+4
+
+query TI nosort
+SELECT label, COUNT(*) FROM (
+   SELECT label FROM (VALUES ('blue',70),('green',29),('red',11),('blue',8),('cyan',3)) t(label, priority)
+   ORDER BY priority OFFSET 1
+) subset GROUP BY label ORDER BY label
+----
+blue 2
+green 1
+red 1
+
+query I nosort
+WITH src(n) AS (VALUES (11),(17),(43),(19))
+SELECT DISTINCT n FROM (
+   SELECT n FROM src UNION ALL SELECT n FROM src UNION ALL SELECT n FROM src
+) t ORDER BY n LIMIT 3
+----
+11
+17
+19
+
+query II nosort
+SELECT k,COUNT(*) FROM (VALUES (17),(8),(17),(22),(13),(13)) g(k)
+GROUP BY k ORDER BY k DESC OFFSET 1
+----
+17 2
+13 2
+8 1
+
+# ORDER BY resolves a unique visible alias while a qualifier can select the input.
+# The output alias binds in ORDER BY. Qualification can still select the input column.
+query II nosort
+SELECT t.delta AS original, 27-t.delta AS delta
+FROM (VALUES (4),(11),(16)) t(delta) ORDER BY delta
+----
+16 11
+11 16
+4 23
+
+query II nosort
+SELECT t.delta AS original, 27-t.delta AS delta
+FROM (VALUES (4),(11),(16)) t(delta) ORDER BY delta+0
+----
+16 11
+11 16
+4 23
+
+query II nosort
+SELECT t.delta AS original, 27-t.delta AS delta
+FROM (VALUES (4),(11),(16)) t(delta) ORDER BY t.delta+0
+----
+4 23
+11 16
+16 11
+
+query II nosort
+SELECT t.level AS original, -t.level AS level
+FROM (VALUES (7),(2),(7),(10)) t(level)
+GROUP BY t.level ORDER BY level
+----
+10 -10
+7 -7
+2 -2

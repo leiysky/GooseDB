@@ -80,3 +80,70 @@ SELECT a, COUNT(*) FROM read_parquet('{root}/dictionary_groups.parquet') WHERE b
 NULL 1024
 long_group_key_A 2048
 long_group_key_B 1024
+
+# Aggregates and filters preserve empty strings and NULLs across Parquet row groups.
+# The long, all-null and empty-string groups contribute different statistics.
+statement ok
+COPY (SELECT id, CASE WHEN id=0 THEN 'a' WHEN id=1 THEN 'g'
+                     WHEN id=2 THEN REPEAT('x',8192) WHEN id=3 THEN REPEAT('z',8192)
+                     WHEN id>=6 THEN '' ELSE NULL END AS v
+      FROM range(8) t(id) ORDER BY id)
+TO '{root}/text_statistics.parquet' (row_group_rows=2, 'encoding.v'='dictionary')
+
+query IIII nosort
+SELECT COUNT(*), COUNT(v), LENGTH(MIN(v)), LENGTH(MAX(v))
+FROM read_parquet('{root}/text_statistics.parquet')
+----
+8 6 0 8192
+
+query III nosort
+SELECT COUNT(*) FILTER (WHERE v IS NULL), COUNT(*) FILTER (WHERE v=''),
+       LENGTH(MIN(v) FILTER (WHERE v<>''))
+FROM read_parquet('{root}/text_statistics.parquet')
+----
+2 2 1
+
+query I nosort
+SELECT COUNT(*) FROM read_parquet('{root}/text_statistics.parquet') WHERE v>'p'
+----
+2
+
+query I nosort
+SELECT COUNT(*) FROM read_parquet('{root}/text_statistics.parquet') WHERE v IS NULL
+----
+2
+
+query I nosort
+SELECT COUNT(*) FROM read_parquet('{root}/text_statistics.parquet') WHERE v=''
+----
+2
+
+statement ok
+COPY (SELECT id, CASE WHEN id IN (2,3,5) THEN NULL ELSE 7+id*23 END AS reading
+      FROM range(8) t(id) ORDER BY id)
+TO '{root}/int_statistics.parquet' (row_group_rows=2, 'encoding.reading'='plain')
+
+query IIII nosort
+SELECT COUNT(*), COUNT(reading), MIN(reading), MAX(reading)
+FROM read_parquet('{root}/int_statistics.parquet')
+----
+8 5 7 168
+
+query I nosort
+SELECT COUNT(*) FROM read_parquet('{root}/int_statistics.parquet') WHERE reading IS NULL
+----
+3
+
+query I nosort
+SELECT COUNT(*) FROM read_parquet('{root}/int_statistics.parquet') WHERE reading>100
+----
+2
+
+statement ok
+COPY (SELECT id FROM range(3) t(id) WHERE FALSE)
+TO '{root}/empty_result.parquet' (row_group_rows=2)
+
+query III nosort
+SELECT COUNT(*), MIN(id), MAX(id) FROM read_parquet('{root}/empty_result.parquet')
+----
+0 NULL NULL

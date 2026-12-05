@@ -80,3 +80,18 @@ SELECT COUNT(*), SUM(n) FROM cte_codes WHERE n>1 AND SUBSTRING(code, 1, 1)='a'
 ----
 WithCtes
 CteRef
+
+# A shared empty CTE affects each consumer according to its own semantics.
+# An empty CTE annihilates its cross join but satisfies NOT EXISTS.
+query TI nosort
+WITH base(k) AS (VALUES (11),(24)),
+     secondary(k) AS (VALUES (4)),
+     suppressed(k) AS (SELECT k FROM base WHERE FALSE)
+SELECT 'cross', base.k FROM base CROSS JOIN secondary CROSS JOIN suppressed
+UNION ALL
+SELECT 'anti', base.k+secondary.k
+FROM base CROSS JOIN secondary WHERE NOT EXISTS (SELECT 1 FROM suppressed)
+ORDER BY 1,2
+----
+anti 15
+anti 28

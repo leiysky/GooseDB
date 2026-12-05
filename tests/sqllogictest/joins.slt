@@ -162,3 +162,105 @@ CROSS JOIN
   (SELECT y FROM (VALUES (3, 7), (4, 8), (5, 9)) AS b(y, unused)) r
 ----
 6
+
+# Merged keys and null extension in chained outer joins.
+# The next USING reads the key established by both sides of the preceding full join.
+query ITTT rowsort
+WITH a(k, src_a) AS (VALUES (17,'ridge'), (NULL,'null-a')),
+     b(k, src_b) AS (VALUES (29,'shore'), (NULL,'null-b')),
+     c(k, src_c) AS (VALUES (17,'west'), (29,'east'), (43,'south'))
+SELECT * FROM a FULL JOIN b USING (k) FULL JOIN c USING (k)
+----
+17 ridge NULL west
+29 NULL shore east
+43 NULL NULL south
+NULL null-a NULL NULL
+NULL NULL null-b NULL
+
+# The merged key occupies one output column and is supplied by the preserved input.
+query ITT rowsort
+SELECT *
+FROM (VALUES (11,'grove'), (23,'bank')) a(k, src_a)
+NATURAL RIGHT JOIN (VALUES (11,'north'), (31,'south')) b(k, src_b)
+----
+11 grove north
+31 NULL south
+
+# A constant and a non-null expression are both extended when the derived row is absent.
+query IITII nosort
+WITH route(k, depot) AS (VALUES (4,22), (9,37), (12,22)),
+     depot(k, capacity) AS (VALUES (22,CAST(NULL AS INT)))
+SELECT route.k, d.k, d.tag, d.slots, COUNT(d.tag) OVER ()
+FROM route LEFT JOIN (SELECT k, 'ready' AS tag, COALESCE(capacity,18) AS slots FROM depot) d
+  ON route.depot=d.k
+ORDER BY route.k
+----
+4 22 ready 18 2
+9 NULL NULL NULL 2
+12 22 ready 18 2
+
+# An inner miss can supply the middle row's fallback. A middle miss extends that whole row.
+query II nosort
+WITH a(k) AS (VALUES (14), (32)),
+     b(k) AS (VALUES (14)),
+     c(k, payload) AS (VALUES (38,95))
+SELECT a.k, middle.fill
+FROM a LEFT JOIN
+     (SELECT b.k, COALESCE(c.payload,61) AS fill FROM b LEFT JOIN c ON b.k=c.k) middle
+ON a.k=middle.k ORDER BY a.k
+----
+14 61
+32 NULL
+
+# Projecting an outer value cannot create a row in an empty lateral input.
+query IT rowsort
+SELECT p.id, q.annotation
+FROM (VALUES (27,'lane'), (42,'path')) p(id, name)
+LEFT JOIN LATERAL (SELECT p.name AS annotation WHERE FALSE) q ON TRUE
+----
+27 NULL
+42 NULL
+
+# A left join can use a default for a key null-extended by a preceding join.
+query IIT nosort
+WITH route(id, depot) AS (VALUES (8,13), (21,43), (34,NULL)),
+     depot(id, area) AS (VALUES (13,74)),
+     area(id, label) AS (VALUES (74,'upland'), (66,'default'))
+SELECT route.id, depot.id, area.label
+FROM route LEFT JOIN depot ON route.depot=depot.id
+LEFT JOIN area ON COALESCE(depot.area,66)=area.id
+ORDER BY route.id
+----
+8 13 upland
+21 NULL default
+34 NULL default
+
+# Swapping the inputs of a right join must retain the predicate's orientation.
+query II nosort
+SELECT left_rows.amount, right_rows.id
+FROM (VALUES (9), (31)) left_rows(amount)
+RIGHT JOIN (VALUES (10,CAST(NULL AS INT)), (20,24), (30,80)) right_rows(id, lower_bound)
+  ON left_rows.amount >= COALESCE(right_rows.lower_bound,16)
+ORDER BY right_rows.id
+----
+31 10
+31 20
+NULL 30
+
+query TII rowsort
+WITH l(k) AS (VALUES (7)), r(k) AS (VALUES (12)),
+     empty_rows(k) AS (SELECT k FROM l WHERE FALSE)
+SELECT 'left-true', l.k, e.k FROM l LEFT JOIN empty_rows e ON TRUE
+UNION ALL SELECT 'right-empty', l.k, e.k FROM l RIGHT JOIN empty_rows e ON TRUE
+UNION ALL SELECT 'right-true', e.k, r.k FROM empty_rows e RIGHT JOIN r ON TRUE
+UNION ALL SELECT 'left-empty', e.k, r.k FROM empty_rows e LEFT JOIN r ON TRUE
+UNION ALL SELECT 'full-true', e.k, r.k FROM empty_rows e FULL JOIN r ON TRUE
+UNION ALL SELECT 'left-false', l.k, r.k FROM l LEFT JOIN r ON FALSE
+UNION ALL SELECT 'full-null', l.k, r.k FROM l FULL JOIN r ON CAST(NULL AS BOOLEAN)
+----
+left-true 7 NULL
+right-true NULL 12
+full-true NULL 12
+left-false 7 NULL
+full-null 7 NULL
+full-null NULL 12

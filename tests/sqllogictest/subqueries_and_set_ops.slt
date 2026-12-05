@@ -363,3 +363,168 @@ JOIN (VALUES (0),(1),(0)) b(j) ON a.i=b.j
 JOIN (VALUES (0)) c(k) ON CAST(a.v AS INTEGER)=c.k
 ----
 2
+
+# Each correlated aggregate preserves its own empty-input result and HAVING behavior.
+# An absent group still has the zero identity for both aggregate forms.
+query III nosort
+WITH a(id) AS (VALUES (9),(44)),
+     b(k, v) AS (VALUES (9,26),(9,26),(9,-7),(9,CAST(NULL AS INT)))
+SELECT a.id,
+       (SELECT COUNT(DISTINCT v) FILTER (WHERE v>0) FROM b WHERE b.k=a.id),
+       (SELECT COUNT(v) FILTER (WHERE FALSE) FROM b WHERE b.k=a.id)
+FROM a ORDER BY a.id
+----
+9 1 0
+44 0 0
+
+# A grouped scalar subquery has no row for an absent key.
+query III nosort
+WITH a(id) AS (VALUES (8),(52)), b(k) AS (VALUES (8),(8))
+SELECT a.id,
+       (SELECT COUNT(*) FROM b WHERE b.k=a.id GROUP BY b.k),
+       (SELECT COUNT(*) FROM b WHERE b.k=a.id HAVING FALSE)
+FROM a ORDER BY a.id
+----
+8 2 NULL
+52 NULL NULL
+
+# HAVING can keep the synthetic empty-input row if SUM is NULL.
+query II nosort
+WITH a(id) AS (VALUES (7),(23),(31)),
+     b(k, v) AS (VALUES (7,34),(23,CAST(NULL AS INT)))
+SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k=a.id HAVING SUM(v) IS NULL)
+FROM a ORDER BY a.id
+----
+7 NULL
+23 1
+31 0
+
+query II nosort
+WITH a(id) AS (VALUES (13),(34),(CAST(NULL AS INT))),
+     b(k,v) AS (VALUES (13,48),(NULL,7),(NULL,2))
+SELECT a.id, (SELECT COUNT(v) FROM b WHERE b.k IS NOT DISTINCT FROM a.id)
+FROM a ORDER BY a.id NULLS LAST
+----
+13 1
+34 0
+NULL 2
+
+query ITT nosort
+WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,9),(22,17),(53,41),(53,49),(53,73))
+SELECT a.id,
+       EXISTS (SELECT COUNT(*) FROM
+         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1) g HAVING COUNT(*)>1),
+       NOT EXISTS (SELECT COUNT(*) FROM
+         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1 OFFSET 1) g HAVING COUNT(*)>1)
+FROM a ORDER BY a.id
+----
+22 false true
+53 false true
+
+# A nested correlated aggregate is rejected before an unbound reference can execute.
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
+SELECT a.id,
+       (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
+FROM a ORDER BY a.id
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,49),(22,18))
+SELECT a.id, (
+  SELECT COUNT(*) FROM (SELECT MAX(b.v) FROM b WHERE b.k=a.id) g
+)
+FROM a ORDER BY a.id
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
+SELECT a.id FROM a
+WHERE EXISTS (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
+ORDER BY a.id
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
+SELECT a.id FROM a
+WHERE 0 IN (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
+SELECT a.id, summary.m FROM a LEFT JOIN LATERAL (
+  SELECT MAX(g.n) AS m FROM (SELECT COUNT(*)+1 AS n FROM b WHERE b.k=a.id) g
+) summary ON TRUE
+ORDER BY a.id
+
+# EXISTS observes row presence even when an aggregate value or a correlation key is NULL.
+query IT nosort
+WITH a(id) AS (VALUES (19),(47)), b(v) AS (VALUES (16),(39))
+SELECT a.id, EXISTS (SELECT SUM(b.v) FROM b WHERE b.v<a.id AND a.id<0)
+FROM a ORDER BY a.id
+----
+19 true
+47 true
+
+# EXISTS over a conjunctive correlation returns a Boolean for a NULL probe.
+query ITTT nosort
+WITH a(id,k,v) AS (VALUES (14,3,22),(38,NULL,61),(49,3,12)),
+     b(k,v) AS (VALUES (3,17),(NULL,53),(9,41))
+SELECT a.id,
+       EXISTS (SELECT 1 FROM b WHERE b.k=a.k AND b.v<a.v),
+       NOT EXISTS (SELECT 1 FROM b WHERE b.k=a.k AND b.v<a.v),
+       EXISTS (SELECT 1 FROM b WHERE b.k<>a.k AND b.v<a.v)
+FROM a ORDER BY a.id
+----
+14 true false false
+38 false true false
+49 false true false
+
+# Membership preserves both correlation predicates and left-side multiplicity.
+# An equality from membership and an inequality from correlation constrain the same key.
+query ITT nosort
+WITH a(k) AS (VALUES (9),(22),(57)), b(k) AS (VALUES (9),(22),(57))
+SELECT a.k,
+       a.k IN (SELECT b.k FROM b WHERE b.k>a.k),
+       a.k IN (SELECT b.k FROM b WHERE b.k>=a.k)
+FROM a ORDER BY a.k
+----
+9 false true
+22 false true
+57 false true
+
+# Distinct source decimals can map to the same actual comparison value.
+query TI rowsort
+WITH exact_vals(id, x) AS (VALUES
+       (34,CAST(2 AS DECIMAL(22,18))), (36,CAST(2.000000000000000007 AS DECIMAL(22,18))),
+       (62,CAST(6 AS DECIMAL(22,18))), (83,CAST(NULL AS DECIMAL(22,18)))),
+     float_vals(id, x) AS (VALUES (16,2e0),(29,4e0),(52,6e0),(79,6e0))
+SELECT 'float', id FROM float_vals
+WHERE x IN (SELECT CAST(x AS DOUBLE) FROM exact_vals)
+UNION ALL
+SELECT 'decimal', id FROM exact_vals
+WHERE CAST(x AS DOUBLE) IN (SELECT x FROM float_vals)
+----
+float 16
+float 52
+float 79
+decimal 34
+decimal 36
+decimal 62
+
+query I nosort
+WITH probes(id,k) AS (VALUES (4,9007199254740992),(8,9007199254740993),(16,9007199254740994)),
+     keys(k) AS (VALUES (9007199254740993),(9007199254740993),(9007199254740994),(NULL))
+SELECT probes.id FROM probes WHERE probes.k IN (SELECT k FROM keys) ORDER BY probes.id
+----
+8
+16
+
+# Unsupported quantified comparisons and deeper correlations report SQL errors.
+statement error InvalidSql SQL parse error
+SELECT CAST(NULL AS BIGINT) = ANY (SELECT SUM(x) FROM (VALUES (6)) t(x) WHERE FALSE)
+
+statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+WITH code(id,pair) AS (VALUES (6,43),(18,72)),
+     item(id,pair) AS (VALUES (21,43),(28,43),(34,72),(97,72)),
+     route(id,code_id) AS (VALUES (15,18),(50,6),(64,93))
+SELECT route.id,
+       (SELECT MIN(item.id) FROM item WHERE item.pair=
+         (SELECT code.pair FROM code WHERE code.id=route.code_id))
+FROM route ORDER BY route.id

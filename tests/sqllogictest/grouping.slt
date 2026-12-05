@@ -308,3 +308,43 @@ FROM fact f JOIN dim d ON f.k=d.k JOIN region r ON d.region=r.k GROUP BY r.label
 ----
 a 12 4
 b 6 2
+
+# Empty-input aggregate rows are still subject to filters above the aggregate.
+# Eliminating the inputs of a global aggregate cannot eliminate its output.
+query TI rowsort
+WITH src(k) AS (VALUES (6),(18),(21))
+SELECT family, n FROM (SELECT 'actual' AS family, COUNT(*) AS n FROM src) g
+WHERE family='absent'
+UNION ALL
+SELECT family, n FROM (
+  SELECT 'rollup' AS family, COUNT(*) AS n FROM src GROUP BY ROLLUP(k)
+) g WHERE family='absent'
+UNION ALL
+SELECT 'having', COUNT(*) FROM src HAVING (SELECT 13)>80
+----
+
+query TI nosort
+WITH src(k) AS (VALUES (6),(18),(21))
+SELECT family, total FROM (
+  SELECT 'active' AS family, COUNT(*) AS total FROM src WHERE k>10
+  UNION ALL SELECT 'archived', COUNT(*) FROM src
+) q WHERE family='active'
+----
+active 2
+
+# Sort order does not conflate a NULL key with the grand total.
+# A sorted run has two ordinary groups and a separate grand total with a NULL key.
+query TII rowsort
+WITH sorted AS (
+    SELECT * FROM (
+        SELECT 'orchard' AS site
+        UNION ALL SELECT 'orchard'
+        UNION ALL SELECT CAST(NULL AS VARCHAR)
+    ) t ORDER BY site NULLS LAST
+)
+SELECT site, GROUPING(site), COUNT(*) FROM sorted
+GROUP BY GROUPING SETS ((site), ())
+----
+orchard 0 2
+NULL 0 1
+NULL 1 3

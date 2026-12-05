@@ -185,3 +185,132 @@ query III
 SELECT STRLEN('雪'), STRLEN(''), STRLEN(CAST(NULL AS VARCHAR))
 ----
 3 0 NULL
+
+# Integer casts check the value after rounding at the signed boundaries.
+# The last representable double below 2^63 and -2^63 themselves fit.
+query II nosort
+SELECT CAST(9223372036854774784e0 AS BIGINT), CAST(-9223372036854775808e0 AS BIGINT)
+----
+9223372036854774784 -9223372036854775808
+
+query II nosort
+SELECT rank, TRY_CAST(val AS BIGINT)
+FROM (VALUES (3,9223372036854774784e0),(6,9223372036854775808e0),
+             (9,-9223372036854775808e0),(12,-9223372036854777856e0)) t(rank,val)
+ORDER BY rank
+----
+3 9223372036854774784
+6 NULL
+9 -9223372036854775808
+12 NULL
+
+statement error Overflow
+SELECT CAST(9223372036854775808e0 AS BIGINT)
+
+statement error Overflow
+SELECT CAST(-9223372036854777856e0 AS BIGINT)
+
+query II nosort
+SELECT CAST(2147483647.4e0 AS INT), CAST(-2147483648.4e0 AS INT)
+----
+2147483647 -2147483648
+
+query II nosort
+SELECT rank, TRY_CAST(val AS INT)
+FROM (VALUES (2,2147483647.4e0),(4,2147483647.5e0),
+             (6,-2147483648.4e0),(8,-2147483648.5e0),(10,2147483648e0)) t(rank,val)
+ORDER BY rank
+----
+2 2147483647
+4 NULL
+6 -2147483648
+8 NULL
+10 NULL
+
+statement error Overflow
+SELECT CAST(CAST(2147483648e0 AS REAL) AS INT)
+
+statement error Overflow
+SELECT CAST(2147483647.5e0 AS INT)
+
+query III nosort
+SELECT TRY_CAST(0e0/0e0 AS BIGINT), TRY_CAST(1e0/0e0 AS BIGINT), TRY_CAST(-1e0/0e0 AS INT)
+----
+NULL NULL NULL
+
+statement error Overflow
+SELECT CAST(0e0/0e0 AS BIGINT)
+
+statement error Overflow
+SELECT CAST(1e0/0e0 AS BIGINT)
+
+statement error Overflow
+SELECT CAST(-1e0/0e0 AS INT)
+
+# Decimal casts reject non-finite values and recheck the range after rounding.
+query ITT nosort
+WITH values_in(id,x) AS (VALUES (5,0e0/0e0),(11,1e0/0e0),(17,-1e0/0e0),(29,2.75e0))
+SELECT id, TRY_CAST(x AS DECIMAL(18,2)), TRY_CAST(x AS DECIMAL(38,0))
+FROM values_in ORDER BY id
+----
+5 NULL NULL
+11 NULL NULL
+17 NULL NULL
+29 2.75 3
+
+statement error InvalidSql Invalid decimal
+SELECT CAST(0e0/0e0 AS DECIMAL(18,2))
+
+statement error InvalidSql Invalid decimal
+SELECT CAST(1e0/0e0 AS DECIMAL(38,0))
+
+statement error InvalidSql Invalid decimal
+SELECT CAST(-1e0/0e0 AS DECIMAL(18,2))
+
+query TT nosort
+SELECT TRY_CAST(9999999999999999.995 AS DECIMAL(18,2)), CAST(-0.015 AS DECIMAL(5,2))
+----
+NULL -0.02
+
+statement error Overflow
+SELECT CAST(9999999999999999.995 AS DECIMAL(18,2))
+
+query T nosort
+SELECT SUM(TRY_CAST(x AS DECIMAL(12,2)))
+FROM (VALUES (0e0/0e0),(3.25e0),(-1.5e0)) t(x)
+----
+1.75
+
+# Exact comparisons retain fractional digits even when a common decimal type would be too wide.
+query ITTT nosort
+SELECT x, x BETWEEN 7.1 AND x, x>=7.5, x>=6.9999999999
+FROM (VALUES (-8),(0),(7),(8),(10)) t(x)
+ORDER BY x
+----
+-8 false false false
+0 false false false
+7 false false true
+8 true true true
+10 true true true
+
+statement error T0203
+SELECT x FROM (VALUES (CAST(3 AS INT))) t(x)
+UNION ALL SELECT CAST(0.7 AS DECIMAL(38,38))
+
+# Binary comparison need not materialize a common DECIMAL with more than 38 digits.
+query ITTT nosort
+WITH src(x) AS (VALUES (CAST(-2 AS INT)),(CAST(0 AS INT)),(CAST(3 AS INT)))
+SELECT x, x<>CAST(0.7 AS DECIMAL(38,38)), x>CAST(0.7 AS DECIMAL(38,38)), x=CAST(0.7 AS DECIMAL(38,38))
+FROM src ORDER BY x
+----
+-2 true false false
+0 true false false
+3 true true false
+
+query TTTTTTT nosort
+SELECT d>n, d=n, d IN (n, n+1), GREATEST(d,n), LEAST(d,n),
+       CAST(-8.10 AS DECIMAL(9,2))<CAST(-8 AS INT),
+       CAST(9223372036854775807 AS BIGINT)=CAST(9223372036854775807 AS DECIMAL(38,0))
+FROM (VALUES (CAST(8.50 AS DECIMAL(9,2)),CAST(8 AS INT))) t(d,n)
+----
+true false false 8.50 8.00 true true

@@ -214,3 +214,74 @@ query I nosort
 SELECT COUNT(*) FROM like_text WHERE id<0 AND text_value NOT LIKE '%!' ESCAPE '!'
 ----
 0
+
+# Filters above TopN and window ranking observe the original outer-join rows.
+# A filter above TopN observes the rows selected by TopN, including null-extended rows.
+query TI rowsort
+WITH route(id) AS (VALUES (11),(17),(23)),
+     depot(id, score) AS (VALUES (17,12))
+SELECT 'first', id FROM
+  (SELECT route.id, depot.score FROM route LEFT JOIN depot ON route.id=depot.id
+   ORDER BY depot.score DESC NULLS FIRST, route.id LIMIT 2) q
+WHERE score<28
+UNION ALL
+SELECT 'last', id FROM
+  (SELECT route.id, depot.score FROM route LEFT JOIN depot ON route.id=depot.id
+   ORDER BY depot.score DESC NULLS LAST, route.id LIMIT 2) q
+WHERE score<28
+----
+last 17
+
+query I nosort
+SELECT id FROM (
+  SELECT a.id, b.score
+  FROM (VALUES (10),(40),(60),(90)) a(id)
+  LEFT JOIN (VALUES (60,36),(90,24)) b(id,score) ON a.id=b.id
+  ORDER BY b.score DESC NULLS FIRST, a.id LIMIT 1 OFFSET 1
+) q
+WHERE score>4
+----
+
+query I nosort
+WITH ranked AS (
+    SELECT a.id, b.score
+    FROM (VALUES (10),(40),(60),(90)) a(id)
+    LEFT JOIN (VALUES (60,36),(90,24)) b(id,score) ON a.id=b.id
+    QUALIFY ROW_NUMBER() OVER (ORDER BY b.score DESC NULLS FIRST, a.id)<=2
+)
+SELECT id FROM ranked WHERE score>4
+----
+
+# Non-strict predicates can retain null-extended input rows.
+# Keep both a matching row with a NULL payload and a null-extended row.
+query TI rowsort
+WITH a(k) AS (VALUES (13), (37), (52)),
+     b(k, v) AS (VALUES (13,CAST(NULL AS INT)), (37,-9))
+SELECT 'coalesce', a.k FROM a LEFT JOIN b ON a.k=b.k WHERE COALESCE(b.v,24)=24
+UNION ALL SELECT 'disjunction', a.k FROM a LEFT JOIN b ON a.k=b.k WHERE b.v IS NULL OR b.v>0
+UNION ALL SELECT 'nullif', a.k FROM a LEFT JOIN b ON a.k=b.k WHERE NULLIF(b.v,-9) IS NULL
+UNION ALL SELECT 'strict', a.k FROM a LEFT JOIN b ON a.k=b.k WHERE ABS(b.v)>5
+----
+coalesce 13
+coalesce 52
+disjunction 13
+disjunction 52
+nullif 13
+nullif 37
+nullif 52
+strict 37
+
+query II rowsort
+SELECT a.k,b.k
+FROM (VALUES (27,0),(31,15),(45,0)) a(k,v)
+FULL JOIN (VALUES (17,0),(33,32),(45,81)) b(k,v) ON a.k=b.k
+WHERE COALESCE(a.v,b.v,0)=0
+----
+27 NULL
+45 45
+NULL 17
+
+# Unsupported ON subqueries fail before a join condition can execute.
+statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+SELECT a.k,b.k FROM (VALUES (17)) a(k) JOIN (VALUES (31)) b(k)
+ON NOT EXISTS (SELECT 1 WHERE FALSE)

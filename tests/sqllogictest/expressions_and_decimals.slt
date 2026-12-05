@@ -472,3 +472,113 @@ SELECT typeof(f + v), f + v = 1234567890.25e0, typeof(f - i), f - i = -123456789
 FROM (VALUES (CAST(0 AS REAL),CAST('1234567890.25' AS DECIMAL(18,2)),CAST(1234567890 AS BIGINT))) t(f,v,i)
 ----
 Float64 true Float64 true
+
+# Only rows that reach a CASE branch or condition can fail inside it.
+# A Boolean CASE used for filtering remains a guard for failures in each branch.
+query TI rowsort
+WITH src(id, raw, n) AS (VALUES (9,'17',6), (12,'bad',0), (18,'26',2), (23,'0',0), (29,NULL,NULL))
+SELECT 'then', id FROM src
+WHERE CASE WHEN REGEXP_LIKE(raw,'^[0-9]+$') THEN CAST(raw AS BIGINT)>0 ELSE FALSE END
+UNION ALL
+SELECT 'else', id FROM src
+WHERE CASE WHEN raw='bad' THEN FALSE ELSE CAST(raw AS BIGINT)>0 END
+UNION ALL
+SELECT 'condition', id FROM src
+WHERE CASE WHEN raw='bad' THEN FALSE WHEN CAST(raw AS BIGINT)>0 THEN TRUE END
+UNION ALL
+SELECT 'division', id FROM src
+WHERE CASE WHEN n<>0 THEN 48/n>0 ELSE FALSE END
+----
+then 9
+then 18
+else 9
+else 18
+condition 9
+condition 18
+division 9
+division 18
+
+# IS NOT NULL observes errors from its operand, including checked constant overflow.
+query I nosort
+SELECT 2147483647+1
+WHERE (2147483647+1) IS NOT NULL
+----
+2147483648
+
+statement error Overflow
+SELECT (CAST(2147483647 AS INT)+CAST(1 AS INT)) IS NOT NULL
+
+statement error Overflow
+SELECT seq FROM (VALUES (17),(28)) t(seq)
+WHERE (CAST(2147483647 AS INT)+CAST(1 AS INT)) IS NOT NULL
+
+statement error Overflow
+SELECT a.n FROM (VALUES (17)) a(n) JOIN (VALUES (29)) b(n)
+ON (CAST(9223372036854775807 AS BIGINT)+CAST(1 AS BIGINT)) IS NOT NULL
+
+query ITT nosort
+WITH readings(id,v) AS (VALUES (9,0.18),(17,0.20),(31,0.71),(49,NULL))
+SELECT id, v>ROUND(0.20,800), v<=ROUND(0.20,800)
+FROM readings ORDER BY id
+----
+9 false true
+17 false true
+31 true false
+49 NULL NULL
+
+# Substrings use character offsets, and an empty string is a non-NULL value.
+query IIIII nosort
+WITH readings(s) AS (VALUES (''),('!m'),('ax'),(''),(NULL))
+SELECT COUNT(*) FILTER (WHERE s=''), COUNT(*) FILTER (WHERE s>'!m'),
+       COUNT(*) FILTER (WHERE NOT(s>'!m')), COUNT(DISTINCT s), COUNT(s)
+FROM readings
+----
+2 1 3 3 4
+
+query IITT nosort
+SELECT LENGTH(SUBSTRING('frost' FROM 9 FOR 3)), LENGTH(SUBSTRING('frost' FROM 2 FOR 0)),
+       SUBSTRING('frost' FROM 0 FOR 3), SUBSTRING('frost' FROM -1 FOR 3)
+----
+0 0 fr t
+
+query IIT nosort
+SELECT LENGTH('q̈✈️'), OCTET_LENGTH('q̈✈️'), REVERSE('q̈✈️')='️✈̈q'
+----
+4 9 true
+
+# Calendar arithmetic clamps month ends. Date-to-timestamp casts check the timestamp range.
+query TTTTTT nosort
+SELECT STRFTIME(TIMESTAMP '1993-04-17 00:00:00' - INTERVAL '7 minutes','%F/%T'),
+       STRFTIME(TIMESTAMP '1988-12-31 23:59:59.999999' + INTERVAL '1 microsecond','%F/%T.%f'),
+       STRFTIME(TIMESTAMP '2008-01-31 03:42:05' + INTERVAL '1 month','%F/%T'),
+       STRFTIME(TIMESTAMP '2007-03-31 03:42:05' - INTERVAL '1 month','%F/%T'),
+       STRFTIME(TIMESTAMP '2007-01-31 03:42:05' + INTERVAL '1 month 3 days','%F/%T'),
+       STRFTIME(TIMESTAMP '1961-06-01 23:59:59' + INTERVAL '3 seconds','%F/%T')
+----
+1993-04-16/23:53:00 1989-01-01/00:00:00.000000 2008-02-29/03:42:05 2007-02-28/03:42:05 2007-03-03/03:42:05 1961-06-02/00:00:02
+
+statement error Overflow
+SELECT CAST(DATE '312345-06-10' AS TIMESTAMP)
+
+query T nosort
+SELECT TRY_CAST(DATE '312345-06-10' AS TIMESTAMP)
+----
+NULL
+
+statement error Overflow
+SELECT d> TIMESTAMP '2030-04-10 00:00:00'
+FROM (VALUES (DATE '312345-06-10')) t(d)
+
+statement error Overflow
+SELECT d FROM (VALUES (DATE '312345-06-10')) t(d)
+UNION ALL SELECT TIMESTAMP '2030-04-10 00:00:00'
+
+query TT rowsort
+WITH src(id, d) AS (VALUES (9,DATE '312345-06-10'), (17,DATE '2031-08-19'))
+SELECT 'offset', STRFTIME(CAST(d AS TIMESTAMP),'%F/%T')
+FROM (SELECT d FROM src ORDER BY id OFFSET 1) t
+UNION ALL
+SELECT 'filtered', STRFTIME(CAST(d AS TIMESTAMP),'%F/%T') FROM src WHERE id=17
+----
+offset 2031-08-19/00:00:00
+filtered 2031-08-19/00:00:00

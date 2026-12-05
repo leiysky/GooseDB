@@ -38,6 +38,7 @@ use goose_vector::Vector;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::column::writer::ColumnWriter;
+use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::properties::WriterVersion;
 use parquet::file::reader::ChunkReader;
@@ -442,6 +443,63 @@ fn exact_filter_on_unprojected_column_survives_parquet_fallback() {
             payloads,
             vec![ScalarValue::Int64(10), ScalarValue::Int64(13)]
         );
+    }
+}
+
+#[test]
+fn missing_parquet_statistics_preserve_extrema_and_null_rows() {
+    let with_stats = Fixture::new("with-stats.parquet");
+    let without_stats = Fixture::new("without-stats.parquet");
+    for (fixture, statistics, values, levels) in [
+        (&with_stats, EnabledStatistics::Chunk, [18, 32], [1, 1, 0]),
+        (&without_stats, EnabledStatistics::None, [-9, 84], [1, 0, 1]),
+    ] {
+        let mut file = writer(
+            &fixture.0,
+            "message r { OPTIONAL INT64 reading; }",
+            WriterProperties::builder()
+                .set_statistics_enabled(statistics)
+                .build(),
+        );
+        let mut group = file.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let ColumnWriter::Int64ColumnWriter(w) = column.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&values, Some(&levels), None).unwrap();
+        column.close().unwrap();
+        let row_group = group.close().unwrap();
+        assert_eq!(
+            row_group.column(0).statistics().is_some(),
+            statistics == EnabledStatistics::Chunk,
+        );
+        file.close().unwrap();
+    }
+
+    let source = ParquetTableSource::open(
+        "readings",
+        vec![with_stats.0.clone(), without_stats.0.clone()],
+    )
+    .unwrap();
+    assert!(source.column_stats("reading").is_none_or(|stats| {
+        stats.min_value.is_none() && stats.max_value.is_none() && stats.null_count.is_none()
+    }));
+
+    let high = Expr::BinaryExpr {
+        left: Box::new(col("reading")),
+        op: BinaryOp::Gt,
+        right: Box::new(lit(ScalarValue::Int64(75))),
+        data_type: DataType::Boolean,
+    };
+    let is_null = Expr::IsNull(Box::new(col("reading")));
+    for (filter, expected) in [(high, 1), (is_null, 2)] {
+        let (morsels, _) = source.plan_morsels(Some(&[]), &[filter], 2).unwrap();
+        let rows: usize = morsels
+            .iter()
+            .flat_map(|morsel| source.read_morsel(morsel, 2).unwrap())
+            .map(|batch| batch.active_rows())
+            .sum();
+        assert_eq!(rows, expected);
     }
 }
 
