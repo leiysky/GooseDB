@@ -116,11 +116,24 @@ mod tests {
                 Some("T0103"),
             ),
             (
-                "SELECT TIMESTAMPTZ(3) '2001-02-03 04:05:06+00'",
-                "TIMESTAMPTZ(3)",
+                "SELECT TIMESTAMPTZ '2001-02-03 04:05:06.1234567+00'",
+                "'2001-02-03 04:05:06.1234567+00'",
                 None,
                 Some("T0103"),
             ),
+            (
+                "SELECT '雪',\nCAST(1 AS DECIMAL)",
+                "DECIMAL",
+                None,
+                Some("T0107"),
+            ),
+            (
+                "SELECT TRY_CAST(1 AS NUMERIC)",
+                "NUMERIC",
+                None,
+                Some("T0107"),
+            ),
+            ("CREATE TEMP TABLE t (v DEC)", "DEC", None, Some("T0107")),
             ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
             (
                 "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",
@@ -151,6 +164,32 @@ mod tests {
             );
             assert_eq!(err.diagnostic.map(|d| d.id()), id, "{sql}: {err}");
         }
+    }
+
+    #[test]
+    fn sql_numeric_type_declarations() {
+        let sql =
+            "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(24), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";
+        let SqlStatement::Query(plan) = sql_to_plan(sql, &test_catalog()).unwrap() else {
+            panic!("expected a query")
+        };
+        let types: Vec<_> = plan
+            .schema()
+            .fields
+            .into_iter()
+            .map(|f| f.data_type)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                DataType::Float64,
+                DataType::Float32,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::Decimal(10, 0),
+                DataType::Decimal(10, 2)
+            ]
+        );
     }
 
     #[test]

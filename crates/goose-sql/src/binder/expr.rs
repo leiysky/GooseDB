@@ -723,7 +723,7 @@ fn bind_typed_string(ts: &ast::TypedString) -> exn::Result<UntypedExpr, SqlError
             let days = parse_date32(&raw).map_err(SqlError::from)?;
             Ok(UntypedExpr::Literal(ScalarValue::Date32(days)))
         }
-        "TIMESTAMP" if ts.data_type.time_zone != Some(true) => {
+        "TIMESTAMP" | "TIMESTAMPTZ" => {
             let micros = goose_function::temporal::parse_timestamp_literal(&raw)
                 .ok_or_else(|| SqlError::invalid_sql("Invalid UTC timestamp literal"))?;
             Ok(UntypedExpr::Literal(ScalarValue::TimestampMicros(micros)))
@@ -826,24 +826,31 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "UINT" | "UINTEGER" | "UINT32" => D::UInt32,
         "UBIGINT" | "UINT64" => D::UInt64,
         "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => D::Binary,
+        "FLOAT" if dt.precision.is_none() => D::Float64,
         "FLOAT" | "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,
         "DOUBLE" | "DOUBLE PRECISION" | "FLOAT64" | "FLOAT8" => D::Float64,
         "DEC" | "DECIMAL" | "NUMERIC" => {
-            let p = dt
-                .precision
-                .unwrap_or(18)
-                .try_into()
-                .map_err(|_| SqlError::invalid_sql("Invalid precision"))?;
-            let s = dt
-                .scale
-                .unwrap_or(if dt.precision.is_some() { 0 } else { 3 })
-                .try_into()
-                .map_err(|_| SqlError::invalid_sql("Invalid scale"))?;
-            goose_ir::decimal::decimal_type(p, s).map_err(SqlError::from)?
+            let precision = dt.precision.ok_or_else(|| {
+                let mut error = SqlError::invalid_sql(format!(
+                    "{name} requires precision. Specify {name}(p) or {name}(p,s)."
+                ))
+                .with_span(dt.span);
+                error.diagnostic = Some(goose_ir::TypeDiagnostic::DecimalPrecisionRequired);
+                error
+            })?;
+            let p = precision.try_into().map_err(|_| {
+                SqlError::invalid_sql("Invalid decimal precision").with_span(dt.span)
+            })?;
+            let s =
+                dt.scale.unwrap_or(0).try_into().map_err(|_| {
+                    SqlError::invalid_sql("Invalid decimal scale").with_span(dt.span)
+                })?;
+            goose_ir::decimal::decimal_type(p, s)
+                .map_err(|err| SqlError::from(err).with_span(dt.span))?
         }
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
         "DATE" => D::Date32,
-        "TIMESTAMP" => D::TimestampMicros,
+        "TIMESTAMP" | "TIMESTAMPTZ" => D::TimestampMicros,
         "JSON" | "JSONB" | "VARIANT" => D::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })

@@ -15,13 +15,13 @@ goose uses a typed columnar system with checked arithmetic, `Decimal128`, `Binar
 | `UInt16` | `USMALLINT`, `UINT16`, `SMALLINT UNSIGNED`, `INT2 UNSIGNED` | Unsigned 16-bit integer |
 | `UInt32` | `UINTEGER`, `UINT32`, `UINT`, `INT UNSIGNED`, `INTEGER UNSIGNED`, `INT4 UNSIGNED` | Unsigned 32-bit integer |
 | `UInt64` | `UBIGINT`, `UINT64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | Unsigned 64-bit integer |
-| `Float32` | `FLOAT`, `REAL`, `FLOAT4` | IEEE 754 32-bit float |
-| `Float64` | `DOUBLE`, `DOUBLE PRECISION`, `FLOAT64`, `FLOAT8` | IEEE 754 64-bit float |
-| `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer (`1 <= p <= 38`, `0 <= s <= p`; bare `(18, 3)`, `DECIMAL(p)` is `(p, 0)`) |
+| `Float32` | `REAL`, `FLOAT4`, `FLOAT32`, `FLOAT(p)` | IEEE 754 32-bit float |
+| `Float64` | `FLOAT`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT64`, `FLOAT8` | IEEE 754 64-bit float |
+| `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer. Precision is required (`1 <= p <= 38`). Scale defaults to zero (`0 <= s <= p`). |
 | `Utf8` | `VARCHAR`, `CHAR`, `CHARACTER`, `TEXT`, `STRING` | UTF-8 string (inline `<= 12 B`; `16 MiB` result cap) |
 | `Binary` | `BINARY`, `VARBINARY`, `BYTEA`, `BLOB` | Raw bytes; hex literal `X'...'`, displayed as `\x...` |
 | `Date32` | `DATE` | Signed 32-bit days since `1970-01-01` (`DATE 'YYYY-MM-DD'`) |
-| `TimestampMicros` | `TIMESTAMP` | Signed 64-bit UTC microseconds since epoch (`CAST(utf8 AS TIMESTAMP)` accepts `Z` and `±HH:MM`) |
+| `TimestampMicros` | `TIMESTAMP`, `TIMESTAMPTZ` | Signed 64-bit UTC microseconds since epoch. A literal or cast accepts up to six fractional digits. An omitted offset means UTC. Explicit offsets can be `Z`, `±HH`, or `±HH:MM`. |
 | `Variant` | `VARIANT`, `JSON`, `JSONB` | Binary semi-structured value with sorted unique object keys |
 | `Null` | `NULL` literal | Coerces to any type |
 

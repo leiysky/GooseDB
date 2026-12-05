@@ -43,6 +43,7 @@ impl SourceSpan {
 pub enum TypeDiagnostic {
     NoCommonType,
     InvalidLiteral,
+    DecimalPrecisionRequired,
     NoMatchingSignature,
 }
 
@@ -51,6 +52,7 @@ impl TypeDiagnostic {
         match self {
             Self::NoCommonType => "T0101",
             Self::InvalidLiteral => "T0103",
+            Self::DecimalPrecisionRequired => "T0107",
             Self::NoMatchingSignature => "T0201",
         }
     }

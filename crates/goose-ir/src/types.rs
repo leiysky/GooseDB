@@ -1521,7 +1521,14 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
         time
     } else if let Some(index) = time.find(['+', '-']) {
         let (time, zone) = time.split_at(index);
-        let (hours, minutes) = zone[1..].split_once(':').ok_or_else(invalid)?;
+        let zone_hours = &zone[1..];
+        let (hours, minutes) = match zone_hours.split_once(':') {
+            Some(parts) => parts,
+            None if zone_hours.len() == 2 && zone_hours.bytes().all(|b| b.is_ascii_digit()) => {
+                (zone_hours, "00")
+            }
+            None => return Err(invalid()),
+        };
         let hours: i64 = hours
             .parse()
             .ok()
@@ -1555,6 +1562,7 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
         .filter(|n| (0..60).contains(n))
         .ok_or_else(invalid)?;
     if parts.next().is_some()
+        || fraction.len() > 6
         || (time.contains('.') && fraction.is_empty())
         || !fraction.bytes().all(|c| c.is_ascii_digit())
     {

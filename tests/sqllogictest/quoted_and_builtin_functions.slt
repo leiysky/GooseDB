@@ -365,8 +365,12 @@ MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET a=1
 statement error InvalidSql Unsupported typed string literal: TIME
 SELECT time '12:00' FROM (VALUES (7)) t(time)
 
-statement error InvalidSql Unsupported typed string literal: TIMESTAMPTZ
-SELECT timestamptz '2001-02-03 04:05:06+00' FROM (VALUES (8)) t(timestamptz)
+query TT
+SELECT timestamptz '2001-02-03 04:05:06+00' = TIMESTAMP '2001-02-03 04:05:06',
+       CAST('2001-02-03 04:05:06+02:30' AS TIMESTAMPTZ) = TIMESTAMP '2001-02-03 01:35:06'
+FROM (VALUES (8)) t(timestamptz)
+----
+true true
 
 query II nosort
 SELECT time AS "12:00", "timestamptz" 'stamp' FROM (VALUES (7,8)) t(time,timestamptz)

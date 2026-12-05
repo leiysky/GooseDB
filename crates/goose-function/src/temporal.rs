@@ -673,8 +673,5 @@ pub fn eval_try_strptime(
 
 /// Parses an ISO date or timestamp literal in UTC.
 pub fn parse_timestamp_literal(text: &str) -> Option<i64> {
-    let text = text.trim();
-    ["%F %T.%f", "%FT%T.%f", "%F %T", "%FT%T", "%F"]
-        .iter()
-        .find_map(|fmt| format::parse(text, fmt, format::FormatStyle::Posix).map(|v| v.0))
+    goose_ir::types::parse_iso_timestamp_micros(text).ok()
 }

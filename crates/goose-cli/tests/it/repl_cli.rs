@@ -345,6 +345,15 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
                 ],
             ),
             (
+                "SELECT 1;\nSELECT '雪',\n  CAST(1 AS NUMERIC)",
+                &[
+                    "T0107",
+                    "bad.sql:3:13",
+                    "3 |   CAST(1 AS NUMERIC)",
+                    "^^^^^^^",
+                ],
+            ),
+            (
                 "SELECT CASE\n WHEN TRUE THEN 1\n ELSE '错' END",
                 &[
                     "T0101",
