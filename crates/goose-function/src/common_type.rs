@@ -92,6 +92,10 @@ pub fn common_type(
         .iter()
         .map(|input| {
             let mut ty = &input.data_type;
+            // Untyped NULL takes the finished type and contributes no precision of its own.
+            if *ty == DataType::Null {
+                return Ok((ty, input.span));
+            }
             if let (Some(to), Some(value)) = (&target, input.literal) {
                 if &value.data_type() == to || coerce_literal(value, to).is_some() {
                     ty = to;

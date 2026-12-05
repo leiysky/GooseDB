@@ -327,6 +327,12 @@ mod tests {
                 assert_eq!(&sql[related.start..related.end], a, "{sql}");
             }
         }
+        let sql = format!("SELECT COALESCE(0.1, NULL, {whole})");
+        let error = sql_to_plan(&sql, &catalog).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], whole);
+        let related = error.related_span.unwrap();
+        assert_eq!(&sql[related.start..related.end], "0.1");
         let sql = format!("SELECT 0, {whole}, 0 UNION (SELECT l.*, r.*, 0 FROM (SELECT 0 a) l, (SELECT {fractional} b) r LIMIT 1)");
         let err = sql_to_plan(&sql, &catalog).unwrap_err();
         assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0203"), "{err}");
