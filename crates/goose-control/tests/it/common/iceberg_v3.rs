@@ -107,6 +107,9 @@ pub fn build_s3_iceberg_v3(
             3,
         )
         .unwrap();
+        // Rewriting the manifest changes its length, and the list records that
+        // length; keep the two consistent or a reader reports a mismatch.
+        m_entry.manifest_length = std::fs::metadata(&m_path).unwrap().len() as i64;
         m_entry.manifest_path = to_s3(&m_entry.manifest_path);
     }
     write_manifest_list_with_meta(
