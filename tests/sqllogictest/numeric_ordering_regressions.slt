@@ -281,7 +281,7 @@ FROM (VALUES (0e0/0e0),(3.25e0),(-1.5e0)) t(x)
 ----
 1.75
 
-# Exact comparisons retain fractional digits even when a common decimal type would be too wide.
+# Exact comparisons retain fractional digits on either side of an integer bound.
 query ITTT nosort
 SELECT x, x BETWEEN 7.1 AND x, x>=7.5, x>=6.9999999999
 FROM (VALUES (-8),(0),(7),(8),(10)) t(x)

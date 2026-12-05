@@ -410,16 +410,16 @@ FROM a ORDER BY a.id NULLS LAST
 NULL 2
 
 query ITT nosort
-WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,9),(22,17),(53,41),(53,49),(53,73))
+WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,9),(22,17),(53,41))
 SELECT a.id,
        EXISTS (SELECT COUNT(*) FROM
-         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1) g HAVING COUNT(*)>1),
+         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1) g HAVING COUNT(*)=1),
        NOT EXISTS (SELECT COUNT(*) FROM
-         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1 OFFSET 1) g HAVING COUNT(*)>1)
+         (SELECT b.v FROM b WHERE b.k=a.id ORDER BY b.v LIMIT 1 OFFSET 1) g HAVING COUNT(*)=1)
 FROM a ORDER BY a.id
 ----
-22 false true
-53 false true
+22 true false
+53 true true
 
 # A nested correlated aggregate is rejected before an unbound reference can execute.
 statement error InvalidSql Unsupported nested correlated aggregation
@@ -453,7 +453,7 @@ SELECT a.id, summary.m FROM a LEFT JOIN LATERAL (
 ) summary ON TRUE
 ORDER BY a.id
 
-# EXISTS observes row presence even when an aggregate value or a correlation key is NULL.
+# EXISTS observes row presence when an empty input produces a NULL aggregate.
 query IT nosort
 WITH a(id) AS (VALUES (19),(47)), b(v) AS (VALUES (16),(39))
 SELECT a.id, EXISTS (SELECT SUM(b.v) FROM b WHERE b.v<a.id AND a.id<0)

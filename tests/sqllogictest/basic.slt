@@ -348,19 +348,19 @@ ORDER BY score DESC LIMIT 2 OFFSET 1
 
 # Ordering determines which rows OFFSET and LIMIT consume.
 query I nosort
-SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
-ORDER BY rank_key NULLS FIRST LIMIT 10
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT)),(13,4),(41,2)) t(seq, rank_key)
+ORDER BY rank_key NULLS FIRST LIMIT 1 OFFSET 1
 ----
-29
+41
 
 query I nosort
-SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
-ORDER BY rank_key NULLS LAST
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT)),(13,4),(41,2)) t(seq, rank_key)
+ORDER BY rank_key NULLS LAST LIMIT 1 OFFSET 1
 ----
-29
+13
 
 query I nosort
-SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT))) t(seq, rank_key)
+SELECT seq FROM (VALUES (29,CAST(NULL AS BIGINT)),(13,4),(41,2)) t(seq, rank_key)
 ORDER BY rank_key NULLS LAST LIMIT 0
 ----
 
