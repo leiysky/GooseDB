@@ -21,6 +21,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod cpu;
+pub use cpu::QueryCpuScope;
 mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
@@ -70,6 +72,7 @@ pub struct FragmentAttempt {
 
 #[derive(Debug, Default)]
 struct ScanProgress {
+    cpu: Arc<Mutex<cpu::CpuState>>,
     cancelled: Option<Arc<AtomicBool>>,
     read_admission: std::sync::OnceLock<ReadAdmission>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,

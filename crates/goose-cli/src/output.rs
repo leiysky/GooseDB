@@ -58,10 +58,6 @@ pub(crate) fn bytes(value: u64) -> String {
     )
 }
 
-pub(crate) fn rows_count(value: u64) -> String {
-    scaled_count(value, 1000, &["", "k", "M", "G", "T", "P", "E"])
-}
-
 pub(crate) fn memory_limit(limit: Option<usize>) -> String {
     limit.map_or_else(|| "unlimited".to_owned(), |n| bytes(n as u64))
 }

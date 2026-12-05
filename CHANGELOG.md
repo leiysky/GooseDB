@@ -6,7 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
 
-- Long-running CLI queries show scan progress and rows/s and MB/s on terminal stderr.
+- Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show an eight-second history of query CPU utilization alongside the numeric scan percentage.
 
 - Estimate Parquet equality and IN filters from row-group statistics. EXPLAIN distinguishes the estimated distinct count from its upper bound when groups overlap.
 

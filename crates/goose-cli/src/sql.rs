@@ -253,7 +253,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 if capture.is_some() {
                     crate::profile::start().map_err(CliError::internal)?;
                 }
-                let result = local.execute_interruptible(sql, cfg.mode.explain, &mut interrupt);
+                let result = local.execute_interruptible(sql, &cfg.mode, &mut interrupt);
                 if let Some(path) = &capture {
                     crate::profile::finish(
                         path,
@@ -392,7 +392,7 @@ impl LocalSql {
     fn execute_interruptible(
         self: &Arc<Self>,
         sql: &str,
-        explain: bool,
+        mode: &repl::ReplSettings,
         interrupt: &mut repl::Interrupt,
     ) -> exn::Result<QueryOutput, CliError> {
         let local = self.clone();
@@ -400,11 +400,12 @@ impl LocalSql {
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = interrupted.clone();
         let global = goose_ir::GlobalContext::current();
+        let explain = mode.explain;
         let mut query = tokio::task::spawn_blocking(move || {
             let _scope = global.enter();
             local.execute(&sql, explain, &signal)
         });
-        let mut progress = repl::ProgressLine::new();
+        let mut progress = repl::ProgressLine::new(mode.editor.color);
         tokio::runtime::Handle::current().block_on(async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(151), Duration::from_millis(105));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -593,7 +594,7 @@ impl Connection {
                 if sql.edit_workspace(text, out)? {
                     return Ok(None);
                 }
-                let result = sql.execute_interruptible(text, mode.explain, interrupt)?;
+                let result = sql.execute_interruptible(text, mode, interrupt)?;
                 render_sql_output(
                     &result,
                     &mode.render,

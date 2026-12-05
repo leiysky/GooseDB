@@ -255,6 +255,10 @@ pub struct JobProgressDto {
     pub planned_scan_bytes: Option<u64>,
     pub estimated_scan_bytes: Option<u64>,
     pub spilled_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_capacity: Option<u64>,
     pub active_workers: usize,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -355,6 +359,7 @@ impl JobRecord {
                 self.progress.completed_scan_bytes,
                 self.progress.planned_scan_bytes,
             ) = budget.scan_bytes();
+            (self.progress.cpu_ns, self.progress.cpu_capacity) = budget.query_cpu().unzip();
             self.progress.charged_scan_bytes = budget.charged_bytes();
         }
     }

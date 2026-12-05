@@ -675,6 +675,7 @@ fn send_stage_rpc(
         {
             let mut workers = env.stages.static_progress.lock();
             let prior = workers.entry(addr.to_owned()).or_default();
+            goose_vector::ScanByteBudget::current().observe_worker_cpu(addr, progress.cpu);
             goose_vector::ScanByteBudget::current()
                 .merge_static_snapshot(prior, env.job_id, progress);
         }
@@ -910,6 +911,7 @@ impl Coordinator {
                 ))
             }
             ExecutionMode::DistributedTcp { worker_addrs } => {
+                goose_vector::ScanByteBudget::current().set_cpu_workers(worker_addrs);
                 goose_vector::ScanByteBudget::current().set_distributed_execution_id(job_id);
                 if worker_addrs.is_empty() {
                     exn::bail!(DistributedError::internal(
@@ -1035,8 +1037,12 @@ impl Coordinator {
                             while finished.recv_timeout(Duration::from_millis(150))
                                 == Err(RecvTimeoutError::Timeout)
                             {
-                                let workers: Vec<_> =
-                                    stages.static_progress.lock().keys().cloned().collect();
+                                let mut workers = worker_addrs.clone();
+                                for addr in stages.static_progress.lock().keys() {
+                                    if !workers.contains(addr) {
+                                        workers.push(addr.clone());
+                                    }
+                                }
                                 for addr in workers {
                                     if finished.try_recv().is_err_and(|e| {
                                         e == std::sync::mpsc::TryRecvError::Disconnected
@@ -1049,11 +1055,14 @@ impl Coordinator {
                                         )
                                     {
                                         let mut seen = stages.static_progress.lock();
+                                        budget.observe_worker_cpu(&addr, sample.cpu);
                                         budget.merge_static_snapshot(
                                             seen.entry(addr).or_default(),
                                             job_id,
                                             &sample,
                                         );
+                                    } else {
+                                        budget.observe_worker_cpu(&addr, None);
                                     }
                                 }
                             }

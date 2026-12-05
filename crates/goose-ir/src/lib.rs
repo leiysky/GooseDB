@@ -112,6 +112,7 @@ pub use expr::UnaryOp;
 pub use global::GlobalContext;
 pub use global::GlobalContextBuilder;
 pub use global::GlobalContextGuard;
+pub use global::ThreadCpuClock;
 pub use global::WithGlobalContext;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;

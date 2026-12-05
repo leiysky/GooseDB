@@ -14,7 +14,7 @@ GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may
 
 After [building the CLI](#build-from-source), run `goose` to see the available commands. Run `goose sql` in a terminal to open the REPL. Type `?` for help or `.quit` to exit.
 
-For scripts, pass SQL as an argument or on standard input. Queries lasting over two seconds show scan progress and throughput on an interactive stderr. `--timing` writes elapsed time to stderr, so a pipe can consume the rows on stdout. `goose config show` lists the active client settings and their sources.
+For scripts, pass SQL as an argument or on standard input. Queries lasting over two seconds show the scan percentage and eight seconds of query CPU usage on an interactive color terminal. `--timing` writes elapsed time to stderr, so a pipe can consume the rows on stdout. `goose config show` lists the active client settings and their sources.
 
 ```sh
 printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing

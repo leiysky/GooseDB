@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "global/cpu_clock.rs"]
+mod cpu_clock;
 use std::any::Any;
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -33,6 +35,8 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+
+pub use cpu_clock::ThreadCpuClock;
 
 #[derive(Clone, Copy)]
 enum HostMode {
@@ -119,7 +123,7 @@ impl HostMode {
     target_pointer_width = "64",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn native_thread_cpu_ns() -> Option<u64> {
+fn native_clock_ns(clock: i32) -> Option<u64> {
     use std::ffi::c_int;
     use std::ffi::c_long;
     #[repr(C)]
@@ -130,17 +134,25 @@ fn native_thread_cpu_ns() -> Option<u64> {
     unsafe extern "C" {
         fn clock_gettime(id: c_int, time: *mut Timespec) -> c_int;
     }
-    #[cfg(target_os = "linux")]
-    const THREAD_CPU: c_int = 3;
-    #[cfg(target_os = "macos")]
-    const THREAD_CPU: c_int = 16;
     let mut time = Timespec {
         seconds: 0,
         nanoseconds: 0,
     };
     // SAFETY: time is a writable, aligned timespec for the target C ABI.
-    (unsafe { clock_gettime(THREAD_CPU, &mut time) } == 0)
+    (unsafe { clock_gettime(clock, &mut time) } == 0)
         .then(|| time.seconds as u64 * 1_000_000_000 + time.nanoseconds as u64)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn native_thread_cpu_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    const THREAD_CPU: i32 = 3;
+    #[cfg(target_os = "macos")]
+    const THREAD_CPU: i32 = 16;
+    native_clock_ns(THREAD_CPU)
 }
 
 #[cfg(not(all(

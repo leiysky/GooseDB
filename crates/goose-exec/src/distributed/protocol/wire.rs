@@ -1065,8 +1065,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M4 includes per-shard scan inventories and completed range bytes.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M4");
+/// X3M5 adds live per-job executor CPU time and capacity to worker progress.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M5");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1075,6 +1075,10 @@ pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
 }
 
 fn write_stage_snapshot(w: &mut BufWriter, snapshot: &goose_vector::WorkerScanSnapshot) {
+    w.opt_u64(snapshot.cpu.map(|v| v.0));
+    if let Some((_, capacity)) = snapshot.cpu {
+        w.u64(capacity);
+    }
     for value in snapshot.counters {
         w.u64(value);
     }
@@ -1092,6 +1096,10 @@ fn read_stage_snapshot(
     r: &mut BufReader<'_>,
 ) -> exn::Result<goose_vector::WorkerScanSnapshot, DistributedError> {
     Ok(goose_vector::WorkerScanSnapshot {
+        cpu: match r.opt_u64()? {
+            Some(n) => Some((n, r.u64()?)),
+            None => None,
+        },
         counters: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
         shards: r.read_vec(|r| {
             Ok(goose_vector::ShardSnapshot {
