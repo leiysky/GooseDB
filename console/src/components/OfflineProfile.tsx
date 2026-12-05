@@ -2,11 +2,24 @@ import { useEffect, useRef, useState } from "react";
 import type { ProfileNodeDto } from "../types";
 import { ProfileDag } from "./ProfileDag";
 
-interface Bar { start: number; width: number; label: string; category: string }
+interface Details { operator_id?: string; input_rows?: number; output_rows?: number; pipeline?: number; driver?: number }
+interface Bucket { count: number; states: Record<string, number> }
+interface Bar { start: number; width: number; label: string; category: string; details?: Details; bucket?: Bucket }
+interface Group extends Details {
+  tid: number; operator: string; phase?: string; state: string; wall_ns: number; thread_cpu_ns?: number;
+}
+interface Driver { pipeline: number; driver: number; state: string; wall_ns: number }
+interface Selection { label: string; ids?: string[]; group?: Group; bar?: Bar; lane?: string }
+interface Focus { bar: Bar; lane: number }
+
 interface Lane { name: string; bars: Bar[] }
 interface Chart { title: string; unit: string; extent: number; lanes: Lane[] }
 export interface OfflineReport {
-  query_id: number;
+  query_id: string;
+  sql: string | null;
+  groups: Group[];
+  driver_intervals: Driver[];
+  window_us: number;
   wall_ms: number;
   profile: ProfileNodeDto | null;
   charts: Chart[];
@@ -28,7 +41,7 @@ function firstVisible(bars: Bar[], start: number) {
   return low;
 }
 
-function ProfileChart({ chart }: { chart: Chart }) {
+function ProfileChart({ chart, onSelect, focus }: { chart: Chart; onSelect: (s: Selection) => void; focus?: Focus }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const container = useRef<HTMLDivElement>(null);
   const [pixels, setPixels] = useState(800);
@@ -78,6 +91,17 @@ function ProfileChart({ chart }: { chart: Chart }) {
     });
   }, [chart, duration, end, height, margin, pixels, plotWidth, start]);
 
+  useEffect(() => {
+    if (!focus) return;
+    const {bar, lane} = focus;
+    const pad = Math.max(bar.width * .15, chart.extent / 1_000_000);
+    setWindow([Math.max(0, bar.start - pad), Math.min(chart.extent, bar.start + bar.width + pad)]);
+    if (container.current) {
+      container.current.scrollTop = lane * laneHeight;
+      container.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [focus, chart.extent]);
+
   function hit(event: React.MouseEvent<HTMLCanvasElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
     const x = event.clientX - rect.left;
@@ -109,20 +133,102 @@ function ProfileChart({ chart }: { chart: Chart }) {
       <div ref={container} className="offline-lanes">
         <canvas ref={canvas} style={{ width: "100%", height }} aria-label={chart.title}
           onMouseMove={(event) => setSelected(hit(event))}
-          onClick={(event) => { const selected = hit(event); if (selected?.bar.width) setWindow([selected.bar.start, selected.bar.start + selected.bar.width]); }} />
+          onMouseLeave={() => setSelected(null)}
+          onClick={(event) => {
+            const target = hit(event);
+            if (target) onSelect({ ...target, label: target.bar.label, ids: target.bar.details?.operator_id ? [target.bar.details.operator_id] : [] });
+          }} />
       </div>
-      <p className="offline-caption">{selected ? `${selected.lane} · ${selected.bar.label} · ${selected.bar.width.toLocaleString()} ${chart.unit}` : "Point to an interval for details, or click to zoom."}</p>
+      <p className="offline-caption">{selected ? describe(selected.bar, selected.lane, chart.unit) : "Point to an interval for measurements. Click to keep its details open."}</p>
     </> : <p>No samples in the query window.</p>}
   </section>;
 }
 
+function number(value: number | null | undefined) {
+  return value == null ? "unmeasured" : value.toLocaleString(undefined, {maximumFractionDigits: 3});
+}
+
+function describe(bar: Bar, lane: string, unit: string) {
+  const parts = [lane, bar.label, bar.category, `${number(bar.width)} ${unit}`];
+  if (bar.details && bar.category !== "driver") {
+    parts.push(`rows in ${number(bar.details.input_rows)} / out ${number(bar.details.output_rows)}`);
+  }
+  return parts.join(" · ");
+}
+
+function stateTotals(rows: {state: string; wall_ns: number}[]) {
+  const totals = new Map<string, number>();
+  for (const row of rows) totals.set(row.state, (totals.get(row.state) ?? 0) + row.wall_ns);
+  return [...totals].sort((a,b) => b[1] - a[1]);
+}
+
+function Measurements({ selection, report, locate }: { selection: Selection; report: OfflineReport; locate: (target: Focus) => void }) {
+  const {bar, group, ids} = selection;
+  const groups = group ? [group] : report.groups.filter(g => g.operator_id && ids?.includes(g.operator_id));
+  const totals = stateTotals(groups);
+  const timeline = report.charts.find(c => c.unit === "µs");
+  let first: Focus | undefined;
+  if (timeline) {
+    for (const [index, lane] of timeline.lanes.entries()) {
+      const match = lane.bars.find(b => bar ? b === bar : Boolean(b.details?.operator_id && ids?.includes(b.details.operator_id)));
+      if (match && (!first || match.start < first.bar.start)) first = {bar: match, lane: index};
+    }
+  }
+  const waits = totals.filter(([name]) => !["compute", "spill", "scheduler idle", "unattributed"].includes(name));
+  return <section className="offline-detail" aria-label="Selected measurements">
+    <h3>{selection.label}</h3>
+    {bar && <p>{describe(bar, selection.lane ?? "", bar.category === "cpu" ? "samples" : "µs")}</p>}
+    {bar?.bucket && <>
+      <p>{number(bar.start)}–{number(bar.start + bar.width)} µs · {number(bar.bucket.count)} recorded intervals</p>
+      <dl>{Object.entries(bar.bucket.states).map(([state, us]) => <div key={state}><dt>{state}</dt><dd>{number(us)} µs</dd></div>)}</dl>
+    </>}
+    {bar?.category === "driver" && <p>Logical driver · pipeline {bar.details?.pipeline} · driver {bar.details?.driver}. This time can overlap thread activity.</p>}
+    {groups.length > 0 ? <>
+      <p>{ids?.length ? `Instance ${ids.join(", ")} · ` : ""}{group ? `Thread ${group.tid} · ${group.phase ?? group.state}` : "Totals across recorded threads"}</p>
+      <dl><div><dt>Exclusive thread wall time</dt><dd>{number(groups.reduce((n,g) => n + g.wall_ns, 0) / 1e6)} ms</dd></div>
+        <div><dt>Thread CPU time</dt><dd>{groups.every(g => g.thread_cpu_ns != null) ? number(groups.reduce((n,g) => n + g.thread_cpu_ns!, 0) / 1e6) + " ms" : "unmeasured"}</dd></div>
+        {group && <><div><dt>Input rows</dt><dd>{number(group.input_rows)}</dd></div><div><dt>Output rows</dt><dd>{number(group.output_rows)}</dd></div></>}
+      </dl>
+      <h4>Wait reasons</h4>
+      {waits.length ? <dl>{waits.map(([state, ns]) => <div key={state}><dt>{state}</dt><dd>{number(ns / 1e6)} ms</dd></div>)}</dl> : <p>No operator wait recorded in this selection.</p>}
+    </> : !bar?.bucket && bar?.category !== "cpu" && bar?.category !== "driver" && <p>Instance-level wait totals are unavailable for this selection.</p>}
+    {first && <button type="button" onClick={() => first && locate(first)}>Show recorded interval</button>}
+  </section>;
+}
+
 export function OfflineProfile({ report }: { report: OfflineReport }) {
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [focus, setFocus] = useState<Focus>();
+  const details = useRef<HTMLDivElement>(null);
+  const choose = (s: Selection) => {
+    setSelection(s);
+    requestAnimationFrame(() => details.current?.scrollIntoView({block:"nearest"}));
+  };
+  const timeline = report.charts.find(c => c.unit === "µs");
+  const grouped = timeline?.lanes.reduce((total,lane) => total + lane.bars.reduce((n,b) => n + (b.bucket?.count ?? 0), 0), 0) ?? 0;
+  const idle = report.groups.filter(g => g.state === "scheduler idle" || g.state === "unattributed");
   return <main className="offline-report">
     <h1>Query {report.query_id} profile</h1>
-    <p>{report.wall_ms.toLocaleString()} ms</p>
+    <p>Query wall time · {number(report.wall_ms)} ms</p>
+    {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
     <h2>Operators</h2>
-    <ProfileDag profile={report.profile} />
-    {report.dropped_intervals > 0 && <p>{report.dropped_intervals.toLocaleString()} timeline intervals were dropped during capture.</p>}
-    {report.charts.map(chart => <ProfileChart chart={chart} key={chart.title} />)}
+    {report.profile && <ProfileDag profile={report.profile} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
+    {report.groups.length > 0 && <label className="offline-picker">Recorded operator groups
+      <select aria-label="Recorded operator group" value={selection?.group ? report.groups.indexOf(selection.group) : ""} onChange={e => {
+        if (e.target.value === "") { setSelection(null); return; }
+        const group = report.groups[Number(e.target.value)];
+        choose({group, label: group.operator, ids: group.operator_id ? [group.operator_id] : []});
+      }}>
+        <option value="">Select a group</option>
+        {report.groups.map((g,i) => <option key={i} value={i}>{g.operator} · {g.state} · {g.phase ?? "all phases"} · thread {g.tid} · pipeline {g.pipeline ?? "–"} / driver {g.driver ?? "–"} · instance {g.operator_id ?? "unrecorded"}</option>)}
+      </select>
+    </label>}
+    <div ref={details}>{selection && <Measurements selection={selection} report={report} locate={setFocus} />}</div>
+    {idle.length > 0 && <details><summary>Thread idle and unattributed time</summary><dl>{stateTotals(idle).map(([s,n]) => <div key={s}><dt>{s}</dt><dd>{number(n/1e6)} ms</dd></div>)}</dl></details>}
+    {report.driver_intervals.length > 0 && <details><summary>Logical driver waits</summary><table className="goose-table"><thead><tr><th>Pipeline</th><th>Driver</th><th>State</th><th>Time (ms)</th></tr></thead>
+      <tbody>{report.driver_intervals.map((d,i) => <tr key={i}><td>{d.pipeline}</td><td>{d.driver}</td><td>{d.state}</td><td>{number(d.wall_ns/1e6)}</td></tr>)}</tbody></table></details>}
+    {report.dropped_intervals > 0 && <p>{number(report.dropped_intervals)} intervals dropped during capture. Operator summaries include their time.</p>}
+    {grouped > 0 && <p>{number(grouped)} recorded intervals grouped for export in {number(report.window_us)} µs windows. Operator summaries retain their original values.</p>}
+    {report.charts.map(chart => <ProfileChart chart={chart} key={chart.title} onSelect={choose} focus={chart === timeline ? focus : undefined} />)}
   </main>;
 }

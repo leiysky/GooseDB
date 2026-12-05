@@ -62,7 +62,21 @@ and constructing the lookup table. Child intervals contribute CPU once. Input
 rows are counted when the build begins. Exclusive wall intervals use fastant;
 the system monotonic and Unix clocks align those intervals with external samples.
 
-Open `capture/profile.html` in a browser to inspect the Console operator tree, the execution timeline and the CPU stacks sampled during the query. The HTML contains the data and viewer. Hover over an interval or frame for its details, click it to zoom and use the slider to move through the visible range. Add `--svg` to write `capture/profile.svg` for a static figure.
+Double-click `capture/profile.html` to open the interactive report offline. The file includes its scripts, styles, operator metrics, timeline and available CPU samples. Use **Zoom in**, **Pan** and **Reset** to navigate. Hover for exclusive interval duration and recorded row counts. Click an interval, an operator in the tree, or choose a recorded group with the keyboard to inspect its wait reasons. **Show recorded interval** returns to the matching timeline region. Driver waits can overlap thread activity. Per-thread totals can exceed query wall time.
+
+Export a saved capture without running SQL or starting a sampler:
+
+```sh
+goose profile export capture --out report.html
+goose profile export capture --out shared.html --no-sql
+goose profile export capture --out preview.svg
+```
+
+The SVG is a static preview for an issue or document. Add `--svg` during capture to also produce `profile.svg`. HTML reports include the recorded SQL when available. Use `--no-sql` to omit the SQL and plan arguments. Using it during capture also skips writing `query.sql`. Query result rows are excluded from reports.
+
+A saved directory needs `trace.json` and `profile.json`. Optional `result.json` provides the tree, `cpu.json` provides sampled stacks, and `query.sql` provides the original statement. The tree links to waits through recorder instance IDs from the same capture. Older trees without these IDs can still be explored through their recorded groups. The report distinguishes unavailable metrics from measured zeros.
+
+Each HTML or SVG is limited to 16 MiB. When necessary, the exporter combines nearby intervals on the same track and shows their time range, count and per-state accumulated duration. Operator summaries retain the original counts. The report lists capture-time drops separately. Re-exporting the same inputs with the same binary and options produces identical bytes. If the destination cannot be written within the limit, its previous contents are preserved.
 
 For the operator tree of an ordinary local or remote query, save it from the same execution:
 
@@ -70,7 +84,7 @@ For the operator tree of an ordinary local or remote query, save it from the sam
 goose sql --profile --export operators.html 'SELECT count(*) FROM sample.tpch.orders'
 ```
 
-In the REPL, enter `.profile --export operators.html` and run a query. Each completed query replaces the profile in that file. Use `.profile off` to stop exporting. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
+In the REPL, enter `.profile --export operators.html` (or `.profile --export --no-sql operators.html`) and run a query. Each completed query replaces the profile in that file. Use `.profile off` to stop exporting. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
 
 `profile.json` records the query window, OS thread IDs, physical operator
 instances, input and output row counts where observed, and exclusive thread CPU

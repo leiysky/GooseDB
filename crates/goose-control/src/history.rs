@@ -83,6 +83,9 @@ pub struct ScanTimingDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    /// Process-local recorder identities. Strings preserve all 64 bits in JSON viewers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_operator_ids: Vec<String>,
     pub operator: String,
     pub metrics: MetricsDto,
     pub children: Vec<ProfileNodeDto>,
@@ -211,6 +214,15 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
 
 pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
     ProfileNodeDto {
+        local_operator_ids: if node.metrics.incomplete_local_cost {
+            Vec::new()
+        } else {
+            node.metrics
+                .local_operator_ids
+                .iter()
+                .map(u64::to_string)
+                .collect()
+        },
         operator: goose_io::redact_uri_in_text(&node.operator),
         metrics: metrics_to_dto(&node.metrics),
         children: node.children.iter().map(profile_node_to_dto).collect(),

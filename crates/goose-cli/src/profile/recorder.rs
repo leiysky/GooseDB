@@ -382,6 +382,12 @@ fn operator_cost(id: u64) -> Option<goose_ir::timeline::OperatorCost> {
     seen.then_some(cost)
 }
 
+pub(crate) fn capture_id() -> Option<String> {
+    CAPTURE
+        .get()
+        .map(|capture| format!("{}-{}", std::process::id(), capture.clock_start.unix_ns))
+}
+
 pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
     let clock_end = super::clocks::Clock::now();

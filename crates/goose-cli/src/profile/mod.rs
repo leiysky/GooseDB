@@ -26,13 +26,17 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
+pub(super) use recorder::capture_id;
 pub(super) use recorder::finish;
 pub(super) use recorder::start;
 
 const CAPTURE_DIR: &str = "GOOSE_PROFILE_CAPTURE_DIR";
 
 #[derive(clap::Args, Debug)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(crate) struct Args {
+    #[command(subcommand)]
+    command: Option<ProfileCommand>,
     /// One SQL statement
     #[arg(required_unless_present = "file", conflicts_with = "file")]
     sql: Option<String>,
@@ -40,11 +44,14 @@ pub(crate) struct Args {
     #[arg(long, short)]
     file: Option<PathBuf>,
     /// New directory for this capture
-    #[arg(long)]
-    out: PathBuf,
+    #[arg(long, required = true)]
+    out: Option<PathBuf>,
     /// Also write a static vector image of the query timeline and sampled CPU stacks.
     #[arg(long)]
     svg: bool,
+    /// Omit SQL text and SQL details in operator labels from the report.
+    #[arg(long)]
+    no_sql: bool,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -55,6 +62,21 @@ pub(crate) struct Args {
     scratch_dir: Option<PathBuf>,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum ProfileCommand {
+    /// Open an existing capture and export an offline HTML report or static SVG.
+    Export {
+        /// Directory containing profile.json and trace.json.
+        capture: PathBuf,
+        /// Destination file (.html or .svg).
+        #[arg(long)]
+        out: PathBuf,
+        /// Omit SQL text and SQL details in operator labels.
+        #[arg(long)]
+        no_sql: bool,
+    },
+}
+
 pub(super) fn capture_path() -> Option<PathBuf> {
     goose_ir::GlobalContext::current()
         .env_var_os(CAPTURE_DIR)
@@ -62,8 +84,20 @@ pub(super) fn capture_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn run(args: &Args) -> io::Result<()> {
-    fs::create_dir(&args.out)?;
-    let out = args.out.canonicalize()?;
+    if let Some(ProfileCommand::Export {
+        capture,
+        out,
+        no_sql,
+    }) = &args.command
+    {
+        return export::from_capture(capture, out, *no_sql);
+    }
+    let out = args
+        .out
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing capture directory"))?;
+    fs::create_dir(out)?;
+    let out = out.canonicalize()?;
     let exe = std::env::current_exe()?;
     let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--profile"]
         .map(Into::into)
@@ -127,6 +161,10 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         .arg(exe)
         .args(&sql_args)
         .env(CAPTURE_DIR, &out)
+        .env(
+            "GOOSE_PROFILE_SAVE_SQL",
+            if args.no_sql { "0" } else { "1" },
+        )
         .env_remove("GOOSE_ENDPOINT")
         .env_remove("GOOSE_CONNECTION")
         .env_remove("GOOSE_CONFIG")
@@ -150,7 +188,10 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         }
     }
     samples::clip(&out)?;
-    export::capture_report(&out, args.svg)?;
+    export::from_capture(&out, &out.join("profile.html"), args.no_sql)?;
+    if args.svg {
+        export::from_capture(&out, &out.join("profile.svg"), true)?;
+    }
     eprintln!("Offline report: {}", out.join("profile.html").display());
     eprintln!(
         "Timeline: {}\nCPU flame graph: samply load {}",

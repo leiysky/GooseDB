@@ -975,6 +975,7 @@ dialog#auth-dialog::backdrop {
 }
 
 .offline-report {
+  height: 100%; overflow-y: auto;
   max-width: 1440px; margin: 0 auto; padding: clamp(16px, 3vw, 48px);
   color: var(--ink); background: var(--bg);
 }
@@ -986,3 +987,12 @@ dialog#auth-dialog::backdrop {
 .offline-lanes { max-height: 70vh; overflow: auto; background: white; }
 .offline-lanes canvas { display: block; cursor: crosshair; }
 .offline-caption { min-height: 1.5rem; font-size: .85rem; color: var(--ink-2); overflow-wrap: anywhere; }
+.offline-report details { margin: .75rem 0; }
+.offline-report summary, .offline-report button { cursor: pointer; }
+.offline-sql pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; background: var(--surface); }
+.offline-picker { display: flex; gap: .7rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
+.offline-picker select { max-width: 100%; border: 1px solid var(--border-soft); padding: .4rem; }
+.offline-detail { margin: .75rem 0; padding: 1rem; border: 1px solid var(--border-soft); background: var(--surface); }
+.offline-detail h3, .offline-detail h4 { font-weight: 650; }
+.offline-report dl > div { display: flex; gap: 1rem; justify-content: space-between; max-width: 32rem; }
+.offline-detail button { margin-top: .5rem; text-decoration: underline; }

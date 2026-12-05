@@ -623,12 +623,20 @@ impl Session {
             }
             ".timer" => toggle(value, &mut self.settings.timer, output)?,
             ".profile" if value.split_whitespace().next() == Some("--export") => {
-                let path = commands::unquote(value["--export".len()..].trim());
+                let args = value["--export".len()..].trim();
+                let no_sql = args.split_whitespace().next() == Some("--no-sql");
+                let path = if no_sql {
+                    args["--no-sql".len()..].trim_start()
+                } else {
+                    args
+                };
+                let path = commands::unquote(path);
                 if path.is_empty() {
                     exn::bail!(CliError::invalid_arg(
                         ".profile --export requires a file path"
                     ));
                 }
+                self.settings.render.no_sql = no_sql;
                 self.settings.render.profile_export = Some(commands::expand_path(path));
                 self.settings.profile = true;
             }

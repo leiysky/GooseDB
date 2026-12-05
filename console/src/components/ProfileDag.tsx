@@ -479,10 +479,12 @@ function JobDiagnosticsStrip({ job }: { job?: JobRecord | null }) {
 
 export function ProfileDag({
   profile,
+  onSelect,
   job,
   running = false,
 }: {
   profile: ProfileNodeDto | null | undefined;
+  onSelect?: (node: ProfileNodeDto) => void;
   job?: JobRecord | null;
   running?: boolean;
 }) {
@@ -588,7 +590,7 @@ export function ProfileDag({
           {hotspot && (
             <button
               className="pill err cursor-pointer"
-              onClick={() => setSelectedId(hotspot.id)}
+              onClick={() => { setSelectedId(hotspot.id); onSelect?.(hotspot.node); }}
               title="Click to inspect hotspot operator"
             >
               Hotspot: {hotspot.node.operator.slice(0, 26)} ({fmtMs(hotspot.selfMs)})
@@ -778,7 +780,7 @@ export function ProfileDag({
                       <button
                         key={en.id}
                         type="button"
-                        onClick={() => setSelectedId(en.id)}
+                        onClick={() => { setSelectedId(en.id); onSelect?.(en.node); }}
                         style={{
                           position: "absolute",
                           left: en.x,
@@ -878,7 +880,7 @@ export function ProfileDag({
                     <tr
                       key={en.id}
                       className={`cursor-pointer ${effectiveSelectedId === en.id ? "selected" : ""}`}
-                      onClick={() => setSelectedId(en.id)}
+                      onClick={() => { setSelectedId(en.id); onSelect?.(en.node); }}
                     >
                       <td>
                         <div

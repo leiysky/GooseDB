@@ -68,6 +68,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 
 #[derive(Clone)]
 pub(crate) struct RenderOptions {
+    pub(crate) no_sql: bool,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub(crate) format: OutputFormat,
     pub(crate) max_rows: usize,
@@ -80,9 +81,22 @@ pub(crate) struct RenderOptions {
 }
 
 impl RenderOptions {
+    pub(crate) fn export_profile(
+        &self,
+        result: &QueryOutput,
+        sql: &str,
+        enabled: bool,
+    ) -> io::Result<()> {
+        if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
+            crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(format: OutputFormat) -> Self {
         Self {
             profile_export: None,
+            no_sql: false,
             format,
             max_rows: 0,
             max_width: 0,
@@ -934,9 +948,6 @@ pub(crate) fn render_sql_output(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> io::Result<()> {
-    if let Some(path) = options.profile_export.as_deref().filter(|_| show_profile) {
-        crate::profile::export::operator_report(path, res)?;
-    }
     if show_explain && !res.plans.is_empty() {
         out.flush()?;
         writeln!(err, "{}", res.plans)?;
@@ -983,7 +994,7 @@ pub(crate) fn render_sql_output(
                 .sink_summary
                 .as_ref()
                 .and_then(|s| s.aggregated_encode_report(res.wall_ms));
-            let response = json!({
+            let mut response = json!({
                 "query_id": res.query_id,
                 "routing_mode": res.routing_mode,
                 "wall_ms": res.wall_ms,
@@ -994,6 +1005,9 @@ pub(crate) fn render_sql_output(
                 "encode_report": encode_report,
                 "profile": if show_profile { serde_json::to_value(&res.profile).ok() } else { None },
             });
+            if let Some(id) = crate::profile::capture_id() {
+                response["capture_id"] = id.into();
+            }
             writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
         }
     }

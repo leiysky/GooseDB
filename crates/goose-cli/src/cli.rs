@@ -451,6 +451,9 @@ pub struct SqlArgs {
         value_name = "FILE"
     )]
     pub export: Option<PathBuf>,
+    /// Omit SQL text and SQL details in the offline operator report.
+    #[arg(long, requires = "export")]
+    pub no_sql: bool,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",

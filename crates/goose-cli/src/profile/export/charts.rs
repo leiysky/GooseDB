@@ -15,102 +15,34 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::io::{self};
-use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 #[derive(Serialize)]
 pub(super) struct Chart {
-    title: &'static str,
-    unit: &'static str,
-    extent: f64,
-    lanes: Vec<Lane>,
+    pub(super) title: &'static str,
+    pub(super) unit: &'static str,
+    pub(super) extent: f64,
+    pub(super) lanes: Vec<Lane>,
 }
 
 #[derive(Default, Serialize)]
-struct Lane {
-    name: String,
-    bars: Vec<Bar>,
+pub(super) struct Lane {
+    pub(super) name: String,
+    pub(super) bars: Vec<Bar>,
 }
 
-#[derive(Serialize)]
-struct Bar {
-    start: f64,
-    width: f64,
-    label: String,
-    category: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Trace {
-    #[serde(rename = "traceEvents")]
-    events: Vec<Event>,
-    dropped: u64,
-}
-
-#[derive(Deserialize)]
-struct Event {
-    name: String,
-    ph: String,
-    pid: u64,
-    tid: u64,
-    cat: Option<String>,
-    ts: Option<f64>,
-    dur: Option<f64>,
-    args: EventArgs,
-}
-
-#[derive(Deserialize)]
-struct EventArgs {
-    name: Option<String>,
-    phase: Option<String>,
-}
-
-pub(super) fn timeline(trace: Trace) -> (Chart, u64) {
-    let mut lanes = BTreeMap::<(u64, u64), Lane>::new();
-    let mut extent = 0.0_f64;
-    for event in trace.events {
-        if event.ph == "M" && event.name == "thread_name" {
-            if let Some(name) = event.args.name {
-                lanes.entry((event.pid, event.tid)).or_default().name = name;
-            }
-        } else if let ("X", Some(start), Some(width)) = (event.ph.as_str(), event.ts, event.dur) {
-            let lane = lanes.entry((event.pid, event.tid)).or_default();
-            let label = match event.args.phase {
-                Some(phase) => format!("{} / {phase}", event.name),
-                None => event.name,
-            };
-            extent = extent.max(start + width);
-            lane.bars.push(Bar {
-                start,
-                width,
-                label,
-                category: event.cat.unwrap_or_default(),
-            });
-        }
-    }
-    let lanes = lanes
-        .into_iter()
-        .filter_map(|((_, tid), mut lane)| {
-            lane.name = if lane.name.is_empty() {
-                format!("Thread {tid}")
-            } else {
-                format!("{} ({tid})", lane.name)
-            };
-            lane.bars.sort_by(|a, b| a.start.total_cmp(&b.start));
-            (!lane.bars.is_empty()).then_some(lane)
-        })
-        .collect();
-    (
-        Chart {
-            title: "Execution timeline",
-            unit: "µs",
-            lanes,
-            extent,
-        },
-        trace.dropped,
-    )
+#[derive(Default, Serialize)]
+pub(super) struct Bar {
+    pub(super) start: f64,
+    pub(super) width: f64,
+    pub(super) label: String,
+    pub(super) category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) details: Option<super::timeline::Details>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bucket: Option<super::timeline::Bucket>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +60,7 @@ struct Library {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Thread {
+    pid: Option<serde_json::Value>,
     samples: Samples,
     stack_table: Stacks,
     frame_table: Frames,
@@ -170,10 +103,15 @@ struct Node {
     children: BTreeMap<String, Node>,
 }
 
-pub(super) fn flame(cpu: CpuProfile) -> io::Result<Chart> {
+pub(super) fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid CPU sample stack");
     let mut root = Node::default();
     for thread in cpu.threads {
+        if thread.pid.as_ref().is_some_and(|value| {
+            value.as_u64().or_else(|| value.as_str()?.parse().ok()) != Some(pid)
+        }) {
+            return Err(io::Error::other("cpu.json belongs to a different process"));
+        }
         let function_names = thread
             .func_table
             .name
@@ -252,6 +190,7 @@ pub(super) fn flame(cpu: CpuProfile) -> io::Result<Chart> {
                 width: node.count as f64,
                 label: name.clone(),
                 category: "cpu".into(),
+                ..Bar::default()
             });
             stack.push((node, depth + 1, start));
             start += node.count;
@@ -274,69 +213,67 @@ fn xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(super) fn write_svg(path: &Path, charts: &[Chart]) -> io::Result<()> {
+pub(super) fn write_svg(mut out: impl Write, charts: &[Chart]) -> io::Result<()> {
     let height: usize = charts.iter().map(|chart| 60 + chart.lanes.len() * 22).sum();
-    super::write_file(path, |file| {
-        let mut out = io::BufWriter::new(file);
+
+    writeln!(
+        out,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 1200 {height}"><title>GooseDB query profile</title><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#18181b">"##
+    )?;
+    let mut y = 0;
+    for chart in charts {
+        y += 34;
         writeln!(
             out,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 1200 {height}"><title>GooseDB query profile</title><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#18181b">"##
+            r#"<text x="10" y="{y}" font-size="19">{} · {:.0} {}</text>"#,
+            chart.title, chart.extent, chart.unit
         )?;
-        let mut y = 0;
-        for chart in charts {
-            y += 34;
+        y += 10;
+        for lane in &chart.lanes {
             writeln!(
                 out,
-                r#"<text x="10" y="{y}" font-size="19">{} · {:.0} {}</text>"#,
-                chart.title, chart.extent, chart.unit
+                r#"<text x="10" y="{}" font-size="12">{}</text>"#,
+                y + 15,
+                xml(&lane.name)
             )?;
-            y += 10;
-            for lane in &chart.lanes {
+            for bar in &lane.bars {
+                let scale = 970.0 / chart.extent.max(1.0);
+                let color = match bar.category.as_str() {
+                    "compute" => "#247865",
+                    "spill" => "#a45220",
+                    "cpu" => "#b04d29",
+                    "driver" => "#6656a3",
+                    _ => "#4788a4",
+                };
                 writeln!(
                     out,
-                    r#"<text x="10" y="{}" font-size="12">{}</text>"#,
-                    y + 15,
-                    xml(&lane.name)
+                    r#"<rect x="{:.3}" y="{y}" width="{:.3}" height="18" fill="{color}"><title>{} · {:.2} {}</title></rect>"#,
+                    220.0 + bar.start * scale,
+                    bar.width * scale,
+                    xml(&bar.label),
+                    bar.width,
+                    chart.unit
                 )?;
-                for bar in &lane.bars {
-                    let scale = 970.0 / chart.extent.max(1.0);
-                    let color = match bar.category.as_str() {
-                        "compute" => "#247865",
-                        "spill" => "#a45220",
-                        "cpu" => "#b04d29",
-                        "driver" => "#6656a3",
-                        _ => "#4788a4",
-                    };
+                let width = bar.width * scale;
+                if width >= 65.0 {
+                    let label: String = bar
+                        .label
+                        .chars()
+                        .take(((width - 8.0) / 7.0) as usize)
+                        .collect();
                     writeln!(
                         out,
-                        r#"<rect x="{:.3}" y="{y}" width="{:.3}" height="18" fill="{color}"><title>{} · {:.2} {}</title></rect>"#,
-                        220.0 + bar.start * scale,
-                        bar.width * scale,
-                        xml(&bar.label),
-                        bar.width,
-                        chart.unit
+                        r##"<text x="{:.3}" y="{}" font-family="monospace" font-size="10" fill="white" pointer-events="none">{}</text>"##,
+                        224.0 + bar.start * scale,
+                        y + 13,
+                        xml(&label)
                     )?;
-                    let width = bar.width * scale;
-                    if width >= 65.0 {
-                        let label: String = bar
-                            .label
-                            .chars()
-                            .take(((width - 8.0) / 7.0) as usize)
-                            .collect();
-                        writeln!(
-                            out,
-                            r##"<text x="{:.3}" y="{}" font-family="monospace" font-size="10" fill="white" pointer-events="none">{}</text>"##,
-                            224.0 + bar.start * scale,
-                            y + 13,
-                            xml(&label)
-                        )?;
-                    }
                 }
-                y += 22;
             }
-            y += 16;
+            y += 22;
         }
-        writeln!(out, "</g></svg>")?;
-        out.flush()
-    })
+        y += 16;
+    }
+    writeln!(out, "</g></svg>")?;
+    out.flush()
 }

@@ -159,6 +159,7 @@ export interface MetricsDto {
 }
 
 export interface ProfileNodeDto {
+  local_operator_ids?: string[];
   operator: string;
   metrics: MetricsDto;
   children: ProfileNodeDto[];

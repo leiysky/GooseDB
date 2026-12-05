@@ -51,7 +51,7 @@ const HELP: &[(&str, &str)] = &[
     (".headers [on|off]", "Set or show column headers"),
     (".timer [on|off]", "Set or show statement timing"),
     (
-        ".profile [on|off|--export FILE]",
+        ".profile [on|off|--export [--no-sql] FILE]",
         "Set or show execution profiles",
     ),
     (".explain [on|off]", "Set or show query plans"),

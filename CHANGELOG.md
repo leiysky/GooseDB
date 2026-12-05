@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Export an offline operator profile with `goose sql --profile --export FILE`. A local `goose profile` capture now includes an interactive HTML report, with a static SVG available through `--svg`.
+- Export an offline operator profile with `goose sql --profile --export FILE`. View live or saved local captures offline with exact operator wait summaries and a size-bounded timeline. Share HTML reports with `--no-sql` or export a static SVG.
 
 
 - Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Use `goose sql` for piped input. Query timing (including `.timer`) goes to stderr in every output format. The REPL accepts `?` for help, and an invalid statement start points to the offending SQL. Shared deployment files keep the SQL database and workspace under `[client]` and server defaults under `[server]`.

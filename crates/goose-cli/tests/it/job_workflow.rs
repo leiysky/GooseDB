@@ -84,6 +84,7 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
         .split_once("<script id=\"goose-profile\" type=\"application/json\">")
         .unwrap();
     let exported: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(exported["sql"], sql);
     assert_eq!(exported["profile"], json["profile"]);
     assert!(exported.get("rows").is_none());
     fn scan(node: &Value) -> Option<&Value> {
