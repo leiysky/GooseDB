@@ -131,6 +131,23 @@ fn fixture(sources: &[Source]) -> (Resolver, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
+async fn configured_source_errors_stop_before_next_provider() {
+    for (source, key, value) in [
+        (Source::Env, "AWS_ACCESS_KEY_ID", "fixture"),
+        (Source::Env, "AWS_SESSION_TOKEN", "fixture"),
+        (Source::Profile, "AWS_CONFIG_FILE", "/unreadable"),
+    ] {
+        let (mut resolver, calls) = fixture(&[source, Source::Container]);
+        resolver.ctx.sts = Context::new().with_env(StaticEnv {
+            home_dir: None,
+            envs: [(key.into(), value.into())].into(),
+        });
+        assert!(resolver.get().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn explicit_order_uses_only_selected_source() {
     for (sources, key, count) in [
         (vec![Source::Env, Source::Imds], "env-id", 0),
@@ -266,13 +283,18 @@ async fn s3_replays_once_only_on_explicit_expiration() {
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let (resolver, identity_calls) = fixture(&[Source::Container]);
-        let transport = WorkloadTransport {
+        let resolver = Arc::new(resolver);
+        let wire = crate::aws_credentials::transport::SigningTransport {
+            resolver: resolver.clone(),
             inner: HttpTransporter::new(Endpoint {
                 code,
                 xml,
                 calls: calls.clone(),
             }),
-            resolver: Arc::new(resolver),
+        };
+        let transport = WorkloadTransport {
+            resolver,
+            inner: HttpTransporter::new(wire),
         };
         let req = Request::put("https://example.s3.us-east-1.amazonaws.com/object")
             .body(Buffer::from("test content".as_bytes()))

@@ -32,12 +32,14 @@ use crate::object_store::ObjectStore;
 use crate::IoError;
 
 const LIFETIME_MS: i64 = 900_000;
-const RANGE_TIME_MS: i64 = 360_000;
+const QUEUED_MS: i64 = LIFETIME_MS + 1;
 
 #[derive(Debug, Default)]
 struct Clock {
     elapsed: AtomicI64,
     issued: AtomicUsize,
+    expires: AtomicI64,
+    received: AtomicUsize,
 }
 impl HttpSend for ArcClock {
     async fn http_send(
@@ -46,21 +48,79 @@ impl HttpSend for ArcClock {
     ) -> reqsign_core::Result<http::Response<Bytes>> {
         assert_eq!(req.uri().host(), Some("169.254.170.2"));
         let now = self.0.elapsed.load(Ordering::SeqCst);
+        self.0.expires.store(now + LIFETIME_MS, Ordering::SeqCst);
         let expiration = chrono::DateTime::from_timestamp_millis(now + LIFETIME_MS)
             .unwrap()
             .to_rfc3339();
         let generation = self.0.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        let body = serde_json::json!({"AccessKeyId":format!("fixture-{generation}"),"SecretAccessKey":"fixture","Token":"fixture-session","Expiration":expiration});
+        let body = serde_json::json!({"AccessKeyId":format!("fixture-{generation}"),"SecretAccessKey":"fixture","Token":format!("session-{generation}"),"Expiration":expiration});
         Ok(http::Response::new(Bytes::from(body.to_string())))
     }
 }
 #[derive(Debug, Clone)]
 struct ArcClock(Arc<Clock>);
 
-pub struct RotatingStore {
-    data: Bytes,
+struct Receiver {
     clock: Arc<Clock>,
-    resolver: Resolver,
+    data: Bytes,
+}
+impl opendal::HttpTransport for Receiver {
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let generation = self.clock.issued.load(Ordering::SeqCst);
+        let auth = req.headers()["authorization"].to_str().unwrap();
+        assert!(auth.contains(&format!("Credential=fixture-{generation}/")));
+        assert_eq!(
+            req.headers()["x-amz-security-token"].to_str().unwrap(),
+            format!("session-{generation}")
+        );
+        assert!(
+            self.clock.elapsed.load(Ordering::SeqCst) < self.clock.expires.load(Ordering::SeqCst),
+            "signed before admission with expired credentials"
+        );
+        self.clock.received.store(generation, Ordering::SeqCst);
+        let mut response = http::Response::builder();
+        let data = if let Some(range) = req.headers().get("range") {
+            let (lo, hi) = range
+                .to_str()
+                .unwrap()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let lo = lo.parse::<usize>().unwrap();
+            let hi = if hi.is_empty() {
+                self.data.len() - 1
+            } else {
+                hi.parse().unwrap()
+            };
+            response = response.status(206).header(
+                "Content-Range",
+                format!("bytes {lo}-{hi}/{}", self.data.len()),
+            );
+            self.data.slice(lo..=hi)
+        } else {
+            self.data.clone()
+        };
+        let len = data.len();
+        Ok(response
+            .header("Content-Length", len)
+            .body(opendal::HttpBody::new(
+                super::transport::SavedBody(Some(data.into())),
+                Some(len as u64),
+            ))
+            .unwrap())
+    }
+}
+
+pub struct RotatingStore {
+    len: u64,
+    clock: Arc<Clock>,
+    operator: opendal::Operator,
+    slots: Arc<asyncband::semaphore::Semaphore>,
+    serial: asyncband::mutex::Mutex<()>,
 }
 impl RotatingStore {
     pub fn new(data: Vec<u8>) -> Self {
@@ -75,29 +135,62 @@ impl RotatingStore {
                 .into(),
                 home_dir: None,
             });
-        Self {
+        let resolver = Resolver::new(
+            Chain {
+                sources: vec![Source::Container],
+                profile: None,
+                region: "us-east-1".into(),
+                regional_sts: true,
+                role: None,
+                refresh_before_ms: 300_000,
+            },
+            Contexts {
+                sts: Context::new(),
+                imds: Context::new(),
+                container: ctx,
+            },
+            goose_ir::GlobalContext::isolated().build(),
+        );
+        let time = clock.clone();
+        let resolver = Arc::new(resolver.with_clock(move || time.elapsed.load(Ordering::SeqCst)));
+        let operator = opendal::Operator::new(
+            opendal::services::S3::default()
+                .region("us-east-1")
+                .bucket("fixture")
+                .disable_config_load()
+                .disable_ec2_metadata()
+                .skip_signature(),
+        )
+        .unwrap()
+        .finish();
+        let len = data.len() as u64;
+        let receiver = Receiver {
+            clock: clock.clone(),
             data: data.into(),
+        };
+        let ctx = operator
+            .context()
+            .with_http_transport(opendal::HttpTransporter::new(receiver));
+        let slots = Arc::new(asyncband::semaphore::Semaphore::new(1));
+        let mut store = crate::OpenDalObjectStore::new();
+        store.slots = slots.clone();
+        let operator = store.scheduled_operator(
+            operator.with_context(ctx),
+            "s3://fixture",
+            None,
+            None,
+            Some(&resolver),
+        );
+        Self {
+            len,
             clock,
-            resolver: Resolver::new(
-                Chain {
-                    sources: vec![Source::Container],
-                    profile: None,
-                    region: "us-east-1".into(),
-                    regional_sts: true,
-                    role: None,
-                    refresh_before_ms: 300_000,
-                },
-                Contexts {
-                    sts: Context::new(),
-                    imds: Context::new(),
-                    container: ctx,
-                },
-                goose_ir::GlobalContext::isolated().build(),
-            ),
+            operator,
+            slots,
+            serial: Default::default(),
         }
     }
     pub fn issued(&self) -> usize {
-        self.clock.issued.load(Ordering::SeqCst)
+        self.clock.received.load(Ordering::SeqCst)
     }
     pub fn elapsed_ms(&self) -> i64 {
         self.clock.elapsed.load(Ordering::SeqCst)
@@ -105,31 +198,41 @@ impl RotatingStore {
 }
 impl ObjectStore for RotatingStore {
     fn file_len<'a>(&'a self, _: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
-        Box::pin(async { Ok(self.data.len() as u64) })
+        Box::pin(async { Ok(self.len) })
     }
     fn get_range<'a>(
         &'a self,
-        _: &'a str,
+        key: &'a str,
         start: u64,
         len: usize,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
-            let now = self
-                .clock
-                .elapsed
-                .fetch_add(RANGE_TIME_MS, Ordering::SeqCst)
-                + RANGE_TIME_MS;
-            let lease = self
-                .resolver
-                .get_with_clock(|| now)
-                .await
-                .map_err(|_| IoError::auth_required("fixture credential expired"))?;
-            assert!(super::chain::expiry(&lease.value) > now);
-            assert_eq!(
-                lease.value.access_key_id,
-                format!("fixture-{}", lease.generation)
+            use std::future::poll_fn;
+            use std::future::Future;
+            use std::future::IntoFuture;
+            use std::task::Poll;
+            let _serial = self.serial.lock().await;
+            let occupied = self.slots.acquire(1).await;
+            let mut request = Box::pin(
+                self.operator
+                    .read_with(key)
+                    .range(start..start + len as u64)
+                    .into_future(),
             );
-            Ok(self.data.slice(start as usize..start as usize + len))
+            poll_fn(|cx| {
+                assert!(
+                    request.as_mut().poll(cx).is_pending(),
+                    "request bypassed occupied send permit"
+                );
+                Poll::Ready(())
+            })
+            .await;
+            self.clock.elapsed.fetch_add(QUEUED_MS, Ordering::SeqCst);
+            drop(occupied);
+            let data = request
+                .await
+                .map_err(|_| IoError::transport("mock S3 range failed"))?;
+            Ok(data.to_bytes())
         })
     }
 }

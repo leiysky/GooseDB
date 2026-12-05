@@ -39,7 +39,13 @@ impl fmt::Debug for HostFiles {
 
 impl FileRead for HostFiles {
     async fn file_read(&self, path: &str) -> reqsign_core::Result<Vec<u8>> {
-        if !self.0.host_file_is_regular(std::path::Path::new(path)) {
+        if !self
+            .0
+            .host_file_regular_status(std::path::Path::new(path))
+            .map_err(|e| {
+                Error::config_invalid("Cannot inspect AWS configuration file").with_source(e)
+            })?
+        {
             return Err(Error::config_invalid(
                 "Expected a regular AWS configuration file",
             ));

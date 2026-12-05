@@ -420,6 +420,17 @@ impl GlobalContext {
             .map(Vec::as_slice)
     }
 
+    /// Distinguish a missing optional host file from an unreadable path.
+    pub fn host_file_regular_status(&self, path: &Path) -> io::Result<bool> {
+        if self.host_file_override(path).is_some() {
+            return Ok(true);
+        }
+        match self.host {
+            HostMode::Hermetic => Err(io::ErrorKind::NotFound.into()),
+            HostMode::System => std::fs::metadata(path).map(|m| m.is_file()),
+        }
+    }
+
     pub fn host_file_is_regular(&self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
         self.host_file_override(path).is_some() || self.host.is_file(path)

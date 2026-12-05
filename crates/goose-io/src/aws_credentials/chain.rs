@@ -97,6 +97,8 @@ async fn profile_chain(
         .map(str::to_owned)
         .or_else(|| ctx.env_var("AWS_PROFILE"))
         .unwrap_or_else(|| "default".into());
+    let inputs = super::profile_inputs(ctx, true).await?;
+    let ctx = &inputs;
     let mut seen = HashSet::new();
     let mut roles = Vec::new();
     loop {
@@ -122,6 +124,17 @@ async fn profile_chain(
             });
             name = source.to_owned();
             continue;
+        }
+        let has_id = profile
+            .get("aws_access_key_id")
+            .is_some_and(|s| !s.is_empty());
+        let has_secret = profile
+            .get("aws_secret_access_key")
+            .is_some_and(|s| !s.is_empty());
+        if has_id != has_secret || (!has_id && profile.get("aws_session_token").is_some()) {
+            return Err(Error::credential_invalid(
+                "Incomplete AWS profile credentials",
+            ));
         }
         let Some(mut base) = ProfileCredentialProvider::new()
             .with_profile(name)
@@ -161,7 +174,18 @@ impl Chain {
                 _ => &contexts.sts,
             };
             let found = match source {
-                Source::Env => EnvCredentialProvider::new().provide_credential(ctx).await?,
+                Source::Env => {
+                    let id = ctx.env_var("AWS_ACCESS_KEY_ID");
+                    let secret = ctx.env_var("AWS_SECRET_ACCESS_KEY");
+                    if id.is_some() != secret.is_some()
+                        || (id.is_none() && ctx.env_var("AWS_SESSION_TOKEN").is_some())
+                    {
+                        return Err(Error::credential_invalid(
+                            "Incomplete AWS environment credentials",
+                        ));
+                    }
+                    EnvCredentialProvider::new().provide_credential(ctx).await?
+                }
                 Source::Profile => {
                     profile_chain(
                         ctx,
@@ -245,7 +269,7 @@ impl Contexts {
 pub(crate) struct Resolver {
     pub config: Chain,
     ctx: Contexts,
-    host: Arc<goose_ir::GlobalContext>,
+    now: Box<dyn Fn() -> i64 + Send + Sync>,
     state: asyncband::mutex::Mutex<State>,
 }
 
@@ -254,13 +278,18 @@ impl Resolver {
         Self {
             config,
             ctx,
-            host,
+            now: Box::new(move || host.now_unix_millis()),
             state: Default::default(),
         }
     }
 
+    #[cfg(feature = "credential-test-fixtures")]
+    pub(super) fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.now = Box::new(now);
+        self
+    }
     pub async fn get(&self) -> reqsign_core::Result<Lease> {
-        self.get_with_clock(|| self.host.now_unix_millis()).await
+        self.get_with_clock(&self.now).await
     }
 
     pub(super) async fn get_with_clock(

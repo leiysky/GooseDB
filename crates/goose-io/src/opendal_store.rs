@@ -303,7 +303,7 @@ pub struct ListedEntry {
 /// Real cloud and filesystem object store backed by Apache OpenDAL.
 pub struct OpenDalObjectStore {
     queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
-    slots: Arc<asyncband::semaphore::Semaphore>,
+    pub(crate) slots: Arc<asyncband::semaphore::Semaphore>,
     root_uri: Option<String>,
     credentials: StorageCredentials,
     client: Client,
@@ -641,11 +641,39 @@ impl OpenDalObjectStore {
             .credentials
             .aws_workload()
             .filter(|_| matches!(parsed.scheme, ParsedScheme::S3 { .. }));
-        let transport = transport::ScheduledTransport::new(
-            op.context().http_transport().clone(),
-            self,
+        let op = self.scheduled_operator(
+            op,
             &parsed.base_uri,
             probe_allowed.clone(),
+            expiry,
+            workload,
+        );
+        ResolvedTarget::OpenDal(op, parsed, probe_allowed)
+    }
+
+    pub(crate) fn scheduled_operator(
+        &self,
+        op: Operator,
+        scope: &str,
+        probe_allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        expiry: Option<i64>,
+        workload: Option<&Arc<crate::aws_credentials::chain::Resolver>>,
+    ) -> Operator {
+        let wire = op.context().http_transport().clone();
+        let wire = match workload {
+            Some(resolver) => {
+                HttpTransporter::new(crate::aws_credentials::transport::SigningTransport {
+                    inner: wire,
+                    resolver: resolver.clone(),
+                })
+            }
+            None => wire,
+        };
+        let transport = transport::ScheduledTransport::new(
+            wire,
+            self,
+            scope,
+            probe_allowed,
             if workload.is_some() { None } else { expiry },
         );
         let transport = HttpTransporter::new(transport);
@@ -659,7 +687,7 @@ impl OpenDalObjectStore {
             None => transport,
         };
         let context = op.context().with_http_transport(transport);
-        ResolvedTarget::OpenDal(op.with_context(context), parsed, probe_allowed)
+        op.with_context(context)
     }
 
     async fn admit_file(

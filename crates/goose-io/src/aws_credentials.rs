@@ -42,6 +42,54 @@ impl std::fmt::Debug for AwsCredentials {
     }
 }
 
+// reqsign treats every file-read error as a missing file. Read the two inputs
+// once before parsing, preserving the distinction between absence and failure.
+struct ProfileInputs(std::collections::HashMap<String, Vec<u8>>);
+impl std::fmt::Debug for ProfileInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProfileInputs")
+    }
+}
+impl reqsign_core::FileRead for ProfileInputs {
+    async fn file_read(&self, path: &str) -> reqsign_core::Result<Vec<u8>> {
+        Ok(self.0.get(path).cloned().unwrap_or_default())
+    }
+}
+async fn profile_inputs(ctx: &Context, include_credentials: bool) -> reqsign_core::Result<Context> {
+    use std::error::Error as _;
+    let mut files = std::collections::HashMap::new();
+    for (key, default) in [
+        ("AWS_CONFIG_FILE", "~/.aws/config"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
+    ] {
+        if !include_credentials && key == "AWS_SHARED_CREDENTIALS_FILE" {
+            continue;
+        }
+        let configured = ctx.env_var(key);
+        let Some(path) = ctx.expand_home_dir(configured.as_deref().unwrap_or(default)) else {
+            if configured.is_some() {
+                return Err(reqsign_core::Error::config_invalid("Invalid AWS file path"));
+            }
+            continue;
+        };
+        match ctx.file_read(&path).await {
+            Ok(data) => {
+                files.insert(path, data);
+            }
+            Err(e)
+                if configured.is_none()
+                    && e.source()
+                        .and_then(|e| e.downcast_ref::<std::io::Error>())
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ctx.clone().with_file_read(ProfileInputs(files)))
+}
+
 /// Resolve the legacy env/profile expression without enabling metadata or network access.
 pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredentials, IoError> {
     let host = goose_ir::GlobalContext::current();
@@ -57,6 +105,8 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
     if let Some(name) = profile {
         loader = loader.with_profile(name);
     }
+    let ctx = crate::object_store::block_on_io(profile_inputs(&ctx, env.is_none()))
+        .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
     let selected = load_profile(&loader, &ctx)?;
     if let Some(mut identity) = env {
         identity.region = selected.region().map(str::to_owned);

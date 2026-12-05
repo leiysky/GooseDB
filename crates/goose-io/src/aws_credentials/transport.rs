@@ -52,22 +52,40 @@ fn auth_failure() -> opendal::Error {
     )
 }
 
+#[derive(Clone, Copy)]
+struct SignedGeneration(u64);
+
+pub(crate) struct SigningTransport {
+    pub inner: HttpTransporter,
+    pub resolver: Arc<Resolver>,
+}
+
+impl HttpTransport for SigningTransport {
+    async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        let lease = self.resolver.get().await.map_err(|_| auth_failure())?;
+        let (mut parts, body) = request.into_parts();
+        reqsign_aws_v4::RequestSigner::new("s3", &self.resolver.config.region)
+            .sign_request(
+                &reqsign_core::Context::new(),
+                &mut parts,
+                Some(&lease.value),
+                None,
+            )
+            .await
+            .map_err(|_| auth_failure())?;
+        parts.headers.remove(http::header::HOST);
+        let mut response = self.inner.fetch(Request::from_parts(parts, body)).await?;
+        response
+            .extensions_mut()
+            .insert(SignedGeneration(lease.generation));
+        Ok(response)
+    }
+}
+
 impl HttpTransport for WorkloadTransport {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         for attempt in 0..2 {
-            let lease = self.resolver.get().await.map_err(|_| auth_failure())?;
-            let (mut parts, body) = request.clone().into_parts();
-            reqsign_aws_v4::RequestSigner::new("s3", &self.resolver.config.region)
-                .sign_request(
-                    &reqsign_core::Context::new(),
-                    &mut parts,
-                    Some(&lease.value),
-                    None,
-                )
-                .await
-                .map_err(|_| auth_failure())?;
-            parts.headers.remove(http::header::HOST);
-            let mut response = self.inner.fetch(Request::from_parts(parts, body)).await?;
+            let mut response = self.inner.fetch(request.clone()).await?;
             if attempt == 1 {
                 return Ok(response);
             }
@@ -105,7 +123,13 @@ impl HttpTransport for WorkloadTransport {
                 }
                 _ => return Ok(response),
             }
-            self.resolver.invalidate(lease.generation).await;
+            let generation = response
+                .extensions()
+                .get::<SignedGeneration>()
+                .ok_or_else(auth_failure)?
+                .0;
+            drop(response);
+            self.resolver.invalidate(generation).await;
         }
         unreachable!("the second attempt returns its response")
     }

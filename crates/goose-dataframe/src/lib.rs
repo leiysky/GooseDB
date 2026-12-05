@@ -145,9 +145,12 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("goose-rotation-{}.parquet", std::process::id()));
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
-        let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap();
+        let values: Vec<_> = (0..131_072_i64)
+            .map(|n| ScalarValue::Int64((n * 65_537) % 131_072))
+            .collect();
+        let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
         let row = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
-        write_parquet_file(&tmp, &schema, &[row], 1).unwrap();
+        write_parquet_file(&tmp, &schema, &[row], 8192).unwrap();
         let store = Arc::new(RotatingStore::new(std::fs::read(&tmp).unwrap()));
         std::fs::remove_file(tmp).unwrap();
         let keys = (0..8).map(|i| format!("part-{i}.parquet")).collect();
@@ -167,13 +170,13 @@ mod tests {
         let start = store.elapsed_ms();
         let issued = store.issued();
         let rows = ctx
-            .fixture_query("SELECT MAX(n + 1) AS largest FROM input")
+            .fixture_query("SELECT MAX(n % 101) AS largest FROM input")
             .unwrap()
             .collect()
             .unwrap();
-        assert_eq!(rows[0].get_row(0)[0], ScalarValue::Int64(8));
+        assert_eq!(rows[0].get_row(0)[0], ScalarValue::Int64(100));
         assert!(store.elapsed_ms() - start > 900_000);
-        assert!(store.issued() > issued);
+        assert!(store.issued() >= issued + 2);
     }
 
     #[test]

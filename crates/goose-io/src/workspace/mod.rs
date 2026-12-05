@@ -567,7 +567,10 @@ mod tests {
         let host = goose_ir::GlobalContext::isolated()
             .env("AWS_ACCESS_KEY_ID", "fixture-id")
             .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
-            .env("AWS_REGION", "eu-west-1")
+            .env("AWS_CONFIG_FILE", "/fixture/config")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
+            .host_file("/fixture/config", "[default]\nregion = eu-west-1\n")
+            .host_file("/fixture/credentials", "[default]\nregion = us-west-2\n")
             .build();
         let _guard = host.enter();
         let spec = WorkspaceSpec::parse("secret data s3 { auth = aws_chain() }", File, TrustedHost)
