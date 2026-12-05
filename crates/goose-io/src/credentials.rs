@@ -31,7 +31,7 @@ pub struct StorageCredentials(
 ///
 /// This is deliberately not part of any wire format: [`StorageCredentials::from_wire_entries`]
 /// never sets it, so a worker or a remote workspace cannot obtain it from a coordinator, and
-/// the only way to turn it on is [`StorageCredentials::with_ambient_credentials`], which is
+/// the only way to turn it on is `StorageCredentials::with_ambient_credentials`, which is
 /// crate-private and called only by the local session entry point.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmbientCredentials(bool);
@@ -250,7 +250,7 @@ pub use goose_vector::WireGrantEntry;
 
 /// Credentials for a session that runs on this machine for this user.
 ///
-/// This is the only door to [`StorageCredentials::with_ambient_credentials`]: a session that
+/// This is the only door to `StorageCredentials::with_ambient_credentials`: a session that
 /// runs locally may fall back to credentials already in the environment, and only when the
 /// workspace opts in (`allow_ambient_credentials = true`) or `GOOSE_AMBIENT_CREDENTIALS=1` is
 /// set. A remote or otherwise untrusted posture never gets them, whatever the switch says.
