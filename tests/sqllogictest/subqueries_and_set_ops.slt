@@ -682,6 +682,7 @@ SELECT i FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.k=o.k) ORDER BY i
 1
 2
 
+# Standard SQL ANY/ALL subqueries are not yet supported. Assert their results once implemented.
 statement error InvalidSql SQL parse error
 WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
      d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))

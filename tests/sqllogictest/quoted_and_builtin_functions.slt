@@ -395,6 +395,7 @@ FROM (VALUES (TIMESTAMP '1969-12-31 23:58:17.123456')) t(ts)
 ----
 23 58 17
 
+# DOUBLE power follows IEEE floating-point semantics here: zero to a negative power yields positive infinity.
 query TTTT nosort
 SELECT POWER(0e0,-1e0)=CAST('inf' AS DOUBLE),POWER(-2e0,3e0)=-8e0,
        POWER(CAST('NaN' AS DOUBLE),0e0)=1e0,CHAR_LENGTH('é')=2
