@@ -90,6 +90,26 @@ impl SqlBinder<'_> {
         })
     }
 
+    fn lower_type_operand(
+        &self,
+        expr: &SqlExpr,
+        scope: &BindScope,
+        aliases: &SelectAliases,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        let inner = self.lower_expr(expr, scope, aliases)?;
+        Ok(Self::locate_operand(inner, expr))
+    }
+
+    fn locate_operand(inner: UntypedExpr, expr: &SqlExpr) -> UntypedExpr {
+        match expr.span {
+            Some(span) if !matches!(inner, UntypedExpr::Located { .. }) => UntypedExpr::Located {
+                expr: Box::new(inner),
+                span,
+            },
+            _ => inner,
+        }
+    }
+
     fn lower_expr_kind(
         &self,
         expr: &SqlExpr,
@@ -272,32 +292,20 @@ impl SqlBinder<'_> {
                 else_result,
                 ..
             } => {
-                let lower_result = |e: &SqlExpr| {
-                    let inner = self.lower_expr(e, scope, aliases)?;
-                    Ok::<_, exn::Exn<SqlError>>(match e.span {
-                        Some(span) if !matches!(&inner, UntypedExpr::Located { .. }) => {
-                            UntypedExpr::Located {
-                                expr: Box::new(inner),
-                                span,
-                            }
-                        }
-                        _ => inner,
-                    })
-                };
                 let op = operand
                     .as_ref()
-                    .map(|o| self.lower_expr(o, scope, aliases).map(Box::new))
+                    .map(|o| self.lower_type_operand(o, scope, aliases).map(Box::new))
                     .transpose()?;
                 let mut when_then = Vec::with_capacity(conditions.len());
                 for cw in conditions {
                     when_then.push((
-                        self.lower_expr(&cw.condition, scope, aliases)?,
-                        lower_result(&cw.result)?,
+                        self.lower_type_operand(&cw.condition, scope, aliases)?,
+                        self.lower_type_operand(&cw.result, scope, aliases)?,
                     ));
                 }
                 let el = else_result
                     .as_ref()
-                    .map(|e| lower_result(e).map(Box::new))
+                    .map(|e| self.lower_type_operand(e, scope, aliases).map(Box::new))
                     .transpose()?;
                 Ok(UntypedExpr::Case {
                     operand: op,
@@ -604,9 +612,9 @@ impl SqlBinder<'_> {
         }
         let mut list = Vec::with_capacity(items.len());
         for item in items {
-            list.push(self.lower_expr(item, scope, aliases)?);
+            list.push(self.lower_type_operand(item, scope, aliases)?);
         }
-        let lhs = self.lower_expr(inner, scope, aliases)?;
+        let lhs = self.lower_type_operand(inner, scope, aliases)?;
         Ok(UntypedExpr::InList {
             expr: Box::new(lhs),
             list,

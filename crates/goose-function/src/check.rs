@@ -36,8 +36,35 @@ use goose_ir::UntypedExpr;
 use goose_ir::WindowExpr;
 use stacksafe::stacksafe;
 
+use crate::common_type::common_type;
+use crate::common_type::TypeInput;
 use crate::error::FunctionError;
 use crate::registry::FuncRegistry;
+
+#[derive(Clone, Copy)]
+struct InputSite {
+    span: Option<goose_ir::SourceSpan>,
+    literal: bool,
+}
+
+impl InputSite {
+    fn of(expr: &UntypedExpr) -> Self {
+        match expr {
+            UntypedExpr::Located { span, expr } => Self {
+                span: Some(*span),
+                literal: matches!(expr.as_ref(), UntypedExpr::Literal(_)),
+            },
+            _ => Self {
+                span: None,
+                literal: matches!(expr, UntypedExpr::Literal(_)),
+            },
+        }
+    }
+
+    fn input(self, expr: &Expr) -> TypeInput<'_> {
+        TypeInput::expression(expr, self.span, self.literal)
+    }
+}
 
 fn check_cast_node(
     inner_expr: UntypedExpr,
@@ -436,25 +463,34 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             })
         }
         UntypedExpr::ScalarFunction { func, args } => {
+            let sites = if matches!(
+                func,
+                ScalarFunc::Coalesce | ScalarFunc::Least | ScalarFunc::Greatest
+            ) {
+                args.iter().map(InputSite::of).collect()
+            } else {
+                Vec::new()
+            };
             let mut typed = Vec::with_capacity(args.len());
             for a in std::mem::take(args) {
                 typed.push(type_check(a, schema)?);
             }
-            check_scalar_function(*func, typed)
+            check_scalar_function(*func, typed, &sites)
         }
         UntypedExpr::Case {
             operand,
             when_then,
             else_expr,
         } => {
-            let branch_span = |expr: &UntypedExpr| match expr {
-                UntypedExpr::Located { span, .. } => Some(*span),
-                _ => None,
-            };
-            let spans = when_then
+            let comparison_sites = operand.as_deref().map(|op| {
+                std::iter::once(InputSite::of(op))
+                    .chain(when_then.iter().map(|(w, _)| InputSite::of(w)))
+                    .collect::<Vec<_>>()
+            });
+            let sites = when_then
                 .iter()
-                .map(|(_, t)| branch_span(t))
-                .chain(else_expr.as_deref().map(branch_span))
+                .map(|(_, t)| InputSite::of(t))
+                .chain(else_expr.as_deref().map(InputSite::of))
                 .collect::<Vec<_>>();
             let op = match operand.take() {
                 Some(mut o) => Some(type_check(o.take(), schema)?),
@@ -468,7 +504,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 Some(mut e) => Some(type_check(e.take(), schema)?),
                 None => None,
             };
-            check_case(op, wt, el, spans)
+            check_case(op, wt, el, comparison_sites.as_deref(), &sites)
         }
         UntypedExpr::IsNull(inner) => Ok(Expr::IsNull(Box::new(type_check(inner.take(), schema)?))),
         UntypedExpr::IsNotNull(inner) => {
@@ -490,12 +526,15 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             list,
             negated,
         } => {
+            let sites = std::iter::once(InputSite::of(expr))
+                .chain(list.iter().map(InputSite::of))
+                .collect::<Vec<_>>();
             let lhs = type_check(expr.take(), schema)?;
             let mut items = Vec::with_capacity(list.len());
             for item in std::mem::take(list) {
                 items.push(type_check(item, schema)?);
             }
-            check_in_list(lhs, items, *negated)
+            check_in_list(lhs, items, *negated, &sites)
         }
         UntypedExpr::Wildcard { qualifier } => Ok(Expr::Wildcard {
             qualifier: qualifier.take(),
@@ -515,36 +554,7 @@ fn try_coerce_literal(expr: &Expr, target: &DataType) -> Option<Expr> {
     let Expr::Literal(sv) = expr else {
         return None;
     };
-    if sv.is_null() {
-        return Some(Expr::Literal(ScalarValue::Null(target.clone())));
-    }
-    match (sv, target) {
-        (_, t) if sv.data_type().is_integer() && t.is_integer() => {
-            sv.cast_to(t).ok().map(Expr::Literal)
-        }
-        (ScalarValue::Int64(v), DataType::Float64) if v.unsigned_abs() <= (1u64 << 53) => {
-            Some(Expr::Literal(ScalarValue::Float64(*v as f64)))
-        }
-        (ScalarValue::Int32(v), DataType::Float64) => {
-            Some(Expr::Literal(ScalarValue::Float64(*v as f64)))
-        }
-        (ScalarValue::Float32(v), DataType::Float64) => {
-            Some(Expr::Literal(ScalarValue::Float64(f64::from(*v))))
-        }
-        (ScalarValue::Utf8(s), DataType::Date32) => goose_ir::parse_date32(s)
-            .ok()
-            .map(|d| Expr::Literal(ScalarValue::Date32(d))),
-        (
-            ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Decimal128(..),
-            DataType::Decimal(..),
-        ) => {
-            let casted = sv.cast_to(target).ok()?;
-            sv.sql_partial_cmp(&casted)
-                .is_some_and(|o| o.is_eq())
-                .then_some(Expr::Literal(casted))
-        }
-        _ => None,
-    }
+    crate::common_type::coerce_literal(sv, target).map(Expr::Literal)
 }
 
 /// Inserts an explicit [`Expr::Cast`] (or narrows a literal losslessly) when `expr`'s type
@@ -945,45 +955,18 @@ fn check_between(
     })
 }
 
-fn check_in_list(lhs: Expr, list: Vec<Expr>, negated: bool) -> exn::Result<Expr, FunctionError> {
-    let lt = lhs.get_type();
-    let item_types: Vec<DataType> = list.iter().map(Expr::get_type).collect();
-
-    if lt != DataType::Null && !matches!(lt, DataType::Decimal(..)) {
-        let mut narrowed = Vec::with_capacity(list.len());
-        let mut all_fit = true;
-        for (e, t) in list.iter().zip(&item_types) {
-            if *t == lt || *t == DataType::Null {
-                narrowed.push(e.clone());
-            } else if let Some(lit_e) = try_coerce_literal(e, &lt) {
-                narrowed.push(lit_e);
-            } else {
-                all_fit = false;
-                break;
-            }
-        }
-        if all_fit {
-            return Ok(Expr::InList {
-                expr: Box::new(lhs),
-                list: narrowed,
-                negated,
-            });
-        }
-    }
-
-    let mut all_types = Vec::with_capacity(1 + item_types.len());
-    all_types.push(lt);
-    all_types.extend(item_types);
-    let common = common_super_type(all_types.iter().cloned(), "IN")?;
-    if preserves_exact_cmp(&all_types) {
-        let lhs = widen_float32_for_exact_cmp(lhs);
-        let list = list.into_iter().map(widen_float32_for_exact_cmp).collect();
-        return Ok(Expr::InList {
-            expr: Box::new(lhs),
-            list,
-            negated,
-        });
-    }
+fn check_in_list(
+    lhs: Expr,
+    list: Vec<Expr>,
+    negated: bool,
+    sites: &[InputSite],
+) -> exn::Result<Expr, FunctionError> {
+    let inputs = sites
+        .iter()
+        .zip(std::iter::once(&lhs).chain(&list))
+        .map(|(site, e)| site.input(e))
+        .collect::<Vec<_>>();
+    let common = common_type(&inputs, "IN")?;
     let lhs = coerce_to(lhs, &common);
     let list = list.into_iter().map(|e| coerce_to(e, &common)).collect();
     Ok(Expr::InList {
@@ -997,26 +980,19 @@ fn check_case(
     mut operand: Option<Expr>,
     mut when_then: Vec<(Expr, Expr)>,
     mut else_expr: Option<Expr>,
-    result_spans: Vec<Option<goose_ir::SourceSpan>>,
+    comparison_sites: Option<&[InputSite]>,
+    result_sites: &[InputSite],
 ) -> exn::Result<Expr, FunctionError> {
-    if let Some(op) = operand.take() {
-        let op_ty = op.get_type();
-        let mut cond_types = Vec::with_capacity(1 + when_then.len());
-        cond_types.push(op_ty);
-        cond_types.extend(when_then.iter().map(|(c, _)| c.get_type()));
-        let cond_common = common_super_type(cond_types.iter().cloned(), "CASE")?;
-        if preserves_exact_cmp(&cond_types) {
-            operand = Some(widen_float32_for_exact_cmp(op));
-            when_then = when_then
-                .into_iter()
-                .map(|(c, t)| (widen_float32_for_exact_cmp(c), t))
-                .collect();
-        } else {
-            operand = Some(coerce_to(op, &cond_common));
-            when_then = when_then
-                .into_iter()
-                .map(|(c, t)| (coerce_to(c, &cond_common), t))
-                .collect();
+    if let (Some(op), Some(sites)) = (operand.take(), comparison_sites) {
+        let inputs = sites
+            .iter()
+            .zip(std::iter::once(&op).chain(when_then.iter().map(|(w, _)| w)))
+            .map(|(site, expr)| site.input(expr))
+            .collect::<Vec<_>>();
+        let target = common_type(&inputs, "CASE operand and WHEN values")?;
+        operand = Some(coerce_to(op, &target));
+        for (w, _) in &mut when_then {
+            coerce_in_place(w, &target);
         }
     } else {
         for (c, _) in &when_then {
@@ -1029,11 +1005,13 @@ fn check_case(
         }
     }
 
-    let mut result_types: Vec<DataType> = when_then.iter().map(|(_, t)| t.get_type()).collect();
-    if let Some(el) = &else_expr {
-        result_types.push(el.get_type());
-    }
-    let res_common = common_super_type_at(result_types.into_iter().zip(result_spans), "CASE")?;
+    let results = when_then.iter().map(|(_, t)| t).chain(else_expr.iter());
+    let inputs = result_sites
+        .iter()
+        .zip(results)
+        .map(|(site, e)| site.input(e))
+        .collect::<Vec<_>>();
+    let res_common = common_type(&inputs, "CASE")?;
     when_then = when_then
         .into_iter()
         .map(|(c, t)| (c, coerce_to(t, &res_common)))
@@ -1088,6 +1066,7 @@ fn coerce_temporal_in_place(slot: &mut Expr) {
 fn check_scalar_function(
     func: ScalarFunc,
     mut args: Vec<Expr>,
+    sites: &[InputSite],
 ) -> exn::Result<Expr, FunctionError> {
     let reg = FuncRegistry::get();
     let entry = reg.scalar(func).ok_or_else(|| {
@@ -1158,7 +1137,12 @@ fn check_scalar_function(
             }
         }
         ScalarArguments::Common => {
-            let dt = common_super_type(args.iter().map(Expr::get_type), entry.sig.name)?;
+            let inputs = sites
+                .iter()
+                .zip(&args)
+                .map(|(site, e)| site.input(e))
+                .collect::<Vec<_>>();
+            let dt = common_type(&inputs, entry.sig.name)?;
             args = args.into_iter().map(|a| coerce_to(a, &dt)).collect();
         }
         ScalarArguments::NullIf => {

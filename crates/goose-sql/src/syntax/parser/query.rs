@@ -266,9 +266,15 @@ fn set_atom(i: Grammar<'_>) -> Parsed<'_, SetExpr> {
 }
 
 pub(super) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
-    let star = rule! {"*" ~ #wildcard_options}.map(|(_, o)| SelectItem::Wildcard(o));
-    let qualified = rule! {#name ~ "." ~ "*" ~ #wildcard_options}
-        .map(|(n, _, _, o)| SelectItem::QualifiedWildcard(n, o));
+    let star = spanned(rule! {"*" ~ #wildcard_options}).map(|((_, mut o), span)| {
+        o.span = Some(span);
+        SelectItem::Wildcard(o)
+    });
+    let qualified =
+        spanned(rule! {#name ~ "." ~ "*" ~ #wildcard_options}).map(|((n, _, _, mut o), span)| {
+            o.span = Some(span);
+            SelectItem::QualifiedWildcard(n, o)
+        });
     let quoted = || {
         token_if(
             |t| t.kind == Kind::String && t.text.starts_with('\''),
@@ -319,6 +325,7 @@ fn wildcard_options(i: Grammar<'_>) -> Parsed<'_, WildcardAdditionalOptions> {
         .map(
             |(opt_ilike, opt_exclude, opt_except, opt_replace, opt_rename)| {
                 WildcardAdditionalOptions {
+                    span: None,
                     opt_ilike,
                     opt_exclude,
                     opt_except,

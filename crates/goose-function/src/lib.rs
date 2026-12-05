@@ -20,6 +20,7 @@ pub mod arith;
 pub mod cast;
 pub mod check;
 pub mod cmp;
+pub mod common_type;
 pub mod error;
 pub mod range;
 mod regex;

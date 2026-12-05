@@ -243,6 +243,129 @@ mod tests {
     }
 
     #[test]
+    fn variadic_numeric_types_are_independent_of_input_order() {
+        let catalog = test_catalog();
+        for (types, expected) in [
+            (["INTEGER", "UINTEGER", "SMALLINT"], DataType::Int64),
+            (
+                ["SMALLINT", "UBIGINT", "UINTEGER"],
+                DataType::Decimal(20, 0),
+            ),
+            (
+                ["INTEGER", "UINTEGER", "DECIMAL(11,1)"],
+                DataType::Decimal(11, 1),
+            ),
+            (
+                ["DECIMAL(9,4)", "DECIMAL(12,1)", "SMALLINT"],
+                DataType::Decimal(15, 4),
+            ),
+            (["REAL", "DOUBLE", "REAL"], DataType::Float64),
+        ] {
+            for [i, j, k] in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let [a, b, c] = [i, j, k].map(|index| format!("CAST(1 AS {})", types[index]));
+                for sql in [
+                    format!("SELECT CASE WHEN TRUE THEN {a} WHEN FALSE THEN {b} ELSE {c} END"),
+                    format!("SELECT COALESCE({a}, {b}, {c})"),
+                    format!("VALUES ({a}), ({b}), ({c})"),
+                    format!("SELECT {a} UNION ALL SELECT {b} UNION ALL SELECT {c}"),
+                    format!("SELECT {a} EXCEPT SELECT {b} INTERSECT SELECT {c}"),
+                ] {
+                    let SqlStatement::Query(plan) = sql_to_plan(&sql, &catalog).unwrap() else {
+                        panic!("expected query: {sql}")
+                    };
+                    assert_eq!(plan.schema().fields[0].data_type, expected, "{sql}");
+                }
+                let sql = format!("SELECT {a} IN ({b}, {c})");
+                let SqlStatement::Query(plan) = sql_to_plan(&sql, &catalog).unwrap() else {
+                    panic!("expected query: {sql}")
+                };
+                assert!(
+                    plan.any_expr(&mut |expr| match expr {
+                        goose_ir::Expr::InList { expr, list, .. } => {
+                            assert_eq!(expr.get_type(), expected, "{sql}");
+                            assert!(list.iter().all(|e| e.get_type() == expected), "{sql}");
+                            true
+                        }
+                        _ => false,
+                    }),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn variadic_type_errors_identify_the_input_that_breaks_the_rule() {
+        let whole = "CAST(1 AS DECIMAL(38,0))";
+        let fractional = "CAST(0 AS DECIMAL(38,38))";
+        let catalog = test_catalog();
+        for (a, b) in [(whole, fractional), (fractional, whole)] {
+            for sql in [
+                format!("SELECT '雪', CASE WHEN TRUE THEN {a} ELSE {b} END"),
+                format!("SELECT COALESCE({a}, NULL, {b})"),
+                format!("SELECT CASE {a} WHEN NULL THEN 0 WHEN {b} THEN 1 END"),
+                format!("SELECT {a} IN (NULL, {b})"),
+                format!("VALUES ({a}), ({b})"),
+                format!("SELECT {a} UNION ALL (SELECT NULL INTERSECT SELECT {b})"),
+            ] {
+                let error = sql_to_plan(&sql, &catalog).unwrap_err();
+                assert_eq!(
+                    error.diagnostic.map(|d| d.id()),
+                    Some("T0203"),
+                    "{sql}: {error}"
+                );
+                let span = error.span.unwrap();
+                assert_eq!(&sql[span.start..span.end], b, "{sql}");
+                let related = error.related_span.expect("contributing input");
+                assert_eq!(&sql[related.start..related.end], a, "{sql}");
+            }
+        }
+        let sql = format!("SELECT 0, {whole}, 0 UNION (SELECT l.*, r.*, 0 FROM (SELECT 0 a) l, (SELECT {fractional} b) r LIMIT 1)");
+        let err = sql_to_plan(&sql, &catalog).unwrap_err();
+        assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0203"), "{err}");
+        let span = err.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], "r.*");
+        let span = err.related_span.unwrap();
+        assert_eq!(&sql[span.start..span.end], whole);
+        for sql in [
+            "SELECT COALESCE(DATE '2020-01-01', 'bad-date')",
+            "VALUES (TIMESTAMP '2000-01-01'), ('bad-date')",
+            "SELECT DATE '2020-01-01' UNION SELECT 'bad-date'",
+        ] {
+            let err = sql_to_plan(sql, &catalog).unwrap_err();
+            assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0103"), "{sql}");
+            let span = err.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], "'bad-date'", "{sql}");
+        }
+        for (sql, position) in [
+            (
+                "SELECT COALESCE(x, y) FROM (SELECT 1::INT x, 2::REAL y) t",
+                "y",
+            ),
+            (
+                "SELECT x IN (y) FROM (SELECT 1::DECIMAL(10,2) x, 2::DOUBLE y) t",
+                "y",
+            ),
+        ] {
+            let error = sql_to_plan(sql, &catalog).unwrap_err();
+            assert_eq!(
+                error.diagnostic.map(|d| d.id()),
+                Some("T0101"),
+                "{sql}: {error}"
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], position, "{sql}");
+        }
+    }
+
+    #[test]
     fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
         let catalog = test_catalog();
         for sql in [

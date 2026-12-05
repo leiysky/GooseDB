@@ -393,7 +393,14 @@ impl SqlBinder<'_> {
                 }
             }
         }
-        let bound_args = self.lower_fn_args(args_list, scope, aliases)?;
+        let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
+        if matches!(fname, "COALESCE" | "GREATEST" | "LEAST" | "IF") {
+            for (arg, source) in bound_args.iter_mut().zip(args_list) {
+                if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = source {
+                    *arg = Self::locate_operand(arg.take(), expr);
+                }
+            }
+        }
         match fname {
             "DATE_PART"
                 if matches!(

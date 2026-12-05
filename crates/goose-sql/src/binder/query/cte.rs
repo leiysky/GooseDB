@@ -47,6 +47,7 @@ impl SqlBinder<'_> {
         &mut self,
         query: &ast::Query,
         ctes: &[ast::Cte],
+        sites: super::OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
         let mut names = HashSet::new();
         let mut defs = Vec::with_capacity(ctes.len());
@@ -68,7 +69,7 @@ impl SqlBinder<'_> {
             visible: ctes.len(),
             outer_depth: self.outer_scopes.len(),
         });
-        let body = self.bind_query_body(query);
+        let body = self.bind_query_body(query, sites);
         let scope = self.ctes.pop().expect("active WITH scope");
         let mut body = body?;
         // Only this frame owns its definitions once its consumers have finished binding.

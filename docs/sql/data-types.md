@@ -31,6 +31,8 @@ The binder reports an unsupported type for `TIME '12:00'`. To give a column name
 
 ## Type Promotion & Comparisons
 
+For CASE, COALESCE, IN, VALUES, and set operations, see [SQL common types](type-system.md).
+
 - **Integer widening**: Same-signedness widens to the larger width; mixed signed/unsigned promotes to the next wider signed type when unsigned `>=` signed, or **`Decimal(20, 0)`** when mixing `UInt64` with signed integers.
 - **Floats & `Decimal`**: Integer/`Decimal` + Float → `Float64`; `Int64`/`UInt64` vs float compares without 53-bit truncation; `Decimal` vs integer compares exact scaled coefficients; `Decimal` `+`, `-`, `*`, `%` use 80-digit intermediates with half-away-from-zero rounding (`/` → `Float64`).
 - **Grouping/ordering floats**: `-0.0` canonicalizes to `+0.0`, and `NaN` values compare equal and sort after `+Infinity`.

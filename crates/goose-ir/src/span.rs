@@ -45,6 +45,7 @@ pub enum TypeDiagnostic {
     InvalidLiteral,
     DecimalPrecisionRequired,
     NoMatchingSignature,
+    CommonPrecisionOverflow,
 }
 
 impl TypeDiagnostic {
@@ -54,6 +55,7 @@ impl TypeDiagnostic {
             Self::InvalidLiteral => "T0103",
             Self::DecimalPrecisionRequired => "T0107",
             Self::NoMatchingSignature => "T0201",
+            Self::CommonPrecisionOverflow => "T0203",
         }
     }
 }

@@ -14,11 +14,13 @@
 
 mod cte;
 mod order;
+mod set_operation;
 mod transform;
 
 pub(super) use cte::CteScope;
-use goose_ir::cast;
-use goose_ir::col_ref;
+use goose_function::common_type::coerce_literal;
+use goose_function::common_type::common_type;
+use goose_function::common_type::TypeInput;
 use goose_ir::next_column_id;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -51,29 +53,71 @@ use crate::syntax::ast::Query;
 use crate::syntax::ast::Select;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::SetExpr;
-use crate::syntax::ast::SetOperator;
-use crate::syntax::ast::SetQuantifier;
 use crate::syntax::ast::TableWithJoins;
 use crate::syntax::ast::Value;
 
+// Output positions refer to the written projection before wildcard expansion and ORDER BY.
+#[derive(Clone, Default)]
+struct OutputSite {
+    span: Option<goose_ir::SourceSpan>,
+    literal: Option<goose_ir::ScalarValue>,
+}
+
+impl OutputSite {
+    fn of(source: &SqlExpr, bound: &Expr) -> Self {
+        let literal = if is_contextual_literal(source) {
+            let value = if let Expr::Alias { expr, .. } = bound {
+                expr.as_ref()
+            } else {
+                bound
+            };
+            if let Expr::Literal(v) = value {
+                Some(v.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self {
+            span: source.span,
+            literal,
+        }
+    }
+}
+
+type OutputSites<'a> = Option<&'a mut Vec<OutputSite>>;
+
 impl SqlBinder<'_> {
     pub fn bind_query(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
+        self.bind_query_with_sites(query, None)
+    }
+
+    fn bind_query_with_sites(
+        &mut self,
+        query: &Query,
+        sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         let outer_windows = std::mem::take(&mut self.named_windows);
-        let bound = self.bind_query_scoped(query);
+        let bound = self.bind_query_scoped(query, sites);
         self.named_windows = outer_windows;
         bound
     }
 
-    fn bind_query_scoped(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
+    fn bind_query_scoped(
+        &mut self,
+        query: &Query,
+        sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         Self::validate_query_modifiers(&query.modifiers)?;
         let Some(with) = &query.with else {
-            return self.bind_query_body(query);
+            return self.bind_query_body(query, sites);
         };
         if with.recursive {
             exn::bail!(SqlError::invalid_sql("Recursive CTEs are not supported"));
         }
 
-        self.bind_with(query, &with.cte_tables)
+        self.bind_with(query, &with.cte_tables, sites)
     }
 
     pub(super) fn validate_query_modifiers(
@@ -87,14 +131,18 @@ impl SqlBinder<'_> {
         Ok(())
     }
 
-    fn bind_query_body(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
+    fn bind_query_body(
+        &mut self,
+        query: &Query,
+        sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         let plan = match query.body.as_ref() {
             SetExpr::Select(sel) => {
-                self.bind_select_with_order(sel, query.modifiers.order_by.as_ref())?
+                self.bind_select_with_order(sel, query.modifiers.order_by.as_ref(), sites)?
                     .0
             }
             other => {
-                let mut p = self.bind_set_expr(other)?;
+                let mut p = self.bind_set_expr(other, sites)?;
                 if let Some(order) = &query.modifiers.order_by {
                     let out_scope = BindScope::from_schema(None, &p.schema());
                     p = self.bind_order_by(p, &out_scope, order)?;
@@ -132,125 +180,24 @@ impl SqlBinder<'_> {
         Ok(plan)
     }
 
-    fn bind_set_expr(&mut self, set_expr: &SetExpr) -> exn::Result<LogicalPlan, SqlError> {
-        match set_expr {
-            SetExpr::Select(sel) => Ok(self.bind_select(sel)?.0),
-            SetExpr::Query(q) => self.bind_query(q),
-            SetExpr::SetOperation {
-                left,
-                op,
-                set_quantifier,
-                right,
-            } => self.bind_set_operation(left, op, set_quantifier, right),
-            SetExpr::Values(values) => self.bind_values(values),
-        }
-    }
-
-    fn bind_set_operation(
+    fn bind_set_expr(
         &mut self,
-        left: &SetExpr,
-        op: &SetOperator,
-        set_quantifier: &SetQuantifier,
-        right: &SetExpr,
+        set_expr: &SetExpr,
+        sites: OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        let l_plan = self.bind_set_expr(left)?;
-        let r_plan = self.bind_set_expr(right)?;
-        let l_schema = l_plan.schema();
-        let r_schema = r_plan.schema();
-        if l_schema.len() != r_schema.len() {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "UNION column count mismatch: {} vs {}",
-                l_schema.len(),
-                r_schema.len()
-            )));
-        }
-        let all = match set_quantifier {
-            SetQuantifier::All => true,
-            SetQuantifier::Distinct | SetQuantifier::None => false,
-            _ => {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported UNION quantifier: {set_quantifier:?}"
-                )));
-            }
-        };
-        let schema = Schema::new(
-            l_schema
-                .fields
-                .iter()
-                .zip(&r_schema.fields)
-                .map(|(l, r)| {
-                    let t = DataType::coerce(&l.data_type, &r.data_type).ok_or_else(|| {
-                        SqlError::type_mismatch(format!(
-                            "Incompatible set column types {} and {}",
-                            l.data_type, r.data_type
-                        ))
-                    })?;
-                    Ok::<_, exn::Exn<SqlError>>(
-                        Field::new(l.name.clone(), t, l.nullable || r.nullable)
-                            .with_id(next_column_id()),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        let align = |plan: LogicalPlan| {
-            let src = plan.schema();
-            let same_types = src.len() == schema.len()
-                && src
-                    .fields
-                    .iter()
-                    .zip(&schema.fields)
-                    .all(|(a, b)| a.data_type == b.data_type);
-            if same_types {
-                return plan;
-            }
-            let exprs = src
-                .fields
-                .iter()
-                .zip(&schema.fields)
-                .map(|(f, out)| {
-                    let e = col_ref(f);
-                    let e = if f.data_type != out.data_type {
-                        cast(e, out.data_type.clone())
-                    } else {
-                        e
-                    };
-                    e.alias(&out.name)
-                })
-                .collect();
-            let branch_schema = Schema::new(
-                schema
-                    .fields
-                    .iter()
-                    .map(|f| f.clone().with_id(next_column_id()))
-                    .collect(),
-            );
-            LogicalPlan::Project {
-                input: Box::new(plan),
-                exprs,
-                schema: branch_schema,
-            }
-        };
-        let inputs = vec![align(l_plan), align(r_plan)];
-        match op {
-            SetOperator::Union => Ok(LogicalPlan::Union {
-                inputs,
-                all,
-                schema,
-            }),
-            SetOperator::Intersect | SetOperator::Except => Ok(LogicalPlan::SetOperation {
-                inputs,
-                op: if *op == SetOperator::Intersect {
-                    goose_ir::SetOp::Intersect
-                } else {
-                    goose_ir::SetOp::Except
-                },
-                all,
-                schema,
-            }),
+        match set_expr {
+            SetExpr::Select(sel) => Ok(self.bind_select_with_order(sel, None, sites)?.0),
+            SetExpr::Query(q) => self.bind_query_with_sites(q, sites),
+            SetExpr::SetOperation { .. } => self.bind_set_operation(set_expr, sites),
+            SetExpr::Values(values) => self.bind_values(values, sites),
         }
     }
 
-    fn bind_values(&self, values: &[Vec<SqlExpr>]) -> exn::Result<LogicalPlan, SqlError> {
+    fn bind_values(
+        &self,
+        values: &[Vec<SqlExpr>],
+        sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         let Some(first) = values.first() else {
             return Ok(LogicalPlan::EmptyRelation {
                 produce_one_row: false,
@@ -258,36 +205,47 @@ impl SqlBinder<'_> {
             });
         };
         let scope = BindScope::default();
-        let mut types = vec![DataType::Null; first.len()];
         let mut rows = Vec::with_capacity(values.len());
         let mut literals = true;
         for row in values {
-            if row.len() != types.len() {
+            if row.len() != first.len() {
                 exn::bail!(SqlError::invalid_sql(
                     "VALUES rows must have identical column counts"
                 ));
             }
             let mut exprs = Vec::with_capacity(row.len());
-            for (i, (cell, target)) in row.iter().zip(&mut types).enumerate() {
+            for cell in row {
                 let expr = self.bind_expr(cell, &scope)?;
-                let source = expr.get_type();
-                if source != DataType::Null {
-                    *target = if *target == DataType::Null {
-                        source
-                    } else {
-                        DataType::coerce(target, &source).ok_or_else(|| {
-                            SqlError::type_mismatch(format!(
-                                "Incompatible types in VALUES column {}: {target} and {source}",
-                                i + 1
-                            ))
-                        })?
-                    };
-                }
                 literals &= matches!(expr, Expr::Literal(_));
                 exprs.push(expr);
             }
             rows.push(exprs);
         }
+        if let Some(sites) = sites {
+            sites.extend(first.iter().zip(&rows[0]).map(|(src, expr)| {
+                if values.len() == 1 {
+                    OutputSite::of(src, expr)
+                } else {
+                    OutputSite {
+                        span: src.span,
+                        literal: None,
+                    }
+                }
+            }));
+        }
+        let types = (0..first.len())
+            .map(|column| {
+                let inputs = rows
+                    .iter()
+                    .zip(values)
+                    .map(|(row, source)| {
+                        let cell = &source[column];
+                        TypeInput::expression(&row[column], cell.span, is_contextual_literal(cell))
+                    })
+                    .collect::<Vec<_>>();
+                common_type(&inputs, "VALUES").map_err(SqlError::from_function)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let schema = Schema::new(
             types
                 .iter()
@@ -309,7 +267,9 @@ impl SqlBinder<'_> {
                                 unreachable!("checked literal VALUES")
                             };
                             if ty != &DataType::Null && scalar.data_type() != *ty {
-                                scalar.cast_to(ty).map_err(SqlError::from)
+                                coerce_literal(scalar, ty)
+                                    .map(Ok)
+                                    .unwrap_or_else(|| scalar.cast_to(ty).map_err(SqlError::from))
                             } else {
                                 Ok(scalar.clone())
                             }
@@ -327,12 +287,7 @@ impl SqlBinder<'_> {
                     .into_iter()
                     .zip(&schema.fields)
                     .map(|(expr, field)| {
-                        let expr = if expr.get_type() != field.data_type {
-                            cast(expr, field.data_type.clone())
-                        } else {
-                            expr
-                        };
-                        expr.alias(&field.name)
+                        goose_function::coerce_to(expr, &field.data_type).alias(&field.name)
                     })
                     .collect();
                 LogicalPlan::Project {
@@ -356,10 +311,6 @@ impl SqlBinder<'_> {
         }
     }
 
-    fn bind_select(&mut self, select: &Select) -> exn::Result<BoundSelect, SqlError> {
-        self.bind_select_with_order(select, None)
-    }
-
     // Single-pass SELECT + optional ORDER BY binding: resolves ordinals, visible SELECT aliases,
     // and hidden sort keys (aggregates, windows, GROUPING, or unprojected FROM columns) together
     // without cloning or re-binding the Select AST.
@@ -367,12 +318,13 @@ impl SqlBinder<'_> {
         &mut self,
         select: &Select,
         order_by: Option<&ast::OrderBy>,
+        sites: OutputSites<'_>,
     ) -> exn::Result<BoundSelect, SqlError> {
         let distinct = validate_select_shape(select)?;
         let source = self.bind_select_from(&select.from)?;
         let windows = super::expr::function::resolve_named_windows(&select.named_window)?;
         let previous = std::mem::replace(&mut self.named_windows, windows);
-        let bound = self.bind_select_clauses_with_order(select, order_by, distinct, source);
+        let bound = self.bind_select_clauses_with_order(select, order_by, distinct, source, sites);
         self.named_windows = previous;
         bound
     }
@@ -383,9 +335,10 @@ impl SqlBinder<'_> {
         order_by: Option<&ast::OrderBy>,
         distinct: bool,
         (mut plan, mut from_scope): BoundSelect,
+        sites: OutputSites<'_>,
     ) -> exn::Result<BoundSelect, SqlError> {
         let (mut proj_exprs, mut aliases) =
-            self.bind_select_projection(&select.projection, &from_scope)?;
+            self.bind_select_projection(&select.projection, &from_scope, sites)?;
 
         if let Some(selection) = &select.selection {
             plan = self.bind_where_filter(plan, selection, &from_scope, &aliases)?;
@@ -509,14 +462,17 @@ impl SqlBinder<'_> {
         &self,
         projection: &[SelectItem],
         from_scope: &BindScope,
+        mut sites: OutputSites<'_>,
     ) -> exn::Result<(Vec<Expr>, SelectAliases), SqlError> {
         let mut proj_exprs = Vec::new();
         let mut aliases = SelectAliases::new();
         if projection.is_empty() {
-            return Ok((
-                self.expand_wildcard(from_scope, None, &Default::default(), &mut aliases)?,
-                aliases,
-            ));
+            let exprs =
+                self.expand_wildcard(from_scope, None, &Default::default(), &mut aliases)?;
+            if let Some(sites) = sites {
+                sites.resize(exprs.len(), OutputSite::default());
+            }
+            return Ok((exprs, aliases));
         }
         for item in projection {
             match item {
@@ -571,6 +527,23 @@ impl SqlBinder<'_> {
                         &mut aliases,
                     )?);
                 }
+            }
+            if let Some(sites) = sites.as_deref_mut() {
+                let site = match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        OutputSite::of(
+                            e,
+                            proj_exprs
+                                .last()
+                                .expect("one output per explicit expression"),
+                        )
+                    }
+                    SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => OutputSite {
+                        span: o.span,
+                        literal: None,
+                    },
+                };
+                sites.resize(proj_exprs.len(), site);
             }
         }
         Ok((proj_exprs, aliases))
@@ -670,5 +643,19 @@ fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
         _ => Err(exn::Exn::new(SqlError::invalid_sql(
             "Expected integer literal for LIMIT/OFFSET",
         ))),
+    }
+}
+
+fn is_contextual_literal(mut expr: &SqlExpr) -> bool {
+    loop {
+        match &expr.kind {
+            ExprKind::Value(_) => return true,
+            ExprKind::Nested(inner)
+            | ExprKind::UnaryOp {
+                op: ast::UnaryOperator::Plus | ast::UnaryOperator::Minus,
+                expr: inner,
+            } => expr = inner,
+            _ => return false,
+        }
     }
 }

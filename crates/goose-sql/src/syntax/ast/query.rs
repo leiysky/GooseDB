@@ -95,13 +95,23 @@ pub enum SelectItem {
     Wildcard(WildcardAdditionalOptions),
     QualifiedWildcard(ObjectName, WildcardAdditionalOptions),
 }
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct WildcardAdditionalOptions {
+    pub span: Option<crate::SourceSpan>,
     pub opt_ilike: Option<IlikeSelectItem>,
     pub opt_exclude: Option<ExcludeSelectItem>,
     pub opt_except: Option<ExceptSelectItem>,
     pub opt_replace: Option<ReplaceSelectItem>,
     pub opt_rename: Option<RenameSelectItem>,
+}
+impl PartialEq for WildcardAdditionalOptions {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.opt_ilike == rhs.opt_ilike
+            && self.opt_exclude == rhs.opt_exclude
+            && self.opt_except == rhs.opt_except
+            && self.opt_replace == rhs.opt_replace
+            && self.opt_rename == rhs.opt_rename
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct IlikeSelectItem {
