@@ -124,7 +124,11 @@ pub struct RotatingStore {
 }
 impl RotatingStore {
     pub fn new(data: Vec<u8>) -> Self {
-        let clock = Arc::new(Clock::default());
+        // reqsign also validates the lease against its signing wall clock.
+        let clock = Arc::new(Clock {
+            elapsed: AtomicI64::new(goose_ir::GlobalContext::current().now_unix_millis()),
+            ..Clock::default()
+        });
         let ctx = Context::new()
             .with_http_send(ArcClock(clock.clone()))
             .with_env(StaticEnv {
@@ -230,7 +234,7 @@ impl ObjectStore for RotatingStore {
             drop(occupied);
             let data = request
                 .await
-                .map_err(|_| IoError::transport("mock S3 range failed"))?;
+                .map_err(|e| IoError::transport(format!("mock S3 range failed: {e}")))?;
             Ok(data.to_bytes())
         })
     }
