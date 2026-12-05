@@ -81,7 +81,42 @@ pub(crate) fn resolve_worker_config(
     })
 }
 
+#[cfg(unix)]
+fn raise_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit points to writable storage of the required type.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        eprintln!(
+            "Warning: cannot read worker file descriptor limit: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let previous = limit.rlim_cur;
+    if previous < limit.rlim_max {
+        limit.rlim_cur = limit.rlim_max;
+        // SAFETY: limit contains the existing hard limit and the desired soft limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            eprintln!(
+                "Warning: cannot raise worker file descriptor limit from {previous} to {}: {}",
+                limit.rlim_max,
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+    }
+    eprintln!(
+        "Worker file descriptor limit: soft={}, hard={} (inherited soft={previous})",
+        limit.rlim_cur, limit.rlim_max
+    );
+}
+
 pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
+    #[cfg(unix)]
+    raise_file_limit();
     let server_file = ServerConfigFile::load(args.config.as_deref())?;
     let resolved = resolve_worker_config(&args, &server_file)?;
 
