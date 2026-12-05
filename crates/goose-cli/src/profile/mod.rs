@@ -22,6 +22,8 @@ mod scheduler;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
@@ -188,15 +190,57 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         }
     }
     samples::clip(&out)?;
-    export::from_capture(&out, &out.join("profile.html"), args.no_sql)?;
-    if args.svg {
-        export::from_capture(&out, &out.join("profile.svg"), true)?;
-    }
-    eprintln!("Offline report: {}", out.join("profile.html").display());
-    eprintln!(
+    finish_reports(&out, args.no_sql, args.svg, io::stderr().lock())
+}
+
+fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
+    writeln!(
+        log,
         "Timeline: {}\nCPU flame graph: samply load {}",
         out.join("trace.json").display(),
-        cpu.display()
-    );
+        out.join("cpu.json").display()
+    )?;
+    for name in ["profile.html", "profile.svg"] {
+        if name == "profile.svg" && !svg {
+            continue;
+        }
+        let path = out.join(name);
+        match export::from_capture(out, &path, no_sql) {
+            Ok(()) => writeln!(log, "Offline report: {}", path.display())?,
+            Err(error) => writeln!(log, "warning: could not export {}: {error}", path.display())?,
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        fs::write(
+            out.join("profile.json"),
+            r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
+        )
+        .unwrap();
+        fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+        fs::create_dir(out.join("profile.html")).unwrap();
+        let mut log = Vec::new();
+        finish_reports(out, true, true, &mut log).unwrap();
+        let log = String::from_utf8(log).unwrap();
+        for part in [
+            "trace.json",
+            "samply load",
+            "cpu.json",
+            "warning: could not export",
+            "profile.html",
+            "profile.svg",
+        ] {
+            assert!(log.contains(part), "{log}");
+        }
+        assert!(out.join("profile.svg").is_file());
+    }
 }

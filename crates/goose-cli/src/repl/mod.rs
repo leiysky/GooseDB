@@ -623,24 +623,32 @@ impl Session {
             }
             ".timer" => toggle(value, &mut self.settings.timer, output)?,
             ".profile" if value.split_whitespace().next() == Some("--export") => {
-                let args = value["--export".len()..].trim();
-                let no_sql = args.split_whitespace().next() == Some("--no-sql");
-                let path = if no_sql {
-                    args["--no-sql".len()..].trim_start()
+                let args = value.trim_start()["--export".len()..].trim();
+                let (path, no_sql) = if args.split_whitespace().next() == Some("--no-sql") {
+                    (args["--no-sql".len()..].trim_start(), true)
+                } else if args.split_whitespace().last() == Some("--no-sql") {
+                    (args[..args.len() - "--no-sql".len()].trim_end(), true)
                 } else {
-                    args
+                    (args, false)
                 };
-                let path = commands::unquote(path);
-                if path.is_empty() {
+                if commands::unquote(path).is_empty() {
                     exn::bail!(CliError::invalid_arg(
                         ".profile --export requires a file path"
                     ));
                 }
+                let path = commands::expand_path(path);
+                crate::profile::export::validate_html_path(&path).map_err(CliError::invalid_arg)?;
                 self.settings.render.no_sql = no_sql;
-                self.settings.render.profile_export = Some(commands::expand_path(path));
+                self.settings.render.profile_export = Some(path);
                 self.settings.profile = true;
             }
-            ".profile" => toggle(value, &mut self.settings.profile, output)?,
+            ".profile" => {
+                toggle(value, &mut self.settings.profile, output)?;
+                if !self.settings.profile {
+                    self.settings.render.profile_export = None;
+                    self.settings.render.no_sql = false;
+                }
+            }
             ".explain" => toggle(value, &mut self.settings.explain, output)?,
             ".echo" => toggle(value, &mut self.settings.echo, output)?,
             ".output" if value.is_empty() => {

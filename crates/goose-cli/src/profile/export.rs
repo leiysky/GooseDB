@@ -107,6 +107,14 @@ fn prepare_tree(node: &mut ProfileNodeDto, no_sql: bool, local_ids: bool) {
     }
 }
 
+pub(crate) fn validate_html_path(path: &Path) -> Result<(), &'static str> {
+    if path.extension().and_then(|e| e.to_str()) == Some("html") {
+        Ok(())
+    } else {
+        Err("live operator reports require a .html destination")
+    }
+}
+
 pub(crate) fn operator_report(
     path: &Path,
     result: &QueryOutput,
@@ -177,14 +185,14 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
     let sql = if no_sql || svg {
         None
     } else if let Some(file) = optional(File::open(dir.join("query.sql")))? {
-        let mut sql = String::new();
-        file.take(LIMIT as u64 + 1).read_to_string(&mut sql)?;
+        let mut sql = Vec::new();
+        file.take(LIMIT as u64 + 1).read_to_end(&mut sql)?;
         if sql.len() > LIMIT {
             return Err(io::Error::other(
                 "SQL alone exceeds 16 MiB; export with --no-sql",
             ));
         }
-        Some(sql)
+        Some(String::from_utf8(sql).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?)
     } else {
         None
     };
@@ -240,6 +248,10 @@ fn write_report(path: &Path, mut report: Report, svg: bool) -> io::Result<()> {
         match result {
             Ok(()) => {
                 tmp.write_all(&bytes.data)?;
+                if let Some(existing) = optional(std::fs::metadata(path))? {
+                    tmp.as_file().set_permissions(existing.permissions())?;
+                }
+                tmp.as_file().sync_all()?;
                 tmp.persist(path)?;
                 return Ok(());
             }
@@ -251,15 +263,86 @@ fn write_report(path: &Path, mut report: Report, svg: bool) -> io::Result<()> {
                 {
                     continue;
                 }
-                return Err(io::Error::other(if svg {
-                    "static timeline and CPU stacks exceed 16 MiB; capture a shorter query or export only its operator tree with goose sql --profile --export operators.html"
-                } else {
-                    "viewer, SQL, operator summaries or CPU stacks exceed 16 MiB after timeline compaction; retry with --no-sql or export a static .svg preview"
-                }));
+                return Err(io::Error::other(oversize_message(&report, svg)?));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+// Measure the escaped sections only on the failure path. Counting writes avoids
+// allocating another copy of a report that already exceeds the limit.
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_size(value: &impl Serialize) -> io::Result<usize> {
+    let mut count = ByteCount::default();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut count, ScriptJson,
+    ))?;
+    Ok(count.0)
+}
+
+fn oversize_message(report: &Report, svg: bool) -> io::Result<String> {
+    let mut sections = Vec::new();
+    if !svg {
+        sections.extend([
+            ("SQL", json_size(&report.sql)?, "retry with --no-sql"),
+            (
+                "operator tree",
+                json_size(&report.profile)?,
+                "export a static .svg preview",
+            ),
+            (
+                "operator groups",
+                json_size(&report.groups)?,
+                "export a static .svg preview",
+            ),
+            (
+                "driver summaries",
+                json_size(&report.driver_intervals)?,
+                "export a static .svg preview",
+            ),
+            (
+                "HTML viewer",
+                goose_control::http_server::CONSOLE_HTML.len(),
+                "export a static .svg preview",
+            ),
+        ]);
+    }
+    for chart in &report.charts {
+        let size = if svg {
+            let mut count = ByteCount::default();
+            charts::write_svg(&mut count, std::slice::from_ref(chart))?;
+            count.0
+        } else {
+            json_size(chart)?
+        };
+        let advice = if chart.unit == "samples" {
+            "inspect cpu.json with samply load, or export from a capture copy without cpu.json"
+        } else {
+            "open trace.json in Perfetto to inspect the timeline"
+        };
+        sections.push((chart.title, size, advice));
+    }
+    let (name, bytes, advice) = sections.into_iter().max_by_key(|part| part.1).unwrap_or((
+        "SVG viewer",
+        0,
+        "open trace.json in Perfetto",
+    ));
+    Ok(format!(
+        "report exceeds 16 MiB after timeline compaction. Largest section: {name} ({bytes} bytes). {advice}"
+    ))
 }
 
 struct Limited {
@@ -280,16 +363,16 @@ impl Write for Limited {
 
 fn write_html(out: &mut impl Write, report: &Report) -> io::Result<()> {
     let (head, body) = goose_control::http_server::CONSOLE_HTML
-        .split_once("<head>")
+        .rsplit_once("</head>")
         .ok_or_else(|| io::Error::other("missing Console HTML head"))?;
     write!(
         out,
-        "{head}<head><script id=\"goose-profile\" type=\"application/json\">"
+        "{head}<script id=\"goose-profile\" type=\"application/json\">"
     )?;
     report.serialize(&mut serde_json::Serializer::with_formatter(
         &mut *out, ScriptJson,
     ))?;
-    write!(out, "</script>{body}")
+    write!(out, "</script></head>{body}")
 }
 
 // HTML ends a script element even inside quoted JSON. Escape '<' as part of serialization
@@ -342,7 +425,7 @@ mod tests {
                 {"tid":2, "operator":"Scan", "state":"compute", "wall_ns":2000, "cpu_ns_per_row":0.9536887756179641}
             ]}),
         );
-        let frame = "leaf</script>&";
+        let frame = "leaf</script>&滤波\u{0002}";
         put(
             "cpu.json",
             json!({"libs":[{"name":"engine"}],"threads":[{
@@ -354,6 +437,10 @@ mod tests {
         from_capture(dir.path(), &dir.path().join("profile.html"), false).unwrap();
         from_capture(dir.path(), &dir.path().join("profile.svg"), false).unwrap();
         let html = std::fs::read_to_string(dir.path().join("profile.html")).unwrap();
+        let charset = b"<meta charset=\"UTF-8\"";
+        assert!(html.as_bytes()[..1024]
+            .windows(charset.len())
+            .any(|w| w == charset));
         let (_, content) = html
             .split_once("<script id=\"goose-profile\" type=\"application/json\">")
             .unwrap();
@@ -373,7 +460,8 @@ mod tests {
         );
         assert!(!html.contains("private result row"));
         let svg = std::fs::read_to_string(dir.path().join("profile.svg")).unwrap();
-        assert!(svg.contains("leaf&lt;/script&gt;&amp;"));
+        assert!(svg.contains("leaf&lt;/script&gt;&amp;滤波"));
+        assert!(!svg.contains('\u{0002}'));
     }
 
     #[test]
@@ -390,6 +478,27 @@ mod tests {
             .to_string()
             .contains("--no-sql"));
         assert_eq!(std::fs::read(path).unwrap(), b"previous report");
+        let cpu = Report {
+            charts: vec![Chart {
+                title: "Sampled CPU stacks",
+                unit: "samples",
+                extent: 1.0,
+                lanes: vec![charts::Lane {
+                    name: "stack".into(),
+                    bars: vec![charts::Bar {
+                        label: "cpu".repeat(LIMIT / 3),
+                        width: 1.0,
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        for svg in [false, true] {
+            let why = oversize_message(&cpu, svg).unwrap();
+            assert!(why.contains("Sampled CPU stacks") && why.contains("samply load"));
+            assert!(!why.contains("--no-sql"));
+        }
         let mut writer = Limited {
             data: vec![0; LIMIT - 1],
         };

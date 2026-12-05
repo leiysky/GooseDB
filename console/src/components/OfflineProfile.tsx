@@ -30,6 +30,7 @@ const colors: Record<string, string> = {
   compute: "#247865", spill: "#a45220", driver: "#6656a3", cpu: "#b04d29",
 };
 const laneHeight = 24;
+const unknownAttribution = "Attribution unknown";
 
 function firstVisible(bars: Bar[], start: number) {
   let low = 0, high = bars.length;
@@ -149,7 +150,13 @@ function number(value: number | null | undefined) {
 }
 
 function describe(bar: Bar, lane: string, unit: string) {
-  const parts = [lane, bar.label, bar.category, `${number(bar.width)} ${unit}`];
+  const parts = [lane, bar.label, bar.category];
+  if (bar.bucket) {
+    const recorded = Object.values(bar.bucket.states).reduce((sum, us) => sum + us, 0);
+    parts.push(`recorded ${number(recorded)} ${unit}`, `span ${number(bar.width)} ${unit}`);
+  } else {
+    parts.push(`${number(bar.width)} ${unit}`);
+  }
   if (bar.details && bar.category !== "driver") {
     parts.push(`rows in ${number(bar.details.input_rows)} / out ${number(bar.details.output_rows)}`);
   }
@@ -184,14 +191,14 @@ function Measurements({ selection, report, locate }: { selection: Selection; rep
     </>}
     {bar?.category === "driver" && <p>Logical driver · pipeline {bar.details?.pipeline} · driver {bar.details?.driver}. This time can overlap thread activity.</p>}
     {groups.length > 0 ? <>
-      <p>{ids?.length ? `Instance ${ids.join(", ")} · ` : ""}{group ? `Thread ${group.tid} · ${group.phase ?? group.state}` : "Totals across recorded threads"}</p>
+      <p>{ids?.length ? `Instance ${ids.join(", ")} · ` : `${unknownAttribution} · `}{group ? `Thread ${group.tid} · ${group.phase ?? group.state}` : "Totals across recorded threads"}</p>
       <dl><div><dt>Exclusive thread wall time</dt><dd>{number(groups.reduce((n,g) => n + g.wall_ns, 0) / 1e6)} ms</dd></div>
         <div><dt>Thread CPU time</dt><dd>{groups.every(g => g.thread_cpu_ns != null) ? number(groups.reduce((n,g) => n + g.thread_cpu_ns!, 0) / 1e6) + " ms" : "unmeasured"}</dd></div>
         {group && <><div><dt>Input rows</dt><dd>{number(group.input_rows)}</dd></div><div><dt>Output rows</dt><dd>{number(group.output_rows)}</dd></div></>}
       </dl>
       <h4>Wait reasons</h4>
       {waits.length ? <dl>{waits.map(([state, ns]) => <div key={state}><dt>{state}</dt><dd>{number(ns / 1e6)} ms</dd></div>)}</dl> : <p>No operator wait recorded in this selection.</p>}
-    </> : !bar?.bucket && bar?.category !== "cpu" && bar?.category !== "driver" && <p>Instance-level wait totals are unavailable for this selection.</p>}
+    </> : !bar?.bucket && bar?.category !== "cpu" && bar?.category !== "driver" && <p>{ids?.length ? "No wait totals recorded for this instance." : unknownAttribution}</p>}
     {first && <button type="button" onClick={() => first && locate(first)}>Show recorded interval</button>}
   </section>;
 }
@@ -212,7 +219,7 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
     <p>Query wall time · {number(report.wall_ms)} ms</p>
     {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
     <h2>Operators</h2>
-    {report.profile && <ProfileDag profile={report.profile} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
+    {report.profile && <ProfileDag profile={report.profile} unknownAttributionLabel={unknownAttribution} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
     {report.groups.length > 0 && <label className="offline-picker">Recorded operator groups
       <select aria-label="Recorded operator group" value={selection?.group ? report.groups.indexOf(selection.group) : ""} onChange={e => {
         if (e.target.value === "") { setSelection(null); return; }
@@ -220,7 +227,7 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
         choose({group, label: group.operator, ids: group.operator_id ? [group.operator_id] : []});
       }}>
         <option value="">Select a group</option>
-        {report.groups.map((g,i) => <option key={i} value={i}>{g.operator} · {g.state} · {g.phase ?? "all phases"} · thread {g.tid} · pipeline {g.pipeline ?? "–"} / driver {g.driver ?? "–"} · instance {g.operator_id ?? "unrecorded"}</option>)}
+        {report.groups.map((g,i) => <option key={i} value={i}>{g.operator} · {g.state} · {g.phase ?? "all phases"} · thread {g.tid} · pipeline {g.pipeline ?? "–"} / driver {g.driver ?? "–"} · {g.operator_id ? `instance ${g.operator_id}` : unknownAttribution}</option>)}
       </select>
     </label>}
     <div ref={details}>{selection && <Measurements selection={selection} report={report} locate={setFocus} />}</div>

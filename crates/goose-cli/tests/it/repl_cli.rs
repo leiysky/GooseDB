@@ -180,8 +180,8 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".once 'once file.tsv';\n.echo on;\n\\i 'it''s a file.sql';\n.echo off;\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
         ".output stdout;\n\\timing on;\nSELECT 66 AS answer;\n\\timing off;\n",
-        ".headers on;\n.mode box;\n.width 25;\n.profile --export --no-sql 'last profile.html';\n",
-        "SELECT 77 AS value;\n.profile off;\n\\q;\n"
+        ".headers on;\n.mode box;\n.width 25;\n.profile    --export 'last profile.html' --no-sql;\n",
+        "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.profile off;\n.profile on;\nSELECT 88;\n\\q;\n"
     );
     for args in [&["sql"][..], &["sql", "--endpoint", &endpoint][..]] {
         let result = pipe(command(&home.0), args, input);
@@ -193,7 +193,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         let profile: serde_json::Value =
             serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
         assert!(profile["sql"].is_null());
-        assert!(profile["profile"]["operator"].is_string());
+        assert!(profile["profile"].to_string().contains("Agg"));
         std::fs::remove_file(report).unwrap();
         assert!(
             result.starts_with("table\n0\nauto\nNULL\non\noff\noff\noff\noff\nstdout\n"),

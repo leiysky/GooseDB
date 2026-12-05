@@ -72,11 +72,13 @@ goose profile export capture --out shared.html --no-sql
 goose profile export capture --out preview.svg
 ```
 
+After a successful capture, report generation errors appear as warnings. The command prints the trace and CPU sample paths and exits successfully. An explicit `goose profile export` returns an error if it cannot write the requested file.
+
 The SVG is a static preview for an issue or document. Add `--svg` during capture to also produce `profile.svg`. HTML reports include the recorded SQL when available. Use `--no-sql` to omit the SQL and plan arguments. Using it during capture also skips writing `query.sql`. Query result rows are excluded from reports.
 
-A saved directory needs `trace.json` and `profile.json`. Optional `result.json` provides the tree, `cpu.json` provides sampled stacks, and `query.sql` provides the original statement. The tree links to waits through recorder instance IDs from the same capture. Older trees without these IDs can still be explored through their recorded groups. The report distinguishes unavailable metrics from measured zeros.
+A saved directory needs `trace.json` and `profile.json`. Optional `result.json` provides the tree, `cpu.json` provides sampled stacks, and `query.sql` provides the original statement. The tree links to waits through recorder instance IDs from the same capture. Older trees without these IDs display **Attribution unknown**. The recorded groups remain available individually in the selector. The report distinguishes unavailable metrics from measured zeros.
 
-Each HTML or SVG is limited to 16 MiB. When necessary, the exporter combines nearby intervals on the same track and shows their time range, count and per-state accumulated duration. Operator summaries retain the original counts. The report lists capture-time drops separately. Re-exporting the same inputs with the same binary and options produces identical bytes. If the destination cannot be written within the limit, its previous contents are preserved.
+Each HTML or SVG is limited to 16 MiB. When necessary, the exporter combines nearby intervals on the same track and shows their time range, count and per-state accumulated duration. Operator summaries retain the original counts. The report lists capture-time drops separately. Re-exporting the same inputs with the same binary and options produces identical bytes. If the report still exceeds the limit, the error identifies the largest section and suggests how to inspect it. The previous file is preserved.
 
 For the operator tree of an ordinary local or remote query, save it from the same execution:
 
@@ -84,7 +86,7 @@ For the operator tree of an ordinary local or remote query, save it from the sam
 goose sql --profile --export operators.html 'SELECT count(*) FROM sample.tpch.orders'
 ```
 
-In the REPL, enter `.profile --export operators.html` (or `.profile --export --no-sql operators.html`) and run a query. Each completed query replaces the profile in that file. Use `.profile off` to stop exporting. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
+In the REPL, enter `.profile --export operators.html` (or `.profile --export --no-sql operators.html`) and run a query. Each completed query replaces the profile in that file. Use `.profile off` to clear the export destination. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
 
 `profile.json` records the query window, OS thread IDs, physical operator
 instances, input and output row counts where observed, and exclusive thread CPU

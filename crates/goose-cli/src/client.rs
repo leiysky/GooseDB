@@ -430,10 +430,6 @@ impl Remote {
             .map_err(|e| CliError::internal(e.to_string()))?
             .map_err(CliError::from_io)?;
         let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
-        settings
-            .render
-            .export_profile(&result, sql, settings.profile)
-            .map_err(repl::output_error)?;
         crate::output::render_sql_output(
             &result,
             &settings.render,
@@ -443,6 +439,10 @@ impl Remote {
             &mut io::stderr().lock(),
         )
         .map_err(repl::output_error)?;
+        settings
+            .render
+            .export_profile(&result, sql, settings.profile)
+            .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
     }
 

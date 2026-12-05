@@ -208,7 +208,10 @@ pub(super) fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
 }
 
 fn xml(text: &str) -> String {
-    text.replace('&', "&amp;")
+    text.chars()
+        .filter(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+        .collect::<String>()
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
