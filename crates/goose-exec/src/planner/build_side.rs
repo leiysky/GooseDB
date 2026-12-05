@@ -43,9 +43,14 @@ pub(super) fn order_witnesses(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) {
     plan.for_each_child_mut(|child| order_witnesses(child, catalog));
-    let PhysicalPlan::HashJoin { left, .. } = plan else {
+    let PhysicalPlan::HashJoin {
+        left, build_side, ..
+    } = plan
+    else {
         return;
     };
+    // Candidate slot mappings are selected after ordering and projection pruning.
+    debug_assert!(matches!(build_side, BuildSide::Right));
     let Some(inner) = witness_survival(left, catalog) else {
         return;
     };
