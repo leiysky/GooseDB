@@ -338,7 +338,9 @@ mod tests {
         );
         put(
             "profile.json",
-            json!({"pid":7,"query_id":"7-test","query_wall_ns":1500000,"groups":[]}),
+            json!({"pid":7,"query_id":"7-test","query_wall_ns":1500000,"groups":[
+                {"tid":2, "operator":"Scan", "state":"compute", "wall_ns":2000, "cpu_ns_per_row":0.9536887756179641}
+            ]}),
         );
         let frame = "leaf</script>&";
         put(
@@ -358,6 +360,10 @@ mod tests {
         let (data, _) = content.split_once("</script>").unwrap();
         let data: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(data["charts"][0]["lanes"][0]["name"], "worker 2 (2)");
+        assert_eq!(
+            data["groups"][0]["cpu_ns_per_row"].as_f64(),
+            Some(0.9536887756179641)
+        );
         let flame = &data["charts"][1];
         assert_eq!(flame["extent"], 4.0);
         assert_eq!(flame["lanes"][1]["bars"][0]["width"], 3.0);
