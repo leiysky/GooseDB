@@ -1134,6 +1134,73 @@ fn unified_catalog_and_prepare_sql_fast_path() {
 }
 
 #[test]
+fn remote_stage_budget_uses_worker_capacity_and_clamps_explicit_job_limits() {
+    const MIB: usize = 1024 * 1024;
+    let dir = TestDir::new("remote_stage_budget");
+    let (orders, _) = write_orders_and_customers(&dir);
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        num_threads: 1,
+        memory_limit_bytes: Some(32 * MIB),
+        scale_out_threshold_bytes: 1,
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_parquet("orders", vec![orders])
+        .unwrap();
+    let worker_config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_memory_limit_bytes(Some(64 * MIB));
+    let mut workers = [
+        local_worker(worker_config.clone()),
+        local_worker(worker_config),
+    ];
+    for (index, worker) in workers.iter().enumerate() {
+        control
+            .register_worker(format!("w{index}"), worker.addr(), None, 1)
+            .unwrap();
+    }
+    for (requested, effective) in [(None, 64), (Some(48), 48), (Some(96), 64), (None, 64)] {
+        let mut req =
+            goose_control::JobRequest::sql("SELECT COUNT(*) FROM orders WHERE o_id % 2 = 0");
+        req.limits.memory_limit = requested.map(|mb| mb * MIB as u64);
+        let dispatched = req.limits.memory_limit;
+        let submitted = control.jobs.submit(control.clone(), req).unwrap();
+        let record = goose_io::io_runtime()
+            .block_on(
+                control
+                    .jobs
+                    .wait(submitted.job_id, std::time::Duration::from_secs(30)),
+            )
+            .unwrap();
+        assert_eq!(
+            record.state,
+            goose_control::JobState::Succeeded,
+            "{:?}",
+            record.error
+        );
+        assert_eq!(
+            record.routing_mode,
+            Some(goose_control::RoutingMode::DistributedCluster)
+        );
+        assert_eq!(
+            control.jobs.page(&record, 0, 1).unwrap(),
+            vec![vec![json!(300)]]
+        );
+        let stages = &record.profile.unwrap().stage_memory;
+        assert!(!stages.is_empty());
+        for stage in stages {
+            assert_eq!(stage.dispatched_bytes, dispatched);
+            assert_eq!(stage.effective_bytes, [Some(effective * MIB as u64)].into());
+        }
+    }
+    for worker in &mut workers {
+        worker.stop();
+    }
+}
+
+#[test]
 fn worker_memory_limit_exceeded_triggers_2x_oom_retry() {
     use goose_control::JobRequest;
     use goose_control::ManualProvisioner;

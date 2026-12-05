@@ -143,8 +143,7 @@ pub struct ControlPlaneConfig {
     /// Default scoped storage credentials used for remote object-storage sinks, discovery, and
     /// compaction when a table does not carry its own vended grants.
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
-    /// Optional per-query memory cap in bytes enforced by `MemoryPool` locally and propagated
-    /// to distributed workers via `WireMessage::RunStage*`.
+    /// Local coordinator memory ceiling. Each remote worker has an independent budget.
     pub memory_limit_bytes: Option<usize>,
     /// Distributed shuffle transfer strategy (`Auto` / `DirectTcp` / `ObjectStore`).
     pub shuffle_mode: goose_exec::ShuffleMode,

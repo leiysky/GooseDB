@@ -116,6 +116,21 @@ fn default_format_version() -> u8 {
     DEFAULT_ICEBERG_FORMAT_VERSION
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "goose_ir::plan::IcebergCatalogWrite")]
+struct IcebergCatalogWriteFields {
+    warehouse: String,
+    namespace: Vec<String>,
+    name: String,
+    base: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CatalogPublication(
+    #[serde(with = "IcebergCatalogWriteFields")] pub goose_ir::plan::IcebergCatalogWrite,
+);
+
 /// Configuration for sharded streaming writes and atomic commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkConfig {
@@ -129,6 +144,8 @@ pub struct SinkConfig {
     pub encoder: AdaptiveEncoderConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goose_options: Option<GooseWriteOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_catalog: Option<CatalogPublication>,
     /// Apache Iceberg table format version (default `3`, also supports `2`).
     #[serde(default = "default_format_version")]
     pub format_version: u8,
@@ -154,6 +171,7 @@ impl SinkConfig {
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
+            iceberg_catalog: None,
             format_version: DEFAULT_ICEBERG_FORMAT_VERSION,
             credentials: StorageCredentials::default(),
             custom_driver: None,
@@ -163,10 +181,13 @@ impl SinkConfig {
     }
 
     fn iceberg_write_options(&self) -> goose_ir::SinkOptions {
-        self.encoder
+        let mut options = self
+            .encoder
             .to_sink_options()
             .with_format_version(self.format_version)
-            .with_max_file_size_bytes(self.max_file_size_bytes)
+            .with_max_file_size_bytes(self.max_file_size_bytes);
+        options.iceberg_catalog = self.iceberg_catalog.as_ref().map(|value| value.0.clone());
+        options
     }
 
     fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
@@ -373,6 +394,7 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         .goose_table
         .clone()
         .or_else(|| spec.table_name.clone());
+    cfg.iceberg_catalog = spec.options.iceberg_catalog.clone().map(CatalogPublication);
     cfg.partition_by = spec.partition_by.clone();
     if let Some(max_bytes) = spec.options.max_file_size_bytes {
         cfg.max_file_size_bytes = max_bytes;
@@ -589,7 +611,8 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
             dataset::prepare_remote(config, schema, &store, trimmed)?
         }
         SinkFormat::Iceberg => {
-            if config.write_mode == SinkWriteMode::ErrorIfExists
+            if config.iceberg_catalog.is_none()
+                && config.write_mode == SinkWriteMode::ErrorIfExists
                 && find_latest_metadata_location_in_store(&store, trimmed)?.is_some()
             {
                 return Err(exn::Exn::new(IoError::cas_conflict(format!(
@@ -603,6 +626,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     schema,
                     config.write_mode,
                     &config.credentials,
+                    config.iceberg_catalog.as_ref().map(|v| &v.0),
                 )?;
             }
         }
@@ -892,6 +916,7 @@ impl DriverSinkWriter {
                 &schema,
                 config.write_mode,
                 &config.credentials,
+                config.iceberg_catalog.as_ref().map(|v| &v.0),
             )?)
         } else {
             None
@@ -1814,7 +1839,8 @@ fn commit_iceberg(
             target.display()
         ))));
     }
-    if config.write_mode == SinkWriteMode::ErrorIfExists
+    if config.iceberg_catalog.is_none()
+        && config.write_mode == SinkWriteMode::ErrorIfExists
         && target.exists()
         && (target.join("metadata").exists() || !dir_is_empty(target)?)
     {
@@ -1838,6 +1864,7 @@ fn commit_iceberg(
         &ice_staged,
         ice_mode,
         &config.iceberg_write_options(),
+        &config.credentials,
     )?;
 
     Ok(SinkCommitSummary {

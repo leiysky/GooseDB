@@ -143,7 +143,12 @@ pub(super) fn limit_tree(root: &mut ProfileNodeDto) {
             shuffle.missing_workers.len()
         )];
     }
-    let mut used = size(shuffle);
+    // Leave space for the independent stage-budget summary alongside the shuffle section.
+    if size(&root.stage_memory) > STAGE_BYTES {
+        root.omitted_stage_memory_count = root.stage_memory.len();
+        root.stage_memory.clear();
+    }
+    let mut used = size(shuffle) + size(&root.stage_memory);
     while used > QUERY_BYTES - 4096 {
         let Some(last) = shuffle.stages.pop() else {
             break;

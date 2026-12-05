@@ -324,9 +324,17 @@ impl ExecutionProfileNode {
     }
 }
 
+/// Memory request sent to a remote worker and its reported stage pool ceiling.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteStageMemory {
+    pub dispatched_bytes: Option<u64>,
+    pub effective_bytes: Option<u64>,
+}
+
 /// Per-worker execution sample recorded by the distributed coordinator for one stage.
 #[derive(Debug, Clone, Default)]
 pub struct WorkerStageSample {
+    pub remote_memory: Option<RemoteStageMemory>,
     pub worker_addr: String,
     pub wall_ms: f64,
     /// Contribution to the stage-wide estimate of projected source bytes.

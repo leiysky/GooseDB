@@ -1596,7 +1596,7 @@ impl Coordinator {
                 deadline: env.config.query_deadline,
                 tenant: goose_ir::TenantTag::current(),
                 max_scan_bytes: goose_vector::ScanByteBudget::current().remaining(),
-                memory_limit_bytes: env.memory_limit_bytes,
+                memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 } };
             }
             let msg = if let Some(sink) = sink {
@@ -1614,11 +1614,12 @@ impl Coordinator {
                 )
             };
 
-            let (batches, stats, outcome, profile, peak) = match resp {
+            let (batches, stats, outcome, profile, peak, effective_limit) = match resp {
                 WireMessage::StageResult {
                     batches_bytes,
                     profile,
                     peak_memory_bytes,
+                    effective_memory_limit_bytes,
                     bucket_stats,
                     ..
                 } if sink.is_none() => {
@@ -1633,10 +1634,18 @@ impl Coordinator {
                         decode_row_vector_chunk(&batches_bytes)
                             .map_err(|e| DistributedError::from_vector_value(&e))?
                     };
-                    (batches, bucket_stats, None, profile, peak_memory_bytes)
+                    (
+                        batches,
+                        bucket_stats,
+                        None,
+                        profile,
+                        peak_memory_bytes,
+                        effective_memory_limit_bytes,
+                    )
                 }
                 WireMessage::SinkStageResult {
                     outcomes_json,
+                    effective_memory_limit_bytes,
                     profile,
                     peak_memory_bytes,
                     ..
@@ -1646,6 +1655,7 @@ impl Coordinator {
                     Some((wid, outcomes_json)),
                     profile,
                     peak_memory_bytes,
+                    effective_memory_limit_bytes,
                 ),
                 other => {
                     return Err(DistributedError::transport(format!(
@@ -1653,8 +1663,12 @@ impl Coordinator {
                     )))
                 }
             };
-            let sample =
+            let mut sample =
                 worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
+            sample.remote_memory = Some(crate::metrics::RemoteStageMemory {
+                dispatched_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
+                effective_bytes: effective_limit,
+            });
             Ok((batches, stats, outcome, profile, sample))
         };
         let responses = run_workers(
@@ -1714,7 +1728,9 @@ impl Coordinator {
             pipeline,
         } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
         run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
-            let credentials = sink_runtime.sink_credentials_wire(spec);
+            let credentials = sink_runtime
+                .try_sink_credentials_wire(spec)
+                .map_err(|error| DistributedError::from_io_value(&error))?;
             let ((_, profile, _), outcomes) = Self::run_tcp_fragment(
                 &stage_plan,
                 pipeline,

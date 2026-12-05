@@ -67,6 +67,9 @@ pub struct ExecutionConfig {
     /// Optional per-query memory limit enforced across stateful operators (`HashAgg`, `HashJoin`,
     /// `Sort`, `TopN`, `Window`). `None` leaves execution unbounded.
     pub memory_limit_bytes: Option<usize>,
+    /// Explicit job or session ceiling for each remote stage. Workers also enforce their local
+    /// budget.
+    pub remote_stage_memory_limit_bytes: Option<usize>,
     pub query_deadline: goose_vector::QueryDeadline,
     pub scan_byte_budget: goose_vector::ScanByteBudget,
     pub execution_mode: ExecutionMode,
@@ -107,6 +110,7 @@ impl Default for ExecutionConfig {
             pipeline_overlap_enabled: true,
             exchange_credit_window_bytes: 32 * 1024 * 1024,
             memory_limit_bytes: None,
+            remote_stage_memory_limit_bytes: None,
             query_deadline: Default::default(),
             scan_byte_budget: Default::default(),
             execution_mode: ExecutionMode::Local,

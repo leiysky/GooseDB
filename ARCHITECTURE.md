@@ -27,7 +27,7 @@ flowchart LR
 5. **Physical plan.** The planner picks algorithms (hash join, sort, aggregation strategy) and decides where data must move between workers. → [Physical planning](docs/architecture/physical-plan.md)
 6. **Execute.** Work is cut into small units called *morsels* (a slice of rows, usually part of a Parquet row group). A shared thread pool runs them, so one slow query cannot block others. Operators that run out of memory spill to disk. → [Execution engine](docs/architecture/execution.md)
 7. **Distribute (optional).** For a distributed query, the coordinator splits the plan into *stages* connected by data exchanges and sends each stage to workers. Workers keep no state between queries. → [Distributed execution](docs/architecture/distributed.md)
-8. **Read and write data.** All file and object-store access goes through one crate, which also owns caching and credentials. → [Storage and formats](docs/architecture/storage.md)
+8. **Read and write data.** All file and object-store access goes through one crate, which also owns caching and credentials. For a registered Iceberg table, it resolves the SQL name to a specific metadata file before scanning. → [Storage and formats](docs/architecture/storage.md)
 
 ## Crates and why the boundaries are where they are
 

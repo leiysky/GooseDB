@@ -1034,6 +1034,8 @@ fn execute_worker_stage(
             .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
         (rows, root, peak, Vec::new(), None)
     };
+    let limit = env.pool.limit_bytes();
+    let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
     if let Some(cleanup) = cleanup {
         let outcomes = ctx.staged_sink_outcomes.expect("staged collector");
         let outcomes = std::mem::take(&mut *outcomes.lock());
@@ -1045,6 +1047,7 @@ fn execute_worker_stage(
             task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
             progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
             outcomes_json,
+            effective_memory_limit_bytes,
             profile,
             peak_memory_bytes,
         });
@@ -1059,6 +1062,7 @@ fn execute_worker_stage(
         task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
         progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
         batches_bytes,
+        effective_memory_limit_bytes,
         profile,
         peak_memory_bytes,
         bucket_stats,

@@ -677,9 +677,9 @@ fn check_binary(
             )));
         }
         return Ok(Expr::BinaryExpr {
-            left: Box::new(l),
+            left: Box::new(coerce_to(l, &DataType::Boolean)),
             op,
-            right: Box::new(r),
+            right: Box::new(coerce_to(r, &DataType::Boolean)),
             data_type: DataType::Boolean,
         });
     }

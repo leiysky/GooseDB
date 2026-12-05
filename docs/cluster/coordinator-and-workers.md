@@ -2,6 +2,10 @@
 
 Scale SQL horizontally across stateless active-active coordinators (`goose serve`) and direct-TCP elastic workers (`goose worker`).
 
+A coordinator started with `--memory-limit 128MiB` can dispatch a stage to a worker with a 1,280 MiB budget. By default the stage can use that worker budget. A job’s `limits.memory_limit` accepts bytes and caps each stage, subject to the caller’s quota and the worker’s own limit. For example, 536870912 limits that worker to 512 MiB.
+
+The root of a completed distributed job’s JSON profile contains `stage_memory`. Each entry records the stage ID, the requested ceiling in bytes (null when omitted), and the distinct effective ceilings reported by participating workers (null for an unbounded pool). The worker pool covers the whole stage, including exchange buffers. Concurrent stages also share the worker’s process budget.
+
 ## Starting a Coordinator & Workers
 
 ```sh

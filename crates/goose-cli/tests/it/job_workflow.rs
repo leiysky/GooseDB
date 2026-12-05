@@ -115,6 +115,153 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
 }
 
 #[tokio::test]
+async fn detached_job_can_be_observed_and_read_from_another_client() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(command(&home.0), &[]);
+    let run = |args: &[&str]| {
+        checked_output(
+            command(&home.0)
+                .env("GOOSE_ENDPOINT", &endpoint)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let job_id = run(&["sql", "--detach", "SELECT 42 AS n /* ; */; -- done"]);
+    let id = job_id.trim();
+    let numeric: u64 = id.parse().unwrap();
+    let wait: Value = serde_json::from_str(&run(&["job", "--no-config", "wait", id])).unwrap();
+    assert_eq!(wait["state"], "SUCCEEDED");
+    assert_eq!(wait["job_id"], numeric);
+    let status: Value = serde_json::from_str(&run(&[
+        "job",
+        "show",
+        id,
+        "--no-config",
+        "--endpoint",
+        &endpoint,
+    ]))
+    .unwrap();
+    assert_eq!(status["job_id"], numeric);
+    let list: Value = serde_json::from_str(&run(&["job", "ls"])).unwrap();
+    assert!(list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["job_id"] == numeric));
+    assert_eq!(
+        run(&["job", "result", id, "--format", "jsonl"]).trim(),
+        r#"{"n":42}"#
+    );
+    let pending = run(&[
+        "sql",
+        "--detach",
+        "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
+    ]);
+    let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
+    assert_eq!(cancelled["job_id"], pending.trim().parse::<u64>().unwrap());
+    let mut waiter = ServerGuard(
+        command(&home.0)
+            .env("GOOSE_ENDPOINT", &endpoint)
+            .args(["job", "wait", pending.trim()])
+            .spawn()
+            .unwrap(),
+    );
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(status) = waiter.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("job wait did not exit within 60 seconds of cancellation");
+    assert!(!status.success());
+    let terminal: Value = serde_json::from_str(&run(&["job", "show", pending.trim()])).unwrap();
+    assert_eq!(terminal["state"], "CANCELLED");
+    // A local invocation cannot submit or inspect a remote job.
+    for args in [vec!["sql", "--detach", "SELECT 1"], vec!["job", "show", id]] {
+        let output = command(&home.0)
+            .env("GOOSE_NO_CONFIG", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("coordinator"));
+    }
+}
+
+#[test]
+fn detach_rejects_empty_and_multi_statement_scripts_before_submission() {
+    let home = CliFixture::new();
+    let path = home.0.join("queries.sql");
+    for script in ["-- comment only", "SELECT ';'; SELECT 2"] {
+        std::fs::write(&path, script).unwrap();
+        for via_stdin in [false, true] {
+            let mut cmd = command(&home.0);
+            cmd.args([
+                "sql",
+                "--no-config",
+                "--endpoint",
+                "http://127.0.0.1:1",
+                "--detach",
+            ]);
+            if via_stdin {
+                cmd.stdin(std::fs::File::open(&path).unwrap());
+            } else {
+                cmd.arg("-f").arg(&path);
+            }
+            let output = cmd.output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                err.contains("--detach requires exactly one SQL statement"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn job_result_reports_expiry_after_result_file_is_removed() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &["--scratch-dir", home.0.to_str().unwrap()],
+    );
+    let submitted = http_post_json(
+        &format!("{endpoint}/api/v1/jobs"),
+        &json!({"sql":"SELECT 42", "result_mode":"spill_parquet"}),
+    )
+    .await
+    .unwrap();
+    let job: Value = serde_json::from_slice(&submitted.body).unwrap();
+    let id = job["job_id"].as_u64().unwrap().to_string();
+    let run = |op| {
+        command(&home.0)
+            .env("GOOSE_ENDPOINT", &endpoint)
+            .args(["job", op, &id])
+            .output()
+            .unwrap()
+    };
+    let record: Value = serde_json::from_str(&checked_output(run("wait"))).unwrap();
+    let file = Path::new(record["result_uri"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(file.starts_with(home.0.canonicalize().unwrap()));
+    std::fs::remove_file(file).unwrap();
+    let output = run("result");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("Job results expired"), "{err}");
+}
+
+#[tokio::test]
 async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let home = CliFixture::new();
     let warehouse = home.0.join("warehouse.goose");
@@ -175,7 +322,7 @@ async fn remote_sql_sends_workspace_with_each_job() {
             .spawn()
             .unwrap(),
     );
-    let sql="mount example sample \"sample://tpch\"\nuse main\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
+    let sql = "mount example sample \"sample://tpch\"\nuse main\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
     let mut input = cli.0.stdin.take().unwrap();
     input.write_all(sql.as_bytes()).unwrap();
     drop(input);
@@ -560,5 +707,133 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
                 "unexpected target in {dir:?}: {name}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn authenticated_jobs_use_worker_memory_unless_a_caller_or_job_ceiling_applies() {
+    let fixture = CliFixture::new();
+    let input = fixture.0.join("stage-input.jsonl");
+    std::fs::write(&input, "{\"id\":7}\n{\"id\":9}\n").unwrap();
+    let key = fixture.0.join("cluster-key");
+    std::fs::write(&key, "stage-rpc-fixture").unwrap();
+    let config = fixture.0.join("server.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[auth.tokens]]
+subject = "reader"
+tenant = "team"
+token = "stage-reader-fixture"
+scopes = ["query:read","cluster:admin"]
+quota = { max_concurrency = 2 }
+[[auth.tokens]]
+subject = "limited-reader"
+tenant = "team"
+token = "limited-reader-fixture"
+scopes = ["query:read"]
+quota = { max_memory_bytes = 671088640 }
+"#,
+    )
+    .unwrap();
+    let (_server, endpoint) = start_server(
+        command(&fixture.0),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--cluster-token-file",
+            key.to_str().unwrap(),
+            "--memory-limit",
+            "128MiB",
+            "--scale-out-threshold",
+            "1B",
+            "--allow-local-paths",
+            "--threads",
+            "1",
+        ],
+    );
+    let _worker = ServerGuard(
+        command(&fixture.0)
+            .args([
+                "worker",
+                "--join",
+                &endpoint,
+                "--cluster-token-file",
+                key.to_str().unwrap(),
+                "--threads",
+                "1",
+                "--id",
+                "budget-worker",
+                "--memory-limit",
+                "1280MiB",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let jobs = format!("{endpoint}/api/v1/jobs");
+    let cluster = format!("{endpoint}/api/v1/cluster");
+    let reader = ("Authorization", "Bearer stage-reader-fixture");
+    let limited = ("Authorization", "Bearer limited-reader-fixture");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let reply = http_request("GET", &cluster, None, &[reader])
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200);
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            if body["autoscaler"]["healthy_workers"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker did not join");
+    let sql = format!(
+        "SELECT id FROM read_json('{}') ORDER BY id",
+        input.display()
+    );
+    const MIB: u64 = 1024 * 1024;
+    for (caller, limit, dispatched, effective) in [
+        (reader, None, None, 1280),
+        (limited, None, Some(640), 640),
+        (reader, Some(384), Some(384), 384),
+    ] {
+        let mut body = json!({"sql":sql, "wait_ms":10000});
+        if let Some(mib) = limit {
+            body["limits"] = json!({"memory_limit": mib * MIB});
+        }
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let response = http_request(
+            "POST",
+            &jobs,
+            Some(&bytes),
+            &[caller, ("Content-Type", "application/json")],
+        )
+        .await
+        .unwrap();
+        let record: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{record}");
+        assert_eq!(record["routing_mode"], "DistributedCluster", "{record}");
+        let stages = record["profile"]["stage_memory"].as_array().unwrap();
+        assert!(!stages.is_empty());
+        for stage in stages {
+            assert_eq!(
+                stage["dispatched_bytes"],
+                json!(dispatched.map(|n| n * MIB))
+            );
+            assert_eq!(stage["effective_bytes"], json!([effective * MIB]));
+        }
+        let id = record["job_id"].as_u64().unwrap();
+        let result = http_request(
+            "GET",
+            &format!("{jobs}/{id}/results"),
+            None,
+            &[caller, ("Accept", "application/json")],
+        )
+        .await
+        .unwrap();
+        let data: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(data["rows"], json!([[7], [9]]));
     }
 }

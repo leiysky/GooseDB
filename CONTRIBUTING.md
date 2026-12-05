@@ -111,6 +111,29 @@ The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_
 
 The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch at eight threads and archives both the first report and any repeat for 30 days. A slowdown must exceed the percentage threshold and three times the sum of the baseline and current median absolute deviations. The same workload must cross both thresholds on an automatic second run to fail. Configuration or answer mismatches fail immediately. A maintainer promotes a report only after reviewing its input revision, answers, execution settings and timings. Preserve the prior version and record the source commit and run ID when switching the runner baseline. Nightly runs never replace it automatically. An empty manifest variable leaves the nightly job disabled.
 
+### Replaying seeded SQL checks
+
+Each optimizer direction has an independent seed stream. To replay a failing
+seed, use the direction and starting seed printed by the test. For example:
+
+```sh
+GOOSE_SQL_DIRECTION=subqueries GOOSE_SQL_TEST_SEED=17 GOOSE_SQL_TEST_CASES=1 \
+  cargo test -p goose-test-utils --test optimizer_shapes -- --nocapture
+```
+
+Choose `joins`, `subqueries`, `aggregate_window`, `sets_ctes`, or `predicates`.
+For a coverage failure, replay the whole reported interval so the denominator
+matches. The tests count a seed once per rule that actually changed a plan.
+They compare result rows against the bound-plan interpreter and repeat the
+comparison with each rule disabled in turn. NoREC compares two equivalent
+counts. CERT reports when adding a predicate increases a comparable
+cardinality estimate.
+
+The nightly GitHub-hosted workflow builds the test binaries once and divides
+100,000 consecutive seeds per direction into 32 shards. It also runs the
+original `seeded_sql` suite across the same seed interval. The workflow run
+number selects the starting offset, so rerunning a job repeats its interval.
+
 ## Crate Dependency Boundaries
 
 Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
@@ -172,6 +195,14 @@ Review the design before interpreting benchmark results.
 Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
 
 Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
+
+### Seeded SQL correctness tests
+
+The workspace tests run 12 reproducible cases with one and four drivers. Each case generates nullable integer relations, a nested predicate and a join, checks the typed results against the row interpreter, and verifies that the true, false and unknown partitions together preserve every original row. Each seed includes matching keys, duplicate rows, and an unmatched left key. The test checks that at least one predicate keeps a group of two or more rows while filtering out other joined rows. For left joins it also checks the NULL-padded row. It compares every attempted predicate, including ones that filter out all rows. After eight random predicates it uses a predicate with known passing and failing rows. Run with `-- --nocapture` to see coverage counts for each driver configuration.
+
+Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 cargo test -p goose-test-utils --test seeded_sql`. To replay a failure, use the reported seed and set `GOOSE_SQL_TEST_CASES=1`. The failure includes SQL with the input rows inline.
+
+The reference evaluator and execution engine share the bound plan, so a type inference or implicit cast error introduced during binding can affect both results equally.
 
 ### Optimizer plan snapshots
 

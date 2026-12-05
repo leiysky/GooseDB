@@ -113,8 +113,24 @@ pub struct ShuffleProfileDto {
     pub missing_workers: Vec<String>,
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageMemoryDto {
+    pub stage_id: u64,
+    pub dispatched_bytes: Option<u64>,
+    /// Distinct pool limits reported by participating workers, including unbounded (null).
+    pub effective_bytes: std::collections::BTreeSet<Option<u64>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_memory: Vec<StageMemoryDto>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_stage_memory_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shuffle: Option<ShuffleProfileDto>,
     /// Process-local recorder identities. Strings preserve all 64 bits in JSON viewers.
@@ -251,6 +267,24 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
 pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNodeDto> {
     let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
     let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
+    for stage in &profile.stage_telemetry {
+        let mut reports = stage
+            .worker_samples
+            .iter()
+            .filter_map(|sample| sample.remote_memory);
+        if let Some(first) = reports.next() {
+            root.stage_memory.push(StageMemoryDto {
+                stage_id: stage.stage_id,
+                dispatched_bytes: first.dispatched_bytes,
+                effective_bytes: std::iter::once(first)
+                    .chain(reports)
+                    .map(|m| m.effective_bytes)
+                    .collect(),
+            });
+        }
+    }
+    root.stage_memory
+        .sort_unstable_by_key(|entry| entry.stage_id);
     root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
         stages: Vec::new(),
         truncated: false,
@@ -305,6 +339,8 @@ fn build_profile_tree(
         }
     }
     ProfileNodeDto {
+        stage_memory: Vec::new(),
+        omitted_stage_memory_count: 0,
         shuffle: None,
         local_operator_ids: if node.metrics.incomplete_local_cost {
             Vec::new()

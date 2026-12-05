@@ -30,6 +30,10 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
             namespace: ns.map(|(_, n)| n),
         },
     );
+    let table_name = super::name;
+    let path = storage::string;
+    let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
+        .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });
     let location = storage::string.map(ContextTarget::Location);
     let name = rule! { #ident ~ ("." ~ ^#ident)? ~ ("." ~ ^#ident)? }.map(|(a, b, c)| {
         ContextTarget::Name(
@@ -52,7 +56,7 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
                 options: options.unwrap_or_default(),
             },
         );
-    rule! { #restricted | #dbs | #schemas | #tables | #optimize }.parse(i)
+    rule! { #restricted | #dbs | #schemas | #tables | #register | #optimize }.parse(i)
 }
 
 fn restricted(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {

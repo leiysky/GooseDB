@@ -364,7 +364,7 @@ pub(super) fn parse(
                 let kind = p.advance()?.text.to_ascii_lowercase();
                 let mut uri = p.string()?;
                 if p.base_dir.is_some()
-                    && matches!(kind.as_str(), "goose" | "directory")
+                    && matches!(kind.as_str(), "goose" | "directory" | "iceberg")
                     && !crate::is_remote_uri(&uri)
                     && !crate::is_sample_uri(&uri)
                     && !uri

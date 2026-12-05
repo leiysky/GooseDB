@@ -188,6 +188,17 @@ impl SessionContext {
             let namespaces = (|| {
                 mount.check_caller(self.caller.as_ref())?;
                 Ok(match mount.kind {
+                    MountKind::IcebergDirectory => {
+                        let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+                            &mount.source,
+                            self.mount_credentials(mount, &mount.source)?,
+                        )?;
+                        catalog
+                            .tables()?
+                            .into_iter()
+                            .map(|t| t.identifier.namespace.join("."))
+                            .collect()
+                    }
                     MountKind::IcebergRest => {
                         let client =
                             mount.rest_client_for(self.runtime.secrets(), self.caller.as_ref())?;

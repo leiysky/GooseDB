@@ -151,6 +151,9 @@ impl ControlPlane {
                 spec.location.as_deref().map(str::trim)
             }
             SqlStatement::Context(statement) => match statement.as_ref() {
+                goose_sql::ContextStatement::RegisterTable { location, .. } => {
+                    Some(location.as_str())
+                }
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Location(location)),
                     ..
@@ -852,9 +855,10 @@ impl ControlPlane {
                             .with_spill_dir(self.spill_dir.clone())
                             .with_format_registry(Arc::clone(guard.format_registry()));
                     let mut post = if let Some(table) = &spec.table_name {
-                        if guard
-                            .mounted_goose_table_name(table, &spec.target_path)
-                            .is_some()
+                        if spec.options.iceberg_catalog.is_some()
+                            || guard
+                                .mounted_goose_table_name(table, &spec.target_path)
+                                .is_some()
                         {
                             None
                         } else {

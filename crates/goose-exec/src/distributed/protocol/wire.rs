@@ -484,6 +484,7 @@ pub enum WireMessage {
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        effective_memory_limit_bytes: Option<u64>,
         bucket_stats: Vec<BucketStat>,
     },
     ReadStaticProgress {
@@ -558,6 +559,7 @@ pub enum WireMessage {
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        effective_memory_limit_bytes: Option<u64>,
     },
     RunCompactionTask {
         job_id: u64,
@@ -1063,8 +1065,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3T2 includes parallel driver completion spread in both stage replies.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3T2");
+/// X3M2 carries the worker stage pool limit and parallel driver completion spread.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M2");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1440,12 +1442,14 @@ impl WireMessage {
                 batches_bytes,
                 profile,
                 peak_memory_bytes,
+                effective_memory_limit_bytes,
                 bucket_stats,
             } => {
                 w.u8(Self::STAGE_RESULT_TAG);
                 w.bytes(batches_bytes);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
+                w.opt_u64(*effective_memory_limit_bytes);
                 write_bucket_stats(&mut w, bucket_stats);
                 for value in progress {
                     w.u64(*value);
@@ -1594,11 +1598,13 @@ impl WireMessage {
                 outcomes_json,
                 profile,
                 peak_memory_bytes,
+                effective_memory_limit_bytes,
             } => {
                 w.u8(Self::SINK_STAGE_RESULT_TAG);
                 w.bytes(outcomes_json);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
+                w.opt_u64(*effective_memory_limit_bytes);
                 for value in progress {
                     w.u64(*value);
                 }
@@ -1816,6 +1822,7 @@ impl WireMessage {
                 batches_bytes: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
+                effective_memory_limit_bytes: r.opt_u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
                 progress: read_stage_snapshot(&mut r)?,
                 task_path: r.read_opt(read_task_path)?,
@@ -1999,6 +2006,7 @@ impl WireMessage {
                 outcomes_json: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
+                effective_memory_limit_bytes: r.opt_u64()?,
                 progress: read_stage_snapshot(&mut r)?,
                 task_path: r.read_opt(read_task_path)?,
             }),

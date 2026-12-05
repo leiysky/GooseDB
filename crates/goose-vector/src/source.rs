@@ -1008,6 +1008,13 @@ pub trait SinkRuntime: Send + Sync {
     fn sink_credentials_wire(&self, _spec: &SinkSpec) -> Vec<WireGrantEntry> {
         Vec::new()
     }
+    /// Resolves the worker's grant before dispatch; an invalid grant aborts the stage.
+    fn try_sink_credentials_wire(
+        &self,
+        spec: &SinkSpec,
+    ) -> exn::Result<Vec<WireGrantEntry>, IoError> {
+        Ok(self.sink_credentials_wire(spec))
+    }
     /// Pre-validates remote sink preconditions (such as `ErrorIfExists` or `Append` schema
     /// compatibility) on the Coordinator before dispatching remote workers.
     fn prepare_remote_sink(&self, _spec: &SinkSpec, _schema: &Schema) -> exn::Result<(), IoError> {

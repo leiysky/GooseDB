@@ -34,17 +34,14 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
             call.bind().map_err(diagnostic)?;
             true
         }
-        Statement::Catalog(c)
-            if matches!(
-                c.as_ref(),
-                crate::syntax::catalog::CatalogCommand::Optimize { .. }
-            ) =>
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "Read-only guardrail: session operation cannot be applied"
-            ))
+        Statement::Catalog(c) => {
+            if !c.bind().map_err(diagnostic)?.allowed_read_only() {
+                exn::bail!(SqlError::invalid_sql(
+                    "Read-only guardrail: session operation cannot be applied"
+                ));
+            }
+            true
         }
-        Statement::Catalog(_) => true,
         Statement::Exploratory(p) => is_read_only_query(p.0.input()),
         Statement::Query(q) => is_read_only_query(&q),
         Statement::Explain { statement, .. } => match *statement {

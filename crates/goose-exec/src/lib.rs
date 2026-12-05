@@ -59,6 +59,7 @@ pub use metrics::OperatorMetrics;
 pub use metrics::ProfileHashAggMode;
 pub use metrics::ProfileOperatorKind;
 pub use metrics::ProfileRuntimeFilterMeta;
+pub use metrics::RemoteStageMemory;
 pub use metrics::ScanTiming;
 pub use metrics::StageExecutionSummary;
 pub use metrics::WorkerStageSample;

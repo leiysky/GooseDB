@@ -41,7 +41,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile", "config"];
+const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile", "config", "job"];
 
 /// Parses SQL shorthand and opens a positional Goose database or warehouse.
 pub fn parse_cli_from<I, T>(itr: I) -> Result<Cli, clap::Error>
@@ -98,7 +98,7 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "worker" => 1,
+            "sql" | "serve" | "worker" | "job" => 1,
             "config" if raw.get(index + 1).is_some_and(|v| v == "show") => 2,
             _ => 0,
         };
@@ -246,6 +246,8 @@ pub enum Command {
     Serve(Box<ServeArgs>),
     /// Join a coordinator as an elastic worker
     Worker(WorkerArgs),
+    /// Manage jobs on a remote coordinator
+    Job(JobArgs),
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -261,10 +263,15 @@ pub enum ConfigCommand {
 #[derive(Debug, Default, Args)]
 pub struct ConfigFiles {
     /// Read this TOML file after the system, user and project files.
-    #[arg(long, value_name = "FILE", help_heading = "Configuration")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Configuration"
+    )]
     pub config: Option<PathBuf>,
     /// Skip implicit config files. Explicit files, GOOSE_* variables and flags still apply.
-    #[arg(long, help_heading = "Configuration")]
+    #[arg(long, global = true, help_heading = "Configuration")]
     pub no_config: bool,
 }
 
@@ -364,13 +371,86 @@ pub struct ObjectCacheArgs {
     pub cache_memory: Option<ByteSize>,
 }
 
-#[derive(Args)]
-pub struct SqlOptions {
+#[derive(Args, Default)]
+pub struct ConnectionArgs {
     #[command(flatten)]
     pub files: ConfigFiles,
     /// Select a named coordinator connection (env: GOOSE_CONNECTION).
-    #[arg(long, value_name = "NAME", help_heading = "Configuration", conflicts_with_all=["endpoint","warehouse"])]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        help_heading = "Configuration",
+        conflicts_with = "endpoint"
+    )]
     pub connection: Option<String>,
+    /// Remote coordinator HTTP(S) endpoint for ad-hoc remote execution (env: GOOSE_ENDPOINT)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        global = true,
+        value_name = "URL"
+    )]
+    pub endpoint: Option<String>,
+    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        global = true,
+        value_name = "TOKEN",
+        conflicts_with = "token_file",
+        allow_hyphen_values = true
+    )]
+    pub token: Option<String>,
+    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        global = true,
+        value_name = "PATH",
+        conflicts_with = "token"
+    )]
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct JobArgs {
+    #[command(flatten)]
+    pub remote: ConnectionArgs,
+    #[command(subcommand)]
+    pub operation: JobCommand,
+}
+
+impl std::fmt::Debug for JobArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobArgs")
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// List recent jobs visible to the caller
+    Ls,
+    /// Print job metadata as JSON
+    Show { id: u64 },
+    /// Wait until the job finishes and print its status
+    Wait { id: u64 },
+    /// Request cancellation of a job
+    Cancel { id: u64 },
+    /// Wait for the result and write it in the selected format
+    Result {
+        id: u64,
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+}
+
+#[derive(Args, Default)]
+pub struct SqlOptions {
+    #[command(flatten)]
+    pub remote: ConnectionArgs,
     /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
     #[arg(
         help_heading = "Workspace & Data",
@@ -389,30 +469,11 @@ pub struct SqlOptions {
         help_heading = "Workspace & Data",
         long,
         alias = "database",
+        conflicts_with = "connection",
         value_name = "DIR_OR_URI"
     )]
     pub warehouse: Option<String>,
 
-    /// Remote coordinator HTTP(S) endpoint for ad-hoc remote execution (env: GOOSE_ENDPOINT)
-    #[arg(help_heading = "Network & Auth", long, value_name = "URL")]
-    pub endpoint: Option<String>,
-    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "TOKEN",
-        conflicts_with = "token_file",
-        allow_hyphen_values = true
-    )]
-    pub token: Option<String>,
-    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "PATH",
-        conflicts_with = "token"
-    )]
-    pub token_file: Option<PathBuf>,
     #[command(flatten)]
     pub common: ExecutionArgs,
     #[command(flatten)]
@@ -430,6 +491,9 @@ pub struct SqlOptions {
 
 #[derive(Args)]
 pub struct SqlArgs {
+    /// Submit one SQL statement to the coordinator, print its job ID, and exit.
+    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
+    pub detach: bool,
     #[arg(skip)]
     pub shorthand_directory: bool,
     /// Write a starter workspace (default: ./Goosefile), then exit.

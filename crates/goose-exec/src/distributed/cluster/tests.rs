@@ -882,7 +882,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         socket.write_all(bytes).unwrap();
     }
 
-    for layout in [None, Some(*b"X3P1"), Some(*b"X3C1")] {
+    for layout in [None, Some(*b"X3P1"), Some(*b"X3C1"), Some(*b"X3T1")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let old_peer = std::thread::spawn(move || {
@@ -913,7 +913,13 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     let mut open = vec![24];
     open.extend(job.to_le_bytes());
     open.extend([0, 0]); // no credit endpoint or read limits
-    for marker in [None, Some(*b"DIFF"), Some(*b"X3P1"), Some(*b"X3C1")] {
+    for marker in [
+        None,
+        Some(*b"DIFF"),
+        Some(*b"X3P1"),
+        Some(*b"X3C1"),
+        Some(*b"X3T1"),
+    ] {
         let mut bytes = open.clone();
         if let Some(marker) = marker {
             bytes.extend(marker);

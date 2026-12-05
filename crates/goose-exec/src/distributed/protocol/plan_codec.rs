@@ -1124,6 +1124,7 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
 }
 
 const SINK_FORMAT_CUSTOM_TAG: u8 = 7;
+const SINK_CATALOG_OPTION: u8 = 0x20;
 const SINK_FORMAT_OPTIONS_OPTION: u8 = 0x40;
 const SINK_COLUMN_OPTIONS_OPTION: u8 = 0x80;
 
@@ -1139,6 +1140,9 @@ pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
         SinkFormat::Memory => 6,
         SinkFormat::Custom(_) => SINK_FORMAT_CUSTOM_TAG,
     };
+    if spec.options.iceberg_catalog.is_some() {
+        tag |= SINK_CATALOG_OPTION;
+    }
     if !spec.options.column_options.is_empty() {
         tag |= SINK_COLUMN_OPTIONS_OPTION;
     }
@@ -1158,6 +1162,15 @@ pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
     w.opt_u64(spec.options.row_group_rows.map(|v| v as u64));
     w.opt_str(spec.options.compression.as_deref());
     w.write_opt(spec.options.format_version, BufWriter::u8);
+    if let Some(catalog) = &spec.options.iceberg_catalog {
+        w.str(&catalog.warehouse);
+        w.write_slice(&catalog.namespace, |w, s| w.str(s));
+        w.str(&catalog.name);
+        w.write_opt(catalog.base.as_ref(), |w, (id, metadata)| {
+            w.str(id);
+            w.str(metadata);
+        });
+    }
     if spec.format == SinkFormat::Goose {
         w.opt_str(spec.options.goose_table.as_deref());
     }
@@ -1182,7 +1195,9 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
     let target_path = r.str()?;
     let table_name = r.opt_str()?;
     let tag = r.u8()?;
-    let format = match tag & !(SINK_COLUMN_OPTIONS_OPTION | SINK_FORMAT_OPTIONS_OPTION) {
+    let format = match tag
+        & !(SINK_COLUMN_OPTIONS_OPTION | SINK_FORMAT_OPTIONS_OPTION | SINK_CATALOG_OPTION)
+    {
         0 => SinkFormat::Parquet,
         1 => SinkFormat::Iceberg,
         3 => SinkFormat::Jsonl,
@@ -1219,6 +1234,21 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
     let row_group_rows = r.opt_u64()?.map(|v| v as usize);
     let compression = r.opt_str()?;
     let format_version = r.read_opt(BufReader::u8)?;
+    let iceberg_catalog = if tag & SINK_CATALOG_OPTION != 0 {
+        if format != SinkFormat::Iceberg {
+            exn::bail!(DistributedError::data_corruption(
+                "Catalog publication requires an Iceberg sink"
+            ));
+        }
+        Some(goose_ir::plan::IcebergCatalogWrite {
+            warehouse: r.str()?,
+            namespace: r.read_vec(BufReader::str)?,
+            name: r.str()?,
+            base: r.read_opt(|r| Ok((r.str()?, r.str()?)))?,
+        })
+    } else {
+        None
+    };
     let goose_table = if format == SinkFormat::Goose {
         r.opt_str()?
     } else {
@@ -1310,6 +1340,7 @@ pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedE
             compression,
             column_options,
             goose_table,
+            iceberg_catalog,
             format_version,
             format_options,
         },

@@ -210,8 +210,19 @@ pub struct ColumnWriteOptions {
     pub compression: Option<String>,
 }
 
+/// Publication authority and immutable base selected by the SQL catalog at bind time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IcebergCatalogWrite {
+    pub warehouse: String,
+    pub namespace: Vec<String>,
+    pub name: String,
+    /// Current commit ID and metadata file. An absent base creates a new table.
+    pub base: Option<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SinkOptions {
+    pub iceberg_catalog: Option<IcebergCatalogWrite>,
     pub profile: ParquetEncoderProfile,
     pub target_row_group_bytes: Option<u64>,
     pub target_column_chunk_bytes: Option<u64>,

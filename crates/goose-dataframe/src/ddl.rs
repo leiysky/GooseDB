@@ -422,12 +422,26 @@ impl SessionContext {
         ) {
             Ok(_) => {}
             Err(err) if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict => {
+                if options.iceberg_catalog.is_some() {
+                    if self
+                        .mounted_table(name)
+                        .map_err(DataFrameError::from_io)?
+                        .is_some()
+                    {
+                        return Ok(format!("Table '{name}' already exists; skipped"));
+                    }
+                    return Err(DataFrameError::from_io(err));
+                }
                 self.register_iceberg_location(name, location, None, creds)?;
                 return Ok(format!("Table '{name}' already exists; registered"));
             }
             Err(err) => return Err(DataFrameError::from_io(err)),
         }
-        self.register_iceberg_location(name, location, None, creds)?;
+        if options.iceberg_catalog.is_some() {
+            self.clear_adhoc_sources();
+        } else {
+            self.register_iceberg_location(name, location, None, creds)?;
+        }
         Ok(format!("Created table '{name}' at {location}"))
     }
 
@@ -676,6 +690,10 @@ impl SessionContext {
         &mut self,
         spec: &SinkSpec,
     ) -> exn::Result<(), DataFrameError> {
+        if spec.options.iceberg_catalog.is_some() {
+            self.clear_adhoc_sources();
+            return Ok(());
+        }
         if spec.format == SinkFormat::Goose && self.invalidate_goose_mount(&spec.target_path) {
             return Ok(());
         }

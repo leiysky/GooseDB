@@ -63,8 +63,14 @@ impl LocalPathPolicy {
                 // A dangling link may point outside the roots. Reject it rather than
                 // treating its name as a newly creatable entry under the parent.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if std::fs::symlink_metadata(ancestor).is_ok() {
-                        exn::bail!(denied());
+                    match std::fs::symlink_metadata(ancestor) {
+                        // A concurrent creator may have published a regular entry
+                        // since canonicalize returned NotFound. Resolve it afresh.
+                        Ok(meta) if !meta.file_type().is_symlink() => {
+                            break ancestor.canonicalize().map_err(|_| denied())?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => exn::bail!(denied()),
                     }
                     let parent = ancestor.parent().ok_or_else(denied)?;
                     let component = ancestor.components().next_back().ok_or_else(denied)?;

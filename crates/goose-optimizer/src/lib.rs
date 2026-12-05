@@ -121,6 +121,7 @@ impl OptimizationResult {
 
 /// Staged Rule-Based & Cost-Based Optimizer with per-rule trace logging.
 pub struct Optimizer {
+    skipped_rule: Option<&'static str>,
     topology: Option<JoinReorder>,
     normalize_rules: Vec<Box<dyn OptimizerRule>>,
     rules: Vec<Box<dyn OptimizerRule>>,
@@ -140,6 +141,7 @@ impl Optimizer {
 
     pub fn for_worker_pool(workers: usize, broadcast_threshold: u64) -> Self {
         Self {
+            skipped_rule: None,
             topology: Some(JoinReorder {
                 workers,
                 broadcast_threshold,
@@ -173,11 +175,18 @@ impl Optimizer {
 
     pub fn with_rules(rules: Vec<Box<dyn OptimizerRule>>, max_iterations: usize) -> Self {
         Self {
+            skipped_rule: None,
             topology: None,
             normalize_rules: Vec::new(),
             rules,
             max_iterations,
         }
+    }
+
+    /// Omit one named rewrite in every stage while preserving the other rules and topology.
+    pub fn without_rule(mut self, name: &'static str) -> Self {
+        self.skipped_rule = Some(name);
+        self
     }
 
     pub fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
@@ -316,6 +325,9 @@ impl Optimizer {
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<(LogicalPlan, usize), IrError> {
         for rule in &self.normalize_rules {
+            if self.skipped_rule == Some(rule.name()) {
+                continue;
+            }
             let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
             observe(0, rule.name(), changed, &next_plan);
             plan = next_plan;
@@ -325,6 +337,9 @@ impl Optimizer {
             next_iter = iteration + 1;
             let mut any_changed = false;
             for rule in &self.rules {
+                if self.skipped_rule == Some(rule.name()) {
+                    continue;
+                }
                 let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
                 observe(iteration, rule.name(), changed, &next_plan);
                 plan = next_plan;
@@ -344,6 +359,9 @@ impl Optimizer {
                 &rules::projection_pruning::FinalProjectionPruning,
                 &RedundantElimination,
             ] {
+                if self.skipped_rule == Some(rule.name()) {
+                    continue;
+                }
                 let (next, changed) = rule.optimize_with_stats(plan, stats)?;
                 observe(next_iter, rule.name(), changed, &next);
                 plan = next;
@@ -372,7 +390,7 @@ impl Optimizer {
                 }
             }
         }
-        if let Some(rule) = pool {
+        if let Some(rule) = pool.filter(|rule| self.skipped_rule != Some(rule.name())) {
             let (next, changed) = rule.search(plan, stats, join_trace)?;
             observe(next_iter, rule.name(), changed, &next);
             plan = next;
@@ -390,6 +408,9 @@ impl Optimizer {
                     &rules::projection_pruning::FinalProjectionPruning,
                     &RedundantElimination,
                 ] {
+                    if self.skipped_rule == Some(dependent.name()) {
+                        continue;
+                    }
                     let (next, changed) = dependent.optimize_with_stats(plan, stats)?;
                     observe(next_iter + 1, dependent.name(), changed, &next);
                     plan = next;

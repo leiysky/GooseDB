@@ -628,3 +628,110 @@ WITH q(k,s,b) AS (VALUES (11,'x',true))
 SELECT ARG_MAX(s,k),MIN_BY(s,k),EVERY(b),LISTAGG(s,',') FROM q WHERE k<0
 ----
 NULL NULL NULL NULL
+
+# Both ARG_MAX and ARG_MIN skip a row when either argument is NULL.
+query TTTT nosort
+SELECT ARG_MAX(v,k),MAX_BY(v,k),ARG_MIN(v,k),MIN_BY(v,k)
+FROM (VALUES ('bad',NULL),(NULL,90),('high',8),('low',3),(NULL,-8)) t(v,k)
+----
+high high low low
+
+query TT nosort
+SELECT ARG_MAX(v,k),MIN_BY(v,k) FROM (VALUES ('bad',NULL),(NULL,9)) t(v,k)
+----
+NULL NULL
+
+query TTT nosort
+SELECT LISTAGG(v,'/' ORDER BY i),EVERY(b),BOOL_AND(b)
+FROM (VALUES (1,'b',true),(2,NULL,NULL),(3,'b',false),(4,'a',NULL)) t(i,v,b)
+----
+b/b/a false false
+
+query III nosort
+WITH t(k,v) AS (VALUES (NULL,0),(NULL,0),(0,NULL),(0,0))
+SELECT k,v,COUNT(*) OVER (PARTITION BY k,v) FROM t ORDER BY k NULLS FIRST,v NULLS LAST
+----
+NULL 0 2
+NULL 0 2
+0 0 1
+0 NULL 1
+
+query II nosort
+WITH t(k,v) AS (VALUES (1,3),(1,3),(1,9),(2,4))
+SELECT k,COUNT(DISTINCT v) FILTER (WHERE v<8) FROM t GROUP BY GROUPING SETS ((k),()) ORDER BY k NULLS LAST
+----
+1 1
+2 1
+NULL 2
+
+query TT nosort
+SELECT MAX_BY(v,k),MIN_BY(v,k) FROM (VALUES ('hi',CAST('9007199254740993' AS BIGINT)),('lo',CAST('9007199254740992' AS BIGINT))) t(v,k)
+----
+hi lo
+
+query TT nosort
+SELECT MAX_BY(v,k),MIN_BY(v,k) FROM (VALUES ('hi',CAST('99999999999999999999999999999999999999' AS DECIMAL(38))),('lo',CAST('99999999999999999999999999999999999998' AS DECIMAL(38)))) t(v,k)
+----
+hi lo
+
+query TT nosort
+SELECT ARG_MAX(v,k) IN ('red','blue'),ARG_MIN(v,k)='low' FROM (VALUES ('red',8),('blue',8),('low',1)) t(v,k)
+----
+true true
+
+query TT nosort
+SELECT ARG_MAX(v,k),ARG_MIN(v,k) FROM (VALUES ('nan',CAST('NaN' AS DOUBLE)),('inf',CAST('inf' AS DOUBLE)),('finite',5e0)) t(v,k)
+----
+nan finite
+
+query TTTT nosort
+SELECT EVERY(b) FILTER (WHERE i>1),BOOL_AND(b) FILTER (WHERE i>1),
+       LISTAGG(s,'|' ORDER BY s),STRING_AGG(s,'|' ORDER BY s)
+FROM (VALUES (1,false,'z'),(2,true,'a'),(3,true,'z')) t(i,b,s)
+----
+true true a|z|z a|z|z
+
+query II nosort
+SELECT k,COUNT(*) FROM (VALUES (3),(3),(4)) t(k) GROUP BY GROUPING SETS ((k),(k)) ORDER BY k
+----
+3 2
+3 2
+4 1
+4 1
+
+query III nosort
+WITH t(k,v) AS (VALUES (1,1),(1,2),(2,3))
+SELECT k,MIN_BY(v,v),MAX_BY(v,v) FROM t GROUP BY ROLLUP(k) HAVING MIN_BY(v,v)=1 ORDER BY k NULLS LAST
+----
+1 1 2
+NULL 1 3
+
+query IIII nosort
+WITH t(k,v) AS (VALUES (1,2),(1,3),(2,NULL),(NULL,2))
+SELECT k,v,GROUPING(k,v),COUNT(*) FROM t GROUP BY k,ROLLUP(v)
+ORDER BY k NULLS LAST,GROUPING(k,v),v
+----
+1 2 0 1
+1 3 0 1
+1 NULL 1 2
+2 NULL 0 1
+2 NULL 1 1
+NULL 2 0 1
+NULL NULL 1 1
+
+query III nosort
+WITH t(k,b) AS (SELECT i%17,i%3 FROM range(5000) t(i)),
+     c AS (SELECT k,b,GROUPING(k,b) AS g,COUNT(*) AS n FROM t GROUP BY CUBE(k,b))
+SELECT g,COUNT(*),SUM(n) FROM c GROUP BY g ORDER BY g
+----
+0 51 5000
+1 17 5000
+2 3 5000
+3 1 5000
+
+query TTTT nosort
+WITH t(i,s,sep) AS (VALUES (1,'p','!'),(2,NULL,'#'),(3,'','?'),(4,'q','+'))
+SELECT STRING_AGG(s,',' ORDER BY i),STRING_AGG(s,NULL ORDER BY i),
+       LISTAGG(s,'→' ORDER BY i),STRING_AGG(s,sep ORDER BY i) FROM t
+----
+p,,q pq p→→q p?+q

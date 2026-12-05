@@ -141,6 +141,12 @@ impl SqlBinder<'_> {
             or_replace || opts.write_mode == SinkWriteMode::Overwrite,
             opts.write_mode,
         )?;
+        opts.options.iceberg_catalog = self.provider.iceberg_catalog_for_create(
+            &table_name,
+            &target_path,
+            &opts.format,
+            or_replace,
+        )?;
         validate_goose_sink(
             &opts.format,
             &target_path,
@@ -465,6 +471,12 @@ impl SqlBinder<'_> {
             && self.use_goose_default(&table_name, options.location.as_deref())
         {
             options.format = SinkFormat::Goose;
+        }
+        if !temporary
+            && !options.format_explicit
+            && self.provider.default_table_format_for(&table_name) == Some(SinkFormat::Iceberg)
+        {
+            options.format = SinkFormat::Iceberg;
         }
         options.finish_format_options("CREATE TABLE")?;
         let already_exists = self.provider.catalog_table_exists(&table_name)?;

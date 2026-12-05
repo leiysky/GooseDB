@@ -283,6 +283,11 @@ impl Database {
         }
         if let Some(bytes) = opts.memory_limit_bytes {
             ctx.config.memory_limit_bytes = Some(bytes);
+            ctx.config.remote_stage_memory_limit_bytes = Some(
+                ctx.config
+                    .remote_stage_memory_limit_bytes
+                    .map_or(bytes, |limit| limit.min(bytes)),
+            );
         }
         let state = Arc::new(QueryState::default());
         ctx.cancel_flag = Some(state.cancel.clone());

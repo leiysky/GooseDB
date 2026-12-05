@@ -168,6 +168,17 @@ pub trait SchemaProvider {
         self.default_table_format()
     }
 
+    /// Pins the publication authority for a named write to a mounted Iceberg directory.
+    fn iceberg_catalog_for_create(
+        &self,
+        _name: &str,
+        _location: &str,
+        _format: &SinkFormat,
+        _replace: bool,
+    ) -> exn::Result<Option<goose_ir::plan::IcebergCatalogWrite>, SqlError> {
+        Ok(None)
+    }
+
     fn default_table_location(&self, _name: &str) -> Option<String> {
         None
     }

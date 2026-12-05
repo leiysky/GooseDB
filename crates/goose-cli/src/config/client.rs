@@ -65,7 +65,7 @@ impl ClientSettings {
         interactive: bool,
         describe: bool,
     ) -> exn::Result<Self, CliError> {
-        let settings = Settings::load(&opts.files, false)?;
+        let settings = Settings::load(&opts.remote.files, false)?;
         let file = &settings.file;
         let configured =
             |section, key| settings.source(section, key).map_or("default", Layer::name);
@@ -87,9 +87,9 @@ impl ClientSettings {
             .or(env_warehouse.clone())
             .or_else(|| file.client.warehouse.clone());
         // Choose local warehouse, URL or named connection at each precedence level.
-        let (direct, named) = if let Some(url) = &opts.endpoint {
+        let (direct, named) = if let Some(url) = &opts.remote.endpoint {
             (Some(Value::new(url.clone(), "command line")), None)
-        } else if let Some(name) = &opts.connection {
+        } else if let Some(name) = &opts.remote.connection {
             (None, Some(Value::new(name.clone(), "command line")))
         } else if opts.warehouse.is_some() || env_warehouse.is_some() {
             (None, None)
@@ -128,7 +128,7 @@ impl ClientSettings {
         let project_target = named.as_ref().is_some_and(|v| v.source == "project")
             || endpoint.as_ref().is_some_and(|v| v.source == "project");
         if project_target {
-            if opts.token.is_some() || opts.token_file.is_some() {
+            if opts.remote.token.is_some() || opts.remote.token_file.is_some() {
                 exn::bail!(CliError::invalid_arg(
                     "Explicit credentials require an explicitly selected or trusted endpoint"
                 ));
@@ -146,10 +146,11 @@ impl ClientSettings {
             None
         } else {
             let explicit = opts
+                .remote
                 .token
                 .clone()
                 .map(Credential::Inline)
-                .or_else(|| opts.token_file.clone().map(Credential::File));
+                .or_else(|| opts.remote.token_file.clone().map(Credential::File));
             let same_env_endpoint = env_endpoint.as_ref().map_or(named.is_none(), |url| {
                 endpoint
                     .as_ref()

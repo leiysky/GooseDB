@@ -581,3 +581,192 @@ query I nosort
 SELECT COUNT(*) FROM (SELECT CAST(NULL AS INT) AS k EXCEPT ALL SELECT CAST(NULL AS INT) WHERE FALSE) q
 ----
 1
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT b.k FROM a LEFT JOIN b ON a.k=b.k)
+----
+NULL
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT MAX(k) FROM b WHERE false)
+----
+NULL
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT k FROM b GROUP BY ROLLUP(k))
+----
+NULL
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT TRY_CAST(z AS INT) FROM (VALUES ('4'),('x')) t(z))
+----
+NULL
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT NULLIF(k,4) FROM b)
+----
+NULL
+
+query III nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,(SELECT SUM(v) FROM d WHERE d.k=o.k),
+       (SELECT COUNT(*) FROM d WHERE d.k IS NOT DISTINCT FROM o.k) FROM o ORDER BY i
+----
+1 16 2
+2 16 2
+3 NULL 1
+4 NULL 0
+
+statement error Scalar subquery returned more than one row
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT (SELECT v FROM d WHERE d.k=o.k) FROM o
+
+query II nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,(SELECT v FROM d WHERE d.k=o.k) FROM o WHERE i=4
+----
+4 NULL
+
+query II nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT k,(SELECT MAX(v) FROM d WHERE d.k=o.k) FROM o GROUP BY k ORDER BY k NULLS FIRST
+----
+NULL NULL
+5 9
+8 NULL
+
+query IT nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,k IN (SELECT v FROM d WHERE d.k=o.k) FROM o ORDER BY i
+----
+1 false
+2 false
+3 false
+4 false
+
+query II nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,COALESCE(k,(SELECT MAX(v) FROM d WHERE d.k IS NOT DISTINCT FROM o.k)) FROM o ORDER BY i
+----
+1 5
+2 5
+3 3
+4 8
+
+query II nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,(SELECT SUM(v) FROM d WHERE d.k<o.k) FROM o ORDER BY i
+----
+1 NULL
+2 NULL
+3 NULL
+4 16
+
+query I nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.k=o.k) ORDER BY i
+----
+1
+2
+
+# Standard SQL ANY/ALL subqueries are not yet supported. Assert their results once implemented.
+statement error InvalidSql SQL parse error
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT k = ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
+
+statement error InvalidSql SQL parse error
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT k > ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
+
+statement error InvalidSql SQL parse error
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT k <> ALL (SELECT v FROM d WHERE d.k=o.k) FROM o
+
+query ITT nosort
+WITH o(i,k,x) AS (VALUES (1,7,3),(2,8,NULL),(3,9,4),(4,7,5)), d(k,v) AS (VALUES (7,3),(7,NULL),(8,NULL))
+SELECT i,x IN (SELECT v FROM d WHERE d.k=o.k),x NOT IN (SELECT v FROM d WHERE d.k=o.k) FROM o ORDER BY i
+----
+1 true false
+2 NULL NULL
+3 false true
+4 NULL NULL
+
+query I nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i FROM o ORDER BY (SELECT COUNT(*) FROM d WHERE d.k<o.k) DESC,i
+----
+4
+1
+2
+3
+
+query II nosort
+WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
+     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
+SELECT i,CASE WHEN k IS NULL THEN (SELECT SUM(v) FROM d WHERE d.k IS NOT DISTINCT FROM o.k) ELSE 11 END FROM o ORDER BY i
+----
+1 11
+2 11
+3 3
+4 11
+
+query I nosort
+WITH d(k,v) AS (VALUES (1,8),(1,8),(2,3))
+SELECT k FROM d GROUP BY k HAVING SUM(v)>(SELECT AVG(v) FROM d x WHERE x.k<>d.k)
+----
+1
+
+query II nosort
+WITH t(x) AS (VALUES (4),(9)) SELECT (SELECT MAX(x) FROM t WHERE false),(SELECT DISTINCT x FROM t WHERE x=9)
+----
+NULL 9
+
+statement error Scalar subquery returned more than one row
+WITH t(x) AS (VALUES (4),(4)) SELECT (SELECT x FROM t)
+
+query T nosort
+WITH a(k) AS (VALUES (4),(7)), b(k) AS (VALUES (4))
+SELECT 9 NOT IN (SELECT COALESCE(b.k,0) FROM a LEFT JOIN b ON a.k=b.k)
+----
+true
+
+query I nosort
+WITH o(k) AS (VALUES (CAST('-0' AS DOUBLE)),(0e0),(CAST('NaN' AS DOUBLE))),
+     d(k,v) AS (VALUES (0e0,12),(CAST('NaN' AS DOUBLE),14))
+SELECT (SELECT SUM(v) FROM d WHERE d.k=o.k) FROM o ORDER BY k
+----
+12
+12
+14
+
+query II nosort
+WITH o(k) AS (VALUES (5),(8)), d(k,v) AS (VALUES (5,2),(8,3),(8,4))
+SELECT k,CASE WHEN k=5 THEN (SELECT v FROM d WHERE d.k=o.k) END FROM o ORDER BY k
+----
+5 2
+8 NULL
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH d(k,v) AS (VALUES (5,3),(5,7),(8,2))
+SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
+
+statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
+SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)

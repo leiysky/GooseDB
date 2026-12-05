@@ -332,6 +332,7 @@ fn worker_stage_sample(
     peak_memory_bytes: u64,
 ) -> WorkerStageSample {
     WorkerStageSample {
+        remote_memory: None,
         worker_addr,
         wall_ms,
         bytes_scanned: profile.sum_metric(|n| n.metrics.bytes_scanned),
