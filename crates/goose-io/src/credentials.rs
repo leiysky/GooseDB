@@ -586,6 +586,20 @@ mod ambient_tests {
     }
 
     #[test]
+    fn scoped_s3_operator_key_matches_existing_cache_format() {
+        let grant: ScopedGrant = serde_json::from_str(
+            r#"{"prefix":"s3://fixture/data","config":{"s3.secret-access-key":"fixture-secret","s3.access-key-id":"fixture-id"}}"#,
+        )
+        .unwrap();
+        let encoded = b"s3://fixture/data\0s3.access-key-id\x01fixture-id\0s3.secret-access-key\x01fixture-secret";
+        let digest = blake3::hash(encoded);
+        assert_eq!(
+            grant_fingerprint(&grant),
+            u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
+        );
+    }
+
+    #[test]
     fn ambient_credentials_are_off_by_default() {
         if ran_in_child("ambient_credentials_are_off_by_default", None) {
             return;

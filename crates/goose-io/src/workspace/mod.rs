@@ -523,6 +523,21 @@ mod tests {
     }
 
     #[test]
+    fn existing_aws_chain_fingerprint_matches_static_workspace() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_ACCESS_KEY_ID", "fixture-id")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+            .env("AWS_REGION", "eu-west-1")
+            .build();
+        let _guard = host.enter();
+        let spec = WorkspaceSpec::parse("secret data s3 { auth = aws_chain() }", File, TrustedHost)
+            .unwrap();
+        let canonical = br#"{"secrets":{"data":{"kind":"s3","key_id":"fixture-id","region":"eu-west-1","secret":"fixture-secret"}}}"#;
+        assert_eq!(serde_json::to_vec(&spec).unwrap(), canonical);
+        assert_eq!(spec.fingerprint(), *blake3::hash(canonical).as_bytes());
+    }
+
+    #[test]
     fn workspace_refs_order_roundtrip_and_redaction() {
         let host = goose_ir::GlobalContext::isolated()
             .env("CLIENT", "test-client")
