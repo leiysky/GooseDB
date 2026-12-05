@@ -155,6 +155,7 @@ fn run_suites(config: ExecutionConfig, spill_dir: Option<&std::path::Path>) {
     for name in [
         "basic.slt",
         "aggregates.slt",
+        "analytical_queries.slt",
         "hash_aggregate_oracle.slt",
         "marks_and_completed_groups.slt",
         "nested_cte_bindings.slt",
