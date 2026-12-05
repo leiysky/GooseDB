@@ -151,6 +151,9 @@ impl ControlPlane {
                 spec.location.as_deref().map(str::trim)
             }
             SqlStatement::Context(statement) => match statement.as_ref() {
+                goose_sql::ContextStatement::RegisterTable { location, .. } => {
+                    Some(location.as_str())
+                }
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Location(location)),
                     ..

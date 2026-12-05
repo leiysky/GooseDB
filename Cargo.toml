@@ -110,6 +110,8 @@ roaring = "0.11.5"
 rustyline = { version = "19.0", default-features = false, features = [
   "with-file-history",
 ] }
+# Keep this tag in sync with scripts/verify-wheel.sh.
+s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 stacksafe = { version = "1", default-features = false }

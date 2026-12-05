@@ -26,7 +26,10 @@ use crate::SqlError;
 
 impl ContextStatement {
     pub fn allowed_read_only(&self) -> bool {
-        !matches!(self, Self::Optimize { .. })
+        matches!(
+            self,
+            Self::ShowDatabases | Self::ShowSchemas { .. } | Self::ShowTablesFrom { .. }
+        )
     }
 
     pub fn result_schema(&self) -> Schema {
@@ -43,6 +46,7 @@ impl ContextStatement {
             ],
             Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
             Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
+            Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
             Self::Optimize { .. } => vec![
                 text("target"),
                 text("kind"),
@@ -76,6 +80,13 @@ impl CatalogCommand {
             } => ContextStatement::ShowTablesFrom {
                 database: catalog_name(database)?,
                 namespace: namespace.map(catalog_name).transpose()?,
+            },
+            Self::RegisterTable { name, location } => ContextStatement::RegisterTable {
+                name: name
+                    .into_iter()
+                    .map(catalog_name)
+                    .collect::<exn::Result<_, _>>()?,
+                location,
             },
             Self::Optimize {
                 kind,
@@ -150,6 +161,21 @@ mod tests {
         }
         assert!(parse_context_sql("SHOW SCHEMAS FROM").is_err());
         assert!(parse_context_sql("SHOW SCHEMAS IN a.b").is_err());
+    }
+
+    #[test]
+    fn register_table_preserves_identifier_components_and_requires_write_access() {
+        let sql =
+            r#"REGISTER TABLE Lake.sales."Events" USING ICEBERG LOCATION 's3://warehouse/data'"#;
+        let Some(ContextStatement::RegisterTable { name, location }) =
+            parse_context_sql(sql).unwrap()
+        else {
+            panic!("expected REGISTER TABLE")
+        };
+        assert_eq!(name, ["lake", "sales", "Events"]);
+        assert_eq!(location, "s3://warehouse/data");
+        assert!(crate::validate_read_only_sql(sql).is_err());
+        assert!(parse_context_sql("REGISTER TABLE t USING ICEBERG LOCATION").is_err());
     }
 
     #[test]

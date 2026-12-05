@@ -47,17 +47,17 @@ goose "COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' (T
 
 ## 4. `Goosefile` & Interactive REPL
 
-Local `goose` discovers `./Goosefile` automatically and resolves relative mounts from the `Goosefile` directory:
+Run `goose` for command help. To start an interactive session, run `goose sql` in a terminal. Local SQL discovers the `Goosefile` in the current directory and resolves relative mounts from that file's directory.
 
 ```sh
 goose sql --init-workspace
-goose
+goose sql
 ```
 
 ```sql
 goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
 goose (local:memory/default)> CALL tpch(6);
-goose (local:memory/default)> .workspace init
+goose (local:memory/default)> .workspace show
 goose (local:memory/default)> .timer on
 goose (local:memory/default)> .quit
 ```

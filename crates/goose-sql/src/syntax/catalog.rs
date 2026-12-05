@@ -42,6 +42,10 @@ pub enum CatalogStatement<Options, Name = String> {
         database: Name,
         namespace: Option<Name>,
     },
+    RegisterTable {
+        name: Vec<Name>,
+        location: String,
+    },
     Optimize {
         kind: OptimizeKind,
         target: Option<ContextTarget<Name>>,

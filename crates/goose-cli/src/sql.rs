@@ -71,6 +71,39 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     };
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
+    if args.detach {
+        let target = settings.target()?.ok_or_else(|| {
+            CliError::invalid_arg(
+                "--detach requires a coordinator. Select --endpoint or --connection.",
+            )
+        })?;
+        let sql = match script {
+            Some(sql) => sql,
+            None if !io::stdin().is_terminal() => {
+                repl::read_script_input(std::path::Path::new("-"), true)?
+            }
+            None => exn::bail!(CliError::invalid_arg(
+                "--detach requires SQL, a file or piped input"
+            )),
+        };
+        let statements = split_sql_statement_ranges(&sql);
+        let [range] = statements.as_slice() else {
+            exn::bail!(CliError::invalid_arg(
+                "--detach requires exactly one SQL statement"
+            ));
+        };
+        let workspace = workspace::load(
+            settings.workspace.as_deref(),
+            WorkspacePosture::RemoteUntrusted,
+        )
+        .await?;
+        let remote = client::Remote::from_target(&target)?.with_workspace(workspace)?;
+        let id = remote
+            .submit(&sql[range.clone()])
+            .await
+            .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
+        return crate::output::stdout_line(format_args!("{id}"));
+    }
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
     if let Some(path) = &args.export {

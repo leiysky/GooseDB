@@ -401,7 +401,7 @@ fn project_files_catalog_and_workspace_resolve_independently() {
     .unwrap();
     let message = error(&["-w", "config/invalid", "SHOW TABLES"]);
     assert!(
-        message.contains("'goose', 'directory', 'iceberg_rest', or 'sample'"),
+        message.contains("'goose', 'directory', 'iceberg', 'iceberg_rest', or 'sample'"),
         "{message}"
     );
 }

@@ -26,6 +26,8 @@ File diagnostics use the original filename and line number, including earlier st
 | `profile` | Run one local SQL statement in a dedicated process and capture thread intervals and CPU stack samples |
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
+| `job` | List, inspect, wait for, cancel or read coordinator jobs |
+| `config show` | Display effective client settings and their sources |
 
 Running `goose` prints usage and examples. Use `goose sql` for an interactive session, or pipe SQL into `goose sql`. All subcommands (plus `goose help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `goose` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
 
@@ -112,6 +114,23 @@ To measure the instruction cost of interval recording on macOS, repeat the
 same profile with `GOOSE_PROFILE_COUNTERS_ONLY=1` and a fresh output directory.
 The calibration run skips interval recording and reads the same two process
 counters over the same execution window.
+
+## Background jobs
+
+With a coordinator selected, `goose sql --detach` accepts one SQL statement from an argument, a file or standard input. It writes the numeric job ID to stdout as soon as the coordinator accepts the statement. The coordinator keeps running the job after the client exits. Select the same endpoint and credentials when checking it from another shell.
+
+```bash
+export GOOSE_ENDPOINT=http://127.0.0.1:8080
+id=$(goose sql --detach "SELECT count(*) AS n FROM range(10)")
+goose job ls
+goose job show "$id"
+goose job wait "$id"
+goose job result "$id" --format jsonl
+```
+
+`ls`, `show`, `wait` and `cancel` print coordinator metadata as JSON. `wait` exits with an error if the job fails or is cancelled. Use `goose job cancel "$id"` to request cancellation. For a local query, use shell job control or start a local coordinator with `goose serve`.
+
+The coordinator keeps inline results in a byte-limited cache. A job can still show `SUCCEEDED` after its rows have been evicted. In that case, `goose job result` reports `Job results expired`. To keep a copy, redirect the result to a file while it is available.
 
 ## Configuration Precedence & Sizes
 

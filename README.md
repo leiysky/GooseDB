@@ -12,7 +12,16 @@ GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may
 
 ## Quick Start
 
-After [building the CLI](#build-from-source), run `goose` with no arguments for the interactive REPL. To query a few local files, start in a scratch directory.
+After [building the CLI](#build-from-source), run `goose` to see the available commands. Run `goose sql` in a terminal to open the REPL. Type `?` for help or `.quit` to exit.
+
+For scripts, pass SQL as an argument or on standard input. `--timing` writes elapsed time to stderr, so a pipe can consume the rows on stdout. `goose config show` lists the active client settings and their sources.
+
+```sh
+printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing
+goose config show
+```
+
+To query local files, start in an empty directory.
 
 ```sh
 project_dir=$(mktemp -d) && cd "$project_dir"
@@ -60,10 +69,18 @@ For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(re
 # Run each command in a separate terminal. For cross-host deployments, configure authentication and shared storage.
 goose serve app.goose --http 127.0.0.1:8080
 goose worker --join http://127.0.0.1:8080
-goose --endpoint http://127.0.0.1:8080 "SHOW CATALOGS"
+goose sql --endpoint http://127.0.0.1:8080 "SHOW CATALOGS"
 
 # Or a 1-coordinator + 2-worker Docker Compose cluster with the embedded Web Console
 docker compose -f deploy/compose.yaml up --build
+```
+
+Use `goose sql --detach` to submit one statement and close the client while the coordinator runs it. The command prints the job ID. Run these commands in a client terminal with the coordinator running.
+
+```sh
+export GOOSE_ENDPOINT=http://127.0.0.1:8080
+job_id=$(goose sql --detach 'SELECT 42 AS n')
+goose job result "$job_id" --format jsonl
 ```
 
 [Coordinator & Workers](docs/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/cluster/security-and-deployment.md) · [Operations Runbook](docs/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
@@ -83,6 +100,15 @@ use work
 mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }
 ```
+
+Mount an Iceberg warehouse in the Goosefile with `mount lake iceberg "./warehouse"`. Register an existing table once, then query it by name:
+
+```sql
+REGISTER TABLE lake.sales.events USING ICEBERG LOCATION './warehouse/events';
+SELECT * FROM lake.sales.events LIMIT 10;
+```
+
+Registration records the current metadata revision. To inspect a table directly by path, use `iceberg_scan('path/to/table')`.
 
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
 

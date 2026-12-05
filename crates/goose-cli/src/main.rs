@@ -19,6 +19,7 @@ mod client;
 mod config;
 mod diagnostic;
 mod error;
+mod job;
 mod output;
 mod platform;
 mod profile;
@@ -56,6 +57,7 @@ fn main() {
     let exit_code = rt.block_on(async {
         let res = match cli.command {
             Command::Profile(_) => unreachable!("handled before runtime startup"),
+            Command::Job(args) => job::run(args).await,
             Command::Sql(args) => sql::run(args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,

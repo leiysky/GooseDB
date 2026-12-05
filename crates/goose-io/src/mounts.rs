@@ -29,17 +29,20 @@ use crate::LocationPolicy;
 pub enum MountKind {
     Goose,
     Directory,
+    IcebergDirectory,
     IcebergRest,
     Sample,
 }
 
 impl MountKind {
-    pub(crate) const EXPECTED: &str = "'goose', 'directory', 'iceberg_rest', or 'sample'";
+    pub(crate) const EXPECTED: &str =
+        "'goose', 'directory', 'iceberg', 'iceberg_rest', or 'sample'";
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Goose => "goose",
             Self::Directory => "directory",
+            Self::IcebergDirectory => "iceberg",
             Self::IcebergRest => "iceberg_rest",
             Self::Sample => "sample",
         }
@@ -49,6 +52,11 @@ impl MountKind {
         Ok(match value.map(str::to_ascii_lowercase).as_deref() {
             Some("goose") => Self::Goose,
             Some("directory") => Self::Directory,
+            Some("iceberg")
+                if !(source.starts_with("https://") || source.starts_with("http://")) =>
+            {
+                Self::IcebergDirectory
+            }
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
             Some("sample") => Self::Sample,
             Some(other) => {
@@ -170,7 +178,7 @@ impl MountSpec {
             exn::bail!(IoError::invalid_sql("Unsupported mount option"));
         }
         match kind {
-            MountKind::Goose | MountKind::Directory => {
+            MountKind::Goose | MountKind::Directory | MountKind::IcebergDirectory => {
                 if endpoint.is_some() || prefix.is_some() {
                     exn::bail!(IoError::invalid_sql(
                         "Endpoint and prefix require a catalog mount"

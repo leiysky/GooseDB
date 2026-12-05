@@ -30,6 +30,7 @@ impl ControlPlane {
             ref options,
         } = statement
         else {
+            let committed = matches!(statement, goose_sql::ContextStatement::RegisterTable { .. });
             let output = self
                 .catalog
                 .write_state()
@@ -37,7 +38,7 @@ impl ControlPlane {
                 .execute_context_statement(statement)
                 .map_err(ControlError::from_dataframe)?;
             self.invalidate_adhoc_epoch();
-            return Ok((output, 0, false));
+            return Ok((output, 0, committed));
         };
         let schema = statement.result_schema();
         if let Some(goose_sql::ContextTarget::Name(parts)) = target {
