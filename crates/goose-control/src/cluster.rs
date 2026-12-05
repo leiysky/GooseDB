@@ -316,15 +316,18 @@ impl ClusterState {
             .store(timeout_ms.max(100), Ordering::Relaxed);
     }
 
+    pub(crate) fn valid_worker_id(id: &str) -> bool {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
     pub(crate) fn validate_worker_endpoint(
         worker_id: &str,
         rpc_addr: &str,
     ) -> exn::Result<(), ControlError> {
-        if worker_id.is_empty()
-            || !worker_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !Self::valid_worker_id(worker_id) {
             exn::bail!(ControlError::invalid_sql(
                 "Worker ID must contain only letters, digits, hyphens, underscores or dots"
             ));

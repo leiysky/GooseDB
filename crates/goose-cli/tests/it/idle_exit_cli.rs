@@ -66,6 +66,7 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
     // Direct TCP worker by default, exiting cleanly via
     // `GOOSE_IDLE_EXIT_SECS=1`.
     let worker_out = Command::new(bin)
+        .env_remove("RUST_LOG")
         .env("GOOSE_IDLE_EXIT_SECS", "1")
         .env("POD_IP", "192.0.2.1")
         .args([
@@ -74,6 +75,8 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
             &url,
             "--id",
             "direct-idle-worker",
+            "--memory-limit",
+            "128MiB",
             "--threads",
             "2",
         ])
@@ -81,6 +84,19 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
         .expect("run goose worker direct-by-default");
 
     drop(srv);
+
+    let startup = String::from_utf8_lossy(&worker_out.stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "startup")
+        .expect("worker startup event");
+    let root = startup["worker_pool_limit_bytes"]
+        .as_u64()
+        .unwrap_or(u64::MAX);
+    assert_eq!(startup["stage_memory_limit_bytes"], root.min(128 << 20));
+    assert!(startup["shuffle_pool_limit_bytes"]
+        .as_u64()
+        .is_some_and(|n| n > 0 && n <= root));
 
     assert!(
         worker_out.status.success(),

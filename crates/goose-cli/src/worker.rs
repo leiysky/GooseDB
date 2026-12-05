@@ -108,13 +108,6 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         .or_else(|| config::non_empty_env("HOSTNAME"))
         .unwrap_or_else(|| format!("worker-{}", std::process::id()));
 
-    crate::execution_log::startup(
-        "worker",
-        Some(&wid),
-        exec_cfg.num_drivers,
-        exec_cfg.memory_limit_bytes,
-        resolved.scratch_dir.as_deref(),
-    );
     let scope = goose_io::caching::worker_cache_scope(&wid);
     open_cache(&resolved.cache, &scope).await?;
 
@@ -154,6 +147,22 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         observer,
     )
     .map_err(CliError::from_distributed)?;
+    crate::execution_log::startup(
+        "worker",
+        Some(&wid),
+        worker.cpu_cores(),
+        || {
+            let (pool, shuffle, stage) = worker.memory_limits();
+            let finite = |n| (n != usize::MAX).then_some(n);
+            crate::execution_log::StartupMemory {
+                limit: resolved.memory_limit_bytes,
+                stage: finite(stage),
+                shuffle: finite(shuffle),
+                worker_pool: finite(pool),
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+    );
     refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
     let bound = worker
         .addr()

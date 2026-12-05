@@ -554,9 +554,11 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
                 Err(resp) => return resp,
             };
             let ctrl = control.clone();
+            let worker_id = parsed.worker_id;
+            let log_id = worker_id.clone();
             let res = spawn_checked("Join error", move || {
                 ctrl.register_worker_instance(
-                    parsed.worker_id,
+                    worker_id,
                     parsed.rpc_addr,
                     parsed.http_addr,
                     parsed.cpu_cores,
@@ -566,7 +568,16 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
             .await;
             match res {
                 Ok(entry) => HttpOut::json(200, &entry),
-                Err(e) => HttpOut::error(&e),
+                Err(e) => {
+                    let response = HttpOut::error(&e);
+                    goose_io::execution_log::warning("registration_failed", || {
+                        // Omit malformed identifiers and never log the request body.
+                        let id = crate::ClusterState::valid_worker_id(&log_id).then_some(&log_id);
+                        json!({"role":"serve","worker_id":id,"http_status":response.status,
+                            "error_code":e.code.as_str(),"errno":goose_io::execution_log::os_errno(&e.message)})
+                    });
+                    response
+                }
             }
         }
         ("POST", "/api/v1/internal/worker/heartbeat") => {

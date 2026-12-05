@@ -40,11 +40,18 @@ pub(super) fn install() {
         .try_apply();
 }
 
+pub(super) struct StartupMemory {
+    pub limit: Option<usize>,
+    pub stage: Option<usize>,
+    pub shuffle: Option<usize>,
+    pub worker_pool: Option<usize>,
+}
+
 pub(super) fn startup(
     role: &str,
     worker: Option<&str>,
     threads: usize,
-    memory: Option<usize>,
+    memory: impl FnOnce() -> StartupMemory,
     scratch: Option<&std::path::Path>,
 ) {
     event("startup", || {
@@ -61,9 +68,11 @@ pub(super) fn startup(
         };
         #[cfg(not(unix))]
         let limits: Option<[u64; 2]> = None;
+        let memory = memory();
         json!({"role": role, "version":env!("CARGO_PKG_VERSION"), "scratch_dir":scratch,
             "scratch_free_bytes":scratch.and_then(free_bytes), "worker_id":worker, "pid":std::process::id(), "threads":threads,
-            "memory_limit_bytes":memory,"fd_soft_limit":limits.map(|v| v[0]),"fd_hard_limit":limits.map(|v| v[1])})
+            "memory_limit_bytes":memory.limit,"stage_memory_limit_bytes":memory.stage,
+            "shuffle_pool_limit_bytes":memory.shuffle,"worker_pool_limit_bytes":memory.worker_pool,"fd_soft_limit":limits.map(|v| v[0]),"fd_hard_limit":limits.map(|v| v[1])})
     });
 }
 
@@ -99,7 +108,15 @@ type FdPeak = std::sync::Arc<std::sync::atomic::AtomicU64>;
 
 #[cfg(target_os = "linux")]
 fn count_fds() -> u64 {
-    std::fs::metadata("/proc/self/fd").map_or(0, |info| info.len())
+    let path = "/proc/self/fd";
+    let size = std::fs::metadata(path).map_or(0, |info| info.len());
+    if size > 0 {
+        return size;
+    }
+    // Older kernels return zero for st_size. Exclude read_dir's own descriptor.
+    std::fs::read_dir(path)
+        .and_then(|mut entries| entries.try_fold(0u64, |n, entry| entry.map(|_| n + 1)))
+        .map_or(0, |n| n.saturating_sub(1))
 }
 
 #[cfg(target_os = "linux")]

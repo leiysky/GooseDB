@@ -134,6 +134,15 @@ impl WorkerNode {
         self.state.cpu_cores()
     }
 
+    /// Effective root, shuffle and default stage budgets, in bytes.
+    pub fn memory_limits(&self) -> (usize, usize, usize) {
+        (
+            self.state.memory.limit_bytes(),
+            self.state.retained.limit_bytes(),
+            self.state.stage_pool(None).limit_bytes(),
+        )
+    }
+
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
         Self::start_inner(bind_addr, config, None, None, None)
     }

@@ -602,13 +602,6 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .map(|host| host.trim().to_owned())
         .filter(|host| !host.is_empty());
     let threads = resolved.common_threads.unwrap_or_else(default_threads);
-    crate::execution_log::startup(
-        "serve",
-        None,
-        threads,
-        resolved.memory_limit_bytes,
-        resolved.scratch_dir.as_deref(),
-    );
     let config = ControlPlaneConfig {
         mode: "serve".into(),
         coordinator_advertise_host: advertised_host.clone(),
@@ -654,6 +647,22 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
 
     reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
 
+    crate::execution_log::startup(
+        "serve",
+        None,
+        threads,
+        || {
+            let session = control.catalog.read_session();
+            let cfg = session.config();
+            crate::execution_log::StartupMemory {
+                limit: cfg.memory_limit_bytes,
+                stage: cfg.remote_stage_memory_limit_bytes,
+                shuffle: None,
+                worker_pool: None,
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+    );
     let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
         .await
         .map_err(CliError::from_control)?;

@@ -1290,6 +1290,39 @@ pub(crate) fn summarize_batches(
     }
 }
 
+fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
+    use goose_exec::config::DispatchEvent;
+    match observation {
+        DispatchEvent::Started => goose_io::execution_log::event("execution_started", || {
+            serde_json::json!({
+                "job_id":job, "execution_id":execution
+            })
+        }),
+        DispatchEvent::Restart {
+            reason,
+            error,
+            remaining_workers,
+        } => goose_io::execution_log::warning("job_recovery", || {
+            serde_json::json!({
+                "job_id":job,"execution_id":execution,"decision":"restart_batch","reason":reason,
+                "error_code":error.as_str(),"remaining_workers":remaining_workers
+            })
+        }),
+        DispatchEvent::Fragment {
+            stage,
+            shard,
+            attempt,
+            address,
+            replay,
+        } => goose_io::execution_log::event("fragment_dispatch", || {
+            serde_json::json!({
+                "job_id":job,"execution_id":execution,"stage":stage,"fragment":shard,
+                "attempt":attempt,"rpc_addr":address,"replay":replay
+            })
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,38 +1411,5 @@ mod tests {
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
         let error = control.execute_sql(LOAD, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::Cancelled);
-    }
-}
-
-fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
-    use goose_exec::config::DispatchEvent;
-    match observation {
-        DispatchEvent::Started => goose_io::execution_log::event("execution_started", || {
-            serde_json::json!({
-                "job_id":job, "execution_id":execution
-            })
-        }),
-        DispatchEvent::Restart {
-            reason,
-            error,
-            remaining_workers,
-        } => goose_io::execution_log::warning("job_recovery", || {
-            serde_json::json!({
-                "job_id":job,"execution_id":execution,"decision":"restart_batch","reason":reason,
-                "error_code":error.as_str(),"remaining_workers":remaining_workers
-            })
-        }),
-        DispatchEvent::Fragment {
-            stage,
-            shard,
-            attempt,
-            address,
-            replay,
-        } => goose_io::execution_log::event("fragment_dispatch", || {
-            serde_json::json!({
-                "job_id":job,"execution_id":execution,"stage":stage,"fragment":shard,
-                "attempt":attempt,"rpc_addr":address,"replay":replay
-            })
-        }),
     }
 }

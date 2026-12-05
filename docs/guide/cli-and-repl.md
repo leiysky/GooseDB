@@ -320,7 +320,10 @@ jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jso
 ```
 
 At startup, check the service version, thread count, memory limit, file descriptor
-limits and available bytes on the configured scratch filesystem. For a job,
+limits and available bytes on the configured scratch filesystem. Worker startup
+includes the shared worker pool, shuffle pool and default per-stage limit in bytes.
+A coordinator reports its requested remote stage limit. A null budget indicates
+an unbounded or inapplicable limit. A job can request a smaller stage limit. For a job,
 follow these records in order:
 
 1. Find its `scheduling_decision` by `job_id`. The candidates list identifies
@@ -329,7 +332,8 @@ follow these records in order:
 2. If a worker is missing, match its registration generation to `worker_offline`
    or `worker_probe_failed`. A missed heartbeat and a failed transport probe
    have distinct reasons. A worker reports unsuccessful heartbeats and whether
-   it will re-register. Healthy heartbeats do not produce a record per interval.
+   it will re-register. Match a worker's `registration_failed` to the coordinator
+   warning using the worker ID and HTTP status to find the probe error code and errno. Healthy heartbeats do not produce a record per interval.
 3. Follow `execution_started.execution_id` from the coordinator to the worker.
    Each `fragment_dispatch` identifies the stage, logical fragment, destination
    RPC address and replay flag. The worker records the start and terminal outcome.
@@ -339,7 +343,9 @@ follow these records in order:
    microseconds, spilled bytes and peak memory. On Linux the FD peak is a
    process-wide sample taken at fragment boundaries and approximately every
    100 ms during execution. Concurrent fragments share the process count and a
-   shorter spike can fall between samples. Unsupported measurements are null.
+   shorter spike can fall between samples. When the Linux procfs directory size
+   is zero, the sampler counts entries in `/proc/self/fd` and excludes the
+   descriptor it opened for the count. Unsupported measurements are null.
 5. On failure, match the error code and available OS errno to a resource event.
    File categories distinguish retained exchange frames, receiver batches,
    operator spill and data files. Transport probe errors identify sockets.

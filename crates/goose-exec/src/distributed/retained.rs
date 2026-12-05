@@ -86,6 +86,10 @@ pub(crate) struct RetainedFrames {
 }
 
 impl RetainedFrames {
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.pool.limit_bytes()
+    }
+
     pub(super) fn new(pool: Arc<MemoryPool>) -> Self {
         Self {
             pool,
