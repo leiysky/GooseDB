@@ -53,7 +53,9 @@ impl FileRead for HostFiles {
         let data = self
             .0
             .read_host_file_limited(std::path::Path::new(path), LIMIT + 1)
-            .map_err(|_| Error::config_invalid("AWS configuration file is unavailable"))?;
+            .map_err(|e| {
+                Error::config_invalid("AWS configuration file is unavailable").with_source(e)
+            })?;
         if data.len() > LIMIT {
             return Err(Error::config_invalid(
                 "AWS configuration file exceeds size limit",

@@ -161,8 +161,7 @@ impl RotatingStore {
                 .disable_ec2_metadata()
                 .skip_signature(),
         )
-        .unwrap()
-        .finish();
+        .unwrap();
         let len = data.len() as u64;
         let receiver = Receiver {
             clock: clock.clone(),

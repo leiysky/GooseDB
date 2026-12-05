@@ -97,7 +97,7 @@ async fn profile_chain(
         .map(str::to_owned)
         .or_else(|| ctx.env_var("AWS_PROFILE"))
         .unwrap_or_else(|| "default".into());
-    let inputs = super::profile_inputs(ctx, true).await?;
+    let inputs = super::profile_inputs(ctx, super::ProfileLookup::ExplicitSource).await?;
     let ctx = &inputs;
     let mut seen = HashSet::new();
     let mut roles = Vec::new();

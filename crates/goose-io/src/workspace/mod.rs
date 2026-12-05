@@ -563,6 +563,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_named_config_is_optional_only_for_legacy_aws_chain() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_PROFILE", "reader")
+            .env("AWS_CONFIG_FILE", "/fixture/missing")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
+            .host_file(
+                "/fixture/credentials",
+                "[reader]\naws_access_key_id=fixture-id\naws_secret_access_key=fixture-secret\n",
+            )
+            .build();
+        let _guard = host.enter();
+        let dsl = "secret data s3 { auth = aws_chain() }";
+        let legacy = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        assert_eq!(legacy.secrets["data"].options["key_id"], "fixture-id");
+        let explicit = WorkspaceSpec::parse(
+            r#"secret data s3 { auth = aws_chain() sources = ["profile"] }"#,
+            File,
+            TrustedHost,
+        )
+        .unwrap();
+        let secret = explicit.secrets["data"]
+            .compile("data", TrustedHost)
+            .unwrap();
+        assert!(secret.storage_credentials("s3://fixture/object").is_err());
+    }
+    #[test]
     fn existing_aws_chain_fingerprint_matches_static_workspace() {
         let host = goose_ir::GlobalContext::isolated()
             .env("AWS_ACCESS_KEY_ID", "fixture-id")

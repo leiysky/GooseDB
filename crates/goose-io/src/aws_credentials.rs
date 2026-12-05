@@ -55,14 +55,24 @@ impl reqsign_core::FileRead for ProfileInputs {
         Ok(self.0.get(path).cloned().unwrap_or_default())
     }
 }
-async fn profile_inputs(ctx: &Context, include_credentials: bool) -> reqsign_core::Result<Context> {
+enum ProfileLookup {
+    Legacy { include_credentials: bool },
+    ExplicitSource,
+}
+async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Result<Context> {
     use std::error::Error as _;
     let mut files = std::collections::HashMap::new();
     for (key, default) in [
         ("AWS_CONFIG_FILE", "~/.aws/config"),
         ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
     ] {
-        if !include_credentials && key == "AWS_SHARED_CREDENTIALS_FILE" {
+        if matches!(
+            mode,
+            ProfileLookup::Legacy {
+                include_credentials: false
+            }
+        ) && key == "AWS_SHARED_CREDENTIALS_FILE"
+        {
             continue;
         }
         let configured = ctx.env_var(key);
@@ -77,7 +87,7 @@ async fn profile_inputs(ctx: &Context, include_credentials: bool) -> reqsign_cor
                 files.insert(path, data);
             }
             Err(e)
-                if configured.is_none()
+                if (configured.is_none() || matches!(mode, ProfileLookup::Legacy { .. }))
                     && e.source()
                         .and_then(|e| e.downcast_ref::<std::io::Error>())
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
@@ -105,8 +115,13 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
     if let Some(name) = profile {
         loader = loader.with_profile(name);
     }
-    let ctx = crate::object_store::block_on_io(profile_inputs(&ctx, env.is_none()))
-        .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
+    let ctx = crate::object_store::block_on_io(profile_inputs(
+        &ctx,
+        ProfileLookup::Legacy {
+            include_credentials: env.is_none(),
+        },
+    ))
+    .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
     let selected = load_profile(&loader, &ctx)?;
     if let Some(mut identity) = env {
         identity.region = selected.region().map(str::to_owned);
