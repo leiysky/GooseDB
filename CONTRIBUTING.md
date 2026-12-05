@@ -179,6 +179,8 @@ The workspace tests run 12 reproducible cases with one and four drivers. Each ca
 
 Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 cargo test -p goose-test-utils --test seeded_sql`. To replay a failure, use the reported seed and set `GOOSE_SQL_TEST_CASES=1`. The failure includes SQL with the input rows inline.
 
+The reference evaluator and execution engine share the bound plan, so a type inference or implicit cast error introduced during binding can affect both results equally.
+
 ### Optimizer plan snapshots
 
 SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot
