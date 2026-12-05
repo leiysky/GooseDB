@@ -457,12 +457,21 @@ impl OpenDalObjectStore {
                     .or_else(|| ambient.as_ref().and_then(|a| a.region.clone()))
                     .unwrap_or_else(|| "us-east-1".to_owned());
                 builder = builder.region(&region);
-                // An endpoint from the scoped grant applies on its own (a grant may
-                // set only an endpoint); the environment's endpoint is part of the
-                // ambient credentials and applies only when those were resolved.
-                let endpoint = prop("s3.endpoint")
-                    .map(str::to_owned)
-                    .or_else(|| ambient.as_ref().and_then(|_| ambient_aws_endpoint()));
+                // The user's own ambient keys must never sign a request to an endpoint
+                // that came from the workspace: a cloned project could point s3:// at a
+                // third-party host and receive the access key and session token. When
+                // ambient credentials are used the endpoint comes from AWS_ENDPOINT_URL
+                // only; a scoped endpoint alongside them is a conflict we refuse.
+                let scoped_endpoint = prop("s3.endpoint").map(str::to_owned);
+                let endpoint = match (&ambient, scoped_endpoint) {
+                    (Some(_), Some(_)) => exn::bail!(IoError::invalid_sql(
+                        "This location sets an endpoint and the session is also allowed to use AWS \
+                         credentials from the environment; drop the endpoint or unset \
+                         GOOSE_AMBIENT_CREDENTIALS so the keys are never sent to a configured host"
+                    )),
+                    (Some(_), None) => ambient_aws_endpoint(),
+                    (None, endpoint) => endpoint,
+                };
                 if let Some(endpoint) = endpoint {
                     endpoint_policy.validate_http_url(&endpoint)?;
                     builder = builder.endpoint(&endpoint);
@@ -1618,7 +1627,7 @@ fn s3_ambient_credentials(
     allowed: bool,
 ) -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError> {
     match (scoped, allowed) {
-        (false, true) => Ok(Some(ambient_aws_credentials()?)),
+        (false, true) => ambient_aws_credentials(),
         _ => Ok(None),
     }
 }
@@ -1627,21 +1636,22 @@ fn s3_ambient_credentials(
 ///
 /// Reached only through [`crate::credentials::StorageCredentials::with_ambient_credentials`],
 /// which the local session entry point sets; a worker or remote workspace never sets it.
-fn ambient_aws_credentials() -> exn::Result<crate::aws_credentials::AwsCredentials, IoError> {
+fn ambient_aws_credentials() -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError>
+{
     let host = goose_ir::GlobalContext::current();
     let has_id = host.non_empty_env("AWS_ACCESS_KEY_ID").is_some();
     let has_secret = host.non_empty_env("AWS_SECRET_ACCESS_KEY").is_some();
     if has_id != has_secret {
+        // A half-set pair is a mistake worth reporting; nothing set at all means
+        // the request stays unsigned, so public buckets keep working.
         exn::bail!(IoError::auth_required(
             "Incomplete AWS environment credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must both be set"
         ));
     }
     if !has_id && host.non_empty_env("AWS_PROFILE").is_none() {
-        exn::bail!(IoError::auth_required(
-            "No credentials found for this location: no scoped secret matched and no AWS_ACCESS_KEY_ID/AWS_PROFILE is set"
-        ));
+        return Ok(None);
     }
-    crate::aws_credentials::resolve_aws_credentials(None)
+    crate::aws_credentials::resolve_aws_credentials(None).map(Some)
 }
 
 /// Endpoint override for ambient credentials (`AWS_ENDPOINT_URL`).

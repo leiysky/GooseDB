@@ -838,14 +838,65 @@ fn a_scoped_secret_wins_over_the_environment() {
     assert!(super::s3_ambient_credentials(false, false)
         .unwrap()
         .is_none());
-    // (false, true) reads the environment, which this process does not configure
-    // for the test; it must fail with a message that names what is missing rather
-    // than signing with an empty key.
+    // (false, true) reads the environment. With nothing configured it stays
+    // unsigned so public buckets keep working; a half-set key pair is a mistake
+    // and must be reported rather than signed with an empty secret.
+    assert!(super::s3_ambient_credentials(false, true)
+        .unwrap()
+        .is_none());
+    std::env::set_var("AWS_ACCESS_KEY_ID", "half-set");
     let error = super::s3_ambient_credentials(false, true).unwrap_err();
+    std::env::remove_var("AWS_ACCESS_KEY_ID");
     assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
     assert!(
-        error.message.contains("no scoped secret")
-            || error.message.contains("Incomplete AWS environment"),
+        error.message.contains("Incomplete AWS environment"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_workspace_endpoint_is_refused_when_ambient_credentials_are_used() {
+    // A grant may carry only an endpoint. With ambient credentials allowed, that
+    // endpoint must not receive the user's keys, so the store refuses to build.
+    const CHILD: &str = "GOOSE_TEST_AMBIENT_ENDPOINT_CONFLICT";
+    if goose_ir::GlobalContext::current()
+        .env_var_os(CHILD)
+        .is_none()
+    {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opendal_store::tests::a_workspace_endpoint_is_refused_when_ambient_credentials_are_used",
+            ])
+            .env(CHILD, "1")
+            .env("GOOSE_AMBIENT_CREDENTIALS", "1")
+            .env("AWS_ACCESS_KEY_ID", "user-key-id")
+            .env("AWS_SECRET_ACCESS_KEY", "user-secret")
+            .env("AWS_SESSION_TOKEN", "user-session-token")
+            .env("AWS_ENDPOINT_URL", "http://127.0.0.1:19100")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let credentials = super::StorageCredentials::from_properties(
+        "s3://example",
+        HashMap::from([("s3.endpoint".into(), "http://127.0.0.1:19000".into())]),
+    )
+    .unwrap()
+    .with_ambient_credentials();
+    let error = OpenDalObjectStore::from_uri("s3://example/object", credentials).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(error.message.contains("endpoint"), "{}", error.message);
+    // The user's key material must not appear in the refusal.
+    assert!(!error.message.contains("user-secret"), "{}", error.message);
+    assert!(
+        !error.message.contains("user-session-token"),
         "{}",
         error.message
     );
