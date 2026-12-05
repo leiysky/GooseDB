@@ -77,7 +77,7 @@ impl HttpSend for Mock {
                         .contains("ExternalId=fixture-external"));
                     "AssumeRole"
                 };
-                format!("<{action}Response><{action}Result><Credentials><AccessKeyId>sts-id</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>session</SessionToken><Expiration>{EXPIRY}</Expiration></Credentials></{action}Result></{action}Response>")
+                format!("<{action}Response><{action}Result><Credentials><AccessKeyId>FIXTURESTSACCESS0001</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>session</SessionToken><Expiration>{EXPIRY}</Expiration></Credentials></{action}Result></{action}Response>")
             }
             _ => panic!("unexpected identity endpoint in mock"),
         };
@@ -153,8 +153,8 @@ async fn explicit_order_uses_only_selected_source() {
         (vec![Source::Env, Source::Imds], "env-id", 0),
         (vec![Source::Imds, Source::Env], "node-id", 3),
         (vec![Source::Container], "node-id", 1),
-        (vec![Source::WebIdentity], "sts-id", 1),
-        (vec![Source::Profile], "sts-id", 1),
+        (vec![Source::WebIdentity], "FIXTURESTSACCESS0001", 1),
+        (vec![Source::Profile], "FIXTURESTSACCESS0001", 1),
     ] {
         let (resolver, calls) = fixture(&sources);
         assert_eq!(resolver.get().await.unwrap().value.access_key_id, key);
