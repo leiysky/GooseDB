@@ -6,7 +6,6 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Resolve bare date units in `DATE_ADD` the same way as in `DATEADD`, even when a column has the same name.
 - Evaluate `AND` and `OR` with untyped NULL operands using SQL three-valued logic.
-
 - Add LEFT and RIGHT for taking a Unicode prefix or suffix by character count.
 - Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Use `goose sql` for piped input. Query timing (including `.timer`) goes to stderr in every output format. The REPL accepts `?` for help, and an invalid statement start points to the offending SQL. Shared deployment files keep the SQL database and workspace under `[client]` and server defaults under `[server]`.
 - Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.
