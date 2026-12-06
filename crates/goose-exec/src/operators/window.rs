@@ -156,6 +156,10 @@ impl DriverRankPrefix {
         } else {
             batch
         };
+        // A batch with at most `k` active rows cannot drop any row in any partition.
+        if batch.active_rows() <= prefix.limit {
+            return Ok(batch);
+        }
         let candidates = streaming_bounded_rank_prefilter(
             std::slice::from_ref(&batch),
             &prefix.exprs[0],

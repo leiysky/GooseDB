@@ -66,28 +66,6 @@ impl Column {
         };
         self.present(valid);
     }
-    fn double(&mut self, v: f64, valid: bool) {
-        if let Output::Double(b) = &mut self.values {
-            b.push(v)
-        } else {
-            unreachable!()
-        };
-        self.present(valid);
-    }
-    fn decimal(&mut self, v: i128, valid: bool) -> exn::Result<(), ExecError> {
-        if let Output::Decimal(b, p, _) = &mut self.values {
-            if v.unsigned_abs() >= 10u128.pow((*p).into()) {
-                return Err(exn::Exn::new(ExecError::overflow(
-                    "Window decimal SUM overflow",
-                )));
-            }
-            b.push(v);
-        } else {
-            unreachable!()
-        };
-        self.present(valid);
-        Ok(())
-    }
     pub(super) fn scalar(&mut self, v: ScalarValue) -> exn::Result<(), ExecError> {
         let valid = !v.is_null();
         match (&mut self.values, v) {
@@ -166,6 +144,144 @@ impl Column {
         Ok((Vector::Flat(flat), memory))
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum OffsetTarget {
+    InBounds(usize),
+    OutOfBounds,
+    Null,
+}
+
+pub(super) fn resolve_offset_target(
+    func: WindowFunc,
+    offset: Option<ScalarValue>,
+    index: usize,
+    len: usize,
+) -> exn::Result<OffsetTarget, ExecError> {
+    let delta = match offset {
+        None => 1,
+        Some(ScalarValue::Int64(n)) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+        Some(ScalarValue::Null(_)) => return Ok(OffsetTarget::Null),
+        _ => exn::bail!(ExecError::invalid_sql("Window offset must be non-negative")),
+    };
+    let pos = if func == WindowFunc::Lag {
+        index.checked_sub(delta)
+    } else {
+        index.checked_add(delta)
+    };
+    Ok(pos
+        .filter(|&at| at < len)
+        .map_or(OffsetTarget::OutOfBounds, OffsetTarget::InBounds))
+}
+
+/// Exact sliding numeric accumulator shared by in-memory and spilled window frames.
+#[derive(Default)]
+pub(super) struct SlidingNumericAcc {
+    count: i64,
+    integer: i128,
+    decimal: WideDecimal,
+    float: f64,
+}
+
+impl SlidingNumericAcc {
+    pub(super) fn reset_float(&mut self) {
+        self.count = 0;
+        self.float = 0.0;
+    }
+
+    fn add_flat(&mut self, func: WindowFunc, vals: Option<&FlatVector>, row: usize, sign: i64) {
+        self.count += sign;
+        if func == WindowFunc::Count {
+            return;
+        }
+        let s = i128::from(sign);
+        match vals.unwrap() {
+            FlatVector::Decimal128 { values, .. } if sign > 0 => self.decimal.add(values[row]),
+            FlatVector::Decimal128 { values, .. } => self.decimal.sub(values[row]),
+            FlatVector::Int8 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::Int16 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::Int32 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::Int64 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::UInt8 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::UInt16 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::UInt32 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::UInt64 { values, .. } => self.integer += i128::from(values[row]) * s,
+            FlatVector::Float32 { values, .. } => {
+                self.float += f64::from(values[row]) * sign as f64
+            }
+            FlatVector::Float64 { values, .. } => self.float += values[row] * sign as f64,
+            _ => {}
+        }
+    }
+
+    pub(super) fn add_scalar(&mut self, func: WindowFunc, value: ScalarValue, sign: i64) {
+        if value.is_null() {
+            return;
+        }
+        self.count += sign;
+        if func == WindowFunc::Count {
+            return;
+        }
+        match value {
+            ScalarValue::Decimal128(v, ..) if sign > 0 => self.decimal.add(v),
+            ScalarValue::Decimal128(v, ..) => self.decimal.sub(v),
+            ScalarValue::Float32(v) => self.float += f64::from(v) * sign as f64,
+            ScalarValue::Float64(v) => self.float += v * sign as f64,
+            v => self.integer += v.as_integer().unwrap_or_default() * i128::from(sign),
+        }
+    }
+
+    pub(super) fn finalize_scalar(
+        &self,
+        func: WindowFunc,
+        input_type: &DataType,
+        output_type: &DataType,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        if func == WindowFunc::Count {
+            return Ok(ScalarValue::Int64(self.count));
+        }
+        if self.count == 0 {
+            return Ok(ScalarValue::Null(output_type.clone()));
+        }
+        match (func, input_type) {
+            (WindowFunc::Sum, DataType::Decimal(_, scale)) => {
+                let sum = self
+                    .decimal
+                    .sum()
+                    .map_err(|_| ExecError::overflow("Window decimal SUM overflow"))?;
+                let prec = match output_type {
+                    DataType::Decimal(p, _) => *p,
+                    _ => 38,
+                };
+                if sum.unsigned_abs() >= 10u128.pow(u32::from(prec)) {
+                    exn::bail!(ExecError::overflow("Window decimal SUM overflow"));
+                }
+                Ok(ScalarValue::Decimal128(sum, prec, *scale))
+            }
+            (WindowFunc::Avg, DataType::Decimal(_, scale)) => Ok(ScalarValue::Float64(
+                self.decimal.coefficient() / (self.count as f64 * 10f64.powi(i32::from(*scale))),
+            )),
+            (WindowFunc::Sum, dt) if dt.is_float() => Ok(ScalarValue::Float64(self.float)),
+            (WindowFunc::Sum, dt) if dt.is_unsigned_integer() => Ok(ScalarValue::UInt64(
+                u64::try_from(self.integer)
+                    .map_err(|_| ExecError::overflow("Window unsigned SUM overflow"))?,
+            )),
+            (WindowFunc::Sum, _) => Ok(ScalarValue::Int64(
+                i64::try_from(self.integer)
+                    .map_err(|_| ExecError::overflow("Window integer SUM overflow"))?,
+            )),
+            (WindowFunc::Avg, dt) => {
+                let num = if dt.is_float() {
+                    self.float
+                } else {
+                    self.integer as f64
+                };
+                Ok(ScalarValue::Float64(num / self.count as f64))
+            }
+            _ => Err(ExecError::internal("Unsupported sliding window aggregate").into()),
+        }
+    }
+}
+
 /// Frame endpoints advance monotonically. Keep exact counts and a signed 192-bit accumulator for
 /// decimal sums, including bounded ROWS frames.
 pub(super) fn compute(
@@ -227,7 +343,7 @@ pub(super) fn compute(
     }
     let numeric = spec.input_type.is_numeric();
     let (mut start, mut end) = (0, 0);
-    let (mut cnt, mut low, mut fp) = (0i64, 0i128, 0.0f64);
+    let mut acc = SlidingNumericAcc::default();
     let mut slot = AggSlot::new(spec);
     let mut extremum = std::collections::VecDeque::<usize>::new();
     let compare_extremum = matches!(func, WindowFunc::Min | WindowFunc::Max).then(|| {
@@ -242,7 +358,6 @@ pub(super) fn compute(
             && (vals.is_none() || spec.input_type != DataType::Null)
             && vals.and_then(FlatVector::nulls).is_none_or(|b| b.is_set(r))
     };
-    let mut decimal = WideDecimal::default();
     for peer in peers {
         for i in peer.clone() {
             let a = endpoint(lo, i, peer.start, rows.len(), false, range);
@@ -273,112 +388,22 @@ pub(super) fn compute(
             } else if func == WindowFunc::Count
                 || numeric && matches!(func, WindowFunc::Sum | WindowFunc::Avg)
             {
-                let floating = matches!(
-                    vals,
-                    Some(FlatVector::Float32 { .. } | FlatVector::Float64 { .. })
-                );
-                if floating && a != start {
-                    fp = 0.0;
-                    cnt = 0;
+                if spec.input_type.is_float() && a != start && func != WindowFunc::Count {
+                    acc.reset_float();
                     end = a;
                     start = a;
                 }
-                let mut add = |j: usize, sign: i64| {
-                    let r = rows[j];
-                    if !valid(r) {
-                        return;
+                for &r in &rows[start..a.min(end)] {
+                    if valid(r) {
+                        acc.add_flat(func, vals, r, -1);
                     }
-                    cnt += sign;
-                    if func == WindowFunc::Count {
-                        return;
-                    }
-                    match vals.unwrap() {
-                        FlatVector::Decimal128 { values, .. } => {
-                            if sign > 0 {
-                                decimal.add(values[r]);
-                            } else {
-                                decimal.sub(values[r]);
-                            }
-                        }
-                        FlatVector::Int8 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::Int16 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::UInt8 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::UInt16 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::UInt32 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::UInt64 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign);
-                        }
-                        FlatVector::Int32 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign)
-                        }
-                        FlatVector::Int64 { values, .. } => {
-                            low += i128::from(values[r]) * i128::from(sign)
-                        }
-                        FlatVector::Float32 { values, .. } => {
-                            fp += f64::from(values[r]) * sign as f64
-                        }
-                        FlatVector::Float64 { values, .. } => fp += values[r] * sign as f64,
-                        _ => {}
-                    }
-                };
-                for j in start..a.min(end) {
-                    add(j, -1);
                 }
-                for j in end.max(a)..b {
-                    add(j, 1);
+                for &r in &rows[end.max(a)..b] {
+                    if valid(r) {
+                        acc.add_flat(func, vals, r, 1);
+                    }
                 }
-                match (func, vals) {
-                    (WindowFunc::Count, _) => out.integer(cnt, true),
-                    (
-                        WindowFunc::Sum | WindowFunc::Avg,
-                        Some(FlatVector::Decimal128 { scale, .. }),
-                    ) => {
-                        if func == WindowFunc::Sum {
-                            out.decimal(
-                                decimal.sum().map_err(|_| {
-                                    ExecError::overflow("Window decimal SUM overflow")
-                                })?,
-                                cnt > 0,
-                            )?;
-                        } else {
-                            out.double(
-                                decimal.coefficient() / (cnt as f64 * 10f64.powi((*scale).into())),
-                                cnt > 0,
-                            );
-                        }
-                    }
-                    (WindowFunc::Sum, _) if spec.output_type == DataType::UInt64 => {
-                        let value =
-                            if cnt > 0 {
-                                ScalarValue::UInt64(u64::try_from(low).map_err(|_| {
-                                    ExecError::overflow("Window unsigned SUM overflow")
-                                })?)
-                            } else {
-                                ScalarValue::Null(DataType::UInt64)
-                            };
-                        out.scalar(value)?;
-                    }
-                    (WindowFunc::Sum, _) if !floating => out.integer(
-                        i64::try_from(low)
-                            .map_err(|_| ExecError::overflow("Window integer SUM overflow"))?,
-                        cnt > 0,
-                    ),
-                    (WindowFunc::Sum, _) => out.double(fp, cnt > 0),
-                    (WindowFunc::Avg, _) => {
-                        out.double(if floating { fp } else { low as f64 } / cnt as f64, cnt > 0)
-                    }
-                    _ => unreachable!(),
-                }
+                out.scalar(acc.finalize_scalar(func, &spec.input_type, &spec.output_type)?)?;
             } else {
                 if start != a {
                     slot = AggSlot::new(spec);
@@ -396,13 +421,6 @@ pub(super) fn compute(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Offset {
-    InBounds(usize),
-    OutOfBounds,
-    Null,
-}
-
 fn offset_values(
     w: &PreparedWindow,
     batch: &RowVector,
@@ -411,27 +429,19 @@ fn offset_values(
 ) -> exn::Result<(), ExecError> {
     let source = w.values.as_ref().unwrap();
     let target = |i, row| {
-        let n = match w.offsets.as_ref().map(|v| v.get_scalar(row)) {
-            None => 1,
-            Some(ScalarValue::Int64(n)) if n >= 0 => n as usize,
-            Some(ScalarValue::Null(_)) => return Ok(Offset::Null),
-            _ => exn::bail!(ExecError::invalid_sql("Window offset must be non-negative")),
-        };
-        let pos = if w.expr.func == WindowFunc::Lag {
-            usize::checked_sub(i, n)
-        } else {
-            usize::checked_add(i, n)
-        };
-        Ok(pos
-            .and_then(|i| rows.get(i))
-            .map_or(Offset::OutOfBounds, |&r| Offset::InBounds(r)))
+        resolve_offset_target(
+            w.expr.func,
+            w.offsets.as_ref().map(|v| v.get_scalar(row)),
+            i,
+            rows.len(),
+        )
     };
     if let Some(default) = w.expr.args.get(2) {
         let mut misses = Vec::new();
         let mut lookup = Vec::with_capacity(rows.len());
         for (i, &r) in rows.iter().enumerate() {
             let value = target(i, r)?;
-            if matches!(value, Offset::OutOfBounds) {
+            if matches!(value, OffsetTarget::OutOfBounds) {
                 misses.push(r as u32);
             }
             lookup.push(value);
@@ -444,24 +454,92 @@ fn offset_values(
         let mut missed = 0;
         for value in lookup {
             let v = match value {
-                Offset::InBounds(r) => source.get_scalar(r),
-                Offset::OutOfBounds => {
+                OffsetTarget::InBounds(at) => source.get_scalar(rows[at]),
+                OffsetTarget::OutOfBounds => {
                     let value = fallback.as_ref().unwrap().get_scalar(missed);
                     missed += 1;
                     value
                 }
-                Offset::Null => ScalarValue::Null(w.expr.get_type()),
+                OffsetTarget::Null => ScalarValue::Null(w.expr.get_type()),
             };
             out.scalar(v)?;
         }
     } else {
         for (i, &r) in rows.iter().enumerate() {
             let row = match target(i, r)? {
-                Offset::InBounds(row) => Some(row),
+                OffsetTarget::InBounds(at) => Some(rows[at]),
                 _ => None,
             };
             out.gather(source, row);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_numeric_acc_checks_output_decimal_precision_and_float_resets() {
+        let mut acc = SlidingNumericAcc::default();
+        acc.add_scalar(WindowFunc::Sum, ScalarValue::Decimal128(600, 5, 2), 1);
+        acc.add_scalar(WindowFunc::Sum, ScalarValue::Decimal128(500, 5, 2), 1);
+        assert_eq!(
+            acc.finalize_scalar(
+                WindowFunc::Sum,
+                &DataType::Decimal(5, 2),
+                &DataType::Decimal(5, 2),
+            )
+            .unwrap(),
+            ScalarValue::Decimal128(1100, 5, 2)
+        );
+        // Narrower precision (3, 2) maxes at 999 -> must report overflow.
+        assert!(acc
+            .finalize_scalar(
+                WindowFunc::Sum,
+                &DataType::Decimal(5, 2),
+                &DataType::Decimal(3, 2),
+            )
+            .is_err());
+
+        let mut f = SlidingNumericAcc::default();
+        f.add_scalar(WindowFunc::Sum, ScalarValue::Float64(1e16), 1);
+        f.reset_float();
+        f.add_scalar(WindowFunc::Sum, ScalarValue::Float64(1.5), 1);
+        assert_eq!(
+            f.finalize_scalar(WindowFunc::Sum, &DataType::Float64, &DataType::Float64)
+                .unwrap(),
+            ScalarValue::Float64(1.5)
+        );
+    }
+
+    #[test]
+    fn resolve_offset_target_validates_bounds_nulls_and_negative_offsets() {
+        assert!(matches!(
+            resolve_offset_target(WindowFunc::Lag, None, 2, 5).unwrap(),
+            OffsetTarget::InBounds(1)
+        ));
+        assert!(matches!(
+            resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Int64(3)), 2, 5).unwrap(),
+            OffsetTarget::OutOfBounds
+        ));
+        assert!(matches!(
+            resolve_offset_target(WindowFunc::Lead, Some(ScalarValue::Int64(2)), 2, 5).unwrap(),
+            OffsetTarget::InBounds(4)
+        ));
+        assert!(matches!(
+            resolve_offset_target(
+                WindowFunc::Lead,
+                Some(ScalarValue::Null(DataType::Int64)),
+                2,
+                5
+            )
+            .unwrap(),
+            OffsetTarget::Null
+        ));
+        assert!(
+            resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Int64(-1)), 2, 5).is_err()
+        );
+    }
 }
