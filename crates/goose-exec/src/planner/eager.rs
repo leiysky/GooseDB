@@ -596,15 +596,12 @@ fn join(
             (base, states)
         }
         None if cheaper => {
-            // Exact partial states can cross a broadcast unchanged. Group on its
-            // producers so each receiver consumes the reduced fact stream.
-            if let (
-                true,
-                PhysicalPlan::Exchange {
-                    input,
-                    partitioning: Partitioning::Broadcast,
-                },
-            ) = (exact, fact.as_ref())
+            // Each producer must aggregate its own rows before the exchange
+            // replicates them. The final aggregate merges the partial states.
+            if let PhysicalPlan::Exchange {
+                input,
+                partitioning: Partitioning::Broadcast,
+            } = fact.as_ref()
             {
                 let (p, states) =
                     super::aggregate::partial((**input).clone(), keys, &args, Some(&reserved))?;
