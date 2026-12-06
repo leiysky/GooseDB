@@ -1242,13 +1242,7 @@ fn filter_column_morsel_from_chunk(
             page.v2_prefix,
             &mut scratch.page_buf,
         )?;
-        let Some(parsed) = parse_raw_data_page(
-            &page.raw.kind,
-            page_bytes,
-            max_def,
-            &mut scratch.def_scratch,
-        )?
-        else {
+        let Some(parsed) = page.parse(page_bytes, max_def, &mut scratch.def_scratch)? else {
             return Ok(None);
         };
 
@@ -1309,6 +1303,9 @@ fn filter_column_morsel_from_chunk(
                             None => {
                                 if let Some(act_slice) = page_active {
                                     if pass_count.is_none() && plain_pieces.is_empty() {
+                                        // Lazy sparse path: evaluate predicate ONLY on active rows,
+                                        // writing surviving values directly into `typed_sink` (or
+                                        // discarding).
                                         if typed_sink.is_none() {
                                             typed_sink = TypedSink::with_capacity_or_discard(
                                                 dt,
@@ -1675,6 +1672,9 @@ fn filter_column_morsel_from_chunk(
             FilterDictState::RawFixed { buf, .. } => {
                 let raw_slice = buf.as_slice(&scratch.dict_buf);
                 let elem_sz = fixed_elem_size(dt);
+                // If dictionary is compact, copy small dict bytes and defer materialization;
+                // if dictionary is large (> surviving payload), materialize only surviving
+                // values directly so we never clone a 1 MiB dictionary.
                 if raw_slice.len() <= kept_dict_ids.len().saturating_mul(elem_sz) {
                     Some(CachedFilterCol::RawFixedDict {
                         active_rows: out_active.clone(),

@@ -162,6 +162,7 @@ pub(super) fn slice_page_active(
 
 pub(super) struct DataPageWindow<'a> {
     pub(super) raw: thrift_scan::RawPage<'a>,
+    pub(super) page_rows: usize,
     pub(super) page_row_base: usize,
     pub(super) ov_start: usize,
     pub(super) ov_end: usize,
@@ -182,6 +183,24 @@ impl<'a> DataPageWindow<'a> {
         let hi = (self.ov_end - morsel_start) as u32;
         self.active
             .filter(|rows| rows.len() != (hi - lo) as usize || !rows.iter().copied().eq(lo..hi))
+    }
+
+    pub(super) fn parse<'b>(
+        &self,
+        page_bytes: &'b [u8],
+        max_def: i16,
+        scratch: &mut Vec<u32>,
+    ) -> exn::Result<Option<ParsedDataPage<'b>>, IoError> {
+        let Some(parsed) = parse_raw_data_page(&self.raw.kind, page_bytes, max_def, scratch)?
+        else {
+            return Ok(None);
+        };
+        if parsed.page_rows != self.page_rows {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Parquet data page row count disagrees with page header",
+            )));
+        }
+        Ok(Some(parsed))
     }
 }
 
@@ -359,6 +378,7 @@ impl<'a> ChunkPageCursor<'a> {
             }
             return Ok(PageStep::Data(DataPageWindow {
                 raw,
+                page_rows: p_rows,
                 page_row_base,
                 ov_start,
                 ov_end,
@@ -500,5 +520,194 @@ mod tests {
         let mut too_many = MutableBitmap::new_all_set(3);
         too_many.set(0);
         assert!(expand_plain_with_nulls(&dense, &too_many.freeze(), 3, &DataType::Utf8).is_err());
+    }
+
+    #[test]
+    fn expand_plain_with_nulls_preserves_logical_types_and_checks_boolean_len() {
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        let ty = parse_message_type(
+            "message root { OPTIONAL INT32 d; OPTIONAL INT64 ts; OPTIONAL INT64 dec; }",
+        )
+        .unwrap();
+        let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+        let col = |i| {
+            ColumnChunkMetaData::builder(desc.column(i))
+                .build()
+                .unwrap()
+        };
+        let mut valid = MutableBitmap::new_all_unset(4);
+        valid.set(0);
+        valid.set(2);
+        let valid_bm = valid.freeze();
+
+        let date_bytes: Vec<u8> = [100_i32, 200]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let date_dense = decode_plain_values(&date_bytes, 2, &DataType::Date32, &col(0)).unwrap();
+        let date_out =
+            expand_plain_with_nulls(&date_dense, &valid_bm, 4, &DataType::Date32).unwrap();
+        assert_eq!(date_out.data_type(), DataType::Date32);
+        assert_eq!(date_out.get_scalar(0), ScalarValue::Date32(100));
+        assert_eq!(date_out.get_scalar(1), ScalarValue::Null(DataType::Date32));
+        assert_eq!(date_out.get_scalar(2), ScalarValue::Date32(200));
+
+        let ts_bytes: Vec<u8> = [1_000_i64, 2_000]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let ts_dense =
+            decode_plain_values(&ts_bytes, 2, &DataType::TimestampMicros, &col(1)).unwrap();
+        let ts_out =
+            expand_plain_with_nulls(&ts_dense, &valid_bm, 4, &DataType::TimestampMicros).unwrap();
+        assert_eq!(ts_out.data_type(), DataType::TimestampMicros);
+        assert_eq!(ts_out.get_scalar(2), ScalarValue::TimestampMicros(2_000));
+
+        let dec_dt = DataType::Decimal(10, 2);
+        let dec_bytes: Vec<u8> = [1234_i64, 5678]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let dec_dense = decode_plain_values(&dec_bytes, 2, &dec_dt, &col(2)).unwrap();
+        let dec_out = expand_plain_with_nulls(&dec_dense, &valid_bm, 4, &dec_dt).unwrap();
+        assert_eq!(dec_out.data_type(), dec_dt);
+        assert_eq!(dec_out.get_scalar(0), ScalarValue::Decimal128(1234, 10, 2));
+        assert_eq!(dec_out.get_scalar(1), ScalarValue::Null(dec_dt.clone()));
+        assert_eq!(dec_out.get_scalar(2), ScalarValue::Decimal128(5678, 10, 2));
+
+        // Type mismatch must error rather than silently emitting the wrong logical variant.
+        assert!(expand_plain_with_nulls(&date_dense, &valid_bm, 4, &DataType::Int32).is_err());
+
+        // Short Boolean dense values must error instead of panicking on out-of-bounds bit read.
+        let mut short_bool = MutableBitmap::new_all_set(1);
+        short_bool.set(0);
+        let bool_dense = Vector::Flat(FlatVector::Boolean {
+            values: short_bool.freeze(),
+            nulls: None,
+            len: 1,
+        });
+        assert!(expand_plain_with_nulls(&bool_dense, &valid_bm, 4, &DataType::Boolean).is_err());
+    }
+
+    #[test]
+    fn chunk_page_cursor_handles_offset_index_gaps_late_dict_and_empty_pages() {
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        fn push_zigzag_i32(out: &mut Vec<u8>, v: i32) {
+            let mut u = ((v << 1) ^ (v >> 31)) as u32;
+            loop {
+                let mut b = (u & 0x7F) as u8;
+                u >>= 7;
+                if u != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if u == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_data_v1_page(out: &mut Vec<u8>, num_values: i32, payload: &[u8]) {
+            let len = payload.len() as i32;
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 0); // DATA_PAGE
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, len);
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, len);
+            out.push((2 << 4) | 12); // field 5 = DataPageHeader
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, num_values);
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 0); // PLAIN
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 3); // RLE def
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 3); // RLE rep
+            out.push(0); // end DataPageHeader
+            out.push(0); // end PageHeader
+            out.extend_from_slice(payload);
+        }
+        fn push_dict_page(out: &mut Vec<u8>, num_values: i32, payload: &[u8]) {
+            let len = payload.len() as i32;
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 2); // DICTIONARY_PAGE
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, len);
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, len);
+            out.push((4 << 4) | 12); // field 7 = DictionaryPageHeader
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, num_values);
+            out.push((1 << 4) | 5);
+            push_zigzag_i32(out, 0); // PLAIN
+            out.push(0); // end DictionaryPageHeader
+            out.push(0); // end PageHeader
+            out.extend_from_slice(payload);
+        }
+
+        let ty = parse_message_type("message root { REQUIRED INT32 k; }").unwrap();
+        let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+        let col_meta = ColumnChunkMetaData::builder(desc.column(0))
+            .build()
+            .unwrap();
+        let rg_meta = RowGroupMetaData::builder(desc)
+            .set_num_rows(100)
+            .set_column_metadata(vec![col_meta.clone()])
+            .build()
+            .unwrap();
+
+        // 1) Empty data page (0 rows), then data page (3 rows), then late dict page, then data page
+        //    (2 rows).
+        let mut buf = Vec::new();
+        push_data_v1_page(&mut buf, 0, &[]);
+        push_data_v1_page(&mut buf, 3, &[0u8; 12]);
+        push_dict_page(&mut buf, 2, &[0u8; 8]);
+        push_data_v1_page(&mut buf, 2, &[0u8; 8]);
+
+        let len = buf.len() as u64;
+        let chunk = ColumnChunkSlice::from_bytes(Bytes::from(buf), 0, len);
+        let mut cursor =
+            ChunkPageCursor::new(&chunk, &rg_meta, &col_meta, 0, 0..5, None, DictMode::Defer)
+                .unwrap()
+                .unwrap();
+        let PageStep::Data(first) = cursor.next_step().unwrap() else {
+            panic!("expected first non-empty data page");
+        };
+        assert_eq!((first.page_row_base, first.page_rows), (0, 3));
+        assert!(cursor.take_pending_dict().is_none());
+        let PageStep::Data(second) = cursor.next_step().unwrap() else {
+            panic!("expected second data page after late dictionary");
+        };
+        assert_eq!((second.page_row_base, second.page_rows), (3, 2));
+        assert_eq!(cursor.take_pending_dict().unwrap().num_values, 2);
+        assert!(matches!(cursor.next_step().unwrap(), PageStep::Done));
+
+        // 2) OffsetIndex with a gap (pages at 10..13 and 50..52) aligns page_row_base across gaps.
+        let mut gapped = Vec::new();
+        push_data_v1_page(&mut gapped, 3, &[0u8; 12]);
+        push_data_v1_page(&mut gapped, 2, &[0u8; 8]);
+        let gapped_len = gapped.len() as u64;
+        let indexed = ColumnChunkSlice::from_bytes(Bytes::from(gapped), 0, gapped_len)
+            .with_indexed_rows(vec![10..13, 50..52]);
+        let mut cursor = ChunkPageCursor::new(
+            &indexed,
+            &rg_meta,
+            &col_meta,
+            0,
+            40..60,
+            None,
+            DictMode::Skip,
+        )
+        .unwrap()
+        .unwrap();
+        let PageStep::Data(p) = cursor.next_step().unwrap() else {
+            panic!("expected gapped page at 50..52");
+        };
+        assert_eq!((p.page_row_base, p.ov_start, p.ov_end), (50, 50, 52));
+        assert!(matches!(cursor.next_step().unwrap(), PageStep::Done));
     }
 }

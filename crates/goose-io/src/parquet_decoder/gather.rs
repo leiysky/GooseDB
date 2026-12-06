@@ -673,13 +673,7 @@ fn gather_payload_column_from_chunk(
             page.v2_prefix,
             &mut scratch.page_buf,
         )?;
-        let Some(parsed) = parse_raw_data_page(
-            &page.raw.kind,
-            page_bytes,
-            max_def,
-            &mut scratch.def_scratch,
-        )?
-        else {
+        let Some(parsed) = page.parse(page_bytes, max_def, &mut scratch.def_scratch)? else {
             return Ok(None);
         };
 

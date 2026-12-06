@@ -1048,8 +1048,13 @@ pub(super) fn expand_plain_with_nulls(
     dense_non_null: &Vector,
     valid_bm: &Bitmap,
     page_rows: usize,
-    _dt: &DataType,
+    dt: &DataType,
 ) -> exn::Result<Vector, IoError> {
+    if dense_non_null.data_type() != *dt {
+        exn::bail!(IoError::data_corruption(
+            "Parquet PLAIN vector type disagrees with column type"
+        ));
+    }
     macro_rules! scatter_flat {
         ($values:expr, $kind:ident) => {
             Ok(Vector::Flat(FlatVector::$kind {
@@ -1085,11 +1090,14 @@ pub(super) fn expand_plain_with_nulls(
         }
         Vector::Flat(FlatVector::Float32 { values, .. }) => scatter_flat!(values, Float32),
         Vector::Flat(FlatVector::Float64 { values, .. }) => scatter_flat!(values, Float64),
-        Vector::Flat(FlatVector::Boolean { values, .. }) => {
+        Vector::Flat(FlatVector::Boolean { values, len, .. }) => {
             let mut out = MutableBitmap::with_capacity(page_rows);
             let mut v_idx = 0usize;
             for r in 0..page_rows {
                 if valid_bm.is_set(r) {
+                    if v_idx >= *len {
+                        exn::bail!(IoError::data_corruption("Missing Parquet non-NULL value"));
+                    }
                     out.push(values.is_set(v_idx));
                     v_idx += 1;
                 } else {
