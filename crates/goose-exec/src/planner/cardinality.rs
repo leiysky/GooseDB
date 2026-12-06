@@ -306,6 +306,25 @@ pub(super) fn selectivity(
             selectivity(probe, catalog, stats)
                 * (selectivity(build, catalog, stats) * coverage.max(1.0)).min(1.0)
         }
+        PhysicalPlan::Union { inputs, .. } if !inputs.is_empty() => {
+            let mut total = 0.0;
+            let mut selected = 0.0;
+            for input in inputs {
+                let Some(rows) =
+                    fact_rows(input, catalog).or_else(|| plan_base_rows(input, catalog))
+                else {
+                    return factor;
+                };
+                let rows = rows as f64;
+                total += rows;
+                selected += rows * selectivity(input, catalog, stats);
+            }
+            if total > 0.0 {
+                (selected / total).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
         _ => 1.0,
     };
     factor * fraction
@@ -319,8 +338,9 @@ pub(super) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
     base_rows(plan, catalog, true)
 }
 
-// An eager fact input can only follow a filter, projection, exchange or inner
-// probe. Stage scheduling also prices the underlying scans of blocking nodes.
+// An eager fact input can only follow a filter, projection, exchange, inner
+// probe, or union of fact inputs. Stage scheduling also prices the underlying
+// scans of blocking nodes.
 fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> {
     match plan {
         PhysicalPlan::Scan { spec } => catalog
@@ -334,6 +354,11 @@ fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> 
         PhysicalPlan::HashJoin {
             left, join_type, ..
         } if !fact || *join_type == JoinType::Inner => base_rows(left, catalog, fact),
+        PhysicalPlan::Union { inputs, .. } if !inputs.is_empty() => {
+            inputs.iter().try_fold(0u64, |n, i| {
+                Some(n.saturating_add(base_rows(i, catalog, fact)?))
+            })
+        }
         _ if fact => None,
         PhysicalPlan::AsofJoin { left, .. } | PhysicalPlan::WithCtes { body: left, .. } => {
             plan_base_rows(left, catalog)
@@ -392,6 +417,14 @@ pub(super) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option
                 _ => return None,
             };
             key_ndv(source, name, catalog).or_else(|| fact_rows(source, catalog))
+        }
+        PhysicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
+            let idx = schema.index_of(name)?;
+            inputs.iter().try_fold(0u64, |acc, input| {
+                let input_schema = input.schema();
+                let field = input_schema.fields.get(idx)?;
+                Some(acc.saturating_add(key_ndv(input, &field.name, catalog)?))
+            })
         }
         _ => None,
     }

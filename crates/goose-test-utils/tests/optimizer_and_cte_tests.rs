@@ -2981,3 +2981,114 @@ fn multi_column_build_dictionaries_preserve_groups_and_spill() {
     );
     assert_eq!(extract(spilled_batches), expected_spilled);
 }
+
+#[test]
+fn union_fact_partial_preserves_conditional_sum_and_count_states() {
+    let dir = TestDir::new("eager_union_pivot");
+    let mut ctx = SessionContext::new();
+    let f1 = Schema::new(vec![
+        Field::new("a_fk", DataType::Int64, false),
+        Field::new("a_val", DataType::Int64, true),
+    ]);
+    let f2 = Schema::new(vec![
+        Field::new("b_fk", DataType::Int64, false),
+        Field::new("b_val", DataType::Int64, true),
+    ]);
+    let dim = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("week", DataType::Int64, false),
+        Field::new("day", DataType::Int64, false),
+    ]);
+    let vals = |xs: &[i64]| xs.iter().copied().map(ScalarValue::Int64).collect();
+    let f1b = row_batch(
+        &f1,
+        &[
+            (0..512).map(|i| ScalarValue::Int64(i % 2)).collect(),
+            (0..512)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(5)
+                    }
+                })
+                .collect(),
+        ],
+    );
+    let f2b = row_batch(
+        &f2,
+        &[
+            (0..512).map(|i| ScalarValue::Int64(i % 2)).collect(),
+            (0..512)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(9)
+                    }
+                })
+                .collect(),
+        ],
+    );
+    let db = row_batch(
+        &dim,
+        &[
+            vals(&[0, 1, 1, 0]),
+            vals(&[1, 2, 2, 3]),
+            vals(&[2, 2, 2, 1]),
+        ],
+    );
+    for (name, schema, batch) in [("f1", f1, f1b), ("f2", f2, f2b), ("d", dim, db)] {
+        let path = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 128).unwrap();
+        ctx.register_parquet(name, vec![path]).unwrap();
+    }
+    let sql = "WITH u AS (
+                   SELECT a_fk AS fk, a_val AS v FROM f1
+                   UNION ALL
+                   SELECT b_fk AS fk, b_val AS v FROM f2
+               )
+               SELECT week,
+                      SUM(CASE WHEN day=2 THEN v END),
+                      SUM(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END),
+                      COUNT(CASE WHEN day=2 THEN v END),
+                      COUNT(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END)
+               FROM u JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, sql),
+        [
+            ["1", "NULL", "NULL", "0", "0"],
+            ["2", "7168", "7168", "1024", "1024"],
+            ["3", "NULL", "0", "0", "512"]
+        ]
+    );
+
+    // Blocking branch inside UNION ALL is not treated as a raw fact input.
+    let blocking = "WITH u AS (
+                        SELECT a_fk AS fk, SUM(a_val) AS v FROM f1 GROUP BY a_fk
+                        UNION ALL
+                        SELECT b_fk AS fk, b_val AS v FROM f2
+                    )
+                    SELECT week, SUM(CASE WHEN day=2 THEN v END)
+                    FROM u JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(blocking)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(!profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, blocking),
+        [["1", "NULL"], ["2", "7168"], ["3", "NULL"]]
+    );
+}
