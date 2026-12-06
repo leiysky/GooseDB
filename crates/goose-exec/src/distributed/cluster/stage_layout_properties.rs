@@ -53,11 +53,11 @@ fn join(left: P, right: P, keys: &[usize], kind: JoinType, asof: bool) -> P {
             .zip(columns(&rs, keys))
             .collect()
     };
-    let schema = if matches!(kind, JoinType::LeftSemi | JoinType::LeftAnti) {
-        ls.clone()
-    } else {
-        ls.merge(&rs)
-    };
+    let schema = Schema::new(kind.output_columns(
+        ls.fields.clone(),
+        rs.fields.iter().cloned(),
+        |field| field.nullable = true,
+    ));
     if asof {
         P::AsofJoin {
             left: Box::new(left),
