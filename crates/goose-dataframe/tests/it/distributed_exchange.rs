@@ -280,6 +280,31 @@ fn inter_stage_aqe_dynamic_broadcast_coalescing_and_skew_split() {
         "{probe:?}"
     );
 
+    // The final aggregate can inherit the join's hash layout on k. A different
+    // grouping key installs a fresh hash exchange and leaves the join free to broadcast.
+    for (group, expected_groups, elided) in [("p.k", 62, 0), ("p.pid % 7", 7, 1)] {
+        let sql = format!(
+            "SELECT {group}, count(*) FROM probe p JOIN build b ON p.k = b.k
+             WHERE b.b_flag = 'HOT' GROUP BY {group} HAVING count(*) > 4"
+        );
+        let (answer, _) = run_sql_with_profile(&oracle, &sql).unwrap();
+        let (rows, adaptive) = run_sql_with_profile(&dist, &sql).unwrap();
+        let (_, hashed) = run_sql_with_profile(&partitioned, &sql).unwrap();
+        let answer = sorted_canonical_rows(&answer);
+        assert_eq!(answer.len(), expected_groups);
+        assert_eq!(
+            sorted_canonical_rows(&rows),
+            answer,
+            "{sql}\n{}",
+            adaptive.format_tree()
+        );
+        assert_eq!(
+            adaptive.exchange_profiles.len() + elided,
+            hashed.exchange_profiles.len(),
+            "{sql}"
+        );
+    }
+
     // A narrow partitioned join larger than a morsel per worker retains its CPUs
     // even though both exchanges together are well below the default byte target.
     let sql = "SELECT p.pid, b.bid FROM probe p JOIN build b ON p.k = b.k";
