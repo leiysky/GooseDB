@@ -199,9 +199,6 @@ impl<'a> PhysicalPlanner<'a> {
         let mut sizes = size::PlanSizer::new_with_stats(self.catalog, self.stats);
         sizes.search.trace = trace.then(Vec::new);
         let mut phys = self.plan_node(logical, num_workers, &mut sizes)?;
-        if num_workers == 1 {
-            build_side::order_witnesses(&mut phys, self.catalog);
-        }
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);

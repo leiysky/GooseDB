@@ -51,6 +51,9 @@ pub(super) fn place(
     p: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
 ) -> Option<LogicalPlan> {
+    if let Some(ordered) = order_adjacent(p, stats) {
+        return Some(ordered);
+    }
     if let LogicalPlan::Join {
         left,
         right,
@@ -64,6 +67,78 @@ pub(super) fn place(
     } else {
         commute(p, stats)
     }
+}
+
+/// Place the more selective of two adjacent filtered `LeftSemi`/`LeftAnti`
+/// joins next to their shared probe input. Leave unfiltered membership joins
+/// untouched so witness-filter ordering stays strictly behavior-preserving.
+fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
+    stats?;
+    let LogicalPlan::Join {
+        left,
+        right: outer_r,
+        on: outer_on,
+        filter: outer_f,
+        join_type: outer_ty @ (JoinType::LeftSemi | JoinType::LeftAnti),
+        schema,
+    } = p
+    else {
+        return None;
+    };
+    let LogicalPlan::Join {
+        left: probe,
+        right: inner_r,
+        on: inner_on,
+        filter: inner_f,
+        join_type: inner_ty @ (JoinType::LeftSemi | JoinType::LeftAnti),
+        schema: inner_schema,
+    } = left.as_ref()
+    else {
+        return None;
+    };
+    if outer_on.is_empty()
+        || inner_on.is_empty()
+        || outer_f.is_none()
+        || inner_f.is_none()
+        || *schema != *inner_schema
+        || *inner_schema != probe.schema()
+    {
+        return None;
+    }
+    let ps = probe.schema();
+    let is_total = |r: &LogicalPlan, on: &[(Expr, Expr)], f: Option<&Expr>| {
+        let rs = r.schema();
+        on.iter()
+            .all(|(a, b)| super::bindings::total(a, &ps) && super::bindings::total(b, &rs))
+            && f.is_none_or(|e| super::bindings::total(e, &ps.merge(&rs)))
+    };
+    if !is_total(inner_r, inner_on, inner_f.as_ref())
+        || !is_total(outer_r, outer_on, outer_f.as_ref())
+    {
+        return None;
+    }
+    // Compare both survivals against the same base probe for monotone convergence.
+    let probe_rows = estimate_cardinality(probe, stats).est_rows.max(1.0);
+    let inner_surv = estimate_cardinality(left, stats).est_rows / probe_rows;
+    let swapped = LogicalPlan::Join {
+        left: probe.clone(),
+        right: outer_r.clone(),
+        on: outer_on.clone(),
+        filter: outer_f.clone(),
+        join_type: *outer_ty,
+        schema: schema.clone(),
+    };
+    if estimate_cardinality(&swapped, stats).est_rows / probe_rows >= inner_surv {
+        return None;
+    }
+    Some(LogicalPlan::Join {
+        left: Box::new(swapped),
+        right: inner_r.clone(),
+        on: inner_on.clone(),
+        filter: inner_f.clone(),
+        join_type: *inner_ty,
+        schema: schema.clone(),
+    })
 }
 /// Descend through projections and only the inner-join input owning every probe slot.
 fn push(
@@ -337,5 +412,119 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn adjacent_membership_orders_more_selective_first_without_oscillating() {
+        use goose_ir::BinaryOp;
+
+        let stats = crate::test_utils::MockStats::rows([
+            ("probe", 10_000),
+            ("wide", 10_000),
+            ("narrow", 500),
+        ])
+        .with_ndvs([
+            ("probe", "k", 10_000),
+            ("wide", "k", 10_000),
+            ("narrow", "k", 500),
+        ]);
+        let probe = crate::test_utils::scan("probe", &["k", "px"]);
+        let wide = crate::test_utils::scan("wide", &["k", "wx"]);
+        let narrow = crate::test_utils::scan("narrow", &["k", "nx"]);
+        let neq = |col_name: &str| {
+            Some(Expr::BinaryExpr {
+                left: Box::new(col(col_name)),
+                op: BinaryOp::NotEq,
+                right: Box::new(col("px")),
+                data_type: DataType::Boolean,
+            })
+        };
+        let plan = LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Join {
+                left: Box::new(probe.clone()),
+                right: Box::new(wide.clone()),
+                on: vec![(col("k"), col("k"))],
+                filter: neq("wx"),
+                join_type: JoinType::LeftSemi,
+                schema: probe.schema(),
+            }),
+            right: Box::new(narrow.clone()),
+            on: vec![(col("k"), col("k"))],
+            filter: neq("nx"),
+            join_type: JoinType::LeftSemi,
+            schema: probe.schema(),
+        };
+        let ordered = place(&plan, Some(&stats)).unwrap();
+        let LogicalPlan::Join { left, .. } = &ordered else {
+            panic!("expected outer join");
+        };
+        let LogicalPlan::Join { right, .. } = left.as_ref() else {
+            panic!("expected inner join");
+        };
+        assert!(matches!(right.as_ref(), LogicalPlan::TableScan(s) if s.table_name == "narrow"));
+        assert!(place(&ordered, Some(&stats)).is_none());
+
+        // Mixed or unfiltered adjacent membership joins stay in place.
+        let mixed = LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Join {
+                left: Box::new(probe.clone()),
+                right: Box::new(wide.clone()),
+                on: vec![(col("k"), col("k"))],
+                filter: neq("wx"),
+                join_type: JoinType::LeftSemi,
+                schema: probe.schema(),
+            }),
+            right: Box::new(narrow.clone()),
+            on: vec![(col("k"), col("k"))],
+            filter: None,
+            join_type: JoinType::LeftSemi,
+            schema: probe.schema(),
+        };
+        assert!(place(&mixed, Some(&stats)).is_none());
+        let unfiltered = LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Join {
+                left: Box::new(probe.clone()),
+                right: Box::new(wide.clone()),
+                on: vec![(col("k"), col("k"))],
+                filter: None,
+                join_type: JoinType::LeftSemi,
+                schema: probe.schema(),
+            }),
+            right: Box::new(narrow.clone()),
+            on: vec![(col("k"), col("k"))],
+            filter: None,
+            join_type: JoinType::LeftSemi,
+            schema: probe.schema(),
+        };
+        assert!(place(&unfiltered, Some(&stats)).is_none());
+
+        // Fallible residual filter blocks reordering.
+        let div_filter = Some(Expr::BinaryExpr {
+            left: Box::new(Expr::BinaryExpr {
+                left: Box::new(col("nx")),
+                op: BinaryOp::Div,
+                right: Box::new(col("px")),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(lit(0i64)),
+            data_type: DataType::Boolean,
+        });
+        let fallible = LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Join {
+                left: Box::new(probe.clone()),
+                right: Box::new(wide),
+                on: vec![(col("k"), col("k"))],
+                filter: neq("wx"),
+                join_type: JoinType::LeftSemi,
+                schema: probe.schema(),
+            }),
+            right: Box::new(narrow),
+            on: vec![(col("k"), col("k"))],
+            filter: div_filter,
+            join_type: JoinType::LeftSemi,
+            schema: probe.schema(),
+        };
+        assert!(place(&fallible, Some(&stats)).is_none());
     }
 }
