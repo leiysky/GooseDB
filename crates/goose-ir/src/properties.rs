@@ -718,7 +718,7 @@ fn node_is_infallible(plan: &LogicalPlan) -> bool {
 /// Proven value bound for a numeric expression and every intermediate inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericBound {
-    /// Closed signed integer interval `[lo, hi]` with `lo <= hi`.
+    /// Closed integer interval `[lo, hi]` with `lo <= hi`.
     Integer(i128, i128),
     /// Maximum absolute decimal coefficient `|coeff| <= max_abs` at `scale`.
     Decimal(i128, i8),
@@ -823,23 +823,35 @@ pub fn expr_numeric_bound(
 
 /// Prove that `SUM(input)` into `output` cannot overflow over at most `max_rows` inputs.
 pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<NumericBound> {
-    let (in_mag, scale) = match input {
-        DataType::Decimal(p, s) => (10_u128.checked_pow(u32::from(*p))? - 1, *s),
-        _ if input.is_signed_integer() => (1_u128 << (input.integer_bits()? - 1), 0),
-        _ if input.is_unsigned_integer() => ((1_u128 << input.integer_bits()?) - 1, 0),
-        _ => return None,
-    };
-    let out_mag = match output {
-        DataType::Decimal(out, os) if *os == scale => 10_u128.checked_pow(u32::from(*out))? - 1,
-        DataType::Int64 if input.is_signed_integer() => 1_u128 << 63,
-        DataType::UInt64 if input.is_unsigned_integer() => u128::from(u64::MAX),
-        _ => return None,
-    };
-    let total = u128::from(max_rows).checked_mul(in_mag)?;
-    (total <= out_mag).then_some(match output {
-        DataType::Decimal(_, s) => NumericBound::Decimal(total as i128, *s),
-        _ => NumericBound::Integer(0, 0),
-    })
+    let rows = i128::from(max_rows);
+    match (input, output) {
+        (_, DataType::Int64) if input.is_signed_integer() => {
+            let half = 1_i128 << (input.integer_bits()? - 1);
+            valid_int(
+                rows.checked_mul(-half)?,
+                rows.checked_mul(half - 1)?,
+                output,
+            )
+        }
+        (_, DataType::UInt64) if input.is_unsigned_integer() => {
+            let max = (1_i128 << input.integer_bits()?) - 1;
+            valid_int(0, rows.checked_mul(max)?, output)
+        }
+        (_, DataType::Decimal(out_p, out_s)) => {
+            let (in_mag, scale) = match input {
+                DataType::Decimal(p, s) => (10_u128.checked_pow(u32::from(*p))? - 1, *s),
+                _ if input.is_signed_integer() => (1_u128 << (input.integer_bits()? - 1), 0),
+                _ if input.is_unsigned_integer() => ((1_u128 << input.integer_bits()?) - 1, 0),
+                _ => return None,
+            };
+            let out_mag = (*out_s == scale)
+                .then(|| 10_u128.checked_pow(u32::from(*out_p)).map(|v| v - 1))
+                .flatten()?;
+            let total = u128::from(max_rows).checked_mul(in_mag)?;
+            (total <= out_mag).then_some(NumericBound::Decimal(total as i128, *out_s))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -998,12 +1010,66 @@ mod tests {
             sum_bound(&DataType::Decimal(38, 2), &DataType::Decimal(38, 2), 2),
             None
         );
-        assert!(sum_bound(&DataType::Int32, &DataType::Int64, 1_u64 << 32).is_some());
-        assert!(sum_bound(&DataType::Int32, &DataType::Int64, (1_u64 << 32) + 1).is_none());
-        assert!(sum_bound(&DataType::UInt32, &DataType::UInt64, 1 + (1_u64 << 32)).is_some());
-        assert!(sum_bound(&DataType::UInt32, &DataType::UInt64, 2 + (1_u64 << 32)).is_none());
-        assert!(sum_bound(&DataType::Int32, &DataType::UInt64, 1).is_none());
-        assert!(sum_bound(&DataType::Int32, &DataType::Decimal(38, 0), 1_000_000_000).is_some());
-        assert!(sum_bound(&DataType::Float64, &DataType::Decimal(38, 0), 1).is_none());
+        assert_eq!(
+            sum_bound(&DataType::Int32, &DataType::Int64, 0),
+            Some(NumericBound::Integer(0, 0))
+        );
+        assert_eq!(
+            sum_bound(&DataType::Int32, &DataType::Int64, 1),
+            Some(NumericBound::Integer(
+                i128::from(i32::MIN),
+                i128::from(i32::MAX)
+            ))
+        );
+        assert_eq!(
+            sum_bound(&DataType::Int32, &DataType::Int64, 1_u64 << 32),
+            Some(NumericBound::Integer(
+                i128::from(i64::MIN),
+                i128::from(i32::MAX) * (1_i128 << 32)
+            ))
+        );
+        assert_eq!(
+            sum_bound(&DataType::Int32, &DataType::Int64, (1_u64 << 32) + 1),
+            None
+        );
+        assert_eq!(
+            sum_bound(&DataType::Int64, &DataType::Int64, 1),
+            Some(NumericBound::Integer(
+                i128::from(i64::MIN),
+                i128::from(i64::MAX)
+            ))
+        );
+        assert_eq!(sum_bound(&DataType::Int64, &DataType::Int64, 2), None);
+        assert_eq!(
+            sum_bound(&DataType::UInt32, &DataType::UInt64, 0),
+            Some(NumericBound::Integer(0, 0))
+        );
+        assert_eq!(
+            sum_bound(&DataType::UInt32, &DataType::UInt64, 1),
+            Some(NumericBound::Integer(0, i128::from(u32::MAX)))
+        );
+        assert_eq!(
+            sum_bound(&DataType::UInt32, &DataType::UInt64, 1 + (1_u64 << 32)),
+            Some(NumericBound::Integer(0, i128::from(u64::MAX)))
+        );
+        assert_eq!(
+            sum_bound(&DataType::UInt32, &DataType::UInt64, 2 + (1_u64 << 32)),
+            None
+        );
+        assert_eq!(
+            sum_bound(&DataType::UInt64, &DataType::UInt64, 1),
+            Some(NumericBound::Integer(0, i128::from(u64::MAX)))
+        );
+        assert_eq!(sum_bound(&DataType::UInt64, &DataType::UInt64, 2), None);
+        assert_eq!(sum_bound(&DataType::Int32, &DataType::UInt64, 1), None);
+        assert_eq!(sum_bound(&DataType::UInt32, &DataType::Int64, 1), None);
+        assert_eq!(
+            sum_bound(&DataType::Int32, &DataType::Decimal(38, 0), 1_000_000_000),
+            Some(NumericBound::Decimal(2_147_483_648_000_000_000, 0))
+        );
+        assert_eq!(
+            sum_bound(&DataType::Float64, &DataType::Decimal(38, 0), 1),
+            None
+        );
     }
 }
