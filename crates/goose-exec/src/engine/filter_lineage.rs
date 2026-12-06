@@ -14,6 +14,10 @@
 
 //! Track passthrough columns by position. A join still checks every key and residual.
 //! Stop at operators that change row membership independently of the key.
+use goose_ir::bounds::decimal_sum_bound;
+use goose_ir::bounds::integer_sum_fits;
+use goose_ir::bounds::BoundContext;
+use goose_ir::bounds::NumericBound;
 pub(crate) use goose_ir::properties::direct_slot as column_index;
 
 use super::*;
@@ -143,28 +147,6 @@ pub(super) struct GroupedColumns {
     decimal_bounds: HashMap<usize, (i128, i8)>,
 }
 
-fn decimal_sum_bound(p: u8, s: i8, out: u8, rows: u64) -> Option<(i128, i8)> {
-    let max = (10_i128.checked_pow(p.into())? - 1).checked_mul(rows.into())?;
-    (max < 10_i128.checked_pow(out.into())?).then_some((max, s))
-}
-
-// The worst signed input is its negative endpoint. The positive endpoint is
-// one smaller, so this also bounds every intermediate value in either order.
-fn integer_sum_fits(input: &DataType, output: &DataType, rows: u64) -> bool {
-    let Some(bits) = input.integer_bits() else {
-        return false;
-    };
-    match output {
-        DataType::Int64 if input.is_signed_integer() => {
-            u128::from(rows) << (bits - 1) <= 1_u128 << 63
-        }
-        DataType::UInt64 if input.is_unsigned_integer() => {
-            u128::from(rows) * ((1_u128 << bits) - 1) <= u128::from(u64::MAX)
-        }
-        _ => false,
-    }
-}
-
 /// Route advisory membership on a group key to the same raw column. Filtering
 /// whole groups commutes with aggregation; filtering their measures does not.
 pub(super) fn grouped_columns(
@@ -263,8 +245,11 @@ fn grouped_layout(
             return None;
         };
         if !args.iter().all(|e| {
-            goose_function::expr_is_infallible(e, Some(&raw))
-                || goose_ir::decimal::expression_bound(e, &raw, &|_| None).is_some()
+            goose_function::expr_is_infallible_with_bounds(
+                e,
+                Some(&raw),
+                Some(BoundContext::decimal_types()),
+            )
         }) || !filter.as_deref().is_none_or(Expr::is_infallible)
             || !order_by.is_empty()
         {
@@ -393,7 +378,10 @@ pub(crate) fn partial_group_targets<'a>(
         .map(|f| spec.schema.index_of(groups.names.get(&f.name)?))
         .collect();
     for (depth, (input, exprs, output)) in projections.into_iter().rev().enumerate() {
-        if !safe_group_project(exprs, &input, (depth == 0).then_some(&groups)) {
+        if !exprs
+            .iter()
+            .all(|e| safe_group_expr(e, &input, (depth == 0).then_some(&groups)))
+        {
             return None;
         }
         columns = (0..exprs.len())
@@ -406,35 +394,20 @@ pub(crate) fn partial_group_targets<'a>(
     Some((spec, columns))
 }
 
-fn safe_group_project(exprs: &[Expr], schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
-    exprs.iter().all(|e| {
-        goose_function::expr_is_infallible(e, Some(schema))
-            || bounds.is_some_and(|g| {
-                goose_ir::decimal::expression_bound(e, schema, &|i| {
-                    g.decimal_bounds.get(&i).copied()
-                })
-                .is_some()
-            })
-    })
-}
-
-fn safe_group_filter(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
-    if goose_function::expr_is_infallible(e, Some(schema)) {
-        return true;
-    }
-    let Expr::BinaryExpr {
-        left, op, right, ..
-    } = e
-    else {
-        return false;
+fn safe_group_expr(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
+    let Some(g) = bounds else {
+        return goose_function::expr_is_infallible(e, Some(schema));
     };
-    let Some(bounds) = bounds else { return false };
-    let bound = |slot| bounds.decimal_bounds.get(&slot).copied();
-    op.is_comparison()
-        && [left, right].iter().all(|operand| {
-            matches!(operand.data_type(schema), Ok(DataType::Decimal(..)))
-                && goose_ir::decimal::expression_bound(operand, schema, &bound).is_some()
-        })
+    let lookup = |i: usize| {
+        g.decimal_bounds
+            .get(&i)
+            .map(|&(max_abs, scale)| NumericBound::DecimalAbs { max_abs, scale })
+    };
+    goose_function::expr_is_infallible_with_bounds(
+        e,
+        Some(schema),
+        Some(BoundContext::decimal_with(&lookup)),
+    )
 }
 
 pub(super) fn keys(
@@ -460,7 +433,7 @@ pub(super) fn keys(
             PhysicalPlan::Project { input, exprs, .. } => {
                 let schema = input.schema();
                 let bounds = grouped.filter(|_| std::ptr::eq(input.as_ref(), source));
-                if !safe_group_project(exprs, &schema, bounds) {
+                if !exprs.iter().all(|e| safe_group_expr(e, &schema, bounds)) {
                     columns = vec![None; exprs.len()];
                     continue;
                 }
@@ -473,7 +446,7 @@ pub(super) fn keys(
                 // Fusing the mark does not authorize new scan-side pruning
                 // across the subquery boundary or its other probe expressions.
                 if super::not_in::Spec::new(node).is_some()
-                    || !safe_group_filter(
+                    || !safe_group_expr(
                         predicate,
                         &input.schema_ref(),
                         grouped.filter(|_| std::ptr::eq(input.as_ref(), source)),
@@ -682,14 +655,17 @@ pub(super) fn sibling_column(
             } => {
                 let source = input.schema_ref();
                 let groups = grouped_columns(input, ctx);
-                if !safe_group_project(exprs, &source, groups.as_ref()) {
+                if !exprs
+                    .iter()
+                    .all(|e| safe_group_expr(e, &source, groups.as_ref()))
+                {
                     return None;
                 }
                 slot = LineageUse::Estimate.project_slot(&source, exprs, schema, slot)?;
                 plan = input;
             }
             PhysicalPlan::Filter { predicate, input }
-                if safe_group_filter(
+                if safe_group_expr(
                     predicate,
                     &input.schema_ref(),
                     grouped_columns(input, ctx).as_ref(),
@@ -813,7 +789,7 @@ mod tests {
         let bound = decimal_sum_bound(15, 2, 38, 6_000_000).unwrap();
         let decimal_expr_bound =
             |expr: &Expr, schema: &Schema, bounds: &HashMap<usize, (i128, i8)>| {
-                goose_ir::decimal::expression_bound(expr, schema, &|i| bounds.get(&i).copied())
+                goose_ir::bounds::decimal_abs_bound(expr, schema, &|i| bounds.get(&i).copied())
             };
         let bounds = HashMap::from([(0, bound)]);
         assert_eq!(
@@ -830,13 +806,13 @@ mod tests {
             names: HashMap::new(),
             decimal_bounds: HashMap::from([(0, bound)]),
         };
-        assert!(safe_group_filter(&compare, &schema, Some(&groups(bound))));
-        assert!(!safe_group_filter(
+        assert!(safe_group_expr(&compare, &schema, Some(&groups(bound))));
+        assert!(!safe_group_expr(
             &compare,
             &schema,
             Some(&groups(almost_full))
         ));
-        assert!(!safe_group_filter(&compare, &schema, None));
+        assert!(!safe_group_expr(&compare, &schema, None));
         // A zero result is no guarantee: the inner product can overflow first.
         let times_zero = times_half * Expr::Literal(ScalarValue::Decimal128(0, 1, 0));
         assert!(

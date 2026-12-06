@@ -319,20 +319,7 @@ pub(super) fn place(
 // cancellation across keys. Bound the exact decimal partial by the maximum
 // possible number of input rows. The final cast checks only the merged value.
 fn wide_sum(value: Expr, ty: &DataType, max_rows: Option<usize>) -> Option<Expr> {
-    let magnitude = match ty {
-        DataType::Int8
-        | DataType::UInt8
-        | DataType::Int16
-        | DataType::UInt16
-        | DataType::Int32
-        | DataType::UInt32 => u128::from(u32::MAX),
-        DataType::Int64 | DataType::UInt64 => u128::from(u64::MAX),
-        DataType::Decimal(precision, _) => {
-            10u128.checked_pow(u32::from(*precision))?.checked_sub(1)?
-        }
-        _ => return None,
-    };
-    if max_rows.unwrap_or(usize::MAX) as u128 > (10u128.pow(38) - 1) / magnitude.max(1) {
+    if !goose_ir::bounds::wide_decimal_sum_fits(ty, max_rows.unwrap_or(usize::MAX) as u64) {
         return None;
     }
     Some(sum(if matches!(ty, DataType::Decimal(..)) {

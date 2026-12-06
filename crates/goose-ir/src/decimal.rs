@@ -261,45 +261,6 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
     ))
 }
 
-/// Bound the absolute scaled coefficient of an expression and every intermediate.
-/// A caller can tighten a column's type bound with a proven bound at the same scale.
-#[stacksafe::stacksafe]
-pub fn expression_bound(
-    e: &crate::Expr,
-    schema: &crate::Schema,
-    bound: &impl Fn(usize) -> Option<(i128, i8)>,
-) -> Option<(i128, i8)> {
-    use crate::Expr;
-    match e {
-        Expr::Alias { expr, .. } => expression_bound(expr, schema, bound),
-        Expr::Literal(v) => {
-            let (v, s) = coefficient(v)?;
-            Some((v.checked_abs()?, s))
-        }
-        Expr::Column { .. } => {
-            let i = crate::properties::column_slot(e, schema)?;
-            let (p, s) = parts(&schema.field(i).data_type)?;
-            bound(i).or_else(|| Some((10_i128.checked_pow(p.into())? - 1, s)))
-        }
-        Expr::BinaryExpr {
-            left,
-            op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
-            right,
-            data_type: DataType::Decimal(p, s),
-        } => {
-            let a = expression_bound(left, schema, bound)?;
-            let b = expression_bound(right, schema, bound)?;
-            let upper = if *op == BinaryOp::Sub {
-                BinaryOp::Add
-            } else {
-                *op
-            };
-            Some((fixed_arithmetic(a, upper, b, *p, *s).ok()?, *s))
-        }
-        _ => None,
-    }
-}
-
 /// Apply a bound arithmetic operation to scaled coefficients, checking the declared result
 /// precision.
 pub fn fixed_arithmetic(

@@ -414,7 +414,20 @@ impl Expr {
         outer_in_scope: bool,
         scalar_is_total: &impl Fn(ScalarFunc) -> bool,
     ) -> bool {
-        let safe = |expr: &Expr| expr.is_infallible_with(schema, outer_in_scope, scalar_is_total);
+        self.is_infallible_with_bounds(schema, outer_in_scope, scalar_is_total, None)
+    }
+
+    #[stacksafe::stacksafe]
+    pub fn is_infallible_with_bounds(
+        &self,
+        schema: Option<&Schema>,
+        outer_in_scope: bool,
+        scalar_is_total: &impl Fn(ScalarFunc) -> bool,
+        bounds: Option<crate::bounds::BoundContext<'_>>,
+    ) -> bool {
+        let safe = |expr: &Expr| {
+            expr.is_infallible_with_bounds(schema, outer_in_scope, scalar_is_total, bounds)
+        };
         let ty = |expr: &Expr| {
             let t = expr.get_type();
             if let Some(s) = schema {
@@ -449,13 +462,25 @@ impl Expr {
                 expr,
                 ..
             } => safe(expr),
-            Self::Cast { expr, data_type } => cast_is_total(expr, data_type) && safe(expr),
+            Self::Cast { expr, data_type } => {
+                (cast_is_total(expr, data_type) && safe(expr))
+                    || schema
+                        .zip(bounds)
+                        .is_some_and(|(s, ctx)| ctx.expr_bound(self, s).is_some())
+            }
             Self::BinaryExpr {
                 left,
                 op,
                 right,
                 data_type,
             } => {
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                    && schema
+                        .zip(bounds)
+                        .is_some_and(|(s, ctx)| ctx.expr_bound(self, s).is_some())
+                {
+                    return true;
+                }
                 let a = ty(left);
                 let b = ty(right);
                 let untyped_null =

@@ -14,15 +14,14 @@
 
 use std::collections::HashMap;
 
+use goose_ir::bounds::integer_bounds;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
 use goose_ir::StatisticsProvider;
 
-use super::unalias;
 use super::JoinColumns;
 use super::JoinSide;
 
@@ -57,51 +56,15 @@ pub(super) fn safe_equality(
     })
 }
 
-// Compute bounds only for operations for which evaluating either endpoint
-// also proves that all intermediate values fit the declared SQL type.
-#[stacksafe::stacksafe]
 fn bounds(
     expr: &Expr,
     input: &LogicalPlan,
     definitions: &HashMap<u64, &LogicalPlan>,
     stats: Option<&dyn StatisticsProvider>,
 ) -> Option<(i128, i128)> {
-    let range = match unalias(expr) {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => {
-            let index = input
-                .schema_ref()
-                .resolve_column(*id, qualifier.as_deref(), name)?;
-            column_bounds(input, index, definitions, stats)?
-        }
-        Expr::Literal(v) => (v.as_integer()?, v.as_integer()?),
-        Expr::Cast { expr, .. } if expr.get_type().is_integer() => {
-            bounds(expr, input, definitions, stats)?
-        }
-        Expr::BinaryExpr {
-            left, op, right, ..
-        } => {
-            let Expr::Literal(k) = right.as_ref() else {
-                return None;
-            };
-            let k = k.as_integer()?;
-            let (lo, hi) = bounds(left, input, definitions, stats)?;
-            match op {
-                BinaryOp::Add => (lo.checked_add(k)?, hi.checked_add(k)?),
-                BinaryOp::Sub => (lo.checked_sub(k)?, hi.checked_sub(k)?),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let ty = expr.get_type();
-    ScalarValue::from_integer(range.0, &ty).ok()?;
-    ScalarValue::from_integer(range.1, &ty).ok()?;
-    (range.0 <= range.1).then_some(range)
+    integer_bounds(expr, &input.schema_ref(), &|slot| {
+        column_bounds(input, slot, definitions, stats)
+    })
 }
 
 #[stacksafe::stacksafe]

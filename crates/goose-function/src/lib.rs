@@ -58,11 +58,24 @@ pub use vectorize::vectorize_3_fallible;
 
 /// Whether a bound expression can be evaluated outside its current selection.
 pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_ir::Schema>) -> bool {
-    expr.is_infallible_with(schema, false, &|func| {
-        FuncRegistry::get()
-            .scalar(func)
-            .is_some_and(|entry| !entry.sig.fallible)
-    })
+    expr_is_infallible_with_bounds(expr, schema, None)
+}
+
+pub fn expr_is_infallible_with_bounds(
+    expr: &goose_ir::Expr,
+    schema: Option<&goose_ir::Schema>,
+    bounds: Option<goose_ir::bounds::BoundContext<'_>>,
+) -> bool {
+    expr.is_infallible_with_bounds(
+        schema,
+        false,
+        &|func| {
+            FuncRegistry::get()
+                .scalar(func)
+                .is_some_and(|entry| !entry.sig.fallible)
+        },
+        bounds,
+    )
 }
 
 #[cfg(test)]
