@@ -35,7 +35,6 @@ use super::adaptive::DriverAggState;
 use super::adaptive::TARGET_LOCAL_L2_BYTES;
 use super::filtered;
 use super::packed;
-use super::rollup;
 use super::shared;
 use super::slot::AggSlot;
 use super::slot::AggSpec;
@@ -379,108 +378,21 @@ impl HashAggExec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ExecError::from)?;
         let agg_specs = if mode == HashAggMode::Final {
-            let mut specs = Vec::with_capacity(aggr_exprs.len());
             let mut partial_col_idx = group_exprs.len();
-            for (ai, a) in aggr_exprs.iter().enumerate() {
-                let inner = match a {
-                    Expr::Alias { expr, .. } => expr.as_ref(),
-                    expression => expression,
-                };
-                let Expr::Aggregate {
-                    func,
-                    args,
-                    distinct,
-                    order_by,
-                    ..
-                } = inner
-                else {
-                    return Err(exn::Exn::new(ExecError::internal(format!(
-                        "Expected Aggregate expr, got {a}"
-                    ))));
-                };
-                if !func.valid_ordered_set(args, order_by) {
-                    exn::bail!(ExecError::invalid_sql(format!(
-                        "{func} requires a single WITHIN GROUP order key"
-                    )));
-                }
-                let out_dt = output_schema
-                    .fields
-                    .get(group_exprs.len() + ai)
-                    .map(|f| f.data_type.clone())
-                    .unwrap_or(DataType::Float64);
-                let in_dt = input_schema
-                    .fields
-                    .get(partial_col_idx)
-                    .map(|f| f.data_type.clone())
-                    .unwrap_or_else(|| out_dt.clone());
-                let wide_decimal_sum = *func == AggFunc::Sum
-                    && matches!(out_dt, DataType::Decimal(..))
-                    && in_dt == DataType::Int64;
-                if wide_decimal_sum
-                    && !(input_schema
+            aggr_exprs
+                .iter()
+                .enumerate()
+                .map(|(ai, a)| {
+                    let out_dt = output_schema
                         .fields
-                        .get(partial_col_idx + 1)
-                        .is_some_and(|f| f.data_type == out_dt)
-                        && input_schema
-                            .fields
-                            .get(partial_col_idx + 2)
-                            .is_some_and(|f| f.data_type == DataType::Decimal(38, 0)))
-                {
-                    return Err(exn::Exn::new(ExecError::invalid_sql(
-                        "Invalid wide decimal SUM partial state",
-                    )));
-                }
-                let extra_type = if order_by.is_empty() && func.partial_width() == 2 {
-                    input_schema
-                        .fields
-                        .get(partial_col_idx + 1)
-                        .map(|field| field.data_type.clone())
-                        .ok_or_else(|| ExecError::invalid_sql("Missing aggregate partial state"))?
-                } else {
-                    DataType::Null
-                };
-                let extra_arg = if *func == AggFunc::PercentileDisc {
-                    args.get(1).cloned()
-                } else if *func == AggFunc::ApproxCountDistinct {
-                    let error = args.get(1);
-                    AggSpec::validate_approx_error(error)?;
-                    error.cloned()
-                } else {
-                    None
-                };
-                let spec = AggSpec {
-                    func: *func,
-                    arg_expr: args.first().cloned(),
-                    extra_arg,
-                    extra_type,
-                    filter_expr: None,
-                    order_by: order_by.clone().into(),
-                    distinct: *distinct,
-                    wide_decimal_sum,
-                    input_type: if wide_decimal_sum {
-                        out_dt.clone()
-                    } else {
-                        in_dt
-                    },
-                    output_type: out_dt,
-                    name: a.output_name(),
-                };
-                if spec.has_signed_sum_state()
-                    && !(input_schema
-                        .fields
-                        .get(partial_col_idx)
-                        .is_some_and(|f| f.data_type == DataType::Int64)
-                        && input_schema
-                            .fields
-                            .get(partial_col_idx + 1)
-                            .is_some_and(|f| f.data_type == DataType::Int64))
-                {
-                    exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
-                }
-                partial_col_idx += spec.partial_col_count();
-                specs.push(spec);
-            }
-            specs
+                        .get(group_exprs.len() + ai)
+                        .map(|f| f.data_type.clone())
+                        .unwrap_or(DataType::Float64);
+                    let spec = AggSpec::from_final_expr(a, input_schema, partial_col_idx, out_dt)?;
+                    partial_col_idx += spec.partial_col_count();
+                    Ok(spec)
+                })
+                .collect::<exn::Result<Vec<_>, _>>()?
         } else {
             aggr_exprs
                 .iter()
@@ -551,18 +463,7 @@ impl HashAggExec {
         }
         let mut pos = num_keys;
         for (ai, spec) in self.agg_specs.iter().enumerate() {
-            if spec.distinct
-                || !(spec.func.uses_moments()
-                    || matches!(
-                        spec.func,
-                        AggFunc::Count
-                            | AggFunc::Sum
-                            | AggFunc::Min
-                            | AggFunc::Max
-                            | AggFunc::Avg
-                            | AggFunc::StddevSamp
-                    ))
-            {
+            if !spec.capabilities().unique_partial_direct_finalize {
                 return false;
             }
             let width = spec.partial_col_count();
@@ -606,7 +507,7 @@ impl HashAggExec {
         let mut pos = num_keys;
         for spec in self.agg_specs.iter() {
             let width = spec.partial_col_count();
-            cols.push(rollup::final_column(spec, &src.columns[pos..pos + width])?);
+            cols.push(spec.finalize_partial_column(&src.columns[pos..pos + width])?);
             pos += width;
         }
         RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, src.num_rows)
@@ -723,29 +624,21 @@ impl HashAggExec {
             && self
                 .agg_specs
                 .iter()
-                .any(|s| s.func.is_holistic() || s.distinct)
+                .any(|s| s.capabilities().needs_raw_spill)
     }
 
     pub(crate) fn can_streaming_partial_flush(&self) -> bool {
         self.mode == HashAggMode::Partial
-            && self.agg_specs.iter().all(|spec| {
-                !spec.distinct
-                    && !spec.func.is_holistic()
-                    && (spec.func != AggFunc::StddevSamp || spec.input_type.is_numeric())
-            })
+            && self
+                .agg_specs
+                .iter()
+                .all(|s| s.capabilities().streaming_partial_flush)
     }
 
     pub(crate) fn partial_accumulates_multiple_values(&self) -> bool {
-        self.agg_specs.iter().any(|spec| {
-            matches!(
-                spec.func,
-                AggFunc::StringAgg
-                    | AggFunc::ArrayAgg
-                    | AggFunc::ApproxCountDistinct
-                    | AggFunc::Mode
-                    | AggFunc::PercentileDisc
-            )
-        })
+        self.agg_specs
+            .iter()
+            .any(|s| s.capabilities().partial_accumulates_multiple_values)
     }
 
     pub(crate) fn ingest_streaming_partial(
@@ -770,9 +663,9 @@ impl HashAggExec {
         {
             return false;
         }
-        self.agg_specs.iter().all(|spec| {
-            !spec.distinct && (spec.func != AggFunc::StddevSamp || spec.input_type.is_numeric())
-        })
+        self.agg_specs
+            .iter()
+            .all(|s| s.capabilities().spillable_partial_state)
     }
 
     /// Schema of intermediate partial-state batches spilled to disk and re-ingested in Phase 2.

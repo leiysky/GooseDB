@@ -17,8 +17,6 @@
 use goose_ir::hash::TableSet;
 use goose_ir::Field;
 
-use super::slot::finish_signed_sum;
-use super::slot::signed_sum_from_parts;
 use super::*;
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
@@ -299,7 +297,7 @@ pub(crate) fn execute(
             }
             let mut offset = key_count;
             for (spec, &width) in specs.iter().zip(&widths) {
-                cols.push(final_column(spec, &b.columns[offset..offset + width])?);
+                cols.push(spec.finalize_partial_column(&b.columns[offset..offset + width])?);
                 offset += width;
             }
             RowVector::new_with_rows(Arc::new(schema.clone()), cols, b.num_rows)
@@ -315,176 +313,6 @@ pub(crate) fn execute(
         input = (*partial_schema).clone();
     }
     Ok(())
-}
-
-pub(super) fn final_column(
-    spec: &AggSpec,
-    states: &[Arc<Vector>],
-) -> exn::Result<Arc<Vector>, ExecError> {
-    if spec.func.uses_moments() {
-        let [state] = states else {
-            exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
-        };
-        let FlatVector::Binary {
-            views,
-            buffers,
-            nulls,
-        } = state.to_flat()
-        else {
-            exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
-        };
-        if nulls.as_ref().is_some_and(|mask| !mask.all_set()) {
-            exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
-        }
-        let mut values = MutableBuffer::with_capacity(views.len());
-        let mut valid = MutableBitmap::with_capacity(views.len());
-        for view in views.iter() {
-            let value =
-                super::moments::Moments::decode(view.0.as_bytes(&buffers))?.finish(spec.func);
-            valid.push(value.is_some());
-            values.push(value.unwrap_or_default());
-        }
-        return Ok(Arc::new(Vector::Flat(FlatVector::Float64 {
-            values: values.freeze(),
-            nulls: Some(valid.freeze()),
-        })));
-    }
-    if spec.has_signed_sum_state() {
-        let [low, high] = states else {
-            exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
-        };
-        let (
-            FlatVector::Int64 { values: low, nulls },
-            FlatVector::Int64 {
-                values: high,
-                nulls: hi_valid,
-            },
-        ) = (low.to_flat(), high.to_flat())
-        else {
-            exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
-        };
-        if low.len() != high.len() {
-            exn::bail!(ExecError::invalid_sql(
-                "Unequal signed SUM state column lengths"
-            ));
-        }
-        let mut values = MutableBuffer::with_capacity(low.len());
-        for (row, (&l, &h)) in low.as_slice().iter().zip(high.as_slice()).enumerate() {
-            let valid = nulls.as_ref().is_none_or(|mask| mask.is_set(row));
-            if valid != hi_valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
-                exn::bail!(ExecError::invalid_sql(
-                    "Inconsistent signed SUM partial validity"
-                ));
-            }
-            values.push(if valid {
-                finish_signed_sum(signed_sum_from_parts(l, h))?
-            } else {
-                0
-            });
-        }
-        return Ok(Arc::new(Vector::Flat(FlatVector::Int64 {
-            values: values.freeze(),
-            nulls,
-        })));
-    }
-    if states.len() == 1 {
-        return Ok(states[0].clone());
-    }
-    let columns = states.iter().map(|s| s.to_flat()).collect::<Vec<_>>();
-    let n = states[0].len();
-    let (count, low, high) = match columns.as_slice() {
-        [FlatVector::Int64 { values: c, .. }, FlatVector::Decimal128 { values: l, .. }, FlatVector::Decimal128 { values: h, .. }]
-        | [FlatVector::Decimal128 { values: l, .. }, FlatVector::Decimal128 { values: h, .. }, FlatVector::Int64 { values: c, .. }] => {
-            (c, Some(l), Some(h))
-        }
-        [FlatVector::Float64 { .. }, FlatVector::Int64 { values: c, .. }]
-        | [FlatVector::Int64 { values: c, .. }, FlatVector::Float64 { .. }, FlatVector::Float64 { .. }] => {
-            (c, None, None)
-        }
-        _ => {
-            return Err(exn::Exn::new(ExecError::invalid_sql(
-                "Invalid rollup aggregate state",
-            )));
-        }
-    };
-    let threshold = if spec.func == AggFunc::StddevSamp {
-        2
-    } else {
-        1
-    };
-    let nulls = if count.as_slice().iter().any(|&c| c < threshold) {
-        let mut bm = MutableBitmap::with_capacity(n);
-        for &c in count.as_slice() {
-            bm.push(c >= threshold);
-        }
-        Some(bm.freeze())
-    } else {
-        None
-    };
-    if let (Some(low), Some(high)) = (low, high) {
-        if spec.func == AggFunc::Sum {
-            let DataType::Decimal(precision, scale) = spec.output_type else {
-                return Err(exn::Exn::new(ExecError::type_mismatch(
-                    "Invalid decimal sum type",
-                )));
-            };
-            let mut values = MutableBuffer::with_capacity(n);
-            for (&l, &h) in low.as_slice().iter().zip(high.as_slice()) {
-                values.push(numeric::WideDecimal::from_parts(l, h).sum()?);
-            }
-            return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                values: values.freeze(),
-                precision,
-                scale,
-                nulls,
-            })));
-        }
-    }
-    let mut values = MutableBuffer::with_capacity(n);
-    match columns.as_slice() {
-        [FlatVector::Decimal128 {
-            values: l, scale, ..
-        }, FlatVector::Decimal128 { values: h, .. }, _] => {
-            for i in 0..n {
-                values.push(
-                    DecimalAverage {
-                        total: numeric::WideDecimal::from_parts(l[i], h[i]),
-                        count: count[i] as u64,
-                        scale: *scale,
-                    }
-                    .value()
-                    .unwrap_or_default(),
-                );
-            }
-        }
-        [FlatVector::Float64 { values: s, .. }, _] => {
-            for i in 0..n {
-                values.push(if count[i] > 0 {
-                    s[i] / count[i] as f64
-                } else {
-                    0.0
-                });
-            }
-        }
-        [_, _, FlatVector::Float64 { values: m2, .. }] => {
-            for i in 0..n {
-                values.push(if count[i] >= 2 {
-                    super::numeric::nonnegative_variance(m2[i] / (count[i] - 1) as f64).sqrt()
-                } else {
-                    0.0
-                });
-            }
-        }
-        _ => {
-            return Err(exn::Exn::new(ExecError::invalid_sql(
-                "Unsupported rollup aggregate state",
-            )));
-        }
-    }
-    Ok(Arc::new(Vector::Flat(FlatVector::Float64 {
-        values: values.freeze(),
-        nulls,
-    })))
 }
 
 #[cfg(test)]
@@ -531,12 +359,9 @@ mod tests {
             states.push(ScalarValue::Binary(moments.encode()));
         }
         let finish = |states: &[ScalarValue]| {
-            final_column(
-                &spec,
-                &[Arc::new(
-                    Vector::from_scalars(&DataType::Binary, states).unwrap(),
-                )],
-            )
+            spec.finalize_partial_column(&[Arc::new(
+                Vector::from_scalars(&DataType::Binary, states).unwrap(),
+            )])
         };
         let result = finish(&states).unwrap();
         assert_eq!(result.get_scalar(0), ScalarValue::Null(DataType::Float64));
@@ -554,25 +379,21 @@ mod tests {
             Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap())
         };
         let null = ScalarValue::Null(DataType::Int64);
-        let result = final_column(
-            &spec,
-            &[
+        let result = spec
+            .finalize_partial_column(&[
                 vector(&[ScalarValue::Int64(i64::MIN), null.clone()]),
                 vector(&[ScalarValue::Int64(-1), null.clone()]),
-            ],
-        )
-        .unwrap();
+            ])
+            .unwrap();
         assert_eq!(result.get_scalar(0), ScalarValue::Int64(i64::MIN));
         assert_eq!(result.get_scalar(1), null);
 
-        let overflow = final_column(
-            &spec,
-            &[
+        let overflow = spec
+            .finalize_partial_column(&[
                 vector(&[ScalarValue::Int64(i64::MIN)]),
                 vector(&[ScalarValue::Int64(0)]),
-            ],
-        )
-        .unwrap_err();
+            ])
+            .unwrap_err();
         assert_eq!(overflow.code, goose_ir::ErrorCode::Overflow);
     }
 

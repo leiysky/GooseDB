@@ -2723,7 +2723,10 @@ fn emit_unmatched_right_rows<'a>(
         // Keep positional operations and order-sensitive reductions in build order.
         let parallel_reduction = matches!(kind,
             PipelineSinkKind::HashAgg(exec, _) | PipelineSinkKind::HashAggStreamingPartial(exec, _)
-                if exec.agg_specs.iter().all(|spec| !spec.func.is_extended())
+                if exec
+                    .agg_specs
+                    .iter()
+                    .all(|spec| spec.capabilities().radix_stage_final)
         ) && !ordered
             && !tail
                 .iter()
@@ -2975,21 +2978,10 @@ fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkKind<'_>) ->
             .exprs
             .iter()
             .all(|e| super::filter_lineage::column_index(e, schema) == schema.len().checked_sub(1))
-        || !exec.agg_specs.iter().all(|s| {
-            matches!(
-                s.func,
-                goose_ir::AggFunc::Count
-                    | goose_ir::AggFunc::Min
-                    | goose_ir::AggFunc::Max
-                    | goose_ir::AggFunc::Sum
-                    | goose_ir::AggFunc::Avg
-                    | goose_ir::AggFunc::BoolAnd
-                    | goose_ir::AggFunc::BoolOr
-                    | goose_ir::AggFunc::ApproxCountDistinct
-                    | goose_ir::AggFunc::Median
-                    | goose_ir::AggFunc::PercentileCont
-            )
-        })
+        || !exec
+            .agg_specs
+            .iter()
+            .all(|s| s.capabilities().order_insensitive_ordinal)
 }
 
 pub(super) fn run_decomposed_pipeline(

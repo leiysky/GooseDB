@@ -62,18 +62,68 @@ pub struct AggSpec {
     pub name: String,
 }
 
+/// Derived execution and planning capabilities for an aggregate specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AggCapabilities {
+    pub(crate) radix_stage_raw: bool,
+    pub(crate) radix_stage_final: bool,
+    pub(crate) unique_partial_direct_finalize: bool,
+    pub(crate) needs_raw_spill: bool,
+    pub(crate) spillable_partial_state: bool,
+    pub(crate) streaming_partial_flush: bool,
+    pub(crate) partial_accumulates_multiple_values: bool,
+    pub(crate) order_insensitive_ordinal: bool,
+    pub(crate) config_extra_arg: bool,
+}
+
 impl AggSpec {
-    /// Radix staging stores one vector per raw argument. Ordinarily supported
-    /// aggregates can also stage their encoded states when merging partials.
-    pub(super) fn supports_radix_staging(&self, merging_partials: bool) -> bool {
-        match self.func {
-            AggFunc::StddevSampCentered => {
-                !merging_partials
+    pub(crate) fn capabilities(&self) -> AggCapabilities {
+        let core = !self.func.is_extended();
+        let holistic = self.func.is_holistic();
+        let spillable_partial_state =
+            !self.distinct && (self.func != AggFunc::StddevSamp || self.input_type.is_numeric());
+        AggCapabilities {
+            radix_stage_raw: core
+                || (self.func == AggFunc::StddevSampCentered
                     && self.input_type.is_integer()
                     && self.extra_arg.is_none()
-                    && self.order_by.is_empty()
-            }
-            func => !func.is_extended(),
+                    && self.order_by.is_empty()),
+            radix_stage_final: core,
+            unique_partial_direct_finalize: !self.distinct && (core || self.func.uses_moments()),
+            needs_raw_spill: holistic || self.distinct,
+            spillable_partial_state,
+            streaming_partial_flush: spillable_partial_state && !holistic,
+            partial_accumulates_multiple_values: matches!(
+                self.func,
+                AggFunc::StringAgg
+                    | AggFunc::ArrayAgg
+                    | AggFunc::ApproxCountDistinct
+                    | AggFunc::Mode
+                    | AggFunc::PercentileDisc
+            ),
+            order_insensitive_ordinal: matches!(
+                self.func,
+                AggFunc::Count
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::Sum
+                    | AggFunc::Avg
+                    | AggFunc::BoolAnd
+                    | AggFunc::BoolOr
+                    | AggFunc::ApproxCountDistinct
+                    | AggFunc::Median
+                    | AggFunc::PercentileCont
+            ),
+            config_extra_arg: holistic || self.func == AggFunc::ApproxCountDistinct,
+        }
+    }
+
+    pub(super) fn supports_radix_staging(&self, merging_partials: bool) -> bool {
+        let caps = self.capabilities();
+        if merging_partials {
+            caps.radix_stage_final
+        } else {
+            caps.radix_stage_raw
         }
     }
 
@@ -90,11 +140,32 @@ impl AggSpec {
         }
     }
 
-    pub fn from_expr(expr: &Expr, input_schema: &Schema) -> exn::Result<Self, ExecError> {
+    fn unwrap_aggregate(expr: &Expr) -> exn::Result<(&Expr, String), ExecError> {
         let (inner, name) = match expr {
             Expr::Alias { expr: inner, name } => (inner.as_ref(), name.clone()),
             other => (other, other.output_name()),
         };
+        let Expr::Aggregate {
+            func,
+            args,
+            order_by,
+            ..
+        } = inner
+        else {
+            exn::bail!(ExecError::internal(format!(
+                "Expected Aggregate expr, got {expr}"
+            )));
+        };
+        if !func.valid_ordered_set(args, order_by) {
+            exn::bail!(ExecError::invalid_sql(format!(
+                "{func} requires a single WITHIN GROUP order key"
+            )));
+        }
+        Ok((inner, name))
+    }
+
+    pub fn from_expr(expr: &Expr, input_schema: &Schema) -> exn::Result<Self, ExecError> {
+        let (inner, name) = Self::unwrap_aggregate(expr)?;
         let Expr::Aggregate {
             func,
             args,
@@ -104,15 +175,8 @@ impl AggSpec {
             ..
         } = inner
         else {
-            return Err(exn::Exn::new(ExecError::internal(format!(
-                "Expected Aggregate expr, got {expr}"
-            ))));
+            unreachable!()
         };
-        if !func.valid_ordered_set(args, order_by) {
-            exn::bail!(ExecError::invalid_sql(format!(
-                "{func} requires a single WITHIN GROUP order key"
-            )));
-        }
         let arg_expr = args.first().cloned();
         let input_type = match &arg_expr {
             Some(a) => a.data_type(input_schema).map_err(ExecError::from)?,
@@ -156,7 +220,76 @@ impl AggSpec {
         })
     }
 
-    pub(super) fn validate_approx_error(error: Option<&Expr>) -> exn::Result<(), ExecError> {
+    pub(super) fn from_final_expr(
+        expr: &Expr,
+        input_schema: &Schema,
+        col: usize,
+        output_type: DataType,
+    ) -> exn::Result<Self, ExecError> {
+        let (inner, name) = Self::unwrap_aggregate(expr)?;
+        let Expr::Aggregate {
+            func,
+            args,
+            distinct,
+            order_by,
+            ..
+        } = inner
+        else {
+            unreachable!()
+        };
+        let col_dt = |off: usize| input_schema.fields.get(col + off).map(|f| &f.data_type);
+        let in_dt = col_dt(0).cloned().unwrap_or_else(|| output_type.clone());
+        let wide_decimal_sum = *func == AggFunc::Sum
+            && matches!(output_type, DataType::Decimal(..))
+            && in_dt == DataType::Int64;
+        if wide_decimal_sum
+            && (col_dt(1) != Some(&output_type) || col_dt(2) != Some(&DataType::Decimal(38, 0)))
+        {
+            exn::bail!(ExecError::invalid_sql(
+                "Invalid wide decimal SUM partial state"
+            ));
+        }
+        let extra_type = if order_by.is_empty() && func.partial_width() == 2 {
+            col_dt(1)
+                .cloned()
+                .ok_or_else(|| ExecError::invalid_sql("Missing aggregate partial state"))?
+        } else {
+            DataType::Null
+        };
+        let extra_arg = match func {
+            AggFunc::PercentileDisc => args.get(1).cloned(),
+            AggFunc::ApproxCountDistinct => {
+                Self::validate_approx_error(args.get(1))?;
+                args.get(1).cloned()
+            }
+            _ => None,
+        };
+        let spec = Self {
+            func: *func,
+            arg_expr: args.first().cloned(),
+            extra_arg,
+            extra_type,
+            filter_expr: None,
+            order_by: order_by.clone().into(),
+            distinct: *distinct,
+            wide_decimal_sum,
+            input_type: if wide_decimal_sum {
+                output_type.clone()
+            } else {
+                in_dt
+            },
+            output_type,
+            name,
+        };
+        if spec.has_signed_sum_state()
+            && (col_dt(0) != Some(&DataType::Int64) || col_dt(1) != Some(&DataType::Int64))
+        {
+            exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
+        }
+        Ok(spec)
+    }
+
+    fn validate_approx_error(error: Option<&Expr>) -> exn::Result<(), ExecError> {
         if error.is_some_and(|expr| {
             !matches!(
                 expr,
@@ -280,6 +413,152 @@ impl AggSpec {
                 true,
             )],
         }
+    }
+
+    /// Finalizes one aggregate's partial-state columns 1:1 into its final output column
+    /// when each row already represents a unique final group.
+    pub(super) fn finalize_partial_column(
+        &self,
+        states: &[Arc<Vector>],
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        if states.len() == 1 && !self.func.uses_moments() && !self.has_signed_sum_state() {
+            return Ok(Arc::clone(&states[0]));
+        }
+        let columns: Vec<_> = states.iter().map(|s| s.to_flat()).collect();
+        if self.func.uses_moments() {
+            let [FlatVector::Binary {
+                views,
+                buffers,
+                nulls,
+            }] = columns.as_slice()
+            else {
+                exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
+            };
+            if nulls.as_ref().is_some_and(|mask| !mask.all_set()) {
+                exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
+            }
+            let mut values = MutableBuffer::with_capacity(views.len());
+            let mut valid = MutableBitmap::with_capacity(views.len());
+            for view in views.iter() {
+                let v =
+                    super::moments::Moments::decode(view.0.as_bytes(buffers))?.finish(self.func);
+                valid.push(v.is_some());
+                values.push(v.unwrap_or_default());
+            }
+            return Ok(Arc::new(Vector::Flat(FlatVector::Float64 {
+                values: values.freeze(),
+                nulls: Some(valid.freeze()),
+            })));
+        }
+        if self.has_signed_sum_state() {
+            let [FlatVector::Int64 { values: low, nulls }, FlatVector::Int64 {
+                values: high,
+                nulls: hi_valid,
+            }] = columns.as_slice()
+            else {
+                exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
+            };
+            if low.len() != high.len() {
+                exn::bail!(ExecError::invalid_sql(
+                    "Unequal signed SUM state column lengths"
+                ));
+            }
+            let mut values = MutableBuffer::with_capacity(low.len());
+            for (row, (&l, &h)) in low.as_slice().iter().zip(high.as_slice()).enumerate() {
+                let valid = nulls.as_ref().is_none_or(|mask| mask.is_set(row));
+                if valid != hi_valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
+                    exn::bail!(ExecError::invalid_sql(
+                        "Inconsistent signed SUM partial validity"
+                    ));
+                }
+                values.push(if valid {
+                    finish_signed_sum(signed_sum_from_parts(l, h))?
+                } else {
+                    0
+                });
+            }
+            return Ok(Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: values.freeze(),
+                nulls: nulls.clone(),
+            })));
+        }
+        let validity = |counts: &[i64], threshold: i64| -> Option<Bitmap> {
+            counts.iter().any(|&c| c < threshold).then(|| {
+                let mut bm = MutableBitmap::with_capacity(counts.len());
+                for &c in counts {
+                    bm.push(c >= threshold);
+                }
+                bm.freeze()
+            })
+        };
+        let (values, nulls) = match (self.func, columns.as_slice()) {
+            (
+                AggFunc::Sum,
+                [FlatVector::Int64 { values: count, .. }, FlatVector::Decimal128 { values: low, .. }, FlatVector::Decimal128 { values: high, .. }],
+            ) => {
+                let DataType::Decimal(precision, scale) = self.output_type else {
+                    exn::bail!(ExecError::type_mismatch("Invalid decimal sum type"));
+                };
+                let mut values = MutableBuffer::with_capacity(count.len());
+                for (&l, &h) in low.as_slice().iter().zip(high.as_slice()) {
+                    values.push(WideDecimal::from_parts(l, h).sum()?);
+                }
+                return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: values.freeze(),
+                    precision,
+                    scale,
+                    nulls: validity(count.as_slice(), 1),
+                })));
+            }
+            (
+                AggFunc::Avg,
+                [FlatVector::Decimal128 {
+                    values: low, scale, ..
+                }, FlatVector::Decimal128 { values: high, .. }, FlatVector::Int64 { values: count, .. }],
+            ) => (
+                AlignedBuffer::from_fn(count.len(), |i| {
+                    DecimalAverage {
+                        total: WideDecimal::from_parts(low[i], high[i]),
+                        count: count[i] as u64,
+                        scale: *scale,
+                    }
+                    .value()
+                    .unwrap_or_default()
+                }),
+                validity(count.as_slice(), 1),
+            ),
+            (
+                AggFunc::Avg,
+                [FlatVector::Float64 { values: sum, .. }, FlatVector::Int64 { values: count, .. }],
+            ) => (
+                AlignedBuffer::from_fn(count.len(), |i| {
+                    if count[i] > 0 {
+                        sum[i] / count[i] as f64
+                    } else {
+                        0.0
+                    }
+                }),
+                validity(count.as_slice(), 1),
+            ),
+            (
+                AggFunc::StddevSamp,
+                [FlatVector::Int64 { values: count, .. }, FlatVector::Float64 { .. }, FlatVector::Float64 { values: m2, .. }],
+            ) => (
+                AlignedBuffer::from_fn(count.len(), |i| {
+                    if count[i] >= 2 {
+                        super::numeric::nonnegative_variance(m2[i] / (count[i] - 1) as f64).sqrt()
+                    } else {
+                        0.0
+                    }
+                }),
+                validity(count.as_slice(), 2),
+            ),
+            _ => exn::bail!(ExecError::invalid_sql("Invalid rollup aggregate state")),
+        };
+        Ok(Arc::new(Vector::Flat(FlatVector::Float64 {
+            values,
+            nulls,
+        })))
     }
 }
 
@@ -677,11 +956,11 @@ impl AggSlot {
 }
 
 #[inline]
-pub(super) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
+fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(lo as u64)
 }
 
-pub(super) fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
+fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
     i64::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
 }
 
@@ -935,22 +1214,17 @@ impl TypedAccCol {
             return Self::Numeric(col);
         }
         match spec.func {
-            AggFunc::StddevSamp => Self::Fallback(Vec::new()),
             AggFunc::Count => Self::Count(Vec::new()),
             AggFunc::Sum => match spec.output_type {
                 DataType::Int32 | DataType::Int64 | DataType::UInt64 => Self::SumI64 {
                     sums: Vec::new(),
                     has_val: Vec::new(),
                 },
-                DataType::Decimal(..) => Self::Fallback(Vec::new()),
                 _ => Self::SumF64 {
                     sums: Vec::new(),
                     has_val: Vec::new(),
                 },
             },
-            AggFunc::Avg if matches!(spec.input_type, DataType::Decimal(..)) => {
-                Self::Fallback(Vec::new())
-            }
             AggFunc::Avg => Self::Avg {
                 sums: Vec::new(),
                 counts: Vec::new(),

@@ -545,7 +545,7 @@ fn execute_raw_spill_grouping(
             bind_arg(&mut sort.expr, &dt);
         }
         // The HLL accuracy argument is configuration read from a literal.
-        if !spec.func.is_holistic() && spec.func != AggFunc::ApproxCountDistinct {
+        if !spec.capabilities().config_extra_arg {
             if let Some(expr) = &mut spec.extra_arg {
                 bind_arg(expr, &spec.extra_type);
             }
