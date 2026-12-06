@@ -388,6 +388,7 @@ impl ObjectStore for LocalFileStore {
         Box::pin(async move {
             let path = self.checked_path(key)?;
             let pread = self.open_pread(&path)?;
+            let t0 = fastant::Instant::now();
             let data = crate::object_store::spawn_blocking_io(move || {
                 pread
                     .read_column_chunk(start, len)
@@ -398,10 +399,7 @@ impl ObjectStore for LocalFileStore {
             self.metrics
                 .bytes_requested
                 .fetch_add(len as u64, Ordering::Relaxed);
-            self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-            self.metrics
-                .bytes_transferred
-                .fetch_add(len as u64, Ordering::Relaxed);
+            self.metrics.record_timed_get(len, t0);
             Ok(data)
         })
     }
@@ -443,6 +441,7 @@ impl ObjectStore for LocalFileStore {
             };
             let reader = pread.clone();
             let count = ranges.len();
+            let t0 = fastant::Instant::now();
             let result =
                 crate::object_store::spawn_blocking_io(move || -> exn::Result<_, IoError> {
                     let mut stripes = vec![Vec::new(); plan.spans.len()];
@@ -461,6 +460,7 @@ impl ObjectStore for LocalFileStore {
                 })
                 .await
                 .map_err(|e| IoError::transport(e.to_string()))?;
+            let elapsed_ns = t0.elapsed().as_nanos() as u64;
             verify_pinned_metadata(fd_metadata(), expected)?;
             verify_pinned_metadata(file_version(&path).map(as_metadata), expected)?;
             let (outputs, transferred, requests) = result?;
@@ -470,6 +470,9 @@ impl ObjectStore for LocalFileStore {
             self.metrics
                 .bytes_transferred
                 .fetch_add(transferred, Ordering::Relaxed);
+            self.metrics
+                .io_wait_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
             Ok(outputs)
         })
     }
@@ -2775,5 +2778,47 @@ mod tests {
         assert!(!is_transient_cache_error(CacheErrorKind::Io));
         assert!(!is_transient_cache_error(CacheErrorKind::InvalidInput));
         assert!(!is_transient_cache_error(CacheErrorKind::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn local_file_store_records_io_wait_ns_for_range_and_pinned_reads() {
+        let dir = std::env::temp_dir().join(format!("goose_local_io_wait_{}", crate::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        std::fs::write(&file, vec![42u8; 64 * 1024]).unwrap();
+        let key = file.to_str().unwrap();
+        let store = LocalFileStore::default();
+        let metrics = store.metrics().unwrap();
+
+        let chunk = store.get_range(key, 0, 4096).await.unwrap();
+        assert_eq!(chunk.len(), 4096);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.get_requests, 1);
+        assert_eq!(snap.bytes_transferred, 4096);
+        assert!(snap.io_wait_ns > 0, "get_range must record io_wait_ns");
+
+        metrics.reset();
+        let meta = store.file_metadata(key).await.unwrap();
+        let ranges = [ByteRange::new(0, 4096), ByteRange::new(16384, 4096)];
+        let chunks = store
+            .get_ranges_pinned_with_hint(
+                key,
+                &ranges,
+                CoalesceOptions::default(),
+                CacheHint::ScanColumn,
+                meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        let snap = metrics.snapshot();
+        assert!(snap.get_requests >= 1);
+        assert!(snap.bytes_transferred >= 8192);
+        assert!(
+            snap.io_wait_ns > 0,
+            "get_ranges_pinned_with_hint must record io_wait_ns"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
