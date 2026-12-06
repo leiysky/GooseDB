@@ -213,11 +213,11 @@ impl SpillKeyRange {
             for index in 0..reader.num_batches() {
                 check()?;
                 let batch = reader.read_batch(index).map_err(ExecError::from_io)?;
-                let chunk = super::filter::IntKeyChunk {
-                    source: super::filter::IntKeySource::Vector(batch.column(0).as_ref()),
-                    sel: batch.selection.as_ref(),
-                    range: 0..batch.num_rows,
-                };
+                let chunk = super::filter::IntKeyChunk::new(
+                    super::filter::IntKeySource::Vector(batch.column(0).as_ref()),
+                    batch.selection.as_ref(),
+                    0..batch.num_rows,
+                );
                 if !super::filter::fill_exact_bitset_chunk(
                     &mut bits,
                     &chunk,

@@ -768,11 +768,11 @@ impl HashJoinTable {
                 return Ok(None);
             }
             let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let chunk = IntKeyChunk {
-                source: IntKeySource::Vector(kv.as_ref()),
-                sel: b.selection.as_ref(),
-                range: 0..b.num_rows,
-            };
+            let chunk = IntKeyChunk::new(
+                IntKeySource::Vector(kv.as_ref()),
+                b.selection.as_ref(),
+                0..b.num_rows,
+            );
             if visit_int_chunk(&chunk, probe_is_i32, |v| {
                 lo = lo.min(v);
                 hi = hi.max(v);
@@ -849,10 +849,8 @@ impl HashJoinTable {
         }
         let chunks: Vec<_> = eval_keys
             .iter()
-            .map(|(kv, sel)| IntKeyChunk {
-                source: IntKeySource::Vector(kv.as_ref()),
-                sel: sel.as_ref(),
-                range: 0..kv.len(),
+            .map(|(kv, sel)| {
+                IntKeyChunk::new(IntKeySource::Vector(kv.as_ref()), sel.as_ref(), 0..kv.len())
             })
             .collect();
         let Some(bitset) = fill_exact_bitset_chunks(
@@ -931,11 +929,7 @@ impl HashJoinTable {
 
         let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
             let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let chunk = IntKeyChunk {
-                source: IntKeySource::Vector(col.as_ref()),
-                sel: None,
-                range: start..end,
-            };
+            let chunk = IntKeyChunk::new(IntKeySource::Vector(col.as_ref()), None, start..end);
             visit_int_chunk(&chunk, false, |v| {
                 min_b = min_b.min(v);
                 max_b = max_b.max(v);

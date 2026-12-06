@@ -1010,7 +1010,7 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
     assert!(inner_dup.is_none());
     assert_eq!(dup_charge.bytes(), 0);
 
-    let mut semi_charge = crate::memory_pool::MemoryReservation::new(Some(pool), "rf");
+    let mut semi_charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
     let semi_rf = HashJoinTable::try_build_reserved_exact_rf(
         &dup_batches,
         &col("k"),
@@ -1025,6 +1025,42 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
     .expect("LeftSemi tolerates duplicate constant rows");
     assert!(semi_rf.is_exact());
     assert!(semi_charge.bytes() <= 64);
+
+    // Short outer dictionary pointing into a 1M-row constant inner vector must not materialize
+    // the inner vector on either pass, and must honor outer nulls and sparse selection.
+    let huge_inner = Arc::new(Vector::new_constant(ScalarValue::Int64(77), 1_000_000));
+    let mut outer_nulls = goose_vector::MutableBitmap::new_all_set(2);
+    outer_nulls.unset(1);
+    let nested_dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        indices: goose_vector::AlignedBuffer::from_slice(&[999_999, 0]),
+        values: huge_inner,
+        nulls: Some(outer_nulls.freeze()),
+    }));
+    let nested_batch = RowVector::new(Arc::clone(&schema), vec![nested_dict]).unwrap();
+    let mut nested_charge = crate::memory_pool::MemoryReservation::new(Some(pool), "rf");
+    let nested_rf = HashJoinTable::try_build_reserved_exact_rf(
+        &[nested_batch],
+        &col("k"),
+        JoinType::Inner,
+        "k",
+        &DataType::Int64,
+        0.1,
+        &metrics,
+        &mut nested_charge,
+    )
+    .unwrap()
+    .expect("short outer dict over huge constant inner must succeed without materializing inner");
+    assert!(nested_rf.is_exact());
+    assert!(matches!(
+        nested_rf.kind,
+        goose_vector::RuntimeFilterKind::Int64 {
+            min: 77,
+            max: 77,
+            exact_bitset: Some(ref set),
+            ..
+        } if set.cardinality() == 1
+    ));
+    assert!(nested_charge.bytes() <= 64);
 }
 
 #[test]

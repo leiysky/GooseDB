@@ -38,6 +38,38 @@ pub(super) struct IntKeyChunk<'a> {
     pub(super) range: Range<usize>,
 }
 
+impl<'a> IntKeyChunk<'a> {
+    pub(super) fn new(
+        source: IntKeySource<'a>,
+        sel: Option<&'a SelectivityVector>,
+        range: Range<usize>,
+    ) -> Self {
+        Self { source, sel, range }
+    }
+}
+
+#[inline]
+fn visit_rows(
+    sel: Option<&SelectivityVector>,
+    range: Range<usize>,
+    mut step: impl FnMut(usize) -> Option<bool>,
+) -> Option<bool> {
+    if let Some(s) = sel {
+        for r in s.iter_selected() {
+            if !step(r)? {
+                return Some(false);
+            }
+        }
+    } else {
+        for r in range {
+            if !step(r)? {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
 #[inline]
 fn visit_int_flat(
     flat: &FlatVector,
@@ -51,7 +83,7 @@ fn visit_int_flat(
     macro_rules! scan {
         ($slice:expr, $nulls:expr, $conv:expr) => {{
             let nulls = $nulls.as_ref();
-            let mut step = |row: usize| -> Option<bool> {
+            visit_rows(sel, range, |row| {
                 if outer_nulls.is_some_and(|bm| !bm.is_set(row)) {
                     return Some(true);
                 }
@@ -61,21 +93,7 @@ fn visit_int_flat(
                 }
                 let v: i64 = $conv($slice[i])?;
                 Some((narrow && i32::try_from(v).is_err()) || f(v))
-            };
-            if let Some(s) = sel {
-                for r in s.iter_selected() {
-                    if !step(r)? {
-                        return Some(false);
-                    }
-                }
-            } else {
-                for r in range {
-                    if !step(r)? {
-                        return Some(false);
-                    }
-                }
-            }
-            Some(true)
+            })
         }};
     }
     match flat {
@@ -92,6 +110,19 @@ fn visit_int_flat(
     }
 }
 
+fn scalar_as_int(value: &ScalarValue) -> Option<Option<i64>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let v = match value {
+        ScalarValue::Int32(x) | ScalarValue::Date32(x) => i64::from(*x),
+        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
+        ScalarValue::Decimal128(x, ..) => i64::try_from(*x).ok()?,
+        _ => return None,
+    };
+    Some(Some(v))
+}
+
 #[inline]
 pub(super) fn visit_int_chunk(
     chunk: &IntKeyChunk<'_>,
@@ -103,14 +134,8 @@ pub(super) fn visit_int_chunk(
             visit_int_flat(flat, None, None, chunk.sel, chunk.range.clone(), narrow, f)
         }
         IntKeySource::Vector(Vector::Constant(c)) => {
-            if c.value.is_null() {
+            let Some(v) = scalar_as_int(&c.value)? else {
                 return Some(true);
-            }
-            let v = match &c.value {
-                ScalarValue::Int32(x) | ScalarValue::Date32(x) => i64::from(*x),
-                ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
-                ScalarValue::Decimal128(x, ..) => i64::try_from(*x).ok()?,
-                _ => return None,
             };
             if narrow && i32::try_from(v).is_err() {
                 return Some(true);
@@ -120,16 +145,8 @@ pub(super) fn visit_int_chunk(
                 .map_or(chunk.range.len(), SelectivityVector::active_count);
             Some((0..count).all(|_| f(v)))
         }
-        IntKeySource::Vector(Vector::Dictionary(dict)) => {
-            let owned_vals;
-            let vals = match dict.values.as_ref() {
-                Vector::Flat(f) => f,
-                other => {
-                    owned_vals = other.to_flat();
-                    &owned_vals
-                }
-            };
-            visit_int_flat(
+        IntKeySource::Vector(Vector::Dictionary(dict)) => match dict.values.as_ref() {
+            Vector::Flat(vals) => visit_int_flat(
                 vals,
                 Some(dict.indices.as_slice()),
                 dict.nulls.as_ref(),
@@ -137,8 +154,20 @@ pub(super) fn visit_int_chunk(
                 chunk.range.clone(),
                 narrow,
                 f,
-            )
-        }
+            ),
+            other => {
+                let (indices, nulls) = (dict.indices.as_slice(), dict.nulls.as_ref());
+                visit_rows(chunk.sel, chunk.range.clone(), |row| {
+                    if nulls.is_some_and(|bm| !bm.is_set(row)) {
+                        return Some(true);
+                    }
+                    let Some(v) = scalar_as_int(&other.get_scalar(indices[row] as usize))? else {
+                        return Some(true);
+                    };
+                    Some((narrow && i32::try_from(v).is_err()) || f(v))
+                })
+            }
+        },
     }
 }
 
@@ -358,11 +387,7 @@ impl HashJoinTable {
             (DataType::Decimal(_, s), DataType::Decimal(_, t)) if s == t => {}
             _ => return None,
         }
-        let full = IntKeyChunk {
-            source: IntKeySource::Flat(key),
-            sel: None,
-            range: 0..key.len(),
-        };
+        let full = IntKeyChunk::new(IntKeySource::Flat(key), None, 0..key.len());
         let direct = (!matches!(key, FlatVector::Decimal128 { .. }))
             .then(|| table.direct_domain())
             .flatten()
@@ -404,10 +429,12 @@ impl HashJoinTable {
                 let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
                 let chunk = key.len().div_ceil(workers);
                 let chunks: Vec<_> = (0..workers)
-                    .map(|w| IntKeyChunk {
-                        source: IntKeySource::Flat(key),
-                        sel: None,
-                        range: w * chunk..((w + 1) * chunk).min(key.len()),
+                    .map(|w| {
+                        IntKeyChunk::new(
+                            IntKeySource::Flat(key),
+                            None,
+                            w * chunk..((w + 1) * chunk).min(key.len()),
+                        )
                     })
                     .collect();
                 let bits = fill_exact_bitset_chunks(
@@ -429,20 +456,9 @@ impl HashJoinTable {
             }
         }
         let value = |i: usize| {
-            if key.is_null(i) {
-                return None;
-            }
-            let v = match key {
-                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                    i64::from(values[i])
-                }
-                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                    values[i]
-                }
-                FlatVector::Decimal128 { values, .. } => i64::try_from(values[i]).ok()?,
-                _ => return None,
-            };
-            (!narrow || i32::try_from(v).is_ok()).then_some(v)
+            scalar_as_int(&key.get_scalar(i))
+                .flatten()
+                .filter(|&v| !narrow || i32::try_from(v).is_ok())
         };
         if let Some(plan) = CompressedBitsetPlan::new(span, key.len(), distinct, max_exact_bytes)
             .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
