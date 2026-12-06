@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Group repeated string labels from a unique inner-join build side by dictionary code. On 16 cores, single-process TPC-DS SF100 query 47 saved a median of 166 ms (7.0%) across three paired cold runs.
+
 - Log distributed scheduling, worker membership, fragment outcomes and recovery as JSON on service stderr.
 
 - Reuse the input memory reservation when the finest ROLLUP level only reorders columns. On single-process TPC-DS SF100 query 67 with 16 cores, this reduced elapsed time by 7.5% across three paired cold reads.
