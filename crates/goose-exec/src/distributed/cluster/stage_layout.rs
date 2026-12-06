@@ -464,3 +464,7 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "stage_layout_properties.rs"]
+mod algebra_tests;

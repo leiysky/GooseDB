@@ -63,7 +63,6 @@ goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
-proptest = { version = "1.12", default-features = false, features = ["std"] }
 apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
@@ -102,6 +101,7 @@ opendal-http-transport-reqwest = { version = "0.59.1", default-features = false,
 ] }
 parking_lot = "0.13"
 parquet = { version = "60.2", features = ["arrow", "crc"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls",

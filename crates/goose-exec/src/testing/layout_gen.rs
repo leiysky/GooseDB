@@ -26,7 +26,7 @@ use proptest::test_runner::RngSeed;
 
 pub(crate) fn config() -> Config {
     let mut config = Config::default();
-    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+    if matches!(config.rng_seed, RngSeed::Random) {
         config.rng_seed = RngSeed::Fixed(873_196);
     }
     config

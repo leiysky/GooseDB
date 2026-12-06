@@ -214,6 +214,13 @@ Name types for their role. Use `Options` for unvalidated caller input and `Confi
 
 Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
 
+### Distributed layout property tests
+
+Run `cargo test --locked -p goose-exec --lib layout_property` for the fixed-seed suite.
+Set `PROPTEST_CASES=10000` and `PROPTEST_RNG_SEED` to a recorded unsigned integer
+to replay a longer run. Proptest shrinks a failure and saves its seed in
+`proptest-regressions/`; commit the regression file with the fix.
+
 ### Seeded SQL correctness tests
 
 The workspace tests run 12 reproducible cases with one and four drivers. Each case generates nullable integer relations, a nested predicate and a join, checks the typed results against the row interpreter, and verifies that the true, false and unknown partitions together preserve every original row. Each seed includes matching keys, duplicate rows, and an unmatched left key. The test checks that at least one predicate keeps a group of two or more rows while filtering out other joined rows. For left joins it also checks the NULL-padded row. It compares every attempted predicate, including ones that filter out all rows. After eight random predicates it uses a predicate with known passing and failing rows. Run with `-- --nocapture` to see coverage counts for each driver configuration.

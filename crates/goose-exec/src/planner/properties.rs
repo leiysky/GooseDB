@@ -1119,6 +1119,40 @@ pub(crate) fn row_partitioning(schema: &Schema, num_workers: usize) -> Partition
     }
 }
 
+/// A completed global dedup survives row-preserving movement. Broadcast only
+/// preserves the proof within each copy. Following it by a gather or shuffle
+/// can bring those copies back together.
+fn rows_already_distinct(mut plan: &P, workers: usize, mut allow_replica: bool) -> bool {
+    loop {
+        match plan {
+            P::Sort { input, .. } | P::Filter { input, .. } => plan = input,
+            P::Exchange {
+                input,
+                partitioning,
+            } => {
+                if matches!(partitioning, Partitioning::Broadcast) && workers > 1 && !allow_replica
+                {
+                    return false;
+                }
+                allow_replica = false;
+                plan = input;
+            }
+            P::Distinct {
+                input,
+                partial: false,
+            } => {
+                return workers == 1
+                    || delivered_distribution(input).colocates(
+                        &input.schema(),
+                        &row_partitioning(&input.schema(), workers),
+                        true,
+                    );
+            }
+            _ => return false,
+        }
+    }
+}
+
 impl Required {
     pub(super) fn ordered(keys: &[SortExpr], workers: usize) -> Self {
         Self {
@@ -1167,6 +1201,10 @@ impl Required {
                     .is_some_and(|order| OrderKey::satisfies(order, &self.order, &schema)))
     }
     fn accepts_partition(&self, plan: &PhysicalPlan, delivered: &Distribution) -> bool {
+        // A local sort permutes rows within each physical worker.
+        if let P::Sort { input, .. } = plan {
+            return self.accepts_partition(input, &delivered_distribution(input));
+        }
         self.workers == 1
             || self.partition.as_ref().is_none_or(|p| match p {
                 Partitioning::RoundRobin(_) => {
@@ -1196,7 +1234,13 @@ impl Required {
     pub(super) fn enforce(&self, mut plan: PhysicalPlan) -> PhysicalPlan {
         // Distinct may change representation for some types. Elide it only for
         // types whose SQL equality can substitute a stored representative.
-        if self.distinct {
+        if self.distinct
+            && !rows_already_distinct(
+                &plan,
+                self.workers,
+                matches!(self.partition, Some(Partitioning::Broadcast)),
+            )
+        {
             let schema = plan.schema();
             let row_keys = row_partitioning(&schema, self.workers);
             let colocates = |d: &Distribution| d.colocates(&schema, &row_keys, true);
@@ -1372,3 +1416,6 @@ fn cacheable_group(plan: &LogicalPlan) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod algebra_tests;

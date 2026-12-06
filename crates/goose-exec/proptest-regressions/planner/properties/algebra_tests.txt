@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8bcd3c4c2ed9063119c8807a9c5b84166e2569ceb84e78d0e10dfb6063b19f1a # shrinks to case = Case { schema: Schema { fields: [Field { id: None, qualifier: None, name: "c0", data_type: Int32, nullable: false }] }, workers: 2, op: Final, keys: [0], inputs: [Any] }, subset = false, order = false, distinct = true, request = 1
