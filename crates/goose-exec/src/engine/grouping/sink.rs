@@ -165,6 +165,24 @@ impl AggregateSink {
         }
     }
 
+    pub(in crate::engine) fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::Spillable(state, _) => {
+                let mut driver = state.lock();
+                if driver
+                    .state
+                    .as_ref()
+                    .map_err(|e| exn::Exn::new(e.clone()))?
+                    .has_groups()
+                {
+                    driver.spill_groups(None)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(in crate::engine) fn finish(
         self,
     ) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {

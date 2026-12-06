@@ -1184,6 +1184,230 @@ fn retaining_union_sort_releases_memory_before_opening_the_next_branch() {
 }
 
 #[test]
+fn bounded_union_hashagg_streams_without_sealing_and_spills_under_tight_memory() {
+    use goose_vector::SpillRuntime;
+
+    let input_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let output_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let make_union_agg = |groups: i64, rows_per_branch: i64| {
+        let mut catalog = HashMap::new();
+        for (name, offset) in [("b1", 0i64), ("b2", 1i64)] {
+            let batches: Vec<_> = (0..rows_per_branch)
+                .step_by(512)
+                .map(|start| {
+                    let end = (start + 512).min(rows_per_branch);
+                    let keys = (start..end)
+                        .map(|i| ScalarValue::Int64(i % groups))
+                        .collect();
+                    let vals = (start..end)
+                        .map(|i| ScalarValue::Int64((i % groups) + offset))
+                        .collect();
+                    make_batch(&input_schema, vec![keys, vals])
+                })
+                .collect();
+            catalog.extend(memory_catalog(name, &input_schema, batches));
+        }
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Union {
+                inputs: ["b1", "b2"]
+                    .into_iter()
+                    .map(|name| PhysicalPlan::Scan {
+                        spec: TableScanSpec::new(name, input_schema.clone()),
+                    })
+                    .collect(),
+                schema: input_schema.clone(),
+            }),
+            group_exprs: vec![col("k")],
+            aggr_exprs: vec![sum(col("v")).alias("total"), count_star().alias("cnt")],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Single,
+            schema: output_schema.clone(),
+        };
+        (catalog, plan)
+    };
+
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_morsel_size(1024)
+        .with_batch_size(512);
+
+    // 1. Low-cardinality union (~2 MiB raw input) under a 256 KiB pool succeeds
+    // both without spill and with spill (and spills 0 bytes even when spill is enabled).
+    const LOW_GROUPS: i64 = 64;
+    const LOW_ROWS_PER_BRANCH: i64 = 65_536;
+    const LIMIT: usize = 256 * 1024;
+    let (catalog, plan) = make_union_agg(LOW_GROUPS, LOW_ROWS_PER_BRANCH);
+    for with_spill in [false, true] {
+        let pool = MemoryPool::new(LIMIT);
+        let dir = crate::common::TestDir::new("union_hashagg_stream");
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let mut ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+        if with_spill {
+            ctx = ctx.with_spill_runtime(runtime.clone());
+        }
+        let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows.len(), LOW_GROUPS as usize);
+        let reps = LOW_ROWS_PER_BRANCH / LOW_GROUPS;
+        for (k, row) in rows.iter().enumerate() {
+            let k = k as i64;
+            assert_eq!(
+                row,
+                &[
+                    ScalarValue::Int64(k),
+                    ScalarValue::Int64(reps * (2 * k + 1)),
+                    ScalarValue::Int64(2 * reps),
+                ]
+            );
+        }
+        assert!(pool.peak_bytes() <= LIMIT);
+        assert_eq!(pool.reserved_bytes(), 0);
+        if with_spill {
+            assert_eq!(runtime.bytes_spilled(), 0);
+        }
+    }
+
+    // 2. High-cardinality union under a tight 256 KiB pool spills aggregate
+    // state cleanly instead of OOMing and merges exact totals across branches.
+    const HIGH_GROUPS: i64 = 16_384;
+    const HIGH_ROWS_PER_BRANCH: i64 = 16_384;
+    let (catalog, plan) = make_union_agg(HIGH_GROUPS, HIGH_ROWS_PER_BRANCH);
+    let pool = MemoryPool::new(LIMIT);
+    let dir = crate::common::TestDir::new("union_hashagg_spill");
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(runtime.clone());
+    let mut rows = Vec::new();
+    for batch in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+        let batch = batch.unwrap().compact();
+        for i in 0..batch.num_rows {
+            rows.push(batch.get_row(i));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(rows.len(), HIGH_GROUPS as usize);
+    for (k, row) in rows.iter().enumerate() {
+        let k = k as i64;
+        assert_eq!(
+            row,
+            &[
+                ScalarValue::Int64(k),
+                ScalarValue::Int64(2 * k + 1),
+                ScalarValue::Int64(2),
+            ]
+        );
+    }
+    assert!(runtime.bytes_spilled() > 0);
+    assert!(pool.peak_bytes() <= LIMIT);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn bounded_union_hashagg_flushes_before_blocking_next_branch_under_tight_memory() {
+    use goose_vector::SpillRuntime;
+
+    const LIMIT: usize = 384 * 1024;
+    let pool = MemoryPool::new(LIMIT);
+    let first = CountedRange::new(4096);
+    let schema = first.schema().clone();
+    let mut second = CountedRange::new(2048);
+    second.empty_at_open = Some(pool.clone());
+    let catalog = HashMap::from([
+        ("first".to_owned(), Arc::new(first) as Arc<dyn TableSource>),
+        (
+            "second".to_owned(),
+            Arc::new(second) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let inner_agg_schema = Schema::new(vec![
+        Field::new("range", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let outer_agg_schema = Schema::new(vec![
+        Field::new("range", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    // Branch 1 is a blocking HashAgg + Project so the outer HashAgg must flush
+    // its state before opening Branch 1.
+    let blocking_branch = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("second", schema.clone()),
+            }),
+            group_exprs: vec![col("range")],
+            aggr_exprs: vec![count_star().alias("cnt")],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Single,
+            schema: inner_agg_schema,
+        }),
+        exprs: vec![col("range")],
+        schema: schema.clone(),
+    };
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Union {
+            inputs: vec![
+                PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("first", schema.clone()),
+                },
+                blocking_branch,
+            ],
+            schema,
+        }),
+        group_exprs: vec![col("range")],
+        aggr_exprs: vec![count_star().alias("cnt")],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: HashAggMode::Single,
+        schema: outer_agg_schema,
+    };
+    let dir = crate::common::TestDir::new("union_hashagg_blocking_branch");
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_morsel_size(512)
+        .with_batch_size(256);
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(runtime.clone());
+    let mut rows = Vec::new();
+    for batch in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+        let batch = batch.unwrap().compact();
+        for i in 0..batch.num_rows {
+            rows.push(batch.get_row(i));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(rows.len(), 4096);
+    for (k, row) in rows.iter().enumerate() {
+        let expected_cnt = if k < 2048 { 2 } else { 1 };
+        assert_eq!(
+            row,
+            &[
+                ScalarValue::Int64(k as i64),
+                ScalarValue::Int64(expected_cnt),
+            ]
+        );
+    }
+    assert!(runtime.bytes_spilled() > 0);
+    assert!(pool.peak_bytes() <= LIMIT);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn paused_multi_driver_pull_stream_does_not_starve_concurrent_morsel_pool_work() {
     const ROWS: i64 = 32_768;
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);

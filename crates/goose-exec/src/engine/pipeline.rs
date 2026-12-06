@@ -181,7 +181,10 @@ impl PipelineSinkKind<'_> {
     }
 
     fn can_flush_memory(&self) -> bool {
-        matches!(self.target(), Self::HashAggStreamingPartial(..))
+        matches!(
+            self.target(),
+            Self::HashAggStreamingPartial(..) | Self::HashAgg(_, Some(_))
+        )
     }
 }
 
@@ -238,6 +241,19 @@ pub(super) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Limit { input, .. } => plan_is_simple_single_stage(input),
+        _ => false,
+    }
+}
+
+fn union_branch_is_streaming(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan { .. }
+        | PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Limit { input, .. } => union_branch_is_streaming(input),
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().all(union_branch_is_streaming),
         _ => false,
     }
 }
@@ -3088,14 +3104,16 @@ pub(super) fn run_decomposed_pipeline_in_stage(
             ) => {}
             (PipelineSource::Grace { .. }, _) => source = seal_pipeline_output(source, ctx)?,
             (PipelineSource::Union(..), _)
-                if !matches!(
-                    sink_kind.target(),
-                    PipelineSinkKind::Pull(_)
-                        | PipelineSinkKind::Stream(_)
-                        | PipelineSinkKind::GracePartition(_)
-                        | PipelineSinkKind::SpillBoundary
-                        | PipelineSinkKind::HashAggStreamingPartial(..)
-                ) =>
+                if ctx.spill_runtime.is_some()
+                    && !matches!(
+                        sink_kind.target(),
+                        PipelineSinkKind::Pull(_)
+                            | PipelineSinkKind::Stream(_)
+                            | PipelineSinkKind::GracePartition(_)
+                            | PipelineSinkKind::SpillBoundary
+                            | PipelineSinkKind::HashAggStreamingPartial(..)
+                            | PipelineSinkKind::HashAgg(_, Some(_))
+                    ) =>
             {
                 source = seal_pipeline_output(source, ctx)?;
             }
@@ -3138,17 +3156,21 @@ pub(super) fn run_decomposed_pipeline_in_stage(
                     return flush();
                 }
                 for slot in &slots {
-                    if let Some((DriverSink::HashAggStreamingPartial(agg), _)) =
-                        slot.lock().as_mut()
-                    {
-                        agg.flush_groups(ctx)?;
+                    match slot.lock().as_mut() {
+                        Some((DriverSink::HashAggStreamingPartial(agg), _)) => {
+                            agg.flush_groups(ctx)?;
+                        }
+                        Some((DriverSink::HashAgg(agg), _)) => {
+                            agg.flush_memory()?;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
             };
             let mut children = Vec::with_capacity(inputs.len());
             let started = Instant::now();
-            for input in inputs {
+            for (idx, input) in inputs.iter().enumerate() {
                 if done() {
                     break;
                 }
@@ -3186,7 +3208,21 @@ pub(super) fn run_decomposed_pipeline_in_stage(
                 let routed = filter_lineage::union_filters(input, &schema, &filters);
                 children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
                 if bounded && sink_kind.can_flush_memory() {
-                    flush()?;
+                    let flush_between_branches = match sink_kind.target() {
+                        PipelineSinkKind::HashAggStreamingPartial(..) => true,
+                        PipelineSinkKind::HashAgg(_, Some(_)) => {
+                            inputs.get(idx + 1).is_some_and(|next| {
+                                !union_branch_is_streaming(next)
+                                    || ctx.memory_pool.as_ref().is_some_and(|pool| {
+                                        pool.reserved_bytes() > pool.limit_bytes() / 2
+                                    })
+                            })
+                        }
+                        _ => false,
+                    };
+                    if flush_between_branches {
+                        flush()?;
+                    }
                 }
             }
             source_profile.children = children;
