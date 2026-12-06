@@ -1110,3 +1110,479 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     assert_eq!(table.estimated_equality_rows("variable", &text("A")), None);
     assert_eq!(table.row_count_upper_bound(), Some(6));
 }
+
+#[test]
+fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats() {
+    use std::sync::Arc;
+
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::FileMetaData;
+    use parquet::file::metadata::ParquetMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::statistics::Statistics;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    use crate::TableSource;
+
+    let build_source = |parquet_schema: &str, col_stats: Vec<(i64, Statistics)>| {
+        let ty = parse_message_type(parquet_schema).unwrap();
+        let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+        let mut total_rows = 0i64;
+        let row_groups: Vec<RowGroupMetaData> = col_stats
+            .into_iter()
+            .map(|(rows, stats)| {
+                total_rows += rows;
+                let col = ColumnChunkMetaData::builder(desc.column(0))
+                    .set_num_values(rows)
+                    .set_statistics(stats)
+                    .build()
+                    .unwrap();
+                RowGroupMetaData::builder(desc.clone())
+                    .set_num_rows(rows)
+                    .set_column_metadata(vec![col])
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let col_order =
+            parquet::basic::ColumnOrder::TYPE_DEFINED_ORDER(desc.column(0).sort_order());
+        let file_meta = FileMetaData::new(2, total_rows, None, None, desc, Some(vec![col_order]));
+        let metadata = Arc::new(ParquetMetaData::new(file_meta, row_groups));
+        let cached = super::metadata::build_cached_parquet_file(
+            std::path::PathBuf::from("synthetic.parquet"),
+            "synthetic.parquet".to_string(),
+            None,
+            None,
+            metadata,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let schema = cached.file_schema.clone();
+        let total = cached.total_rows;
+        super::ParquetTableSource {
+            name: "synthetic".to_string(),
+            paths: vec![],
+            keys: vec!["synthetic.parquet".to_string()],
+            column_estimates: vec![super::ColumnEstimates::default(); schema.len()],
+            physical_schema: schema.clone(),
+            schema,
+            visible_schema: None,
+            hive: super::HivePartitionSpec::default(),
+            files: vec![cached],
+            lazy_files: vec![],
+            total_rows: Estimate::Exact {
+                value: total,
+                source: Provenance::ParquetFooter,
+            },
+            total_bytes: 0,
+            object_store: None,
+            object_store_opts: Default::default(),
+            storage_credentials: Default::default(),
+            pre_pruned_files: 0,
+        }
+    };
+
+    // 1. Wrapping integer ranges: 30 row groups, each with distinct_count=3,
+    // cycling across 1..=15 so every integer in [1, 15] appears as a row-group
+    // min or max endpoint, with zero NULLs. Must prove Exact(15), not Capped(3).
+    let mut wrapped = Vec::new();
+    for g in 0..30i32 {
+        let lo = (g % 15) + 1;
+        let hi = ((g + 2) % 15) + 1;
+        let (min, max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        wrapped.push((
+            100,
+            Statistics::int32(Some(min), Some(max), Some(3), Some(0), false),
+        ));
+    }
+    let wrapped_table = build_source("message root { OPTIONAL INT32 k; }", wrapped);
+    assert_eq!(
+        wrapped_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 15,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        wrapped_table.distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 15,
+            source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 2. Counterexample: 100 row groups all containing {1, 50, 100} (min=1, max=100,
+    // distinct_count=3). Point estimate must stay 3 (not inflated to span=100).
+    let repeated: Vec<_> = (0..100)
+        .map(|_| {
+            (
+                100,
+                Statistics::int32(Some(1), Some(100), Some(3), Some(0), false),
+            )
+        })
+        .collect();
+    let repeated_table = build_source("message root { OPTIONAL INT32 k; }", repeated);
+    assert_eq!(
+        repeated_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 3,
+            point_source: Provenance::Distribution,
+            limit: 100,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3. Partial endpoint witnessing: 3 dense row groups witness 6 endpoints
+    // ({1, 3, 4, 6, 7, 9}); the non-dense (1, 15) group with distinct_count=3
+    // does not witness 15 -> lower bound raises point to 6.
+    let partial = [(1, 3), (4, 6), (7, 9), (1, 15), (1, 3)]
+        .into_iter()
+        .map(|(min, max)| {
+            (
+                100,
+                Statistics::int32(Some(min), Some(max), Some(3), Some(0), false),
+            )
+        })
+        .collect();
+    let partial_table = build_source("message root { OPTIONAL INT32 k; }", partial);
+    assert_eq!(
+        partial_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 6,
+            point_source: Provenance::Distribution,
+            limit: 15,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 4. NULL accounting: when all 15 non-null values are witnessed by no-NULL
+    // dense groups and another group carries NULLs, non_null is Exact(15) and
+    // including_null is Exact(16); when null_count is unknown, non_null is
+    // Exact(15) while including_null stays Capped(15, 16).
+    let with_proven_null: Vec<_> = (0..15i32)
+        .map(|g| {
+            let min = g + 1;
+            let max = ((g + 1) % 15) + 1;
+            let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+            let nulls = if g == 14 { Some(2) } else { Some(0) };
+            (
+                100,
+                Statistics::int32(Some(lo), Some(hi), Some(2), nulls, false),
+            )
+        })
+        .collect();
+    let proven_null_table = build_source("message root { OPTIONAL INT32 k; }", with_proven_null);
+    assert_eq!(
+        proven_null_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 15,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        proven_null_table.distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 16,
+            source: Provenance::ParquetFooter,
+        })
+    );
+
+    let with_unknown_null: Vec<_> = (0..15i32)
+        .map(|g| {
+            let min = g + 1;
+            let max = ((g + 1) % 15) + 1;
+            let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+            let nulls = if g == 14 { None } else { Some(0) };
+            (
+                100,
+                Statistics::int32(Some(lo), Some(hi), Some(2), nulls, false),
+            )
+        })
+        .collect();
+    let unknown_null_table = build_source("message root { OPTIONAL INT32 k; }", with_unknown_null);
+    assert_eq!(
+        unknown_null_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 15,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        unknown_null_table.distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 15,
+            point_source: Provenance::Distribution,
+            limit: 16,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 4b. Single nullable row group [1, 3, NULL, 1] where the writer included
+    // NULL in distinct_count=3 (matching span=3). Must NOT report Exact(3):
+    // proven_lower stays 2 (< limit 3), so both estimates stay Capped.
+    let nullable_dense_trap = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![(
+            4,
+            Statistics::int32(Some(1), Some(3), Some(3), Some(1), false),
+        )],
+    );
+    assert_eq!(
+        nullable_dense_trap.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 3,
+            point_source: Provenance::Distribution,
+            limit: 3,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        nullable_dense_trap.distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 4,
+            point_source: Provenance::Distribution,
+            limit: 4,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 4c. Sorted nullable multi-row-group column ([1,2], [2,3], ..., [100,101],
+    // each with distinct_count=2 and null_count=1): per-group NULL subtraction
+    // must only guard Exact promotion, never subtract 1 per row group from the
+    // costing point sum (which would collapse 101 down to 1).
+    let sorted_nullable: Vec<_> = (1..=100i32)
+        .map(|g| {
+            (
+                100,
+                Statistics::int32(Some(g), Some(g + 1), Some(2), Some(1), false),
+            )
+        })
+        .collect();
+    let sorted_nullable_table = build_source("message root { OPTIONAL INT32 k; }", sorted_nullable);
+    assert_eq!(
+        sorted_nullable_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 101,
+            point_source: Provenance::Distribution,
+            limit: 101,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        sorted_nullable_table.distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 102,
+            point_source: Provenance::Distribution,
+            limit: 102,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 5. Inexact integer bounds counterexample: two row groups both containing
+    // only {2, 3} (distinct_count=2) with valid non-exact bounds [1, 3] and
+    // [2, 4]. Because parquet-rs drops explicit exact=false on INT32/INT64,
+    // non-dense groups must NOT witness their endpoints -> stay Capped(2, 4).
+    let inexact_ints = vec![
+        (
+            100,
+            Statistics::int32(Some(1), Some(3), Some(2), Some(0), false),
+        ),
+        (
+            100,
+            Statistics::int32(Some(2), Some(4), Some(2), Some(0), false),
+        ),
+    ];
+    let inexact_ints_table = build_source("message root { OPTIONAL INT32 k; }", inexact_ints);
+    assert_eq!(
+        inexact_ints_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 2,
+            point_source: Provenance::Distribution,
+            limit: 4,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 6. Truncated byte-array bounds (is_min_value_exact = false, is_max_value_exact = false)
+    // must NOT be counted as witnessed distinct values, while exact byte-array
+    // bounds do witness their endpoints.
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::FixedLenByteArray;
+    use parquet::file::statistics::ValueStatistics;
+    let build_byte_array_table = |exact: bool| {
+        let groups: Vec<_> = [
+            ("k1a", "k1z"),
+            ("k2a", "k2z"),
+            ("k3a", "k3z"),
+            ("k1a", "k1z"),
+        ]
+        .into_iter()
+        .map(|(lo, hi)| {
+            (
+                100,
+                Statistics::ByteArray(
+                    ValueStatistics::new(
+                        Some(ByteArray::from(lo)),
+                        Some(ByteArray::from(hi)),
+                        Some(2),
+                        Some(0),
+                        false,
+                    )
+                    .with_min_is_exact(exact)
+                    .with_max_is_exact(exact),
+                ),
+            )
+        })
+        .collect();
+        build_source("message root { OPTIONAL BINARY s (UTF8); }", groups)
+    };
+    let truncated_table = build_byte_array_table(false);
+    assert_eq!(
+        truncated_table.column_stats("s").and_then(|c| c.min_value),
+        Some(goose_ir::ScalarValue::Utf8("k1a".to_string()))
+    );
+    assert_eq!(
+        truncated_table.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 2,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    let exact_str_table = build_byte_array_table(true);
+    assert_eq!(
+        exact_str_table.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 6,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 7. FIXED_LEN_BYTE_ARRAY Decimal preserves Thrift exactness flags:
+    // non-exact [1, 3] and [2, 4] stay Capped(2, 4), while exact flags prove Exact(4).
+    let flba_dec = |n: i32| FixedLenByteArray::from(n.to_be_bytes().to_vec());
+    let build_flba_decimal = |exact: bool| {
+        let groups = vec![
+            (
+                100,
+                Statistics::FixedLenByteArray(
+                    ValueStatistics::new(
+                        Some(flba_dec(1)),
+                        Some(flba_dec(3)),
+                        Some(2),
+                        Some(0),
+                        false,
+                    )
+                    .with_min_is_exact(exact)
+                    .with_max_is_exact(exact),
+                ),
+            ),
+            (
+                100,
+                Statistics::FixedLenByteArray(
+                    ValueStatistics::new(
+                        Some(flba_dec(2)),
+                        Some(flba_dec(4)),
+                        Some(2),
+                        Some(0),
+                        false,
+                    )
+                    .with_min_is_exact(exact)
+                    .with_max_is_exact(exact),
+                ),
+            ),
+        ];
+        build_source(
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (4) d (DECIMAL(5, 0)); }",
+            groups,
+        )
+    };
+    assert_eq!(
+        build_flba_decimal(false).equi_join_distinct_estimate("d"),
+        Some(Estimate::Capped {
+            point: 2,
+            point_source: Provenance::Distribution,
+            limit: 4,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        build_flba_decimal(true).equi_join_distinct_estimate("d"),
+        Some(Estimate::Exact {
+            value: 4,
+            source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 8. Lossy physical-to-logical temporal encodings (TIMESTAMP(NANOS) and
+    // TIME(NANOS) truncate nanoseconds to microseconds): physical distinct_count
+    // can exceed logical distinct count (e.g., physical {0, 1, 1000} -> logical
+    // {0, 1}). Keep physical distinct_count as an upper bound, never a logical
+    // lower bound or Exact.
+    let ts_nanos_table = build_source(
+        "message root { OPTIONAL INT64 ts (TIMESTAMP(NANOS, false)); }",
+        vec![(
+            3,
+            Statistics::int64(Some(0), Some(1_000), Some(3), Some(0), false),
+        )],
+    );
+    assert_eq!(
+        ts_nanos_table.equi_join_distinct_estimate("ts"),
+        Some(Estimate::Upper {
+            limit: 3,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    let time_nanos_wide = build_source(
+        "message root { OPTIONAL INT64 tm (TIME(NANOS, false)); }",
+        vec![(
+            3,
+            Statistics::int64(Some(0), Some(10_000), Some(3), Some(0), false),
+        )],
+    );
+    assert_eq!(
+        time_nanos_wide.equi_join_distinct_estimate("tm"),
+        Some(Estimate::Upper {
+            limit: 3,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    let time_nanos_tight = build_source(
+        "message root { OPTIONAL INT64 tm (TIME(NANOS, false)); }",
+        vec![(
+            3,
+            Statistics::int64(Some(0), Some(1_000), Some(3), Some(0), false),
+        )],
+    );
+    assert_eq!(
+        time_nanos_tight.equi_join_distinct_estimate("tm"),
+        Some(Estimate::Upper {
+            limit: 2,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    // When decoded logical min == max (physical {0, 1} nanos -> logical {0} micros),
+    // the logical constant proves Exact(1).
+    let ts_nanos_const = build_source(
+        "message root { OPTIONAL INT64 ts (TIMESTAMP(NANOS, false)); }",
+        vec![(
+            2,
+            Statistics::int64(Some(0), Some(1), Some(2), Some(0), false),
+        )],
+    );
+    assert_eq!(
+        ts_nanos_const.equi_join_distinct_estimate("ts"),
+        Some(Estimate::Exact {
+            value: 1,
+            source: Provenance::ParquetFooter,
+        })
+    );
+}
