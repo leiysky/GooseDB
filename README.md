@@ -16,6 +16,8 @@ After [building the CLI](#build-from-source), run `goose` to see the available c
 
 For scripts, pass SQL as an argument or on standard input. Queries lasting over two seconds show the scan percentage and eight seconds of query CPU usage on an interactive color terminal. `--timing` writes elapsed time to stderr, so a pipe can consume the rows on stdout. `goose config show` lists the active client settings and their sources.
 
+Run `goose serve` and open the printed Console address to write SQL in your browser. Press Ctrl+Enter (⌘+Enter on macOS) to run a statement. Scroll through the results or use **Export CSV** to download all rows.
+
 ```sh
 printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing
 goose config show

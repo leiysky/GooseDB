@@ -252,7 +252,14 @@ export interface SinkCommitSummary {
   snapshot_id?: number | null;
 }
 
+export interface SqlLocation {
+  primary: { start: number; end: number };
+  related?: { start: number; end: number } | null;
+  types?: [string, string] | null;
+}
+
 export interface JobRecord {
+  sql_location?: SqlLocation | null;
   job_id: number;
   owner_subject?: string;
   tenant_id?: string;

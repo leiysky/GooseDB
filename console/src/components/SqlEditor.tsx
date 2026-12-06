@@ -1,10 +1,12 @@
-import { autocompletion } from "@codemirror/autocomplete";
+import { autocompletion, closeCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { PostgreSQL, sql } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
 import {
   EditorView,
+  Decoration,
+  WidgetType,
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
@@ -15,6 +17,39 @@ import { tags } from "@lezer/highlight";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import type { CatalogView } from "../types";
 
+import type { EditorIssue } from "../lib/editorIssue";
+
+class IssueWidget extends WidgetType {
+  constructor(
+    readonly summary: string,
+    readonly message: string,
+  ) {
+    super();
+  }
+  eq(other: IssueWidget) {
+    return this.summary === other.summary && this.message === other.message;
+  }
+  toDOM() {
+    const details = document.createElement("details");
+    details.className = "query-error";
+    const summary = document.createElement("summary");
+    const msg = document.createElement("span");
+    msg.className = "query-error-msg";
+    msg.textContent = this.summary;
+    const toggle = document.createElement("span");
+    toggle.className = "query-error-toggle";
+    toggle.textContent = "Details";
+    summary.append(msg, toggle);
+    const full = document.createElement("pre");
+    full.textContent = this.message;
+    details.append(summary, full);
+    return details;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
 export interface SqlEditorHandle {
   insertAtCursor: (text: string) => void;
   getSelection: () => { from: number; to: number };
@@ -22,6 +57,7 @@ export interface SqlEditorHandle {
 }
 
 interface SqlEditorProps {
+  issue: EditorIssue | null;
   value: string;
   onChange: (next: string) => void;
   onRun: (forceAll?: boolean) => void;
@@ -56,12 +92,106 @@ function buildSqlSchema(catalog: CatalogView | null): Record<string, string[]> {
   return schema;
 }
 
+function buildSqlExtensions(catalog: CatalogView | null) {
+  const catalogSource = PostgreSQL.language.data.of({
+    autocomplete: (context: CompletionContext) => {
+      if (!catalog || catalog.tables.length === 0) return null;
+      const word = context.matchBefore(/[\w$]+/);
+      if (!word && !context.explicit) return null;
+
+      const docText = context.state.doc.toString();
+      const beforeCursor = docText.slice(0, word?.from ?? context.pos);
+      const afterTableKw = /\b(?:from|join)\s+$/i.test(beforeCursor);
+
+      if (afterTableKw) {
+        const seenTables = new Set<string>();
+        const tableOptions: Completion[] = [];
+        for (const t of catalog.tables) {
+          const shortName = t.name.split(".").pop() ?? t.name;
+          const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
+          const label = t.namespace && t.namespace !== "main" && t.namespace !== "default" ? fq : shortName;
+          const key = label.toLowerCase();
+          if (seenTables.has(key)) continue;
+          seenTables.add(key);
+          const isSample = t.kind === "sample" || label.startsWith("sample.");
+          tableOptions.push({
+            label,
+            detail: t.kind.toLowerCase(),
+            type: "class",
+            boost: isSample ? 70 : 95,
+          });
+        }
+        return tableOptions.length
+          ? { from: word?.from ?? context.pos, options: tableOptions, validFor: /^[\w$]*$/ }
+          : null;
+      }
+
+      const referenced = new Set(
+        Array.from(docText.matchAll(/\b(?:from|join)\s+"?([\w.]+)"?/gi), (m) => m[1].toLowerCase()),
+      );
+      const matchedTables = catalog.tables.filter((t) => {
+        const nameLower = t.name.toLowerCase();
+        const shortLower = (t.name.split(".").pop() ?? t.name).toLowerCase();
+        const fqLower = (t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name).toLowerCase();
+        return referenced.has(nameLower) || referenced.has(shortLower) || referenced.has(fqLower);
+      });
+
+      const options: Completion[] = [];
+      const seen = new Set<string>();
+
+      if (matchedTables.length > 0) {
+        for (const t of matchedTables) {
+          for (const f of t.schema_fields) {
+            const key = f.name.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            options.push({
+              label: f.name,
+              detail: f.data_type.toLowerCase(),
+              type: "property",
+              boost: 95,
+            });
+          }
+        }
+      } else {
+        for (const t of catalog.tables) {
+          const shortTable = t.name.split(".").pop() ?? t.name;
+          const isSample = t.kind === "sample" || t.namespace?.startsWith("sample");
+          for (const f of t.schema_fields) {
+            const key = `${f.name.toLowerCase()}|${shortTable.toLowerCase()}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            options.push({
+              label: f.name,
+              detail: `${shortTable} · ${f.data_type.toLowerCase()}`,
+              type: "property",
+              boost: isSample ? 20 : 65,
+            });
+          }
+        }
+      }
+
+      return options.length ? { from: word?.from ?? context.pos, options, validFor: /^[\w$]*$/ } : null;
+    },
+  });
+
+  return [
+    catalogSource,
+    sql({
+      dialect: PostgreSQL,
+      upperCaseKeywords: true,
+      schema: buildSqlSchema(catalog),
+    }),
+  ];
+}
+
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
-  { value, onChange, onRun, onSelectionChange, catalog },
+  { value, onChange, onRun, onSelectionChange, catalog, issue },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const annotations = useRef(new Compartment());
   const sqlCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRun);
@@ -103,6 +233,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       {
         key: "Mod-Enter",
         run: () => {
+          if (viewRef.current) closeCompletion(viewRef.current);
           onRunRef.current(false);
           return true;
         },
@@ -110,6 +241,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       {
         key: "Mod-Shift-Enter",
         run: () => {
+          if (viewRef.current) closeCompletion(viewRef.current);
           onRunRef.current(true);
           return true;
         },
@@ -119,6 +251,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     const state = EditorState.create({
       doc: value,
       extensions: [
+        annotations.current.of([]),
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightActiveLine(),
@@ -126,13 +259,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
         bracketMatching(),
         autocompletion({ activateOnTyping: true }),
         syntaxHighlighting(gooseHighlightStyle),
-        sqlCompartmentRef.current.of(
-          sql({
-            dialect: PostgreSQL,
-            upperCaseKeywords: true,
-            schema: buildSqlSchema(catalog),
-          }),
-        ),
+        sqlCompartmentRef.current.of(buildSqlExtensions(catalog)),
         runBinding,
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         placeholder("Write SQL... (Cmd/Ctrl+Enter runs selection or statement; Shift+Cmd/Ctrl+Enter runs all)"),
@@ -156,6 +283,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
 
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
+    view.focus();
     onSelectionChangeRef.current?.({ from: 0, to: 0 });
     return () => {
       view.destroy();
@@ -176,18 +304,36 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     }
   }, [value]);
 
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const marks = [];
+    if (issue && issue.from !== null && issue.to !== null && view.state.doc.toString() === issue.document) {
+      if (issue.from < issue.to) {
+        marks.push(Decoration.mark({ class: "sql-error-span" }).range(issue.from, issue.to));
+      }
+      if (issue.relatedFrom !== null && issue.relatedTo !== null && issue.relatedFrom < issue.relatedTo) {
+        marks.push(Decoration.mark({ class: "sql-error-related" }).range(issue.relatedFrom, issue.relatedTo));
+      }
+      const end = view.state.doc.lineAt(issue.from).to;
+      marks.push(
+        Decoration.widget({ widget: new IssueWidget(issue.summary, issue.message), block: true, side: 1 }).range(end),
+      );
+    }
+    view.dispatch({
+      effects: annotations.current.reconfigure(EditorView.decorations.of(Decoration.set(marks, true))),
+    });
+    if (issue?.from != null && marks.length) {
+      view.dispatch({ effects: EditorView.scrollIntoView(issue.from) });
+    }
+  }, [issue]);
+
   // Refresh autocomplete schema whenever catalog updates.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: sqlCompartmentRef.current.reconfigure(
-        sql({
-          dialect: PostgreSQL,
-          upperCaseKeywords: true,
-          schema: buildSqlSchema(catalog),
-        }),
-      ),
+      effects: sqlCompartmentRef.current.reconfigure(buildSqlExtensions(catalog)),
     });
   }, [catalog]);
 

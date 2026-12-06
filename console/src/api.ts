@@ -8,6 +8,7 @@ import type {
   QueryRecord,
   ResultChunkResponse,
   StageExecutionMode,
+  SqlLocation,
   TableMaintenanceReport,
   WorkerEntry,
   WorkerSlotsResponse,
@@ -18,10 +19,12 @@ const BEARER_KEY = "goose_console_bearer";
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(status: number, message: string, code?: string) {
+  readonly location?: SqlLocation;
+  constructor(status: number, message: string, code?: string, location?: SqlLocation) {
     super(message);
     this.status = status;
     this.code = code;
+    this.location = location;
   }
 }
 
@@ -89,7 +92,7 @@ async function requestJson<T>(
       text ||
       `HTTP ${res.status}`;
     const code = parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined;
-    throw new ApiError(res.status, msg, code);
+    throw new ApiError(res.status, msg, code, parsed?.sql_location as SqlLocation | undefined);
   }
   return parsed as T;
 }
@@ -150,6 +153,17 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(dsl),
+      signal,
+    });
+  },
+  jobResultRows(
+    jobId: number,
+    offset: number,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<ResultChunkResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}/results?offset=${offset}&limit=${limit}`, {
+      headers: { Accept: "application/json" },
       signal,
     });
   },

@@ -9,6 +9,7 @@ import {
   PanelLeftOpen,
   Search,
   Server,
+  Settings,
   Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -85,7 +86,7 @@ function readInitialPage(): PageId {
   } catch {
     // Ignore.
   }
-  return "overview";
+  return "sql";
 }
 
 function readInitialRange(): TimeRangeKey {
@@ -118,7 +119,7 @@ export function App() {
   const [page, setPage] = useState<PageId>(readInitialPage);
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(readInitialRange);
   const [palette, setPalette] = useState<Palette>(readInitialPalette);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Explicit refresh controls (0 = Off, otherwise interval in ms)
@@ -478,15 +479,12 @@ export function App() {
           style={{ borderBottom: "1px solid var(--border-soft)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="nb-mark">B</div>
+            <div className="nb-mark" title="GooseDB">G</div>
             {!sidebarCollapsed && (
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="text-[14.5px] font-black tracking-tight">goose</span>
                   <span className="pill !py-0 !text-[9.5px]">{cluster?.mode ?? "serve"}</span>
-                </div>
-                <div className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
-                  White-Box Console
                 </div>
               </div>
             )}
@@ -505,7 +503,7 @@ export function App() {
         {/* Quick Jump Button */}
         <div className="px-2.5 pt-3 pb-1">
           <button
-            className="flex h-[32px] w-full items-center gap-2 rounded px-2.5 text-[12px]"
+            className={`flex h-[32px] w-full items-center gap-2 rounded px-2.5 text-[12px] ${sidebarCollapsed ? "rail-tip" : ""}`}
             style={{
               background: "var(--surface)",
               border: "1px solid var(--border-soft)",
@@ -514,6 +512,8 @@ export function App() {
             }}
             onClick={() => setCmdkOpen(true)}
             title="Quick Jump (Cmd/Ctrl+K)"
+            aria-label="Quick Jump"
+            data-tip="Quick Jump"
           >
             <Search size={13} />
             {!sidebarCollapsed && (
@@ -526,7 +526,7 @@ export function App() {
         </div>
 
         {/* Nav Groups */}
-        <nav className="flex flex-1 flex-col gap-4 overflow-y-auto px-2.5 py-3">
+        <nav className={`flex flex-1 flex-col gap-4 px-2.5 py-3 ${sidebarCollapsed ? "overflow-visible" : "overflow-y-auto"}`}>
           {(["Workspace", "Infrastructure"] as const).map((grp) => (
             <div key={grp} className="flex flex-col gap-1">
               {!sidebarCollapsed && (
@@ -545,9 +545,11 @@ export function App() {
                   return (
                     <button
                       key={it.id}
-                      className={`nav-btn ${active ? "active" : ""}`}
+                      className={`nav-btn ${active ? "active" : ""} ${sidebarCollapsed ? "rail-tip" : ""}`}
                       style={sidebarCollapsed ? { justifyContent: "center", padding: 0 } : undefined}
                       title={it.label}
+                      aria-label={it.label}
+                      data-tip={it.label}
                       onClick={() => {
                         setPage(it.id);
                         setMobileNavOpen(false);
@@ -595,8 +597,10 @@ export function App() {
           </div>
           {sidebarCollapsed && (
             <button
-              className="icon-btn"
-              title="Expand sidebar"
+              className="icon-btn rail-tip"
+              title="Expand navigation"
+              aria-label="Expand navigation"
+              data-tip="Expand navigation"
               onClick={() => setSidebarCollapsed(false)}
             >
               <PanelLeftOpen size={14} />
@@ -623,12 +627,6 @@ export function App() {
             <h1 className="m-0 text-[15px] font-extrabold tracking-tight">
               {PAGE_TITLES[page].title}
             </h1>
-            <span
-              className="mono hidden rounded px-2 py-0.5 text-[11px] xl:inline-block"
-              style={{ background: "var(--surface-subtle)", color: "var(--ink-3)" }}
-            >
-              {PAGE_TITLES[page].crumb}
-            </span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -639,18 +637,28 @@ export function App() {
               </button>
             )}
 
-            <div className="nb-seg" role="group" aria-label="Color palette">
-              {(["paper", "slate", "dark"] as const).map((p) => (
-                <button
-                  key={p}
-                  data-set-palette={p}
-                  className={palette === p ? "active" : ""}
-                  onClick={() => setPalette(p)}
-                >
-                  {p.charAt(0).toUpperCase() + p.slice(1)}
-                </button>
-              ))}
-            </div>
+            <details className="workbench-menu">
+              <summary className="icon-btn" aria-label="Settings" title="Settings">
+                <Settings size={15} />
+              </summary>
+              <div className="menu-body settings-menu">
+                <div className="px-1.5 pt-0.5 pb-1 text-[11px] font-medium" style={{ color: "var(--ink-3)" }}>
+                  Appearance
+                </div>
+                <div className="nb-seg w-full" role="group" aria-label="Color palette">
+                  {(["paper", "slate", "dark"] as const).map((p) => (
+                    <button
+                      key={p}
+                      data-set-palette={p}
+                      className={`flex-1 justify-center ${palette === p ? "active" : ""}`}
+                      onClick={() => setPalette(p)}
+                    >
+                      {p.charAt(0).toUpperCase() + p.slice(1)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </details>
           </div>
         </header>
 

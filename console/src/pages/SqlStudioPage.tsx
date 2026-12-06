@@ -1,11 +1,7 @@
 import {
-  ArrowDown,
-  ArrowUp,
-  BarChart2,
   Bookmark,
   ChevronDown,
   ChevronRight,
-  Copy,
   Download,
   Files,
   FolderOpen,
@@ -22,25 +18,23 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
+import { ResultGrid } from "../components/ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
+import { makeEditorIssue, type EditorIssue } from "../lib/editorIssue";
 import {
   fmtBytes,
   fmtMs,
   fmtNum,
-  formatCell,
   isTerminalJobState,
   quoteIdent,
   SQL_SNIPPETS,
   statePillTone,
 } from "../lib/format";
 import {
-  computeColumnStats,
   extractNamedParams,
   extractTargetStatement,
   parseByteSizeInput,
   parseParamValue,
-  rowsToMarkdown,
-  rowsToTsv,
   type ParamEntry,
   type ParamKind,
 } from "../lib/sql";
@@ -49,8 +43,8 @@ import type {
   FieldDto,
   JobRecord,
   QueryRecord,
-  ResultChunkResponse,
   SandboxPosture,
+  SqlLocation,
   StageExecutionMode,
 } from "../types";
 
@@ -73,24 +67,13 @@ interface TabLimits {
   maxScanBytes: string;
 }
 
-interface SelectedCellInfo {
-  rowIdx: number;
-  colIdx: number;
-  colName: string;
-  colType: string;
-  raw: unknown;
-}
-
 interface TabExecutionState {
   dockTab: "results" | "profile" | "rbo" | "plans";
   activeJob: JobRecord | null;
-  chunkData: ResultChunkResponse | null;
-  chunkIndex: number;
   runError: string | null;
-  sortCol: { idx: number; dir: "asc" | "desc" } | null;
-  rowFilter: string;
-  showColStats: boolean;
-  selectedCell: SelectedCellInfo | null;
+  issue: EditorIssue | null;
+  executedSql: string | null;
+  ranAtMs: number | null;
   stageMode: StageExecutionMode;
   params: Record<string, ParamEntry>;
   limits: TabLimits;
@@ -102,13 +85,10 @@ function defaultTabState(): TabExecutionState {
   return {
     dockTab: "results",
     activeJob: null,
-    chunkData: null,
-    chunkIndex: 0,
     runError: null,
-    sortCol: null,
-    rowFilter: "",
-    showColStats: false,
-    selectedCell: null,
+    issue: null,
+    executedSql: null,
+    ranAtMs: null,
     stageMode: "auto",
     params: {},
     limits: { ...DEFAULT_LIMITS },
@@ -204,7 +184,7 @@ export function SqlStudioPage({
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
 
-  const [explorerOpen, setExplorerOpen] = useState(true);
+  const [explorerOpen, setExplorerOpen] = useState(false);
   const [explorerTab, setExplorerTab] = useState<"catalog" | "saved" | "history" | "snippets">("catalog");
   const [explorerFilter, setExplorerFilter] = useState("");
   const [historyFilter, setHistoryFilter] = useState<"ALL" | "OK" | "ERR">("ALL");
@@ -213,11 +193,12 @@ export function SqlStudioPage({
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const [tabStripWidth, setTabStripWidth] = useState(800);
 
   const [savedQueries, setSavedQueries] = useState<SavedQueryItem[]>(readSavedQueries);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [maxRows, setMaxRows] = useState(1000);
   const [wsStatus, setWsStatus] = useState<{ text: string; tone: "ok" | "err" | "" }>({
     text: "Ephemeral tab workspace",
     tone: "",
@@ -248,6 +229,44 @@ export function SqlStudioPage({
 
   const runAbortRef = useRef<AbortController | null>(null);
   const activeRunEpochRef = useRef(0);
+
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const measure = () => setTabStripWidth(el.clientWidth || 800);
+    measure();
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const closeWorkbenchMenus = useCallback(() => {
+    for (const menu of document.querySelectorAll<HTMLDetailsElement>(".workbench-menu[open]")) {
+      menu.open = false;
+    }
+    setTemplatesOpen(false);
+    setLimitsOpen(false);
+  }, []);
+
+  useEffect(() => {
+    function dismiss(event: MouseEvent | KeyboardEvent) {
+      for (const menu of document.querySelectorAll<HTMLDetailsElement>(".workbench-menu[open]")) {
+        if (
+          event instanceof KeyboardEvent
+            ? event.key === "Escape"
+            : event.target instanceof Node && !menu.contains(event.target)
+        ) {
+          menu.open = false;
+        }
+      }
+    }
+    document.addEventListener("click", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      document.removeEventListener("click", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
+  }, []);
 
   // Persist saved queries to localStorage
   useEffect(() => {
@@ -289,10 +308,9 @@ export function SqlStudioPage({
       ...prev,
       activeJob: importedJob,
       runError: importedJob.error ?? null,
-      chunkData: null,
-      chunkIndex: 0,
-      sortCol: null,
-      selectedCell: null,
+      issue: null,
+      executedSql: importedJob.sql ?? null,
+      ranAtMs: importedJob.finished_at_ms ?? importedJob.started_at_ms ?? Date.now(),
       dockTab: importedDockTab ?? prev.dockTab,
     }));
     onClearImportedJob();
@@ -430,46 +448,12 @@ export function SqlStudioPage({
     );
   }, [savedQueries, explorerFilter]);
 
-  const loadChunk = useCallback(
-    async (
-      tabId: string,
-      job: JobRecord,
-      targetChunk: number,
-      limitRows: number,
-      signal?: AbortSignal,
-    ) => {
-      if (job.explain_text || job.state.toUpperCase() !== "SUCCEEDED") {
-        updateTabState(tabId, (p) => ({ ...p, chunkData: null }));
-        return;
-      }
-      if ((job.result?.chunk_count ?? 0) === 0 && job.total_rows === 0) {
-        updateTabState(tabId, (p) => ({
-          ...p,
-          chunkIndex: 0,
-          chunkData: { chunk_index: 0, chunk_count: 0, row_count: 0, rows: [] },
-        }));
-        return;
-      }
-      const res = await api.jobResultChunk(job.job_id, targetChunk, limitRows, signal);
-      if (!signal?.aborted) {
-        updateTabState(tabId, (p) => ({
-          ...p,
-          chunkIndex: targetChunk,
-          chunkData: res,
-          sortCol: null,
-          selectedCell: null,
-        }));
-      }
-    },
-    [updateTabState],
-  );
-
   const executeQuery = useCallback(
     async (mode: "run" | "explain" | "async", sqlOverride?: string, forceAll = false) => {
       const targetTabId = activeTabId;
       const sel = editorRef.current?.getSelection() ?? selection;
       const extracted = sqlOverride
-        ? { sql: sqlOverride.trim(), mode: "all" as const }
+        ? { from: -1, sql: sqlOverride.trim(), mode: "all" as const }
         : extractTargetStatement(sql, sel.from, sel.to, forceAll);
       let querySql = extracted.sql.trim();
       if (!querySql) {
@@ -479,6 +463,23 @@ export function SqlStudioPage({
       if (mode === "explain" && !/^explain\b/i.test(querySql)) {
         querySql = `EXPLAIN VERBOSE ${querySql}`;
       }
+
+      const docSnapshot = sql;
+      const issueFor = (message: string, location?: SqlLocation | null) => {
+        const from = sqlOverride
+          ? querySql === docSnapshot.trim()
+            ? docSnapshot.indexOf(querySql)
+            : -1
+          : extracted.from;
+        return makeEditorIssue(
+          docSnapshot,
+          querySql,
+          from,
+          mode === "explain" && !/^explain\b/i.test(extracted.sql) ? 16 : 0,
+          message,
+          location,
+        );
+      };
 
       // Build typed $params map if parameters are present
       const paramNames = extractNamedParams(querySql);
@@ -536,11 +537,10 @@ export function SqlStudioPage({
       setRunStartMs(Date.now());
       updateTabState(targetTabId, (p) => ({
         ...p,
+        activeJob: null,
+        dockTab: "results",
         runError: null,
-        chunkData: null,
-        chunkIndex: 0,
-        sortCol: null,
-        selectedCell: null,
+        issue: null,
       }));
 
       try {
@@ -578,25 +578,35 @@ export function SqlStudioPage({
         }
 
         if (job.state.toUpperCase() === "FAILED") {
-          updateTabState(targetTabId, (p) => ({ ...p, runError: job.error || "Query failed." }));
-          onToast(`Job #${job.job_id} failed`, "err");
+          const errMsg = job.error || "Query failed.";
+          updateTabState(targetTabId, (p) => ({
+            ...p,
+            runError: errMsg,
+            issue: issueFor(errMsg, job.sql_location),
+            executedSql: docSnapshot,
+            ranAtMs: Date.now(),
+          }));
         } else if (job.state.toUpperCase() === "CANCELLED") {
           onToast(`Job #${job.job_id} cancelled`, "warn");
         } else {
-          await loadChunk(targetTabId, job, 0, maxRows, ctrl.signal);
-          if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
           updateTabState(targetTabId, (p) => ({
             ...p,
+            executedSql: docSnapshot,
+            ranAtMs: Date.now(),
             dockTab: mode === "explain" && !job.explain_text ? "plans" : "results",
           }));
-          onToast(`Completed in ${fmtMs(job.wall_ms)} · ${fmtNum(job.total_rows)} rows`);
         }
         onJobFinished();
       } catch (err) {
         if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
         const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
-        updateTabState(targetTabId, (p) => ({ ...p, runError: msg }));
-        onToast(msg, "err");
+        updateTabState(targetTabId, (p) => ({
+          ...p,
+          runError: msg,
+          issue: issueFor(msg, err instanceof ApiError ? err.location : null),
+          executedSql: docSnapshot,
+          ranAtMs: Date.now(),
+        }));
       } finally {
         if (runId === activeRunEpochRef.current) {
           setRunningTabId(null);
@@ -609,11 +619,9 @@ export function SqlStudioPage({
       sql,
       selection,
       workspace,
-      maxRows,
       currentTabState.params,
       currentTabState.limits,
       currentTabState.stageMode,
-      loadChunk,
       onJobFinished,
       onNavigateJobs,
       onToast,
@@ -622,14 +630,8 @@ export function SqlStudioPage({
   );
 
   const activeJob = currentTabState.activeJob;
-  const chunkData = currentTabState.chunkData;
-  const chunkIndex = currentTabState.chunkIndex;
   const runError = currentTabState.runError;
   const dockTab = currentTabState.dockTab;
-  const sortCol = currentTabState.sortCol;
-  const rowFilter = currentTabState.rowFilter;
-  const showColStats = currentTabState.showColStats;
-  const selectedCell = currentTabState.selectedCell;
 
   async function handleCancel() {
     if (!activeJob) return;
@@ -743,65 +745,29 @@ export function SqlStudioPage({
 
   function applySnippet(snippet: (typeof SQL_SNIPPETS)[number]) {
     onSqlChange(snippet.sql);
-    setTemplatesOpen(false);
+    closeWorkbenchMenus();
     if (snippet.isTemplate && sandbox?.local_path_confinement) {
       onToast("Local path confinement is active — adjust URI or configure a workspace mount.", "warn");
     }
   }
 
-  const filteredAndSortedRows = useMemo(() => {
-    if (!chunkData) return [];
-    const q = rowFilter.trim().toLowerCase();
-    const indexed = chunkData.rows.map((row, origIdx) => ({ row, origIdx }));
-    const filtered = q
-      ? indexed.filter(({ row }) =>
-          row.some((cell) => {
-            if (cell === null || cell === undefined) return "null".includes(q);
-            const txt = typeof cell === "object" ? JSON.stringify(cell) : String(cell);
-            return txt.toLowerCase().includes(q);
-          }),
-        )
-      : indexed;
-
-    if (!sortCol) return filtered;
-    const { idx, dir } = sortCol;
-    const factor = dir === "asc" ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      const va = a.row[idx];
-      const vb = b.row[idx];
-      if (va == null && vb == null) return 0;
-      if (va == null) return 1;
-      if (vb == null) return -1;
-      if (typeof va === "number" && typeof vb === "number") return (va - vb) * factor;
-      return String(va).localeCompare(String(vb), undefined, { numeric: true }) * factor;
-    });
-  }, [chunkData, rowFilter, sortCol]);
-
-  const colStats = useMemo(() => {
-    if (!showColStats || !chunkData || !activeJob) return null;
-    return computeColumnStats(
-      filteredAndSortedRows.map((x) => x.row),
-      activeJob.schema,
-    );
-  }, [showColStats, chunkData, activeJob, filteredAndSortedRows]);
-
-  function toggleSort(colIdx: number) {
-    updateTabState(activeTabId, (p) => {
-      const prev = p.sortCol;
-      const next =
-        !prev || prev.idx !== colIdx
-          ? ({ idx: colIdx, dir: "asc" } as const)
-          : prev.dir === "asc"
-            ? ({ idx: colIdx, dir: "desc" } as const)
-            : null;
-      return { ...p, sortCol: next };
-    });
-  }
-
-  const chunkCount = chunkData?.chunk_count ?? activeJob?.result?.chunk_count ?? 0;
-  const isTruncated =
-    Boolean(activeJob && chunkData) &&
-    (activeJob?.total_rows ?? 0) > (chunkData?.rows.length ?? 0);
+  const modKey = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
+  const maxVisibleTabs = Math.max(1, Math.floor((tabStripWidth - 110) / 116));
+  const { visibleTabs, overflowTabs } = useMemo(() => {
+    if (tabs.length <= maxVisibleTabs) {
+      return { visibleTabs: tabs, overflowTabs: [] as SqlWorksheetTab[] };
+    }
+    const visible = tabs.slice(0, maxVisibleTabs);
+    const activeIdx = tabs.findIndex((t) => t.id === activeTabId);
+    if (activeIdx >= maxVisibleTabs) {
+      visible[maxVisibleTabs - 1] = tabs[activeIdx];
+    }
+    const visibleIds = new Set(visible.map((t) => t.id));
+    return {
+      visibleTabs: visible,
+      overflowTabs: tabs.filter((t) => !visibleIds.has(t.id)),
+    };
+  }, [tabs, activeTabId, maxVisibleTabs]);
 
   const runLabel =
     targetStmt.mode === "selection"
@@ -811,6 +777,21 @@ export function SqlStudioPage({
         : "Run Query";
 
   const prog = activeJob?.progress;
+  const showInsight =
+    (prog?.active_workers ?? 0) > 1 ||
+    (activeJob?.state === "SUCCEEDED" &&
+      (activeJob.needed_workers ?? 0) > 1 &&
+      activeJob.routing_mode?.toLowerCase().includes("distributed")) ||
+    (activeJob?.profile?.shuffle?.edges?.length ?? 0) > 0
+      ? "Multiple workers"
+      : (prog?.spilled_bytes ?? 0) > 0 || Boolean(activeJob?.result?.spilled)
+        ? "Spilled to disk"
+        : (activeJob?.wall_ms ?? 0) >= 2000
+          ? "Slow query"
+          : "";
+  const resultStale = Boolean(
+    currentTabState.executedSql !== null && sql.trim() !== currentTabState.executedSql.trim(),
+  );
   const splitPct =
     prog && prog.splits_total > 0
       ? Math.min(100, Math.round((prog.splits_done / prog.splits_total) * 100))
@@ -1185,7 +1166,7 @@ export function SqlStudioPage({
             className="flex h-[42px] shrink-0 items-center justify-between gap-2 rounded-t-[5px] px-3"
             style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-soft)" }}
           >
-            <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+            <div ref={tabStripRef} className="flex min-w-0 flex-1 items-center gap-1.5">
               <button
                 className="icon-btn shrink-0"
                 title="Toggle schema explorer"
@@ -1194,27 +1175,26 @@ export function SqlStudioPage({
                 <PanelLeft size={15} />
               </button>
 
-              {/* Worksheet Tabs (double-click to rename, duplicate button) */}
-              <div className="flex items-center gap-1">
-                {tabs.map((t) => {
+              {/* Worksheet Tabs (double-click to rename, duplicate button, overflow menu when narrow) */}
+              <div className="flex min-w-0 items-center gap-1">
+                {visibleTabs.map((t) => {
                   const active = t.id === activeTabId;
                   const isEditing = editingTabId === t.id;
                   return (
                     <div
                       key={t.id}
-                      className="flex h-[28px] items-center gap-1 rounded px-2 text-[12px]"
+                      className="flex h-[28px] shrink-0 items-center gap-1 rounded px-2 text-[12px]"
                       style={{
                         background: active ? "var(--surface)" : "transparent",
                         border: active ? "1px solid var(--border)" : "1px solid transparent",
-                        boxShadow: active ? "var(--shadow-xs)" : "none",
                         color: active ? "var(--ink)" : "var(--ink-3)",
-                        fontWeight: active ? 700 : 500,
+                        fontWeight: active ? 650 : 500,
                       }}
                     >
                       {isEditing ? (
                         <input
                           autoFocus
-                          className="mono w-[96px] bg-transparent text-[12px] font-bold outline-none"
+                          className="w-[96px] bg-transparent text-[12px] font-semibold outline-none"
                           value={editingTitle}
                           onChange={(e) => setEditingTitle(e.target.value)}
                           onBlur={() => {
@@ -1232,7 +1212,7 @@ export function SqlStudioPage({
                         />
                       ) : (
                         <button
-                          className="whitespace-nowrap"
+                          className="max-w-[140px] truncate whitespace-nowrap"
                           title="Click to select; double-click to rename"
                           onClick={() => onSelectTab(t.id)}
                           onDoubleClick={() => {
@@ -1264,197 +1244,252 @@ export function SqlStudioPage({
                     </div>
                   );
                 })}
-                <button className="icon-btn !h-7 !w-7" title="New query tab" onClick={onAddTab}>
+                {overflowTabs.length > 0 && (
+                  <details className="workbench-menu shrink-0">
+                    <summary className="text-[11.5px] font-medium" aria-label="More query tabs">
+                      +{overflowTabs.length} ▾
+                    </summary>
+                    <div
+                      className="menu-body menu-body-left"
+                      onClick={(e) => {
+                        const d = e.currentTarget.closest("details");
+                        if (d) d.open = false;
+                      }}
+                    >
+                      {overflowTabs.map((t) => (
+                        <div key={t.id} className="flex items-center justify-between gap-1">
+                          <button
+                            className="soft-btn flex-1 justify-start !h-7 !text-[12px]"
+                            onClick={() => onSelectTab(t.id)}
+                          >
+                            <span className="truncate">{t.title}</span>
+                          </button>
+                          {tabs.length > 1 && (
+                            <button
+                              className="icon-btn !h-6 !w-6 shrink-0"
+                              title={`Close ${t.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onCloseTab(t.id);
+                              }}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                <button className="icon-btn shrink-0 !h-7 !w-7" title="New query tab" onClick={onAddTab}>
                   <Plus size={13} />
                 </button>
               </div>
-
-              <div className="mx-1 h-4 w-px shrink-0" style={{ background: "var(--border-soft)" }} />
-
-              <div className="relative shrink-0">
-                <button
-                  className="soft-btn soft-btn-outlined"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setTemplatesOpen((v) => !v);
-                    setLimitsOpen(false);
-                  }}
-                >
-                  Templates
-                  <ChevronDown size={13} />
-                </button>
-                {templatesOpen && (
-                  <div
-                    className="nb-modal absolute top-[calc(100%+6px)] left-0 z-30 max-h-[360px] w-[320px] overflow-y-auto p-1.5"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {SQL_SNIPPETS.map((s) => (
-                      <button
-                        key={s.id}
-                        data-template={s.isTemplate ? "true" : undefined}
-                        className="flex w-full flex-col gap-0.5 rounded px-2.5 py-1.5 text-left hover:bg-[var(--surface-subtle)]"
-                        onClick={() => applySnippet(s)}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[12px] font-semibold">
-                          <span>{s.label}</span>
-                          <span className="pill">{s.category}</span>
-                        </div>
-                        <div className="text-[11px]" style={{ color: "var(--ink-3)" }}>
-                          {s.description}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <button
-                className="soft-btn soft-btn-outlined shrink-0"
-                onClick={() => onWorkspaceOpenChange(!workspaceOpen)}
-              >
-                <FolderOpen size={13} />
-                Workspace
-                {workspace.trim() && <span className="pill ok !py-0">Active</span>}
-              </button>
-
-              <button
-                className="icon-btn shrink-0"
-                title="Save active query to Saved Queries"
-                onClick={handleSaveCurrentQuery}
-              >
-                <Bookmark size={14} />
-              </button>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              {/* Stage Execution Mode */}
-              <select
-                className="nb-select"
-                value={currentTabState.stageMode}
-                onChange={(e) =>
-                  updateTabState(activeTabId, (p) => ({
-                    ...p,
-                    stageMode: e.target.value as StageExecutionMode,
-                  }))
-                }
-                aria-label="Stage Execution Mode"
-                title="Distributed stage execution policy (auto / interactive pipelined / batch materialized)"
-              >
-                <option value="auto">Mode: auto</option>
-                <option value="interactive">Mode: interactive</option>
-                <option value="batch">Mode: batch</option>
-              </select>
-
-              {/* Limits Popover */}
-              <div className="relative">
-                <button
-                  className="soft-btn soft-btn-outlined !px-2"
-                  title="Per-query timeout, memory & scan byte limits"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setLimitsOpen((v) => !v);
-                    setTemplatesOpen(false);
-                  }}
-                >
-                  <SlidersHorizontal size={12} />
-                  Limits
-                  {activeLimitsCount > 0 && <span className="pill info !py-0">{activeLimitsCount}</span>}
-                </button>
-                {limitsOpen && (
-                  <div
-                    className="nb-modal absolute top-[calc(100%+6px)] right-0 z-30 flex w-[270px] flex-col gap-2.5 p-3"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="mono text-[11px] font-bold uppercase">Per-Query Overrides</span>
-                      <button
-                        className="text-[11px] underline"
-                        style={{ color: "var(--ink-3)" }}
-                        onClick={() =>
-                          updateTabState(activeTabId, (p) => ({ ...p, limits: { ...DEFAULT_LIMITS } }))
-                        }
+            <div className="flex shrink-0 items-center gap-2">
+              <details className="workbench-menu">
+                <summary aria-label="Query options">•••</summary>
+                <div className="menu-body">
+                  <div className="relative shrink-0">
+                    <button
+                      className="soft-btn menu-split"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTemplatesOpen((v) => !v);
+                        setLimitsOpen(false);
+                      }}
+                    >
+                      <span>Templates</span>
+                      <ChevronDown size={13} />
+                    </button>
+                    {templatesOpen && (
+                      <div
+                        className="nb-modal mt-1 max-h-[260px] w-[280px] overflow-y-auto p-1"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        Reset
-                      </button>
-                    </div>
-                    <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: "var(--ink-3)" }}>
-                        Timeout (ms){sandbox?.default_timeout_ms ? ` · default ${fmtMs(sandbox.default_timeout_ms)}` : ""}
-                      </span>
-                      <input
-                        className="nb-input mono !h-7 text-[11.5px]"
-                        placeholder="e.g. 30000"
-                        value={currentTabState.limits.timeoutMs}
-                        onChange={(e) =>
-                          updateTabState(activeTabId, (p) => ({
-                            ...p,
-                            limits: { ...p.limits, timeoutMs: e.target.value },
-                          }))
-                        }
-                      />
-                    </label>
-                    <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: "var(--ink-3)" }}>
-                        Memory limit{sandbox?.memory_limit_bytes ? ` · default ${fmtBytes(sandbox.memory_limit_bytes)}` : ""}
-                      </span>
-                      <input
-                        className="nb-input mono !h-7 text-[11.5px]"
-                        placeholder="e.g. 2 GiB"
-                        value={currentTabState.limits.memoryLimit}
-                        onChange={(e) =>
-                          updateTabState(activeTabId, (p) => ({
-                            ...p,
-                            limits: { ...p.limits, memoryLimit: e.target.value },
-                          }))
-                        }
-                      />
-                    </label>
-                    <label className="flex flex-col gap-1 text-[11.5px]">
-                      <span style={{ color: "var(--ink-3)" }}>
-                        Max scan bytes{sandbox?.default_max_scan_bytes ? ` · default ${fmtBytes(sandbox.default_max_scan_bytes)}` : ""}
-                      </span>
-                      <input
-                        className="nb-input mono !h-7 text-[11.5px]"
-                        placeholder="e.g. 10 GiB"
-                        value={currentTabState.limits.maxScanBytes}
-                        onChange={(e) =>
-                          updateTabState(activeTabId, (p) => ({
-                            ...p,
-                            limits: { ...p.limits, maxScanBytes: e.target.value },
-                          }))
-                        }
-                      />
-                    </label>
+                        {SQL_SNIPPETS.map((s) => (
+                          <button
+                            key={s.id}
+                            data-template={s.isTemplate ? "true" : undefined}
+                            className="flex w-full flex-col gap-0.5 rounded px-2.5 py-1.5 text-left hover:bg-[var(--surface-subtle)]"
+                            onClick={() => applySnippet(s)}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[12px] font-semibold">
+                              <span>{s.label}</span>
+                              <span className="pill">{s.category}</span>
+                            </div>
+                            <div className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+                              {s.description}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
 
-              <select
-                className="nb-select"
-                value={maxRows}
-                onChange={(e) => setMaxRows(Number(e.target.value))}
-                aria-label="Max Rows"
-              >
-                <option value={100}>100 rows</option>
-                <option value={500}>500 rows</option>
-                <option value={1000}>1,000 rows</option>
-                <option value={5000}>5,000 rows</option>
-              </select>
+                  <button
+                    className="soft-btn w-full justify-start"
+                    onClick={() => {
+                      onWorkspaceOpenChange(!workspaceOpen);
+                      closeWorkbenchMenus();
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    <span>Workspace</span>
+                    {workspace.trim() && <span className="pill ok ml-auto !py-0">Active</span>}
+                  </button>
 
-              <button
-                className="soft-btn soft-btn-outlined"
-                disabled={running}
-                onClick={() => void executeQuery("explain")}
-              >
-                Explain
-              </button>
-              <button
-                className="soft-btn soft-btn-outlined"
-                disabled={running}
-                onClick={() => void executeQuery("async")}
-              >
-                Async
-              </button>
+                  <button
+                    className="soft-btn w-full justify-start"
+                    title="Save active query to Saved Queries"
+                    onClick={() => {
+                      handleSaveCurrentQuery();
+                      closeWorkbenchMenus();
+                    }}
+                  >
+                    <Bookmark size={13} />
+                    <span>Save query</span>
+                  </button>
+
+                  {activeJob?.profile && (
+                    <button
+                      className="soft-btn w-full justify-start"
+                      onClick={() => {
+                        updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }));
+                        closeWorkbenchMenus();
+                      }}
+                    >
+                      Inspect query profile
+                    </button>
+                  )}
+
+                  <div className="my-0.5 border-t" style={{ borderColor: "var(--border-faint)" }} />
+
+                  {/* Stage Execution Mode */}
+                  <select
+                    className="nb-select w-full"
+                    value={currentTabState.stageMode}
+                    onChange={(e) =>
+                      updateTabState(activeTabId, (p) => ({
+                        ...p,
+                        stageMode: e.target.value as StageExecutionMode,
+                      }))
+                    }
+                    aria-label="Stage Execution Mode"
+                    title="Distributed stage execution policy (auto / interactive pipelined / batch materialized)"
+                  >
+                    <option value="auto">Mode: auto</option>
+                    <option value="interactive">Mode: interactive</option>
+                    <option value="batch">Mode: batch</option>
+                  </select>
+
+                  {/* Limits Popover */}
+                  <div className="relative">
+                    <button
+                      className="soft-btn w-full justify-start"
+                      title="Per-query timeout, memory & scan byte limits"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setLimitsOpen((v) => !v);
+                        setTemplatesOpen(false);
+                      }}
+                    >
+                      <SlidersHorizontal size={12} />
+                      <span>Limits</span>
+                      {activeLimitsCount > 0 && <span className="pill info ml-auto !py-0">{activeLimitsCount}</span>}
+                    </button>
+                    {limitsOpen && (
+                      <div
+                        className="nb-modal mt-1 flex w-[250px] flex-col gap-2.5 p-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="mono text-[11px] font-bold uppercase">Per-Query Overrides</span>
+                          <button
+                            className="text-[11px] underline"
+                            style={{ color: "var(--ink-3)" }}
+                            onClick={() =>
+                              updateTabState(activeTabId, (p) => ({ ...p, limits: { ...DEFAULT_LIMITS } }))
+                            }
+                          >
+                            Reset
+                          </button>
+                        </div>
+                        <label className="flex flex-col gap-1 text-[11.5px]">
+                          <span style={{ color: "var(--ink-3)" }}>
+                            Timeout (ms){sandbox?.default_timeout_ms ? ` · default ${fmtMs(sandbox.default_timeout_ms)}` : ""}
+                          </span>
+                          <input
+                            className="nb-input mono !h-7 text-[11.5px]"
+                            placeholder="e.g. 30000"
+                            value={currentTabState.limits.timeoutMs}
+                            onChange={(e) =>
+                              updateTabState(activeTabId, (p) => ({
+                                ...p,
+                                limits: { ...p.limits, timeoutMs: e.target.value },
+                              }))
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 text-[11.5px]">
+                          <span style={{ color: "var(--ink-3)" }}>
+                            Memory limit{sandbox?.memory_limit_bytes ? ` · default ${fmtBytes(sandbox.memory_limit_bytes)}` : ""}
+                          </span>
+                          <input
+                            className="nb-input mono !h-7 text-[11.5px]"
+                            placeholder="e.g. 2 GiB"
+                            value={currentTabState.limits.memoryLimit}
+                            onChange={(e) =>
+                              updateTabState(activeTabId, (p) => ({
+                                ...p,
+                                limits: { ...p.limits, memoryLimit: e.target.value },
+                              }))
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 text-[11.5px]">
+                          <span style={{ color: "var(--ink-3)" }}>
+                            Max scan bytes{sandbox?.default_max_scan_bytes ? ` · default ${fmtBytes(sandbox.default_max_scan_bytes)}` : ""}
+                          </span>
+                          <input
+                            className="nb-input mono !h-7 text-[11.5px]"
+                            placeholder="e.g. 10 GiB"
+                            value={currentTabState.limits.maxScanBytes}
+                            onChange={(e) =>
+                              updateTabState(activeTabId, (p) => ({
+                                ...p,
+                                limits: { ...p.limits, maxScanBytes: e.target.value },
+                              }))
+                            }
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    className="soft-btn w-full justify-start"
+                    disabled={running}
+                    onClick={() => {
+                      closeWorkbenchMenus();
+                      void executeQuery("explain");
+                    }}
+                  >
+                    Explain
+                  </button>
+                  <button
+                    className="soft-btn w-full justify-start"
+                    disabled={running}
+                    onClick={() => {
+                      closeWorkbenchMenus();
+                      void executeQuery("async");
+                    }}
+                  >
+                    Run in background
+                  </button>
+                </div>
+              </details>
 
               {running ? (
                 <button id="btn-cancel-sql" className="nb-btn nb-btn-danger" onClick={() => void handleCancel()}>
@@ -1465,7 +1500,7 @@ export function SqlStudioPage({
                 <button className="nb-btn nb-btn-run" onClick={() => void executeQuery("run")}>
                   <Play size={12} fill="currentColor" />
                   {runLabel}
-                  <span className="mono text-[10px] opacity-75">⌘↵</span>
+                  <kbd>{modKey} ↵</kbd>
                 </button>
               )}
             </div>
@@ -1590,12 +1625,24 @@ export function SqlStudioPage({
             <SqlEditor
               ref={editorRef}
               value={sql}
+              issue={currentTabState.issue?.document === sql ? currentTabState.issue : null}
               onChange={onSqlChange}
               onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
               onSelectionChange={setSelection}
               catalog={catalog}
             />
           </div>
+          {runError &&
+            (!currentTabState.issue ||
+              (currentTabState.issue.document === sql && currentTabState.issue.from === null)) && (
+              <details className="query-error">
+                <summary>
+                  <span className="query-error-msg">{runError.split("\n")[0]}</span>
+                  <span className="query-error-toggle">Details</span>
+                </summary>
+                <pre>{runError}</pre>
+              </details>
+            )}
         </div>
 
         {/* Drag Resizer */}
@@ -1611,35 +1658,49 @@ export function SqlStudioPage({
             className="flex h-[40px] shrink-0 items-center justify-between gap-3 px-3.5"
             style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-soft)" }}
           >
-            <div className="flex h-full items-center gap-1">
+            <div className="flex h-full items-center gap-1.5">
               <button
                 className={`tab-btn ${dockTab === "results" ? "active" : ""}`}
                 onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "results" }))}
               >
                 Results
-                {activeJob && <span className="pill">{fmtNum(activeJob.total_rows)}</span>}
               </button>
-              <button
-                className={`tab-btn ${dockTab === "profile" ? "active" : ""}`}
-                onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }))}
-              >
-                White-Box Profile DAG
-              </button>
-              <button
-                className={`tab-btn ${dockTab === "rbo" ? "active" : ""}`}
-                onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "rbo" }))}
-              >
-                RBO Rule Trace
-                {activeJob?.rbo_trace && activeJob.rbo_trace.length > 0 && (
-                  <span className="pill">{activeJob.rbo_trace.length}</span>
-                )}
-              </button>
-              <button
-                className={`tab-btn ${dockTab === "plans" ? "active" : ""}`}
-                onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "plans" }))}
-              >
-                Logical / Physical Plans
-              </button>
+              {activeJob && (dockTab !== "results" || showInsight) && (
+                <details className="workbench-menu">
+                  <summary className={showInsight ? "insight-trigger" : ""}>
+                    {showInsight ? `${showInsight} · Profile & plan ▾` : "Query details ▾"}
+                  </summary>
+                  <div
+                    className="menu-body menu-body-left"
+                    onClick={(e) => {
+                      const d = e.currentTarget.closest("details");
+                      if (d) d.open = false;
+                    }}
+                  >
+                    <button
+                      className={`soft-btn w-full justify-start ${dockTab === "profile" ? "font-semibold" : ""}`}
+                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }))}
+                    >
+                      Query profile
+                    </button>
+                    <button
+                      className={`soft-btn w-full justify-between ${dockTab === "rbo" ? "font-semibold" : ""}`}
+                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "rbo" }))}
+                    >
+                      <span>Optimizer trace</span>
+                      {activeJob?.rbo_trace && activeJob.rbo_trace.length > 0 && (
+                        <span className="pill">{activeJob.rbo_trace.length}</span>
+                      )}
+                    </button>
+                    <button
+                      className={`soft-btn w-full justify-start ${dockTab === "plans" ? "font-semibold" : ""}`}
+                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "plans" }))}
+                    >
+                      Query plans
+                    </button>
+                  </div>
+                </details>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -1652,19 +1713,8 @@ export function SqlStudioPage({
                 </span>
               ) : activeJob ? (
                 <>
-                  <span className={`pill ${statePillTone(activeJob.state)}`}>
-                    #{activeJob.job_id} · {activeJob.state} · {fmtMs(activeJob.wall_ms)}
-                  </span>
-                  {activeJob.bytes_scanned > 0 && (
-                    <span className="mono hidden text-[11.5px] xl:inline" style={{ color: "var(--ink-3)" }}>
-                      {fmtBytes(activeJob.bytes_scanned)}
-                    </span>
-                  )}
-                  {activeJob.routing_mode && (
-                    <span className="pill accent">{activeJob.routing_mode}</span>
-                  )}
-                  {activeJob.stage_execution_mode && (
-                    <span className="pill info">{String(activeJob.stage_execution_mode)}</span>
+                  {activeJob.state.toUpperCase() !== "SUCCEEDED" && (
+                    <span className={`pill ${statePillTone(activeJob.state)}`}>{activeJob.state}</span>
                   )}
                   {activeJob.state.toUpperCase() === "SUCCEEDED" && !activeJob.explain_text && (
                     <>
@@ -1674,15 +1724,7 @@ export function SqlStudioPage({
                         onClick={() => void handleExport("csv")}
                       >
                         <Download size={11} />
-                        CSV
-                      </button>
-                      <button
-                        id="export-jsonl"
-                        className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                        onClick={() => void handleExport("jsonl")}
-                      >
-                        <Download size={11} />
-                        JSONL
+                        Export CSV
                       </button>
                       <div className="relative">
                         <button
@@ -1692,7 +1734,7 @@ export function SqlStudioPage({
                             setExportOpen((v) => !v);
                           }}
                         >
-                          More
+                          <span className="sr-only">Other export formats</span>
                           <ChevronDown size={11} />
                         </button>
                         {exportOpen && (
@@ -1700,6 +1742,17 @@ export function SqlStudioPage({
                             className="nb-modal absolute top-[calc(100%+4px)] right-0 z-30 flex w-[160px] flex-col gap-0.5 p-1"
                             onClick={(e) => e.stopPropagation()}
                           >
+                            <button
+                              id="export-jsonl"
+                              className="soft-btn justify-start !h-7 !text-[11.5px]"
+                              onClick={() => {
+                                setExportOpen(false);
+                                void handleExport("jsonl");
+                              }}
+                            >
+                              <Download size={11} />
+                              Download JSONL
+                            </button>
                             <button
                               className="soft-btn justify-start !h-7 !text-[11.5px]"
                               onClick={() => {
@@ -1720,49 +1773,13 @@ export function SqlStudioPage({
                               <Download size={11} />
                               Download JSON
                             </button>
-                            {chunkData && (
-                              <>
-                                <button
-                                  className="soft-btn justify-start !h-7 !text-[11.5px]"
-                                  onClick={() => {
-                                    setExportOpen(false);
-                                    const md = rowsToMarkdown(
-                                      activeJob.schema,
-                                      filteredAndSortedRows.map((x) => x.row),
-                                    );
-                                    navigator.clipboard?.writeText(md).catch(() => {});
-                                    onToast("Copied table as Markdown");
-                                  }}
-                                >
-                                  <Copy size={11} />
-                                  Copy Markdown
-                                </button>
-                                <button
-                                  className="soft-btn justify-start !h-7 !text-[11.5px]"
-                                  onClick={() => {
-                                    setExportOpen(false);
-                                    const tsv = rowsToTsv(
-                                      activeJob.schema,
-                                      filteredAndSortedRows.map((x) => x.row),
-                                    );
-                                    navigator.clipboard?.writeText(tsv).catch(() => {});
-                                    onToast("Copied table as TSV");
-                                  }}
-                                >
-                                  <Copy size={11} />
-                                  Copy TSV
-                                </button>
-                              </>
-                            )}
                           </div>
                         )}
                       </div>
                     </>
                   )}
                 </>
-              ) : (
-                <span className="pill">IDLE</span>
-              )}
+              ) : null}
             </div>
           </div>
 
@@ -1818,19 +1835,6 @@ export function SqlStudioPage({
                   </div>
                 )}
 
-                {runError && (
-                  <div
-                    className="mono m-3 rounded px-3.5 py-2.5 text-[12px]"
-                    style={{
-                      background: "var(--err-soft)",
-                      color: "var(--err-text)",
-                      border: "1px solid var(--err)",
-                    }}
-                  >
-                    {runError}
-                  </div>
-                )}
-
                 {activeJob?.sink_summary && (
                   <div
                     className="mx-3 mt-3 flex flex-wrap items-center gap-3 rounded px-3.5 py-2 text-[12px]"
@@ -1853,354 +1857,23 @@ export function SqlStudioPage({
                   <div className="p-3.5">
                     <HighlightedPlan text={activeJob.explain_text} />
                   </div>
-                ) : chunkData && activeJob ? (
-                  <>
-                    {/* Truncation Warning Banner */}
-                    {isTruncated && (
-                      <div
-                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 text-[11.5px]"
-                        style={{
-                          background: "var(--warn-soft)",
-                          color: "var(--warn-text)",
-                          borderBottom: "1px solid var(--border-faint)",
-                        }}
-                      >
-                        <span className="mono">
-                          Showing {fmtNum(chunkData.rows.length)} of {fmtNum(activeJob.total_rows)} total rows in this preview chunk.
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          {maxRows < 5000 && (
-                            <button
-                              className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                              onClick={() => {
-                                setMaxRows(5000);
-                                void loadChunk(activeTabId, activeJob, chunkIndex, 5000);
-                              }}
-                            >
-                              Load 5,000
-                            </button>
-                          )}
-                          <button
-                            className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                            onClick={() => void handleExport("csv")}
-                          >
-                            Export Full CSV
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Result Grid Controls (Client Filter + Column Stats Toggle) */}
-                    {chunkData.rows.length > 0 && (
-                      <div
-                        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5"
-                        style={{ background: "var(--bg)", borderBottom: "1px solid var(--border-faint)" }}
-                      >
-                        <div className="flex items-center gap-2">
-                          <input
-                            className="nb-input !h-6 w-[220px] !text-[11.5px]"
-                            placeholder="Filter rows in chunk..."
-                            value={rowFilter}
-                            onChange={(e) =>
-                              updateTabState(activeTabId, (p) => ({ ...p, rowFilter: e.target.value }))
-                            }
-                          />
-                          {rowFilter.trim() && (
-                            <span className="mono text-[11px]" style={{ color: "var(--ink-3)" }}>
-                              {fmtNum(filteredAndSortedRows.length)} / {fmtNum(chunkData.rows.length)} matched
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            className={`soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px] ${showColStats ? "font-bold" : ""}`}
-                            style={
-                              showColStats
-                                ? { background: "var(--ink)", color: "var(--surface)", borderColor: "var(--ink)" }
-                                : undefined
-                            }
-                            onClick={() =>
-                              updateTabState(activeTabId, (p) => ({ ...p, showColStats: !p.showColStats }))
-                            }
-                          >
-                            <BarChart2 size={11} />
-                            Column Stats
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex min-h-0 flex-1 overflow-hidden">
-                      <div className="min-w-0 flex-1 overflow-auto">
-                        {filteredAndSortedRows.length === 0 ? (
-                          <div className="p-6 text-center text-[12.5px]" style={{ color: "var(--ink-3)" }}>
-                            {chunkData.rows.length === 0
-                              ? "Query succeeded with 0 rows returned."
-                              : "No rows match the current filter."}
-                          </div>
-                        ) : (
-                          <table className="goose-table">
-                            <thead>
-                              <tr>
-                                <th className="w-[44px] text-right">#</th>
-                                {activeJob.schema.map((col, idx) => (
-                                  <th
-                                    key={idx}
-                                    className="cursor-pointer select-none hover:text-[var(--ink)]"
-                                    onClick={() => toggleSort(idx)}
-                                    title="Click to sort column"
-                                  >
-                                    <span className="inline-flex items-center gap-1">
-                                      {col.name}
-                                      <span className="font-normal lowercase opacity-65">
-                                        {col.data_type}
-                                      </span>
-                                      {sortCol?.idx === idx &&
-                                        (sortCol.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
-                                    </span>
-                                  </th>
-                                ))}
-                              </tr>
-                              {showColStats && colStats && (
-                                <tr>
-                                  <th className="!py-1 text-right !text-[9.5px] font-normal">stats</th>
-                                  {colStats.map((st, idx) => (
-                                    <th
-                                      key={idx}
-                                      className="mono !py-1 !text-[9.5px] font-normal normal-case tracking-normal"
-                                      style={{ color: "var(--ink-3)" }}
-                                    >
-                                      <div>
-                                        {fmtNum(st.distinct)} uniq · {st.nullPct.toFixed(0)}% null
-                                      </div>
-                                      {st.min !== undefined && (
-                                        <div className="truncate opacity-80">
-                                          {st.min} .. {st.max}
-                                          {st.avg !== undefined ? ` (μ ${st.avg.toFixed(1)})` : ""}
-                                        </div>
-                                      )}
-                                    </th>
-                                  ))}
-                                </tr>
-                              )}
-                            </thead>
-                            <tbody>
-                              {filteredAndSortedRows.map(({ row, origIdx }, rIdx) => (
-                                <tr key={rIdx}>
-                                  <td
-                                    className="mono num w-[44px] text-[10.5px]"
-                                    style={{ color: "var(--ink-muted)" }}
-                                  >
-                                    {origIdx + 1}
-                                  </td>
-                                  {row.map((cell, cIdx) => {
-                                    const f = formatCell(cell);
-                                    const col = activeJob.schema[cIdx];
-                                    const isSelected =
-                                      selectedCell?.rowIdx === origIdx && selectedCell?.colIdx === cIdx;
-                                    return (
-                                      <td
-                                        key={cIdx}
-                                        className={`mono cursor-pointer ${f.kind === "num" ? "num" : ""}`}
-                                        style={{
-                                          color: f.kind === "null" ? "var(--ink-muted)" : "var(--ink)",
-                                          outline: isSelected ? "2px solid var(--border)" : undefined,
-                                          background: isSelected ? "var(--accent-soft)" : undefined,
-                                        }}
-                                        title="Click to inspect cell; double-click to copy"
-                                        onClick={() =>
-                                          updateTabState(activeTabId, (p) => ({
-                                            ...p,
-                                            selectedCell: isSelected
-                                              ? null
-                                              : {
-                                                  rowIdx: origIdx,
-                                                  colIdx: cIdx,
-                                                  colName: col?.name ?? `col_${cIdx}`,
-                                                  colType: col?.data_type ?? "unknown",
-                                                  raw: cell,
-                                                },
-                                          }))
-                                        }
-                                        onDoubleClick={() => {
-                                          navigator.clipboard?.writeText(f.text).catch(() => {});
-                                          onToast(`Copied "${f.text.slice(0, 32)}"`);
-                                        }}
-                                      >
-                                        {f.kind === "null" ? (
-                                          <span className="italic">NULL</span>
-                                        ) : f.kind === "bool" ? (
-                                          <span className="pill">{f.text}</span>
-                                        ) : f.kind === "json" ? (
-                                          <span className="pill info max-w-[320px] truncate">{f.text}</span>
-                                        ) : (
-                                          <span className="block max-w-[360px] truncate">{f.text}</span>
-                                        )}
-                                      </td>
-                                    );
-                                  })}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        )}
-                      </div>
-
-                      {/* Cell Detail Inspector Drawer */}
-                      {selectedCell && (
-                        <aside
-                          className="flex w-[320px] shrink-0 flex-col overflow-hidden"
-                          style={{
-                            background: "var(--surface-subtle)",
-                            borderLeft: "1px solid var(--border-soft)",
-                          }}
-                        >
-                          <div
-                            className="flex items-center justify-between gap-2 px-3 py-2"
-                            style={{ borderBottom: "1px solid var(--border-faint)" }}
-                          >
-                            <div className="min-w-0">
-                              <div className="mono truncate text-[12px] font-bold">
-                                {selectedCell.colName}
-                              </div>
-                              <div className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-                                row #{selectedCell.rowIdx + 1} · {selectedCell.colType}
-                              </div>
-                            </div>
-                            <button
-                              className="icon-btn !h-6 !w-6"
-                              onClick={() =>
-                                updateTabState(activeTabId, (p) => ({ ...p, selectedCell: null }))
-                              }
-                            >
-                              <X size={13} />
-                            </button>
-                          </div>
-                          {(() => {
-                            const raw = selectedCell.raw;
-                            const rawText =
-                              raw === null || raw === undefined
-                                ? "NULL"
-                                : typeof raw === "object"
-                                  ? JSON.stringify(raw)
-                                  : String(raw);
-                            let pretty: string | null = null;
-                            if (typeof raw === "object" && raw !== null) {
-                              pretty = JSON.stringify(raw, null, 2);
-                            } else if (
-                              typeof raw === "string" &&
-                              (raw.startsWith("{") || raw.startsWith("["))
-                            ) {
-                              try {
-                                pretty = JSON.stringify(JSON.parse(raw), null, 2);
-                              } catch {
-                                pretty = null;
-                              }
-                            }
-                            const display = pretty ?? rawText;
-                            return (
-                              <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
-                                <pre
-                                  className="plan-pre min-h-0 flex-1 overflow-auto !whitespace-pre-wrap !break-all !text-[11.5px]"
-                                >
-                                  {display}
-                                </pre>
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-                                    {fmtNum(rawText.length)} chars
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                                      onClick={() => {
-                                        navigator.clipboard?.writeText(rawText).catch(() => {});
-                                        onToast("Copied raw value");
-                                      }}
-                                    >
-                                      <Copy size={10} />
-                                      Raw
-                                    </button>
-                                    {pretty && (
-                                      <button
-                                        className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                                        onClick={() => {
-                                          navigator.clipboard?.writeText(pretty!).catch(() => {});
-                                          onToast("Copied formatted JSON");
-                                        }}
-                                      >
-                                        <Copy size={10} />
-                                        JSON
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })()}
-                        </aside>
-                      )}
-                    </div>
-
-                    <div
-                      className="flex h-[36px] shrink-0 items-center justify-between px-3.5 text-[12px]"
-                      style={{
-                        background: "var(--surface-subtle)",
-                        borderTop: "1px solid var(--border-soft)",
-                        color: "var(--ink-3)",
-                      }}
-                    >
-                      <span className="mono truncate">
-                        Showing {fmtNum(filteredAndSortedRows.length)} rows (chunk {chunkIndex + 1} /{" "}
-                        {Math.max(1, chunkCount)} · total {fmtNum(activeJob.total_rows)})
-                        {activeJob.result?.expires_at_ms
-                          ? ` · expires ${new Date(activeJob.result.expires_at_ms).toLocaleTimeString()}`
-                          : ""}
-                      </span>
-                      {chunkCount >= 2 && (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            className="soft-btn soft-btn-outlined !h-6 !text-[11px]"
-                            disabled={chunkIndex <= 0}
-                            onClick={() => void loadChunk(activeTabId, activeJob, chunkIndex - 1, maxRows)}
-                          >
-                            ‹ Previous chunk
-                          </button>
-                          <button
-                            className="soft-btn soft-btn-outlined !h-6 !text-[11px]"
-                            disabled={chunkIndex + 1 >= chunkCount}
-                            onClick={() => void loadChunk(activeTabId, activeJob, chunkIndex + 1, maxRows)}
-                          >
-                            Next chunk ›
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </>
-                ) : activeJob && !runError && !running ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-8 text-center">
-                    <div className="text-[13px] font-semibold" style={{ color: "var(--ink-2)" }}>
-                      Loaded Job #{activeJob.job_id} ({activeJob.state})
-                    </div>
-                    <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
-                      Inspect its <strong>White-Box Profile DAG</strong> / <strong>Plans</strong> directly, or fetch its result rows below.
-                    </div>
-                    {activeJob.state.toUpperCase() === "SUCCEEDED" && (
-                      <button
-                        className="nb-btn nb-btn-sm"
-                        onClick={() => void loadChunk(activeTabId, activeJob, 0, maxRows)}
-                      >
-                        Load Result Rows
-                      </button>
-                    )}
-                  </div>
+                ) : activeJob?.state.toUpperCase() === "SUCCEEDED" && !running ? (
+                  <ResultGrid
+                    key={activeJob.job_id}
+                    job={activeJob}
+                    runTitle={activeTab?.title}
+                    ranAtMs={currentTabState.ranAtMs}
+                    stale={resultStale}
+                    toast={onToast}
+                  />
                 ) : !runError && !running ? (
                   <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
                     <div className="text-[13px] font-semibold" style={{ color: "var(--ink-2)" }}>
-                      Ready to execute
+                      No results yet
                     </div>
                     <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
-                      Press <span className="pill">⌘/Ctrl + Enter</span> to run the active statement or selection, or{" "}
-                      <span className="pill">⇧⌘/Ctrl + Enter</span> to run the entire worksheet.
+                      Press <span className="pill">{modKey} + Enter</span> to run the active statement or selection, or{" "}
+                      <span className="pill">Shift + {modKey} + Enter</span> to run the entire worksheet.
                     </div>
                   </div>
                 ) : null}

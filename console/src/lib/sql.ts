@@ -7,6 +7,7 @@ export interface SqlStatementSpan {
 }
 
 export interface TargetStatement {
+  from: number;
   sql: string;
   mode: "selection" | "statement" | "all";
   statementCount: number;
@@ -188,7 +189,12 @@ export function extractTargetStatement(
 ): TargetStatement {
   const spans = splitSqlStatements(doc);
   if (forceAll) {
-    return { sql: doc.trim(), mode: "all", statementCount: spans.length };
+    return {
+      from: doc.length - doc.trimStart().length,
+      sql: doc.trim(),
+      mode: "all",
+      statementCount: spans.length,
+    };
   }
 
   const lo = Math.min(selFrom, selTo);
@@ -196,12 +202,18 @@ export function extractTargetStatement(
   if (hi > lo) {
     const selected = doc.slice(lo, hi).trim();
     if (selected.length > 0) {
-      return { sql: selected, mode: "selection", statementCount: spans.length };
+      return {
+        from: lo + doc.slice(lo, hi).indexOf(selected),
+        sql: selected,
+        mode: "selection",
+        statementCount: spans.length,
+      };
     }
   }
 
   if (spans.length <= 1) {
     return {
+      from: spans[0] ? doc.indexOf(spans[0].sql, spans[0].from) : 0,
       sql: spans[0]?.sql ?? doc.trim(),
       mode: "all",
       statementCount: spans.length,
@@ -211,15 +223,30 @@ export function extractTargetStatement(
   // Find statement enclosing cursor, or nearest preceding non-empty statement.
   for (const sp of spans) {
     if (lo >= sp.from && lo <= sp.to) {
-      return { sql: sp.sql, mode: "statement", statementCount: spans.length };
+      return {
+        from: doc.indexOf(sp.sql, sp.from),
+        sql: sp.sql,
+        mode: "statement",
+        statementCount: spans.length,
+      };
     }
   }
   for (let idx = spans.length - 1; idx >= 0; idx -= 1) {
     if (spans[idx].to <= lo) {
-      return { sql: spans[idx].sql, mode: "statement", statementCount: spans.length };
+      return {
+        from: doc.indexOf(spans[idx].sql, spans[idx].from),
+        sql: spans[idx].sql,
+        mode: "statement",
+        statementCount: spans.length,
+      };
     }
   }
-  return { sql: spans[0].sql, mode: "statement", statementCount: spans.length };
+  return {
+    from: doc.indexOf(spans[0].sql, spans[0].from),
+    sql: spans[0].sql,
+    mode: "statement",
+    statementCount: spans.length,
+  };
 }
 
 /**
