@@ -278,9 +278,18 @@ impl HashJoinTable {
                 RuntimeFilter::from_exact_i64_bitset(name, lo, hi, bits, sel)
             });
         }
+        // A selective build can still reject most probe rows at twice the usual
+        // load (about eight bits per distinct key). Insert every build key and
+        // keep the range fallback if even this smaller filter is too expensive.
+        let bloom_capacity = if bloom_bytes > remaining && sel < 0.90 {
+            distinct.div_ceil(2)
+        } else {
+            distinct
+        };
+        let bloom_bytes = BloomFilter::estimated_bytes(bloom_capacity);
         if claim(bloom_bytes) {
             let bytes = if matches!(target, DataType::Int32 | DataType::Int64) {
-                BloomFilter::metadata_key_bytes(key.len(), distinct)
+                BloomFilter::metadata_key_bytes(key.len(), bloom_capacity)
             } else {
                 BloomFilter::sparse_key_bytes(key.len())
             };
@@ -291,7 +300,7 @@ impl HashJoinTable {
             };
             range.with_integer_bloom_budget(
                 (0..key.len()).filter_map(value),
-                distinct,
+                bloom_capacity,
                 sparse_bytes,
             )
         } else {

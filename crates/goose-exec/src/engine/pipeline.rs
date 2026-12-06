@@ -1650,18 +1650,13 @@ fn decompose_for_sink<'plan>(
         if runtime_filters.is_empty() && !crossed_mark {
             if let PhysicalPlan::HashJoin {
                 build_side: crate::planner::BuildSide::Left(build),
+                join_type,
                 ..
             } = plan
             {
                 use crate::planner::LeftBuild;
                 let admitted = match build {
-                    LeftBuild::Witness(_) => {
-                        ctx.spill_runtime.is_some()
-                            || ctx
-                                .memory_pool
-                                .as_ref()
-                                .is_none_or(|p| p.limit_bytes() == usize::MAX)
-                    }
+                    LeftBuild::Witness(spec) => super::witness::admitted(spec, ctx),
                     LeftBuild::Membership { replay_bytes, .. } => {
                         ctx.spill_runtime.is_none()
                             || ctx
@@ -1670,7 +1665,18 @@ fn decompose_for_sink<'plan>(
                                 .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
                     }
                 };
-                if admitted {
+                if !admitted {
+                    let _event = goose_ir::timeline::phase(
+                        "candidate build fallback: insufficient headroom",
+                    );
+                }
+                // An enclosing join can publish filters while its build runs
+                // below. Leave those filters on the ordinary grouped pipeline.
+                let nested_grouped = *join_type == JoinType::Inner
+                    && rev_nodes
+                        .iter()
+                        .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
+                if admitted && !nested_grouped {
                     preserved_build = Some(build);
                     break;
                 }
@@ -1778,21 +1784,65 @@ fn decompose_for_sink<'plan>(
     }
 
     // Large multi-morsel builds saturate the persistent global pool internally without nesting.
-    for spec in large_joins {
-        built_joins[spec.rev_idx] = Some(build_one_join(
+    let build = |spec: &filter_lineage::JoinFilterSpec,
+                 completed: &[Option<BuiltJoin>],
+                 extra: Option<RuntimeFilter>| {
+        let mut filters =
+            sibling_filters(&rev_nodes, completed, spec, scan_proj_schema.as_ref(), ctx);
+        filters.extend(extra);
+        build_one_join(
             rev_nodes[spec.rev_idx],
             spec,
             scan_proj_schema.as_ref(),
             scan_table_source,
-            sibling_filters(
-                &rev_nodes,
-                &built_joins,
-                spec,
-                scan_proj_schema.as_ref(),
-                ctx,
-            ),
+            filters,
             ctx,
-        )?);
+        )
+    };
+    let mut pending = large_joins.into_iter().peekable();
+    while let Some(spec) = pending.next() {
+        let mut incoming = None;
+        // Grace can drop an upper table and rebuild it after replay. Only reuse
+        // its membership when the original table will also check the final join.
+        let next_idx = spec.rev_idx + 1;
+        let target = rev_nodes
+            .get(next_idx)
+            .filter(|_| ctx.spill_runtime.is_none())
+            .and_then(|next| {
+                filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+            });
+        if let Some((field, source)) = target {
+            // The early build still receives compatible filters from completed
+            // siblings. A filter from the current unbuilt join is advisory.
+            if let Some(next) = pending.next_if(|next| next.rev_idx == next_idx) {
+                built_joins[next_idx] = Some(build(next, &built_joins, None)?);
+            }
+            match &built_joins[next_idx] {
+                Some(BuiltJoin::Full { table, .. }) => {
+                    let base = plan_base_rows(source, ctx.catalog);
+                    let selectivity =
+                        base.map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
+                    if selectivity < 0.9 {
+                        incoming = table
+                            .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
+                            .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
+                    }
+                }
+                Some(BuiltJoin::ElidedExactRf { rf, .. })
+                    if scan_proj_schema
+                        .as_ref()
+                        .and_then(|schema| schema.field_by_name(&rf.column_name))
+                        .is_some_and(|source| source.data_type == field.data_type) =>
+                {
+                    // A widened probe can have a narrower exact bitset at its source scan.
+                    let mut filter = rf.clone().advisory();
+                    filter.column_name = field.name;
+                    incoming = Some(filter);
+                }
+                _ => {}
+            }
+        }
+        built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }
 
     // If any join in the spine overflowed into Grace Hash Join, execute the highest spilled join
@@ -2112,7 +2162,9 @@ fn build_driver_sink<'a>(
             )
             .split_budget(effective_drivers),
             Arc::clone(metrics),
-            prefix.clone(),
+            prefix
+                .as_ref()
+                .map(crate::operators::window::RankPrefix::driver),
         )),
         PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.writer())),
         PipelineSinkKind::Pull(sink) => Ok(DriverSink::Pull(sink)),

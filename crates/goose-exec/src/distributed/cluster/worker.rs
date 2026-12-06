@@ -448,6 +448,8 @@ fn dispatch_worker_request(
         Some((job, _)) => scan_budget.with_remote_charge(state.inbox.scan_charge(job)),
         None => scan_budget,
     };
+    scan_budget.set_cpu_capacity(state.cpu_cores());
+    let _query_cpu = scan_budget.enter_query_cpu();
     let _scan_scope = scan_budget.enter();
     if deadline.remaining_ms() == Some(0) {
         return WireMessage::error(ErrorCode::Cancelled, "Query deadline expired");
@@ -462,13 +464,13 @@ fn dispatch_worker_request(
         })
     };
     match msg {
-        WireMessage::ReadStaticProgress { job_id } => WireMessage::StaticProgress {
-            sample: state
-                .inbox
-                .static_progress(job_id)
-                .unwrap_or_default()
-                .worker_snapshot(),
-        },
+        WireMessage::ReadStaticProgress { job_id } => {
+            let budget = state.inbox.static_progress(job_id).unwrap_or_default();
+            budget.set_cpu_capacity(state.cpu_cores());
+            WireMessage::StaticProgress {
+                sample: budget.worker_snapshot(),
+            }
+        }
         WireMessage::Shutdown => {
             *state.accepting_stages.lock() = false;
             shutdown.store(true, Ordering::Release);

@@ -325,6 +325,8 @@ pub struct ExecutionProgressSnapshot<P = String> {
     /// Storage bytes attributed to completed scan ranges, in the same units as the plan.
     pub completed_scan_bytes: u64,
     pub planned_scan_bytes: Option<u64>,
+    /// Query executor thread CPU nanoseconds and worker CPU capacity.
+    pub cpu: Option<(u64, u64)>,
 
     pub spilled_bytes: u64,
 }
@@ -394,6 +396,7 @@ impl Session {
         ExecutionProgressSnapshot {
             completed_scan_bytes,
             planned_scan_bytes,
+            cpu: state.scans.query_cpu(),
             phase: phase_value(phase),
             total_stages: total_stages.max(terminal_stages),
             current_stage: current.max(terminal_stages),
@@ -568,6 +571,7 @@ impl Session {
         state.phase.store(1, Ordering::Release);
         let budget = state.scans.with_ambient_limit();
         let _scan = budget.enter();
+        budget.set_cpu_capacity(ctx.config.num_drivers);
         let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);
         let mut guard = QuerySetup {
             ctx,

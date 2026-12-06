@@ -528,7 +528,14 @@ impl Expr {
             Self::Between {
                 expr, low, high, ..
             } => {
-                safe(expr) && safe(low) && safe(high) && ty(low) == ty(expr) && ty(high) == ty(expr)
+                // BETWEEN evaluates two ordered comparisons; mixed numeric operands
+                // use the same exact comparison path as >= and <=.
+                let value = ty(expr);
+                [low, high].into_iter().all(|bound| {
+                    let bound_ty = ty(bound);
+                    (bound_ty == value || (bound_ty.is_numeric() && value.is_numeric()))
+                        && safe(bound)
+                }) && safe(expr)
             }
             Self::InList { expr, list, .. } => {
                 safe(expr) && list.iter().all(|v| safe(v) && ty(v) == ty(expr))

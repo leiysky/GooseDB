@@ -376,6 +376,7 @@ pub fn execute_physical_plan(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     let t0 = Instant::now();
+    let _cpu = ctx.config.scan_byte_budget.enter_query_cpu();
     let mut sink_summary = None;
     let cache = CteResults::default();
     let memory_pool =

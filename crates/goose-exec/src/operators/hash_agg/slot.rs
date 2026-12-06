@@ -2064,6 +2064,24 @@ mod partial_merge_tests {
     use super::*;
 
     #[test]
+    fn integer_average_keeps_the_exact_sum_before_division() {
+        let mut avg = DecimalAverage {
+            total: WideDecimal::default(),
+            count: 0,
+            scale: 0,
+        };
+        for _ in 0..20 {
+            avg.add(i128::from(i64::MAX));
+        }
+        assert_eq!(avg.total.sum().unwrap(), 184_467_440_737_095_516_140);
+        for _ in 0..20 {
+            avg.add(i128::from(i64::MIN));
+        }
+        assert_eq!(avg.total.sum().unwrap(), -20);
+        assert_eq!(avg.value(), Some(-0.5));
+    }
+
+    #[test]
     fn centered_moment_reservations_match_owned_slots() {
         let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         for distinct in [false, true] {

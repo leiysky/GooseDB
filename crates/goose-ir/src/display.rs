@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 
 use stacksafe::stacksafe;
@@ -31,6 +33,38 @@ use crate::plan::SinkWriteMode;
 use crate::plan::SortExpr;
 use crate::types::DataType;
 use crate::types::Schema;
+
+// Formatting expressions can recursively format a subquery. Its references
+// must use the same labels as the enclosing tree, including outer CTEs.
+thread_local! {
+    static CTE_LABELS: RefCell<Option<HashMap<u64, u64>>> = const { RefCell::new(None) };
+}
+
+/// Share presentation labels for the duration of a synchronous plan render.
+pub fn with_cte_labels<T>(render: impl FnOnce() -> T) -> T {
+    if CTE_LABELS.with_borrow(Option::is_some) {
+        return render();
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CTE_LABELS.set(None);
+        }
+    }
+    CTE_LABELS.set(Some(HashMap::new()));
+    let _reset = Reset;
+    render()
+}
+
+/// Number CTEs by first appearance in a displayed tree. Outside a tree
+/// render, expression names retain the bound ID used to distinguish subqueries.
+pub fn cte_label(id: u64) -> u64 {
+    CTE_LABELS.with_borrow_mut(|labels| {
+        let Some(labels) = labels else { return id };
+        let next = labels.len() as u64 + 1;
+        *labels.entry(id).or_insert(next)
+    })
+}
 
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -171,12 +205,12 @@ impl fmt::Display for Expr {
                     .join(", ")
             ),
             Expr::WindowFunction(w) => f.write_str(&w.output_name),
-            Expr::ScalarSubquery(p) => write!(f, "scalar({})", p.display_tree().trim()),
+            Expr::ScalarSubquery(p) => write!(f, "scalar({})", p.format_tree().trim()),
             Expr::Exists { subquery, negated } => write!(
                 f,
                 "{}EXISTS({})",
                 if *negated { "NOT " } else { "" },
-                subquery.display_tree().trim()
+                subquery.format_tree().trim()
             ),
             Expr::InSubquery {
                 expr,
@@ -190,7 +224,7 @@ impl fmt::Display for Expr {
                 write!(
                     f,
                     "{expr} {comparison} ANY ({})",
-                    subquery.display_tree().trim()
+                    subquery.format_tree().trim()
                 )?;
                 if *negated {
                     write!(f, ")")?;
@@ -206,7 +240,7 @@ impl fmt::Display for Expr {
                 f,
                 "{expr} {}IN ({})",
                 if *negated { "NOT " } else { "" },
-                subquery.display_tree().trim()
+                subquery.format_tree().trim()
             ),
             Expr::Column {
                 qualifier, name, ..
@@ -407,6 +441,10 @@ impl fmt::Display for ParquetEncoderProfile {
 
 impl LogicalPlan {
     pub fn display_tree(&self) -> String {
+        with_cte_labels(|| self.format_tree())
+    }
+
+    fn format_tree(&self) -> String {
         let mut out = String::new();
         self.format_node(0, &mut out);
         out
@@ -596,14 +634,14 @@ impl LogicalPlan {
                 out.push_str(&format!("{pad}WithCtes\n"));
                 let child_pad = "  ".repeat(indent + 1);
                 for cte in ctes {
-                    out.push_str(&format!("{child_pad}CTE {}:\n", cte.id));
+                    out.push_str(&format!("{child_pad}CTE {}:\n", cte_label(cte.id)));
                     cte.plan.format_node(indent + 2, out);
                 }
                 out.push_str(&format!("{child_pad}Body:\n"));
                 body.format_node(indent + 2, out);
             }
             LogicalPlan::CteRef { id, .. } => {
-                out.push_str(&format!("{pad}CteRef {id}\n"));
+                out.push_str(&format!("{pad}CteRef {}\n", cte_label(*id)));
             }
             LogicalPlan::SubqueryAlias { input, alias, .. } => {
                 out.push_str(&format!("{pad}SubqueryAlias: {alias}\n"));

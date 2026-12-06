@@ -148,24 +148,22 @@ pub enum CachedFilterCol {
 
 type FilteredColumn = Option<(Vec<u32>, Option<CachedFilterCol>)>;
 
-/// Retain a UTF-8 dictionary when the codes and its backing allocations fit
-/// within the space that flat string views alone would occupy. Sparse output
-/// can otherwise keep an entire row group's unused strings alive.
+/// Keep compact string and decimal dictionaries when their buffers fit in the
+/// memory needed for the equivalent flat output.
 fn take_dictionary(
     values: Arc<Vector>,
     indices: impl std::ops::Deref<Target = [u32]> + Into<AlignedBuffer<u32>>,
     nulls: Option<Bitmap>,
 ) -> Vector {
-    if matches!(values.as_ref(), Vector::Flat(FlatVector::Utf8 { .. }))
-        && values.len() < indices.len()
-    {
+    let flat_width = match values.as_ref() {
+        Vector::Flat(FlatVector::Utf8 { .. }) => size_of::<goose_vector::StringView>(),
+        Vector::Flat(FlatVector::Decimal128 { .. }) => size_of::<i128>(),
+        _ => 0,
+    };
+    if flat_width > 0 && values.len() < indices.len() {
         let mut bytes = indices.len().saturating_mul(size_of::<u32>());
         values.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
-        if bytes
-            <= indices
-                .len()
-                .saturating_mul(size_of::<goose_vector::StringView>())
-        {
+        if bytes <= indices.len().saturating_mul(flat_width) {
             return Vector::Dictionary(goose_vector::DictionaryVector {
                 values,
                 indices: indices.into(),

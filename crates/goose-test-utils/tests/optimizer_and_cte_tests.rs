@@ -193,6 +193,64 @@ fn scalar_cross_join_respects_the_aggregate_evaluation_domain() {
 }
 
 #[test]
+fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_final() {
+    let dir = TestDir::new("grouped_probe_filter");
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(2));
+    let fact_schema = Schema::new(vec![Field::new("fk", DataType::Int32, true)]);
+    let fact_keys = (0..32_770)
+        .map(|i| match i % 5 {
+            4 => ScalarValue::Null(DataType::Int32),
+            key => ScalarValue::Int32(key),
+        })
+        .collect();
+    let fact = dir.join("fact.parquet");
+    write_parquet_file(
+        &fact,
+        &fact_schema,
+        &[row_batch(&fact_schema, &[fact_keys])],
+        4096,
+    )
+    .unwrap();
+    ctx.register_parquet("fact", vec![fact]).unwrap();
+
+    let dim_schema = Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]);
+    for (table, size) in [("unique_dim", 4096), ("duplicate_dim", 4097)] {
+        let keys = (0..size).map(|i| ScalarValue::Int32(i % 4096)).collect();
+        let labels = (0..size)
+            .map(|i| ScalarValue::Utf8(format!("label-{}", i % 4096)))
+            .collect();
+        let dim = dir.join(format!("{table}.parquet"));
+        write_parquet_file(
+            &dim,
+            &dim_schema,
+            &[row_batch(&dim_schema, &[keys, labels])],
+            4096,
+        )
+        .unwrap();
+        ctx.register_parquet(table, vec![dim]).unwrap();
+        let sql = format!("SELECT dk, label, COUNT(fk) FROM fact JOIN {table} ON fk = dk GROUP BY dk, label ORDER BY dk");
+        let (rows, profile) = ctx
+            .fixture_query(&sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let counts: Vec<_> = rows
+            .iter()
+            .flat_map(|b| b.active_indices().map(|i| b.get_row(i)[2].clone()))
+            .collect();
+        let unique = size == 4096;
+        let first = if unique { 6554 } else { 13108 };
+        assert_eq!(counts, [first, 6554, 6554, 6554].map(ScalarValue::Int64));
+        let tree = profile.format_tree();
+        assert!(tree.contains("build scan filtered=true"), "{tree}");
+        assert_eq!(tree.contains("unique-passthrough"), unique, "{tree}");
+    }
+}
+
+#[test]
 fn eager_grouping_uses_parquet_key_domains() {
     let dir = TestDir::new("eager_domains");
     let mut ctx = SessionContext::new();
@@ -1806,6 +1864,14 @@ fn semi_and_anti_preserve_candidate_multiplicity_with_unequal_witnesses() {
         let ctx = ctx.with_spill_dir(dir.path());
         let profile = ctx.fixture_query(probe).unwrap().explain_analyze().unwrap();
         assert!(profile.contains("candidate extrema"), "{profile}");
+        // Both predicates see the same candidate row, even when duplicates survive.
+        // The anti join rejects a candidate only if that key has a smaller witness.
+        let both = "SELECT c.id FROM candidates c
+            WHERE EXISTS (SELECT 1 FROM witnesses a WHERE a.k=c.k AND a.x<>c.x)
+            AND NOT EXISTS (SELECT 1 FROM witnesses b WHERE b.k=c.k AND b.x<c.x)
+            ORDER BY c.id";
+        let expected = [4, 4, 9].map(|id| vec![id.to_string()]);
+        assert_eq!(collect_formatted(&ctx, both), expected);
         // This disjunction can match NULL witnesses, so an extrema summary cannot represent it.
         let general = "SELECT c.id FROM candidates c WHERE EXISTS (SELECT 1 FROM witnesses w WHERE c.k=w.k AND (c.x<>w.x OR w.x IS NULL)) ORDER BY c.id";
         let expected = [1, 1, 3, 4, 4, 8, 9, 10].map(|id| vec![id.to_string()]);
@@ -1955,15 +2021,14 @@ fn candidate_join_respects_observed_rows_and_no_scratch_headroom() {
         let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();
         assert!(!profile.contains("candidate extrema"), "{profile}");
 
-        assert_eq!(profile.contains("CandidateReplay"), scratch, "{profile}");
+        assert!(profile.contains("CandidateReplay"), "{profile}");
 
-        // An actually small left would take the new orientation if scratch exists.
-        // A strict no-scratch pool must retain the ordinary probe's streaming option.
+        // A small candidate set fits in the pool with either scratch setting.
         register(&mut ctx, "tiny", 1);
         let sql = "SELECT count(*) FROM tiny p WHERE EXISTS (SELECT 1 FROM witness w WHERE p.k=w.k AND p.v<w.v)";
         assert_eq!(collect_formatted(&ctx, sql), vec![vec!["1"]]);
         let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();
-        assert_eq!(profile.contains("candidate extrema"), scratch, "{profile}");
+        assert!(profile.contains("candidate extrema"), "{profile}");
     }
     // Even when the actual row ratio is favorable, a high-NDV index can exhaust
     // its share. The ordinary Grace build can reuse the captured candidates on disk.
@@ -2302,5 +2367,253 @@ fn independent_quantified_comparison_avoids_all_probe_value_pairs() {
             node.metrics.rows_out
         );
         pending.extend(&node.children);
+    }
+}
+
+#[test]
+fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
+    let dir = TestDir::new("checked_join_offset");
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    for (name, values) in [("bounded", [2, 3]), ("extreme", [2, i64::MAX])] {
+        let file = dir.join(format!("{name}.parquet"));
+        let batch = row_batch(
+            &schema,
+            &[
+                vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+                values.map(ScalarValue::Int64).to_vec(),
+            ],
+        );
+        write_parquet_file(&file, &schema, &[batch], 1).unwrap();
+        ctx.register_parquet(name, vec![file]).unwrap();
+    }
+    fn has_pair(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Join { on, .. } if on.len() >= 2)
+            || plan.children().into_iter().any(has_pair)
+    }
+    let sql = |source| format!("SELECT a.v FROM bounded a, {source} b WHERE a.k=b.k AND a.v=b.v+1");
+    let safe = ctx
+        .fixture_query(&sql("bounded"))
+        .unwrap()
+        .optimized_plan()
+        .unwrap();
+    assert!(has_pair(&safe), "{}", safe.display_tree());
+    assert_eq!(
+        collect_formatted(&ctx, &sql("bounded")),
+        vec![vec!["3".to_owned()]]
+    );
+    let unsafe_query = ctx.fixture_query(&sql("extreme")).unwrap();
+    let fallback = unsafe_query.optimized_plan().unwrap();
+    fn has_offset_filter(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Filter { predicate, .. } if predicate.to_string().contains(" + "))
+            || plan.children().into_iter().any(has_offset_filter)
+    }
+    assert!(
+        !has_pair(&fallback) && has_offset_filter(&fallback),
+        "{}",
+        fallback.display_tree()
+    );
+    let error = unsafe_query.collect().unwrap_err();
+    assert!(
+        format!("{error:?}").to_lowercase().contains("overflow"),
+        "{error:?}"
+    );
+    assert!(collect_formatted(
+        &ctx,
+        "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
+         WHERE a.k=b.k AND a.v=b.v+1",
+    )
+    .is_empty());
+    let ranks = "WITH r AS (SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rn FROM bounded)
+        SELECT a.rn FROM r a, r b WHERE a.k=b.k AND a.rn=b.rn+1";
+    let plan = ctx.fixture_query(ranks).unwrap().optimized_plan().unwrap();
+    assert!(has_pair(&plan), "{}", plan.display_tree());
+    assert_eq!(collect_formatted(&ctx, ranks), vec![vec!["2".to_owned()]]);
+
+    struct PointOnly;
+    impl goose_ir::StatisticsProvider for PointOnly {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Point {
+                    value: 1,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+    }
+    // A point estimate of one would make this addition appear safe, but the
+    // actual second rank overflows. Neither missing stats nor a point is a cap.
+    let near_max = ranks.replace("b.rn+1", "b.rn+9223372036854775806");
+    let query = ctx.fixture_query(&near_max).unwrap();
+    for stats in [None, Some(&PointOnly as &dyn goose_ir::StatisticsProvider)] {
+        let plan = goose_optimizer::Optimizer::new()
+            .optimize_with_stats(query.logical_plan().clone(), stats)
+            .unwrap();
+        assert!(
+            !has_pair(&plan) && has_offset_filter(&plan),
+            "{}",
+            plan.display_tree()
+        );
+    }
+    assert!(query.collect().is_err());
+}
+
+#[test]
+fn fact_partial_preserves_conditional_sum_and_count_states() {
+    let dir = TestDir::new("dimension_case");
+    let mut ctx = SessionContext::new();
+    let fact = Schema::new(vec![
+        Field::new("fk", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+        Field::new("large", DataType::Int64, false),
+    ]);
+    let dim = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("week", DataType::Int64, false),
+        Field::new("day", DataType::Int64, false),
+    ]);
+    let vals = |values: &[i64]| values.iter().copied().map(ScalarValue::Int64).collect();
+    let fb = row_batch(
+        &fact,
+        &[
+            (0..1024).map(|i| ScalarValue::Int64(i % 2)).collect(),
+            (0..1024)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(7)
+                    }
+                })
+                .collect(),
+            (0..1024)
+                .map(|i| {
+                    ScalarValue::Int64(match i {
+                        n if n % 2 == 0 => i64::MAX,
+                        1 | 3 => i64::MAX,
+                        5 | 7 => -i64::MAX,
+                        _ => 7,
+                    })
+                })
+                .collect(),
+        ],
+    );
+    // Duplicate a dimension match in week two; week three has no day two.
+    let db = row_batch(
+        &dim,
+        &[
+            vals(&[0, 1, 1, 0]),
+            vals(&[1, 2, 2, 3]),
+            vals(&[2, 2, 2, 1]),
+        ],
+    );
+    for (name, schema, batch) in [("f", fact, fb), ("d", dim, db)] {
+        let path = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 128).unwrap();
+        ctx.register_parquet(name, vec![path]).unwrap();
+    }
+    let sql="SELECT week, SUM(CASE WHEN day=2 THEN v END), SUM(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END), COUNT(CASE WHEN day=2 THEN v END), COUNT(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END) FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, sql),
+        [
+            ["1", "NULL", "NULL", "0", "0"],
+            ["2", "7168", "7168", "1024", "1024"],
+            ["3", "NULL", "0", "0", "512"]
+        ]
+    );
+
+    // Key 0's partial exceeds i64 before either dimension match tests week = 2.
+    let masked = "SELECT week, SUM(CASE WHEN week=2 THEN large END),
+                         SUM(CASE WHEN week=2 THEN large ELSE CAST(0 AS BIGINT) END)
+                  FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(masked)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, masked),
+        [
+            ["1", "NULL", "0"],
+            ["2", "7112", "7112"],
+            ["3", "NULL", "0"]
+        ]
+    );
+    let selected = masked.replace("week=2", "week=1");
+    let err = ctx.fixture_query(&selected).unwrap().collect().unwrap_err();
+    assert!(
+        format!("{err:?}").to_lowercase().contains("overflow"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn eager_case_subtraction_preserves_overflow_on_matched_and_unmatched_rows() {
+    let dir = TestDir::new("bounded_subtraction");
+    let mut ctx = SessionContext::new();
+    let dims = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("label", DataType::Int64, false),
+    ]);
+    let dim = row_batch(
+        &dims,
+        &[vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(8)]],
+    );
+    let dp = dir.join("d.parquet");
+    write_parquet_file(&dp, &dims, &[dim], 64).unwrap();
+    ctx.register_parquet("d", vec![dp]).unwrap();
+    for (name, risky) in [("safe", false), ("unmatched", true), ("matched", true)] {
+        let schema = Schema::new(
+            ["fk", "a", "b"]
+                .map(|c| Field::new(c, DataType::Int64, false))
+                .to_vec(),
+        );
+        let rows = row_batch(
+            &schema,
+            &[
+                (0..1024)
+                    .map(|i| ScalarValue::Int64(if i == 0 && name == "unmatched" { 2 } else { 1 }))
+                    .collect(),
+                (0..1024)
+                    .map(|i| ScalarValue::Int64(if risky && i == 0 { i64::MAX } else { 2 }))
+                    .collect(),
+                vec![ScalarValue::Int64(-1); 1024],
+            ],
+        );
+        let p = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&p, &schema, &[rows], 64).unwrap();
+        ctx.register_parquet(name, vec![p]).unwrap();
+        let sql=format!("SELECT label,SUM(CASE WHEN a-b>1 THEN 1 ELSE 0 END) FROM {name} JOIN d ON fk=dk GROUP BY label");
+        let df = ctx.fixture_query(&sql).unwrap();
+        if name == "matched" {
+            assert!(df.collect().is_err());
+            continue;
+        }
+        let (_, profile) = df.collect_with_profile().unwrap();
+        assert_eq!(
+            profile.format_tree().contains("(Partial)"),
+            !risky,
+            "{}",
+            profile.format_tree()
+        );
+        assert_eq!(
+            collect_formatted(&ctx, &sql),
+            [["8", if risky { "1023" } else { "1024" }]]
+        );
     }
 }

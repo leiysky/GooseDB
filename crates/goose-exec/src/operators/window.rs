@@ -14,6 +14,7 @@
 
 mod frames;
 mod keys;
+mod rank_cutoffs;
 mod spill;
 mod unordered;
 
@@ -124,17 +125,43 @@ impl RankPrefix {
         })
     }
 
+    pub(crate) fn driver(&self) -> DriverRankPrefix {
+        DriverRankPrefix {
+            prefix: self.clone(),
+            cutoffs: None,
+        }
+    }
+}
+
+pub(crate) struct DriverRankPrefix {
+    prefix: RankPrefix,
+    cutoffs: Option<Box<rank_cutoffs::PartitionCutoffs>>,
+}
+
+impl DriverRankPrefix {
     pub(crate) fn reduce(
-        &self,
+        &mut self,
         batch: RowVector,
         pool: Option<&Arc<MemoryPool>>,
     ) -> exn::Result<RowVector, ExecError> {
+        let prefix = &self.prefix;
+        let batch = if prefix.exprs.len() == 1 && prefix.function == WindowFunc::Rank {
+            rank_cutoffs::filter(
+                batch,
+                &prefix.exprs[0],
+                prefix.limit,
+                pool,
+                &mut self.cutoffs,
+            )?
+        } else {
+            batch
+        };
         let candidates = streaming_bounded_rank_prefilter(
             std::slice::from_ref(&batch),
-            &self.exprs[0],
-            &self.exprs,
-            self.limit,
-            self.function,
+            &prefix.exprs[0],
+            &prefix.exprs,
+            prefix.limit,
+            prefix.function,
             1,
             pool,
         )?;

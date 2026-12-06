@@ -17,6 +17,7 @@ mod bindings;
 pub mod constant_folding;
 pub(crate) mod disjunction;
 pub mod filter_merge;
+pub(crate) mod intersect_inputs;
 pub mod join_reorder;
 pub mod limit_pushdown;
 mod membership;

@@ -26,7 +26,11 @@ pub(super) fn build(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(PipelineSource<'static>, Option<StreamStep>), ExecError> {
     let PhysicalPlan::HashJoin {
-        left, right, on, ..
+        left,
+        right,
+        on,
+        join_type,
+        ..
     } = plan
     else {
         unreachable!()
@@ -39,7 +43,14 @@ pub(super) fn build(
         crate::memory_pool::MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilter");
     let left_schema = left.schema();
     let selectivity = n as f64 / base.max(1) as f64;
-    if n as u64 <= base / crate::planner::build_side::FILTER_RATIO {
+    // An eager grouped probe already needs replayable batches, so a twofold
+    // reduction can justify filtering the dimension without a new materialization.
+    let ratio = if *join_type == JoinType::Inner {
+        2
+    } else {
+        crate::planner::build_side::FILTER_RATIO
+    };
+    if n as u64 <= base / ratio {
         for (i, name) in keys {
             let (l, r) = &on[*i];
             let dt = r.data_type(&right.schema()).map_err(ExecError::from)?;

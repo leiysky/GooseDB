@@ -81,3 +81,31 @@ fn explain_analyze_tree() {
         insta::assert_snapshot!("values", lines);
     });
 }
+
+#[test]
+fn explain_reuses_cte_labels_across_definitions_and_references() {
+    let ctx = SessionContext::new();
+    let sql = "EXPLAIN VERBOSE WITH a(k) AS MATERIALIZED (VALUES (1), (2)),
+        b(k) AS MATERIALIZED (SELECT k FROM a WHERE EXISTS (SELECT k FROM a))
+        SELECT k FROM a UNION ALL SELECT k FROM b";
+    let render = || {
+        let SqlOutput::Explain(tree) = ctx.fixture_output(sql).unwrap() else {
+            panic!("expected EXPLAIN output");
+        };
+        tree
+    };
+    let first = render();
+    assert_eq!(first, render());
+    for label in [
+        "CTE 1:",
+        "CTE 2:",
+        "CteRef 1",
+        "CteRef 2",
+        "SharedCteExec 1:",
+        "SharedCteExec 2:",
+        "CteRefExec 1",
+        "CteRefExec 2",
+    ] {
+        assert!(first.contains(label), "{label} missing from {first}");
+    }
+}

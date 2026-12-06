@@ -35,6 +35,107 @@ pub enum LeftBuild {
     },
 }
 
+/// Adjacent existence filters preserve the same row (including duplicates). Before
+/// pruning slots, place the more selective filter next to the candidate input.
+#[stacksafe::stacksafe]
+pub(super) fn order_witnesses(
+    plan: &mut PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) {
+    plan.for_each_child_mut(|child| order_witnesses(child, catalog));
+    let PhysicalPlan::HashJoin { left, .. } = plan else {
+        return;
+    };
+    let Some(inner) = witness_survival(left, catalog) else {
+        return;
+    };
+    let Some(outer) = witness_survival(plan, catalog) else {
+        return;
+    };
+    if outer >= inner {
+        return;
+    }
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        build_side: outer_side,
+        join_type,
+        on,
+        filter,
+        null_equals_null,
+        ..
+    } = plan
+    else {
+        unreachable!()
+    };
+    let PhysicalPlan::HashJoin {
+        build_side: inner_side,
+        right: other,
+        join_type: other_kind,
+        on: other_keys,
+        filter: other_filter,
+        null_equals_null: other_nulls,
+        ..
+    } = left.as_mut()
+    else {
+        unreachable!()
+    };
+    // Witness slot mappings for this pair are selected after projection pruning.
+    debug_assert!(matches!(inner_side, BuildSide::Right));
+    debug_assert!(matches!(outer_side, BuildSide::Right));
+    std::mem::swap(right, other);
+    std::mem::swap(join_type, other_kind);
+    std::mem::swap(on, other_keys);
+    std::mem::swap(filter, other_filter);
+    std::mem::swap(null_equals_null, other_nulls);
+    order_witnesses(left, catalog);
+}
+
+fn witness_survival(
+    plan: &PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Option<f64> {
+    use goose_ir::stats::estimate_join_cardinality_with_ndvs;
+    use goose_ir::stats::CardinalityEstimate;
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        on,
+        filter,
+        schema,
+        output_projection: None,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    // Restrict reordering to the validated integer comparison and infallible scan
+    // expressions. Each predicate must bind to precisely the same candidate slots.
+    let spec = WitnessSpec::plan(plan, catalog, Some(0.0))?;
+    if !spec.can_filter_scan || *schema != left.schema() {
+        return None;
+    }
+    let rows = |input: &PhysicalPlan| {
+        Some(CardinalityEstimate {
+            est_rows: super::cardinality::estimated_filter_rows(input, catalog)?,
+            base_rows: super::cardinality::plan_base_rows(input, catalog)? as f64,
+        })
+    };
+    let probe = rows(left)?;
+    let ndv = |p, e| super::cardinality::key_ndv(p, super::cardinality::bare(e)?, catalog);
+    let keys = [(ndv(left, &on[0].0), ndv(right, &on[0].1))];
+    let result = estimate_join_cardinality_with_ndvs(
+        probe,
+        rows(right)?,
+        *join_type,
+        1,
+        &keys,
+        filter.as_ref(),
+    );
+    Some(result.est_rows / probe.est_rows.max(1.0))
+}
+
 pub(crate) fn prepare(plan: &mut PhysicalPlan, catalog: &HashMap<String, Arc<dyn TableSource>>) {
     select(plan, catalog, &HashMap::new());
 }
@@ -89,6 +190,8 @@ pub struct WitnessSpec {
     pub(crate) right_value: usize,
     pub(crate) comparison: BinaryOp,
     pub(crate) witness_rows: u64,
+    pub(crate) candidate_rows: Option<usize>,
+    pub(crate) candidate_width: usize,
     pub(crate) can_filter_scan: bool,
 }
 
@@ -258,6 +361,8 @@ impl WitnessSpec {
             right_value,
             comparison,
             witness_rows,
+            candidate_rows: preserved.map(|rows| rows.ceil() as usize),
+            candidate_width: l.nominal_row_bytes(),
             can_filter_scan: can_filter_scan
                 && spec.limit.is_none()
                 && spec.filters.iter().all(safe),
@@ -274,6 +379,18 @@ pub(crate) fn small_preserved(rows: f64, base: f64) -> bool {
     base >= 4096.0 && selective(rows, base)
 }
 
+pub(super) fn prepare_grouped_probe(
+    plan: &mut PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    groups: f64,
+) {
+    if let Some(selected) = membership(plan, catalog, groups) {
+        if let PhysicalPlan::HashJoin { build_side, .. } = plan {
+            *build_side = BuildSide::Left(selected);
+        }
+    }
+}
+
 fn membership(
     p: &PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -282,7 +399,7 @@ fn membership(
     let PhysicalPlan::HashJoin {
         left,
         right,
-        join_type: JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left,
+        join_type,
         on,
         null_equals_null,
         ..
@@ -294,7 +411,24 @@ fn membership(
         return None;
     }
     let base = crate::engine::plan_base_rows(right, catalog)?;
-    if !small_preserved(preserved, base as f64) {
+    let eligible = match join_type {
+        JoinType::Inner => {
+            matches!(
+                left.as_ref(),
+                PhysicalPlan::HashAgg {
+                    mode: HashAggMode::Partial,
+                    ..
+                }
+            ) && base >= 4096
+                && super::cardinality::estimated_filter_rows(right, catalog)
+                    .is_some_and(|rows| preserved < rows)
+        }
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left => {
+            small_preserved(preserved, base as f64)
+        }
+        _ => false,
+    };
+    if !eligible {
         return None;
     }
     let left_schema = left.schema();
@@ -398,6 +532,8 @@ mod tests {
                     right_value: 1,
                     comparison: op,
                     witness_rows: 0,
+                    candidate_rows: None,
+                    candidate_width: 0,
                     can_filter_scan: true,
                 };
                 let left = Schema::new(vec![

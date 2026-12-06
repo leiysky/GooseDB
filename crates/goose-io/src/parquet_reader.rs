@@ -366,9 +366,15 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
 
 #[derive(Clone, Default)]
 struct ColumnEstimates {
-    ndv: OnceLock<Option<Estimate<u64>>>,
+    ndv: OnceLock<Option<DistinctCounts>>,
     frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
     bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
+}
+
+#[derive(Clone, Copy)]
+struct DistinctCounts {
+    including_null: Estimate<u64>,
+    non_null: Estimate<u64>,
 }
 
 /// Groups with equal bounds and NDV contribute the same fraction for any literal.
@@ -1053,7 +1059,17 @@ impl ParquetTableSource {
         &self.keys
     }
 
-    fn column_ndv(&self, col: usize) -> Option<Estimate<u64>> {
+    fn distinct_counts(&self, name: &str) -> Option<DistinctCounts> {
+        let col = self.schema.index_of(name)?;
+        if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
+            return None;
+        }
+        *self.column_estimates[col]
+            .ndv
+            .get_or_init(|| self.column_ndv(col))
+    }
+
+    fn column_ndv(&self, col: usize) -> Option<DistinctCounts> {
         let integer = |v: &ScalarValue| match v {
             ScalarValue::Date32(n) => Some(i128::from(*n)),
             _ => v.as_integer(),
@@ -1071,7 +1087,9 @@ impl ParquetTableSource {
         let mut distinct_sum = Some(0u64);
         let mut largest_group = 0;
         let mut previous_max: Option<&ScalarValue> = None;
-        let mut disjoint = true;
+        // Nondecreasing integer ranges can share their boundary key. Subtract
+        // it once at each transition to retain a lower estimate for the union.
+        let mut shared_endpoints = Some(0_u64);
         let mut proven_null = false;
         let mut has_null = false;
         for file in &self.files {
@@ -1123,20 +1141,21 @@ impl ParquetTableSource {
                         .then(|| rg.column(leaves.start).statistics())?
                         .and_then(|s| s.distinct_count_opt())
                 });
-                if disjoint {
-                    disjoint = st
-                        .min
-                        .as_ref()
-                        .zip(st.max.as_ref())
-                        .is_some_and(|(low, high)| {
-                            let separated = !low.data_type().is_float()
-                                && previous_max.is_none_or(|last| {
-                                    low.sql_partial_cmp(last).is_some_and(|order| order.is_gt())
-                                });
-                            previous_max = Some(high);
-                            separated
-                        });
-                }
+                shared_endpoints = shared_endpoints.and_then(|shared| {
+                    let low = st.min.as_ref()?;
+                    let high = st.max.as_ref()?;
+                    if low.data_type().is_float() {
+                        return None;
+                    }
+                    let last = previous_max.replace(high);
+                    match last.map(|v| low.sql_partial_cmp(v)) {
+                        None | Some(Some(std::cmp::Ordering::Greater)) => Some(shared),
+                        Some(Some(std::cmp::Ordering::Equal)) if integer(low).is_some() => {
+                            shared.checked_add(1)
+                        }
+                        _ => None,
+                    }
+                });
                 largest_group = largest_group.max(count.unwrap_or(0));
                 distinct_sum = distinct_sum
                     .zip(count)
@@ -1154,28 +1173,35 @@ impl ParquetTableSource {
                 .chain(bytes.and_then(metadata::ByteDomain::ndv))
                 .min()?
         };
-        let limit = estimate
-            .saturating_add(u64::from(has_null))
-            .min(self.total_rows.costing_value());
-        // A row-group NDV sum is a valid ceiling. Overlap between groups is unknown.
-        // Without row-group counts keep the existing bound-only evidence.
-        if distinct_sum.is_none() || largest_group == 0 || same_value {
-            return Some(Estimate::Upper {
-                limit,
-                source: Provenance::ParquetFooter,
+        // A missing count leaves only the ceiling. For ordered ranges with
+        // complete counts, add every group and remove shared boundary values.
+        let point = distinct_sum
+            .filter(|_| largest_group > 0 && !same_value)
+            .map(|sum| {
+                shared_endpoints.map_or(largest_group, |n| sum.saturating_sub(n).max(largest_group))
             });
-        }
-        let lower = if disjoint {
-            distinct_sum.unwrap_or(largest_group)
-        } else {
-            largest_group
+        let domain = |include_null: bool| {
+            let limit = estimate
+                .saturating_add(u64::from(include_null && has_null))
+                .min(self.total_rows.costing_value());
+            match point {
+                Some(value) => Estimate::Capped {
+                    point: value
+                        .saturating_add(u64::from(include_null && proven_null))
+                        .min(limit),
+                    point_source: Provenance::Distribution,
+                    limit,
+                    limit_source: Provenance::ParquetFooter,
+                },
+                None => Estimate::Upper {
+                    limit,
+                    source: Provenance::ParquetFooter,
+                },
+            }
         };
-        let lower = lower.saturating_add(u64::from(proven_null)).min(limit);
-        Some(Estimate::Capped {
-            point: lower,
-            point_source: Provenance::Distribution,
-            limit,
-            limit_source: Provenance::ParquetFooter,
+        Some(DistinctCounts {
+            including_null: domain(true),
+            non_null: domain(false),
         })
     }
 
@@ -1633,6 +1659,14 @@ impl TableSource for ParquetTableSource {
         Some(bytes)
     }
 
+    fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
+        let stats = self.column_stats(name)?;
+        Some((
+            stats.min_value?.as_integer()?,
+            stats.max_value?.as_integer()?,
+        ))
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.physical_schema.index_of(name)?;
         if !self.lazy_files.is_empty() {
@@ -1689,13 +1723,11 @@ impl TableSource for ParquetTableSource {
     }
 
     fn distinct_estimate(&self, name: &str) -> Option<Estimate<u64>> {
-        let col = self.schema.index_of(name)?;
-        if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
-            return None;
-        }
-        *self.column_estimates[col]
-            .ndv
-            .get_or_init(|| self.column_ndv(col))
+        Some(self.distinct_counts(name)?.including_null)
+    }
+
+    fn equi_join_distinct_estimate(&self, name: &str) -> Option<Estimate<u64>> {
+        Some(self.distinct_counts(name)?.non_null)
     }
 
     fn estimated_distinct_count(&self, name: &str) -> Option<u64> {

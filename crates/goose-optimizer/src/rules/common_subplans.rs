@@ -17,10 +17,16 @@ use std::collections::HashMap;
 
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
+use goose_ir::stats::cardinality::distinct_tuple_bound;
+use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::stats::cardinality::source_column;
 use goose_ir::transform_plan_up;
 use goose_ir::CteDef;
 use goose_ir::Expr;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 
 use super::bindings::canonical;
@@ -172,16 +178,103 @@ struct Consumer<'a> {
     residual: Vec<Expr>,
 }
 
+/// The join immediately consuming a candidate, through any passthrough projection.
+#[derive(Clone, Copy)]
+struct Lookup<'a> {
+    input: &'a LogicalPlan,
+    input_key: &'a Expr,
+    distinct: Option<&'a LogicalPlan>,
+    dimension: &'a LogicalPlan,
+    dimension_key: &'a Expr,
+}
+
+fn base_scan(mut plan: &LogicalPlan) -> Option<&TableScanSpec> {
+    loop {
+        match plan {
+            LogicalPlan::TableScan(s) => return Some(s),
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+            _ => return None,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct LookupKeys<'a> {
+    fact: (&'a str, String),
+    dimension: (&'a str, String),
+}
+
+impl<'a> Lookup<'a> {
+    fn cost(self, stats: &dyn StatisticsProvider) -> Option<(LookupKeys<'a>, f64, f64)> {
+        let scan = base_scan(self.dimension)?;
+        if scan.filters.is_empty() || scan.limit.is_some() {
+            return None;
+        }
+        let rows = stats
+            .table_stats(&scan.table_name)?
+            .num_rows?
+            .costing_value();
+        if rows == 0 {
+            return None;
+        }
+        let keys = LookupKeys {
+            fact: source_column(self.input, self.input_key)?,
+            dimension: source_column(self.dimension, self.dimension_key)?,
+        };
+        let fraction = estimate_cardinality(self.dimension, Some(stats)).est_rows / rows as f64;
+        let joined = estimate_cardinality(self.input, Some(stats)).est_rows * fraction.min(1.0);
+        let output = self
+            .distinct
+            .and_then(|p| distinct_tuple_bound(p, stats))
+            .map_or(joined, |n| joined.min(n as f64));
+        Some((keys, joined, output))
+    }
+}
+
+/// Even perfectly overlapping consumer predicates must spool the largest
+/// filtered join. Independent consumers can also deduplicate their own
+/// projections. Require a twofold reduction in estimated rows to pay for
+/// reopening the two simple scan inputs; leave other shared plans alone.
+fn prefer_independent<'a>(
+    uses: impl Iterator<Item = Option<&'a Lookup<'a>>>,
+    stats: &dyn StatisticsProvider,
+) -> bool {
+    let mut keys = None;
+    let mut spool = 0.0_f64;
+    let mut independent = 0.0;
+    for lookup in uses {
+        let Some((other, joined, output)) = lookup.and_then(|u| u.cost(stats)) else {
+            return false;
+        };
+        if keys.as_ref().is_some_and(|k| *k != other) {
+            return false;
+        }
+        keys = Some(other);
+        spool = spool.max(joined);
+        independent += output;
+    }
+    spool > 2.0 * independent
+}
+
 /// Group by inexpensive tree shape before binding every expression. A shape hash
 /// only selects candidates. Structural equality of positional keys decides sharing.
 #[derive(Default)]
 struct Candidates<'a> {
     buckets: HashMap<u64, Vec<(usize, &'a LogicalPlan)>>,
     ends: Vec<usize>,
+    lookups: HashMap<usize, Lookup<'a>>,
     last_id: u64,
 }
 impl<'a> Candidates<'a> {
-    fn visit(&mut self, p: &'a LogicalPlan, inside: bool) -> u64 {
+    fn visit(
+        &mut self,
+        p: &'a LogicalPlan,
+        inside: bool,
+        consumer: Option<Lookup<'a>>,
+        distinct: Option<&'a LogicalPlan>,
+    ) -> u64 {
         use std::hash::Hash;
         use std::hash::Hasher;
 
@@ -210,9 +303,47 @@ impl<'a> Candidates<'a> {
             }
             _ => inside,
         };
+        if let Some(lookup) = consumer {
+            if matches!(p, LogicalPlan::Join { join_type: JoinType::Inner, left, right, filter: None, .. }
+                if base_scan(left).is_some() && base_scan(right).is_some())
+            {
+                self.lookups.insert(pos, lookup);
+            }
+        }
         let mut child_shape = None;
-        for c in p.children() {
-            let shape = self.visit(c, inside);
+        for (side, c) in p.children().into_iter().enumerate() {
+            let lookup = match p {
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    on,
+                    join_type: JoinType::Inner,
+                    filter: None,
+                    ..
+                } if on.len() == 1 => {
+                    let (l, r) = &on[0];
+                    let (input_key, dimension_key, dimension) = if side == 0 {
+                        (l, r, right)
+                    } else {
+                        (r, l, left)
+                    };
+                    Some(Lookup {
+                        input: c,
+                        distinct,
+                        input_key,
+                        dimension,
+                        dimension_key,
+                    })
+                }
+                LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. } => consumer,
+                _ => None,
+            };
+            let distinct = match p {
+                LogicalPlan::Distinct { input } => Some(input.as_ref()),
+                LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. } => distinct,
+                _ => None,
+            };
+            let shape = self.visit(c, inside, lookup, distinct);
             shape.hash(&mut hash);
             child_shape = Some(shape);
         }
@@ -238,11 +369,18 @@ impl OptimizerRule for CommonSubplans {
     fn name(&self) -> &'static str {
         "CommonSubplans"
     }
-    fn optimize(&self, mut plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        self.optimize_with_stats(plan, None)
+    }
+    fn optimize_with_stats(
+        &self,
+        mut plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
         // sink staging always see `Sink` as the root operator.
         if let LogicalPlan::Sink { input, spec } = &mut plan {
-            let (opt_input, changed) = self.optimize(input.take())?;
+            let (opt_input, changed) = self.optimize_with_stats(input.take(), stats)?;
             **input = opt_input;
             let _ = spec;
             return Ok((plan, changed));
@@ -322,7 +460,7 @@ impl OptimizerRule for CommonSubplans {
             map_plan_children(p, |child| apply(child, pos, ends, matches, created))
         }
         let mut candidates = Candidates::default();
-        candidates.visit(&plan, false);
+        candidates.visit(&plan, false, None, None);
         let original_last = candidates.last_id;
         let mut matches = HashMap::new();
         for bucket in candidates.buckets.into_values().filter(|b| b.len() > 1) {
@@ -348,6 +486,11 @@ impl OptimizerRule for CommonSubplans {
                 }
             }
             for group in exact.into_values().filter(|g| g.len() > 1) {
+                if stats.is_some_and(|s| {
+                    prefer_independent(group.iter().map(|(pos, ..)| candidates.lookups.get(pos)), s)
+                }) {
+                    continue;
+                }
                 let Some((first, definition, payload, _)) = group
                     .iter()
                     .filter(|(_, _, _, rest)| rest.is_empty())
@@ -451,6 +594,63 @@ mod tests {
     use goose_ir::TableScanSpec;
 
     use super::*;
+    #[test]
+    fn independently_restrict_repeated_joins_only_when_lookups_are_selective() {
+        use goose_ir::col;
+        use goose_ir::lit;
+
+        use crate::test_utils::inner_join;
+        use crate::test_utils::scan;
+        use crate::test_utils::MockStats;
+
+        let stats =
+            MockStats::rows([("sales", 100_000), ("items", 100), ("days", 365)]).with_ndvs([
+                ("sales", "sku", 100),
+                ("items", "id", 100),
+                ("days", "month", 12),
+                ("days", "year", 4),
+            ]);
+        let sales_items = inner_join(
+            scan("sales", &["sku", "sold"]),
+            scan("items", &["id"]),
+            vec![(col("sku"), col("id"))],
+        );
+        let branch = |column, value| {
+            let mut days = scan("days", &["date", "month", "year"]);
+            let LogicalPlan::TableScan(ref mut spec) = days else {
+                unreachable!()
+            };
+            spec.filters = vec![col(column).eq(lit(value))];
+            inner_join(sales_items.clone(), days, vec![(col("sold"), col("date"))])
+        };
+        let union = |l: LogicalPlan, r| LogicalPlan::Union {
+            all: true,
+            schema: l.schema(),
+            inputs: vec![l, r],
+        };
+        let output = |input| crate::test_utils::project(input, vec![col("id")]);
+        let divergent = union(
+            output(branch("month", 1_i64)),
+            LogicalPlan::Distinct {
+                input: Box::new(output(branch("year", 1999))),
+            },
+        );
+        assert!(CommonSubplans.optimize(divergent.clone()).unwrap().1);
+        assert!(
+            !CommonSubplans
+                .optimize_with_stats(divergent, Some(&stats))
+                .unwrap()
+                .1
+        );
+        let similar = union(branch("month", 1), branch("month", 2));
+        assert!(
+            CommonSubplans
+                .optimize_with_stats(similar, Some(&stats))
+                .unwrap()
+                .1
+        );
+    }
+
     #[test]
     fn self_join_qualifiers_cannot_share_the_wrong_side() {
         let scan = |name: &str| {

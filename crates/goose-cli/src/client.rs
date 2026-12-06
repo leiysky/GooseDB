@@ -242,6 +242,7 @@ impl Remote {
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
         let n = |key: &str| p[key].as_u64().unwrap_or(0);
         goose_dataframe::ExecutionProgressSnapshot {
+            cpu: p["cpu_ns"].as_u64().zip(p["cpu_capacity"].as_u64()),
             phase: p["phase"].as_str().unwrap_or("running").to_owned(),
             current_stage: n("current_stage"),
             total_stages: n("total_stages"),
@@ -255,8 +256,8 @@ impl Remote {
         }
     }
 
-    pub(crate) async fn wait(&self, id: u64) -> exn::Result<Value, CliError> {
-        let mut progress = repl::ProgressLine::new();
+    pub(crate) async fn wait(&self, id: u64, color: bool) -> exn::Result<Value, CliError> {
+        let mut progress = repl::ProgressLine::new(color);
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
         loop {
             let j = self
@@ -440,8 +441,9 @@ impl Remote {
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
-        let mut job: goose_control::JobRecord = serde_json::from_value(self.wait(id).await?)
-            .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let mut job: goose_control::JobRecord =
+            serde_json::from_value(self.wait(id, settings.editor.color).await?)
+                .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
         let mut request = self
             .http
             .get(format!("{}/api/v1/jobs/{id}/results", self.base))

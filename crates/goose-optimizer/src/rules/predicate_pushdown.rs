@@ -28,6 +28,8 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
 
+mod offset;
+
 use super::bindings::expr_has_subquery_or_outer;
 use super::bindings::push_child_filter;
 use super::bindings::unalias;
@@ -48,7 +50,15 @@ impl OptimizerRule for PredicatePushdown {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        let res = push_in_scope(plan, &HashMap::new())?;
+        self.optimize_with_stats(plan, None)
+    }
+
+    fn optimize_with_stats(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        let res = push_in_scope(plan, &HashMap::new(), &HashMap::new(), stats)?;
         Ok((res.data, res.transformed))
     }
 }
@@ -57,26 +67,32 @@ impl OptimizerRule for PredicatePushdown {
 fn push_in_scope(
     mut plan: LogicalPlan,
     scope: &HashMap<u64, LogicalProperties>,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Result<Transformed<LogicalPlan>, IrError> {
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
         let mut scoped = scope.clone();
+        let mut definitions = definitions.clone();
         let mut changed = false;
         for def in ctes {
             scoped.remove(&def.id);
-            let result = push_in_scope(def.plan.take(), &scoped)?;
+            definitions.remove(&def.id);
+            let result = push_in_scope(def.plan.take(), &scoped, &definitions, stats)?;
             def.plan = result.data;
             changed |= result.transformed;
+            definitions.insert(def.id, &def.plan);
             scoped.insert(def.id, LogicalProperties::in_scope(&def.plan, &scoped));
         }
-        let result = push_in_scope(body.take(), &scoped)?;
+        let result = push_in_scope(body.take(), &scoped, &definitions, stats)?;
         **body = result.data;
         return Ok(Transformed {
             data: plan,
             transformed: changed || result.transformed,
         });
     }
-    let result = push_node(plan, scope)?;
-    let mut children = goose_ir::map_plan_children(result.data, |p| push_in_scope(p, scope))?;
+    let result = push_node(plan, scope, definitions, stats)?;
+    let mut children =
+        goose_ir::map_plan_children(result.data, |p| push_in_scope(p, scope, definitions, stats))?;
     children.transformed |= result.transformed;
     Ok(children)
 }
@@ -84,6 +100,8 @@ fn push_in_scope(
 fn push_node(
     mut node: LogicalPlan,
     scope: &HashMap<u64, LogicalProperties>,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Result<Transformed<LogicalPlan>, IrError> {
     match &mut node {
         LogicalPlan::Join {
@@ -150,7 +168,7 @@ fn push_node(
                 }
                 factor_common_conjuncts(node)
             })?;
-            let mut result = push_filter_through(input.take(), norm.data)?;
+            let mut result = push_filter_through(input.take(), norm.data, definitions, stats)?;
             result.transformed |= norm.transformed || folded.transformed;
             Ok(result)
         }
@@ -216,6 +234,8 @@ fn split_mapped_conjuncts(
 fn push_filter_through(
     mut input: LogicalPlan,
     predicate: Expr,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Result<Transformed<LogicalPlan>, IrError> {
     let conjuncts = split_conjunction(predicate.clone());
     match &mut input {
@@ -361,7 +381,7 @@ fn push_filter_through(
                 }
             }
             let combined = combine_conjunction(merged).unwrap();
-            let res = push_filter_through(inner.take(), combined)?;
+            let res = push_filter_through(inner.take(), combined, definitions, stats)?;
             Ok(Transformed::yes(res.data))
         }
         LogicalPlan::Project {
@@ -476,7 +496,10 @@ fn push_filter_through(
                     keep_above.push(c);
                     continue;
                 }
-                if !goose_function::expr_is_infallible(&c, Some(schema)) {
+                if !goose_function::expr_is_infallible(&c, Some(schema))
+                    && !(matches!(*join_type, JoinType::Inner | JoinType::Cross)
+                        && offset::safe_equality(&c, left, right, &columns, definitions, stats))
+                {
                     keep_above.push(c);
                     continue;
                 }

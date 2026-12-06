@@ -6,11 +6,31 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Log distributed scheduling, worker membership, fragment outcomes and recovery as JSON on service stderr.
 
+- Reuse the input memory reservation when the finest ROLLUP level only reorders columns. On single-process TPC-DS SF100 query 67 with 16 cores, this reduced elapsed time by 7.5% across three paired cold reads.
+
+- Size each buffered ROLLUP level from its input rows and available query memory. This reduced single-process TPC-DS SF100 query 18 elapsed time by 31.6% in three paired cold runs.
+
+- Number common table expressions by first appearance in each displayed plan so repeated EXPLAIN output is stable.
+
+- Avoid spooling a repeated inner join when selective consumers can reduce their independent results to a much smaller set of rows.
+
+- Deduplicate highly repetitive inputs before an INTERSECT DISTINCT when their projected columns have a small source domain.
+
+- Use exact integer membership when its bitmap fits the query budget and costs less than the hash lookup it replaces. A selective inner join can also filter the preceding join’s build scan. In a single-process SF100 run, forwarding customer keys to the orders scan reduced TPC-H Q8 from 3.947 to 3.505 seconds.
+
+- Fit selective integer join filters within the existing memory budget. On single-process TPC-H SF100 Q3 this reduced rows passed from the lineitem scan to the join by 96% and query time by 11%.
+- Retain small Parquet decimal dictionaries through row-group scanning and expand their values in execution batches.
+
+- Order adjacent eligible semi and anti joins by estimated surviving rows. Single-node SF100 TPC-H Q21 median wall time fell from 6.577 to 5.948 seconds.
+
+- In a finite memory pool without scratch storage, use the smaller candidate input for eligible semi and anti joins when it fits. On single-node SF100 TPC-H Q21 with a 96 GiB pool, median wall time fell from 13.186 to 6.572 seconds.
+
 - Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
 - Count backing-store GETs and bytes across remote readers sharing a process cache.
+- Reuse preaggregated join keys to filter a local dimension scan. On TPC-H SF100 Q10, the customer scan returns 3.88 million of 15 million rows and the final grouping can reuse verified unique keys.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
 
-- Long-running CLI queries show scan progress and rows/s and MB/s on terminal stderr.
+- Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show an eight-second history of query CPU utilization alongside the numeric scan percentage.
 
 - Estimate Parquet equality and IN filters from row-group statistics. EXPLAIN distinguishes the estimated distinct count from its upper bound when groups overlap.
 

@@ -62,6 +62,24 @@ pub(crate) fn prefix_chain(sets: &[Vec<Expr>], n: usize) -> bool {
             ok
         })
 }
+/// Prepare the swaps once for all batches at the finest level. The suffix of
+/// `order` contains exactly the input columns not yet used by the projection.
+fn permutation_swaps(indices: &[usize], width: usize) -> Option<Vec<(usize, usize)>> {
+    if indices.len() != width {
+        return None;
+    }
+    let mut order: Vec<_> = (0..width).collect();
+    let mut swaps = Vec::new();
+    for (target, source) in indices.iter().enumerate() {
+        let from = target + order[target..].iter().position(|i| i == source)?;
+        if from != target {
+            order.swap(target, from);
+            swaps.push((target, from));
+        }
+    }
+    Some(swaps)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The executor consumes the grouping operator inputs and driver configuration"
@@ -137,16 +155,9 @@ pub(crate) fn execute(
             metrics.clone(),
         )?
         .with_memory_pool(pool);
-        if config.num_drivers > 1 {
-            agg.enable_shared_partitions(
-                &partial_schema,
-                config.num_drivers,
-                config.memory_limit_bytes,
-                false,
-            );
-        }
         let specs = agg.agg_specs.clone();
-        if batches.iter().all(|(b, _)| b.active_rows() == 0) {
+        let rows = batches.iter().map(|(batch, _)| batch.active_rows()).sum();
+        if rows == 0 {
             if partial_result_types.is_some() || shard.is_some_and(|(id, _)| id != 0) {
                 return Ok(());
             }
@@ -192,15 +203,31 @@ pub(crate) fn execute(
             // Input batches were already finalized by an upstream HashAgg on the exact same
             // finest-level keys, so every Level-0 key is unique across all batches. Project
             // directly without a redundant full hash-table rebuild and merge.
-            batches = run_partition_merge_tasks(batches, count, |(b, _charge)| {
+            let swaps = permutation_swaps(&indices, input.len());
+            batches = run_partition_merge_tasks(batches, count, |(mut b, charge)| {
+                if b.active_rows() == 0 {
+                    return Ok(vec![]);
+                }
+                // Reordering handles in their original Vec preserves both its private
+                // capacity and every backing allocation registered with the input pool.
+                let same_pool = charge.pool().map(Arc::as_ptr) == pool.map(Arc::as_ptr);
+                if let Some(swaps) = swaps
+                    .as_ref()
+                    .filter(|_| b.selection.is_none() && same_pool)
+                {
+                    for &(a, b_col) in swaps {
+                        b.columns.swap(a, b_col);
+                    }
+                    let projected =
+                        RowVector::new_with_rows(partial_schema.clone(), b.columns, b.num_rows)
+                            .map_err(ExecError::from_vector)?;
+                    return Ok(vec![(projected, charge)]);
+                }
                 let b = if b.selection.is_some() {
                     b.compact()
                 } else {
                     b
                 };
-                if b.num_rows == 0 {
-                    return Ok(vec![]);
-                }
                 let projected = RowVector::new_with_rows(
                     partial_schema.clone(),
                     indices.iter().map(|&i| b.column(i).clone()).collect(),
@@ -210,6 +237,13 @@ pub(crate) fn execute(
                 Ok(vec![charge_partial(projected)?])
             })?;
         } else {
+            agg.enable_shared_partitions(
+                &partial_schema,
+                config.num_drivers,
+                config.memory_limit_bytes,
+                false,
+            );
+            agg.size_rollup_partitions(rows, count);
             let tasks = (0..count).collect::<Vec<_>>();
             let states = run_partition_merge_tasks(tasks, count, |d| {
                 let mut state = agg.new_driver_state();
@@ -540,6 +574,20 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(overflow.code, goose_ir::ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn finest_level_reuses_only_an_exact_column_permutation() {
+        let mut columns = [0, 1, 2, 3];
+        let desired = [2, 0, 3, 1];
+        for (a, b) in permutation_swaps(&desired, columns.len()).unwrap() {
+            columns.swap(a, b);
+        }
+        assert_eq!(columns, desired);
+        assert_eq!(permutation_swaps(&[0, 1, 2], 3), Some(vec![]));
+        assert_eq!(permutation_swaps(&[1, 0], 3), None);
+        assert_eq!(permutation_swaps(&[0, 2, 2], 3), None);
+        assert_eq!(permutation_swaps(&[3, 0, 1], 3), None);
     }
 
     #[test]

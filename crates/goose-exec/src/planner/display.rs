@@ -16,13 +16,18 @@
 
 use std::fmt::Write as _;
 
+use goose_ir::display::cte_label;
+use goose_ir::display::with_cte_labels;
+
 use super::*;
 
 impl PhysicalPlan {
     pub fn display_tree(&self) -> String {
-        let mut out = String::new();
-        self.fmt_node(0, &mut out);
-        out
+        with_cte_labels(|| {
+            let mut out = String::new();
+            self.fmt_node(0, &mut out);
+            out
+        })
     }
 
     fn fmt_node(&self, indent: usize, out: &mut String) {
@@ -106,6 +111,11 @@ impl PhysicalPlan {
                 };
                 let side = match build_side {
                     BuildSide::Right => "",
+                    BuildSide::Left(LeftBuild::Membership { .. })
+                        if *join_type == JoinType::Inner =>
+                    {
+                        ", build=right (filtered by grouped probe)"
+                    }
                     BuildSide::Left(LeftBuild::Membership { .. }) => {
                         ", build=left (membership filter)"
                     }
@@ -198,7 +208,7 @@ impl PhysicalPlan {
                 let _ = writeln!(out, "{pad}WithCtesExec");
                 let child_pad = "  ".repeat(indent + 1);
                 for cte in ctes {
-                    let _ = writeln!(out, "{child_pad}SharedCteExec {}:", cte.id);
+                    let _ = writeln!(out, "{child_pad}SharedCteExec {}:", cte_label(cte.id));
                     cte.plan.fmt_node(indent + 2, out);
                 }
                 let _ = writeln!(out, "{child_pad}Body:");
@@ -206,7 +216,7 @@ impl PhysicalPlan {
                 return;
             }
             PhysicalPlan::CteRef { id, .. } => {
-                let _ = writeln!(out, "{pad}CteRefExec {id}");
+                let _ = writeln!(out, "{pad}CteRefExec {}", cte_label(*id));
             }
             PhysicalPlan::ExchangeSource { exchange_id, .. } => {
                 let _ = writeln!(out, "{pad}ExchangeSourceExec: id={exchange_id}");

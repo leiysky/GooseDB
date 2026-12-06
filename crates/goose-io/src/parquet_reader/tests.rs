@@ -148,6 +148,63 @@ fn sparse_stages_keep_required_membership_and_static_predicates() {
 }
 
 #[test]
+fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    let ty = parse_message_type("message root { REQUIRED INT64 orders; REQUIRED INT64 parts; }")
+        .unwrap();
+    let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+    let columns = [40_000, 460_000]
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            ColumnChunkMetaData::builder(desc.column(index))
+                .set_total_compressed_size(bytes)
+                .set_total_uncompressed_size(983_040)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let group = RowGroupMetaData::builder(desc)
+        .set_num_rows(122_880)
+        .set_column_metadata(columns)
+        .build()
+        .unwrap();
+    let schema = Schema::new(vec![
+        Field::new("orders", DataType::Int64, false),
+        Field::new("parts", DataType::Int64, false),
+    ]);
+    let first_column = |bloom_fraction, exact_fraction| {
+        let orders = RuntimeFilter::from_i64_range("orders", 0, 63, bloom_fraction)
+            .with_integer_bloom([0, 1].into_iter(), 2)
+            .unwrap();
+        let parts = RuntimeFilter::from_exact_i64_bitset("parts", 0, 63, vec![1], exact_fraction);
+        let stages = super::filter::collect_early_stages(
+            &[0, 1],
+            &schema,
+            &group,
+            None,
+            &[orders, parts],
+            &[],
+        );
+        stages[0].col_idx
+    };
+    // Both columns unpack the same number of fixed-width values. Prefer the
+    // selective bitmap here, but a more selective Bloom can still run first.
+    assert_eq!(first_column(0.06, 0.007), 1);
+    assert_eq!(first_column(0.06, 0.06), 1);
+    assert_eq!(first_column(0.01, 0.95), 0);
+}
+
+#[test]
 fn rg_stats_refine_range_rf_and_inequality_selectivity() {
     let stats = ColumnStats {
         min: Some(ScalarValue::Int64(0)),
@@ -747,29 +804,35 @@ fn overlapping_row_groups_keep_a_point_and_a_separate_ceiling() {
     use crate::ParquetTableSource;
     use crate::TableSource;
 
-    let schema = parse_message_type("message data { REQUIRED INT32 k; }").unwrap();
-    let mut writer =
-        SerializedFileWriter::new(Vec::new(), std::sync::Arc::new(schema), Default::default())
-            .unwrap();
-    // The first two row groups overlap completely. The last has a disjoint domain.
-    for values in [[1, 1, 3, 3], [1, 1, 3, 3], [10, 10, 12, 12]] {
-        let mut group = writer.next_row_group().unwrap();
-        let mut col = group.next_column().unwrap().unwrap();
-        col.typed::<Int32Type>()
-            .write_batch_with_statistics(
-                &values,
-                None,
-                None,
-                Some(&values[0]),
-                Some(&values[3]),
-                Some(2),
-            )
-            .unwrap();
-        col.close().unwrap();
-        group.close().unwrap();
-    }
-    let source =
-        ParquetTableSource::from_bytes("data", writer.into_inner().unwrap().into()).unwrap();
+    let source = |groups: [[i32; 4]; 3]| {
+        let schema = parse_message_type("message data { REQUIRED INT32 k; }").unwrap();
+        let mut writer =
+            SerializedFileWriter::new(Vec::new(), std::sync::Arc::new(schema), Default::default())
+                .unwrap();
+        for values in groups {
+            let mut group = writer.next_row_group().unwrap();
+            let mut col = group.next_column().unwrap().unwrap();
+            col.typed::<Int32Type>()
+                .write_batch_with_statistics(
+                    &values,
+                    None,
+                    None,
+                    Some(&values[0]),
+                    Some(&values[3]),
+                    Some(2),
+                )
+                .unwrap();
+            col.close().unwrap();
+            group.close().unwrap();
+        }
+        ParquetTableSource::from_bytes("data", writer.into_inner().unwrap().into()).unwrap()
+    };
+    // Sorted sparse keys: two groups share only a boundary, then a gap.
+    let touching = source([[1, 1, 3, 3], [3, 3, 9, 9], [12, 12, 15, 15]]);
+    let estimate = touching.distinct_estimate("k").unwrap();
+    assert_eq!(estimate.point(), Some(5));
+    assert_eq!(estimate.upper_bound(), Some(6));
+    let source = source([[1, 1, 3, 3], [1, 1, 3, 3], [10, 10, 12, 12]]);
     let ndv = source.distinct_estimate("k").unwrap();
     assert_eq!(ndv.upper_bound(), Some(6));
     assert!((2..6).contains(&ndv.costing_value()));
@@ -836,6 +899,20 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     assert_eq!(table.estimated_distinct_count("sparse"), Some(6));
     assert_eq!(table.estimated_distinct_count("floats"), None);
     assert_eq!(table.estimated_distinct_count("code"), Some(4));
+    for (key, expected) in [
+        ("constant", 1),
+        ("missing", 0),
+        ("bounded", 3),
+        ("sparse", 6),
+    ] {
+        assert_eq!(
+            table
+                .equi_join_distinct_estimate(key)
+                .unwrap()
+                .costing_value(),
+            expected
+        );
+    }
     let text = |value: &str| ScalarValue::Utf8(value.into());
     assert_eq!(
         table.estimated_equality_rows("constant", &text("R")),

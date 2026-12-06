@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::rle_bitpack::append_dense_dict_ids;
 use super::*;
 
 /// Fused dense RLE/Bit-Packing unpack + raw fixed-width dictionary gather (`valid_bm.is_none()`,
@@ -1035,6 +1036,19 @@ fn gather_payload_column_from_chunk(
                                     *dict_len,
                                     |_, id| gathered_dict_ids.push(id),
                                 )?;
+                            } else if let Some(rows) = selected.filter(|s| {
+                                s.len() >= parsed.non_null_count - parsed.non_null_count / 4
+                            }) {
+                                append_dense_dict_ids(
+                                    rle_data,
+                                    bit_width,
+                                    parsed.non_null_count,
+                                    *dict_len,
+                                    rows,
+                                    morsel_start,
+                                    page_row_base,
+                                    &mut gathered_dict_ids,
+                                )?;
                             } else {
                                 decode_dict_ids(
                                     rle_data,
@@ -1044,13 +1058,11 @@ fn gather_payload_column_from_chunk(
                                     &mut scratch.rle_buf,
                                 )?;
                                 if let Some(rows) = selected {
-                                    let start = gathered_dict_ids.len();
-                                    gathered_dict_ids.resize(start + rows.len(), 0);
-                                    for (dst, &row) in
-                                        gathered_dict_ids[start..].iter_mut().zip(rows)
-                                    {
-                                        *dst = scratch.rle_buf
-                                            [morsel_start + row as usize - page_row_base];
+                                    for &row in rows {
+                                        gathered_dict_ids.push(
+                                            scratch.rle_buf
+                                                [morsel_start + row as usize - page_row_base],
+                                        );
                                     }
                                 } else {
                                     gathered_dict_ids.extend_from_slice(

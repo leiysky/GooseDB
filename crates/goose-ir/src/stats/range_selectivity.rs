@@ -45,6 +45,100 @@ pub(super) fn with_frequency(
     frequency: impl Fn(&Field, &ScalarValue) -> Option<f64>,
     fallback: impl Fn(&Expr) -> f64,
 ) -> Option<f64> {
+    if let [term] = filters {
+        if let Some(fraction) = disjoint_branch_fraction(term, schema, &column_stats, &frequency) {
+            return Some(fraction);
+        }
+    }
+    conjunction_fraction(filters, schema, &column_stats, &frequency, fallback)
+}
+
+/// Add branch estimates only when a common column equals a different non-NULL
+/// literal in every arm. Disjointness is proven; selectivity inside each arm
+/// still uses the existing estimates for conjunctions.
+fn disjoint_branch_fraction(
+    term: &Expr,
+    schema: &Schema,
+    column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
+) -> Option<f64> {
+    if !matches!(
+        term,
+        Expr::BinaryExpr {
+            op: BinaryOp::Or,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    term.referenced_columns(&mut names);
+    if names.len() < 2 {
+        return None;
+    }
+    let arms = super::bounds::disjunction_arms(term);
+    let mut discriminators = BTreeMap::<usize, HashSet<ScalarValue>>::new();
+    for (i, arm) in arms.iter().enumerate() {
+        let mut points = BTreeMap::new();
+        for term in crate::split_conjunction((*arm).clone()) {
+            let Expr::BinaryExpr {
+                op: BinaryOp::Eq,
+                left,
+                right,
+                ..
+            } = &term
+            else {
+                continue;
+            };
+            let (column, literal) = match (left.as_ref(), right.as_ref()) {
+                (c @ Expr::Column { .. }, Expr::Literal(v))
+                | (Expr::Literal(v), c @ Expr::Column { .. }) => (c, v),
+                _ => continue,
+            };
+            let mut index = None;
+            let field = column_field(column, schema, &mut index)?;
+            if !field.data_type.is_float() && !literal.is_null() {
+                if let Some(value) = comparison_literal(literal, &field.data_type) {
+                    points.insert(index?, value);
+                }
+            }
+        }
+        if i == 0 {
+            discriminators.extend(points.into_iter().map(|(k, v)| (k, HashSet::from([v]))));
+        } else {
+            discriminators.retain(|k, values| points.remove(k).is_some_and(|v| values.insert(v)));
+        }
+        if discriminators.is_empty() {
+            return None;
+        }
+    }
+    let missing = std::cell::Cell::new(false);
+    let mut sum = 0.0;
+    for arm in arms {
+        sum += conjunction_fraction(
+            std::slice::from_ref(arm),
+            schema,
+            column_stats,
+            frequency,
+            |_| {
+                missing.set(true);
+                1.0
+            },
+        )?;
+        if missing.get() {
+            return None;
+        }
+    }
+    Some(sum.min(1.0))
+}
+
+fn conjunction_fraction(
+    filters: &[Expr],
+    schema: &Schema,
+    column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
+    fallback: impl Fn(&Expr) -> f64,
+) -> Option<f64> {
     let mut seen = HashSet::new();
     let mut columns = BTreeMap::<usize, (ColumnDistribution, Condition)>::new();
     let mut other = 1.0;
@@ -648,6 +742,43 @@ mod tests {
             |_| 0.5,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mixed_disjunctions_require_disjoint_arms_and_statistics() {
+        let a = Field::new("a", DataType::Int64, true);
+        let b = Field::new("b", DataType::Int64, true);
+        let schema = Schema::new(vec![a.clone(), b.clone()]);
+        let eq = |f, v: i64| binary(col_ref(f), BinaryOp::Eq, crate::lit(v));
+        let arm = |key| binary(eq(&a, key), BinaryOp::And, eq(&b, 1));
+        let expr = |key| binary(eq(&a, 1), BinaryOp::Or, arm(key));
+        let column = |_: &Field| {
+            Some((
+                ColumnStatistics {
+                    min_value: Some(ScalarValue::Int64(1)),
+                    max_value: Some(ScalarValue::Int64(10)),
+                    distinct_count: None,
+                    null_count: Some(0),
+                },
+                100.0,
+            ))
+        };
+        let frequencies = |_: &Field, _: &ScalarValue| Some(0.1);
+        let fraction = disjoint_branch_fraction(&expr(2), &schema, &column, &frequencies).unwrap();
+        assert!((fraction - 0.11).abs() < 1e-12);
+        assert_eq!(
+            disjoint_branch_fraction(&expr(1), &schema, &column, &frequencies),
+            None
+        );
+        assert_eq!(
+            disjoint_branch_fraction(
+                &expr(2),
+                &schema,
+                &|f| (f.name == "a").then(|| column(f).unwrap()),
+                &frequencies
+            ),
+            None
+        );
     }
 
     #[test]

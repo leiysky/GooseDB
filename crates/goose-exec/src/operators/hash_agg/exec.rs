@@ -633,7 +633,14 @@ impl HashAggExec {
         }
         let final_stage = self.mode == HashAggMode::Final;
         if self.agg_specs.iter().any(|s| {
-            s.func.is_extended()
+            // Single-stage centered standard deviation consumes one integer argument.
+            // Its local and radix accumulators use the same typed moments state.
+            let centered_integer = self.mode == HashAggMode::Single
+                && s.func == AggFunc::StddevSampCentered
+                && s.input_type.is_integer()
+                && s.order_by.is_empty()
+                && s.extra_arg.is_none();
+            (s.func.is_extended() && !centered_integer)
                 || (!final_stage
                     && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
         }) {
@@ -655,6 +662,33 @@ impl HashAggExec {
         );
         self.use_radix = true;
         self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
+    }
+
+    /// A materialized rollup level knows how many active rows it will ingest before
+    /// its drivers choose their first bucket. Keep small levels in local tables.
+    pub(super) fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {
+        if !self.use_radix {
+            return;
+        }
+        let partitions = self.rollup_partition_count(rows, workers);
+        self.radix_partitions = partitions;
+        self.num_partitions = self.num_partitions.min(partitions);
+        self.use_radix = partitions > 1;
+    }
+
+    fn rollup_partition_count(&self, rows: usize, workers: usize) -> usize {
+        // A full partition amortizes scattering pieces and merging driver tables.
+        const TARGET_ROWS: usize = 16_384;
+        // Concurrent tables also need room for rehashing and output. Retain the
+        // existing fanout ceiling, which accounts for the cost of bucket metadata.
+        let rows_per_partition = self.memory_pool.as_ref().map_or(TARGET_ROWS, |pool| {
+            let workspace = pool.available_bytes() / workers.max(1) / 2;
+            (workspace / self.est_entry_bytes.max(self.radix_stage_row_bytes).max(1))
+                .clamp(1, TARGET_ROWS)
+        });
+        rows.div_ceil(rows_per_partition)
+            .clamp(1, self.radix_partitions)
+            .next_power_of_two()
     }
 
     pub fn new_driver_state(&self) -> DriverAggState {
@@ -1199,7 +1233,21 @@ impl HashAggExec {
                 .into_iter()
                 .map(|a| match a {
                     filtered::Argument::Ordinary(v) => v,
-                    _ => unreachable!("Radix stage only handles ordinary arguments"),
+                    filtered::Argument::Extended {
+                        selected: None,
+                        value,
+                        extra: None,
+                        order_keys,
+                    } if order_keys.is_empty() => match value {
+                        filtered::Value::Column(vector) => Some(vector),
+                        filtered::Value::Literal(v) => {
+                            Some(Arc::new(Vector::new_constant(v, num_rows)))
+                        }
+                        filtered::Value::Compact { .. } => {
+                            unreachable!("a compact argument requires a selection")
+                        }
+                    },
+                    _ => unreachable!("unsupported radix argument"),
                 })
                 .collect(),
         };

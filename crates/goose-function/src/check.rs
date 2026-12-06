@@ -145,6 +145,9 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             for a in std::mem::take(&mut w.args) {
                 args.push(type_check(a, schema)?);
             }
+            if w.func == goose_ir::WindowFunc::Avg {
+                widen_integer_average(&mut args);
+            }
             let mut partition_by = Vec::with_capacity(w.partition_by.len());
             for p in std::mem::take(&mut w.partition_by) {
                 partition_by.push(type_check(p, schema)?);
@@ -401,6 +404,9 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     "DISTINCT is not supported for {func}"
                 )));
             }
+            if *func == goose_ir::AggFunc::Avg {
+                widen_integer_average(&mut typed);
+            }
             if *func == goose_ir::AggFunc::StringAgg {
                 typed = typed
                     .into_iter()
@@ -620,6 +626,16 @@ pub fn coerce_to(expr: Expr, target: &DataType) -> Expr {
     Expr::Cast {
         expr: Box::new(expr),
         data_type: target.clone(),
+    }
+}
+
+// The decimal accumulator sums exactly before the final division. Precision 20
+// holds every signed and unsigned integer accepted by AVG.
+fn widen_integer_average(args: &mut [Expr]) {
+    if let [arg] = args {
+        if arg.get_type().is_integer() {
+            *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
+        }
     }
 }
 

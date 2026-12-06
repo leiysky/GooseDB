@@ -240,7 +240,9 @@ class DatabaseTest(unittest.TestCase):
         parent.children = children
         parent.n_children = 1
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field])), [(30,), (None,), (50,)])
-        child.null_count = parent.null_count = 0
+        parent.null_count = 0
+        self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field], eager=True)), [(30,), (None,), (50,)])
+        child.null_count = 0
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field], eager=True)), [(30,), (40,), (50,)])
 
         offsets = (C.c_int32 * 6)(0, 1, 3, 3, 6, 7)
@@ -249,6 +251,49 @@ class DatabaseTest(unittest.TestCase):
         child.n_buffers, child.buffers = 3, buffers
         text = _stream.SchemaField("x", "u", False, {})
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [text], eager=True)), [("",), ("XYZ",), ("d",)])
+
+    def test_nullable_column_batch_preserves_decimal_and_skips_null_bytes(self):
+        # Sliced input, one absent entry with invalid UTF-8 and a decimal that
+        # exceeds 64 bits in each direction. Precision follows Arrow's schema.
+        values = [0, -(10**37 + 10), 0, 10**37 + 20, 0]
+        raw = C.create_string_buffer(b"".join(n.to_bytes(16, sys.byteorder, signed=True) for n in values))
+        validity = C.c_ubyte(0b11011)
+        decimals = (C.c_void_p * 2)(C.addressof(validity), C.addressof(raw))
+        offsets = (C.c_int32 * 6)(0, 1, 2, 3, 4, 5)
+        data = C.create_string_buffer(b"xa\xffcz")
+        strings = (C.c_void_p * 3)(C.addressof(validity), C.addressof(offsets), C.addressof(data))
+        text = _ffi.ArrowArray(length=4, offset=1, null_count=1, n_buffers=3, buffers=strings)
+        decimal = _ffi.ArrowArray(length=4, offset=1, null_count=1, n_buffers=2, buffers=decimals)
+        children = (C.POINTER(_ffi.ArrowArray) * 2)(C.pointer(text), C.pointer(decimal))
+        batch = _ffi.ArrowArray(length=4, n_children=2, children=children)
+        for scale in (-2, 2):
+            fields = [_stream.SchemaField("s", "u", True, {}),
+                      _stream.SchemaField("d", f"d:38,{scale}", True, {})]
+            with localcontext() as ctx:
+                ctx.prec = 2
+                rows = list(_stream.QueryResult._batch_rows(batch, fields, eager=True))
+            self.assertEqual([s for s, _ in rows], ["a", None, "c", "z"])
+            self.assertEqual([d.as_tuple() if d is not None else None for _, d in rows],
+                             [Decimal(f"{n}e{-scale}").as_tuple() if i != 2 else None
+                              for i, n in enumerate(values[1:], 1)])
+
+    def test_fetchall_types_across_nullable_columns(self):
+        columns = [("bigint", "42", int), ("decimal(23,3)", "1.250", Decimal),
+                   ("varchar", "'你好'", str), ("date", "'2000-01-02'", date),
+                   ("timestamp", "'2000-01-02 03:04:05'", datetime),
+                   ("double", "1.5", float), ("boolean", "true", bool)]
+        nulls = ", ".join(f"CAST(NULL AS {sql_type})" for sql_type, _, _ in columns)
+        values = ", ".join(f"CAST({literal} AS {sql_type})" for sql_type, literal, _ in columns)
+        with goose.connect() as db:
+            for batches in ((nulls, values, nulls), (nulls, nulls)):
+                query = "SELECT * FROM (VALUES " + ", ".join(f"({row})" for row in batches) + ")"
+                expected = list(db.sql(query))
+                actual = db.sql(query).fetchall()
+                self.assertEqual(actual, expected)
+                for source, row, reference in zip(batches, actual, expected, strict=True):
+                    for (_, _, typ), value, old in zip(columns, row, reference, strict=True):
+                        self.assertIs(type(value), type(old))
+                        self.assertIs(type(value), type(None) if source == nulls else typ)
 
     def test_builtin_sample_load_and_query(self):
         with goose.connect(num_threads=2) as db:

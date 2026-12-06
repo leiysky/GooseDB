@@ -902,8 +902,19 @@ impl HashJoinTable {
         }
 
         let span = (max_k as i128) - (min_k as i128);
-        if !exact_rf_bitset_allowed(span, valid_cnt, rf_memory_budget_from_pool(charge.pool())) {
-            return Ok(None);
+        let budget = rf_memory_budget_from_pool(charge.pool());
+        if !exact_rf_bitset_allowed(span, valid_cnt, budget) {
+            // Elision replaces the entire lookup. Its buckets and row links alone
+            // can cost more than an exact bitmap on a moderately sparse key.
+            // If the bucket count overflows, no lookup savings can be credited.
+            let lookup_bytes = super::hash_bucket_count(valid_cnt).ok().map_or(0, |slots| {
+                slots
+                    .saturating_add(valid_cnt)
+                    .saturating_mul(size_of::<u32>())
+            });
+            if (span + 1 + 63) / 64 * 8 > budget.min(lookup_bytes) as i128 {
+                return Ok(None);
+            }
         }
 
         let num_bits = (span as usize) + 1;

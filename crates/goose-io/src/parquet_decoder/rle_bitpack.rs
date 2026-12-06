@@ -184,35 +184,159 @@ macro_rules! dispatch_bw {
     };
 }
 
-pub(super) fn unpack_bitpacked_into<const BW: usize>(src: &[u8], take: usize, out: &mut Vec<u32>) {
-    out.reserve(take);
-    let start_len = out.len();
-    let spare = &mut out.spare_capacity_mut()[..take];
-    let full_groups = take / 8;
-    let rem = take % 8;
-
-    for g in 0..full_groups {
-        let vals = unpack8_const::<BW>(&src[g * BW..]);
-        let base = g * 8;
-        spare[base].write(vals[0]);
-        spare[base + 1].write(vals[1]);
-        spare[base + 2].write(vals[2]);
-        spare[base + 3].write(vals[3]);
-        spare[base + 4].write(vals[4]);
-        spare[base + 5].write(vals[5]);
-        spare[base + 6].write(vals[6]);
-        spare[base + 7].write(vals[7]);
+/// Deliver 32 codes at a time, so selection and bounds validation can work on
+/// several Parquet groups together. Tail padding never contributes a value.
+fn visit_packed<const BW: usize>(src: &[u8], count: usize, mut emit: impl FnMut(&[u32])) {
+    let full = count / 8;
+    for block in 0..full / 4 {
+        let bytes = &src[block * 4 * BW..];
+        let groups: [[u32; 8]; 4] = std::array::from_fn(|i| unpack8_const::<BW>(&bytes[i * BW..]));
+        emit(groups.as_flattened());
     }
-    if rem != 0 {
-        let vals = unpack8_const::<BW>(&src[full_groups * BW..]);
-        let base = full_groups * 8;
-        for k in 0..rem {
-            spare[base + k].write(vals[k]);
+    for group in full / 4 * 4..full {
+        emit(&unpack8_const::<BW>(&src[group * BW..]));
+    }
+    if !count.is_multiple_of(8) {
+        let tail = &src[full * BW..];
+        // Some writers omit trailing padding. The run parser already checked
+        // that all meaningful bits are present.
+        let mut padded = [0; BW];
+        let n = tail.len().min(BW);
+        padded[..n].copy_from_slice(&tail[..n]);
+        emit(&unpack8_const::<BW>(&padded)[..count % 8]);
+    }
+}
+
+enum HybridRun<'a> {
+    Repeated(u32),
+    Packed(&'a [u8]),
+}
+
+/// Parses the run headers once. Only meaningful bits in the last group are required.
+fn visit_hybrid_runs(
+    data: &[u8],
+    bit_width: u8,
+    count: usize,
+    mut visit: impl FnMut(HybridRun<'_>, usize),
+) -> exn::Result<(), IoError> {
+    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+        exn::bail!(IoError::data_corruption(
+            "Parquet RLE output exceeds the decoded size limit"
+        ));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if bit_width == 0 {
+        visit(HybridRun::Repeated(0), count);
+        return Ok(());
+    }
+    let bw = usize::from(bit_width);
+    if bw > 32 {
+        exn::bail!(IoError::data_corruption(format!(
+            "Invalid RLE bit_width {bit_width}"
+        )));
+    }
+    let byte_width = bw.div_ceil(8);
+    let mask = u32::MAX >> (32 - bw);
+    let mut pos = 0;
+    let mut remaining = count;
+    while remaining > 0 {
+        let header = read_varint_u64(data, &mut pos)?;
+        let length = usize::try_from(header >> 1)
+            .map_err(|_| IoError::data_corruption("Parquet RLE length overflow"))?;
+        let (run, take) = if header & 1 == 0 {
+            let bytes = data.get(pos..pos + byte_width).ok_or_else(|| {
+                IoError::data_corruption("Unexpected EOF reading Parquet RLE repeated value")
+            })?;
+            let mut word = [0; 4];
+            word[..byte_width].copy_from_slice(bytes);
+            pos += byte_width;
+            (
+                HybridRun::Repeated(u32::from_le_bytes(word) & mask),
+                remaining.min(length),
+            )
+        } else {
+            let (rows, end) = bitpacked_run_bounds(length, bw, pos)?;
+            let take = remaining.min(rows);
+            let bytes = &data[pos..end.min(data.len())];
+            if bytes.len()
+                < take
+                    .checked_mul(bw)
+                    .ok_or_else(|| IoError::data_corruption("Parquet RLE bit count overflow"))?
+                    .div_ceil(8)
+            {
+                exn::bail!(IoError::data_corruption(
+                    "Unexpected EOF reading Parquet bit-packed run"
+                ));
+            }
+            pos = end;
+            (HybridRun::Packed(bytes), take)
+        };
+        if take != 0 {
+            visit(run, take);
+            remaining -= take;
         }
     }
-    // SAFETY: Every element in `spare[0..take]` was written above.
-    unsafe {
-        out.set_len(start_len + take);
+    Ok(())
+}
+
+enum IdBlock<'a> {
+    Repeated(u32, usize),
+    Values(&'a [u32]),
+}
+
+fn visit_ids<const CHECK: bool>(
+    data: &[u8],
+    width: u8,
+    count: usize,
+    mut emit: impl FnMut(IdBlock<'_>),
+) -> exn::Result<u32, IoError> {
+    let mut largest = 0;
+    visit_hybrid_runs(data, width, count, |run, len| match run {
+        HybridRun::Repeated(id) => {
+            if CHECK {
+                largest = largest.max(id);
+            }
+            emit(IdBlock::Repeated(id, len));
+        }
+        HybridRun::Packed(bytes) => {
+            let mut block = |ids: &[u32]| {
+                if CHECK {
+                    largest = largest.max(*ids.iter().max().unwrap());
+                }
+                emit(IdBlock::Values(ids));
+            };
+            dispatch_bw!(width, |BW| visit_packed::<BW>(bytes, len, &mut block));
+        }
+    })?;
+    Ok(largest)
+}
+
+fn visit_dict_ids(
+    data: &[u8],
+    width: u8,
+    count: usize,
+    dict_len: usize,
+    emit: impl FnMut(IdBlock<'_>),
+) -> exn::Result<(), IoError> {
+    // A width that can represent only valid IDs needs no reduction at all.
+    if count != 0 && width <= 32 && (1_u64 << width) > dict_len as u64 {
+        let largest = visit_ids::<true>(data, width, count, emit)?;
+        check_dict_id(largest, dict_len)?;
+    } else {
+        visit_ids::<false>(data, width, count, emit)?;
+    }
+    Ok(())
+}
+
+fn append_ids(out: &mut Vec<u32>, count: usize, block: IdBlock<'_>) {
+    if out.is_empty() {
+        out.reserve(count);
+    }
+    match block {
+        IdBlock::Repeated(id, len) => out.resize(out.len() + len, id),
+        IdBlock::Values(ids) => out.extend_from_slice(ids),
     }
 }
 
@@ -223,99 +347,66 @@ pub fn decode_rle_hybrid_u32(
     count: usize,
     out: &mut Vec<u32>,
 ) -> exn::Result<(), IoError> {
-    if count > super::MAX_NATIVE_PAGE_BYTES / std::mem::size_of::<u32>() {
+    out.clear();
+    visit_ids::<false>(data, bit_width, count, |block| {
+        append_ids(out, count, block)
+    })?;
+    Ok(())
+}
+
+/// Decode high-survival pages directly into the selected result. A fully kept
+/// group takes one contiguous append. Only groups containing a hole gather by row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Page decoding uses morsel-relative selections and row-group-relative page bounds"
+)]
+pub(super) fn append_dense_dict_ids(
+    data: &[u8],
+    bit_width: u8,
+    count: usize,
+    dict_len: usize,
+    mut rows: &[u32],
+    first_row: usize,
+    page_base: usize,
+    out: &mut MutableBuffer<u32>,
+) -> exn::Result<(), IoError> {
+    let physical = |row: u32| first_row + row as usize - page_base;
+    let mut at = 0;
+    visit_dict_ids(data, bit_width, count, dict_len, |block| match block {
+        IdBlock::Repeated(id, len) => {
+            let kept = rows.partition_point(|&row| physical(row) < at + len);
+            out.resize(out.len() + kept, id);
+            rows = &rows[kept..];
+            at += len;
+        }
+        IdBlock::Values(ids) => {
+            let end = at + ids.len();
+            // Remaining rows are strictly increasing and start at or after `at`.
+            // If the nth row is the block's last, all n rows must be selected.
+            if rows
+                .get(ids.len() - 1)
+                .is_some_and(|&r| physical(r) == end - 1)
+            {
+                out.extend_from_slice(ids);
+                rows = &rows[ids.len()..];
+            } else {
+                while let Some((&row, rest)) = rows.split_first() {
+                    let index = physical(row);
+                    if index >= end {
+                        break;
+                    }
+                    out.push(ids[index - at]);
+                    rows = rest;
+                }
+            }
+            at = end;
+        }
+    })?;
+    if !rows.is_empty() {
         exn::bail!(IoError::data_corruption(
-            "Parquet RLE output exceeds the decoded size limit"
+            "Parquet selection exceeds page row count"
         ));
     }
-    out.clear();
-    if count == 0 {
-        return Ok(());
-    }
-    if bit_width == 0 {
-        out.resize(count, 0);
-        return Ok(());
-    }
-    let bw = bit_width as usize;
-    if bw > 32 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Invalid RLE bit_width {bit_width}"
-        ))));
-    }
-    if out.capacity() < count {
-        out.reserve(count - out.len());
-    }
-
-    let mask: u64 = if bw == 32 {
-        u32::MAX as u64
-    } else {
-        (1u64 << bw) - 1
-    };
-    let byte_width = bw.div_ceil(8);
-    let mut pos = 0usize;
-
-    while out.len() < count {
-        let header = read_varint_u64(data, &mut pos)?;
-
-        if (header & 1) == 0 {
-            let run_len = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
-                .min(count - out.len());
-            if pos + byte_width > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet RLE repeated value",
-                )));
-            }
-            let mut val_u32 = 0u32;
-            for i in 0..byte_width {
-                val_u32 |= (data[pos + i] as u32) << (8 * i);
-            }
-            val_u32 &= mask as u32;
-            pos += byte_width;
-            out.resize(out.len() + run_len, val_u32);
-        } else {
-            let num_groups = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
-            if num_groups == 0 {
-                continue;
-            }
-            let (total_in_run, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
-            let take = total_in_run.min(count - out.len());
-            let groups_needed = take.div_ceil(8);
-            let bytes_needed = groups_needed * bw;
-
-            if bytes_needed <= data.len() - pos {
-                let run_end = packed_end.min(data.len());
-                let src = &data[pos..run_end];
-                dispatch_bw!(bw, |CBW| {
-                    unpack_bitpacked_into::<CBW>(src, take, out);
-                });
-                pos = packed_end;
-            } else {
-                // Safe byte-by-byte fallback for truncated trailing padding
-                let mut acc: u64 = 0;
-                let mut acc_bits: usize = 0;
-                let mut bpos = pos;
-                for _ in 0..take {
-                    while acc_bits < bw {
-                        if bpos >= data.len() {
-                            return Err(exn::Exn::new(IoError::data_corruption(
-                                "Unexpected EOF reading Parquet bit-packed run",
-                            )));
-                        }
-                        acc |= (data[bpos] as u64) << acc_bits;
-                        bpos += 1;
-                        acc_bits += 8;
-                    }
-                    out.push((acc & mask) as u32);
-                    acc >>= bw;
-                    acc_bits -= bw;
-                }
-                pos = packed_end;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -361,15 +452,10 @@ pub(super) fn decode_dict_ids(
     dict_len: usize,
     out: &mut Vec<u32>,
 ) -> exn::Result<(), IoError> {
-    decode_rle_hybrid_u32(data, bit_width, count, out)?;
-    // The decoder masks every code to bit_width, including repeated runs.
-    if out.is_empty() || (1u64 << bit_width) <= dict_len as u64 {
-        return Ok(());
-    }
-    if let Some(&largest) = out.iter().max() {
-        check_dict_id(largest, dict_len)?;
-    }
-    Ok(())
+    out.clear();
+    visit_dict_ids(data, bit_width, count, dict_len, |block| {
+        append_ids(out, count, block)
+    })
 }
 
 /// Visits ONLY the sorted active morsel rows `act_slice` in an RLE / Bit-Packing Hybrid stream
@@ -1238,11 +1324,18 @@ mod tests {
         assert!(decode_rle_hybrid_u32(&[], 33, 8, &mut decoded).is_err());
         for width in 1..=32 {
             let mut packed = Vec::new();
-            let expected = [0, 1, 1, 0, 1, 0, 0, 1];
+            let mask = u32::MAX >> (32 - width);
+            let expected: [u32; 79] =
+                std::array::from_fn(|i| (i as u32).wrapping_mul(0x9e37_79b9) & mask);
             encode_bitpacked_run(&expected, width, &mut packed);
             decode_rle_hybrid_u32(&packed, width, expected.len(), &mut decoded).unwrap();
             assert_eq!(decoded, expected);
-            for size in 0..packed.len() {
+            // Padding in the last group is optional.
+            let required = 1 + (expected.len() * usize::from(width)).div_ceil(8);
+            decode_rle_hybrid_u32(&packed[..required], width, expected.len(), &mut decoded)
+                .unwrap();
+            assert_eq!(decoded, expected);
+            for size in 0..required {
                 assert!(decode_rle_hybrid_u32(
                     &packed[..size],
                     width,
@@ -1273,6 +1366,20 @@ mod tests {
             let mut decoded = Vec::new();
             decode_dict_ids(&data, width, 30, 8, &mut decoded).unwrap();
             assert_eq!(decoded, expected, "width {width}");
+
+            // The page starts after the morsel. Keep both runs and holes near
+            // group boundaries. Preserve previously gathered pages in the output.
+            let dense: Vec<u32> = (3..33).filter(|r| ![5, 14, 21].contains(r)).collect();
+            let mut gathered = MutableBuffer::filled(123, 1);
+            append_dense_dict_ids(&data, width, 30, 8, &dense, 17, 20, &mut gathered).unwrap();
+            assert_eq!(gathered[0], 123);
+            assert_eq!(
+                &gathered[1..],
+                dense
+                    .iter()
+                    .map(|&r| expected[(r - 3) as usize])
+                    .collect::<Vec<_>>()
+            );
 
             let active = [0, 5, 8, 9, 17, 22, 27];
             let mut sparse = Vec::new();
@@ -1474,6 +1581,12 @@ mod tests {
     fn hybrid_dictionary_decoders_return_errors_for_invalid_runs_and_ids() {
         let mut invalid_id = Vec::new();
         encode_bitpacked_run(&[0, 0, 1], 1, &mut invalid_id);
+
+        // A filter may hide the corrupt row, but the high-survival path
+        // validates all logical codes. Padding beyond those rows is ignored.
+        let mut gathered = MutableBuffer::new();
+        assert!(append_dense_dict_ids(&invalid_id, 1, 3, 1, &[0, 1], 0, 0, &mut gathered).is_err());
+        append_dense_dict_ids(&invalid_id, 1, 2, 1, &[0, 1], 0, 0, &mut gathered).unwrap();
 
         let mut oversized_run = Vec::new();
         encode_varint(u64::MAX, &mut oversized_run);

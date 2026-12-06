@@ -1890,6 +1890,50 @@ mod tests {
         assert!(inbox.take_pipeline_ticket(7, 3).is_err());
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    #[test]
+    fn finished_stage_cpu_remains_observable_while_the_other_worker_runs() {
+        let workers = [WorkerInbox::default(), WorkerInbox::default()];
+        let query = goose_vector::ScanByteBudget::tracked(None);
+        let addresses = ["first".to_string(), "last".to_string()];
+        query.set_cpu_workers(&addresses);
+        for worker in &workers {
+            worker.open(7);
+            worker.static_progress(7).unwrap().set_cpu_capacity(2);
+        }
+        let stage = workers[0].enter_stage(7, None).unwrap();
+        let running = workers[0]
+            .static_progress(7)
+            .unwrap()
+            .with_stage_limit(None)
+            .with_scan_shard(7, 1, 0, 2)
+            .with_remote_charge(workers[0].scan_charge(7));
+        {
+            let _cpu = running.enter_query_cpu();
+            let clock = goose_ir::GlobalContext::current()
+                .executor_thread_clock()
+                .unwrap();
+            let start = clock.nanos().unwrap();
+            while clock.nanos().unwrap() - start < 1_000_000 {
+                std::hint::spin_loop();
+            }
+        }
+        drop(stage);
+        let _tail = workers[1].enter_stage(7, None).unwrap();
+        for (addr, worker) in addresses.iter().zip(&workers) {
+            query.observe_worker_cpu(
+                addr,
+                worker.static_progress(7).unwrap().worker_snapshot().cpu,
+            );
+        }
+        let (ns, cores) = query.query_cpu().unwrap();
+        assert!(ns >= 1_000_000);
+        assert_eq!(cores, 4);
+    }
+
     #[test]
     fn clearing_waits_for_this_jobs_stages_to_release_their_resources() {
         let inbox = WorkerInbox::default();

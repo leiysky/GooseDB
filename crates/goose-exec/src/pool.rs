@@ -882,6 +882,7 @@ impl MorselThreadPool {
 }
 
 fn with_driver<T>(pool: &PoolState, tenant: &goose_ir::TenantTag, run: impl FnOnce() -> T) -> T {
+    let _query_cpu = goose_vector::ScanByteBudget::current().enter_query_cpu();
     struct Restore(Option<(*const PoolState, goose_ir::TenantTag)>);
     impl Drop for Restore {
         fn drop(&mut self) {

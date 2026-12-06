@@ -495,6 +495,250 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         );
     }
     let local = cfg.clone().with_morsel_size(8);
+    // The upper join constrains a payload of the preceding build, not its join
+    // key. Its membership must be applied to that specific scan occurrence.
+    let order_schema = fields(&["order_id", "customer_id"]);
+    let ids: Vec<_> = (0..512).map(ScalarValue::Int64).collect();
+    let customers: Vec<_> = (0..512).map(|i| ScalarValue::Int64(i % 100)).collect();
+    let order_batch = RowVector::new(
+        Arc::new(order_schema.clone()),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Int64, &customers).unwrap()),
+        ],
+    )
+    .unwrap();
+    let path = dir.join("orders.parquet");
+    write_parquet_file(&path, &order_schema, &[order_batch], 16).unwrap();
+    catalog.insert(
+        "orders".into(),
+        Arc::new(ParquetTableSource::open("orders", vec![path]).unwrap()),
+    );
+    let orders = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("orders", order_schema),
+    };
+    let fact_orders = inner(scan_plan("fk"), orders, "fk", "order_id");
+    let few = col("dk").lt(lit(4i64));
+    for (kind, predicate, estimated_small, count, routed) in [
+        (JoinType::Inner, few.clone(), true, 24, true),
+        (JoinType::Left, few.clone(), true, 512, false),
+        // The estimate allows reordering, but 500 of the 512 build rows survive.
+        (JoinType::Inner, col("dk").lt(lit(500i64)), true, 512, false),
+        // Only four survive, but the estimated union covers over half the input.
+        (
+            JoinType::Inner,
+            few.clone().or(col("dk").lt(lit(2i64))),
+            false,
+            24,
+            false,
+        ),
+    ] {
+        let dimension = PhysicalPlan::Filter {
+            input: Box::new(scan_plan("dk")),
+            predicate,
+        };
+        assert_eq!(
+            cardinality::estimated_filter_rows(&dimension, &catalog).unwrap() < 256.0,
+            estimated_small
+        );
+        let mut chain = inner(fact_orders.clone(), dimension, "customer_id", "dk");
+        if let PhysicalPlan::HashJoin { join_type, .. } = &mut chain {
+            *join_type = kind;
+        }
+        let (out, profile) = Coordinator::execute(&chain, &local, &catalog).unwrap();
+        assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), count);
+        let tree = profile.format_tree();
+        let scan = tree
+            .lines()
+            .find(|l| l.contains("MorselScanExec (orders)"))
+            .unwrap();
+        assert_eq!(scan.contains("customer_id exact"), routed, "{tree}");
+        let expected_scan_rows = if routed { 24 } else { 512 };
+        assert!(
+            scan.contains(&format!("rows_out={expected_scan_rows},")),
+            "{tree}"
+        );
+    }
+    // The later dimension accepts keys 0..4. A SUM overflow on discarded key
+    // 63 must still be reported. A narrower measure admits the same filter.
+    for precision in [9, 38] {
+        let ty = DataType::Decimal(precision, 0);
+        let schema = Schema::new(vec![
+            Field::new("product", DataType::Int64, false),
+            Field::new("amount", ty.clone(), false),
+        ]);
+        let products = (0..512)
+            .map(|i| ScalarValue::Int64(i % 64))
+            .collect::<Vec<_>>();
+        let amounts = (0..512)
+            .map(|i| {
+                let n = if precision == 38 && i == 63 {
+                    10_i128.pow(38) - 1
+                } else {
+                    1
+                };
+                ScalarValue::Decimal128(n, precision, 0)
+            })
+            .collect::<Vec<_>>();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &products).unwrap()),
+                Arc::new(Vector::from_scalars(&ty, &amounts).unwrap()),
+            ],
+        )
+        .unwrap();
+        let path = dir.join(format!("measure_{precision}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 16).unwrap();
+        catalog.insert(
+            "measure".into(),
+            Arc::new(ParquetTableSource::open("measure", vec![path]).unwrap()),
+        );
+        let group = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("measure", schema),
+            }),
+            mode: HashAggMode::Single,
+            group_exprs: vec![col("product")],
+            aggr_exprs: vec![goose_ir::sum(goose_ir::col_typed(None, "amount", ty))],
+            schema: Schema::new(vec![
+                Field::new("product", DataType::Int64, false),
+                Field::new("total", DataType::Decimal(38, 0), true),
+            ]),
+            default_key_positions: vec![],
+            default_groups: vec![],
+        };
+        assert_eq!(
+            crate::engine::published_group_key(&group, 0, &catalog),
+            (precision == 9).then_some(0),
+        );
+        let having = PhysicalPlan::Filter {
+            input: Box::new(group.clone()),
+            predicate: col("total").gt(lit(0i64)),
+        };
+        let probe = inner(scan_plan("fk"), having.clone(), "fk", "product");
+        let dimension = PhysicalPlan::Filter {
+            input: Box::new(scan_plan("dk")),
+            predicate: few.clone(),
+        };
+        let chain = inner(probe, dimension.clone(), "fk", "dk");
+        let result = Coordinator::execute(&chain, &local, &catalog);
+        if precision == 38 {
+            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Overflow);
+        } else {
+            let (out, prof) = result.unwrap();
+            assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 4);
+            let tree = prof.format_tree();
+            assert!(
+                tree.contains("MorselScanExec (measure) [runtime filters: product exact"),
+                "{tree}"
+            );
+            let elide_dimension = |probe, key| {
+                let mut plan = inner(probe, dimension.clone(), key, "dk");
+                if let PhysicalPlan::HashJoin {
+                    output_projection,
+                    schema,
+                    ..
+                } = &mut plan
+                {
+                    *output_projection = Some((vec![0], vec![]));
+                    *schema = fields(&[key]);
+                }
+                plan
+            };
+            let small = PhysicalPlan::Filter {
+                input: Box::new(scan_plan("sk")),
+                predicate: col("sk").lt(lit(2i64)),
+            };
+            let seeded = inner(scan_plan("fk"), small, "fk", "sk");
+            let plan = elide_dimension(inner(seeded, having.clone(), "fk", "product"), "fk");
+            let (rows, profile) = Coordinator::execute(&plan, &local, &catalog).unwrap();
+            let mut keys: Vec<_> = rows
+                .iter()
+                .flat_map(|b| b.active_indices().map(|i| b.get_row(i)))
+                .collect();
+            keys.sort_by_key(|r| match r[0] {
+                ScalarValue::Int64(k) => k,
+                _ => unreachable!(),
+            });
+            assert_eq!(
+                keys,
+                vec![vec![ScalarValue::Int64(0)], vec![ScalarValue::Int64(1)]]
+            );
+            let tree = profile.format_tree();
+            assert!(tree.contains("elided-exact-rf"), "{tree}");
+            assert!(
+                tree.lines().any(
+                    |line| line.contains("MorselScanExec (dk) [runtime filters: dk")
+                        && line.contains("rows_out=2,")
+                ),
+                "{tree}"
+            );
+
+            let raw = Schema::new(vec![Field::new("fk32", DataType::Int32, false)]);
+            let values = (0..512).map(ScalarValue::Int32).collect::<Vec<_>>();
+            let batch = RowVector::new(
+                Arc::new(raw.clone()),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int32, &values).unwrap(),
+                )],
+            )
+            .unwrap();
+            let path = dir.join("fk32.parquet");
+            write_parquet_file(&path, &raw, &[batch], 8).unwrap();
+            catalog.insert(
+                "fk32".into(),
+                Arc::new(ParquetTableSource::open("fk32", vec![path]).unwrap()),
+            );
+            let wide = PhysicalPlan::Project {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("fk32", raw),
+                }),
+                exprs: vec![goose_ir::cast(col("fk32"), DataType::Int64)],
+                schema: fields(&["wide"]),
+            };
+            let plan = elide_dimension(inner(wide, having.clone(), "wide", "product"), "wide");
+            let (rows, profile) = Coordinator::execute(&plan, &local, &catalog).unwrap();
+            assert_eq!(rows.iter().map(RowVector::active_rows).sum::<usize>(), 4);
+            let tree = profile.format_tree();
+            assert!(tree.contains("elided-exact-rf"), "{tree}");
+            assert!(
+                tree.contains("MorselScanExec (fk32) [runtime filters: fk32 exact"),
+                "{tree}"
+            );
+            assert!(
+                !tree.contains("MorselScanExec (measure) [runtime filters: product exact"),
+                "{tree}"
+            );
+
+            let product = goose_ir::col_typed(None, "product", DataType::Int64);
+            for (expr, expected) in [
+                (
+                    goose_ir::binary(
+                        lit(1i64),
+                        goose_ir::BinaryOp::IntDiv,
+                        goose_ir::binary(lit(63i64), goose_ir::BinaryOp::Sub, product.clone()),
+                    ),
+                    goose_ir::ErrorCode::DivisionByZero,
+                ),
+                (
+                    goose_ir::cast(
+                        goose_ir::binary(product, goose_ir::BinaryOp::Mul, lit(3i64)),
+                        DataType::Int8,
+                    ),
+                    goose_ir::ErrorCode::Overflow,
+                ),
+            ] {
+                let checked = PhysicalPlan::Filter {
+                    input: Box::new(group.clone()),
+                    predicate: expr.gt(lit(0i64)),
+                };
+                let plan = elide_dimension(inner(scan_plan("fk"), checked, "fk", "product"), "fk");
+                let err = Coordinator::execute(&plan, &local, &catalog).unwrap_err();
+                assert_eq!(err.code, expected, "{err}");
+            }
+        }
+    }
     for kind in [JoinType::Inner, JoinType::LeftSemi] {
         let mut nested = inner(scan_plan("sk"), scan_plan("dk"), "sk", "dk");
         if let PhysicalPlan::HashJoin {

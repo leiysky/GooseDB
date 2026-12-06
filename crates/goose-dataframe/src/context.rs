@@ -511,6 +511,10 @@ impl SessionContext {
 }
 
 impl StatisticsProvider for SessionContext {
+    fn integer_bounds(&self, table: &str, column: &str) -> Option<(i128, i128)> {
+        self.resident_source(table)?.integer_bounds(column)
+    }
+
     fn column_stats(&self, table: &str, column: &str) -> Option<goose_ir::ColumnStatistics> {
         self.resident_source(table)?.column_stats(column)
     }
@@ -521,6 +525,15 @@ impl StatisticsProvider for SessionContext {
         column: &str,
     ) -> Option<goose_ir::stats::Estimate<u64>> {
         self.resident_source(table)?.distinct_estimate(column)
+    }
+
+    fn equi_join_distinct_estimate(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.resident_source(table)?
+            .equi_join_distinct_estimate(column)
     }
 
     fn equality_rows(

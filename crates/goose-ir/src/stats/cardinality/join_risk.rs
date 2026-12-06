@@ -70,10 +70,22 @@ pub fn uncertain_join(
         .max(1.);
     // With one measured marginal K, a uniform join uses max(D,K) as its
     // denominator: the first min(K,S) terms have the same match rate.
-    let match_rate = match measured.into_iter().flatten().next() {
-        None => harmonic(size) / size,
-        Some(k) if k >= size => 1. / k,
-        Some(k) => (1. + harmonic(size) - harmonic(k)) / size,
+    // A filter on a near-unique dimension can leave fewer rows than the
+    // unfiltered key ceiling. Model containment in the surviving domain when
+    // the opposite side supplies a point. The row estimate is only a cost.
+    let filtered_domain = [left, right].into_iter().enumerate().find_map(|(i, rows)| {
+        let other = measured[1 - i]?;
+        let Estimate::Upper { limit, .. } = domains[i]? else {
+            return None;
+        };
+        (rows.est_rows < rows.base_rows && rows.est_rows < limit as f64)
+            .then(|| other.max(rows.est_rows).max(1.))
+    });
+    let match_rate = match (filtered_domain, measured.into_iter().flatten().next()) {
+        (Some(ndv), _) => 1. / ndv,
+        (_, None) => harmonic(size) / size,
+        (_, Some(k)) if k >= size => 1. / k,
+        (_, Some(k)) => (1. + harmonic(size) - harmonic(k)) / size,
     };
     let product = left.est_rows * right.est_rows;
     let base_domain = left.base_rows.min(right.base_rows).max(1.);
@@ -85,7 +97,7 @@ pub fn uncertain_join(
     let safe = |rows: f64| upper.map_or(rows, |bound| rows.min(bound.costing_value() as f64));
     let floor = safe(product / capped_domain);
     Some(JoinEstimate {
-        assumed_domain: size,
+        assumed_domain: filtered_domain.unwrap_or(size),
         uniform_rows,
         capped_floor: Estimate::Point {
             value: floor,
@@ -141,6 +153,41 @@ mod uncertainty_tests {
             assert_eq!(evidence.capped_floor.costing_value(), 16.);
             assert_eq!(evidence.upper.unwrap().costing_value(), 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn filtered_key_cost_preserves_the_certified_input_product() {
+        let fact = CardinalityEstimate {
+            base_rows: 10_000.,
+            est_rows: 10_000.,
+        };
+        let dim = CardinalityEstimate {
+            base_rows: 1_000.,
+            est_rows: 60.,
+        };
+        let known = Some(Estimate::Point {
+            value: 200,
+            source: Provenance::Catalog,
+        });
+        let cap = Some(Estimate::Upper {
+            limit: 1_000,
+            source: Provenance::ParquetFooter,
+        });
+        for (a, b, evidence) in [(fact, dim, [known, cap]), (dim, fact, [cap, known])] {
+            let priced = uncertain_join(
+                a,
+                b,
+                1_000.,
+                evidence,
+                [Some(a.base_rows), Some(b.base_rows)],
+            )
+            .unwrap();
+            assert_eq!(priced.assumed_domain, 200.);
+            assert_eq!(priced.risk, 3_000.);
+            assert_eq!(priced.upper.unwrap().upper_bound(), Some(10_000_000));
+        }
+        let unknown = uncertain_join(fact, dim, 1_000., [known, None], [None; 2]).unwrap();
+        assert_eq!(unknown.assumed_domain, 1_000.);
     }
 
     #[test]

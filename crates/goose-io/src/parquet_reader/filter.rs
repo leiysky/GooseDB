@@ -490,6 +490,33 @@ fn stage_pred_rank_pct(
     })
 }
 
+/// Relative work for one decoded integer key. A bitmap checks one offset. A
+/// blocked Bloom hashes the key and checks three bits in a single fetched word.
+fn integer_probe_work(stage: &FilterStage) -> Option<i64> {
+    let [EarlyPredicate::Runtime(rf)] = stage.preds.as_slice() else {
+        return None;
+    };
+    match &rf.kind {
+        RuntimeFilterKind::Int32 {
+            exact_bitset,
+            bloom,
+            ..
+        }
+        | RuntimeFilterKind::Int64 {
+            exact_bitset,
+            bloom,
+            ..
+        } => {
+            if exact_bitset.is_some() {
+                Some(1)
+            } else {
+                bloom.as_ref().map(|_| 4)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn collect_early_stages(
     proj_indices: &[usize],
     full_schema: &Schema,
@@ -542,14 +569,35 @@ pub(super) fn collect_early_stages(
             }
         })
         .collect();
-    stages.sort_by_key(|s| {
-        (
-            s.sel_rank,
-            s.compressed_bytes.saturating_mul(i64::from(s.sel_pct)),
-            s.compressed_bytes,
-            s.col_idx,
-        )
-    });
+    if stages.len() > 1 && stages.iter().all(|s| integer_probe_work(s).is_some()) {
+        stages.sort_by_key(|s| {
+            let column = rg_meta.column(s.col_idx);
+            // Express the per-row predicate work in machine words alongside
+            // compressed input and decoded page bytes. All stages see the same
+            // group, so its row count cancels from expected rows eliminated.
+            let probe_bytes = rg_meta.num_rows().saturating_mul(
+                integer_probe_work(s).unwrap_or_default() * size_of::<u64>() as i64,
+            );
+            let work = s
+                .compressed_bytes
+                .saturating_add(column.uncompressed_size())
+                .saturating_add(probe_bytes);
+            let cost = work
+                .saturating_mul(100)
+                .checked_div(i64::from(100 - s.sel_pct))
+                .unwrap_or(i64::MAX);
+            (s.sel_rank != 0, cost, s.col_idx)
+        });
+    } else {
+        stages.sort_by_key(|s| {
+            (
+                s.sel_rank,
+                s.compressed_bytes.saturating_mul(i64::from(s.sel_pct)),
+                s.compressed_bytes,
+                s.col_idx,
+            )
+        });
+    }
     stages
 }
 

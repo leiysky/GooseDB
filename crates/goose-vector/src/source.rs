@@ -457,6 +457,11 @@ pub trait TableSource: Send + Sync {
         &[]
     }
 
+    /// Inclusive non-NULL integer bounds certified for the complete bound source.
+    fn integer_bounds(&self, _column: &str) -> Option<(i128, i128)> {
+        None
+    }
+
     /// Marginal statistics from resident metadata. Planning must never open a file here.
     fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
         None
@@ -488,6 +493,11 @@ pub trait TableSource: Send + Sync {
                     }
                 })
             })
+    }
+
+    /// Domain of a key in an ordinary equality join, excluding NULL when known.
+    fn equi_join_distinct_estimate(&self, column: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.distinct_estimate(column)
     }
 
     /// Estimated number of different values, when the source has column statistics.

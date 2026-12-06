@@ -24,6 +24,7 @@ pub use container_memory::ContainerMemory;
 pub use container_memory::RetainedBuffer;
 pub use deadline::QueryDeadline;
 pub use scan_budget::FragmentAttempt;
+pub use scan_budget::QueryCpuScope;
 pub use scan_budget::ReadLimits;
 pub use scan_budget::RemoteScanCharge;
 pub use scan_budget::ScanBudgetScope;

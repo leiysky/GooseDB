@@ -1072,6 +1072,9 @@ impl ControlPlane {
         }
 
         phys_plan.register_scan_progress(&exec_cfg.scan_byte_budget, &catalog_snapshot);
+        exec_cfg
+            .scan_byte_budget
+            .set_cpu_capacity(exec_cfg.num_drivers);
         let _local_admission = crate::local_admission::acquire(
             &opt_plan,
             estimated_scan_bytes,

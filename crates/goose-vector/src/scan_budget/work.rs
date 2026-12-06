@@ -54,6 +54,7 @@ pub struct ShardSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkerScanSnapshot {
+    pub cpu: Option<(u64, u64)>,
     pub counters: [u64; 5],
     pub shards: Vec<ShardSnapshot>,
 }
@@ -315,6 +316,7 @@ impl ScanByteBudget {
                 .collect()
         });
         WorkerScanSnapshot {
+            cpu: self.query_cpu(),
             counters: [
                 done,
                 rows,

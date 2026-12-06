@@ -50,7 +50,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
                 .call(Method::GET, &format!("/api/v1/jobs/{id}"), None)
                 .await?
         }
-        JobCommand::Wait { id } => remote.wait(id).await?,
+        JobCommand::Wait { id } => remote.wait(id, client.editor.color).await?,
         JobCommand::Cancel { id } => {
             remote
                 .call(Method::DELETE, &format!("/api/v1/jobs/{id}"), None)

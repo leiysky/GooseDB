@@ -515,6 +515,7 @@ impl LocalStreamContext {
         let _tenant = self.tenant.enter();
         let _deadline = self.config.query_deadline.enter();
         let _scan_budget = self.config.scan_byte_budget.enter();
+        let _cpu = self.config.scan_byte_budget.enter_query_cpu();
         let ctx = ExecutionContext {
             cte_results: Some(&self.ctes),
             cancelled: Some(&self.cancelled),

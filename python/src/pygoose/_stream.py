@@ -27,6 +27,7 @@ from operator import index
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from struct import iter_unpack
 from sys import byteorder
 from threading import Lock
 from typing import Iterator, TextIO
@@ -208,12 +209,24 @@ def _value_reader(field: SchemaField, array: ArrowArray):
     return lambda i: _temporal_or_decimal(field, payload, i)
 
 
-def _dense_column(field, child, positions):
-    """Materialize a non-null column for fetchall while the Arrow batch is alive."""
+def _column_values(field, child, positions):
+    """Read a complete column while the result batch owns its buffers."""
     start, stop = child.offset + positions.start, child.offset + positions.stop
+    if field.format == "n" or child.null_count == child.length:
+        return [None] * len(positions)
+
+    valid = None
+    if child.null_count != 0 and child.buffers[0]:
+        first_byte = start // 8
+        bitmap = C.string_at(child.buffers[0] + first_byte, (stop + 7) // 8 - first_byte)
+        valid = [bool(bitmap[i // 8 - first_byte] & (1 << (i % 8))) for i in range(start, stop)]
+
     primitive = _PRIMITIVES.get(field.format)
     if primitive is not None:
-        return C.cast(child.buffers[1], C.POINTER(primitive))[start:stop]
+        values = C.cast(child.buffers[1], C.POINTER(primitive))[start:stop]
+        if valid is not None:
+            return [v if present else None for v, present in zip(values, valid)]
+        return values
     if field.format in ("u", "U", "z", "Z"):
         offset_type = C.c_int64 if field.format.isupper() else C.c_int32
         offsets = C.cast(child.buffers[1], C.POINTER(offset_type))[start:stop + 1]
@@ -224,12 +237,27 @@ def _dense_column(field, child, positions):
             slab = C.string_at(data + first, last - first) if last > first else b""
             decode = _bytes_decoder(field)
             values = []
-            for left, right in pairwise(offsets):
+            for index, (left, right) in enumerate(pairwise(offsets)):
                 if right < left or right > last:
                     raise GooseError("Invalid Arrow byte offsets")
-                values.append(decode(slab[left - first:right - first]))
+                values.append(decode(slab[left - first:right - first])
+                              if valid is None or valid[index] else None)
             return values
-    return map(_value_reader(field, child), range(start, stop))
+    if field.format.startswith("d:"):
+        # Read signed decimal128 coefficients without a ctypes call per cell.
+        exponent = f"e{-int(field.format.split(',')[1])}"
+        slab = (C.c_ubyte * (len(positions) * 16)).from_address(child.buffers[1] + start * 16)
+        if byteorder == "little":
+            coefficients = (hi << 64 | lo for lo, hi in iter_unpack("<Qq", slab))
+        else:
+            coefficients = (hi << 64 | lo for hi, lo in iter_unpack(">qQ", slab))
+        return [Decimal(f"{n}{exponent}") if valid is None or valid[i] else None
+                for i, n in enumerate(coefficients)]
+
+    read = _value_reader(field, child)
+    if valid is None:
+        return map(read, range(start, stop))
+    return [read(i) if present else None for i, present in zip(range(start, stop), valid)]
 
 
 def _view_bytes(array, view):
@@ -393,12 +421,11 @@ class QueryResult:
         if not children:
             yield from (() for _ in positions)
             return
-        dense = batch.null_count == 0 and all(child.null_count == 0 for child in children)
-        if dense and eager:
-            yield from zip(*(_dense_column(field, child, positions) for field, child in zip(schema, children)))
+        if eager and batch.null_count == 0:
+            yield from zip(*(_column_values(field, child, positions) for field, child in zip(schema, children)))
             return
         readers = [_value_reader(field, child) for field, child in zip(schema, children)]
-        if dense:
+        if batch.null_count == 0 and all(child.null_count == 0 for child in children):
             yield from zip(*(map(read, range(child.offset + positions.start, child.offset + positions.stop))
                              for read, child in zip(readers, children)))
             return

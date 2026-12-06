@@ -829,7 +829,20 @@ fn read_native_columns(
     }
     let batch =
         RowVector::new_with_rows(schema.clone(), vectors, rows).map_err(IoError::from_vector)?;
-    crate::table_source::emit_window(batch, batch_size, output.emit)?;
+    // Materialize numeric dictionaries at execution-vector granularity. The
+    // row group keeps compact codes while consumers receive dense coefficients.
+    crate::table_source::emit_window(batch, batch_size, &mut |mut batch| {
+        for column in &mut batch.columns {
+            if matches!(column.as_ref(), Vector::Dictionary(dict)
+                if matches!(dict.values.as_ref(), Vector::Flat(FlatVector::Decimal128 { .. })))
+            {
+                *column = Arc::new(Vector::Flat(
+                    column.try_to_flat().map_err(IoError::from_vector)?,
+                ));
+            }
+        }
+        (output.emit)(batch)
+    })?;
     Ok(Some(()))
 }
 

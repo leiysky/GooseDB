@@ -123,6 +123,18 @@ fn group_bound(
     scans.values().try_fold(product, |p, n| p.checked_mul(*n))
 }
 
+/// An upper bound on the number of distinct complete output tuples, derived
+/// from the source occurrences of their projected columns.
+pub fn distinct_tuple_bound(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Option<u64> {
+    let keys = plan
+        .schema_ref()
+        .fields
+        .iter()
+        .map(crate::col_ref)
+        .collect::<Vec<_>>();
+    group_bound(plan, &keys, stats, &HashMap::new())
+}
+
 fn expression_origin<'a>(
     p: &'a LogicalPlan,
     mut expr: &Expr,

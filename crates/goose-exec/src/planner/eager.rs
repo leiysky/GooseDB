@@ -92,7 +92,15 @@ fn expand(
         }
         translated.push(r.data);
     }
-    let (base, states) = match join(input, &keys, &translated, catalog, stats, schema, true)? {
+    let (base, states) = match join(
+        input,
+        &keys,
+        &translated,
+        catalog,
+        stats,
+        schema,
+        AggregatePlacement::UnderExpand,
+    )? {
         Some(p) => {
             let states = p.schema().fields[keys.len()..].to_vec();
             (p, states)
@@ -180,6 +188,78 @@ fn total_argument(expr: &Expr, fact_schema: &Schema) -> bool {
             func == goose_ir::ScalarFunc::Coalesce
         })
 }
+/// Check CASE inputs on the fact side before an inner join can discard rows.
+fn bounded_case_argument(
+    expr: &Expr,
+    fact: &PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> bool {
+    if !matches!(expr, Expr::Case { .. }) {
+        return false;
+    }
+    let schema = fact.schema();
+    let bounds = |e: &Expr| {
+        let slot = goose_ir::properties::column_slot(e, &schema)?;
+        let (PhysicalPlan::Scan { spec }, field) = super::properties::filter_origin(
+            fact,
+            slot,
+            super::properties::LineageUse::ExchangeSource,
+        )?
+        else {
+            return None;
+        };
+        catalog.get(&spec.table_name)?.integer_bounds(&field.name)
+    };
+    // Only replace a direct comparison in the proof. Treating a bounded difference as
+    // a literal inside a cast or arithmetic expression could hide a second overflow.
+    let proof = transform_expr_up(expr.clone(), &mut |node| {
+        let Expr::BinaryExpr {
+            left, op, right, ..
+        } = &node
+        else {
+            return Ok(Transformed::no(node));
+        };
+        if op.is_comparison() {
+            for (diff, literal) in [(left, right), (right, left)] {
+                let (
+                    Expr::BinaryExpr {
+                        left: x,
+                        op: goose_ir::BinaryOp::Sub,
+                        right: y,
+                        data_type,
+                    },
+                    Expr::Literal(v),
+                ) = (diff.as_ref(), literal.as_ref())
+                else {
+                    continue;
+                };
+                if !data_type.is_integer()
+                    || v.as_integer().is_none()
+                    || x.data_type(&schema).ok().as_ref() != Some(data_type)
+                    || y.data_type(&schema).ok().as_ref() != Some(data_type)
+                {
+                    continue;
+                }
+                let Some(((xlo, xhi), (ylo, yhi))) = bounds(x).zip(bounds(y)) else {
+                    continue;
+                };
+                let fits = |v: Option<i128>| {
+                    v.is_some_and(|n| ScalarValue::from_integer(n, data_type).is_ok())
+                };
+                if xlo <= xhi
+                    && ylo <= yhi
+                    && fits(xlo.checked_sub(yhi))
+                    && fits(xhi.checked_sub(ylo))
+                {
+                    return Ok(Transformed::yes(Expr::Literal(ScalarValue::Boolean(true))));
+                }
+            }
+        }
+        Ok(Transformed::no(node))
+    });
+    proof.is_ok_and(|p| total_argument(&p.data, &schema))
+}
+
 // An unfiltered dimension may itself be a tree of inner equijoins after join
 // reordering. Its duplicate matches still duplicate each fact partial state.
 fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
@@ -206,6 +286,23 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggregatePlacement {
+    Local,
+    Distributed,
+    UnderExpand,
+}
+
+impl AggregatePlacement {
+    fn for_workers(workers: usize) -> Self {
+        if workers == 1 {
+            Self::Local
+        } else {
+            Self::Distributed
+        }
+    }
+}
+
 fn join(
     input: &PhysicalPlan,
     groups: &[Expr],
@@ -213,8 +310,9 @@ fn join(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
     reserved: &Schema,
-    under_expand: bool,
+    placement: AggregatePlacement,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+    let under_expand = placement == AggregatePlacement::UnderExpand;
     // Most aggregations have no dimension join to push through.
     if !matches!(
         input,
@@ -377,6 +475,7 @@ fn join(
         };
         for e in inputs {
             if !(total_argument(e, &fs)
+                || bounded_case_argument(e, fact, catalog)
                 || exact && goose_ir::decimal::expression_bound(e, &fs, &|_| None).is_some())
             {
                 return Ok(None);
@@ -491,7 +590,7 @@ fn join(
         return Ok(None);
     }
     let reserved = reserved.merge(&p.schema());
-    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, under_expand)? {
+    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, placement)? {
         Some(base) => {
             let states = base.schema().fields[keys.len()..].to_vec();
             (base, states)
@@ -529,7 +628,7 @@ fn join(
         (Box::new(base), dim.clone())
     };
     let schema = left.schema().merge(&right.schema_ref());
-    let join = PhysicalPlan::HashJoin {
+    let mut join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left,
         right,
@@ -540,6 +639,12 @@ fn join(
         null_equals_null: Vec::new(),
         output_projection: None,
     };
+    // The local partial is materialized once in either order. Reuse its keys
+    // before building the dimension, then probe normally so final grouping
+    // can still verify the dimension's uniqueness from the built hash table.
+    if placement == AggregatePlacement::Local && !swapped {
+        super::build_side::prepare_grouped_probe(&mut join, catalog, estimate.min(fact_rows));
+    }
     let exprs = output_slots
         .into_iter()
         .zip(&output_groups)
@@ -569,6 +674,177 @@ fn join(
     fields.extend(states);
     Ok(Some(PhysicalPlan::Project {
         input: Box::new(join),
+        exprs,
+        schema: Schema::new(fields),
+    }))
+}
+
+/// Aggregate a shared fact-side payload once before testing dimension predicates.
+/// The final aggregate reads typed partial states positionally. A false predicate
+/// therefore needs the partial state for the original ELSE branch.
+fn conditional_join(
+    input: &PhysicalPlan,
+    groups: &[Expr],
+    args: &[Expr],
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
+    reserved: &Schema,
+    placement: AggregatePlacement,
+) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type: JoinType::Inner,
+        ..
+    } = input
+    else {
+        return Ok(None);
+    };
+    let Some((l, r)) = rows(left, catalog).zip(rows(right, catalog)) else {
+        return Ok(None);
+    };
+    let (fact, dim) = if r > l { (right, left) } else { (left, right) };
+    let fs = fact.schema();
+    let ds = dim.schema();
+    let mut keys = groups.to_vec();
+    let mut partials = Vec::new();
+    let mut widths = Vec::new();
+    let mut masks = Vec::new();
+    // Share COUNT(*) and repeated bound fact columns. General expression equality
+    // omits binding metadata and cannot certify that two computed inputs are identical.
+    let shared_key = |e: &Expr| {
+        let Expr::Aggregate {
+            func,
+            args,
+            data_type,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        let slot = match args.as_slice() {
+            [] => None,
+            [arg] => Some(goose_ir::properties::column_slot(arg, &fs)?),
+            _ => return None,
+        };
+        Some((*func, data_type.clone(), slot))
+    };
+    let mut partial_index = |agg: Expr| -> exn::Result<usize, ExecError> {
+        if let Some(key) = shared_key(&agg) {
+            if let Some(index) = partials
+                .iter()
+                .position(|p| shared_key(p).as_ref() == Some(&key))
+            {
+                return Ok(index);
+            }
+        }
+        widths.push(AggSpec::from_expr(&agg, &fs)?.partial_fields(0).len());
+        partials.push(agg);
+        Ok(partials.len() - 1)
+    };
+    for agg in args {
+        let Expr::Aggregate {
+            func: func @ (AggFunc::Sum | AggFunc::Count),
+            args: inputs,
+            data_type,
+            ..
+        } = agg
+        else {
+            return Ok(None);
+        };
+        let [Expr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+            data_type: case_type,
+        }] = inputs.as_slice()
+        else {
+            return Ok(None);
+        };
+        let [(pred, value)] = when_then.as_slice() else {
+            return Ok(None);
+        };
+        if pred.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
+            || value.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
+            || !total_argument(pred, &ds)
+            || !total_argument(value, &fs)
+            || value.data_type(&fs).ok().as_ref() != Some(case_type)
+            || (*func == AggFunc::Sum
+                && !case_type.is_signed_integer()
+                && !matches!(case_type, DataType::Decimal(..)))
+        {
+            return Ok(None);
+        }
+        let null_else = match else_expr.as_deref() {
+            None | Some(Expr::Literal(ScalarValue::Null(_))) => true,
+            Some(Expr::Literal(v))
+                if goose_ir::decimal::coefficient(v).is_some_and(|(n, _)| n == 0) =>
+            {
+                false
+            }
+            _ => return Ok(None),
+        };
+        let agg = |func, args, data_type| Expr::Aggregate {
+            func,
+            args,
+            data_type,
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+        };
+        let i = partial_index(agg(*func, vec![value.clone()], data_type.clone()))?;
+        let count = *func == AggFunc::Count;
+        let population = if count && !null_else {
+            Some(partial_index(agg(AggFunc::Count, vec![], DataType::Int64))?)
+        } else {
+            None
+        };
+        let k = keys.len();
+        keys.push(pred.clone());
+        masks.push((k, i, population, count, null_else));
+    }
+    let Some(stream) = join(input, &keys, &partials, catalog, stats, reserved, placement)? else {
+        return Ok(None);
+    };
+    let schema = stream.schema();
+    let mut fields = schema.fields[..groups.len()].to_vec();
+    let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
+    let start = |i: usize| keys.len() + widths[..i].iter().sum::<usize>();
+    // Signed SUM carries the full i128 accumulator as two nullable i64 limbs.
+    // A partial can exceed the SQL result range even when CASE discards it.
+    // Mask every limb before the final aggregate narrows the selected sum.
+    for (k, i, population, count, null_else) in masks {
+        for (j, state) in schema.fields[start(i)..start(i) + widths[i]]
+            .iter()
+            .enumerate()
+        {
+            let ty = &state.data_type;
+            // Wide decimal SUM stores (non-null count, low limb, high limb).
+            let alternative = if let Some(pop) = population {
+                col_ref(&schema.fields[start(pop)])
+            } else if null_else && !count && widths[i] != 3 {
+                Expr::Literal(ScalarValue::Null(ty.clone()))
+            } else {
+                let n = i64::from(!null_else && widths[i] == 3 && j == 0);
+                Expr::Literal(ScalarValue::Int64(n).cast_to(ty).map_err(ExecError::from)?)
+            };
+            let id = next_column_id();
+            fields.push(
+                state
+                    .clone()
+                    .with_name(format!("__pivot_{}", fields.len()))
+                    .with_id(id),
+            );
+            exprs.push(Expr::Case {
+                operand: None,
+                when_then: vec![(col_ref(&schema.fields[k]), col_ref(state))],
+                else_expr: Some(Box::new(alternative)),
+                data_type: ty.clone(),
+            });
+        }
+    }
+    Ok(Some(PhysicalPlan::Project {
+        input: Box::new(stream),
         exprs,
         schema: Schema::new(fields),
     }))
@@ -607,7 +883,27 @@ pub(super) fn plan(
     }
     let stream = match expand(input, groups, args, catalog, stats)? {
         Some(p) => Some(p),
-        None => join(input, groups, args, catalog, stats, schema, false)?,
+        None => join(
+            input,
+            groups,
+            args,
+            catalog,
+            stats,
+            schema,
+            AggregatePlacement::for_workers(workers),
+        )?,
+    };
+    let stream = match stream {
+        None => conditional_join(
+            input,
+            groups,
+            args,
+            catalog,
+            stats,
+            schema,
+            AggregatePlacement::for_workers(workers),
+        )?,
+        found => found,
     };
     let Some(mut stream) = stream else {
         return Ok(None);
@@ -648,6 +944,7 @@ pub(super) fn plan(
 /// byte-width savings beat joining the raw fact stream first.
 pub(super) fn plan_distinct(
     input: &PhysicalPlan,
+    workers: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
@@ -662,7 +959,15 @@ pub(super) fn plan_distinct(
         return Ok(None);
     }
     let groups: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
-    let candidate = join(input, &groups, &[], catalog, stats, &schema, false)?;
+    let candidate = join(
+        input,
+        &groups,
+        &[],
+        catalog,
+        stats,
+        &schema,
+        AggregatePlacement::for_workers(workers),
+    )?;
     Ok(candidate.filter(|plan| plan.schema() == schema))
 }
 

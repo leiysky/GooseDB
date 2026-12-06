@@ -354,6 +354,7 @@ impl Optimizer {
         if self.topology.is_some() {
             for rule in [
                 &rules::aggregate_membership::GroupedMembership as &dyn OptimizerRule,
+                &rules::intersect_inputs::IntersectInputs,
                 &rules::common_subplans::CommonSubplans,
                 &rules::cte::SharedCteFilters,
                 &rules::projection_pruning::FinalProjectionPruning,
