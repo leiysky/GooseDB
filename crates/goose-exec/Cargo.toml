@@ -39,4 +39,5 @@ parking_lot = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 goose-io = { workspace = true }
