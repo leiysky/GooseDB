@@ -15,7 +15,7 @@
 use super::*;
 
 #[inline(always)]
-pub(super) fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, IoError> {
+fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, IoError> {
     if *pos >= data.len() {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Unexpected EOF reading Parquet RLE header",
@@ -54,7 +54,7 @@ pub(super) fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, 
     }
 }
 
-pub(super) fn bitpacked_run_bounds(
+fn bitpacked_run_bounds(
     groups: usize,
     bit_width: usize,
     pos: usize,
@@ -108,7 +108,7 @@ fn load_word(src: &[u8]) -> u64 {
 /// Unpacks 8 `BW`-bit values from `src` (which MUST have `src.len() >= BW`).
 /// Uses wide register loads (`u64`/`u128`) and compile-time constant shifts.
 #[inline(always)]
-pub(super) fn unpack8_const<const BW: usize>(src: &[u8]) -> [u32; 8] {
+fn unpack8_const<const BW: usize>(src: &[u8]) -> [u32; 8] {
     let mask = u32::MAX >> (32 - BW);
     if matches!(BW, 8 | 16 | 32) {
         let bytes = src.first_chunk::<BW>().unwrap();
@@ -184,27 +184,60 @@ macro_rules! dispatch_bw {
     };
 }
 
-/// Deliver 32 codes at a time, so selection and bounds validation can work on
-/// several Parquet groups together. Tail padding never contributes a value.
-fn visit_packed<const BW: usize>(src: &[u8], count: usize, mut emit: impl FnMut(&[u32])) {
-    let full = count / 8;
-    for block in 0..full / 4 {
-        let bytes = &src[block * 4 * BW..];
+/// Deliver up to 32 codes at a time over `start..end` within a bit-packed run.
+/// Tail padding never contributes a value.
+fn visit_packed_range<const BW: usize>(
+    src: &[u8],
+    start: usize,
+    end: usize,
+    mut emit: impl FnMut(&[u32]) -> exn::Result<(), IoError>,
+) -> exn::Result<(), IoError> {
+    if start >= end {
+        return Ok(());
+    }
+    let unpack_group = |group: usize| -> [u32; 8] {
+        let tail = &src[group * BW..];
+        if tail.len() >= BW {
+            unpack8_const::<BW>(tail)
+        } else {
+            let mut padded = [0u8; BW];
+            padded[..tail.len()].copy_from_slice(tail);
+            unpack8_const::<BW>(&padded)
+        }
+    };
+    let mut g = start / 8;
+    let lead = start % 8;
+    if lead != 0 {
+        let vals = unpack_group(g);
+        let stop = (end - g * 8).min(8);
+        emit(&vals[lead..stop])?;
+        g += 1;
+        if g * 8 >= end {
+            return Ok(());
+        }
+    }
+    let full_end = end / 8;
+    let mut blocks_end = g + (full_end.saturating_sub(g) / 4) * 4;
+    if blocks_end > g && blocks_end * BW > src.len() {
+        blocks_end = g;
+    }
+    while g < blocks_end {
+        let bytes = &src[g * BW..];
         let groups: [[u32; 8]; 4] = std::array::from_fn(|i| unpack8_const::<BW>(&bytes[i * BW..]));
-        emit(groups.as_flattened());
+        emit(groups.as_flattened())?;
+        g += 4;
     }
-    for group in full / 4 * 4..full {
-        emit(&unpack8_const::<BW>(&src[group * BW..]));
+    while g < full_end {
+        let vals = unpack_group(g);
+        emit(&vals)?;
+        g += 1;
     }
-    if !count.is_multiple_of(8) {
-        let tail = &src[full * BW..];
-        // Some writers omit trailing padding. The run parser already checked
-        // that all meaningful bits are present.
-        let mut padded = [0; BW];
-        let n = tail.len().min(BW);
-        padded[..n].copy_from_slice(&tail[..n]);
-        emit(&unpack8_const::<BW>(&padded)[..count % 8]);
+    let rem = end % 8;
+    if rem != 0 {
+        let vals = unpack_group(full_end);
+        emit(&vals[..rem])?;
     }
+    Ok(())
 }
 
 enum HybridRun<'a> {
@@ -213,11 +246,12 @@ enum HybridRun<'a> {
 }
 
 /// Parses the run headers once. Only meaningful bits in the last group are required.
+/// Returning `Ok(false)` from `visit` stops decoding early.
 fn visit_hybrid_runs(
     data: &[u8],
     bit_width: u8,
     count: usize,
-    mut visit: impl FnMut(HybridRun<'_>, usize),
+    mut visit: impl FnMut(HybridRun<'_>, usize) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
     if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
         exn::bail!(IoError::data_corruption(
@@ -228,7 +262,7 @@ fn visit_hybrid_runs(
         return Ok(());
     }
     if bit_width == 0 {
-        visit(HybridRun::Repeated(0), count);
+        let _ = visit(HybridRun::Repeated(0), count)?;
         return Ok(());
     }
     let bw = usize::from(bit_width);
@@ -274,60 +308,86 @@ fn visit_hybrid_runs(
             (HybridRun::Packed(bytes), take)
         };
         if take != 0 {
-            visit(run, take);
             remaining -= take;
+            if !visit(run, take)? {
+                break;
+            }
         }
     }
     Ok(())
 }
 
-enum IdBlock<'a> {
+pub(super) enum IdBlock<'a> {
     Repeated(u32, usize),
     Values(&'a [u32]),
 }
 
-fn visit_ids<const CHECK: bool>(
+fn visit_ids_range<const CHECK: bool>(
     data: &[u8],
     width: u8,
-    count: usize,
+    local_start: usize,
+    local_end: usize,
+    dict_len: usize,
     mut emit: impl FnMut(IdBlock<'_>),
-) -> exn::Result<u32, IoError> {
-    let mut largest = 0;
-    visit_hybrid_runs(data, width, count, |run, len| match run {
-        HybridRun::Repeated(id) => {
-            if CHECK {
-                largest = largest.max(id);
-            }
-            emit(IdBlock::Repeated(id, len));
-        }
-        HybridRun::Packed(bytes) => {
-            let mut block = |ids: &[u32]| {
-                if CHECK {
-                    largest = largest.max(*ids.iter().max().unwrap());
+) -> exn::Result<(), IoError> {
+    let mut run_row = 0usize;
+    visit_hybrid_runs(data, width, local_end, |run, len| {
+        let run_end = run_row + len;
+        let ov_lo = run_row.max(local_start);
+        let ov_hi = run_end.min(local_end);
+        if ov_lo < ov_hi {
+            match run {
+                HybridRun::Repeated(id) => {
+                    if CHECK {
+                        check_dict_id(id, dict_len)?;
+                    }
+                    emit(IdBlock::Repeated(id, ov_hi - ov_lo));
                 }
-                emit(IdBlock::Values(ids));
-            };
-            dispatch_bw!(width, |BW| visit_packed::<BW>(bytes, len, &mut block));
+                HybridRun::Packed(bytes) => {
+                    let mut block = |ids: &[u32]| -> exn::Result<(), IoError> {
+                        if CHECK {
+                            check_dict_id(ids.iter().copied().max().unwrap_or(0), dict_len)?;
+                        }
+                        emit(IdBlock::Values(ids));
+                        Ok(())
+                    };
+                    dispatch_bw!(width, |BW| {
+                        visit_packed_range::<BW>(
+                            bytes,
+                            ov_lo - run_row,
+                            ov_hi - run_row,
+                            &mut block,
+                        )
+                    })?;
+                }
+            }
         }
-    })?;
-    Ok(largest)
+        run_row = run_end;
+        Ok(true)
+    })
 }
 
-fn visit_dict_ids(
+/// Visits dictionary IDs in `local_start..local_end.min(total_rows)`, validating
+/// `id < dict_len` before emitting whenever `bit_width` can encode out-of-range IDs.
+pub(super) fn visit_dict_range(
     data: &[u8],
     width: u8,
-    count: usize,
+    total_rows: usize,
+    local_start: usize,
+    local_end: usize,
     dict_len: usize,
     emit: impl FnMut(IdBlock<'_>),
 ) -> exn::Result<(), IoError> {
-    // A width that can represent only valid IDs needs no reduction at all.
-    if count != 0 && width <= 32 && (1_u64 << width) > dict_len as u64 {
-        let largest = visit_ids::<true>(data, width, count, emit)?;
-        check_dict_id(largest, dict_len)?;
-    } else {
-        visit_ids::<false>(data, width, count, emit)?;
+    let end = local_end.min(total_rows);
+    if local_start >= end {
+        return Ok(());
     }
-    Ok(())
+    // A width that can represent only valid IDs needs no bounds check.
+    if width <= 32 && (1_u64 << width) > dict_len as u64 {
+        visit_ids_range::<true>(data, width, local_start, end, dict_len, emit)
+    } else {
+        visit_ids_range::<false>(data, width, local_start, end, dict_len, emit)
+    }
 }
 
 fn append_ids(out: &mut Vec<u32>, count: usize, block: IdBlock<'_>) {
@@ -348,10 +408,9 @@ pub fn decode_rle_hybrid_u32(
     out: &mut Vec<u32>,
 ) -> exn::Result<(), IoError> {
     out.clear();
-    visit_ids::<false>(data, bit_width, count, |block| {
+    visit_ids_range::<false>(data, bit_width, 0, count, usize::MAX, |block| {
         append_ids(out, count, block)
-    })?;
-    Ok(())
+    })
 }
 
 /// Decode high-survival pages directly into the selected result. A fully kept
@@ -372,34 +431,36 @@ pub(super) fn append_dense_dict_ids(
 ) -> exn::Result<(), IoError> {
     let physical = |row: u32| first_row + row as usize - page_base;
     let mut at = 0;
-    visit_dict_ids(data, bit_width, count, dict_len, |block| match block {
-        IdBlock::Repeated(id, len) => {
-            let kept = rows.partition_point(|&row| physical(row) < at + len);
-            out.resize(out.len() + kept, id);
-            rows = &rows[kept..];
-            at += len;
-        }
-        IdBlock::Values(ids) => {
-            let end = at + ids.len();
-            // Remaining rows are strictly increasing and start at or after `at`.
-            // If the nth row is the block's last, all n rows must be selected.
-            if rows
-                .get(ids.len() - 1)
-                .is_some_and(|&r| physical(r) == end - 1)
-            {
-                out.extend_from_slice(ids);
-                rows = &rows[ids.len()..];
-            } else {
-                while let Some((&row, rest)) = rows.split_first() {
-                    let index = physical(row);
-                    if index >= end {
-                        break;
-                    }
-                    out.push(ids[index - at]);
-                    rows = rest;
-                }
+    visit_dict_range(data, bit_width, count, 0, count, dict_len, |block| {
+        match block {
+            IdBlock::Repeated(id, len) => {
+                let kept = rows.partition_point(|&row| physical(row) < at + len);
+                out.resize(out.len() + kept, id);
+                rows = &rows[kept..];
+                at += len;
             }
-            at = end;
+            IdBlock::Values(ids) => {
+                let end = at + ids.len();
+                // Remaining rows are strictly increasing and start at or after `at`.
+                // If the nth row is the block's last, all n rows must be selected.
+                if rows
+                    .get(ids.len() - 1)
+                    .is_some_and(|&r| physical(r) == end - 1)
+                {
+                    out.extend_from_slice(ids);
+                    rows = &rows[ids.len()..];
+                } else {
+                    while let Some((&row, rest)) = rows.split_first() {
+                        let index = physical(row);
+                        if index >= end {
+                            break;
+                        }
+                        out.push(ids[index - at]);
+                        rows = rest;
+                    }
+                }
+                at = end;
+            }
         }
     })?;
     if !rows.is_empty() {
@@ -412,7 +473,7 @@ pub(super) fn append_dense_dict_ids(
 
 #[cold]
 #[inline(never)]
-pub(super) fn err_dict_id_oob(id: u32, dict_len: usize) -> exn::Exn<IoError> {
+fn err_dict_id_oob(id: u32, dict_len: usize) -> exn::Exn<IoError> {
     exn::Exn::new(IoError::data_corruption(format!(
         "Parquet dictionary ID {id} exceeds dictionary size {dict_len}"
     )))
@@ -428,23 +489,6 @@ pub(super) fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoEr
     }
 }
 
-#[inline(always)]
-pub(super) fn check_dict_ids_8(vals: &[u32; 8], dict_len: usize) -> exn::Result<(), IoError> {
-    let m = vals[0]
-        .max(vals[1])
-        .max(vals[2])
-        .max(vals[3])
-        .max(vals[4])
-        .max(vals[5])
-        .max(vals[6])
-        .max(vals[7]);
-    if (m as usize) < dict_len {
-        Ok(())
-    } else {
-        Err(err_dict_id_oob(m, dict_len))
-    }
-}
-
 pub(super) fn decode_dict_ids(
     data: &[u8],
     bit_width: u8,
@@ -453,7 +497,7 @@ pub(super) fn decode_dict_ids(
     out: &mut Vec<u32>,
 ) -> exn::Result<(), IoError> {
     out.clear();
-    visit_dict_ids(data, bit_width, count, dict_len, |block| {
+    visit_dict_range(data, bit_width, count, 0, count, dict_len, |block| {
         append_ids(out, count, block)
     })
 }
@@ -473,144 +517,139 @@ pub(super) fn visit_rle_sparse(
     page_row_base: usize,
     act_slice: &[u32],
     dict_len: usize,
-    mut on_id: impl FnMut(u32, u32),
+    on_id: impl FnMut(u32, u32),
 ) -> exn::Result<(), IoError> {
-    let mut emit = |row, id| {
-        check_dict_id(id, dict_len)?;
-        on_id(row, id);
-        Ok::<(), exn::Exn<IoError>>(())
-    };
     if act_slice.is_empty() {
         return Ok(());
     }
-    if bit_width == 0 {
-        for &m_row in act_slice {
-            emit(m_row, 0)?;
-        }
-        return Ok(());
-    }
-    let bw = bit_width as usize;
-    if bw > 32 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
+    if bit_width > 32 {
+        exn::bail!(IoError::data_corruption(format!(
             "Invalid RLE bit_width {bit_width}"
-        ))));
+        )));
     }
+    if (1_u64 << bit_width) > dict_len as u64 {
+        visit_rle_sparse_inner::<true>(
+            data,
+            bit_width,
+            total_rows,
+            morsel_start,
+            page_row_base,
+            act_slice,
+            dict_len,
+            on_id,
+        )
+    } else {
+        visit_rle_sparse_inner::<false>(
+            data,
+            bit_width,
+            total_rows,
+            morsel_start,
+            page_row_base,
+            act_slice,
+            dict_len,
+            on_id,
+        )
+    }
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The decoder passes page bounds and output buffers without allocating a context"
+)]
+fn visit_rle_sparse_inner<const CHECK: bool>(
+    data: &[u8],
+    bit_width: u8,
+    total_rows: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    act_slice: &[u32],
+    dict_len: usize,
+    mut on_id: impl FnMut(u32, u32),
+) -> exn::Result<(), IoError> {
+    let bw = usize::from(bit_width);
     let mask: u64 = if bw == 32 {
         u32::MAX as u64
     } else {
         (1u64 << bw) - 1
     };
-    let byte_width = bw.div_ceil(8);
-    let mut pos = 0usize;
     let mut run_row = 0usize;
     let mut ai = 0usize;
-
-    while ai < act_slice.len() && run_row < total_rows {
-        let header = read_varint_u64(data, &mut pos)?;
-        if (header & 1) == 0 {
-            let run_len = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
-                .min(total_rows - run_row);
-            if pos + byte_width > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet RLE repeated value",
-                )));
-            }
-            let mut val_u32 = 0u32;
-            for i in 0..byte_width {
-                val_u32 |= (data[pos + i] as u32) << (8 * i);
-            }
-            val_u32 &= mask as u32;
-            pos += byte_width;
-
-            let run_end = run_row + run_len;
-            while ai < act_slice.len() {
-                let m_row = act_slice[ai];
-                let p_row = (morsel_start + m_row as usize) - page_row_base;
-                if p_row >= run_end {
-                    break;
-                }
-                emit(m_row, val_u32)?;
-                ai += 1;
-            }
+    visit_hybrid_runs(data, bit_width, total_rows, |run, run_len| {
+        let run_end = run_row + run_len;
+        let first_p = (morsel_start + act_slice[ai] as usize) - page_row_base;
+        if first_p >= run_end {
             run_row = run_end;
-        } else {
-            let num_groups = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
-            if num_groups == 0 {
-                continue;
-            }
-            let (run_rows, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
-            let run_len = run_rows.min(total_rows - run_row);
-            let run_end = run_row + run_len;
-
-            // Check if any remaining active rows fall inside this run before touching its bytes
-            let first_p = (morsel_start + act_slice[ai] as usize) - page_row_base;
-            if first_p >= run_end {
-                pos = packed_end;
-                run_row = run_end;
-                continue;
-            }
-
-            if pos > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet bit-packed run",
-                )));
-            }
-            let run_slice = &data[pos..packed_end.min(data.len())];
-            let slice_len = run_slice.len();
-            // Compute the maximum `rel` for which `(rel * bw) >> 3 + 8 <= slice_len`, so the hot
-            // loop needs zero per-element bounds branches!
-            let safe_rel_end = if slice_len >= 8 {
-                let max_bit_off = (slice_len - 8).saturating_mul(8).saturating_add(7);
-                (max_bit_off / bw).saturating_add(1)
-            } else {
-                0
-            };
-            let safe_p_end = run_row.saturating_add(safe_rel_end).min(run_end);
-
-            while ai < act_slice.len() {
-                let m_row = act_slice[ai];
-                let p_row = (morsel_start + m_row as usize) - page_row_base;
-                if p_row >= safe_p_end {
-                    break;
-                }
-                let rel = p_row - run_row;
-                let bit_off = rel * bw;
-                let byte_off = bit_off >> 3;
-                let bit_shift = bit_off & 7;
-                let w = u64::from_le_bytes(run_slice[byte_off..byte_off + 8].try_into().unwrap());
-                let val_u32 = ((w >> bit_shift) & mask) as u32;
-                emit(m_row, val_u32)?;
-                ai += 1;
-            }
-            while ai < act_slice.len() {
-                let m_row = act_slice[ai];
-                let p_row = (morsel_start + m_row as usize) - page_row_base;
-                if p_row >= run_end {
-                    break;
-                }
-                let rel = p_row - run_row;
-                let val_u32 = extract_bitpacked_single(run_slice, rel, bw, mask)?;
-                emit(m_row, val_u32)?;
-                ai += 1;
-            }
-            pos = packed_end;
-            run_row = run_end;
+            return Ok(true);
         }
-    }
-
+        match run {
+            HybridRun::Repeated(val_u32) => {
+                if CHECK {
+                    check_dict_id(val_u32, dict_len)?;
+                }
+                while ai < act_slice.len() {
+                    let m_row = act_slice[ai];
+                    let p_row = (morsel_start + m_row as usize) - page_row_base;
+                    if p_row >= run_end {
+                        break;
+                    }
+                    on_id(m_row, val_u32);
+                    ai += 1;
+                }
+            }
+            HybridRun::Packed(run_slice) => {
+                let slice_len = run_slice.len();
+                let safe_rel_end = if slice_len >= 8 {
+                    let max_bit_off = (slice_len - 8).saturating_mul(8).saturating_add(7);
+                    (max_bit_off / bw).saturating_add(1)
+                } else {
+                    0
+                };
+                let safe_p_end = run_row.saturating_add(safe_rel_end).min(run_end);
+                while ai < act_slice.len() {
+                    let m_row = act_slice[ai];
+                    let p_row = (morsel_start + m_row as usize) - page_row_base;
+                    if p_row >= safe_p_end {
+                        break;
+                    }
+                    let bit_off = (p_row - run_row) * bw;
+                    let byte_off = bit_off >> 3;
+                    let w =
+                        u64::from_le_bytes(run_slice[byte_off..byte_off + 8].try_into().unwrap());
+                    let val_u32 = ((w >> (bit_off & 7)) & mask) as u32;
+                    if CHECK {
+                        check_dict_id(val_u32, dict_len)?;
+                    }
+                    on_id(m_row, val_u32);
+                    ai += 1;
+                }
+                while ai < act_slice.len() {
+                    let m_row = act_slice[ai];
+                    let p_row = (morsel_start + m_row as usize) - page_row_base;
+                    if p_row >= run_end {
+                        break;
+                    }
+                    let val_u32 = extract_bitpacked_single(run_slice, p_row - run_row, bw, mask)?;
+                    if CHECK {
+                        check_dict_id(val_u32, dict_len)?;
+                    }
+                    on_id(m_row, val_u32);
+                    ai += 1;
+                }
+            }
+        }
+        run_row = run_end;
+        Ok(ai < act_slice.len())
+    })?;
     if ai != act_slice.len() {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Unexpected EOF reading Parquet RLE stream",
-        )));
+        exn::bail!(IoError::data_corruption(
+            "Unexpected EOF reading Parquet RLE stream"
+        ));
     }
     Ok(())
 }
 
 #[inline]
-pub(super) fn extract_bitpacked_single(
+fn extract_bitpacked_single(
     run_slice: &[u8],
     rel: usize,
     bw: usize,
@@ -1535,6 +1574,131 @@ mod tests {
 
         // A width-zero stream represents repeated ID zero, which still has to exist.
         assert!(decode_dict_ids(&[], 0, 3, 0, &mut Vec::new()).is_err());
+
+        // Invalid bit widths (> 32, including >= 64) must return errors rather than overflow
+        // shifts.
+        for bad_width in [33u8, 64, 255] {
+            assert!(decode_rle_hybrid_u32(&[], bad_width, 4, &mut Vec::new()).is_err());
+            assert!(decode_dict_ids(&[], bad_width, 4, 8, &mut Vec::new()).is_err());
+            assert!(visit_rle_sparse(&[], bad_width, 4, 0, 0, &[0], 8, |_, _| {}).is_err());
+            assert!(filter_rle_dict_dense(
+                &[],
+                bad_width,
+                4,
+                0,
+                4,
+                0,
+                &[1],
+                8,
+                &mut Vec::new(),
+                None
+            )
+            .is_err());
+            let mut sink = BufferedSink::<i32>::with_capacity(4);
+            assert!(
+                gather_rle_raw_dict_dense(&[], bad_width, 4, 0, 4, &[0; 32], &mut sink).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn visit_dict_range_slices_all_group_boundaries_and_checks_bounds() {
+        // 13 repeated codes + 95 bit-packed codes (spans leading partial, 32-code
+        // unrolled blocks, remaining full 8-code group, and trailing partial group).
+        let bw = 3u8;
+        let expected: Vec<u32> = std::iter::repeat_n(2u32, 13)
+            .chain((0..95u32).map(|i| (i * 5 + 1) % 8))
+            .collect();
+        let mut data = Vec::new();
+        encode_rle_run(2, 13, bw, &mut data);
+        let bp_start = data.len();
+        encode_bitpacked_run(&expected[13..], bw, &mut data);
+        data.truncate(bp_start + 1 + (95 * usize::from(bw)).div_ceil(8));
+
+        let total = expected.len();
+        let dict_bytes: Vec<u8> = (100..108i32).flat_map(i32::to_le_bytes).collect();
+        // Exercise: empty, single-group interior, cross-run, unrolled 32-code blocks + tails.
+        let slices = [
+            (0, 0),
+            (15, 19),
+            (13, 13 + 32),
+            (14, 13 + 95),
+            (5, 13 + 77),
+            (13 + 88, total),
+            (0, total),
+        ];
+        for (lo, hi) in slices {
+            let mut got = Vec::new();
+            visit_dict_range(&data, bw, total, lo, hi, 8, |block| match block {
+                IdBlock::Repeated(id, len) => got.resize(got.len() + len, id),
+                IdBlock::Values(ids) => got.extend_from_slice(ids),
+            })
+            .unwrap();
+            assert_eq!(got, expected[lo..hi], "slice {lo}..{hi}");
+
+            // Check filter (both with and without kept IDs) and raw gather agree on every slice.
+            let pass_word = 0b0101_0110u64;
+            let mut rows_only = Vec::new();
+            filter_rle_dict_dense(
+                &data,
+                bw,
+                total,
+                lo,
+                hi,
+                10,
+                &[pass_word],
+                8,
+                &mut rows_only,
+                None,
+            )
+            .unwrap();
+            let mut rows_with_ids = Vec::new();
+            let mut kept_ids = Vec::new();
+            filter_rle_dict_dense(
+                &data,
+                bw,
+                total,
+                lo,
+                hi,
+                10,
+                &[pass_word],
+                8,
+                &mut rows_with_ids,
+                Some(&mut kept_ids),
+            )
+            .unwrap();
+            let want_pairs: Vec<(u32, u32)> = expected[lo..hi]
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, id)| ((pass_word >> id) & 1) != 0)
+                .map(|(k, id)| (10 + k as u32, id))
+                .collect();
+            assert_eq!(
+                rows_only,
+                want_pairs.iter().map(|&(r, _)| r).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                rows_with_ids.into_iter().zip(kept_ids).collect::<Vec<_>>(),
+                want_pairs
+            );
+
+            let mut sink = BufferedSink::<i32>::with_capacity(hi - lo);
+            gather_rle_raw_dict_dense(&data, bw, total, lo, hi, &dict_bytes, &mut sink).unwrap();
+            let vec = sink.finish(None, &DataType::Int32);
+            assert_eq!(vec.len(), hi - lo);
+            for (k, &id) in expected[lo..hi].iter().enumerate() {
+                assert_eq!(vec.get_scalar(k), ScalarValue::Int32(100 + id as i32));
+            }
+        }
+
+        // dict_len = 7 < (1 << 3): ID 7 must be rejected when inside the visited slice,
+        // and accepted when outside the visited slice.
+        let first_seven = expected.iter().position(|&id| id == 7).unwrap();
+        assert!(
+            visit_dict_range(&data, bw, total, first_seven, first_seven + 1, 7, |_| {}).is_err()
+        );
+        assert!(visit_dict_range(&data, bw, total, 0, first_seven, 7, |_| {}).is_ok());
     }
 
     fn plain_v1_page(value: i32, crc: Option<u32>) -> Vec<u8> {
