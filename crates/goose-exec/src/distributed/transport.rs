@@ -126,6 +126,7 @@ fn is_bulk_tag(tag: u8) -> bool {
     matches!(
         tag,
         WireMessage::PUSH_SHUFFLE_CHUNK_TAG
+            | WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG
             | WireMessage::CREDITED_CHUNK_TAG
             | WireMessage::COMMITTED_CHUNK_TAG
             | WireMessage::RESULT_BATCH_TAG
@@ -306,6 +307,33 @@ fn read_body(
         discard_frame_body(stream, header).map_err(|e| frame_error("TCP read payload error", e))?;
         return Err(DistributedError::from_exec(error));
     }
+    read_admitted_body(stream, header, charge)
+}
+
+// A combined restore may exceed the receive pool even when its individual
+// chunks fit. Consume the entire frame before reporting zero accepted chunks.
+fn read_transfer_request(
+    stream: &mut TcpStream,
+    header: FrameHeader,
+) -> exn::Result<Option<WireMessage>, DistributedError> {
+    if header.tag != WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG {
+        return read_body(stream, header).map(Some);
+    }
+    let pool = crate::ExecGlobalContext::current().receive_pool();
+    let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
+    if charge.try_resize(header.len).is_err() {
+        discard_frame_body(stream, header).map_err(|e| frame_error("TCP read payload error", e))?;
+        return Ok(None);
+    }
+    read_admitted_body(stream, header, charge).map(Some)
+}
+
+fn read_admitted_body(
+    stream: &mut TcpStream,
+    header: FrameHeader,
+    charge: crate::MemoryReservation,
+) -> exn::Result<WireMessage, DistributedError> {
+    let FrameHeader { len, tag, deadline } = header;
     let receive = || {
         let mut bytes = vec![0; len];
         bytes[0] = tag;
@@ -679,6 +707,62 @@ pub(crate) fn push_chunk_blocking(
         };
         thread::sleep(delay);
     }
+}
+
+/// Restore drained buckets with one acknowledgement per bounded batch. After a
+/// partial admission only the unaccepted suffix goes through the blocking path.
+pub(super) fn restore_exchange_chunks(
+    addr: &str,
+    job_id: u64,
+    exchange_id: u64,
+    chunks: Vec<(u16, Vec<u8>)>,
+    cancelled: &AtomicBool,
+) -> exn::Result<(), DistributedError> {
+    let mut iter = chunks.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        if cancelled.load(Ordering::Acquire)
+            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+        {
+            exn::bail!(DistributedError::cancelled("Worker job cancelled"));
+        }
+        // Tag, job, exchange and count precede the (bucket, length, bytes) entries.
+        let mut size = 1 + 8 + 8 + 4 + 2 + 4 + first.1.len();
+        let mut batch = vec![first];
+        while batch.len() < WireMessage::MAX_RESTORE_CHUNKS {
+            let Some(next) =
+                iter.next_if(|(_, bytes)| size + 6 + bytes.len() <= WireMessage::MAX_RESTORE_BYTES)
+            else {
+                break;
+            };
+            size += 6 + next.1.len();
+            batch.push(next);
+        }
+        if batch.len() > 1 {
+            let request = WireMessage::RestoreExchangeChunks {
+                job_id,
+                exchange_id,
+                chunks: batch,
+            };
+            let reply = send_rpc_typed(addr, &request)?;
+            let WireMessage::RestoreExchangeChunks { chunks, .. } = request else {
+                unreachable!()
+            };
+            batch = chunks;
+            match reply {
+                WireMessage::PushShuffleAck => continue,
+                WireMessage::RestoredPrefix { count } if (count as usize) < batch.len() => {
+                    batch.drain(..count as usize);
+                }
+                _ => exn::bail!(DistributedError::data_corruption(
+                    "Invalid restore acknowledgement"
+                )),
+            }
+        }
+        for (bucket, bytes) in batch {
+            push_chunk_blocking(addr, job_id, exchange_id, bucket, &bytes, Some(cancelled))?;
+        }
+    }
+    Ok(())
 }
 
 /// Sends a `WireMessage::PushShuffleChunk` without allocating a second buffer by streaming the
@@ -1207,8 +1291,11 @@ pub(crate) fn start_stage_listener(
                                     let reply = match request {
                                         IncomingRequest::Decoded(msg) => resp(*msg, None),
                                         IncomingRequest::Body(header) => {
-                                            match read_body(&mut stream, header) {
-                                                Ok(msg) => resp(msg, None),
+                                            match read_transfer_request(&mut stream, header) {
+                                                Ok(Some(msg)) => resp(msg, None),
+                                                Ok(None) => {
+                                                    WireMessage::RestoredPrefix { count: 0 }
+                                                }
                                                 Err(e) => {
                                                     let _ = write_frame(
                                                         &mut stream,
@@ -1656,6 +1743,96 @@ mod tests {
         }
         shutdown.store(true, Ordering::Release);
         node.join().unwrap();
+    }
+
+    #[test]
+    fn refused_restore_frame_leaves_next_chunk_readable() {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host = host.enter();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let pool = crate::ExecGlobalContext::current().receive_pool();
+        let mut charge = crate::MemoryReservation::new(Some(pool), "test restore admission");
+        charge.try_resize(MAX_FRAME_BYTES - 128).unwrap();
+        write_frame(
+            &mut client,
+            &WireMessage::RestoreExchangeChunks {
+                job_id: 1,
+                exchange_id: 2,
+                chunks: vec![(1, vec![42; 80]), (2, vec![43; 80])],
+            },
+        )
+        .unwrap();
+        let header = read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT).unwrap();
+        assert!(read_transfer_request(&mut peer, header).unwrap().is_none());
+        write_frame(
+            &mut client,
+            &WireMessage::PushShuffleChunk {
+                job_id: 1,
+                exchange_id: 2,
+                bucket_id: 1,
+                chunk_bytes: vec![42; 80],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            WireMessage::PushShuffleChunk { bucket_id: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn restore_exchange_chunks_batches_and_retries_only_unaccepted_suffix() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let seen = accepted.clone();
+        let handle = start_listener(listener, shutdown.clone(), false, move |msg| {
+            let mut seen = seen.lock();
+            match msg {
+                WireMessage::RestoreExchangeChunks {
+                    job_id: 1,
+                    exchange_id: 2,
+                    chunks,
+                } => {
+                    // The first 256 chunks fit the count limit. Reject its last two.
+                    if seen.is_empty() {
+                        assert_eq!(chunks.len(), 256);
+                        seen.extend(chunks.into_iter().take(254));
+                        WireMessage::RestoredPrefix { count: 254 }
+                    } else {
+                        assert_eq!(chunks.len(), 2);
+                        seen.extend(chunks);
+                        WireMessage::PushShuffleAck
+                    }
+                }
+                WireMessage::PushShuffleChunk {
+                    job_id: 1,
+                    exchange_id: 2,
+                    bucket_id,
+                    chunk_bytes,
+                } => {
+                    seen.push((bucket_id, chunk_bytes));
+                    WireMessage::PushShuffleAck
+                }
+                _ => {
+                    WireMessage::error(goose_ir::ErrorCode::Internal, "Unexpected restore request")
+                }
+            }
+        })
+        .unwrap();
+        let mut chunks: Vec<_> = (0..258u16)
+            .map(|i| (i % 16, i.to_le_bytes().to_vec()))
+            .collect();
+        // An oversized singleton keeps the original vectored transport.
+        chunks.push((3, vec![1; 1024 * 1024]));
+        restore_exchange_chunks(&addr, 1, 2, chunks.clone(), &shutdown).unwrap();
+        assert_eq!(*accepted.lock(), chunks);
+        shutdown.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle.join().unwrap();
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::SkewChunkSlice;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::push_chunk_blocking;
+use crate::distributed::transport::restore_exchange_chunks;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
@@ -338,18 +339,14 @@ fn redistribute_inbox_buckets(
             .push((bid, bytes));
     }
     env.run_tasks(per_dest, |(dst, chunks)| {
-        for (bucket, bytes) in chunks {
-            push_chunk_blocking(
-                &env.worker_addrs[dst],
-                env.job_id,
-                eid,
-                bucket,
-                &bytes,
-                Some(&env.stages.cancelled),
-            )
-            .map_err(|e| (*e).clone())?;
-        }
-        Ok(())
+        restore_exchange_chunks(
+            &env.worker_addrs[dst],
+            env.job_id,
+            eid,
+            chunks,
+            &env.stages.cancelled,
+        )
+        .map_err(|e| (*e).clone())
     })?;
     Ok(())
 }

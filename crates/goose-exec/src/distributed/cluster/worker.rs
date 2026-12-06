@@ -646,6 +646,24 @@ fn dispatch_worker_request(
                 Err(e) => wire_err(e),
             }
         }
+        WireMessage::RestoreExchangeChunks {
+            job_id,
+            exchange_id,
+            chunks,
+        } => {
+            for (index, (bucket, bytes)) in chunks.into_iter().enumerate() {
+                match push_remote(state, job_id, exchange_id, bucket, bytes) {
+                    WireMessage::PushShuffleAck => {}
+                    WireMessage::PushShuffleBackpressure { .. } => {
+                        return WireMessage::RestoredPrefix {
+                            count: index as u32,
+                        };
+                    }
+                    error => return error,
+                }
+            }
+            WireMessage::PushShuffleAck
+        }
         WireMessage::TakeExchangeChunks {
             job_id,
             exchange_id,

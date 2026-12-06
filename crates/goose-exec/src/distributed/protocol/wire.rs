@@ -574,6 +574,16 @@ pub enum WireMessage {
         job_id: u64,
         exchange_id: u64,
     },
+    /// Restore a bounded group of drained chunks in their original sequence.
+    RestoreExchangeChunks {
+        job_id: u64,
+        exchange_id: u64,
+        chunks: Vec<(u16, Vec<u8>)>,
+    },
+    /// The remaining suffix was not admitted to the inbox.
+    RestoredPrefix {
+        count: u32,
+    },
     ExchangeChunks {
         chunks: Vec<(u16, Vec<u8>)>,
     },
@@ -1065,8 +1075,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M5 adds live per-job executor CPU time and capacity to worker progress.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M5");
+/// X3M6 adds bounded batch restore for adaptive exchange redistribution.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M6");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1217,6 +1227,10 @@ impl WireMessage {
     const CANCEL_JOB_TAG: u8 = 23;
     const SHUFFLE_PROFILE_TAG: u8 = 80;
     const OPEN_JOB_TAG: u8 = 24;
+    pub(crate) const MAX_RESTORE_BYTES: usize = 1024 * 1024;
+    pub(crate) const MAX_RESTORE_CHUNKS: usize = 256;
+    pub(crate) const RESTORE_EXCHANGE_CHUNKS_TAG: u8 = 81;
+    const RESTORED_PREFIX_TAG: u8 = 82;
     const TAKE_EXCHANGE_CHUNKS_TAG: u8 = 44;
     const EXCHANGE_CHUNKS_TAG: u8 = 45;
     const OPEN_STREAM_EXCHANGE_TAG: u8 = 46;
@@ -1656,6 +1670,23 @@ impl WireMessage {
                 w.u64(*job_id);
                 w.u64(*exchange_id);
             }
+            WireMessage::RestoreExchangeChunks {
+                job_id,
+                exchange_id,
+                chunks,
+            } => {
+                w.u8(Self::RESTORE_EXCHANGE_CHUNKS_TAG);
+                w.u64(*job_id);
+                w.u64(*exchange_id);
+                w.write_slice(chunks, |w, (bucket, bytes)| {
+                    w.u16(*bucket);
+                    w.bytes(bytes);
+                });
+            }
+            WireMessage::RestoredPrefix { count } => {
+                w.u8(Self::RESTORED_PREFIX_TAG);
+                w.u32(*count);
+            }
             WireMessage::ExchangeChunks { chunks } => {
                 w.u8(Self::EXCHANGE_CHUNKS_TAG);
                 w.write_slice(chunks, |w, (bid, data)| {
@@ -2050,6 +2081,25 @@ impl WireMessage {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
             }),
+            Self::RESTORE_EXCHANGE_CHUNKS_TAG => {
+                let job_id = r.u64()?;
+                let exchange_id = r.u64()?;
+                let count = r.collection_len()?;
+                if data.len() > Self::MAX_RESTORE_BYTES || count > Self::MAX_RESTORE_CHUNKS {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Oversized exchange restore batch"
+                    ));
+                }
+                let chunks = (0..count)
+                    .map(|_| Ok((r.u16()?, r.bytes()?)))
+                    .collect::<exn::Result<Vec<_>, DistributedError>>()?;
+                Ok(Self::RestoreExchangeChunks {
+                    job_id,
+                    exchange_id,
+                    chunks,
+                })
+            }
+            Self::RESTORED_PREFIX_TAG => Ok(WireMessage::RestoredPrefix { count: r.u32()? }),
             Self::EXCHANGE_CHUNKS_TAG => Ok(WireMessage::ExchangeChunks {
                 chunks: r.read_vec(|r| Ok((r.u16()?, r.bytes()?)))?,
             }),
