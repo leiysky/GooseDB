@@ -335,21 +335,19 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                     });
                 }
             }
-            let largest = states
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, s)| s.local_groups())
-                .unwrap()
-                .0;
-            let base = states.swap_remove(largest);
-            let Self::Local { table, .. } = states
+            let tables: Vec<_> = states
                 .into_iter()
-                .filter(|s| s.local_groups() > 0)
-                .fold(base, merge)
-            else {
-                unreachable!()
-            };
-            return table.emit_final_batches(output_schema, mode, batch_size, sink);
+                .map(|s| match s {
+                    Self::Local { table, .. } => table,
+                    Self::Partitioned { .. } => unreachable!(),
+                })
+                .collect();
+            return merge_tables_largest_first(tables).emit_final_batches(
+                output_schema,
+                mode,
+                batch_size,
+                sink,
+            );
         }
 
         let locked: Vec<_> = states.into_iter().map(|s| Mutex::new(Some(s))).collect();
@@ -371,33 +369,52 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             }
         }
         let tasks: Vec<_> = per_part.into_iter().filter(|v| !v.is_empty()).collect();
-        run_partition_merge_tasks(tasks, num_drivers, |mut tbls| {
-            let largest = tbls
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, t)| t.num_groups)
-                .unwrap()
-                .0;
-            let mut base = tbls.swap_remove(largest);
-            let mut iter = tbls.into_iter();
-            if let Some(first) = iter.next() {
-                let before = base.num_groups;
-                let first_groups = first.num_groups;
-                base.merge_from(first);
-                let added = base.num_groups - before;
-                let remaining: usize = iter.as_slice().iter().map(|t| t.num_groups).sum();
-                if remaining > 0 && added > 0 && first_groups > 0 {
-                    let est = (remaining as u128 * added as u128 / first_groups as u128) as usize;
-                    let est = est.saturating_add(est / 10).min(remaining);
-                    base.reserve_for_additional(est);
-                }
-                for other in iter {
-                    base.merge_from(other);
-                }
-            }
+        run_partition_merge_tasks(tasks, num_drivers, |tbls| {
+            let base = merge_tables_largest_first(tbls);
             base.emit_final_batches(output_schema, mode, batch_size, sink)
         })
     }
+}
+
+pub(super) fn estimate_remaining_groups(
+    added: usize,
+    first_rows: usize,
+    remaining_rows: usize,
+) -> usize {
+    if first_rows == 0 || added == 0 || remaining_rows == 0 {
+        return 0;
+    }
+    let est =
+        ((remaining_rows as u128).saturating_mul(added as u128) / (first_rows as u128)) as usize;
+    est.saturating_add(est / 10).min(remaining_rows)
+}
+
+pub(super) fn merge_tables_largest_first<K: GroupKeyStore>(
+    mut tbls: Vec<AggHashTable<K>>,
+) -> AggHashTable<K> {
+    let largest = tbls
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, t)| t.num_groups)
+        .unwrap()
+        .0;
+    let mut base = tbls.swap_remove(largest);
+    let mut iter = tbls.into_iter().filter(|t| t.num_groups > 0);
+    if let Some(first) = iter.next() {
+        let before = base.num_groups;
+        let first_groups = first.num_groups;
+        base.merge_from(first);
+        let remaining: Vec<_> = iter.collect();
+        let rem_groups: usize = remaining.iter().map(|t| t.num_groups).sum();
+        let est = estimate_remaining_groups(base.num_groups - before, first_groups, rem_groups);
+        if est > 0 {
+            base.reserve_for_additional(est);
+        }
+        for other in remaining {
+            base.merge_from(other);
+        }
+    }
+    base
 }
 
 fn shrink_to_tables<K: GroupKeyStore>(
@@ -425,17 +442,34 @@ pub enum DriverAggState {
     Radix(Box<shared::DriverRadixStage>),
 }
 
+macro_rules! on_adaptive {
+    ($state:expr, $s:ident => $body:expr) => {
+        match $state {
+            Self::I64($s) => $body,
+            Self::Utf8($s) => $body,
+            Self::Row($s) => $body,
+            _ => unreachable!(),
+        }
+    };
+}
+
 impl DriverAggState {
+    pub(crate) fn charge_to(
+        &self,
+        reservation: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        let (private, slabs) = self.memory_breakdown();
+        reservation.resize_state(private, slabs)
+    }
+
     pub(crate) fn finish_ingest(
         &mut self,
         driver: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         match self {
-            Self::I64(s) => s.release_probe_scratch(),
-            Self::Utf8(s) => s.release_probe_scratch(),
-            Self::Row(s) => s.release_probe_scratch(),
             Self::Radix(s) => return s.finish_ingest(driver),
             Self::Global { .. } => return Ok(()),
+            _ => on_adaptive!(self, s => s.release_probe_scratch()),
         }
         if driver.pool().is_some() {
             let (private, slabs) = self.memory_breakdown();
@@ -458,20 +492,16 @@ impl DriverAggState {
     pub(crate) fn approx_memory_bytes(&self) -> usize {
         match self {
             Self::Global { accs, .. } => accs.approx_memory_bytes(),
-            Self::I64(s) => s.approx_memory_bytes(),
-            Self::Utf8(s) => s.approx_memory_bytes(),
-            Self::Row(s) => s.approx_memory_bytes(),
             Self::Radix(s) => s.approx_memory_bytes(),
+            _ => on_adaptive!(self, s => s.approx_memory_bytes()),
         }
     }
 
     pub(crate) fn has_groups(&self) -> bool {
         match self {
             Self::Global { has_rows, .. } => *has_rows,
-            Self::I64(s) => s.has_groups(),
-            Self::Utf8(s) => s.has_groups(),
-            Self::Row(s) => s.has_groups(),
             Self::Radix(s) => s.has_groups(),
+            _ => on_adaptive!(self, s => s.has_groups()),
         }
     }
 
@@ -519,9 +549,9 @@ impl DriverAggState {
                 }
                 Ok(())
             }
-            Self::I64(s) => s.for_each_batch(schema, mode, batch_size, reservation, on_batch),
-            Self::Utf8(s) => s.for_each_batch(schema, mode, batch_size, reservation, on_batch),
-            Self::Row(s) => s.for_each_batch(schema, mode, batch_size, reservation, on_batch),
+            other => {
+                on_adaptive!(other, s => s.for_each_batch(schema, mode, batch_size, reservation, on_batch))
+            }
         }
     }
 
@@ -533,18 +563,16 @@ impl DriverAggState {
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         match self {
             Self::Global { .. } | Self::Radix(_) => Ok(Vec::new()),
-            Self::I64(s) => s.emit_final_batches(output_schema, mode, batch_size),
-            Self::Utf8(s) => s.emit_final_batches(output_schema, mode, batch_size),
-            Self::Row(s) => s.emit_final_batches(output_schema, mode, batch_size),
+            other => {
+                on_adaptive!(other, s => s.emit_final_batches(output_schema, mode, batch_size))
+            }
         }
     }
 
     pub(super) fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
-            Self::I64(s) => s.promote_if_needed(num_partitions, threshold),
-            Self::Utf8(s) => s.promote_if_needed(num_partitions, threshold),
-            Self::Row(s) => s.promote_if_needed(num_partitions, threshold),
+            other => on_adaptive!(other, s => s.promote_if_needed(num_partitions, threshold)),
         }
     }
 }

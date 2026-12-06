@@ -1007,10 +1007,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
     configure_parallel_groups(&mut agg_exec_inner, &eff_input_schema, ctx);
     let use_raw_spill = agg_exec_inner.needs_raw_spill()
         && ctx.spill_runtime.is_some()
-        && ctx
-            .memory_pool
-            .as_ref()
-            .is_some_and(|p| p.limit_bytes() < usize::MAX);
+        && ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded());
     // Synthetic default groups, deferred join attributes and raw DISTINCT states
     // need further processing before an expression can see the final output schema.
     let final_filter = match output_steps.first() {
@@ -1085,7 +1082,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
                 && ctx
                     .memory_pool
                     .as_ref()
-                    .is_none_or(|p| p.limit_bytes() == usize::MAX || ctx.spill_runtime.is_some())
+                    .is_none_or(|p| !p.is_bounded() || ctx.spill_runtime.is_some())
         }) {
             if let Some(order) = fd.rank_order(&agg_exec.output_schema, order, &slots) {
                 out_batches = rank_before_recovery(

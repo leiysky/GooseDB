@@ -842,7 +842,7 @@ fn build_one_join(
     // A resident build stays pinned while drivers read the probe and pass batches downstream.
     // Leave those batches room to run when spilling the build is an available alternative.
     let build_pool = ctx.memory_pool.as_ref().map(|pool| {
-        if grace_spill_rt.is_none() || pool.limit_bytes() == usize::MAX {
+        if grace_spill_rt.is_none() || !pool.is_bounded() {
             return pool.clone();
         }
         let available = pool.available_bytes();
@@ -2362,10 +2362,7 @@ fn run_table_source<'a>(
     let scan_slot = ctx
         .memory_pool
         .as_ref()
-        .filter(|p| {
-            p.limit_bytes() != usize::MAX
-                && (ctx.spill_runtime.is_some() || sink_kind.can_flush_memory())
-        })
+        .filter(|p| p.is_bounded() && (ctx.spill_runtime.is_some() || sink_kind.can_flush_memory()))
         .map_or(0, |p| {
             max_bytes.min(p.available_bytes() / effective_drivers / 4)
         });
@@ -2734,7 +2731,7 @@ fn emit_unmatched_right_rows<'a>(
         let max_drivers = if ctx
             .memory_pool
             .as_ref()
-            .is_none_or(|pool| pool.limit_bytes() == usize::MAX)
+            .is_none_or(|pool| !pool.is_bounded())
         {
             ctx.config.num_drivers
         } else {
@@ -3020,7 +3017,7 @@ fn seal_pipeline_output<'plan>(
     if ctx
         .memory_pool
         .as_ref()
-        .is_none_or(|pool| pool.limit_bytes() == usize::MAX)
+        .is_none_or(|pool| !pool.is_bounded())
     {
         return Ok(source);
     }
@@ -3048,7 +3045,7 @@ pub(super) fn run_decomposed_pipeline_in_stage(
     let bounded = ctx
         .memory_pool
         .as_ref()
-        .is_some_and(|pool| pool.limit_bytes() < usize::MAX);
+        .is_some_and(|pool| pool.is_bounded());
     if bounded {
         match (&source, &sink_kind) {
             (

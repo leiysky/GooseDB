@@ -306,7 +306,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     } else {
         (16_384, 512 * 1024)
     };
-    if transport.pool.limit_bytes() != usize::MAX {
+    if transport.pool.is_bounded() {
         chunk_max_bytes = chunk_max_bytes
             .min((transport.pool.limit_bytes() / num_buckets.max(1) / 2).max(4 * 1024));
     }
@@ -344,7 +344,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
                         .collect()
                 })
                 .unwrap_or_default(),
-            codec_workspace: (transport.pool.limit_bytes() != usize::MAX).then(RwLock::default),
+            codec_workspace: transport.pool.is_bounded().then(RwLock::default),
             retain_local: transport.retain_local,
             inline_retained,
             chunk_seq: &chunk_seq,

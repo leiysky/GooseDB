@@ -844,8 +844,9 @@ fn prepare_worker_stage_env(
     } else {
         pool.clone()
     };
-    local_cfg.memory_limit_bytes =
-        (operator_pool.limit_bytes() != usize::MAX).then_some(operator_pool.limit_bytes());
+    local_cfg.memory_limit_bytes = operator_pool
+        .is_bounded()
+        .then_some(operator_pool.limit_bytes());
     let stream_override = build_stage_exchange_stream_override(StageStreamParams {
         worker_id: params.worker_id as u32,
         reads: state.reads.clone(),

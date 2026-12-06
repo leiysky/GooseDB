@@ -107,16 +107,15 @@ impl<'a> Publisher<'a> {
         let block = store.segment_block_bytes().max(1);
         // Acquire the multipart window before producers can fill the same pool
         // with queued frames. Keep small writes possible under a sub-part budget.
-        let reserved_block = if pool.limit_bytes() != usize::MAX
-            && writer_workspace(block) <= pool.limit_bytes() / 2
-        {
-            reservation
-                .try_grow(writer_workspace(block))
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
-            block
-        } else {
-            0
-        };
+        let reserved_block =
+            if pool.is_bounded() && writer_workspace(block) <= pool.limit_bytes() / 2 {
+                reservation
+                    .try_grow(writer_workspace(block))
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                block
+            } else {
+                0
+            };
         let fragment = u32::try_from(fragment)
             .map_err(|_| DistributedError::internal("Invalid shuffle fragment"))?;
         Ok(Self {

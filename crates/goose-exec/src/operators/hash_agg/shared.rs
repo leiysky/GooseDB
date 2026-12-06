@@ -92,21 +92,23 @@ pub(super) enum SavedLocal {
     Row(GenericAggTable),
 }
 
+macro_rules! on_saved {
+    ($saved:expr, $t:ident => $body:expr) => {
+        match $saved {
+            SavedLocal::I64($t) => $body,
+            SavedLocal::Utf8($t) => $body,
+            SavedLocal::Row($t) => $body,
+        }
+    };
+}
+
 impl SavedLocal {
     pub(super) fn approx_memory_bytes(&self) -> usize {
-        match self {
-            Self::I64(t) => t.approx_memory_bytes(),
-            Self::Utf8(t) => t.approx_memory_bytes(),
-            Self::Row(t) => t.approx_memory_bytes(),
-        }
+        on_saved!(self, t => t.approx_memory_bytes())
     }
 
     fn has_groups(&self) -> bool {
-        match self {
-            Self::I64(t) => t.num_groups > 0,
-            Self::Utf8(t) => t.num_groups > 0,
-            Self::Row(t) => t.num_groups > 0,
-        }
+        on_saved!(self, t => t.num_groups > 0)
     }
 }
 
@@ -531,17 +533,7 @@ impl DriverRadixStage {
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         if let Some(saved) = self.saved_local.take() {
-            match saved {
-                SavedLocal::I64(t) => {
-                    t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?
-                }
-                SavedLocal::Utf8(t) => {
-                    t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?
-                }
-                SavedLocal::Row(t) => {
-                    t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?
-                }
-            }
+            on_saved!(saved, t => t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?);
         }
         let final_stage = self.final_stage;
         for (_, piece) in self.into_pieces() {
@@ -555,12 +547,10 @@ impl DriverRadixStage {
     }
 
     pub(super) fn memory_with_slabs(&self, slabs: &mut SharedSlabs) -> usize {
-        let saved = match self.saved_local.as_ref() {
-            Some(SavedLocal::I64(t)) => t.approx_memory_bytes_dedup(slabs),
-            Some(SavedLocal::Utf8(t)) => t.approx_memory_bytes_dedup(slabs),
-            Some(SavedLocal::Row(t)) => t.approx_memory_bytes_dedup(slabs),
-            None => 0,
-        };
+        let saved = self
+            .saved_local
+            .as_ref()
+            .map_or(0, |s| on_saved!(s, t => t.approx_memory_bytes_dedup(slabs)));
         let mut bytes = self
             .approx_memory_bytes()
             .saturating_sub(self.saved_local_bytes)
@@ -957,7 +947,7 @@ where
             )?;
             if first {
                 first = false;
-                let extra = remaining_groups_from_first_piece(
+                let extra = super::adaptive::estimate_remaining_groups(
                     tbl.num_groups - groups_before,
                     n,
                     total_staged - n,
@@ -1147,42 +1137,10 @@ pub(super) fn finalize_radix(
                 let hashes = std::mem::take(&mut piece.part.hashes);
                 gids.clear();
                 gids.reserve(hashes.len());
-                let Vector::Flat(FlatVector::Utf8 {
-                    views,
-                    buffers,
-                    nulls,
-                }) = &key_vec
-                else {
+                let Vector::Flat(flat) = &key_vec else {
                     unreachable!()
                 };
-                let adopted_base = tbl.keys.arena.prepare_shared_input(buffers, headroom());
-                let v_slice = views.as_slice();
-                match nulls {
-                    None => {
-                        for (r, &v) in v_slice.iter().enumerate() {
-                            gids.push(tbl.find_or_insert_view_with_base(
-                                v,
-                                buffers,
-                                adopted_base,
-                                hashes[r],
-                            ));
-                        }
-                    }
-                    Some(bm) => {
-                        for (r, &v) in v_slice.iter().enumerate() {
-                            gids.push(if bm.is_set(r) {
-                                tbl.find_or_insert_view_with_base(
-                                    v,
-                                    buffers,
-                                    adopted_base,
-                                    hashes[r],
-                                )
-                            } else {
-                                tbl.find_or_insert_null()
-                            });
-                        }
-                    }
-                }
+                tbl.probe_utf8_batch(flat, &hashes, &[], true, headroom(), gids);
                 piece.part
             },
         ),
@@ -1250,38 +1208,15 @@ fn split_locals_parallel<K: GroupKeyStore>(
 }
 
 fn init_partition_table<K: GroupKeyStore>(
-    mut locals: Vec<AggHashTable<K>>,
+    locals: Vec<AggHashTable<K>>,
     cfg: &K::Config,
     specs: &Arc<Vec<AggSpec>>,
 ) -> AggHashTable<K> {
     if locals.is_empty() {
         AggHashTable::with_config(cfg, Arc::clone(specs), 16)
     } else {
-        let largest = locals
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, t)| t.num_groups)
-            .unwrap()
-            .0;
-        let mut base = locals.swap_remove(largest);
-        for other in locals {
-            base.merge_from(other);
-        }
-        base
+        super::adaptive::merge_tables_largest_first(locals)
     }
-}
-
-fn remaining_groups_from_first_piece(
-    added: usize,
-    first_rows: usize,
-    remaining_rows: usize,
-) -> usize {
-    if first_rows == 0 {
-        return 0;
-    }
-    let est =
-        ((remaining_rows as u128).saturating_mul(added as u128) / (first_rows as u128)) as usize;
-    est.saturating_add(est / 10).min(remaining_rows)
 }
 
 fn update_accs_from_stage(

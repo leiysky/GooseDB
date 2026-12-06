@@ -257,8 +257,7 @@ pub(crate) fn execute(
                     .map_err(ExecError::from_vector)?;
                     projected.selection = b.selection.clone();
                     agg.ingest_batch(&mut state, &projected)?;
-                    let (private, slabs) = state.memory_breakdown();
-                    charge.resize_state(private, slabs)?;
+                    state.charge_to(&mut charge)?;
                 }
                 Ok(vec![(state, charge)])
             })?;

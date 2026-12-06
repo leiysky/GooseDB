@@ -666,7 +666,7 @@ fn execute_window(
             Arc::clone(&metrics),
             ctx.memory_pool
                 .as_ref()
-                .filter(|pool| pool.limit_bytes() != usize::MAX)
+                .filter(|pool| pool.is_bounded())
                 .and_then(|_| window::RankPrefix::new(window_exprs, partition_limit)),
         ),
         ctx,
@@ -1181,11 +1181,7 @@ fn configure_sink_writer(
     ctx: &ExecutionContext<'_>,
 ) {
     writer.set_cancelled(ctx.shared_cancelled.clone());
-    if let Some(pool) = ctx
-        .memory_pool
-        .as_ref()
-        .filter(|p| p.limit_bytes() != usize::MAX)
-    {
+    if let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded()) {
         let pool = pool.clone();
         let target_work_bytes = (pool.limit_bytes() / ctx.config.num_drivers.max(1) / 4)
             .max((pool.limit_bytes() / 2).min(64 * 1024))

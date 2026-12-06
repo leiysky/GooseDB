@@ -101,20 +101,10 @@ pub(super) fn compute_local_spill_threshold(entry_bytes: usize) -> usize {
 
 fn stage_col_cost_bytes(dt: &DataType) -> usize {
     match dt {
-        DataType::Null => 0,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => 8,
-        DataType::Boolean => 1,
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => 4,
-        DataType::Int64 | DataType::TimestampMicros | DataType::Float64 => 8,
-        DataType::Decimal(..) => 16,
         // Account for 16 B StringView plus slab resolution / out-of-line comparison cost.
         DataType::Utf8 | DataType::Binary => 48,
         DataType::Variant => 64,
+        _ => key_entry_bytes(dt),
     }
 }
 
@@ -217,7 +207,7 @@ impl HashAggExec {
         mut self,
         pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
     ) -> Self {
-        self.memory_pool = pool.filter(|p| p.limit_bytes() < usize::MAX).cloned();
+        self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
         self
     }
 
@@ -960,12 +950,7 @@ impl HashAggExec {
                 &flat_holder
             }
         };
-        let FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-        } = flat
-        else {
+        let FlatVector::Utf8 { views, nulls, .. } = flat else {
             unreachable!()
         };
         let v_slice = views.as_slice();
@@ -986,53 +971,14 @@ impl HashAggExec {
                 table.keys.dictionary = Default::default();
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
-                let adopted_base = table
-                    .keys
-                    .arena
-                    .prepare_shared_input(buffers, large_slab_headroom);
-                gids_buf.clear();
-                gids_buf.reserve(active_n);
-                if active_indices.is_empty() {
-                    match nulls {
-                        None => {
-                            for (r, &v) in v_slice.iter().enumerate() {
-                                gids_buf.push(table.find_or_insert_view_with_base(
-                                    v,
-                                    buffers,
-                                    adopted_base,
-                                    hash_buf[r],
-                                ));
-                            }
-                        }
-                        Some(n) => {
-                            for (r, &v) in v_slice.iter().enumerate() {
-                                gids_buf.push(if n.is_set(r) {
-                                    table.find_or_insert_view_with_base(
-                                        v,
-                                        buffers,
-                                        adopted_base,
-                                        hash_buf[r],
-                                    )
-                                } else {
-                                    table.find_or_insert_null()
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    for &r in active_indices {
-                        gids_buf.push(if nulls.as_ref().is_some_and(|n| !n.is_set(r)) {
-                            table.find_or_insert_null()
-                        } else {
-                            table.find_or_insert_view_with_base(
-                                v_slice[r],
-                                buffers,
-                                adopted_base,
-                                hash_buf[r],
-                            )
-                        });
-                    }
-                }
+                table.probe_utf8_batch(
+                    flat,
+                    hash_buf,
+                    active_indices,
+                    true,
+                    large_slab_headroom,
+                    gids_buf,
+                );
                 values_in.update_accs(&mut table.accs, gids_buf, active_indices)
             }
             AdaptiveState::Partitioned {
@@ -1058,37 +1004,8 @@ impl HashAggExec {
                         continue;
                     }
                     let tbl = &mut partitions[p];
-                    let base = tbl
-                        .keys
-                        .arena
-                        .prepare_shared_input(buffers, large_slab_headroom);
                     let gids = &mut part_gids[p];
-                    gids.clear();
-                    gids.reserve(rows.len());
-                    if p != 0 || nulls.is_none() {
-                        for &r in rows {
-                            gids.push(tbl.find_or_insert_view_with_base(
-                                v_slice[r],
-                                buffers,
-                                base,
-                                hash_buf[r],
-                            ));
-                        }
-                    } else {
-                        let bm = nulls.as_ref().unwrap();
-                        for &r in rows {
-                            gids.push(if bm.is_set(r) {
-                                tbl.find_or_insert_view_with_base(
-                                    v_slice[r],
-                                    buffers,
-                                    base,
-                                    hash_buf[r],
-                                )
-                            } else {
-                                tbl.find_or_insert_null()
-                            });
-                        }
-                    }
+                    tbl.probe_utf8_batch(flat, hash_buf, rows, p == 0, large_slab_headroom, gids);
                     values_in.update_accs(&mut tbl.accs, gids, rows)?;
                 }
                 Ok(())

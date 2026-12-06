@@ -45,8 +45,7 @@ impl AggregateDriver {
         });
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         self.exec.ingest_batch(state, batch)?;
-        let (private, slabs) = state.memory_breakdown();
-        match self.reservation.resize_state(private, slabs) {
+        match state.charge_to(&mut self.reservation) {
             Err(err)
                 if err.code == ErrorCode::MemoryLimitExceeded
                     && self.spill.is_some()

@@ -214,8 +214,7 @@ fn repeated_probes_favor_exact(
     probe_rows / 16 >= keys as u64
         && exact_bytes <= bloom_bytes.saturating_mul(8)
         && pool.is_some_and(|p| {
-            p.limit_bytes() < usize::MAX
-                && exact_bytes <= (p.limit_bytes() / 64).min(p.available_bytes() / 16)
+            p.is_bounded() && exact_bytes <= (p.limit_bytes() / 64).min(p.available_bytes() / 16)
         })
 }
 
@@ -228,7 +227,7 @@ pub(super) fn admitted(spec: &Spec, ctx: &ExecutionContext<'_>) -> bool {
     let Some(pool) = &ctx.memory_pool else {
         return true;
     };
-    if pool.limit_bytes() == usize::MAX {
+    if !pool.is_bounded() {
         return true;
     }
     let Some(rows) = spec.candidate_rows else {

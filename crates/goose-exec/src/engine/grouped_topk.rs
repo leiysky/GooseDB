@@ -358,7 +358,7 @@ pub(super) fn rank_complete_groups(
             && ctx
                 .memory_pool
                 .as_ref()
-                .is_none_or(|pool| pool.limit_bytes() == usize::MAX);
+                .is_none_or(|pool| !pool.is_bounded());
         let coordinated = spill.filter(|s| s.handles_finalization(&parts));
         let consume = |batch: RowVector| {
             ctx.check_cancelled()?;

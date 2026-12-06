@@ -47,7 +47,7 @@ pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
 pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
-    match pool.map(|p| p.limit_bytes()).filter(|&l| l < usize::MAX) {
+    match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 16 * 1024 * 1024),
         None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
     }
@@ -61,7 +61,7 @@ pub(crate) fn membership_budget(pool: Option<&Arc<MemoryPool>>, retained: usize)
 }
 
 pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
-    match pool.filter(|p| p.limit_bytes() < usize::MAX) {
+    match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
         None => lookup::DEFAULT_MAX_DIRECT_BYTES,

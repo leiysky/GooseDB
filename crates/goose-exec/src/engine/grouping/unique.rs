@@ -63,12 +63,7 @@ impl Candidate {
         ctx: &ExecutionContext<'_>,
     ) -> Option<Self> {
         // A speculative collect must never deprive a budgeted or partitioned aggregation of memory.
-        if ctx.worker_shard.is_some()
-            || ctx
-                .memory_pool
-                .as_ref()
-                .is_some_and(|p| p.limit_bytes() != usize::MAX)
-        {
+        if ctx.worker_shard.is_some() || ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded()) {
             return None;
         }
         let groups: Vec<_> = agg

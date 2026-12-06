@@ -134,9 +134,7 @@ impl WindowStage<'_> {
             .limit
             .zip(WindowExpr::prefix_function(self.exprs))
             .filter(|_| {
-                self.pool
-                    .as_ref()
-                    .is_some_and(|pool| pool.limit_bytes() != usize::MAX)
+                self.pool.as_ref().is_some_and(|pool| pool.is_bounded())
                     && self.exprs.iter().all(|expr| expr.func.is_rank())
             });
         let stride = self
@@ -896,7 +894,7 @@ fn sort_spill_reader_streaming(
         // when the sort's own reservation is about to trigger a spill.
         let mut scratch = stage.charge();
         let headroom = stage.pool.as_ref().map_or(0, |pool| {
-            if pool.limit_bytes() == usize::MAX {
+            if !pool.is_bounded() {
                 0
             } else {
                 stage.available() / 4

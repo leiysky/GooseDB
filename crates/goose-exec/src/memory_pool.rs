@@ -114,6 +114,10 @@ impl MemoryPool {
         self.limit_bytes
     }
 
+    pub fn is_bounded(&self) -> bool {
+        self.limit_bytes < usize::MAX
+    }
+
     pub fn reserved_bytes(&self) -> usize {
         self.reserved_bytes.load(Ordering::Acquire)
     }
@@ -370,19 +374,20 @@ impl MemoryReservation {
         self.shrink_to(0, SharedSlabs::default());
     }
 
+    fn same_pool(&self, other: &Self) -> bool {
+        self.pool
+            .as_ref()
+            .zip(other.pool.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     /// Adopt already-reserved private ingress bytes without double charging the pool.
     pub(crate) fn try_adopt(
         &mut self,
         donor: &mut Self,
         target: usize,
     ) -> exn::Result<(), ExecError> {
-        if target > self.bytes
-            && self
-                .pool
-                .as_ref()
-                .zip(donor.pool.as_ref())
-                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-        {
+        if target > self.bytes && self.same_pool(donor) {
             self.take_charge(donor, target - self.bytes)
         } else {
             self.try_resize(target)
@@ -406,11 +411,7 @@ impl MemoryReservation {
         donor: &mut Self,
         bytes: usize,
     ) -> exn::Result<(), ExecError> {
-        debug_assert!(match (&self.pool, &donor.pool) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        });
+        debug_assert!(self.same_pool(donor) || (self.pool.is_none() && donor.pool.is_none()));
         let shared = donor.bytes.min(bytes);
         self.try_grow(bytes - shared)?;
         donor.bytes -= shared;

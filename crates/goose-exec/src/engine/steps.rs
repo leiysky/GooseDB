@@ -693,7 +693,7 @@ pub(super) fn feed_sink(
                 let task = if ctx
                     .memory_pool
                     .as_ref()
-                    .is_some_and(|pool| pool.limit_bytes() < usize::MAX)
+                    .is_some_and(|pool| pool.is_bounded())
                 {
                     shared
                         .lock()

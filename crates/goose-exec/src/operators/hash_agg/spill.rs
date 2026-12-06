@@ -71,6 +71,14 @@ fn check_cancelled(
     Ok(())
 }
 
+fn slice_partition_rows(batch: &RowVector, rows: &[u32]) -> RowVector {
+    if rows.len() == batch.num_rows {
+        batch.clone()
+    } else {
+        batch.take(rows)
+    }
+}
+
 fn partition_batch_by_leading_keys(
     batch: &RowVector,
     num_keys: usize,
@@ -288,6 +296,23 @@ impl AggSpillCoordinator {
         Ok(written)
     }
 
+    fn open_spill_writer<'a>(
+        &self,
+        slot: &'a mut Option<Box<dyn SpillFileWriter>>,
+        depth: u64,
+        part: usize,
+    ) -> exn::Result<&'a mut dyn SpillFileWriter, ExecError> {
+        if slot.is_none() {
+            let w = self
+                .spill_runtime
+                .create_spill_file(&format!("hash_agg_d{depth}_p{part}"))
+                .map_err(ExecError::from_io)?;
+            self.exec.metrics.add_spill_files(1);
+            *slot = Some(w);
+        }
+        Ok(slot.as_mut().expect("spill writer initialized").as_mut())
+    }
+
     fn write_partitioned_batch(
         &self,
         batch: &RowVector,
@@ -304,27 +329,14 @@ impl AggSpillCoordinator {
             if rows.is_empty() {
                 continue;
             }
-            let sub_batch = if rows.len() == batch.num_rows {
-                batch.clone()
-            } else {
-                batch.take(&rows)
-            };
+            let sub_batch = slice_partition_rows(batch, &rows);
             let mut slot = self.writers[part].lock();
             let before = work
                 .as_ref()
                 .and_then(|_| slot.as_ref())
                 .map_or(0, |w| w.retained_bytes());
-            if slot.is_none() {
-                let tag = format!("hash_agg_d{seed}_p{part}");
-                let w = self
-                    .spill_runtime
-                    .create_spill_file(&tag)
-                    .map_err(ExecError::from_io)?;
-                self.exec.metrics.add_spill_files(1);
-                *slot = Some(w);
-            }
-            let writer = slot.as_mut().expect("spill writer initialized");
-            let written = self.write_partial(writer.as_mut(), &sub_batch)?;
+            let writer = self.open_spill_writer(&mut slot, seed, part)?;
+            let written = self.write_partial(writer, &sub_batch)?;
             if let Some(work) = &mut work {
                 work.record(written, before, writer.retained_bytes())?;
             }
@@ -433,8 +445,7 @@ impl AggSpillCoordinator {
                         .try_grow(batch.num_rows.saturating_mul(self.exec.est_entry_bytes))?;
                 }
                 self.exec.ingest_partial_batch(&mut state, &batch)?;
-                let (private, slabs) = state.memory_breakdown();
-                reservation.resize_state(private, slabs)?;
+                state.charge_to(&mut reservation)?;
             }
             Ok((state, reservation))
         };
@@ -512,23 +523,11 @@ impl AggSpillCoordinator {
                 if rows.is_empty() {
                     continue;
                 }
-                let sub_batch = if rows.len() == batch.num_rows {
-                    batch.clone()
-                } else {
-                    batch.take(&rows)
-                };
+                let sub_batch = slice_partition_rows(batch, &rows);
                 counts[part] += rows.len();
-                if sub_writers[part].is_none() {
-                    let tag = format!("hash_agg_d{next_depth}_p{part}");
-                    let w = self
-                        .spill_runtime
-                        .create_spill_file(&tag)
-                        .map_err(ExecError::from_io)?;
-                    self.exec.metrics.add_spill_files(1);
-                    sub_writers[part] = Some(w);
-                }
-                let writer = sub_writers[part].as_mut().expect("sub writer initialized");
-                self.write_partial(writer.as_mut(), &sub_batch)?;
+                let writer =
+                    self.open_spill_writer(&mut sub_writers[part], u64::from(next_depth), part)?;
+                self.write_partial(writer, &sub_batch)?;
             }
             Ok(())
         };
@@ -630,8 +629,7 @@ impl DistinctAggregation<'_> {
                 check_cancelled(self.cancelled, self.parent_cancelled)?;
                 self.exec
                     .ingest_batch_impl(&mut state, batch, false, false, true)?;
-                let (private, slabs) = state.memory_breakdown();
-                charge.resize_state(private, slabs)?;
+                state.charge_to(&mut charge)?;
             }
             Ok((state, charge))
         });
@@ -734,11 +732,7 @@ impl DistinctAggregation<'_> {
             }
             for (part, indices) in children.iter_mut().zip(rows) {
                 if !indices.is_empty() {
-                    part.push(if indices.len() == batch.num_rows {
-                        batch.clone()
-                    } else {
-                        batch.take(&indices)
-                    })?;
+                    part.push(slice_partition_rows(&batch, &indices))?;
                 }
             }
             Ok(())
