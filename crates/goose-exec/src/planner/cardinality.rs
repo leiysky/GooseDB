@@ -198,7 +198,7 @@ pub(crate) fn filter_rows(
                 goose_ir::stats::cardinality::grouped_rows(
                     group_exprs,
                     filter_rows(input, catalog, ctes)?,
-                    |_| None,
+                    |e| key_ndv(input, bare(e)?, catalog),
                 )
             }
         }
@@ -332,6 +332,16 @@ pub(super) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option
             .chain(literal_domain(predicate, name))
             .min(),
         PhysicalPlan::Exchange { input, .. } => key_ndv(input, name, catalog),
+        PhysicalPlan::HashAgg {
+            input,
+            group_exprs,
+            schema,
+            ..
+        } => {
+            // HashAgg outputs group_exprs as its leading schema columns in order.
+            let expr = group_exprs.get(schema.index_of(name)?)?;
+            key_ndv(input, bare(expr)?, catalog)
+        }
         PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
             let source = match (left.schema().index_of(name), right.schema().index_of(name)) {
                 (Some(_), None) => left,
