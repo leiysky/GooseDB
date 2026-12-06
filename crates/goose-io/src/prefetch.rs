@@ -105,6 +105,31 @@ pub struct RgPrefetchPlan {
 }
 
 impl RgPrefetchPlan {
+    pub(crate) fn from_column_indices(
+        file_key: String,
+        file_len: u64,
+        rg_meta: &parquet::file::metadata::RowGroupMetaData,
+        col_indices: impl IntoIterator<Item = usize>,
+        morsel_count: usize,
+    ) -> exn::Result<Self, IoError> {
+        let cols = col_indices
+            .into_iter()
+            .map(|ci| {
+                let (start, len) = rg_meta.column(ci).byte_range();
+                let len = usize::try_from(len).map_err(|_| {
+                    IoError::data_corruption("Parquet column chunk exceeds addressable size")
+                })?;
+                Ok((ci, start, len))
+            })
+            .collect::<exn::Result<Vec<_>, IoError>>()?;
+        Ok(Self {
+            file_key,
+            file_len,
+            cols,
+            morsel_count,
+        })
+    }
+
     fn total_bytes(&self) -> usize {
         self.cols
             .iter()

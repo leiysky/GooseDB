@@ -16,7 +16,7 @@ mod bloom;
 mod filter;
 mod local_snapshot;
 mod metadata;
-mod morsel;
+pub(crate) mod morsel;
 pub(crate) mod page_index;
 #[cfg(test)]
 mod tests;
@@ -1867,122 +1867,29 @@ impl TableSource for ParquetTableSource {
         let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
         for cf in &self.files {
             cf.validate_selected(physical, &requested)?;
-            let meta = cf.metadata.as_ref();
-            let file_prefetch = enable_prefetch
-                && cf.resident_object().is_none()
-                && !crate::parquet_variant::has_nested_parquet_fields(meta);
-            let mut file_row_offset = 0u64;
-            let mut file_had_surviving_rg = false;
-
-            for rg_idx in 0..meta.num_row_groups() {
-                stats.total_row_groups += 1;
-                let rg_meta = meta.row_group(rg_idx);
-                let rg_rows = row_group_rows(rg_meta)?;
-                let rg_offset = file_row_offset;
-                file_row_offset += rg_rows as u64;
-
-                if has_empty_rf || excludes(&cf.rg_stats[rg_idx]) {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                if bloom::excludes(
-                    cf,
-                    rg_idx,
-                    &page_predicates,
-                    self.object_store.as_ref(),
-                    self.object_store_opts.coalesce,
-                )? {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                let pages = cf.plan_pages(
-                    rg_idx,
-                    &proj_indices,
-                    &page_predicates,
-                    self.object_store.as_ref(),
-                    self.object_store_opts.coalesce,
-                )?;
-                if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                file_had_surviving_rg = true;
-                let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
-                stats.bytes_scanned += rg_planned_bytes;
-
-                let stride = row_group_stride(rg_rows, m_size, whole_groups);
-                let num_morsels_in_rg = if rg_rows == 0 {
-                    0
-                } else {
-                    rg_rows.div_ceil(stride)
-                };
-                let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
-                    let plan = build_rg_prefetch_plan(
-                        cf,
-                        rg_meta,
-                        rg_rows,
-                        num_morsels_in_rg,
-                        &proj_indices,
-                        &self.physical_schema,
-                        runtime_filters,
-                        filters,
-                        self.object_store_opts.coalesce,
-                    )?;
-                    let sid = rg_plans.len();
-                    rg_plans.push(plan);
-                    Some(sid)
-                } else {
-                    None
-                };
-
-                let mut start = 0usize;
-                while start < rg_rows {
-                    let count = (rg_rows - start).min(stride);
-                    if pages
-                        .as_ref()
-                        .is_some_and(|p| !p.intersects(start..start + count))
-                    {
-                        start += count;
-                        continue;
-                    }
-                    let inner = ParquetMorsel {
-                        file_key: cf.key.clone(),
-                        row_group_idx: rg_idx,
-                        start_row_in_rg: start,
-                        num_rows: count,
-                        rg_file_row_offset: rg_offset,
-                        rg_planned_bytes,
-                        rg_rows,
-                        projection: proj_opt.clone(),
-                        struct_leaf_paths: None,
-                        full_schema: self.physical_schema.clone(),
-                        delete_positions: None,
-                        cached_reader: cf.reader.as_ref().map(Arc::clone),
-                        pread_file: cf.pread.clone(),
-                        runtime_filters: Arc::clone(&rf_arc),
-                        scan_filters: Arc::clone(&sf_arc),
-                        filter_feedback: filter_feedback.as_ref().map(Arc::clone),
-                        object_store: make_os_morsel_ctx(
-                            cf,
-                            self.object_store.as_ref(),
-                            &self.object_store_opts,
-                        ),
-                    };
-                    pending.push((
-                        PlannedParquetMorsel {
-                            inner,
-                            alignment: None,
-                            pages: pages.clone(),
-                            arrow_cache: cf.arrow_cache.clone(),
-                        },
-                        slot_id_opt,
-                    ));
-                    start += count;
-                }
-            }
-            if !file_had_surviving_rg && meta.num_row_groups() > 0 {
-                stats.pruned_files += 1;
-            }
+            self.plan_cached_file_row_groups(
+                cf,
+                &FileRowGroupPlan {
+                    file_schema: &self.physical_schema,
+                    projection: &proj_indices,
+                    morsel_projection: proj_opt.clone(),
+                    page_predicates: &page_predicates,
+                    planned_columns: &planned_columns,
+                    runtime_filters: &rf_arc,
+                    scan_filters: &sf_arc,
+                    filter_feedback: filter_feedback.as_ref(),
+                    alignment: None,
+                    m_size,
+                    whole_groups,
+                    file_prefetch: enable_prefetch
+                        && cf.resident_object().is_none()
+                        && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
+                },
+                |rg| has_empty_rf || excludes(rg),
+                &mut stats,
+                &mut rg_plans,
+                &mut pending,
+            )?;
         }
 
         Ok((self.finish_morsels(pending, rg_plans), stats))
@@ -2116,6 +2023,21 @@ pub(crate) fn stream_parquet_or_hive(
         )));
     };
     stream_parquet_morsel(pm, batch_size, max_window_bytes, on_batch)
+}
+
+struct FileRowGroupPlan<'a> {
+    file_schema: &'a Schema,
+    projection: &'a [usize],
+    morsel_projection: Option<Vec<usize>>,
+    page_predicates: &'a [(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
+    planned_columns: &'a [usize],
+    runtime_filters: &'a Arc<Vec<RuntimeFilter>>,
+    scan_filters: &'a Arc<Vec<Expr>>,
+    filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
+    alignment: Option<&'a Arc<ParquetAlignment>>,
+    m_size: usize,
+    whole_groups: bool,
+    file_prefetch: bool,
 }
 
 impl ParquetTableSource {
@@ -2313,133 +2235,161 @@ impl ParquetTableSource {
                         .unwrap_or_default(),
                 })
             });
-            let meta = cf.metadata.as_ref();
-            let mut file_row_offset = 0u64;
-            let mut file_had_surviving_rg = false;
-            let file_prefetch = enable_prefetch
-                && cf.resident_object().is_none()
-                && !crate::parquet_variant::has_nested_parquet_fields(meta)
-                && (!file_projection.is_empty()
-                    || !scan_filters.is_empty()
-                    || !runtime_filters.is_empty());
-
-            for rg_idx in 0..meta.num_row_groups() {
-                stats.total_row_groups += 1;
-                let rg_meta = meta.row_group(rg_idx);
-                let rg_rows = row_group_rows(rg_meta)?;
-                let rg_offset = file_row_offset;
-                file_row_offset += rg_rows as u64;
-
-                if sparse.excludes(&cf.rg_stats[rg_idx])
-                    || can_prune_with_filters(
-                        &phys_zone_filters,
-                        &self.physical_schema,
-                        &cf.rg_stats[rg_idx],
-                    )
-                {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                if bloom::excludes(
-                    cf,
-                    rg_idx,
-                    &page_predicates,
-                    self.object_store.as_ref(),
-                    self.object_store_opts.coalesce,
-                )? {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                let pages = cf.plan_pages(
-                    rg_idx,
-                    &file_projection,
-                    &page_predicates,
-                    self.object_store.as_ref(),
-                    self.object_store_opts.coalesce,
-                )?;
-                if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                file_had_surviving_rg = true;
-                let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
-                stats.bytes_scanned += rg_planned_bytes;
-
-                let num_morsels_in_rg = if rg_rows == 0 {
-                    0
-                } else {
-                    rg_rows.div_ceil(m_size)
-                };
-                let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
-                    let plan = build_rg_prefetch_plan(
-                        cf,
-                        rg_meta,
-                        rg_rows,
-                        num_morsels_in_rg,
-                        &file_projection,
-                        &cf.file_schema,
-                        &runtime_filters,
-                        &scan_filters,
-                        self.object_store_opts.coalesce,
-                    )?;
-                    let sid = rg_plans.len();
-                    rg_plans.push(plan);
-                    Some(sid)
-                } else {
-                    None
-                };
-
-                let mut start = 0usize;
-                while start < rg_rows {
-                    let count = (rg_rows - start).min(m_size);
-                    if pages
-                        .as_ref()
-                        .is_some_and(|p| !p.intersects(start..start + count))
-                    {
-                        start += count;
-                        continue;
-                    }
-                    let inner = ParquetMorsel {
-                        file_key: cf.key.clone(),
-                        row_group_idx: rg_idx,
-                        start_row_in_rg: start,
-                        num_rows: count,
-                        rg_file_row_offset: rg_offset,
-                        rg_planned_bytes,
-                        rg_rows,
-                        projection: Some(file_projection.clone()),
-                        struct_leaf_paths: None,
-                        full_schema: cf.file_schema.clone(),
-                        delete_positions: None,
-                        cached_reader: cf.reader.as_ref().map(Arc::clone),
-                        pread_file: cf.pread.clone(),
-                        runtime_filters: Arc::clone(&runtime_filters),
-                        scan_filters: Arc::clone(&scan_filters),
-                        filter_feedback: feedback.as_ref().map(Arc::clone),
-                        object_store: make_os_morsel_ctx(
-                            cf,
-                            self.object_store.as_ref(),
-                            &self.object_store_opts,
-                        ),
-                    };
-                    pending.push((
-                        PlannedParquetMorsel {
-                            inner,
-                            alignment: alignment.clone(),
-                            pages: pages.clone(),
-                            arrow_cache: cf.arrow_cache.clone(),
-                        },
-                        slot_id_opt,
-                    ));
-                    start += count;
-                }
-            }
-            if !file_had_surviving_rg && meta.num_row_groups() > 0 {
-                stats.pruned_files += 1;
-            }
+            self.plan_cached_file_row_groups(
+                cf,
+                &FileRowGroupPlan {
+                    file_schema: &cf.file_schema,
+                    projection: &file_projection,
+                    morsel_projection: Some(file_projection.clone()),
+                    page_predicates: &page_predicates,
+                    planned_columns: &planned_columns,
+                    runtime_filters: &runtime_filters,
+                    scan_filters: &scan_filters,
+                    filter_feedback: feedback.as_ref(),
+                    alignment: alignment.as_ref(),
+                    m_size,
+                    whole_groups: false,
+                    file_prefetch: enable_prefetch
+                        && cf.resident_object().is_none()
+                        && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata)
+                        && (!file_projection.is_empty()
+                            || !scan_filters.is_empty()
+                            || !runtime_filters.is_empty()),
+                },
+                |rg| {
+                    sparse.excludes(rg)
+                        || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
+                },
+                &mut stats,
+                &mut rg_plans,
+                &mut pending,
+            )?;
         }
 
         Ok((self.finish_morsels(pending, rg_plans), stats))
+    }
+
+    fn plan_cached_file_row_groups(
+        &self,
+        cf: &CachedParquetFile,
+        plan: &FileRowGroupPlan<'_>,
+        skip_rg: impl Fn(&[Option<ColumnStats>]) -> bool,
+        stats: &mut ScanPlanStats,
+        rg_plans: &mut Vec<RgPrefetchPlan>,
+        pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
+    ) -> exn::Result<(), IoError> {
+        let meta = cf.metadata.as_ref();
+        let mut file_row_offset = 0u64;
+        let mut file_had_surviving_rg = false;
+
+        for rg_idx in 0..meta.num_row_groups() {
+            stats.total_row_groups += 1;
+            let rg_meta = meta.row_group(rg_idx);
+            let rg_rows = row_group_rows(rg_meta)?;
+            let rg_offset = file_row_offset;
+            file_row_offset += rg_rows as u64;
+
+            if skip_rg(&cf.rg_stats[rg_idx])
+                || bloom::excludes(
+                    cf,
+                    rg_idx,
+                    plan.page_predicates,
+                    self.object_store.as_ref(),
+                    self.object_store_opts.coalesce,
+                )?
+            {
+                stats.pruned_row_groups += 1;
+                continue;
+            }
+            let pages = cf.plan_pages(
+                rg_idx,
+                plan.projection,
+                plan.page_predicates,
+                self.object_store.as_ref(),
+                self.object_store_opts.coalesce,
+            )?;
+            if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
+                stats.pruned_row_groups += 1;
+                continue;
+            }
+            file_had_surviving_rg = true;
+            let rg_planned_bytes = cf.projected_bytes(rg_meta, plan.planned_columns);
+            stats.bytes_scanned += rg_planned_bytes;
+
+            let stride = row_group_stride(rg_rows, plan.m_size, plan.whole_groups);
+            let num_morsels_in_rg = if rg_rows == 0 {
+                0
+            } else {
+                rg_rows.div_ceil(stride)
+            };
+            let slot_id_opt = if plan.file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
+                let rg_plan = build_rg_prefetch_plan(
+                    cf,
+                    rg_meta,
+                    rg_rows,
+                    num_morsels_in_rg,
+                    plan.projection,
+                    plan.file_schema,
+                    plan.runtime_filters,
+                    plan.scan_filters,
+                    self.object_store_opts.coalesce,
+                )?;
+                let sid = rg_plans.len();
+                rg_plans.push(rg_plan);
+                Some(sid)
+            } else {
+                None
+            };
+
+            let mut start = 0usize;
+            while start < rg_rows {
+                let count = (rg_rows - start).min(stride);
+                if pages
+                    .as_ref()
+                    .is_some_and(|p| !p.intersects(start..start + count))
+                {
+                    start += count;
+                    continue;
+                }
+                let inner = ParquetMorsel {
+                    file_key: cf.key.clone(),
+                    row_group_idx: rg_idx,
+                    start_row_in_rg: start,
+                    num_rows: count,
+                    rg_file_row_offset: rg_offset,
+                    rg_planned_bytes,
+                    rg_rows,
+                    projection: plan.morsel_projection.clone(),
+                    struct_leaf_paths: None,
+                    full_schema: plan.file_schema.clone(),
+                    delete_positions: None,
+                    cached_reader: cf.reader.as_ref().map(Arc::clone),
+                    pread_file: cf.pread.clone(),
+                    runtime_filters: Arc::clone(plan.runtime_filters),
+                    scan_filters: Arc::clone(plan.scan_filters),
+                    filter_feedback: plan.filter_feedback.map(Arc::clone),
+                    object_store: make_os_morsel_ctx(
+                        cf,
+                        self.object_store.as_ref(),
+                        &self.object_store_opts,
+                    ),
+                };
+                pending.push((
+                    PlannedParquetMorsel {
+                        inner,
+                        alignment: plan.alignment.cloned(),
+                        pages: pages.clone(),
+                        arrow_cache: cf.arrow_cache.clone(),
+                    },
+                    slot_id_opt,
+                ));
+                start += count;
+            }
+        }
+        if !file_had_surviving_rg && meta.num_row_groups() > 0 {
+            stats.pruned_files += 1;
+        }
+        Ok(())
     }
 
     fn finish_morsels(
@@ -2530,9 +2480,11 @@ fn build_rg_prefetch_plan(
         scan_filters,
     );
     let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
-    let cols = prefetch_col_idxs
-        .into_iter()
-        .filter(|&column| {
+    RgPrefetchPlan::from_column_indices(
+        cf.key.clone(),
+        cf.file_size,
+        rg_meta,
+        prefetch_col_idxs.into_iter().filter(|&column| {
             !stages.iter().any(|stage| stage.col_idx == column)
                 || morsel::dictionary_first_range(
                     rg_meta.column(column),
@@ -2541,21 +2493,9 @@ fn build_rg_prefetch_plan(
                     coalesce,
                 )
                 .is_none()
-        })
-        .map(|ci| {
-            let (start, len) = rg_meta.column(ci).byte_range();
-            let len = usize::try_from(len).map_err(|_| {
-                IoError::data_corruption("Parquet column chunk exceeds addressable size")
-            })?;
-            Ok((ci, start, len))
-        })
-        .collect::<exn::Result<Vec<_>, IoError>>()?;
-    Ok(RgPrefetchPlan {
-        file_key: cf.key.clone(),
-        file_len: cf.file_size,
-        cols,
-        morsel_count: num_morsels_in_rg,
-    })
+        }),
+        num_morsels_in_rg,
+    )
 }
 
 fn make_os_morsel_ctx(

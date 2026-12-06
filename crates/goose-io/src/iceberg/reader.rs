@@ -1881,25 +1881,15 @@ impl TableSource for IcebergTableSource {
                 let slot_id_opt =
                     if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
                     {
-                        let cols = planned_leaves
-                            .iter()
-                            .map(|&ci| {
-                                let (start, len) = rg_meta.column(ci).byte_range();
-                                let len = usize::try_from(len).map_err(|_| {
-                                    IoError::data_corruption(
-                                        "Parquet column chunk exceeds addressable size",
-                                    )
-                                })?;
-                                Ok((ci, start, len))
-                            })
-                            .collect::<exn::Result<Vec<_>, IoError>>()?;
+                        let plan = RgPrefetchPlan::from_column_indices(
+                            resolved_key.clone(),
+                            footer.file_len,
+                            rg_meta,
+                            planned_leaves.iter().copied(),
+                            num_morsels_in_rg,
+                        )?;
                         let sid = rg_plans.len();
-                        rg_plans.push(RgPrefetchPlan {
-                            file_key: resolved_key.clone(),
-                            file_len: footer.file_len,
-                            cols,
-                            morsel_count: num_morsels_in_rg,
-                        });
+                        rg_plans.push(plan);
                         Some(sid)
                     } else {
                         None
