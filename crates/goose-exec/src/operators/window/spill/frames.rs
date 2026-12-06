@@ -16,6 +16,9 @@
 
 use super::extrema::ExtremaQueue;
 use super::*;
+use crate::operators::window::frames::resolve_offset_target;
+use crate::operators::window::frames::OffsetTarget;
+use crate::operators::window::frames::SlidingNumericAcc;
 
 pub(super) struct FrameState<'a> {
     expr: &'a WindowExpr,
@@ -25,10 +28,7 @@ pub(super) struct FrameState<'a> {
     until: ValueCursor<'a>,
     start: usize,
     end: usize,
-    count: i64,
-    integer: i128,
-    decimal: crate::operators::hash_agg::WideDecimal,
-    float: f64,
+    acc: SlidingNumericAcc,
     extremum: Option<(usize, ScalarValue)>,
     extremum_memory: MemoryReservation,
     sliding: Option<ExtremaQueue<'a>>,
@@ -77,10 +77,7 @@ impl<'a> FrameState<'a> {
             until: ValueCursor::new(stage, run, arg, filter),
             start: 0,
             end: 0,
-            count: 0,
-            integer: 0,
-            decimal: Default::default(),
-            float: 0.0,
+            acc: SlidingNumericAcc::default(),
             extremum: None,
             extremum_memory: stage.charge(),
             sliding,
@@ -159,102 +156,48 @@ impl<'a> FrameState<'a> {
         index: usize,
         partition: &std::ops::Range<usize>,
     ) -> exn::Result<ScalarValue, ExecError> {
-        let delta = if self.expr.args.len() > 1 {
-            match self.from.get(partition.start + index)? {
-                ScalarValue::Int64(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
-                ScalarValue::Null(_) => return Ok(self.null()),
-                _ => exn::bail!(ExecError::invalid_sql("Window offset must be non-negative")),
+        let offset = (self.expr.args.len() > 1)
+            .then(|| self.from.get(partition.start + index))
+            .transpose()?;
+        match resolve_offset_target(
+            self.expr.func,
+            offset,
+            index,
+            partition.end - partition.start,
+        )? {
+            OffsetTarget::InBounds(target) => self.until.get(partition.start + target),
+            OffsetTarget::Null => Ok(self.null()),
+            OffsetTarget::OutOfBounds => {
+                if let Some(default) = self.expr.args.get(2) {
+                    crate::expr_eval::eval_on_rows(default, payload, &[local as u32])
+                        .map(|values| values.get_scalar(0))
+                } else {
+                    Ok(self.null())
+                }
             }
-        } else {
-            1
-        };
-        let relative = if self.expr.func == WindowFunc::Lag {
-            index.checked_sub(delta)
-        } else {
-            index.checked_add(delta)
-        };
-        if let Some(target) = relative.filter(|&at| at < partition.end - partition.start) {
-            return self.until.get(partition.start + target);
         }
-        if let Some(default) = self.expr.args.get(2) {
-            return crate::expr_eval::eval_on_rows(default, payload, &[local as u32])
-                .map(|values| values.get_scalar(0));
-        }
-        Ok(self.null())
     }
 
     fn aggregate(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
         // A floating frame that drops a value must restart the same ordered fold
         // used by the in-memory path. Subtracting would change rounding and NaNs.
         if self.input_type.is_float() && lo != self.start && self.expr.func != WindowFunc::Count {
-            self.count = 0;
-            self.float = 0.0;
+            self.acc.reset_float();
             self.end = lo;
         } else {
             for at in self.start..lo.min(self.end) {
                 let value = self.from.get(at)?;
-                self.accumulate(value, -1);
+                self.acc.add_scalar(self.expr.func, value, -1);
             }
         }
         for at in self.end.max(lo)..hi {
             let value = self.until.get(at)?;
-            self.accumulate(value, 1);
+            self.acc.add_scalar(self.expr.func, value, 1);
         }
         self.start = lo;
         self.end = hi;
-        if self.expr.func == WindowFunc::Count {
-            return Ok(ScalarValue::Int64(self.count));
-        }
-        if self.count == 0 {
-            return Ok(self.null());
-        }
-        match (self.expr.func, &self.input_type) {
-            (WindowFunc::Sum, DataType::Decimal(_, scale)) => Ok(ScalarValue::Decimal128(
-                self.decimal
-                    .sum()
-                    .map_err(|_| ExecError::overflow("Window decimal SUM overflow"))?,
-                38,
-                *scale,
-            )),
-            (WindowFunc::Avg, DataType::Decimal(_, scale)) => Ok(ScalarValue::Float64(
-                self.decimal.coefficient() / (self.count as f64 * 10f64.powi(i32::from(*scale))),
-            )),
-            (WindowFunc::Sum, dt) if dt.is_float() => Ok(ScalarValue::Float64(self.float)),
-            (WindowFunc::Sum, dt) if dt.is_unsigned_integer() => Ok(ScalarValue::UInt64(
-                u64::try_from(self.integer)
-                    .map_err(|_| ExecError::overflow("Window unsigned SUM overflow"))?,
-            )),
-            (WindowFunc::Sum, _) => Ok(ScalarValue::Int64(
-                i64::try_from(self.integer)
-                    .map_err(|_| ExecError::overflow("Window integer SUM overflow"))?,
-            )),
-            (WindowFunc::Avg, dt) => {
-                let value = if dt.is_float() {
-                    self.float
-                } else {
-                    self.integer as f64
-                };
-                Ok(ScalarValue::Float64(value / self.count as f64))
-            }
-            _ => Err(ExecError::internal("Unsupported spilled window aggregate").into()),
-        }
-    }
-
-    fn accumulate(&mut self, value: ScalarValue, sign: i64) {
-        if value.is_null() {
-            return;
-        }
-        self.count += sign;
-        if self.expr.func == WindowFunc::Count {
-            return;
-        }
-        match value {
-            ScalarValue::Decimal128(value, ..) if sign > 0 => self.decimal.add(value),
-            ScalarValue::Decimal128(value, ..) => self.decimal.sub(value),
-            ScalarValue::Float32(value) => self.float += f64::from(value) * sign as f64,
-            ScalarValue::Float64(value) => self.float += value * sign as f64,
-            value => self.integer += value.as_integer().unwrap_or_default() * i128::from(sign),
-        }
+        self.acc
+            .finalize_scalar(self.expr.func, &self.input_type, &self.output_type)
     }
 
     fn extremum(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
