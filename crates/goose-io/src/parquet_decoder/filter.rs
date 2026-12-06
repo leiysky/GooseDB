@@ -14,6 +14,103 @@
 
 use super::*;
 
+trait DictIdSink {
+    fn stage(&mut self, slot: usize, id: u32);
+    fn flush_batch(&mut self, n: usize);
+    fn push_repeated(&mut self, id: u32, len: usize);
+}
+
+struct DiscardIds;
+impl DictIdSink for DiscardIds {
+    #[inline(always)]
+    fn stage(&mut self, _slot: usize, _id: u32) {}
+    #[inline(always)]
+    fn flush_batch(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_repeated(&mut self, _id: u32, _len: usize) {}
+}
+
+struct CollectIds<'a>(&'a mut Vec<u32>, [u32; 64]);
+impl DictIdSink for CollectIds<'_> {
+    #[inline(always)]
+    fn stage(&mut self, slot: usize, id: u32) {
+        self.1[slot] = id;
+    }
+    #[inline(always)]
+    fn flush_batch(&mut self, n: usize) {
+        self.0.extend_from_slice(&self.1[..n]);
+    }
+    #[inline(always)]
+    fn push_repeated(&mut self, id: u32, len: usize) {
+        self.0.resize(self.0.len() + len, id);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The decoder passes parallel predicate and selection buffers to its hot path"
+)]
+fn filter_rle_dict_dense_with(
+    data: &[u8],
+    bit_width: u8,
+    total_rows: usize,
+    local_start: usize,
+    local_end: usize,
+    base_m: u32,
+    dict_pass_words: &[u64],
+    dict_len: usize,
+    out_active: &mut Vec<u32>,
+    mut id_sink: impl DictIdSink,
+) -> exn::Result<(), IoError> {
+    let mut tmp_m = [0u32; 64];
+    let mut n = 0usize;
+    let mut m_cur = base_m;
+    visit_dict_range(
+        data,
+        bit_width,
+        total_rows,
+        local_start,
+        local_end,
+        dict_len,
+        |block| match block {
+            IdBlock::Repeated(id, len) => {
+                if n > 0 {
+                    out_active.extend_from_slice(&tmp_m[..n]);
+                    id_sink.flush_batch(n);
+                    n = 0;
+                }
+                if dict_word_is_set_checked(dict_pass_words, id) {
+                    out_active.reserve(len);
+                    for k in 0..len {
+                        out_active.push(m_cur + k as u32);
+                    }
+                    id_sink.push_repeated(id, len);
+                }
+                m_cur += len as u32;
+            }
+            IdBlock::Values(ids) => {
+                if n + ids.len() > tmp_m.len() {
+                    out_active.extend_from_slice(&tmp_m[..n]);
+                    id_sink.flush_batch(n);
+                    n = 0;
+                }
+                for (k, &id) in ids.iter().enumerate() {
+                    let hit = usize::from(dict_word_is_set_checked(dict_pass_words, id));
+                    tmp_m[n] = m_cur + k as u32;
+                    id_sink.stage(n, id);
+                    n += hit;
+                }
+                m_cur += ids.len() as u32;
+            }
+        },
+    )?;
+    if n > 0 {
+        out_active.extend_from_slice(&tmp_m[..n]);
+        id_sink.flush_batch(n);
+    }
+    Ok(())
+}
+
 /// Fused dense RLE/Bit-Packing unpack + branchless dictionary pass-bitmap filter
 /// (`valid_bm.is_none()`, `active_in.is_none()`), avoiding materializing a 524 KB `rle_buf`
 /// and eliminating branch mispredictions on medium-selectivity predicates.
@@ -31,240 +128,35 @@ pub(super) fn filter_rle_dict_dense(
     dict_pass_words: &[u64],
     dict_len: usize,
     out_active: &mut Vec<u32>,
-    mut kept_dict_ids: Option<&mut Vec<u32>>,
+    kept_dict_ids: Option<&mut Vec<u32>>,
 ) -> exn::Result<(), IoError> {
-    if local_start >= local_end {
-        return Ok(());
-    }
-    if bit_width == 0 {
-        check_dict_id(0, dict_len)?;
-        if dict_word_is_set(dict_pass_words, dict_len, 0) {
-            let n = local_end - local_start;
-            out_active.reserve(n);
-            for rel in 0..n {
-                out_active.push(base_m + rel as u32);
-            }
-            if let Some(ids) = kept_dict_ids.as_deref_mut() {
-                ids.resize(ids.len() + n, 0);
-            }
-        }
-        return Ok(());
-    }
-    let bw = bit_width as usize;
-    if bw > 32 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Invalid RLE bit_width {bit_width}"
-        ))));
-    }
-
-    let mask: u64 = if bw == 32 {
-        u32::MAX as u64
+    if let Some(ids) = kept_dict_ids {
+        filter_rle_dict_dense_with(
+            data,
+            bit_width,
+            total_rows,
+            local_start,
+            local_end,
+            base_m,
+            dict_pass_words,
+            dict_len,
+            out_active,
+            CollectIds(ids, [0u32; 64]),
+        )
     } else {
-        (1u64 << bw) - 1
-    };
-    let byte_width = bw.div_ceil(8);
-    let mut pos = 0usize;
-    let mut run_row = 0usize;
-
-    while run_row < local_end && run_row < total_rows {
-        let header = read_varint_u64(data, &mut pos)?;
-        if (header & 1) == 0 {
-            let run_len = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
-                .min(total_rows - run_row);
-            if pos + byte_width > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet RLE repeated value",
-                )));
-            }
-            let mut val_u32 = 0u32;
-            for i in 0..byte_width {
-                val_u32 |= (data[pos + i] as u32) << (8 * i);
-            }
-            val_u32 &= mask as u32;
-            pos += byte_width;
-
-            let run_end = run_row + run_len;
-            let ov_lo = run_row.max(local_start);
-            let ov_hi = run_end.min(local_end);
-            if ov_lo < ov_hi {
-                check_dict_id(val_u32, dict_len)?;
-            }
-            if ov_lo < ov_hi && dict_word_is_set(dict_pass_words, dict_len, val_u32) {
-                let n = ov_hi - ov_lo;
-                out_active.reserve(n);
-                let m0 = base_m + (ov_lo - local_start) as u32;
-                for k in 0..n {
-                    out_active.push(m0 + k as u32);
-                }
-                if let Some(ids) = kept_dict_ids.as_deref_mut() {
-                    ids.resize(ids.len() + n, val_u32);
-                }
-            }
-            run_row = run_end;
-        } else {
-            let num_groups = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
-            if num_groups == 0 {
-                continue;
-            }
-            let (run_rows, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
-            let run_len = run_rows.min(total_rows - run_row);
-            let run_end = run_row + run_len;
-
-            if run_end <= local_start {
-                pos = packed_end;
-                run_row = run_end;
-                continue;
-            }
-            if pos > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet bit-packed run",
-                )));
-            }
-
-            let ov_lo = run_row.max(local_start);
-            let ov_hi = run_end.min(local_end);
-            let g_start = (ov_lo - run_row) / 8;
-            let g_end = (ov_hi - run_row).div_ceil(8).min(num_groups);
-            let run_slice = &data[pos..packed_end.min(data.len())];
-            let safe_g_end = (run_slice.len() / bw).min(g_end);
-
-            if g_start < safe_g_end {
-                trait DictIdSink {
-                    fn stage(&mut self, slot: usize, id: u32);
-                    fn flush_batch(&mut self, n: usize);
-                }
-                struct DiscardIds;
-                impl DictIdSink for DiscardIds {
-                    #[inline(always)]
-                    fn stage(&mut self, _slot: usize, _id: u32) {}
-                    #[inline(always)]
-                    fn flush_batch(&mut self, _n: usize) {}
-                }
-                struct CollectIds<'a>(&'a mut Vec<u32>, [u32; 64]);
-                impl DictIdSink for CollectIds<'_> {
-                    #[inline(always)]
-                    fn stage(&mut self, slot: usize, id: u32) {
-                        self.1[slot] = id;
-                    }
-                    #[inline(always)]
-                    fn flush_batch(&mut self, n: usize) {
-                        self.0.extend_from_slice(&self.1[..n]);
-                    }
-                }
-                fn run_groups<const CBW: usize>(
-                    run_slice: &[u8],
-                    run_row: usize,
-                    local_start: usize,
-                    local_end: usize,
-                    g_start: usize,
-                    safe_g_end: usize,
-                    base_m: u32,
-                    dict_len: usize,
-                    dict_pass_words: &[u64],
-                    out_active: &mut Vec<u32>,
-                    mut id_sink: impl DictIdSink,
-                ) -> exn::Result<(), IoError> {
-                    let mut tmp_m = [0u32; 64];
-                    let mut n = 0usize;
-                    for g in g_start..safe_g_end {
-                        let vals = unpack8_const::<CBW>(&run_slice[g * CBW..]);
-                        let grp_row = run_row + g * 8;
-                        if grp_row >= local_start && grp_row + 8 <= local_end {
-                            check_dict_ids_8(&vals, dict_len)?;
-                            let m0 = base_m + (grp_row - local_start) as u32;
-                            for (k, &id) in vals.iter().enumerate() {
-                                let hit =
-                                    usize::from(dict_word_is_set_checked(dict_pass_words, id));
-                                tmp_m[n] = m0 + k as u32;
-                                id_sink.stage(n, id);
-                                n += hit;
-                            }
-                            if n > 56 {
-                                out_active.extend_from_slice(&tmp_m[..n]);
-                                id_sink.flush_batch(n);
-                                n = 0;
-                            }
-                        } else {
-                            if n > 0 {
-                                out_active.extend_from_slice(&tmp_m[..n]);
-                                id_sink.flush_batch(n);
-                                n = 0;
-                            }
-                            for (k, &id) in vals.iter().enumerate() {
-                                let r = grp_row + k;
-                                if r < local_start || r >= local_end {
-                                    continue;
-                                }
-                                check_dict_id(id, dict_len)?;
-                                if dict_word_is_set(dict_pass_words, dict_len, id) {
-                                    out_active.push(base_m + (r - local_start) as u32);
-                                    id_sink.stage(0, id);
-                                    id_sink.flush_batch(1);
-                                }
-                            }
-                        }
-                    }
-                    if n > 0 {
-                        out_active.extend_from_slice(&tmp_m[..n]);
-                        id_sink.flush_batch(n);
-                    }
-                    Ok(())
-                }
-
-                dispatch_bw!(bw, |CBW| {
-                    if let Some(ids) = kept_dict_ids.as_deref_mut() {
-                        run_groups::<CBW>(
-                            run_slice,
-                            run_row,
-                            local_start,
-                            local_end,
-                            g_start,
-                            safe_g_end,
-                            base_m,
-                            dict_len,
-                            dict_pass_words,
-                            out_active,
-                            CollectIds(ids, [0u32; 64]),
-                        )?;
-                    } else {
-                        run_groups::<CBW>(
-                            run_slice,
-                            run_row,
-                            local_start,
-                            local_end,
-                            g_start,
-                            safe_g_end,
-                            base_m,
-                            dict_len,
-                            dict_pass_words,
-                            out_active,
-                            DiscardIds,
-                        )?;
-                    }
-                });
-            }
-            if safe_g_end < g_end {
-                let tail_start = (run_row + safe_g_end * 8).max(ov_lo);
-                for r in tail_start..ov_hi {
-                    let id = extract_bitpacked_single(run_slice, r - run_row, bw, mask)?;
-                    check_dict_id(id, dict_len)?;
-                    if dict_word_is_set(dict_pass_words, dict_len, id) {
-                        out_active.push(base_m + (r - local_start) as u32);
-                        if let Some(ids) = kept_dict_ids.as_deref_mut() {
-                            ids.push(id);
-                        }
-                    }
-                }
-            }
-
-            pos = packed_end;
-            run_row = run_end;
-        }
+        filter_rle_dict_dense_with(
+            data,
+            bit_width,
+            total_rows,
+            local_start,
+            local_end,
+            base_m,
+            dict_pass_words,
+            dict_len,
+            out_active,
+            DiscardIds,
+        )
     }
-
-    Ok(())
 }
 
 macro_rules! dispatch_int_compiled {

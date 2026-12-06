@@ -26,124 +26,28 @@ pub(super) fn gather_rle_raw_dict_dense<T: FixedLe>(
     raw_buf: &[u8],
     sink: &mut BufferedSink<T>,
 ) -> exn::Result<(), IoError> {
-    if local_start >= local_end {
-        return Ok(());
-    }
     let dict_len = raw_buf.len() / T::SIZE;
-    if bit_width == 0 {
-        let v = T::read_at(raw_buf, check_dict_id(0, dict_len)?);
-        for _ in local_start..local_end {
-            sink.push(v);
-        }
-        return Ok(());
-    }
-    let bw = bit_width as usize;
-    if bw > 32 {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Invalid RLE bit_width {bit_width}"
-        ))));
-    }
-
-    let mask: u64 = if bw == 32 {
-        u32::MAX as u64
-    } else {
-        (1u64 << bw) - 1
-    };
-    let byte_width = bw.div_ceil(8);
-    let mut pos = 0usize;
-    let mut run_row = 0usize;
-
-    while run_row < local_end && run_row < total_rows {
-        let header = read_varint_u64(data, &mut pos)?;
-        if (header & 1) == 0 {
-            let run_len = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
-                .min(total_rows - run_row);
-            if pos + byte_width > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet RLE repeated value",
-                )));
-            }
-            let mut val_u32 = 0u32;
-            for i in 0..byte_width {
-                val_u32 |= (data[pos + i] as u32) << (8 * i);
-            }
-            val_u32 &= mask as u32;
-            pos += byte_width;
-
-            let run_end = run_row + run_len;
-            let ov_lo = run_row.max(local_start);
-            let ov_hi = run_end.min(local_end);
-            if ov_lo < ov_hi {
-                let v = T::read_at(raw_buf, check_dict_id(val_u32, dict_len)?);
-                for _ in ov_lo..ov_hi {
+    visit_dict_range(
+        data,
+        bit_width,
+        total_rows,
+        local_start,
+        local_end,
+        dict_len,
+        |block| match block {
+            IdBlock::Repeated(id, len) => {
+                let v = T::read_at(raw_buf, id as usize);
+                for _ in 0..len {
                     sink.push(v);
                 }
             }
-            run_row = run_end;
-        } else {
-            let num_groups = usize::try_from(header >> 1)
-                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
-            if num_groups == 0 {
-                continue;
-            }
-            let (run_rows, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
-            let run_len = run_rows.min(total_rows - run_row);
-            let run_end = run_row + run_len;
-
-            if run_end <= local_start {
-                pos = packed_end;
-                run_row = run_end;
-                continue;
-            }
-            if pos > data.len() {
-                return Err(exn::Exn::new(IoError::data_corruption(
-                    "Unexpected EOF reading Parquet bit-packed run",
-                )));
-            }
-
-            let ov_lo = run_row.max(local_start);
-            let ov_hi = run_end.min(local_end);
-            let g_start = (ov_lo - run_row) / 8;
-            let g_end = (ov_hi - run_row).div_ceil(8).min(num_groups);
-            let run_slice = &data[pos..packed_end.min(data.len())];
-            let safe_g_end = (run_slice.len() / bw).min(g_end);
-
-            if g_start < safe_g_end {
-                dispatch_bw!(bw, |CBW| {
-                    for g in g_start..safe_g_end {
-                        let vals = unpack8_const::<CBW>(&run_slice[g * CBW..]);
-                        let grp_row = run_row + g * 8;
-                        if grp_row >= local_start && grp_row + 8 <= local_end {
-                            check_dict_ids_8(&vals, dict_len)?;
-                            for &id in &vals {
-                                sink.push(T::read_at(raw_buf, id as usize));
-                            }
-                        } else {
-                            for (k, &id) in vals.iter().enumerate() {
-                                let r = grp_row + k;
-                                if r >= local_start && r < local_end {
-                                    sink.push(T::read_at(raw_buf, check_dict_id(id, dict_len)?));
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            if safe_g_end < g_end {
-                let tail_start = (run_row + safe_g_end * 8).max(ov_lo);
-                for r in tail_start..ov_hi {
-                    let id = extract_bitpacked_single(run_slice, r - run_row, bw, mask)?;
-                    sink.push(T::read_at(raw_buf, check_dict_id(id, dict_len)?));
+            IdBlock::Values(ids) => {
+                for &id in ids {
+                    sink.push(T::read_at(raw_buf, id as usize));
                 }
             }
-
-            pos = packed_end;
-            run_row = run_end;
-        }
-    }
-
-    Ok(())
+        },
+    )
 }
 
 // ============================================================================
