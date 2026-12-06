@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use fastant::Instant;
@@ -31,14 +29,16 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
-use goose_vector::SelectivityVector;
 use goose_vector::StringView;
 use goose_vector::Vector;
 use goose_vector::EXACT_BITSET_MAX_SPAN;
 use parking_lot::Mutex;
 
-use super::attach_rf_logical_type;
 use super::direct_memory_budget_from_pool;
+use super::filter::fill_exact_bitset_chunks;
+use super::filter::visit_int_chunk;
+use super::filter::IntKeyChunk;
+use super::filter::IntKeySource;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
 use super::HashJoinTable;
@@ -52,7 +52,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
-type BuildKeyStats = exn::Result<Option<(Arc<Vector>, i64, i64, usize)>, ExecError>;
+type BuildKeyStats = exn::Result<Option<(Option<Arc<Vector>>, i64, i64, usize)>, ExecError>;
 
 fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     slices: &[&[T]],
@@ -313,52 +313,6 @@ fn build_pruned_right_batch(
     Ok((build_batch, Some(slot_map), total_rows))
 }
 
-#[inline]
-pub(super) fn visit_valid_int_rows(
-    flat: &FlatVector,
-    sel: Option<&SelectivityVector>,
-    len: usize,
-    probe_is_i32: bool,
-    mut f: impl FnMut(i64) -> bool,
-) -> Option<bool> {
-    macro_rules! scan {
-        ($vals:expr, $nulls:expr) => {{
-            let slice = $vals.as_slice();
-            let mut step = |row: usize| -> bool {
-                if $nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
-                    return true;
-                }
-                let v = slice[row] as i64;
-                if probe_is_i32 && i32::try_from(v).is_err() {
-                    return true;
-                }
-                f(v)
-            };
-            if let Some(s) = sel {
-                for r in s.iter_selected() {
-                    if !step(r) {
-                        return Some(false);
-                    }
-                }
-            } else {
-                for r in 0..len {
-                    if !step(r) {
-                        return Some(false);
-                    }
-                }
-            }
-            Some(true)
-        }};
-    }
-    match flat {
-        FlatVector::Int64 { values, nulls } => scan!(values, nulls),
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            scan!(values, nulls)
-        }
-        _ => None,
-    }
-}
-
 fn try_build_typed_exact_rf(
     batches: &[RowVector],
     build_key_expr: &Expr,
@@ -416,28 +370,6 @@ fn try_build_typed_exact_rf(
     metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
     charge.try_resize(rf.allocated_bytes())?;
     Ok(Some(rf.with_selectivity(estimated_selectivity)))
-}
-
-fn scan_residual_bounds_range<T: Copy>(
-    vals: &[T],
-    nulls: Option<&Bitmap>,
-    start: usize,
-    end: usize,
-    to_i64: impl Fn(T) -> i64,
-) -> (i64, i64, usize) {
-    let mut min_b = i64::MAX;
-    let mut max_b = i64::MIN;
-    let mut cnt = 0usize;
-    for (off, &v) in vals[start..end].iter().enumerate() {
-        if nulls.is_some_and(|bm| !bm.is_set(start + off)) {
-            continue;
-        }
-        let k = to_i64(v);
-        min_b = min_b.min(k);
-        max_b = max_b.max(k);
-        cnt += 1;
-    }
-    (min_b, max_b, cnt)
 }
 
 /// Borrows a collector's charge while attempting to build an index. Keeping the
@@ -824,12 +756,7 @@ impl HashJoinTable {
 
         let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
             if b.active_rows() == 0 {
-                return Ok(Some((
-                    Arc::new(Vector::new_null(DataType::Int64, 0)),
-                    i64::MAX,
-                    i64::MIN,
-                    0,
-                )));
+                return Ok(Some((None, i64::MAX, i64::MIN, 0)));
             }
             let kv = eval_expr(build_key_expr, b)?;
             if (kv.data_type() == DataType::Date32) != (*probe_col_type == DataType::Date32)
@@ -840,28 +767,23 @@ impl HashJoinTable {
             {
                 return Ok(None);
             }
-            let flat_holder;
-            let flat = match kv.as_ref() {
-                Vector::Flat(f) => f,
-                _ => {
-                    flat_holder = kv.to_flat();
-                    &flat_holder
-                }
-            };
-            let mut lo = i64::MAX;
-            let mut hi = i64::MIN;
-            let mut cnt = 0usize;
-            let ok =
-                visit_valid_int_rows(flat, b.selection.as_ref(), b.num_rows, probe_is_i32, |v| {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                    cnt += 1;
-                    true
-                });
-            if ok.is_none() {
+            let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
+            let chunk = IntKeyChunk::new(
+                IntKeySource::Vector(kv.as_ref()),
+                b.selection.as_ref(),
+                0..b.num_rows,
+            );
+            if visit_int_chunk(&chunk, probe_is_i32, |v| {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                cnt += 1;
+                true
+            })
+            .is_none()
+            {
                 return Ok(None);
             }
-            Ok(Some((kv, lo, hi, cnt)))
+            Ok(Some((Some(kv), lo, hi, cnt)))
         };
 
         let use_parallel = batches.len() >= 2
@@ -892,7 +814,10 @@ impl HashJoinTable {
                 min_k = min_k.min(lo);
                 max_k = max_k.max(hi);
                 valid_cnt += cnt;
-                eval_keys.push((kv, batches[bi].selection.clone()));
+                eval_keys.push((
+                    kv.expect("non-empty batch key"),
+                    batches[bi].selection.clone(),
+                ));
             }
         }
 
@@ -918,105 +843,41 @@ impl HashJoinTable {
             }
         }
 
-        let num_bits = (span as usize) + 1;
-        let num_words = num_bits.div_ceil(64);
+        let num_words = ((span as usize) + 1).div_ceil(64);
         if charge.try_resize(num_words.saturating_mul(8)).is_err() {
             return Ok(None);
         }
-        let bitset: Vec<u64> = if use_parallel && eval_keys.len() >= 2 {
-            let mut atomics = Vec::with_capacity(num_words);
-            atomics.resize_with(num_words, || AtomicU64::new(0));
-            let dup_flag = AtomicBool::new(false);
-            let bad_type = AtomicBool::new(false);
-            MorselThreadPool::global().scope(eval_keys.len(), &|ei| {
-                if dup_flag.load(Ordering::Relaxed) || bad_type.load(Ordering::Relaxed) {
-                    return;
-                }
-                let (kv, sel_opt) = &eval_keys[ei];
-                let flat_holder;
-                let flat = match kv.as_ref() {
-                    Vector::Flat(f) => f,
-                    _ => {
-                        flat_holder = kv.to_flat();
-                        &flat_holder
-                    }
-                };
-                if visit_valid_int_rows(flat, sel_opt.as_ref(), kv.len(), probe_is_i32, |v| {
-                    let off = (v - min_k) as usize;
-                    let w = off >> 6;
-                    let bit = 1u64 << (off & 63);
-                    let prev = atomics[w].fetch_or(bit, Ordering::Relaxed);
-                    if (prev & bit) != 0 && check_unique {
-                        dup_flag.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                    true
-                })
-                .is_none()
-                {
-                    bad_type.store(true, Ordering::Relaxed);
-                }
-            });
-            if dup_flag.load(Ordering::Relaxed) || bad_type.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            atomics.into_iter().map(AtomicU64::into_inner).collect()
-        } else {
-            let mut bitset = vec![0u64; num_words];
-            for (kv, sel_opt) in &eval_keys {
-                let flat_holder;
-                let flat = match kv.as_ref() {
-                    Vector::Flat(f) => f,
-                    _ => {
-                        flat_holder = kv.to_flat();
-                        &flat_holder
-                    }
-                };
-                let Some(ok) =
-                    visit_valid_int_rows(flat, sel_opt.as_ref(), kv.len(), probe_is_i32, |v| {
-                        let off = (v - min_k) as usize;
-                        let w = off >> 6;
-                        let bit = 1u64 << (off & 63);
-                        if (bitset[w] & bit) != 0 {
-                            return !check_unique;
-                        }
-                        bitset[w] |= bit;
-                        true
-                    })
-                else {
-                    return Ok(None);
-                };
-                if !ok {
-                    return Ok(None);
-                }
-            }
-            bitset
+        let chunks: Vec<_> = eval_keys
+            .iter()
+            .map(|(kv, sel)| {
+                IntKeyChunk::new(IntKeySource::Vector(kv.as_ref()), sel.as_ref(), 0..kv.len())
+            })
+            .collect();
+        let Some(bitset) = fill_exact_bitset_chunks(
+            &chunks,
+            (min_k, max_k),
+            probe_is_i32,
+            check_unique,
+            use_parallel,
+            None,
+        ) else {
+            let _ = charge.try_resize(0);
+            return Ok(None);
         };
-
-        let rf = if probe_is_i32 {
-            RuntimeFilter::from_exact_i32_bitset(
-                probe_col_name,
-                min_k as i32,
-                max_k as i32,
-                bitset,
-                estimated_selectivity,
-            )
-        } else {
-            RuntimeFilter::from_exact_i64_bitset(
-                probe_col_name,
-                min_k,
-                max_k,
-                bitset,
-                estimated_selectivity,
-            )
+        let Some(rf) = RuntimeFilter::from_int_domain(
+            probe_col_name,
+            probe_col_type,
+            min_k,
+            max_k,
+            Some(bitset.into()),
+            estimated_selectivity,
+        ) else {
+            let _ = charge.try_resize(0);
+            return Ok(None);
         };
         metrics.add_rows_in(total_active as u64);
         metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        Ok(Some(if *probe_col_type == DataType::Date32 {
-            rf.with_date32()
-        } else {
-            rf
-        }))
+        Ok(Some(rf))
     }
 
     #[cfg(test)]
@@ -1027,18 +888,6 @@ impl HashJoinTable {
         estimated_selectivity: f64,
     ) -> Option<RuntimeFilter> {
         self.build_runtime_filter_at(0, probe_col_name, probe_col_type, estimated_selectivity)
-    }
-
-    pub fn build_runtime_filter_at(
-        &self,
-        index: usize,
-        probe_col_name: &str,
-        probe_col_type: &DataType,
-        estimated_selectivity: f64,
-    ) -> Option<RuntimeFilter> {
-        let rf =
-            self.filter_for_key(index, probe_col_name, probe_col_type, estimated_selectivity)?;
-        Some(attach_rf_logical_type(rf, probe_col_type))
     }
 
     /// Builds an advisory min/max range runtime filter for a probe column constrained by a
@@ -1069,44 +918,25 @@ impl HashJoinTable {
             return Some(RuntimeFilter::empty(probe_col_name));
         }
 
-        let flat_holder;
-        let flat = match col.as_ref() {
-            Vector::Flat(f) => f,
-            _ => {
-                flat_holder = col.to_flat();
-                &flat_holder
-            }
-        };
-
-        enum BoundSlice<'a> {
-            I32(&'a [i32]),
-            I64(&'a [i64]),
-        }
-        let (slice, nulls, probe_is_i32) = match (probe_col_type, flat) {
-            (DataType::Int32, FlatVector::Int32 { values, nulls })
-            | (DataType::Date32, FlatVector::Date32 { values, nulls }) => {
-                (BoundSlice::I32(values.as_slice()), nulls.as_ref(), true)
-            }
-            (DataType::Int32, FlatVector::Int64 { values, nulls }) => {
-                (BoundSlice::I64(values.as_slice()), nulls.as_ref(), true)
-            }
-            (DataType::Int64, FlatVector::Int32 { values, nulls }) => {
-                (BoundSlice::I32(values.as_slice()), nulls.as_ref(), false)
-            }
-            (DataType::Int64, FlatVector::Int64 { values, nulls })
-            | (DataType::TimestampMicros, FlatVector::TimestampMicros { values, nulls }) => {
-                (BoundSlice::I64(values.as_slice()), nulls.as_ref(), false)
-            }
+        let col_dt = col.data_type();
+        let probe_is_i32 = match (probe_col_type, &col_dt) {
+            (DataType::Int32, DataType::Int32 | DataType::Int64)
+            | (DataType::Date32, DataType::Date32) => true,
+            (DataType::Int64, DataType::Int32 | DataType::Int64)
+            | (DataType::TimestampMicros, DataType::TimestampMicros) => false,
             _ => return None,
         };
 
         let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
-            match slice {
-                BoundSlice::I32(vals) => {
-                    scan_residual_bounds_range(vals, nulls, start, end, i64::from)
-                }
-                BoundSlice::I64(vals) => scan_residual_bounds_range(vals, nulls, start, end, |v| v),
-            }
+            let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
+            let chunk = IntKeyChunk::new(IntKeySource::Vector(col.as_ref()), None, start..end);
+            visit_int_chunk(&chunk, false, |v| {
+                min_b = min_b.min(v);
+                max_b = max_b.max(v);
+                cnt += 1;
+                true
+            });
+            (min_b, max_b, cnt)
         };
 
         let bound_workers = MorselThreadPool::effective_workers(n, 8, self.drivers);
@@ -1156,21 +986,13 @@ impl HashJoinTable {
         if lo == dom_min && hi == dom_max {
             return None;
         }
-        let rf = if probe_is_i32 {
-            RuntimeFilter::from_i32_range(
-                probe_col_name,
-                lo as i32,
-                hi as i32,
-                RF_DEFAULT_SELECTIVITY,
-            )
-        } else {
-            RuntimeFilter::from_i64_range(
-                probe_col_name,
-                lo as i64,
-                hi as i64,
-                RF_DEFAULT_SELECTIVITY,
-            )
-        };
-        Some(attach_rf_logical_type(rf, probe_col_type))
+        RuntimeFilter::from_int_domain(
+            probe_col_name,
+            probe_col_type,
+            lo as i64,
+            hi as i64,
+            None,
+            RF_DEFAULT_SELECTIVITY,
+        )
     }
 }

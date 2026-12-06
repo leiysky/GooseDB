@@ -934,6 +934,179 @@ fn cross_join_probe_excludes_downstream_emit_time_from_wall_ns() {
     );
 }
 
+#[test]
+fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_small_pool() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let phys_rows = 32_768usize;
+    let dict_vals = Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: goose_vector::AlignedBuffer::from_slice(&[10, 20, 30, 40]),
+        nulls: None,
+    }));
+    let raw_indices: Vec<u32> = (0..phys_rows).map(|i| (i % 4) as u32).collect();
+    let indices = goose_vector::AlignedBuffer::from_slice(&raw_indices);
+    let dict_vec = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        indices,
+        values: dict_vals,
+        nulls: None,
+    }));
+    let const_vec = Arc::new(Vector::new_constant(ScalarValue::Int64(50), phys_rows));
+
+    let sparse_sel = |picked: &[usize]| {
+        let mut mb = goose_vector::MutableBitmap::new_all_unset(phys_rows);
+        for &r in picked {
+            mb.set(r);
+        }
+        goose_vector::SelectivityVector::from_bitmap(mb.freeze())
+    };
+    let dict_batch = RowVector::new(Arc::clone(&schema), vec![Arc::clone(&dict_vec)])
+        .unwrap()
+        .with_selection(sparse_sel(&[0, 1, 2]));
+    let const_batch = RowVector::new(Arc::clone(&schema), vec![Arc::clone(&const_vec)])
+        .unwrap()
+        .with_selection(sparse_sel(&[100]));
+    let batches = vec![dict_batch, const_batch];
+
+    // Tiny bounded pool: far smaller than flattening all 65,536 physical i64 rows (~512 KiB).
+    let pool = crate::MemoryPool::new(64 * 1024);
+    let metrics = OperatorMetrics::new_arc();
+    let mut charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
+    let inner_rf = HashJoinTable::try_build_reserved_exact_rf(
+        &batches,
+        &col("k"),
+        JoinType::Inner,
+        "k",
+        &DataType::Int64,
+        0.1,
+        &metrics,
+        &mut charge,
+    )
+    .unwrap()
+    .expect("unique sparse constant+dict keys should build exact bitset");
+    assert!(inner_rf.is_exact());
+    assert!(charge.bytes() <= 64);
+
+    // Selecting two rows from the constant batch introduces a duplicate: Inner rejects and releases
+    // charge, while LeftSemi still succeeds.
+    let dup_batches = vec![
+        RowVector::new(Arc::clone(&schema), vec![dict_vec])
+            .unwrap()
+            .with_selection(sparse_sel(&[0, 1])),
+        RowVector::new(Arc::clone(&schema), vec![const_vec])
+            .unwrap()
+            .with_selection(sparse_sel(&[5, 9])),
+    ];
+    let mut dup_charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
+    let inner_dup = HashJoinTable::try_build_reserved_exact_rf(
+        &dup_batches,
+        &col("k"),
+        JoinType::Inner,
+        "k",
+        &DataType::Int64,
+        0.1,
+        &metrics,
+        &mut dup_charge,
+    )
+    .unwrap();
+    assert!(inner_dup.is_none());
+    assert_eq!(dup_charge.bytes(), 0);
+
+    let mut semi_charge = crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "rf");
+    let semi_rf = HashJoinTable::try_build_reserved_exact_rf(
+        &dup_batches,
+        &col("k"),
+        JoinType::LeftSemi,
+        "k",
+        &DataType::Int64,
+        0.1,
+        &metrics,
+        &mut semi_charge,
+    )
+    .unwrap()
+    .expect("LeftSemi tolerates duplicate constant rows");
+    assert!(semi_rf.is_exact());
+    assert!(semi_charge.bytes() <= 64);
+
+    // Short outer dictionary pointing into a 1M-row constant inner vector must not materialize
+    // the inner vector on either pass, and must honor outer nulls and sparse selection.
+    let huge_inner = Arc::new(Vector::new_constant(ScalarValue::Int64(77), 1_000_000));
+    let mut outer_nulls = goose_vector::MutableBitmap::new_all_set(2);
+    outer_nulls.unset(1);
+    let nested_dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        indices: goose_vector::AlignedBuffer::from_slice(&[999_999, 0]),
+        values: huge_inner,
+        nulls: Some(outer_nulls.freeze()),
+    }));
+    let nested_batch = RowVector::new(Arc::clone(&schema), vec![nested_dict]).unwrap();
+    let mut nested_charge = crate::memory_pool::MemoryReservation::new(Some(pool), "rf");
+    let nested_rf = HashJoinTable::try_build_reserved_exact_rf(
+        &[nested_batch],
+        &col("k"),
+        JoinType::Inner,
+        "k",
+        &DataType::Int64,
+        0.1,
+        &metrics,
+        &mut nested_charge,
+    )
+    .unwrap()
+    .expect("short outer dict over huge constant inner must succeed without materializing inner");
+    assert!(nested_rf.is_exact());
+    assert!(matches!(
+        nested_rf.kind,
+        goose_vector::RuntimeFilterKind::Int64 {
+            min: 77,
+            max: 77,
+            exact_bitset: Some(ref set),
+            ..
+        } if set.cardinality() == 1
+    ));
+    assert!(nested_charge.bytes() <= 64);
+}
+
+#[test]
+fn empty_runtime_filters_preserve_logical_types() {
+    for dt in [
+        DataType::Date32,
+        DataType::TimestampMicros,
+        DataType::Decimal(15, 2),
+    ] {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), true)]));
+        let empty_ht = HashJoinTable::build(
+            vec![],
+            Arc::clone(&schema),
+            &[col("k")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let rf = empty_ht.build_runtime_filter_at(0, "k", &dt, 0.1).unwrap();
+        assert!(matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty));
+        assert_eq!(rf.logical_type(), Some(&dt));
+
+        let null_batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![Arc::new(Vector::new_null(dt.clone(), 4))],
+        )
+        .unwrap();
+        let null_ht = HashJoinTable::build(
+            vec![null_batch],
+            schema,
+            &[col("k")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let null_rf = null_ht.build_runtime_filter_at(0, "k", &dt, 0.1).unwrap();
+        assert!(matches!(
+            null_rf.kind,
+            goose_vector::RuntimeFilterKind::Empty
+        ));
+        assert_eq!(null_rf.logical_type(), Some(&dt));
+    }
+}
+
 mod multikey_rf_tests {
     use std::collections::HashMap;
     use std::sync::Arc;

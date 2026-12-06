@@ -33,7 +33,6 @@ use goose_ir::Schema;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
-use goose_vector::RuntimeFilter;
 use lookup::Lookup;
 use parking_lot::Mutex;
 
@@ -67,14 +66,6 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
         None => lookup::DEFAULT_MAX_DIRECT_BYTES,
-    }
-}
-
-pub(super) fn attach_rf_logical_type(rf: RuntimeFilter, ty: &DataType) -> RuntimeFilter {
-    match ty {
-        DataType::Date32 => rf.with_date32(),
-        DataType::TimestampMicros | DataType::Decimal(..) => rf.with_logical_type(ty.clone()),
-        _ => rf,
     }
 }
 
