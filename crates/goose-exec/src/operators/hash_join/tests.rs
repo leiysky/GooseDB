@@ -1107,6 +1107,124 @@ fn empty_runtime_filters_preserve_logical_types() {
     }
 }
 
+#[test]
+fn typed_exact_rf_respects_pool_memory_budget() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "k",
+        DataType::TimestampMicros,
+        false,
+    )]));
+    let rows = 200_000;
+    let bloom_bytes = goose_vector::BloomFilter::estimated_bytes(rows);
+    let tight_pool = crate::MemoryPool::new(8 * 1024 * 1024);
+    let generous_pool = crate::MemoryPool::new(32 * 1024 * 1024);
+    assert!(
+        bloom_bytes > super::rf_memory_budget_from_pool(Some(&tight_pool))
+            && bloom_bytes <= super::rf_memory_budget_from_pool(Some(&generous_pool)),
+        "expected bloom estimate ({bloom_bytes}) between tight and generous pool RF budgets"
+    );
+
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::new_constant(
+            ScalarValue::TimestampMicros(42),
+            rows,
+        ))],
+    )
+    .unwrap();
+    let metrics = OperatorMetrics::new_arc();
+    let mut tight_charge = crate::memory_pool::MemoryReservation::new(Some(tight_pool), "rf");
+    let tight = HashJoinTable::try_build_reserved_exact_rf(
+        std::slice::from_ref(&batch),
+        &col("k"),
+        JoinType::LeftSemi,
+        "k",
+        &DataType::TimestampMicros,
+        0.1,
+        &metrics,
+        &mut tight_charge,
+    )
+    .unwrap();
+    assert!(
+        tight.is_none(),
+        "typed exact RF must respect the bounded pool RF budget"
+    );
+
+    let mut generous_charge = crate::memory_pool::MemoryReservation::new(Some(generous_pool), "rf");
+    let generous = HashJoinTable::try_build_reserved_exact_rf(
+        &[batch],
+        &col("k"),
+        JoinType::LeftSemi,
+        "k",
+        &DataType::TimestampMicros,
+        0.1,
+        &metrics,
+        &mut generous_charge,
+    )
+    .unwrap();
+    assert!(generous.is_some());
+
+    // Bloom estimate passes the 8 MiB pool budget (262,144 B), while the actual
+    // exact bitset for 100,000 TimestampMicros keys spaced by 32 requires 400,000 B.
+    let spaced_rows = 100_000usize;
+    let pool_8m = crate::MemoryPool::new(8 * 1024 * 1024);
+    let budget_8m = super::rf_memory_budget_from_pool(Some(&pool_8m));
+    assert_eq!(budget_8m, 262_144);
+    assert!(
+        goose_vector::BloomFilter::estimated_bytes(spaced_rows) <= budget_8m,
+        "Bloom estimate should pass the 8 MiB pool RF budget"
+    );
+    let spaced_values: Vec<i64> = (0..spaced_rows).map(|i| (i as i64) * 32).collect();
+    let spaced_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::Flat(FlatVector::TimestampMicros {
+            values: goose_vector::AlignedBuffer::from(spaced_values),
+            nulls: None,
+        }))],
+    )
+    .unwrap();
+    let mut spaced_tight_charge = crate::memory_pool::MemoryReservation::new(Some(pool_8m), "rf");
+    let spaced_tight = HashJoinTable::try_build_reserved_exact_rf(
+        std::slice::from_ref(&spaced_batch),
+        &col("k"),
+        JoinType::LeftSemi,
+        "k",
+        &DataType::TimestampMicros,
+        0.1,
+        &metrics,
+        &mut spaced_tight_charge,
+    )
+    .unwrap();
+    assert!(
+        spaced_tight.is_none(),
+        "exact bitset requiring 400,000 B must fall back when pool RF budget is 262,144 B"
+    );
+    assert_eq!(
+        spaced_tight_charge.bytes(),
+        0,
+        "rejected typed exact RF must release its reservation"
+    );
+
+    let pool_16m = crate::MemoryPool::new(16 * 1024 * 1024);
+    let budget_16m = super::rf_memory_budget_from_pool(Some(&pool_16m));
+    let mut spaced_ok_charge = crate::memory_pool::MemoryReservation::new(Some(pool_16m), "rf");
+    let spaced_ok = HashJoinTable::try_build_reserved_exact_rf(
+        &[spaced_batch],
+        &col("k"),
+        JoinType::LeftSemi,
+        "k",
+        &DataType::TimestampMicros,
+        0.1,
+        &metrics,
+        &mut spaced_ok_charge,
+    )
+    .unwrap()
+    .expect("exact bitset requiring 400,000 B fits inside 16 MiB pool RF budget");
+    assert!(spaced_ok.is_exact());
+    assert!(spaced_ok.allocated_bytes() <= budget_16m);
+    assert_eq!(spaced_ok_charge.bytes(), spaced_ok.allocated_bytes());
+}
+
 mod multikey_rf_tests {
     use std::collections::HashMap;
     use std::sync::Arc;

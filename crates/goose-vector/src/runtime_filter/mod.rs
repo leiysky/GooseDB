@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 pub use bloom::BloomFilter;
 pub use exact_bitset::exact_bitset_allowed_with_budget;
-use exact_bitset::should_use_exact_bitset;
 pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::ExactBitset;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
@@ -394,17 +393,28 @@ impl RuntimeFilter {
     }
 
     pub fn from_i32_keys(column_name: impl Into<String>, keys: &[i32]) -> Self {
-        Self::from_integer_keys(column_name.into(), keys, true)
+        Self::from_integer_keys(
+            column_name.into(),
+            keys,
+            true,
+            ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8),
+        )
     }
 
     pub fn from_i64_keys(column_name: impl Into<String>, keys: &[i64]) -> Self {
-        Self::from_integer_keys(column_name.into(), keys, false)
+        Self::from_integer_keys(
+            column_name.into(),
+            keys,
+            false,
+            ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8),
+        )
     }
 
     fn from_integer_keys<T: Copy + Into<i64>>(
         column_name: String,
         keys: &[T],
         narrow: bool,
+        max_exact_bytes: usize,
     ) -> Self {
         let Some(first) = keys.first().copied().map(Into::into) else {
             return Self::empty(column_name);
@@ -420,19 +430,19 @@ impl RuntimeFilter {
         };
         let range = Self::from_int_domain(column_name, ty, min, max, None, sel)
             .expect("integer keys fit target width");
-        if should_use_exact_bitset(span, keys.len()) {
-            range
-                .with_integer_bitset(values(), (span as usize / 64 + 1) * 8)
-                .expect("min and max bound every input key")
-        } else {
-            range
-                .with_integer_bloom_budget(
-                    values(),
-                    keys.len(),
-                    BloomFilter::sparse_key_bytes(keys.len()),
-                )
-                .expect("integer range accepts integer Bloom")
+        let exact_cap = max_exact_bytes.min(((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8));
+        if exact_bitset_allowed_with_budget(span, keys.len(), exact_cap) {
+            if let Some(exact) = range.clone().with_integer_bitset(values(), exact_cap) {
+                return exact;
+            }
         }
+        range
+            .with_integer_bloom_budget(
+                values(),
+                keys.len(),
+                BloomFilter::sparse_key_bytes(keys.len()),
+            )
+            .expect("integer range accepts integer Bloom")
     }
 
     pub fn from_str_keys<'a>(
@@ -544,6 +554,22 @@ impl RuntimeFilter {
     /// Build one necessary membership predicate from compact, typed batches.
     /// Decimal coefficients use the probe's scale and must fit the integer filter.
     pub fn from_key_vectors(name: &str, target: &DataType, inputs: &[FlatVector]) -> Option<Self> {
+        Self::from_key_vectors_with_budget(
+            name,
+            target,
+            inputs,
+            ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8),
+        )
+    }
+
+    /// Build one necessary membership predicate while bounding any exact bitset to
+    /// `max_exact_bytes`.
+    pub fn from_key_vectors_with_budget(
+        name: &str,
+        target: &DataType,
+        inputs: &[FlatVector],
+        max_exact_bytes: usize,
+    ) -> Option<Self> {
         if matches!(
             target,
             DataType::Binary
@@ -645,9 +671,11 @@ impl RuntimeFilter {
             }
         }
         let mut filter = match target {
-            DataType::Int32 | DataType::Date32 => Self::from_i32_keys(name, &i32s),
+            DataType::Int32 | DataType::Date32 => {
+                Self::from_integer_keys(name.to_owned(), &i32s, true, max_exact_bytes)
+            }
             DataType::TimestampMicros | DataType::Int64 | DataType::Decimal(..) => {
-                Self::from_i64_keys(name, &i64s)
+                Self::from_integer_keys(name.to_owned(), &i64s, false, max_exact_bytes)
             }
             DataType::Utf8 => Self::from_str_keys(name, strings.into_iter()),
             _ => return None,
