@@ -213,6 +213,13 @@ impl AggSpillCoordinator {
         states: &[(DriverAggState, MemoryReservation)],
     ) -> bool {
         self.has_spilled()
+            || (self.exec.memory_pool.is_some()
+                && !self.exec.group_exprs.is_empty()
+                && states
+                    .iter()
+                    .filter(|(s, _)| s.has_groups())
+                    .nth(1)
+                    .is_some())
             || states
                 .iter()
                 .any(|(state, _)| matches!(state, DriverAggState::Radix(_)))
@@ -250,7 +257,7 @@ impl AggSpillCoordinator {
             }
             Ok(None)
         };
-        self.exec.finalize_radix(
+        self.exec.finish_groups(
             states,
             self.drivers,
             self.batch_size,

@@ -17,6 +17,9 @@ mod count_distinct;
 mod exec;
 mod extended;
 mod filtered;
+mod index_budget;
+#[cfg(test)]
+mod index_budget_bench;
 mod moments;
 mod numeric;
 mod ordered;
@@ -43,6 +46,7 @@ use exec::est_agg_entry_bytes;
 #[cfg(test)]
 use exec::should_use_radix_scatter;
 pub use exec::HashAggExec;
+pub(crate) use exec::Ingest;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_ir::AggFunc;

@@ -97,6 +97,7 @@ pub(crate) fn execute(
     config: &ExecutionConfig,
     shard: Option<(usize, usize)>,
     pool: Option<&Arc<MemoryPool>>,
+    spill_runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
     output: &mut SpillableBatchBuffer,
 ) -> exn::Result<(), ExecError> {
     let n = groups.len();
@@ -266,13 +267,33 @@ pub(crate) fn execute(
             agg.mode = HashAggMode::Partial;
             agg.output_schema = partial_schema.clone();
             drop(batches);
-            let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
-            let partials = agg.finalize_parallel(states, count, config.batch_size.max(1))?;
-            drop(charges);
-            batches = partials
-                .into_iter()
-                .map(charge_partial)
-                .collect::<Result<_, _>>()?;
+            let batch_size = config.batch_size.max(1);
+            let spill = spill_runtime
+                .filter(|_| agg.memory_limit().is_some() && agg.can_spill() && count > 1);
+            if let Some(runtime) = spill {
+                let coord = spill::AggSpillCoordinator::new(
+                    Arc::new(agg),
+                    runtime.clone(),
+                    batch_size,
+                    pool.map(Arc::as_ref),
+                    count,
+                );
+                let stream = coord.finalize(states, None, pool.cloned(), None, None)?;
+                batches = Vec::new();
+                while let Some(pair) =
+                    stream.next_charged_batch(pool.cloned(), "CascadingRollupPartial")?
+                {
+                    batches.push(pair);
+                }
+            } else {
+                let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+                let partials = agg.finalize_parallel(states, count, batch_size)?;
+                drop(charges);
+                batches = partials
+                    .into_iter()
+                    .map(charge_partial)
+                    .collect::<Result<_, _>>()?;
+            }
         }
         let widths = specs
             .iter()
@@ -753,6 +774,7 @@ mod tests {
                 &cfg,
                 None,
                 pool,
+                None,
                 &mut buffer,
             )?;
             buffer.finish()?.into_batches()

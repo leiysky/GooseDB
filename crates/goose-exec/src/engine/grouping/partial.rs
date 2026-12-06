@@ -200,11 +200,24 @@ impl<'a> DriverPartialAgg<'a> {
             self.flush(ctx)?;
         }
         let had_groups = self.state.has_groups();
-        self.exec
-            .ingest_streaming_partial(&mut self.state, batch, &mut self.reservation)?;
-        let (private, slabs) = self.state.memory_breakdown();
-        let state_bytes = slabs.values().copied().fold(private, usize::saturating_add);
-        let charge = self.reservation.resize_state(private, slabs);
+        let (charge, state_bytes) = match self.exec.ingest_streaming_partial(
+            &mut self.state,
+            batch,
+            &mut self.reservation,
+        )? {
+            crate::operators::hash_agg::Ingest::Denied(error) => {
+                if had_groups {
+                    self.flush(ctx)?;
+                    return self.ingest_slice(batch, ctx);
+                }
+                (Err(error), 0)
+            }
+            crate::operators::hash_agg::Ingest::Applied => {
+                let (private, slabs) = self.state.memory_breakdown();
+                let bytes = slabs.values().copied().fold(private, usize::saturating_add);
+                (self.reservation.resize_state(private, slabs), bytes)
+            }
+        };
         match charge {
             Ok(()) if state_bytes > self.soft_limit => self.flush(ctx),
             Ok(()) => Ok(()),

@@ -843,6 +843,7 @@ fn execute_cascading_rollup(
         ctx.config,
         ctx.worker_shard,
         ctx.memory_pool.as_ref(),
+        ctx.spill_runtime.as_ref(),
         &mut output,
     )?;
     let out = output.finish()?;

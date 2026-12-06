@@ -76,7 +76,11 @@ fn sealed_buffers_survive_colliding_merges_split_and_emit() {
     peer.find_or_insert_view(long, &input, 7);
     peer.keys.arena.seal();
     let original = peer.keys.arena.buffers[0].clone();
-    base.merge_from(peer);
+    base.merge_from(
+        &mut peer,
+        &mut crate::memory_pool::MemoryReservation::new(None, "test"),
+    )
+    .unwrap();
     assert_eq!(
         base.keys.arena.buffers[0].identity_key(),
         original.identity_key()
@@ -142,9 +146,18 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
             t
         };
         let mut t = make(&[1, 2, 3]);
-        t.merge_from(make(&[3, 4, 5]));
+        t.merge_from(
+            &mut make(&[3, 4, 5]),
+            &mut crate::memory_pool::MemoryReservation::new(None, "test"),
+        )
+        .unwrap();
         let mut parts = t.split_into_partitions(4);
-        parts[0].merge_from(make(&[5, 6]));
+        parts[0]
+            .merge_from(
+                &mut make(&[5, 6]),
+                &mut crate::memory_pool::MemoryReservation::new(None, "test"),
+            )
+            .unwrap();
         assert_eq!(parts[0].num_groups, 6);
         assert_eq!(parts[0].keys.packed.as_ref().unwrap().len(), 6);
         let keys = parts[0].keys.key_cols[0].emit_slice(0, 6, &Arc::new(vec![]));
@@ -1378,5 +1391,461 @@ fn probe_slot_growth_stays_charged_between_ingest_and_state_measurement() {
         drop(retained);
         drop(competitor);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn mandatory_slot_growth_reserves_replacement_before_updating_counts() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let mut fields = schema.fields.clone();
+    fields.push(Field::new("n", DataType::Int64, false));
+    let pool = crate::MemoryPool::new(1 << 20);
+    let agg = HashAggExec::new(
+        vec![col("s"), col("k")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(Schema::new(fields)),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let make = |keys: &[i64]| {
+        let names = vec![ScalarValue::Utf8("composite".into()); keys.len()];
+        let ints = keys
+            .iter()
+            .copied()
+            .map(ScalarValue::Int64)
+            .collect::<Vec<_>>();
+        scalar_batch(schema.clone(), &[&names, &ints])
+    };
+    let mut state = agg.new_driver_state();
+    let mut retained = MemoryReservation::new(Some(pool.clone()), "driver");
+    agg.ingest_driver_batch(
+        &mut state,
+        &make(&(0..20).collect::<Vec<_>>()),
+        Some(&mut retained),
+    )
+    .unwrap();
+    let (private, slabs) = state.memory_breakdown();
+    retained.resize_state(private, slabs).unwrap();
+    let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+    // 64 old slots are already charged. Growing to 128 requires another 512 bytes.
+    competitor.try_grow(pool.available_bytes() - 511).unwrap();
+    let batch = make(&std::iter::once(0).chain(20..45).collect::<Vec<_>>());
+    let denied = agg.ingest_driver_batch(&mut state, &batch, Some(&mut retained));
+    assert_eq!(
+        denied.unwrap_err().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    competitor.shrink(1);
+    agg.ingest_driver_batch(&mut state, &batch, Some(&mut retained))
+        .unwrap();
+    // The old array was freed. The new one remains live before the driver's measurement.
+    assert_eq!(pool.peak_bytes(), pool.limit_bytes());
+    assert!(competitor.try_grow(257).is_err());
+    drop(competitor);
+    let mut seen = std::collections::BTreeMap::new();
+    for b in agg.finalize_parallel(vec![state], 1, 128).unwrap() {
+        for row in 0..b.num_rows {
+            let key = b.column(1).get_scalar(row).as_integer().unwrap();
+            let count = b.column(2).get_scalar(row).as_integer().unwrap();
+            assert!(seen.insert(key, count).is_none());
+        }
+    }
+    assert_eq!(seen.len(), 45);
+    for key in 0..45 {
+        assert_eq!(seen[&key], if key == 0 { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn merging_existing_groups_needs_no_replacement_and_a_new_key_pays_the_peak() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let make = |keys: std::ops::Range<i64>| {
+        let mut state = agg.new_driver_state();
+        let keys = keys.map(ScalarValue::Int64).collect::<Vec<_>>();
+        agg.ingest_batch(&mut state, &scalar_batch(schema.clone(), &[&keys]))
+            .unwrap();
+        let DriverAggState::I64(AdaptiveState::Local { table, .. }) = state else {
+            unreachable!()
+        };
+        table
+    };
+    let mut table = make(0..44);
+    let pool = crate::MemoryPool::new(768);
+    let mut retained = MemoryReservation::new(Some(pool.clone()), "destination index");
+    retained.try_grow(256).unwrap();
+    let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+    competitor.try_grow(512).unwrap();
+    table.merge_from(&mut make(0..44), &mut retained).unwrap();
+    assert_eq!(
+        (table.num_groups, table.slots.len(), retained.bytes()),
+        (44, 64, 256)
+    );
+    competitor.shrink(511);
+    assert_eq!(
+        table
+            .merge_from(&mut make(43..45), &mut retained)
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(table.num_groups, 44);
+    competitor.shrink(1);
+    table.merge_from(&mut make(43..45), &mut retained).unwrap();
+    assert_eq!(
+        (table.num_groups, table.slots.len(), retained.bytes()),
+        (45, 128, 512)
+    );
+    assert!(competitor.try_grow(257).is_err());
+    let counts = table.accs.emit_columns(0, 45, HashAggMode::Single).unwrap();
+    for group in 0..45 {
+        let expected = match group {
+            43 => 3,
+            44 => 1,
+            _ => 2,
+        };
+        assert_eq!(counts[0].get_scalar(group), ScalarValue::Int64(expected));
+    }
+}
+
+#[test]
+fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
+    use crate::memory_pool::MemoryReservation;
+    let pool = crate::MemoryPool::new(1 << 20);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let mut agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        2,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    agg.num_partitions = 2;
+    let DriverAggState::I64(AdaptiveState::Local { table, .. }) = agg.new_driver_state() else {
+        unreachable!()
+    };
+    let mut state = DriverAggState::I64(AdaptiveState::Partitioned {
+        partitions: table.split_into_partitions(2),
+        hash_buf: vec![],
+        part_rows: vec![vec![], vec![]],
+        part_gids: vec![vec![], vec![]],
+    });
+    let keys: Vec<Vec<_>> = (0..2)
+        .map(|part| {
+            (0_i64..)
+                .filter(|&k| (goose_ir::hash::hash_u64(k as u64) >> 48) & 1 == part)
+                .take(23)
+                .collect()
+        })
+        .collect();
+    let batch = |keys: &[i64], counts: &[i64]| {
+        let values = |v: &[i64]| {
+            v.iter()
+                .copied()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>()
+        };
+        scalar_batch(
+            agg.partial_state_schema(),
+            &[&values(keys), &values(counts)],
+        )
+    };
+    let mut retained = MemoryReservation::new(Some(pool.clone()), "driver");
+    let initial: Vec<_> = keys
+        .iter()
+        .flat_map(|part| part[..22].iter().copied())
+        .collect();
+    agg.ingest_partial_batch(&mut state, &batch(&initial, &[1; 44]), Some(&mut retained))
+        .unwrap();
+    let (private, slabs) = state.memory_breakdown();
+    retained.resize_state(private, slabs).unwrap();
+
+    // Each partition's 23rd group requires 256 bytes while its old 128 bytes are live.
+    let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+    competitor.try_grow(pool.available_bytes() - 256).unwrap();
+    let input = batch(
+        &[keys[0][0], keys[0][22], -1, keys[1][0], keys[1][22]],
+        &[2, 3, 99, 2, 3],
+    )
+    .with_selection(goose_vector::SelectivityVector::from_bitmap(
+        Bitmap::from_bools(&[true, true, false, true, true]),
+    ));
+    assert_eq!(
+        agg.ingest_partial_batch(&mut state, &input, Some(&mut retained))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    let DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) = &state else {
+        unreachable!()
+    };
+    assert_eq!(
+        (partitions[0].slots.len(), partitions[1].slots.len()),
+        (64, 32)
+    );
+    competitor.shrink(128);
+    agg.ingest_partial_batch(&mut state, &input, Some(&mut retained))
+        .unwrap();
+    drop(competitor);
+    let mut expected: std::collections::BTreeMap<_, _> =
+        initial.into_iter().map(|k| (k, 1)).collect();
+    for part in keys {
+        expected.insert(part[0], 3);
+        expected.insert(part[22], 3);
+    }
+    for b in agg.finalize_parallel(vec![state], 1, 128).unwrap() {
+        for row in 0..b.num_rows {
+            let key = b.column(0).get_scalar(row).as_integer().unwrap() as i64;
+            assert_eq!(
+                b.column(1).get_scalar(row),
+                ScalarValue::Int64(expected.remove(&key).unwrap())
+            );
+        }
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn metered_dictionary_hits_keep_cached_group_ids_with_and_without_headroom() {
+    use crate::memory_pool::MemoryReservation;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let pool = crate::MemoryPool::new(1 << 20);
+    let agg = HashAggExec::new(
+        vec![col("s")],
+        &[],
+        &schema,
+        HashAggMode::Single,
+        schema.clone(),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let keys = |start, end| {
+        (start..end)
+            .map(|i| ScalarValue::Utf8(format!("dictionary entry {i}")))
+            .collect::<Vec<_>>()
+    };
+    let values = Arc::new(Vector::from_scalars(&DataType::Utf8, &keys(0, 10)).unwrap());
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(Vector::Dictionary(
+            goose_vector::DictionaryVector {
+                indices: (0..1024).map(|r| r % 10).collect::<Vec<_>>().into(),
+                values: values.clone(),
+                nulls: None,
+            },
+        ))],
+    )
+    .unwrap();
+    for extra in [0, 30] {
+        let mut state = agg.new_driver_state();
+        let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
+        if extra > 0 {
+            agg.ingest_driver_batch(
+                &mut state,
+                &scalar_batch(schema.clone(), &[&keys(10, 10 + extra)]),
+                Some(&mut driver),
+            )
+            .unwrap();
+        }
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        let (private, slabs) = state.memory_breakdown();
+        driver.resize_state(private, slabs).unwrap();
+        let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+        competitor.try_grow(pool.available_bytes()).unwrap();
+        let scratch = |state: &DriverAggState| {
+            let DriverAggState::Utf8(AdaptiveState::Local {
+                table, hash_buf, ..
+            }) = state
+            else {
+                unreachable!()
+            };
+            assert!(Arc::ptr_eq(
+                &table.keys.dictionary.upgrade().unwrap(),
+                &values
+            ));
+            assert_eq!(table.num_groups, 10 + extra);
+            hash_buf.clone()
+        };
+        let cached = scratch(&state);
+        // Ten possible keys either fit outright or need exact admission under
+        // pressure. Neither path may clear the native code-to-group mapping.
+        assert!(
+            index_budget::admit(&mut state, &batch.columns, &batch, Some(&mut driver))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(scratch(&state), cached);
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        assert_eq!(scratch(&state), cached);
+    }
+}
+
+#[test]
+fn non_radix_finalize_spills_denied_string_merges_before_emitting_groups() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    for partitions in [1, 4] {
+        let pool = crate::MemoryPool::new(16 << 20);
+        let agg = Arc::new(
+            HashAggExec::new(
+                vec![col("s")],
+                &[count_star()],
+                &schema,
+                HashAggMode::Single,
+                output.clone(),
+                partitions,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(Some(&pool)),
+        );
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let coord = spill::AggSpillCoordinator::new(agg.clone(), disk, 64, Some(&pool), 4);
+        let mut expected = std::collections::BTreeMap::new();
+        let mut states = Vec::new();
+        for d in 0..4 {
+            let keys = (d * 1024..d * 1024 + 2048)
+                .map(|i| {
+                    let key = format!("out-of-line key {i}");
+                    *expected.entry(key.clone()).or_insert(0i64) += 1;
+                    ScalarValue::Utf8(key)
+                })
+                .collect::<Vec<_>>();
+            let mut state = agg.new_driver_state();
+            let mut charge = MemoryReservation::new(Some(pool.clone()), "HashAggDriver");
+            agg.ingest_batch_impl(
+                &mut state,
+                &scalar_batch(schema.clone(), &[&keys]),
+                false,
+                false,
+                false,
+                Some(&mut charge),
+            )
+            .unwrap();
+            if partitions > 1 {
+                state.promote_if_needed(partitions, 0);
+            }
+            let (private, slabs) = state.memory_breakdown();
+            charge.resize_state(private, slabs).unwrap();
+            states.push((state, charge));
+        }
+        let mut competitor = MemoryReservation::new(Some(pool.clone()), "other query");
+        competitor.try_grow(pool.available_bytes()).unwrap();
+        assert!(coord.handles_finalization(&states));
+        let stream = coord
+            .finalize(states, None, Some(pool.clone()), None, None)
+            .unwrap();
+        assert!(coord.has_spilled());
+        stream
+            .visit_batches(Some(&pool), |batch| {
+                for i in 0..batch.num_rows {
+                    let ScalarValue::Utf8(s) = batch.column(0).get_scalar(i) else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        batch.column(1).get_scalar(i),
+                        ScalarValue::Int64(expected.remove(&s).unwrap())
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(expected.is_empty());
+        drop(stream);
+        drop(competitor);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
+    use crate::memory_pool::MemoryReservation;
+    let pool = crate::MemoryPool::new(1 << 20);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let keys = (-44..0).map(ScalarValue::Int32).collect::<Vec<_>>();
+    let batch = scalar_batch(schema, &[&keys]);
+    let mut state = agg.new_driver_state();
+    let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
+    agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+        .unwrap();
+    let (bytes, slabs) = state.memory_breakdown();
+    driver.resize_state(bytes, slabs).unwrap();
+    // The 512-byte replacement would consume all remaining space. Only
+    // existing groups are selected and their 22 row indices fit comfortably.
+    let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+    competitor.try_grow(pool.available_bytes() - 512).unwrap();
+    let selected = (0..44).map(|r| r % 2 == 0).collect::<Vec<_>>();
+    agg.ingest_driver_batch(
+        &mut state,
+        &batch.with_selection(goose_vector::SelectivityVector::from_bitmap(
+            Bitmap::from_bools(&selected),
+        )),
+        Some(&mut driver),
+    )
+    .unwrap();
+    let batches = agg.finalize_parallel(vec![state], 1, 128).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 44);
+    for b in batches {
+        for row in 0..b.num_rows {
+            let key = b.column(0).get_scalar(row).as_integer().unwrap();
+            assert_eq!(
+                b.column(1).get_scalar(row),
+                ScalarValue::Int64(if key % 2 == 0 { 2 } else { 1 })
+            );
+        }
     }
 }

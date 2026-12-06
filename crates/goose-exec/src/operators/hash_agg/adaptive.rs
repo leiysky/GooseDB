@@ -296,28 +296,41 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     pub(super) fn finalize_all(
-        mut states: Vec<Self>,
-        num_partitions: usize,
+        states: Vec<Self>,
+        exec: &HashAggExec,
+        spill: Option<&super::spill::AggSpillCoordinator>,
         num_drivers: usize,
-        output_schema: &Arc<Schema>,
-        mode: &HashAggMode,
         batch_size: usize,
         sink: Option<super::FinalGroupSink<'_>>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
+        let pool = exec.memory_pool.as_ref();
         if states.is_empty() {
             return Ok(vec![]);
         }
         if !states.iter().any(Self::is_partitioned) {
-            let merge = |mut a: Self, mut b: Self| {
-                if b.local_groups() > a.local_groups() {
+            let total_local_groups: usize = states.iter().map(Self::local_groups).sum();
+            let mut states: Vec<_> = states
+                .into_iter()
+                .map(|s| {
+                    (
+                        s,
+                        MemoryReservation::new(pool.cloned(), "HashAggMergeSlots"),
+                    )
+                })
+                .collect();
+            let merge = |mut a: (Self, MemoryReservation),
+                         mut b: (Self, MemoryReservation)|
+             -> exn::Result<_, ExecError> {
+                if b.0.local_groups() > a.0.local_groups() {
                     std::mem::swap(&mut a, &mut b);
                 }
-                if let (Self::Local { table, .. }, Self::Local { table: rhs, .. }) = (&mut a, b) {
-                    table.merge_from(rhs);
-                }
-                a
+                let (Self::Local { table, .. }, Self::Local { table: rhs, .. }) = (&mut a.0, b.0)
+                else {
+                    unreachable!()
+                };
+                merge_or_spill(table, rhs, &mut a.1, spill)?;
+                Ok(a)
             };
-            let total_local_groups: usize = states.iter().map(Self::local_groups).sum();
             let merge_workers =
                 MorselThreadPool::effective_workers(total_local_groups, 128, num_drivers);
             if merge_workers > 1 && states.len() >= 4 {
@@ -326,38 +339,43 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                     let pairs: Vec<_> =
                         std::iter::from_fn(|| Some(Mutex::new(Some((iter.next()?, iter.next())))))
                             .collect();
-                    states = MorselThreadPool::global().map(pairs.len(), merge_workers, |i| {
-                        let (a, b) = pairs[i].lock().take().unwrap();
-                        match b {
-                            Some(b) => merge(a, b),
-                            None => a,
-                        }
-                    });
+                    states = MorselThreadPool::global()
+                        .map(pairs.len(), merge_workers, |i| {
+                            let (a, b) = pairs[i].lock().take().unwrap();
+                            match b {
+                                Some(b) => merge(a, b),
+                                None => Ok(a),
+                            }
+                        })
+                        .into_iter()
+                        .collect::<exn::Result<_, _>>()?;
                 }
             }
-            let tables: Vec<_> = states
+            let base = take_largest(&mut states, |(state, _)| state.local_groups()).unwrap();
+            let (Self::Local { table, .. }, _charge) = states
                 .into_iter()
-                .map(|s| match s {
-                    Self::Local { table, .. } => table,
-                    Self::Partitioned { .. } => unreachable!(),
-                })
-                .collect();
-            return merge_tables_largest_first(tables, false).emit_final_batches(
-                output_schema,
-                mode,
-                batch_size,
-                sink,
-            );
+                .filter(|(s, _)| s.local_groups() > 0)
+                .try_fold(base, merge)?
+            else {
+                unreachable!()
+            };
+            // A spilled donor can overlap any survivor of the parallel reduction.
+            // Send the last survivor through the same partition replay before emitting.
+            if let Some(spill) = spill.filter(|s| s.has_spilled()) {
+                spill.spill_table(table)?;
+                return Ok(Vec::new());
+            }
+            return table.emit_final_batches(&exec.output_schema, &exec.mode, batch_size, sink);
         }
 
         let locked: Vec<_> = states.into_iter().map(|s| Mutex::new(Some(s))).collect();
         let promoted = MorselThreadPool::global().map(locked.len(), num_drivers, |i| {
             let mut st = locked[i].lock().take().unwrap();
-            st.force_promote(num_partitions);
+            st.force_promote(exec.num_partitions);
             st
         });
         let mut per_part: Vec<Vec<AggHashTable<K>>> =
-            (0..num_partitions).map(|_| Vec::new()).collect();
+            (0..exec.num_partitions).map(|_| Vec::new()).collect();
         for st in promoted {
             let Self::Partitioned { partitions, .. } = st else {
                 unreachable!()
@@ -369,9 +387,32 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             }
         }
         let tasks: Vec<_> = per_part.into_iter().filter(|v| !v.is_empty()).collect();
-        run_partition_merge_tasks(tasks, num_drivers, |tbls| {
-            let base = merge_tables_largest_first(tbls, true);
-            base.emit_final_batches(output_schema, mode, batch_size, sink)
+        run_partition_merge_tasks(tasks, num_drivers, |mut tbls| {
+            let mut base = take_largest(&mut tbls, |table| table.num_groups).unwrap();
+            let mut charge = MemoryReservation::new(pool.cloned(), "HashAggMergeSlots");
+            let mut iter = tbls.into_iter();
+            let mut spilled = false;
+            if let Some(first) = iter.next() {
+                let before = base.num_groups;
+                let first_groups = first.num_groups;
+                spilled = merge_or_spill(&mut base, first, &mut charge, spill)?;
+                let added = base.num_groups - before;
+                let remaining: usize = iter.as_slice().iter().map(|t| t.num_groups).sum();
+                if pool.is_none() {
+                    let estimate = estimate_remaining_groups(added, first_groups, remaining);
+                    if estimate > 0 {
+                        base.reserve_for_additional(estimate);
+                    }
+                }
+                for other in iter {
+                    spilled |= merge_or_spill(&mut base, other, &mut charge, spill)?;
+                }
+            }
+            if spilled {
+                spill.expect("spilled donor").spill_table(base)?;
+                return Ok(Vec::new());
+            }
+            base.emit_final_batches(&exec.output_schema, &exec.mode, batch_size, sink)
         })
     }
 }
@@ -389,36 +430,35 @@ pub(super) fn estimate_remaining_groups(
     est.saturating_add(est / 10).min(remaining_rows)
 }
 
-pub(super) fn merge_tables_largest_first<K: GroupKeyStore>(
-    mut tbls: Vec<AggHashTable<K>>,
-    reserve_after_first: bool,
-) -> AggHashTable<K> {
-    let largest = tbls
+/// Keep the same base and donor order across local, partitioned and radix merges.
+pub(super) fn take_largest<T>(inputs: &mut Vec<T>, group_count: impl Fn(&T) -> usize) -> Option<T> {
+    let (index, _) = inputs
         .iter()
         .enumerate()
-        .max_by_key(|(_, t)| t.num_groups)
-        .unwrap()
-        .0;
-    let mut base = tbls.swap_remove(largest);
-    let mut iter = tbls.into_iter();
-    if reserve_after_first {
-        if let Some(first) = iter.next() {
-            let before = base.num_groups;
-            let first_groups = first.num_groups;
-            base.merge_from(first);
-            let remaining: usize = iter.as_slice().iter().map(|t| t.num_groups).sum();
-            let est = estimate_remaining_groups(base.num_groups - before, first_groups, remaining);
-            if est > 0 {
-                base.reserve_for_additional(est);
-            }
+        .max_by_key(|(_, input)| group_count(input))?;
+    Some(inputs.swap_remove(index))
+}
+
+// Slot admission runs before merging any group. On denial, the donor still
+// contains the entire partial state, including string views into sealed slabs.
+fn merge_or_spill<K: GroupKeyStore>(
+    base: &mut AggHashTable<K>,
+    mut donor: AggHashTable<K>,
+    charge: &mut MemoryReservation,
+    spill: Option<&super::spill::AggSpillCoordinator>,
+) -> exn::Result<bool, ExecError> {
+    match base.merge_from(&mut donor, charge) {
+        Ok(()) => Ok(false),
+        Err(error) => {
+            let Some(spill) =
+                spill.filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+            else {
+                return Err(error);
+            };
+            spill.spill_table(donor)?;
+            Ok(true)
         }
     }
-    for other in iter {
-        if other.num_groups > 0 {
-            base.merge_from(other);
-        }
-    }
-    base
 }
 
 fn shrink_to_tables<K: GroupKeyStore>(

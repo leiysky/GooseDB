@@ -43,9 +43,39 @@ impl AggregateDriver {
             instance: Some(self.exec.metrics.profile_id()),
             rows: batch.active_rows(),
         });
+        self.ingest_slice(batch, true)
+    }
+
+    fn ingest_slice(
+        &mut self,
+        batch: &RowVector,
+        record_input: bool,
+    ) -> exn::Result<(), ExecError> {
+        use crate::operators::hash_agg::HashAggMode;
+        use crate::operators::hash_agg::Ingest;
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
-        self.exec
-            .ingest_driver_batch(state, batch, Some(&mut self.reservation))?;
+        if let Ingest::Denied(error) = self.exec.try_ingest_batch(
+            state,
+            batch,
+            self.exec.mode == HashAggMode::Final,
+            record_input,
+            true,
+            Some(&mut self.reservation),
+        )? {
+            if self.spill.is_none() {
+                return Err(error);
+            }
+            if state.has_groups() {
+                self.spill_groups(None)?;
+                return self.ingest_slice(batch, false);
+            }
+            if batch.num_rows <= 1 {
+                return Err(error);
+            }
+            let mid = batch.num_rows / 2;
+            self.ingest_slice(&batch.slice(0, mid), false)?;
+            return self.ingest_slice(&batch.slice(mid, batch.num_rows - mid), false);
+        }
         match state.charge_to(&mut self.reservation) {
             Err(err)
                 if err.code == ErrorCode::MemoryLimitExceeded

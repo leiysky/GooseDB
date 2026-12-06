@@ -492,7 +492,7 @@ pub(super) fn scalar_integer_bits(value: &ScalarValue) -> u64 {
     }
 }
 
-pub(super) enum KeyColReader<'a> {
+pub(crate) enum KeyColReader<'a> {
     Integer(&'a FlatVector),
     Boolean {
         values: &'a Bitmap,
@@ -921,6 +921,9 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     // reconstruct it from the stored value when merging or resizing the table.
     const CACHE_HASH: bool = true;
     const TAG_SLOTS: bool = false;
+    /// Verify a hash match while counting new groups before a slot replacement.
+    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool;
+    const SEPARATE_NULL: bool = false;
     fn hash_at(&self, hashes: &[u64], group: usize) -> u64 {
         hashes[group]
     }
@@ -1009,6 +1012,59 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         (ids, (hash >> 32) as u32 & !ids)
     }
 
+    fn indexed_groups(&self) -> usize {
+        self.num_groups - usize::from(self.keys.null_group().is_some())
+    }
+
+    pub(super) fn needs_slots(&self, additional: usize) -> bool {
+        (self.indexed_groups() + additional) * 10 >= self.slots.len() * 7
+    }
+
+    pub(super) fn slot_target(&self, additional: usize) -> usize {
+        ((self.indexed_groups() + additional) * 10 / 7 + 1).next_power_of_two()
+    }
+
+    pub(super) fn admit_groups(
+        &mut self,
+        additional: usize,
+        charge: &mut crate::memory_pool::MemoryReservation,
+    ) -> exn::Result<(), crate::error::ExecError> {
+        let target = self.slot_target(additional);
+        if target > self.slots.len() {
+            self.grow_slots(target, charge)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
+        let mask = self.slots.len() - 1;
+        let (ids, tag) = Self::slot_bits(mask, hash);
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == u32::MAX {
+                return false;
+            }
+            let gid = (entry & ids) as usize;
+            if entry & !ids == tag && (!K::CACHE_HASH || self.hashes[gid] == hash) && matches(gid) {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow_slots(
+        &mut self,
+        target: usize,
+        retained: &mut crate::memory_pool::MemoryReservation,
+    ) -> exn::Result<(), crate::error::ExecError> {
+        let old_bytes = size_of_val(self.slots.as_slice());
+        retained.try_grow(target * size_of::<u32>())?;
+        self.rehash_to(target);
+        retained.shrink(old_bytes);
+        Ok(())
+    }
+
     pub(super) fn rehash(&mut self) {
         self.rehash_to(self.slots.len() * 2);
     }
@@ -1043,7 +1099,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         loop {
             let entry = self.slots[idx];
             if entry == u32::MAX {
-                if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
+                if self.needs_slots(1) {
                     self.rehash();
                     let new_mask = self.slots.len() - 1;
                     idx = (hash as usize) & new_mask;
@@ -1084,35 +1140,14 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 &mut self.accs,
             );
         }
-        if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
-            self.rehash();
-        }
-        let mask = self.slots.len() - 1;
-        let (ids, tag) = Self::slot_bits(mask, hash);
-        let mut idx = (hash as usize) & mask;
-        loop {
-            let entry = self.slots[idx];
-            if entry == u32::MAX {
-                let gid = self.num_groups as u32;
-                self.num_groups += 1;
-                self.keys.push_from_stored(other, o_gid, ctx);
-                if K::CACHE_HASH {
-                    self.hashes.push(hash);
-                }
-                self.accs.push_group();
-                self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, hash).1;
-                return gid;
-            }
-            let gid = entry & ids;
-            let e_idx = gid as usize;
-            if entry & !ids == tag
-                && (!K::CACHE_HASH || self.hashes[e_idx] == hash)
-                && self.keys.eq_stored(e_idx, other, o_gid, ctx)
-            {
-                return gid;
-            }
-            idx = (idx + 1) & mask;
-        }
+        self.find_or_insert_by(
+            hash,
+            |gid, table| {
+                (!K::CACHE_HASH || table.hashes[gid] == hash)
+                    && table.keys.eq_stored(gid, other, o_gid, ctx)
+            },
+            |keys| keys.push_from_stored(other, o_gid, ctx),
+        )
     }
 
     pub(super) fn reserve_for_additional(&mut self, extra: usize) {
@@ -1123,6 +1158,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         if target > self.slots.len() {
             self.rehash_to(target);
         }
+        self.reserve_payload(extra);
+    }
+
+    fn reserve_payload(&mut self, extra: usize) {
         if K::CACHE_HASH {
             self.hashes.reserve(extra);
         }
@@ -1130,14 +1169,39 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.accs.reserve(extra);
     }
 
-    pub(super) fn merge_from(&mut self, mut other: Self) {
+    pub(super) fn merge_from(
+        &mut self,
+        other: &mut Self,
+        retained: &mut crate::memory_pool::MemoryReservation,
+    ) -> exn::Result<(), crate::error::ExecError> {
         let before = self.num_groups;
         let extra = other.num_groups.min(self.num_groups.max(64) / 2);
-        self.reserve_for_additional(extra);
-
         let ctx = self
             .keys
             .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
+        if retained.pool().is_some() {
+            if self.needs_slots(other.num_groups) {
+                // A donor has one row per group. Count misses before applying any partial states.
+                let misses = (0..other.num_groups)
+                    .filter(|&gid| {
+                        if other.keys.null_group() == Some(gid as u32) {
+                            return false;
+                        }
+                        let hash = other.keys.hash_at(&other.hashes, gid);
+                        !self.contains_key(hash, |group| {
+                            self.keys.eq_stored(group, &other.keys, gid, &ctx)
+                        })
+                    })
+                    .count();
+                if let Err(error) = self.admit_groups(misses, retained) {
+                    self.keys.finish_merge(before, before, &other.keys, ctx);
+                    return Err(error);
+                }
+            }
+            self.reserve_payload(extra);
+        } else {
+            self.reserve_for_additional(extra);
+        }
         for o_gid in 0..other.num_groups {
             let t_gid = self.find_or_insert_stored(
                 &other.keys,
@@ -1150,6 +1214,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         }
         self.keys
             .finish_merge(before, self.num_groups, &other.keys, ctx);
+        Ok(())
     }
 
     pub(super) fn split_into_partitions(mut self, num_partitions: usize) -> Vec<Self> {
@@ -1295,6 +1360,17 @@ impl I64KeyStore {
 }
 
 impl GroupKeyStore for I64KeyStore {
+    const SEPARATE_NULL: bool = true;
+    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
+        let bits = columns[0].word(row).expect("non-null integral key");
+        let key = match self.key_type {
+            DataType::Int8 => i64::from(bits as i8),
+            DataType::Int16 => i64::from(bits as i16),
+            DataType::Int32 | DataType::Date32 => i64::from(bits as i32),
+            _ => bits as i64,
+        };
+        self.keys[group] == key
+    }
     type Config = DataType;
     type EmitBacking = ();
     type MergeCtx = ();
@@ -1563,6 +1639,18 @@ pub(crate) struct Utf8KeyStore {
 }
 
 impl GroupKeyStore for Utf8KeyStore {
+    const SEPARATE_NULL: bool = true;
+    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
+        match &columns[0] {
+            KeyColReader::Utf8 { views, buffers, .. } => {
+                eq_stored_str_view(self.views[group], &self.arena, views[row], buffers)
+            }
+            KeyColReader::Const(ScalarValue::Utf8(s)) => {
+                stored_view_bytes(&self.views[group], &self.arena) == s.as_bytes()
+            }
+            _ => unreachable!("Utf8 table requires a non-null Utf8 key"),
+        }
+    }
     const TAG_SLOTS: bool = true;
 
     type Config = ();
@@ -1902,6 +1990,11 @@ pub(crate) struct RowMergeCtx {
 }
 
 impl GroupKeyStore for RowKeyStore {
+    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
+        self.compare_order
+            .iter()
+            .all(|&i| self.key_cols[i].eq_reader(group, &columns[i], row))
+    }
     type Config = Vec<DataType>;
     type EmitBacking = Vec<Arc<Vec<StringBuffer>>>;
     type MergeCtx = RowMergeCtx;
@@ -2133,11 +2226,7 @@ impl GenericAggTable {
         let Some(retained) = retained else {
             return;
         };
-        let old_bytes = size_of_val(self.slots.as_slice());
-        if retained.try_grow(old_bytes.saturating_mul(2)).is_ok() {
-            self.rehash();
-            retained.shrink(old_bytes);
-        }
+        let _ = self.grow_slots(self.slots.len() * 2, retained);
     }
 
     #[inline(always)]
@@ -2155,14 +2244,15 @@ impl GenericAggTable {
         row: usize,
         hash: u64,
     ) -> u32 {
-        if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
+        let mut slot = self.probe_slot(readers, row, hash);
+        if self.slots[slot] != u32::MAX {
+            return self.slots[slot];
+        }
+        if self.needs_slots(1) {
             self.rehash();
+            slot = self.probe_slot(readers, row, hash);
         }
-        let slot = self.probe_slot(readers, row, hash);
-        if self.slots[slot] == u32::MAX {
-            return self.insert_row_at(slot, readers, row, hash);
-        }
-        self.slots[slot]
+        self.insert_row_at(slot, readers, row, hash)
     }
 
     #[inline]

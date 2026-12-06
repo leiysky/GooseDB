@@ -894,11 +894,30 @@ where
         .zip(per_part_stages)
         .filter(|(ls, ss)| !ls.is_empty() || !ss.is_empty())
         .collect();
-    run_partition_merge_tasks(tasks, params.num_drivers, |(locals, stages)| {
+    run_partition_merge_tasks(tasks, params.num_drivers, |(mut locals, stages)| {
         let total_staged: usize = stages.iter().map(|s| s.part.num_rows).sum();
-        let mut tbl = init_partition_table(locals, cfg, params.specs);
-        prepare_part(&mut tbl, &stages);
         let mut charge = MemoryReservation::new(params.pool.cloned(), "HashAggRadixPartition");
+        let mut tbl = super::adaptive::take_largest(&mut locals, |table| table.num_groups)
+            .unwrap_or_else(|| AggHashTable::with_config(cfg, Arc::clone(params.specs), 16));
+        let mut locals = locals.into_iter();
+        while let Some(mut other) = locals.next() {
+            if let Err(error) = tbl.merge_from(&mut other, &mut charge) {
+                let Some(spill) = params
+                    .spill
+                    .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
+                else {
+                    return Err(error);
+                };
+                // The donor has not been consumed. Spill both sides and every remaining piece.
+                spill.spill_radix_inputs(
+                    [tbl, other].into_iter().chain(locals),
+                    [stages],
+                    final_stage,
+                )?;
+                return Ok(Vec::new());
+            }
+        }
+        prepare_part(&mut tbl, &stages);
         let mut gids = Vec::new();
         let mut pieces = stages.into_iter();
         let entry_bytes = super::exec::est_agg_entry_bytes(params.key_types, params.specs);
@@ -972,22 +991,30 @@ where
 }
 
 impl super::spill::AggSpillCoordinator {
+    pub(super) fn spill_table<K: GroupKeyStore>(
+        &self,
+        table: AggHashTable<K>,
+    ) -> exn::Result<(), ExecError> {
+        let mut hashes = Vec::new();
+        table.emit_batches_with(
+            &self.partial_schema,
+            &HashAggMode::Partial,
+            self.batch_size,
+            &mut |batch| self.write_radix_partial(batch, &mut hashes, None),
+        )
+    }
+
     fn spill_radix_inputs<K: GroupKeyStore>(
         &self,
         tables: impl IntoIterator<Item = AggHashTable<K>>,
         pieces: impl IntoIterator<Item = impl IntoIterator<Item = PartitionPiece>>,
         final_stage: bool,
     ) -> exn::Result<(), ExecError> {
+        for table in tables {
+            self.spill_table(table)?;
+        }
         let mut hashes = Vec::new();
         let mut emit = |batch| self.write_radix_partial(batch, &mut hashes, None);
-        for table in tables {
-            table.emit_batches_with(
-                &self.partial_schema,
-                &HashAggMode::Partial,
-                self.batch_size,
-                &mut emit,
-            )?;
-        }
         for piece in pieces.into_iter().flatten() {
             piece.for_each_partial(
                 &self.exec.agg_specs,
@@ -1205,18 +1232,6 @@ fn split_locals_parallel<K: GroupKeyStore>(
         }
     }
     Ok(per_part)
-}
-
-fn init_partition_table<K: GroupKeyStore>(
-    locals: Vec<AggHashTable<K>>,
-    cfg: &K::Config,
-    specs: &Arc<Vec<AggSpec>>,
-) -> AggHashTable<K> {
-    if locals.is_empty() {
-        AggHashTable::with_config(cfg, Arc::clone(specs), 16)
-    } else {
-        super::adaptive::merge_tables_largest_first(locals, false)
-    }
 }
 
 fn update_accs_from_stage(
