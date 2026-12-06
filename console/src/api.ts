@@ -3,6 +3,7 @@ import type {
   CatalogView,
   ClusterResponse,
   HealthResponse,
+  JobColumnStatsResponse,
   JobRecord,
   JobsListResponse,
   QueryRecord,
@@ -164,6 +165,12 @@ export const api = {
     signal?: AbortSignal,
   ): Promise<ResultChunkResponse> {
     return requestJson(`/api/v1/jobs/${jobId}/results?offset=${offset}&limit=${limit}`, {
+      headers: { Accept: "application/json" },
+      signal,
+    });
+  },
+  jobColumnStats(jobId: number, signal?: AbortSignal): Promise<JobColumnStatsResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}/column-stats`, {
       headers: { Accept: "application/json" },
       signal,
     });

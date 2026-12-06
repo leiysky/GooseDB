@@ -376,7 +376,24 @@ pub(super) async fn route(
                 }
             }
             ("GET", Some("results")) => results(req, control, j).await,
+            ("GET", Some("column-stats")) => column_stats(control, j).await,
             _ => error(404, "Unknown job route"),
         }
+    }
+}
+
+async fn column_stats(control: &ControlPlane, record: JobRecord) -> HttpOut {
+    if record.result_uri.as_deref() == Some("stream://consumed") {
+        return error(410, "Result stream already consumed");
+    }
+    if record.state != JobState::Succeeded {
+        return error(409, "Column stats are available after the job succeeds");
+    }
+    let ctrl = control.clone();
+    match crate::spawn_blocking(move || ctrl.jobs.column_stats(&record)).await {
+        Ok(Ok(stats)) => HttpOut::json(200, &stats),
+        Ok(Err(crate::jobs::PageError::Expired)) => error(410, "Result expired"),
+        Ok(Err(crate::jobs::PageError::Io(e))) => error(500, e),
+        Err(e) => error(500, format!("Column stats task failed: {e}")),
     }
 }

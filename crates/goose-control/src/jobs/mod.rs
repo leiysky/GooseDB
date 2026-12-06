@@ -947,6 +947,12 @@ impl JobManager {
     ) -> Result<Vec<Vec<Value>>, results::PageError> {
         self.results.page(r, cursor, limit)
     }
+    pub fn column_stats(
+        &self,
+        r: &JobRecord,
+    ) -> Result<results::JobColumnStats, results::PageError> {
+        self.results.column_stats(r)
+    }
     pub fn submit(
         self: &Arc<Self>,
         control: ControlPlane,

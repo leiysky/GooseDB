@@ -28,6 +28,7 @@ import {
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
 import { ResultGrid } from "../components/ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
+import { WorkspaceEditor } from "../components/WorkspaceEditor";
 import { makeEditorIssue, type EditorIssue } from "../lib/editorIssue";
 import {
   fmtBytes,
@@ -1172,6 +1173,9 @@ export function SqlStudioPage({
       : null;
 
   const hasVisibleResult = Boolean(displayJob && !displayJob.explain_text && !running && dockTab === "results");
+  const inlineIssueVisible = Boolean(
+    currentTabState.issue && currentTabState.issue.document === sql && currentTabState.issue.from !== null,
+  );
   const sqlLineCount = Math.max(1, sql.split("\n").length);
   const issueLines = currentTabState.issue?.document === sql ? 2 : 0;
   const extraChromePx = (workspaceOpen ? (wsPlanOpen ? 260 : 164) : 0) + (detectedParams.length > 0 ? 38 : 0);
@@ -2144,13 +2148,15 @@ export function SqlStudioPage({
                   </button>
                 </div>
               </div>
-              <textarea
-                id="workspace-input"
-                className="nb-input mono !h-[84px] py-1.5 text-[12px]"
-                placeholder='mount lake iceberg "s3://bucket/warehouse"'
-                value={workspace}
-                onChange={(e) => onWorkspaceChange(e.target.value)}
-              />
+              {workspaceOpen && (
+                <WorkspaceEditor
+                  id="workspace-input"
+                  value={workspace}
+                  onChange={onWorkspaceChange}
+                  onCheck={() => void handleInspectWorkspace(false)}
+                  placeholderText='mount lake iceberg "s3://bucket/warehouse"'
+                />
+              )}
               {wsPlanOpen && wsPlan && (
                 <div id="workspace-plan-view" className="workspace-plan-box">
                   <div className="workspace-plan-head">
@@ -2404,21 +2410,33 @@ export function SqlStudioPage({
                           {currentTabState.failedStatement.total > 1
                             ? `Statement ${currentTabState.failedStatement.index} of ${currentTabState.failedStatement.total} failed`
                             : "Statement failed"}
-                          :
+                          {inlineIssueVisible ? "" : ":"}
                         </span>
-                        <span className="statement-fail-msg">{currentTabState.failedStatement.message}</span>
+                        {!inlineIssueVisible && (
+                          <span className="statement-fail-msg">{currentTabState.failedStatement.message}</span>
+                        )}
                         {currentTabState.lastSucceeded && currentTabState.lastSucceeded.statementTotal > 1 && (
-                          <span className="statement-fail-note">
-                            Showing Statement {currentTabState.lastSucceeded.statementIndex} result below
-                          </span>
+                          <>
+                            <span className="statement-fail-sep" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="statement-fail-note">
+                              Showing Statement {currentTabState.lastSucceeded.statementIndex} result below
+                            </span>
+                          </>
                         )}
                         {currentTabState.failedStatement.line != null && (
-                          <button
-                            className="statement-fail-jump"
-                            onClick={() => editorRef.current?.jumpToLine(currentTabState.failedStatement!.line!)}
-                          >
-                            Jump to line {currentTabState.failedStatement.line}
-                          </button>
+                          <>
+                            <span className="statement-fail-sep" aria-hidden="true">
+                              ·
+                            </span>
+                            <button
+                              className="statement-fail-jump"
+                              onClick={() => editorRef.current?.jumpToLine(currentTabState.failedStatement!.line!)}
+                            >
+                              Jump to line {currentTabState.failedStatement.line}
+                            </button>
+                          </>
                         )}
                       </div>
                     )}
@@ -2467,7 +2485,11 @@ export function SqlStudioPage({
                             ? `Statement ${currentTabState.failedStatement.index} of ${currentTabState.failedStatement.total} failed`
                             : "Statement failed"}
                         </div>
-                        <div className="statement-fail-card-msg">{currentTabState.failedStatement.message}</div>
+                        <div className="statement-fail-card-msg">
+                          {inlineIssueVisible
+                            ? "Error details are highlighted inline in the SQL editor above."
+                            : currentTabState.failedStatement.message}
+                        </div>
                         <div className="flex items-center gap-2 pt-1">
                           {currentTabState.failedStatement.line != null && (
                             <button

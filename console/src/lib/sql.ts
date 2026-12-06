@@ -377,8 +377,6 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
     let numMin = Infinity;
     let numMax = -Infinity;
     let numSum = 0;
-    let strMin: string | undefined;
-    let strMax: string | undefined;
 
     for (let r = 0; r < total; r += 1) {
       const v = rows[r]?.[cIdx];
@@ -400,8 +398,6 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
         numSum += v;
       } else {
         allNumeric = false;
-        if (strMin === undefined || key < strMin) strMin = key;
-        if (strMax === undefined || key > strMax) strMax = key;
       }
     }
 
@@ -445,8 +441,6 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
       nullCount,
       nullPct,
       distinct: distinctSet.size,
-      min: strMin?.slice(0, 24),
-      max: strMax?.slice(0, 24),
       topValues,
     };
   });

@@ -358,6 +358,38 @@ export interface ResultChunkResponse {
   rows: unknown[][];
 }
 
+export interface ColumnHistogramBinDto {
+  from: number;
+  to: number;
+  count: number;
+}
+
+export interface ColumnTopValueDto {
+  label: string;
+  count: number;
+  pct: number;
+}
+
+export interface ColumnStatsDto {
+  name: string;
+  data_type: string;
+  non_null: number;
+  null_count: number;
+  null_pct: number;
+  distinct: number;
+  distinct_capped: boolean;
+  min?: string;
+  max?: string;
+  avg?: number;
+  histogram?: ColumnHistogramBinDto[];
+  top_values?: ColumnTopValueDto[];
+}
+
+export interface JobColumnStatsResponse {
+  total_rows: number;
+  columns: ColumnStatsDto[];
+}
+
 export interface CacheStatsResponse {
   coordinator: CacheStats | null;
   workers: Record<string, CacheStats>;

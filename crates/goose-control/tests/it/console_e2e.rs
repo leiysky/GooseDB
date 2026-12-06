@@ -563,3 +563,65 @@ async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
 
     http_server.stop().await;
 }
+
+#[tokio::test]
+async fn job_column_stats_computes_exact_full_result_aggregates() {
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let base = http_server.url();
+
+    let submit = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({
+            "sql": "SELECT CAST(i AS INT) AS id, CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END AS parity FROM range(0, 2000) AS t(i)",
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        submit.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&submit.body)
+    );
+    let job: Value = serde_json::from_slice(&submit.body).unwrap();
+    let job_id = job["job_id"].as_u64().unwrap();
+
+    let stats_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/column-stats"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stats_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&stats_resp.body)
+    );
+    let stats: Value = serde_json::from_slice(&stats_resp.body).unwrap();
+    assert_eq!(stats["total_rows"], 2000);
+    let cols = stats["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 2);
+    // Exact full-result numeric aggregates (not just first page)
+    assert_eq!(cols[0]["name"], "id");
+    assert_eq!(cols[0]["distinct"], 2000);
+    assert_eq!(cols[0]["min"], "0");
+    assert_eq!(cols[0]["max"], "1999");
+    assert!((cols[0]["avg"].as_f64().unwrap() - 999.5).abs() < 1e-6);
+    let hist = cols[0]["histogram"].as_array().unwrap();
+    assert_eq!(hist.len(), 12);
+    let hist_sum: u64 = hist.iter().map(|b| b["count"].as_u64().unwrap()).sum();
+    assert_eq!(hist_sum, 2000);
+    // String column has top_values and omits meaningless min/max
+    assert_eq!(cols[1]["name"], "parity");
+    assert_eq!(cols[1]["distinct"], 2);
+    assert!(cols[1].get("min").is_none());
+    assert!(cols[1].get("max").is_none());
+    assert_eq!(cols[1]["top_values"].as_array().unwrap().len(), 2);
+
+    http_server.stop().await;
+}

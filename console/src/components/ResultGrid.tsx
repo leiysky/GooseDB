@@ -346,11 +346,12 @@ export function ResultGrid({
             </tbody>
           </table>
         </div>
-        {showColumns && page && (
+        {showColumns && (
           <ColumnStatsPanel
+            jobId={job.job_id}
             schema={job.schema}
             rows={sample.map((r) => r.row)}
-            offset={page.offset}
+            offset={page?.offset ?? 0}
             totalRows={total}
             onClose={() => setShowColumns(false)}
           />

@@ -1,8 +1,13 @@
 import { X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "../api";
 import { fmtNum } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
-import type { FieldDto } from "../types";
+import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse } from "../types";
+
+interface NormalizedColStat extends ColumnQuickStats {
+  distinctCapped?: boolean;
+}
 
 function typeGlyph(rawType: string): string {
   const label = rawType.toLowerCase();
@@ -18,7 +23,30 @@ function fmtEdge(n: number): string {
   return Number.isInteger(n) ? fmtNum(n) : n.toFixed(1);
 }
 
-function DistributionChart({ stat }: { stat: ColumnQuickStats }) {
+function fmtBound(raw: string): string {
+  if (/^-?\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n)) return fmtNum(n);
+  }
+  return raw;
+}
+
+function dtoToStat(dto: ColumnStatsDto): NormalizedColStat {
+  return {
+    nonNull: dto.non_null,
+    nullCount: dto.null_count,
+    nullPct: dto.null_pct,
+    distinct: dto.distinct,
+    distinctCapped: dto.distinct_capped,
+    min: dto.min !== undefined ? fmtBound(dto.min) : undefined,
+    max: dto.max !== undefined ? fmtBound(dto.max) : undefined,
+    avg: dto.avg,
+    histogram: dto.histogram,
+    topValues: dto.top_values,
+  };
+}
+
+function DistributionChart({ stat }: { stat: NormalizedColStat }) {
   if (stat.histogram && stat.histogram.length > 0) {
     const maxCount = Math.max(1, ...stat.histogram.map((b) => b.count));
     const width = 100;
@@ -75,12 +103,14 @@ function DistributionChart({ stat }: { stat: ColumnQuickStats }) {
 }
 
 export function ColumnStatsPanel({
+  jobId,
   schema,
   rows,
   offset,
   totalRows,
   onClose,
 }: {
+  jobId: number;
   schema: FieldDto[];
   rows: unknown[][];
   offset: number;
@@ -88,20 +118,66 @@ export function ColumnStatsPanel({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const stats = useMemo(() => computeColumnStats(rows, schema), [rows, schema]);
+  const [serverStats, setServerStats] = useState<JobColumnStatsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [fallbackError, setFallbackError] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setServerStats(null);
+    setLoading(true);
+    setFallbackError(false);
+    api
+      .jobColumnStats(jobId, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setServerStats(res);
+          setLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setFallbackError(true);
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [jobId]);
+
+  const fallbackStats = useMemo(
+    () => (serverStats ? [] : computeColumnStats(rows, schema)),
+    [serverStats, rows, schema],
+  );
+
+  const stats: NormalizedColStat[] = useMemo(() => {
+    if (serverStats) {
+      return serverStats.columns.map(dtoToStat);
+    }
+    return fallbackStats;
+  }, [serverStats, fallbackStats]);
+
   const needle = query.trim().toLowerCase();
   const items = useMemo(
     () =>
       schema
         .map((col, idx) => ({ col, stat: stats[idx] }))
-        .filter(({ col }) => !needle || col.name.toLowerCase().includes(needle) || col.data_type.toLowerCase().includes(needle)),
+        .filter(({ col, stat }) => {
+          if (!stat) return false;
+          return !needle || col.name.toLowerCase().includes(needle) || col.data_type.toLowerCase().includes(needle);
+        }),
     [schema, stats, needle],
   );
 
-  const exact = rows.length >= totalRows;
-  const scopeLabel = exact
-    ? `${fmtNum(schema.length)} columns · all ${fmtNum(totalRows)} rows`
-    : `${fmtNum(schema.length)} columns · rows ${fmtNum(offset + 1)}–${fmtNum(offset + rows.length)} of ${fmtNum(totalRows)}`;
+  const localCoversAll = rows.length >= totalRows;
+  const scopeLabel = serverStats
+    ? `${fmtNum(schema.length)} columns · all ${fmtNum(serverStats.total_rows)} rows`
+    : loading && !localCoversAll
+      ? `${fmtNum(schema.length)} columns · computing all ${fmtNum(totalRows)} rows…`
+      : localCoversAll
+        ? `${fmtNum(schema.length)} columns · all ${fmtNum(totalRows)} rows`
+        : fallbackError
+          ? `${fmtNum(schema.length)} columns · rows ${fmtNum(offset + 1)}–${fmtNum(offset + rows.length)} of ${fmtNum(totalRows)}`
+          : `${fmtNum(schema.length)} columns · all ${fmtNum(totalRows)} rows`;
 
   return (
     <aside className="col-panel" aria-label="Column details">
@@ -126,30 +202,39 @@ export function ColumnStatsPanel({
         </div>
       )}
       <div className="col-panel-list">
-        {items.map(({ col, stat }) => (
-          <div key={col.name} className="col-stat-card">
-            <div className="col-stat-head">
-              <span className="col-type-icon" aria-hidden="true">
-                {typeGlyph(col.data_type)}
-              </span>
-              <span className="col-stat-name" title={col.name}>
-                {col.name}
-              </span>
-              <span className="col-stat-type">{col.data_type.toLowerCase()}</span>
-            </div>
-            <DistributionChart stat={stat} />
-            <div className="col-stat-meta">
-              <span>{fmtNum(stat.distinct)} unique</span>
-              <span>{stat.nullPct.toFixed(0)}% null</span>
-              {stat.min !== undefined && (
-                <span className="col-stat-range" title={`${stat.min} … ${stat.max}`}>
-                  {stat.min} … {stat.max}
-                  {stat.avg !== undefined ? ` · avg ${stat.avg.toFixed(1)}` : ""}
+        {loading && !serverStats && !localCoversAll ? (
+          <div className="col-empty-dist py-3 text-center">Computing full-result column stats…</div>
+        ) : (
+          items.map(({ col, stat }) => (
+            <div key={col.name} className="col-stat-card">
+              <div className="col-stat-head">
+                <span className="col-type-icon" aria-hidden="true">
+                  {typeGlyph(col.data_type)}
                 </span>
-              )}
+                <span className="col-stat-name" title={col.name}>
+                  {col.name}
+                </span>
+                <span className="col-stat-type">{col.data_type.toLowerCase()}</span>
+              </div>
+              <DistributionChart stat={stat} />
+              <div className="col-stat-meta">
+                <span>
+                  {fmtNum(stat.distinct)}
+                  {stat.distinctCapped ? "+" : ""} unique
+                </span>
+                <span>{stat.nullPct.toFixed(0)}% null</span>
+                {stat.min !== undefined && stat.max !== undefined && (
+                  <span className="col-stat-range" title={`${stat.min} … ${stat.max}`}>
+                    {stat.min} … {stat.max}
+                    {stat.avg !== undefined
+                      ? ` · avg ${stat.avg.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`
+                      : ""}
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          ))
+        )}
       </div>
     </aside>
   );

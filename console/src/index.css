@@ -1048,7 +1048,7 @@ html[data-palette="dark"] {
 #page-sql .cm-editor { font-size: 14px; }
 #page-sql .cm-content { padding: 16px 0; }
 #page-sql .cm-gutters { border: 0; background: var(--surface); color: var(--ink-muted); }
-#page-sql .mono:not(pre):not(code) { font-family: var(--font-sans); }
+#page-sql .mono:not(pre):not(code):not(textarea) { font-family: var(--font-sans); }
 .workbench-menu { position: relative; }
 .workbench-menu summary {
   cursor: pointer;
@@ -1209,6 +1209,7 @@ html[data-palette="dark"] {
 }
 .statement-fail-title { font-weight: 650; }
 .statement-fail-msg { flex: 1; min-width: 180px; }
+.statement-fail-sep { opacity: 0.45; }
 .statement-fail-note { color: var(--ink-2); font-size: 11.5px; }
 .statement-fail-jump {
   font-size: 11.5px;
@@ -1289,6 +1290,28 @@ html[data-palette="dark"] {
   border-top: 1px solid var(--border-soft);
 }
 .notebook-footer { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; }
+.workspace-editor {
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface);
+  transition: border-color 90ms;
+}
+.workspace-editor:focus-within {
+  border-color: var(--accent);
+}
+#page-sql .workspace-editor .cm-editor {
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+}
+#page-sql .workspace-editor .cm-content {
+  padding: 6px 4px;
+  font-family: var(--font-mono);
+}
+#page-sql .workspace-editor .cm-gutters {
+  background: var(--surface-subtle);
+  border-right: 1px solid var(--border-faint);
+}
 .workspace-plan-box {
   border: 1px solid var(--border-soft);
   border-radius: 6px;
