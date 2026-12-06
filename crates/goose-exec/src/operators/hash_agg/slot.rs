@@ -329,7 +329,7 @@ impl AggSpec {
     }
 
     /// Number of flat state columns produced in `HashAggMode::Partial` for this spec.
-    pub(super) fn partial_col_count(&self) -> usize {
+    pub(crate) fn partial_col_count(&self) -> usize {
         if !self.order_by.is_empty() {
             return 1;
         }
@@ -341,6 +341,42 @@ impl AggSpec {
             AggFunc::StddevSamp => 3,
             _ => self.func.partial_width(),
         }
+    }
+
+    /// Masks each partial-state column of a conditional `SUM` or `COUNT` before `Final` merging.
+    pub fn mask_partial_exprs(
+        &self,
+        pred: &Expr,
+        state_fields: &[Field],
+        null_else: bool,
+        population: Option<&Field>,
+    ) -> exn::Result<Vec<Expr>, ExecError> {
+        state_fields
+            .iter()
+            .enumerate()
+            .map(|(j, state)| {
+                let ty = &state.data_type;
+                let alt = match population {
+                    Some(pop) => goose_ir::col_ref(pop),
+                    None if self.func == AggFunc::Sum && self.wide_decimal_sum => {
+                        let n = i64::from(!null_else && j == 0);
+                        Expr::Literal(ScalarValue::Int64(n).cast_to(ty).map_err(ExecError::from)?)
+                    }
+                    None if null_else && self.func != AggFunc::Count => {
+                        Expr::Literal(ScalarValue::Null(ty.clone()))
+                    }
+                    None => {
+                        Expr::Literal(ScalarValue::Int64(0).cast_to(ty).map_err(ExecError::from)?)
+                    }
+                };
+                Ok(Expr::Case {
+                    operand: None,
+                    when_then: vec![(pred.clone(), goose_ir::col_ref(state))],
+                    else_expr: Some(Box::new(alt)),
+                    data_type: ty.clone(),
+                })
+            })
+            .collect()
     }
 
     pub fn partial_fields(&self, idx: usize) -> Vec<Field> {

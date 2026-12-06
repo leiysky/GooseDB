@@ -2560,6 +2560,26 @@ fn fact_partial_preserves_conditional_sum_and_count_states() {
         format!("{err:?}").to_lowercase().contains("overflow"),
         "{err:?}"
     );
+
+    // Mixed plain + conditional aggregates share the same fact-side partial aggregation.
+    let mixed = "SELECT week, SUM(v), SUM(CASE WHEN day=2 THEN v END), COUNT(*)
+                 FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(mixed)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, mixed),
+        [
+            ["1", "NULL", "NULL", "512"],
+            ["2", "7168", "7168", "1024"],
+            ["3", "NULL", "NULL", "512"]
+        ]
+    );
 }
 
 #[test]

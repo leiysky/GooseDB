@@ -141,33 +141,25 @@ fn expand(
 
 /// Hashing touches the partial keys once per input row. The second pass pays
 /// for the join and the final key only on rows surviving that reduction.
+/// Under `Expand`/rollup (`expand_state_width = Some(sw)`), declining pushdown
+/// lets one post-join `HashAgg(Partial)` double as Level 0, so pushdown must
+/// beat that single pass after paying for both passes and state transfer.
 fn cheaper_partial(
     rows: f64,
     groups: f64,
     partial_width: usize,
     final_width: usize,
     join_width: usize,
+    expand_state_width: Option<usize>,
 ) -> bool {
-    let single = (join_width + final_width) as f64;
-    rows * partial_width as f64 + groups.min(rows) * single < rows * single
-}
-
-/// Under `Expand`/rollup, declining pre-join partial aggregation lets a single post-join
-/// `HashAgg(Partial)` double as Level 0 (avoiding a second full Level-0 hash aggregation and
-/// extra partial-state serialization). Pre-join pushdown must pay for both passes plus state
-/// transfer and still beat the single post-join pass.
-fn cheaper_partial_under_expand(
-    rows: f64,
-    groups: f64,
-    partial_width: usize,
-    final_width: usize,
-    join_width: usize,
-    state_width: usize,
-) -> bool {
-    let without_pushdown = rows * (join_width + final_width + state_width) as f64;
-    let with_pushdown = rows * (partial_width + state_width) as f64
-        + groups.min(rows) * (join_width + final_width * 2 + state_width * 2) as f64;
-    with_pushdown < without_pushdown
+    let (base_state, post_extra) = match expand_state_width {
+        Some(sw) => (sw, final_width + sw * 2),
+        None => (0, 0),
+    };
+    let single = (join_width + final_width + base_state) as f64;
+    let with = rows * (partial_width + base_state) as f64
+        + groups.min(rows) * (join_width + final_width + post_extra) as f64;
+    with < rows * single
 }
 // Moving a scalar expression below the join also changes its available bindings.
 fn total_argument(
@@ -236,6 +228,63 @@ impl AggregatePlacement {
         } else {
             Self::Distributed
         }
+    }
+}
+
+fn conditional_parts<'a>(
+    func: AggFunc,
+    inputs: &'a [Expr],
+    fs: &Schema,
+    ds: &Schema,
+) -> Option<(&'a Expr, &'a Expr, bool)> {
+    if !matches!(func, AggFunc::Sum | AggFunc::Count) {
+        return None;
+    }
+    let [Expr::Case {
+        operand: None,
+        when_then,
+        else_expr,
+        data_type: case_type,
+    }] = inputs
+    else {
+        return None;
+    };
+    let [(pred, value)] = when_then.as_slice() else {
+        return None;
+    };
+    let opaque =
+        |e: &Expr| e.any_expr(&mut |n| matches!(n, Expr::Try(_) | Expr::ScalarFunction { .. }));
+    if opaque(pred)
+        || opaque(value)
+        || !total_argument(pred, ds, None)
+        || !total_argument(value, fs, None)
+        || value.data_type(fs).ok().as_ref() != Some(case_type)
+        || (func == AggFunc::Sum
+            && !case_type.is_signed_integer()
+            && !matches!(case_type, DataType::Decimal(..)))
+    {
+        return None;
+    }
+    let null_else = match else_expr.as_deref() {
+        None | Some(Expr::Literal(ScalarValue::Null(_))) => true,
+        Some(Expr::Literal(v))
+            if goose_ir::decimal::coefficient(v).is_some_and(|(n, _)| n == 0) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    Some((pred, value, null_else))
+}
+
+fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
+    Expr::Aggregate {
+        func,
+        args,
+        data_type,
+        distinct: false,
+        filter: None,
+        order_by: vec![],
     }
 }
 
@@ -383,12 +432,101 @@ fn join(
             return Ok(None);
         }
     }
+    enum AggEmit {
+        Plain(usize),
+        Conditional(Expr, usize, Option<usize>, bool),
+    }
+    let shared_key = |e: &Expr| {
+        let Expr::Aggregate {
+            func,
+            args,
+            data_type,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        let slot = match args.as_slice() {
+            [] => None,
+            [arg] => Some(goose_ir::properties::column_slot(arg, &fs)?),
+            _ => return None,
+        };
+        Some((*func, data_type.clone(), slot))
+    };
+    let mut partials: Vec<Expr> = Vec::new();
+    let mut partial_specs: Vec<AggSpec> = Vec::new();
+    let mut emits: Vec<AggEmit> = Vec::with_capacity(args.len());
+    let mut cond_count = 0usize;
+    let mut needs_exact_bound = false;
+    let mut push_partial = |agg: Expr, dedup: bool| -> exn::Result<usize, ExecError> {
+        if dedup {
+            if let Some(key) = shared_key(&agg) {
+                if let Some(i) = partials
+                    .iter()
+                    .position(|p| shared_key(p).as_ref() == Some(&key))
+                {
+                    return Ok(i);
+                }
+            }
+        }
+        partial_specs.push(AggSpec::from_expr(&agg, &fs)?);
+        partials.push(agg);
+        Ok(partials.len() - 1)
+    };
+    let col_bound = |slot: usize| match super::properties::filter_origin(
+        fact,
+        slot,
+        super::properties::LineageUse::ExchangeSource,
+    ) {
+        Some((PhysicalPlan::Scan { spec }, field)) => catalog
+            .get(&spec.table_name)?
+            .integer_bounds(&field.name)
+            .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi)),
+        _ => None,
+    };
+    for agg in &args {
+        let Expr::Aggregate {
+            func,
+            args: inputs,
+            data_type,
+            ..
+        } = agg
+        else {
+            return Ok(None);
+        };
+        if let Some((pred, value, null_else)) = (!under_expand)
+            .then(|| conditional_parts(*func, inputs, &fs, &ds))
+            .flatten()
+        {
+            let i = push_partial(
+                agg_expr(*func, vec![value.clone()], data_type.clone()),
+                true,
+            )?;
+            let pop = (*func == AggFunc::Count && !null_else)
+                .then(|| push_partial(agg_expr(AggFunc::Count, vec![], DataType::Int64), true))
+                .transpose()?;
+            cond_count += 1;
+            dimension_key = true;
+            emits.push(AggEmit::Conditional(pred.clone(), i, pop, null_else));
+        } else {
+            // Restrict early evaluation below an inner join to total fact-side arguments.
+            for e in inputs {
+                if !total_argument(e, &fs, Some((false, Some(&col_bound)))) {
+                    if total_argument(e, &fs, Some((true, Some(&col_bound)))) {
+                        needs_exact_bound = true;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            }
+            emits.push(AggEmit::Plain(push_partial(agg.clone(), cond_count > 0)?));
+        }
+    }
     if !dimension_key {
         return Ok(None);
     }
-    // COUNT and wide decimal SUM carry exact partial states without finalizing
-    // a group that might still be discarded by a later join.
-    let exact = args.iter().all(|agg| match agg {
+    // COUNT and wide decimal SUM carry exact partial states without finalizing a discarded group.
+    let exact = partials.iter().all(|agg| match agg {
         Expr::Aggregate {
             func: AggFunc::Count,
             ..
@@ -403,29 +541,8 @@ fn join(
         ),
         _ => false,
     });
-    // Evaluating a fallible expression below an inner join could raise an error on
-    // an unmatched fact row. Restrict early evaluation to total arguments.
-    for a in &args {
-        let Expr::Aggregate { args: inputs, .. } = a else {
-            return Ok(None);
-        };
-        let col_bound = |slot: usize| match super::properties::filter_origin(
-            fact,
-            slot,
-            super::properties::LineageUse::ExchangeSource,
-        ) {
-            Some((PhysicalPlan::Scan { spec }, field)) => catalog
-                .get(&spec.table_name)?
-                .integer_bounds(&field.name)
-                .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi)),
-            _ => None,
-        };
-        if !inputs
-            .iter()
-            .all(|e| total_argument(e, &fs, Some((exact, Some(&col_bound)))))
-        {
-            return Ok(None);
-        }
+    if !exact && needs_exact_bound {
+        return Ok(None);
     }
     let mut keys = Vec::new();
     for (l, r) in on {
@@ -502,32 +619,29 @@ fn join(
             .sum::<Result<usize, _>>()
             .map_err(|e| exn::Exn::new(ExecError::from(e)))
     };
-    let final_width = key_width(&groups, &fs.merge(&ds))?;
+    let final_width = key_width(&groups, &fs.merge(&ds))? + cond_count;
     let partial_width = key_width(&keys, &fs)?;
     let join_width = ds
         .fields
         .iter()
         .map(|f| f.data_type.nominal_byte_width())
         .sum();
-    let cheaper = if under_expand {
-        let state_width: usize = args
+    let expand_state_width = under_expand.then(|| {
+        partial_specs
             .iter()
-            .filter_map(|a| AggSpec::from_expr(a, &fs).ok())
             .flat_map(|spec| spec.partial_fields(0))
             .map(|f| f.data_type.nominal_byte_width())
             .sum::<usize>()
-            .max(8);
-        cheaper_partial_under_expand(
-            fact_rows,
-            estimate,
-            partial_width,
-            final_width,
-            join_width,
-            state_width,
-        )
-    } else {
-        cheaper_partial(fact_rows, estimate, partial_width, final_width, join_width)
-    };
+            .max(8)
+    });
+    let cheaper = cheaper_partial(
+        fact_rows,
+        estimate,
+        partial_width,
+        final_width,
+        join_width,
+        expand_state_width,
+    );
     // A wide outer join may have no cheap grouping of its own, while a join
     // further down can aggregate on a narrow foreign key. Carry those states
     // through the outer join and let the original final aggregation merge them.
@@ -535,7 +649,7 @@ fn join(
         return Ok(None);
     }
     let reserved = reserved.merge(&p.schema());
-    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, placement)? {
+    let (base, states) = match join(fact, &keys, &partials, catalog, stats, &reserved, placement)? {
         Some(base) => {
             let states = base.schema().fields[keys.len()..].to_vec();
             (base, states)
@@ -549,7 +663,7 @@ fn join(
             } = fact.as_ref()
             {
                 let (p, states) =
-                    super::aggregate::partial((**input).clone(), keys, &args, Some(&reserved))?;
+                    super::aggregate::partial((**input).clone(), keys, &partials, Some(&reserved))?;
                 (
                     PhysicalPlan::Exchange {
                         input: Box::new(p),
@@ -558,7 +672,7 @@ fn join(
                     states,
                 )
             } else {
-                super::aggregate::partial((**fact).clone(), keys, &args, Some(&reserved))?
+                super::aggregate::partial((**fact).clone(), keys, &partials, Some(&reserved))?
             }
         }
         None => return Ok(None),
@@ -587,7 +701,7 @@ fn join(
     if placement == AggregatePlacement::Local && !swapped {
         super::build_side::prepare_grouped_probe(&mut join, catalog, estimate.min(fact_rows));
     }
-    let exprs = output_slots
+    let mut exprs: Vec<Expr> = output_slots
         .into_iter()
         .zip(&output_groups)
         .map(|(slot, field)| {
@@ -601,9 +715,8 @@ fn join(
                 expr.alias(&field.name)
             }
         })
-        .chain(states.iter().map(col_ref))
-        .collect::<Vec<_>>();
-    let mut fields = Vec::with_capacity(exprs.len());
+        .collect();
+    let mut fields = Vec::with_capacity(exprs.len() + states.len());
     for (expr, mut original) in exprs.iter().zip(output_groups) {
         if expr.data_type(&schema).map_err(ExecError::from)? != original.data_type {
             return Ok(None);
@@ -613,180 +726,47 @@ fn join(
         }
         fields.push(original);
     }
-    fields.extend(states);
+    if cond_count == 0 {
+        exprs.extend(states.iter().map(col_ref));
+        fields.extend(states);
+    } else {
+        let state_slice = |i: usize| {
+            let off: usize = partial_specs[..i]
+                .iter()
+                .map(AggSpec::partial_col_count)
+                .sum();
+            &states[off..off + partial_specs[i].partial_col_count()]
+        };
+        for emit in emits {
+            match emit {
+                AggEmit::Plain(i) => {
+                    for s in state_slice(i) {
+                        exprs.push(col_ref(s));
+                        fields.push(s.clone().with_id(next_column_id()));
+                    }
+                }
+                AggEmit::Conditional(pred, i, pop, null_else) => {
+                    let slice = state_slice(i);
+                    let masked = partial_specs[i].mask_partial_exprs(
+                        &pred,
+                        slice,
+                        null_else,
+                        pop.map(|p| &state_slice(p)[0]),
+                    )?;
+                    for (s, expr) in slice.iter().zip(masked) {
+                        fields.push(
+                            s.clone()
+                                .with_name(format!("__pivot_{}", fields.len()))
+                                .with_id(next_column_id()),
+                        );
+                        exprs.push(expr);
+                    }
+                }
+            }
+        }
+    }
     Ok(Some(PhysicalPlan::Project {
         input: Box::new(join),
-        exprs,
-        schema: Schema::new(fields),
-    }))
-}
-
-/// Aggregate a shared fact-side payload once before testing dimension predicates.
-/// The final aggregate reads typed partial states positionally. A false predicate
-/// therefore needs the partial state for the original ELSE branch.
-fn conditional_join(
-    input: &PhysicalPlan,
-    groups: &[Expr],
-    args: &[Expr],
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-    stats: Option<&dyn goose_ir::StatisticsProvider>,
-    reserved: &Schema,
-    placement: AggregatePlacement,
-) -> exn::Result<Option<PhysicalPlan>, ExecError> {
-    let PhysicalPlan::HashJoin {
-        left,
-        right,
-        join_type: JoinType::Inner,
-        ..
-    } = input
-    else {
-        return Ok(None);
-    };
-    let Some((l, r)) = rows(left, catalog).zip(rows(right, catalog)) else {
-        return Ok(None);
-    };
-    let (fact, dim) = if r > l { (right, left) } else { (left, right) };
-    let fs = fact.schema();
-    let ds = dim.schema();
-    let mut keys = groups.to_vec();
-    let mut partials = Vec::new();
-    let mut widths = Vec::new();
-    let mut masks = Vec::new();
-    // Share COUNT(*) and repeated bound fact columns. General expression equality
-    // omits binding metadata and cannot certify that two computed inputs are identical.
-    let shared_key = |e: &Expr| {
-        let Expr::Aggregate {
-            func,
-            args,
-            data_type,
-            ..
-        } = e
-        else {
-            return None;
-        };
-        let slot = match args.as_slice() {
-            [] => None,
-            [arg] => Some(goose_ir::properties::column_slot(arg, &fs)?),
-            _ => return None,
-        };
-        Some((*func, data_type.clone(), slot))
-    };
-    let mut partial_index = |agg: Expr| -> exn::Result<usize, ExecError> {
-        if let Some(key) = shared_key(&agg) {
-            if let Some(index) = partials
-                .iter()
-                .position(|p| shared_key(p).as_ref() == Some(&key))
-            {
-                return Ok(index);
-            }
-        }
-        widths.push(AggSpec::from_expr(&agg, &fs)?.partial_fields(0).len());
-        partials.push(agg);
-        Ok(partials.len() - 1)
-    };
-    for agg in args {
-        let Expr::Aggregate {
-            func: func @ (AggFunc::Sum | AggFunc::Count),
-            args: inputs,
-            data_type,
-            ..
-        } = agg
-        else {
-            return Ok(None);
-        };
-        let [Expr::Case {
-            operand: None,
-            when_then,
-            else_expr,
-            data_type: case_type,
-        }] = inputs.as_slice()
-        else {
-            return Ok(None);
-        };
-        let [(pred, value)] = when_then.as_slice() else {
-            return Ok(None);
-        };
-        if pred.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
-            || value.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
-            || !total_argument(pred, &ds, None)
-            || !total_argument(value, &fs, None)
-            || value.data_type(&fs).ok().as_ref() != Some(case_type)
-            || (*func == AggFunc::Sum
-                && !case_type.is_signed_integer()
-                && !matches!(case_type, DataType::Decimal(..)))
-        {
-            return Ok(None);
-        }
-        let null_else = match else_expr.as_deref() {
-            None | Some(Expr::Literal(ScalarValue::Null(_))) => true,
-            Some(Expr::Literal(v))
-                if goose_ir::decimal::coefficient(v).is_some_and(|(n, _)| n == 0) =>
-            {
-                false
-            }
-            _ => return Ok(None),
-        };
-        let agg = |func, args, data_type| Expr::Aggregate {
-            func,
-            args,
-            data_type,
-            distinct: false,
-            filter: None,
-            order_by: vec![],
-        };
-        let i = partial_index(agg(*func, vec![value.clone()], data_type.clone()))?;
-        let count = *func == AggFunc::Count;
-        let population = if count && !null_else {
-            Some(partial_index(agg(AggFunc::Count, vec![], DataType::Int64))?)
-        } else {
-            None
-        };
-        let k = keys.len();
-        keys.push(pred.clone());
-        masks.push((k, i, population, count, null_else));
-    }
-    let Some(stream) = join(input, &keys, &partials, catalog, stats, reserved, placement)? else {
-        return Ok(None);
-    };
-    let schema = stream.schema();
-    let mut fields = schema.fields[..groups.len()].to_vec();
-    let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
-    let start = |i: usize| keys.len() + widths[..i].iter().sum::<usize>();
-    // Signed SUM carries the full i128 accumulator as two nullable i64 limbs.
-    // A partial can exceed the SQL result range even when CASE discards it.
-    // Mask every limb before the final aggregate narrows the selected sum.
-    for (k, i, population, count, null_else) in masks {
-        for (j, state) in schema.fields[start(i)..start(i) + widths[i]]
-            .iter()
-            .enumerate()
-        {
-            let ty = &state.data_type;
-            // Wide decimal SUM stores (non-null count, low limb, high limb).
-            let alternative = if let Some(pop) = population {
-                col_ref(&schema.fields[start(pop)])
-            } else if null_else && !count && widths[i] != 3 {
-                Expr::Literal(ScalarValue::Null(ty.clone()))
-            } else {
-                let n = i64::from(!null_else && widths[i] == 3 && j == 0);
-                Expr::Literal(ScalarValue::Int64(n).cast_to(ty).map_err(ExecError::from)?)
-            };
-            let id = next_column_id();
-            fields.push(
-                state
-                    .clone()
-                    .with_name(format!("__pivot_{}", fields.len()))
-                    .with_id(id),
-            );
-            exprs.push(Expr::Case {
-                operand: None,
-                when_then: vec![(col_ref(&schema.fields[k]), col_ref(state))],
-                else_expr: Some(Box::new(alternative)),
-                data_type: ty.clone(),
-            });
-        }
-    }
-    Ok(Some(PhysicalPlan::Project {
-        input: Box::new(stream),
         exprs,
         schema: Schema::new(fields),
     }))
@@ -834,18 +814,6 @@ pub(super) fn plan(
             schema,
             AggregatePlacement::for_workers(workers),
         )?,
-    };
-    let stream = match stream {
-        None => conditional_join(
-            input,
-            groups,
-            args,
-            catalog,
-            stats,
-            schema,
-            AggregatePlacement::for_workers(workers),
-        )?,
-        found => found,
     };
     let Some(mut stream) = stream else {
         return Ok(None);
@@ -1039,16 +1007,21 @@ mod tests {
             DataType::Boolean,
         ] {
             let bytes = t.nominal_byte_width();
-            assert!(cheaper_partial(10000., 100., 4, bytes + 4, bytes + 4));
-            assert!(!cheaper_partial(10000., 10000., 4, bytes + 4, bytes + 4));
+            assert!(cheaper_partial(10000., 100., 4, bytes + 4, bytes + 4, None));
+            assert!(!cheaper_partial(
+                10000.,
+                10000.,
+                4,
+                bytes + 4,
+                bytes + 4,
+                None
+            ));
         }
-        assert!(!cheaper_partial(100., 80., 8, 4, 4));
-        assert!(cheaper_partial(100., 80., 8, 48, 48));
+        assert!(!cheaper_partial(100., 80., 8, 4, 4, None));
+        assert!(cheaper_partial(100., 80., 8, 48, 48, None));
         // Under Expand, high-reduction rollup pushes down while near-unique rollup declines.
-        assert!(cheaper_partial_under_expand(10_000., 1_000., 8, 48, 48, 16));
-        assert!(!cheaper_partial_under_expand(
-            10_000., 9_000., 8, 48, 48, 16
-        ));
+        assert!(cheaper_partial(10_000., 1_000., 8, 48, 48, Some(16)));
+        assert!(!cheaper_partial(10_000., 9_000., 8, 48, 48, Some(16)));
     }
     #[test]
     fn eager_arguments_require_total_operations_on_the_fact_schema() {
