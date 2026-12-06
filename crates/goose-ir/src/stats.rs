@@ -18,6 +18,7 @@ pub use evidence::Estimate;
 pub use evidence::Provenance;
 pub mod cardinality;
 mod scan;
+pub use scan::default_filter_selectivity;
 pub use scan::literal_domain;
 pub use scan::scan_cardinality;
 pub use scan::RowEstimate;

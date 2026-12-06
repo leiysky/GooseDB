@@ -63,10 +63,14 @@ pub fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
     }
 }
 
+/// Default selectivity without column statistics, keeping the tightest conjunct per column.
+pub fn default_filter_selectivity(filters: &[Expr]) -> f64 {
+    filter_domains(filters, None, None).0
+}
+
 fn filter_domains(
     filters: &[Expr],
-    spec: &TableScanSpec,
-    base: f64,
+    scan: Option<(&TableScanSpec, f64)>,
     stats: Option<&dyn StatisticsProvider>,
 ) -> (f64, Provenance) {
     if filters.is_empty() {
@@ -77,15 +81,14 @@ fn filter_domains(
         .cloned()
         .flat_map(crate::split_conjunction)
         .collect();
-    let mut seen: HashSet<_> = terms
-        .iter()
-        .flat_map(|f| scan_bounds(f, &spec.schema))
+    let mut seen: HashSet<_> = scan
+        .into_iter()
+        .flat_map(|(s, _)| terms.iter().flat_map(|f| scan_bounds(f, &s.schema)))
         .collect();
     let terms: Vec<_> = terms
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
-    let table = &spec.table_name;
     // The same callbacks that price a predicate record the evidence they used.
     let used_default = std::cell::Cell::new(false);
     let used_ndv = std::cell::Cell::new(false);
@@ -109,39 +112,41 @@ fn filter_domains(
         let name = columns.into_iter().next().unwrap();
         let fraction = literal_domain(e, &name)
             .and_then(|n| {
-                stats?.column_distinct_count(table, &name).map(|d| {
-                    used_ndv.set(true);
-                    (n as f64 / d.max(1) as f64).min(1.0)
-                })
+                let (spec, _) = scan?;
+                stats?
+                    .column_distinct_count(&spec.table_name, &name)
+                    .map(|d| {
+                        used_ndv.set(true);
+                        (n as f64 / d.max(1) as f64).min(1.0)
+                    })
             })
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
-    if let Some(sel) = super::range_selectivity::with_frequency(
-        &terms,
-        &spec.schema,
-        |field| Some((stats?.column_stats(table, &field.name)?, base)),
-        |field, literal| {
-            (base > 0.0).then_some(())?;
-            Some(stats?.equality_rows(table, &field.name, literal)? / base)
-        },
-        |e| fallback(e).1,
-    ) {
-        return (sel, label(true));
+    if let Some((spec, base)) = scan {
+        if let Some(sel) = super::range_selectivity::with_frequency(
+            &terms,
+            &spec.schema,
+            |field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
+            |field, literal| {
+                (base > 0.0).then_some(())?;
+                Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
+            },
+            |e| fallback(e).1,
+        ) {
+            return (sel, label(true));
+        }
     }
     used_default.set(false);
     used_ndv.set(false);
     let mut rates = HashMap::<String, f64>::new();
     let mut other = 1.0;
     for term in &terms {
-        let (name, rate) = fallback(term);
-        if let Some(name) = name {
-            rates
-                .entry(name)
-                .and_modify(|r| *r = r.min(rate))
-                .or_insert(rate);
-        } else {
-            other *= rate;
+        match fallback(term) {
+            (Some(name), r) => {
+                rates.entry(name).and_modify(|x| *x = x.min(r)).or_insert(r);
+            }
+            (None, r) => other *= r,
         }
     }
     (
@@ -213,7 +218,7 @@ pub fn scan_cardinality(
             source: Provenance::SourceMatching,
         }
     } else {
-        let (fraction, origin) = filter_domains(filters, spec, base_rows, stats);
+        let (fraction, origin) = filter_domains(filters, Some((spec, base_rows)), stats);
         if origin == Provenance::Unfiltered {
             base
         } else {

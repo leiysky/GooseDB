@@ -635,14 +635,10 @@ impl<'a> PlanSizer<'a> {
                     &self.overlay(),
                     &HashMap::new(),
                 )
-                .map(|(sel, _)| sel)
-                .unwrap_or_else(|| {
-                    filters
-                        .iter()
-                        .map(goose_ir::stats::estimate_predicate_selectivity)
-                        .product::<f64>()
-                        .clamp(1e-5, 1.0)
-                });
+                .map_or_else(
+                    || goose_ir::stats::default_filter_selectivity(&filters),
+                    |(sel, _)| sel,
+                );
                 scaled(c, c.est_rows * sel)
             }
             LogicalPlan::Project {
@@ -1008,5 +1004,9 @@ mod tests {
         // Bounds reports 1000 rows, 100 nulls (900 non-null) uniformly over [0, 99]:
         // [20, 30) covers 10 of 100 discrete keys -> 90 surviving rows.
         assert!((sizer.size(&filtered).est_rows - 90.0).abs() < 1e-12);
+        // Without column statistics, same-column range bounds keep the single tightest
+        // selectivity (0.33) rather than multiplying the two half-bounds.
+        let mut no_stats = PlanSizer::new(&catalog);
+        assert!((no_stats.size(&filtered).est_rows - rows::DEFAULT_BASE_ROWS * 0.33).abs() < 1e-9);
     }
 }
