@@ -1024,49 +1024,44 @@ pub(super) struct ParsedDataPage<'a> {
     pub(super) values_buf: &'a [u8],
 }
 
+#[inline]
+fn scatter_valid<T: Copy + Default + Send + Sync + 'static>(
+    dense: &[T],
+    valid_bm: &Bitmap,
+    page_rows: usize,
+) -> exn::Result<AlignedBuffer<T>, IoError> {
+    let mut out = MutableBuffer::with_capacity(page_rows);
+    let mut values = dense.iter();
+    for row in 0..page_rows {
+        out.push(if valid_bm.is_set(row) {
+            *values
+                .next()
+                .ok_or_else(|| IoError::data_corruption("Missing Parquet non-NULL value"))?
+        } else {
+            T::default()
+        });
+    }
+    Ok(out.freeze())
+}
+
 pub(super) fn expand_plain_with_nulls(
     dense_non_null: &Vector,
     valid_bm: &Bitmap,
     page_rows: usize,
     dt: &DataType,
 ) -> exn::Result<Vector, IoError> {
-    fn expand_prim<T: FixedLe>(
-        s: &[T],
-        valid_bm: &Bitmap,
-        page_rows: usize,
-        dt: &DataType,
-    ) -> Vector {
-        let mut sink = BufferedSink::<T>::with_capacity(page_rows);
-        let mut v_idx = 0usize;
-        for r in 0..page_rows {
-            if valid_bm.is_set(r) {
-                sink.push(s[v_idx]);
-                v_idx += 1;
-            } else {
-                sink.push(T::default());
-            }
-        }
-        sink.finish(Some(valid_bm.clone()), dt)
+    if dense_non_null.data_type() != *dt {
+        exn::bail!(IoError::data_corruption(
+            "Parquet PLAIN vector type disagrees with column type"
+        ));
     }
-
-    macro_rules! expand_integer {
-        ($values:expr, $kind:ident) => {{
-            let mut out = MutableBuffer::with_capacity(page_rows);
-            let mut values = $values.iter();
-            for row in 0..page_rows {
-                out.push(if valid_bm.is_set(row) {
-                    *values
-                        .next()
-                        .ok_or_else(|| IoError::data_corruption("Missing Parquet integer value"))?
-                } else {
-                    0
-                });
-            }
+    macro_rules! scatter_flat {
+        ($values:expr, $kind:ident) => {
             Ok(Vector::Flat(FlatVector::$kind {
-                values: out.freeze(),
+                values: scatter_valid($values.as_slice(), valid_bm, page_rows)?,
                 nulls: Some(valid_bm.clone()),
             }))
-        }};
+        };
     }
 
     match dense_non_null {
@@ -1075,50 +1070,34 @@ pub(super) fn expand_plain_with_nulls(
             precision,
             scale,
             ..
-        }) => {
-            let mut out = MutableBuffer::with_capacity(page_rows);
-            let mut dense = values.as_slice().iter();
-            for i in 0..page_rows {
-                out.push(if valid_bm.is_set(i) {
-                    *dense
-                        .next()
-                        .ok_or_else(|| IoError::data_corruption("Missing decimal value"))?
-                } else {
-                    0
-                });
-            }
-            Ok(Vector::Flat(FlatVector::Decimal128 {
-                values: out.freeze(),
-                precision: *precision,
-                scale: *scale,
-                nulls: Some(valid_bm.clone()),
-            }))
+        }) => Ok(Vector::Flat(FlatVector::Decimal128 {
+            values: scatter_valid(values.as_slice(), valid_bm, page_rows)?,
+            precision: *precision,
+            scale: *scale,
+            nulls: Some(valid_bm.clone()),
+        })),
+        Vector::Flat(FlatVector::Int8 { values, .. }) => scatter_flat!(values, Int8),
+        Vector::Flat(FlatVector::Int16 { values, .. }) => scatter_flat!(values, Int16),
+        Vector::Flat(FlatVector::UInt8 { values, .. }) => scatter_flat!(values, UInt8),
+        Vector::Flat(FlatVector::UInt16 { values, .. }) => scatter_flat!(values, UInt16),
+        Vector::Flat(FlatVector::UInt32 { values, .. }) => scatter_flat!(values, UInt32),
+        Vector::Flat(FlatVector::UInt64 { values, .. }) => scatter_flat!(values, UInt64),
+        Vector::Flat(FlatVector::Int32 { values, .. }) => scatter_flat!(values, Int32),
+        Vector::Flat(FlatVector::Date32 { values, .. }) => scatter_flat!(values, Date32),
+        Vector::Flat(FlatVector::Int64 { values, .. }) => scatter_flat!(values, Int64),
+        Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
+            scatter_flat!(values, TimestampMicros)
         }
-        Vector::Flat(FlatVector::Int8 { values, .. }) => expand_integer!(values, Int8),
-        Vector::Flat(FlatVector::Int16 { values, .. }) => expand_integer!(values, Int16),
-        Vector::Flat(FlatVector::UInt8 { values, .. }) => expand_integer!(values, UInt8),
-        Vector::Flat(FlatVector::UInt16 { values, .. }) => expand_integer!(values, UInt16),
-        Vector::Flat(FlatVector::UInt32 { values, .. }) => expand_integer!(values, UInt32),
-        Vector::Flat(FlatVector::UInt64 { values, .. }) => expand_integer!(values, UInt64),
-        Vector::Flat(FlatVector::Int32 { values, .. })
-        | Vector::Flat(FlatVector::Date32 { values, .. }) => {
-            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
-        }
-        Vector::Flat(FlatVector::Int64 { values, .. })
-        | Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
-            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
-        }
-        Vector::Flat(FlatVector::Float32 { values, .. }) => {
-            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
-        }
-        Vector::Flat(FlatVector::Float64 { values, .. }) => {
-            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
-        }
-        Vector::Flat(FlatVector::Boolean { values, .. }) => {
+        Vector::Flat(FlatVector::Float32 { values, .. }) => scatter_flat!(values, Float32),
+        Vector::Flat(FlatVector::Float64 { values, .. }) => scatter_flat!(values, Float64),
+        Vector::Flat(FlatVector::Boolean { values, len, .. }) => {
             let mut out = MutableBitmap::with_capacity(page_rows);
             let mut v_idx = 0usize;
             for r in 0..page_rows {
                 if valid_bm.is_set(r) {
+                    if v_idx >= *len {
+                        exn::bail!(IoError::data_corruption("Missing Parquet non-NULL value"));
+                    }
                     out.push(values.is_set(v_idx));
                     v_idx += 1;
                 } else {
@@ -1132,39 +1111,18 @@ pub(super) fn expand_plain_with_nulls(
             }))
         }
         Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
-            let mut out = MutableBuffer::with_capacity(page_rows);
-            let mut values = views.iter();
-            for row in 0..page_rows {
-                if valid_bm.is_set(row) {
-                    out.push(
-                        *values
-                            .next()
-                            .ok_or_else(|| IoError::data_corruption("Missing binary value"))?,
-                    );
-                } else {
-                    out.push(goose_vector::BinaryView::default());
-                }
-            }
             Ok(Vector::Flat(FlatVector::Binary {
-                views: out.freeze(),
+                views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
                 buffers: Arc::clone(buffers),
                 nulls: Some(valid_bm.clone()),
             }))
         }
         Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
-            let mut sb = StringViewBuilder::with_capacity(page_rows);
-            let vs = views.as_slice();
-            let mut v_idx = 0usize;
-            for r in 0..page_rows {
-                if valid_bm.is_set(r) {
-                    sb.try_append_str(vs[v_idx].as_str(buffers))
-                        .map_err(crate::error::from_vector)?;
-                    v_idx += 1;
-                } else {
-                    sb.append_null();
-                }
-            }
-            Ok(Vector::Flat(sb.finish()))
+            Ok(Vector::Flat(FlatVector::Utf8 {
+                views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
+                buffers: Arc::clone(buffers),
+                nulls: Some(valid_bm.clone()),
+            }))
         }
         _ => unreachable!(),
     }

@@ -525,19 +525,6 @@ fn gather_payload_column_from_chunk(
         .map(|vector| decode_parquet_integer(vector, dt))
         .transpose();
     }
-    let compression = col_meta.compression();
-    if !matches!(
-        compression,
-        Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
-    ) {
-        return Ok(None);
-    }
-    let row_group_rows = usize::try_from(rg_meta.num_rows())
-        .map_err(|_| IoError::data_corruption("Invalid Parquet row group size"))?;
-    let chunk_bytes: &[u8] = chunk_slice.data().as_ref();
-    let mut scanner = FastPageScanner::new(chunk_bytes);
-    let mut indexed_rows = chunk_slice.indexed_rows().map(<[_]>::iter);
-
     let morsel_end = morsel_start
         .checked_add(morsel_rows)
         .ok_or_else(|| IoError::data_corruption("Parquet morsel row range overflow"))?;
@@ -549,111 +536,48 @@ fn gather_payload_column_from_chunk(
         Some(act) => morsel_start + act[act.len() - 1] as usize + 1,
         None => morsel_end,
     };
+    let Some(mut cursor) = ChunkPageCursor::new(
+        &chunk_slice,
+        rg_meta,
+        col_meta,
+        morsel_start,
+        target_start..target_end,
+        active_rows,
+        DictMode::Defer,
+    )?
+    else {
+        return Ok(None);
+    };
+    let compression = cursor.compression();
     let expected_out = active_rows.map_or(morsel_rows, |a| a.len());
     let is_fixed = crate::parquet_reader::is_direct_fixed_storage(col_meta.column_descr(), dt);
 
     let mut scratch_guard = ScratchGuard::acquire();
     let scratch = &mut scratch_guard.0;
 
-    let mut pending_dict: Option<PendingDict<'_>> = None;
     let mut dict_state = GatherDictState::None;
     let mut typed_sink: Option<TypedSink> = None;
     let mut gathered_dict_ids = MutableBuffer::<u32>::new();
     let mut null_flags: Option<MutableBitmap> = None;
     let mut emitted_so_far = 0usize;
     let mut plain_pieces: Vec<Vector> = Vec::new();
-    let mut page_row_base = 0usize;
 
     loop {
-        if page_row_base >= target_end {
-            break;
-        }
-        let raw_page = match scanner.next_page() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(FastPageError::Fallback) => return Ok(None),
-            Err(FastPageError::Invalid(e)) => {
-                return Err(exn::Exn::new(IoError::data_corruption(e)));
-            }
+        let page = match cursor.next_step()? {
+            PageStep::Done => break,
+            PageStep::Fallback => return Ok(None),
+            PageStep::EagerDict(_) => unreachable!("gather defers dictionary pages"),
+            PageStep::Data(page) => page,
         };
-
-        match raw_page.kind {
-            RawPageKind::Index => continue,
-            RawPageKind::Dictionary { num_values } => {
-                if !matches!(dict_state, GatherDictState::None) || pending_dict.is_some() {
-                    return Err(exn::Exn::new(IoError::data_corruption(
-                        "Multiple Parquet dictionary pages in one column chunk",
-                    )));
-                }
-                // Defer dictionary decompression until a non-skipped RLE_DICTIONARY page is
-                // reached!
-                pending_dict = Some(PendingDict {
-                    compressed: raw_page.compressed,
-                    uncompressed_size: raw_page.uncompressed_size,
-                    num_values,
-                });
-                continue;
-            }
-            RawPageKind::DataV1 {
-                num_values: p_rows, ..
-            }
-            | RawPageKind::DataV2 {
-                num_values: p_rows, ..
-            } => {
-                if let Some(pages) = &mut indexed_rows {
-                    let rows = pages
-                        .next()
-                        .filter(|rows| rows.len() == p_rows)
-                        .ok_or_else(|| {
-                            IoError::data_corruption("Parquet OffsetIndex row count mismatch")
-                        })?;
-                    page_row_base = rows.start;
-                }
-                let p_end = page_row_base
-                    .checked_add(p_rows)
-                    .filter(|&end| end <= row_group_rows)
-                    .ok_or_else(|| {
-                        IoError::data_corruption("Parquet page rows exceed the row group size")
-                    })?;
-                let mut can_skip = p_end <= target_start;
-                if !can_skip {
-                    if let Some(act) = active_rows {
-                        let lo_m = (target_start.max(page_row_base) - morsel_start) as u32;
-                        let hi_m = (target_end.min(p_end) - morsel_start) as u32;
-                        let idx_lo = act.partition_point(|&r| r < lo_m);
-                        if idx_lo >= act.len() || act[idx_lo] >= hi_m {
-                            can_skip = true;
-                        }
-                    }
-                }
-                if can_skip {
-                    page_row_base = p_end;
-                    continue;
-                }
-            }
-        }
-
-        let (is_comp, v2_prefix, page_enc) = match raw_page.kind {
-            RawPageKind::DataV1 { encoding, .. } => (true, 0usize, encoding),
-            RawPageKind::DataV2 {
-                encoding,
-                def_levels_byte_len,
-                rep_levels_byte_len,
-                is_compressed,
-                ..
-            } => (
-                is_compressed,
-                def_levels_byte_len + rep_levels_byte_len,
-                encoding,
-            ),
-            _ => unreachable!(),
-        };
+        let page_row_base = page.page_row_base;
+        let local_start = page.local_start;
+        let local_end = page.local_end;
 
         if matches!(
-            page_enc,
+            page.page_enc,
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         ) {
-            if let Some(pd) = pending_dict.take() {
+            if let Some(pd) = cursor.take_pending_dict() {
                 let decimal = match dt {
                     DataType::Decimal(p, s) => {
                         decimal::storage(col_meta).map(|storage| (storage, *p, *s))
@@ -690,21 +614,13 @@ fn gather_payload_column_from_chunk(
                 )?;
                 let nv = pd.num_values;
                 if is_fixed {
-                    let need = nv.checked_mul(fixed_elem_size(dt)).ok_or_else(|| {
-                        IoError::data_corruption("Parquet dictionary size overflow")
-                    })?;
-                    if dict_slice.len() < need {
-                        return Err(exn::Exn::new(IoError::data_corruption(format!(
-                            "Truncated DictionaryPage buffer: {} < {need}",
-                            dict_slice.len()
-                        ))));
-                    }
-                    let buf = if compression == Compression::UNCOMPRESSED {
-                        DictBytes::Chunk(&pd.compressed[..need])
-                    } else {
-                        DictBytes::Scratch(need)
-                    };
-                    dict_state = GatherDictState::RawFixed(buf);
+                    dict_state = GatherDictState::RawFixed(validate_raw_fixed_dict(
+                        pd.compressed,
+                        dict_slice,
+                        nv,
+                        compression,
+                        dt,
+                    )?);
                 } else if let Some((storage, precision, scale)) = decimal {
                     // Widen each distinct coefficient once. If an unused entry exceeds
                     // precision, the physical path still validates just the selected values.
@@ -751,34 +667,15 @@ fn gather_payload_column_from_chunk(
 
         let page_bytes = decompress_raw_page(
             compression,
-            raw_page.compressed,
-            raw_page.uncompressed_size,
-            is_comp,
-            v2_prefix,
+            page.raw.compressed,
+            page.raw.uncompressed_size,
+            page.is_comp,
+            page.v2_prefix,
             &mut scratch.page_buf,
         )?;
-        let Some(parsed) = parse_raw_data_page(
-            &raw_page.kind,
-            page_bytes,
-            max_def,
-            &mut scratch.def_scratch,
-        )?
-        else {
+        let Some(parsed) = page.parse(page_bytes, max_def, &mut scratch.def_scratch)? else {
             return Ok(None);
         };
-        let page_end = page_row_base + parsed.page_rows;
-        if page_end <= target_start {
-            page_row_base = page_end;
-            continue;
-        }
-        if page_row_base >= target_end {
-            break;
-        }
-
-        let ov_start = target_start.max(page_row_base);
-        let ov_end = target_end.min(page_end);
-        let local_start = ov_start - page_row_base;
-        let local_end = ov_end - page_row_base;
 
         match parsed.encoding {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
@@ -800,20 +697,6 @@ fn gather_payload_column_from_chunk(
                             && plain_pieces.is_empty()
                             && null_flags.is_none()
                         {
-                            // Zero-copy raw-dict direct gather into a single `TypedSink`!
-                            let act_slice = if let Some(act) = active_rows {
-                                let lo_m = (ov_start - morsel_start) as u32;
-                                let hi_m = (ov_end - morsel_start) as u32;
-                                let s_pos = act.partition_point(|&r| r < lo_m);
-                                let e_pos = act.partition_point(|&r| r < hi_m);
-                                if s_pos == e_pos {
-                                    page_row_base = page_end;
-                                    continue;
-                                }
-                                Some(&act[s_pos..e_pos])
-                            } else {
-                                None
-                            };
                             if typed_sink.is_none() {
                                 typed_sink = TypedSink::with_capacity(dt, expected_out);
                             }
@@ -827,25 +710,14 @@ fn gather_payload_column_from_chunk(
                                 page_row_base,
                                 local_start,
                                 local_end,
-                                act_slice,
+                                page.active,
                                 &mut scratch.rle_buf,
                                 sink,
                             )?;
                             emitted_so_far = sink.len();
                         } else {
-                            // Nullable or mixed fallback page with RawFixed dictionary
-                            if let Some(sink) = typed_sink.take() {
-                                if sink.len() > 0 {
-                                    plain_pieces.push(sink.finish(None, dt));
-                                }
-                            }
-                            let selected = active_rows.map(|act| {
-                                let lo = act
-                                    .partition_point(|&r| (r as usize) < ov_start - morsel_start);
-                                let hi =
-                                    act.partition_point(|&r| (r as usize) < ov_end - morsel_start);
-                                &act[lo..hi]
-                            });
+                            flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
+                            let selected = page.active;
                             let sparse_valid = match (&parsed.valid_bm, selected) {
                                 (Some(valid), Some(rows))
                                     if rows.len().saturating_mul(8) < parsed.non_null_count =>
@@ -875,7 +747,7 @@ fn gather_payload_column_from_chunk(
                                 }
                             };
                             if let Some(valid) = &parsed.valid_bm {
-                                let len = selected.map_or(local_end - local_start, |s| s.len());
+                                let len = selected.map_or(local_end - local_start, <[u32]>::len);
                                 macro_rules! materialize {
                                     ($ty:ty) => {
                                         match (&sparse_valid, selected) {
@@ -919,20 +791,15 @@ fn gather_payload_column_from_chunk(
                                 };
                                 emitted_so_far += len;
                                 plain_pieces.push(piece);
-                                page_row_base = page_end;
                                 continue;
                             }
                             let mut seg_sink = TypedSink::with_capacity(
                                 dt,
-                                active_rows.map_or(local_end - local_start, |a| a.len()),
+                                selected.map_or(local_end - local_start, <[u32]>::len),
                             )
                             .unwrap();
-                            if let Some(act) = active_rows {
-                                let lo_m = (ov_start - morsel_start) as u32;
-                                let hi_m = (ov_end - morsel_start) as u32;
-                                let s_pos = act.partition_point(|&r| r < lo_m);
-                                let e_pos = act.partition_point(|&r| r < hi_m);
-                                for &m_row in &act[s_pos..e_pos] {
+                            if let Some(rows) = selected {
+                                for &m_row in rows {
                                     let p_row = (morsel_start + m_row as usize) - page_row_base;
                                     seg_sink.push_raw_dict_ids(raw_buf, &[scratch.rle_buf[p_row]]);
                                 }
@@ -955,30 +822,14 @@ fn gather_payload_column_from_chunk(
                                 "Non-NULL values reference an empty Parquet dictionary",
                             )));
                         }
-                        let count = match active_rows {
-                            Some(active) => {
-                                let lo = (ov_start - morsel_start) as u32;
-                                let hi = (ov_end - morsel_start) as u32;
-                                active.partition_point(|&r| r < hi)
-                                    - active.partition_point(|&r| r < lo)
-                            }
-                            None => local_end - local_start,
-                        };
+                        let count = page.active.map_or(local_end - local_start, <[u32]>::len);
                         emitted_so_far += count;
                         plain_pieces.push(Vector::new_null(dt.clone(), count));
                     }
                     GatherDictState::Decoded(_, dict_len) => {
-                        let selected = active_rows.map(|rows| {
-                            let lo =
-                                rows.partition_point(|&r| (r as usize) < ov_start - morsel_start);
-                            let hi =
-                                rows.partition_point(|&r| (r as usize) < ov_end - morsel_start);
-                            &rows[lo..hi]
-                        });
-                        // Selected rows are unique, ordered, and already clipped to this page
-                        // window.
-                        let selected =
-                            selected.filter(|rows| rows.len() != local_end - local_start);
+                        let selected = page
+                            .active
+                            .filter(|rows| rows.len() != local_end - local_start);
                         let count = selected.map_or(local_end - local_start, <[u32]>::len);
                         if gathered_dict_ids.capacity() == 0 {
                             gathered_dict_ids.reserve(expected_out);
@@ -1074,36 +925,13 @@ fn gather_payload_column_from_chunk(
             Encoding::PLAIN | Encoding::RLE
                 if parsed.encoding == Encoding::PLAIN || *dt == DataType::Boolean =>
             {
-                // Fast zero-allocation fixed-width non-null PLAIN gather into a single `TypedSink`!
                 if parsed.encoding == Encoding::PLAIN
                     && parsed.valid_bm.is_none()
                     && is_fixed
                     && plain_pieces.is_empty()
                     && null_flags.is_none()
                 {
-                    let need = parsed
-                        .non_null_count
-                        .checked_mul(fixed_elem_size(dt))
-                        .ok_or_else(|| IoError::data_corruption("Parquet PLAIN size overflow"))?;
-                    if parsed.values_buf.len() < need {
-                        return Err(exn::Exn::new(IoError::data_corruption(format!(
-                            "Truncated PLAIN page buffer: {} < {need}",
-                            parsed.values_buf.len()
-                        ))));
-                    }
-                    let act_slice = if let Some(act) = active_rows {
-                        let lo_m = (ov_start - morsel_start) as u32;
-                        let hi_m = (ov_end - morsel_start) as u32;
-                        let s_pos = act.partition_point(|&r| r < lo_m);
-                        let e_pos = act.partition_point(|&r| r < hi_m);
-                        if s_pos == e_pos {
-                            page_row_base = page_end;
-                            continue;
-                        }
-                        Some(&act[s_pos..e_pos])
-                    } else {
-                        None
-                    };
+                    check_plain_fixed_len(parsed.values_buf, parsed.non_null_count, dt)?;
                     if typed_sink.is_none() {
                         typed_sink = TypedSink::with_capacity(dt, expected_out);
                     }
@@ -1114,16 +942,12 @@ fn gather_payload_column_from_chunk(
                         page_row_base,
                         local_start,
                         local_end,
-                        act_slice,
+                        page.active,
                         sink,
                     );
                     emitted_so_far = sink.len();
                 } else {
-                    if let Some(sink) = typed_sink.take() {
-                        if sink.len() > 0 {
-                            plain_pieces.push(sink.finish(None, dt));
-                        }
-                    }
+                    flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
                     if !gathered_dict_ids.is_empty() {
                         if let GatherDictState::Decoded(dv, _) = &dict_state {
                             let taken = dv.take(&gathered_dict_ids, dt, &scratch.dict_buf)?;
@@ -1133,11 +957,7 @@ fn gather_payload_column_from_chunk(
                         gathered_dict_ids.resize(0, 0);
                     }
 
-                    let subset = active_rows.map(|rows| {
-                        let lo = rows.partition_point(|&r| (r as usize) < ov_start - morsel_start);
-                        let hi = rows.partition_point(|&r| (r as usize) < ov_end - morsel_start);
-                        (&rows[lo..hi], morsel_start, page_row_base)
-                    });
+                    let subset = page.active.map(|rows| (rows, morsel_start, page_row_base));
 
                     if let DataType::Decimal(p, s) = dt {
                         let v = decimal::gather_plain(
@@ -1150,17 +970,16 @@ fn gather_payload_column_from_chunk(
                         )?;
                         emitted_so_far += v.len();
                         plain_pieces.push(v);
-                        page_row_base = page_end;
                         continue;
                     }
                     if *dt == DataType::Utf8
                         && parsed.encoding == Encoding::PLAIN
                         && compression != Compression::UNCOMPRESSED
-                        && is_comp
+                        && page.is_comp
                         && subset.is_none()
                         && local_start == 0
                         && local_end == parsed.page_rows
-                        && raw_page.uncompressed_size > v2_prefix
+                        && page.raw.uncompressed_size > page.v2_prefix
                     {
                         let offset =
                             parsed.values_buf.as_ptr() as usize - page_bytes.as_ptr() as usize;
@@ -1175,52 +994,31 @@ fn gather_payload_column_from_chunk(
                         )?;
                         emitted_so_far += text.len();
                         plain_pieces.push(text);
-                        page_row_base = page_end;
                         continue;
                     }
-                    if let Some((rows, base, page)) = subset.filter(|_| {
+                    if let Some((rows, base, page_base)) = subset.filter(|_| {
                         *dt == DataType::Utf8 && col_meta.column_type() == PhysicalType::BYTE_ARRAY
                     }) {
                         let text = super::rle_bitpack::gather_plain_utf8(
                             parsed.values_buf,
                             parsed.page_rows,
                             parsed.valid_bm.as_ref(),
-                            rows.iter().map(|&r| base + r as usize - page),
+                            rows.iter().map(|&r| base + r as usize - page_base),
                         )?;
                         emitted_so_far += text.len();
                         plain_pieces.push(text);
-                        page_row_base = page_end;
                         continue;
                     }
-                    let dense = if parsed.encoding == Encoding::RLE {
-                        decode_rle_bool_values(
-                            parsed.values_buf,
-                            parsed.non_null_count,
-                            &mut scratch.rle_buf,
-                        )?
-                    } else {
-                        decode_plain_values(parsed.values_buf, parsed.non_null_count, dt, col_meta)?
-                    };
-                    let full_page_vec = match &parsed.valid_bm {
-                        None => dense,
-                        Some(bm) => expand_plain_with_nulls(&dense, bm, parsed.page_rows, dt)?,
-                    };
+                    let full_page_vec =
+                        decode_plain_or_rle_page(&parsed, dt, col_meta, &mut scratch.rle_buf)?;
 
-                    if let Some(act) = active_rows {
-                        let lo_m = (ov_start - morsel_start) as u32;
-                        let hi_m = (ov_end - morsel_start) as u32;
-                        let s_pos = act.partition_point(|&r| r < lo_m);
-                        let e_pos = act.partition_point(|&r| r < hi_m);
-                        if s_pos < e_pos {
-                            let mut rel_idx = Vec::with_capacity(e_pos - s_pos);
-                            for &m_row in &act[s_pos..e_pos] {
-                                let p_row =
-                                    ((morsel_start + m_row as usize) - page_row_base) as u32;
-                                rel_idx.push(p_row);
-                            }
-                            emitted_so_far += rel_idx.len();
-                            plain_pieces.push(full_page_vec.take(&rel_idx));
-                        }
+                    if let Some(rows) = page.active {
+                        let rel_idx: Vec<u32> = rows
+                            .iter()
+                            .map(|&m_row| ((morsel_start + m_row as usize) - page_row_base) as u32)
+                            .collect();
+                        emitted_so_far += rel_idx.len();
+                        plain_pieces.push(full_page_vec.take(&rel_idx));
                     } else {
                         let slice = full_page_vec.slice(local_start, local_end - local_start);
                         emitted_so_far += local_end - local_start;
@@ -1230,11 +1028,9 @@ fn gather_payload_column_from_chunk(
             }
             _ => return Ok(None),
         }
-
-        page_row_base = page_end;
     }
 
-    if page_row_base < target_end || emitted_so_far != expected_out {
+    if cursor.page_row_base() < target_end || emitted_so_far != expected_out {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Parquet column ended before all requested payload rows were read",
         )));
@@ -1257,12 +1053,5 @@ fn gather_payload_column_from_chunk(
         plain_pieces.push(vector);
     }
 
-    if plain_pieces.len() == 1 {
-        Ok(Some(plain_pieces.into_iter().next().unwrap()))
-    } else {
-        let refs: Vec<&Vector> = plain_pieces.iter().collect();
-        Ok(Some(
-            Vector::concat(dt, &refs).map_err(IoError::from_vector)?,
-        ))
-    }
+    Ok(Some(concat_pieces(plain_pieces, dt)?))
 }
