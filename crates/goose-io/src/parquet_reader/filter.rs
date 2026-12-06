@@ -414,8 +414,12 @@ fn for_each_early_predicate<'a>(
     }
 }
 
-fn cmp_int_interval(op: BinaryOp, lit: &ScalarValue) -> Option<(i128, i128)> {
-    let v = scalar_as_i128(lit)?;
+fn cmp_int_interval(
+    op: BinaryOp,
+    lit: &ScalarValue,
+    dt: Option<&DataType>,
+) -> Option<(i128, i128)> {
+    let v = scalar_as_i128(lit, dt)?;
     match op {
         BinaryOp::Eq => Some((v, v)),
         BinaryOp::Lt => Some((i128::MIN, v.saturating_sub(1))),
@@ -426,12 +430,13 @@ fn cmp_int_interval(op: BinaryOp, lit: &ScalarValue) -> Option<(i128, i128)> {
     }
 }
 
-fn pred_int_interval(pred: &EarlyPredicate) -> Option<(i128, i128)> {
+fn pred_int_interval(pred: &EarlyPredicate, dt: &DataType) -> Option<(i128, i128)> {
     match pred {
-        EarlyPredicate::Cmp { op, lit } => cmp_int_interval(*op, lit),
-        EarlyPredicate::Between { low, high } => {
-            Some((scalar_as_i128(low)?, scalar_as_i128(high)?))
-        }
+        EarlyPredicate::Cmp { op, lit } => cmp_int_interval(*op, lit, Some(dt)),
+        EarlyPredicate::Between { low, high } => Some((
+            scalar_as_i128(low, Some(dt))?,
+            scalar_as_i128(high, Some(dt))?,
+        )),
         _ => None,
     }
 }
@@ -448,27 +453,29 @@ fn is_rg_tautology(
     match pred {
         EarlyPredicate::IsNotNull => true,
         EarlyPredicate::Cmp { op, lit } => {
-            scalar_compatible_with_col(lit, dt) && covers_int_range(*op, lit, col_stats)
+            scalar_compatible_with_col(lit, dt) && covers_int_range(*op, lit, dt, col_stats)
         }
         _ => false,
     }
 }
 
 /// Combined continuous selectivity for all predicates on one column in a row group.
-/// Integer range bounds (`Cmp`/`Between`) on the same column are intersected into a
-/// single interval before computing overlap against row-group min/max statistics.
+/// Discrete range bounds (`Cmp`/`Between` on integer, date/timestamp, or fixed-scale
+/// decimal columns) on the same column are intersected into a single interval before
+/// computing overlap against row-group min/max statistics.
 fn stage_rg_selectivity(
     preds: &[EarlyPredicate],
+    dt: &DataType,
     non_null: bool,
     col_stats: Option<&ColumnStats>,
 ) -> f64 {
-    let rg_bounds = rg_int_bounds(col_stats);
+    let rg_bounds = rg_int_bounds(col_stats, Some(dt));
     let stats_span = rg_bounds.map(|(lo, hi)| (hi - lo) as f64 + 1.0);
     let mut int_range: Option<(i128, i128)> = None;
     let mut sel = 1.0;
     for pred in preds {
         if rg_bounds.is_some() {
-            if let Some((lo, hi)) = pred_int_interval(pred) {
+            if let Some((lo, hi)) = pred_int_interval(pred, dt) {
                 int_range = Some(match int_range {
                     Some((a, b)) => (a.max(lo), b.min(hi)),
                     None => (lo, hi),
@@ -598,10 +605,11 @@ pub(super) fn collect_early_stages(
                 .get(&col_idx)
                 .map(|(nn, st)| (*nn, st.as_ref()))
                 .unwrap_or((false, None));
+            let dt = &full_schema.field(col_idx).data_type;
             FilterStage {
                 col_idx,
                 output_pos: col_idx_to_out_pos.get(&col_idx).copied(),
-                est_selectivity: stage_rg_selectivity(&preds, non_null, col_stats),
+                est_selectivity: stage_rg_selectivity(&preds, dt, non_null, col_stats),
                 compressed_bytes: rg_meta.column(col_idx).compressed_size(),
                 preds,
             }
@@ -652,24 +660,53 @@ pub(crate) fn collect_table_early_predicates(
     out
 }
 
-fn scalar_as_i128(sv: &ScalarValue) -> Option<i128> {
+fn scalar_as_i128(sv: &ScalarValue, dt: Option<&DataType>) -> Option<i128> {
+    if let Some(target @ DataType::Decimal(..)) = dt {
+        let cast = if sv.data_type() == *target {
+            sv.clone()
+        } else {
+            sv.cast_to(target).ok()?
+        };
+        return match cast {
+            ScalarValue::Decimal128(v, ..)
+                if cast
+                    .sql_partial_cmp(sv)
+                    .is_some_and(std::cmp::Ordering::is_eq) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        };
+    }
     match sv {
         ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(*v as i128),
         ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(*v as i128),
+        ScalarValue::Decimal128(v, ..) if dt.is_none() => Some(*v),
         _ => None,
     }
 }
 
-fn rg_int_bounds(col_stats: Option<&ColumnStats>) -> Option<(i128, i128)> {
+fn rg_int_bounds(col_stats: Option<&ColumnStats>, dt: Option<&DataType>) -> Option<(i128, i128)> {
     let st = col_stats?;
-    let lo = scalar_as_i128(st.min.as_ref()?)?;
-    let hi = scalar_as_i128(st.max.as_ref()?)?;
+    let min = st.min.as_ref()?;
+    let max = st.max.as_ref()?;
+    if min.data_type() != max.data_type() {
+        return None;
+    }
+    let lo = scalar_as_i128(min, dt)?;
+    let hi = scalar_as_i128(max, dt)?;
     (hi >= lo).then_some((lo, hi))
 }
 
 /// The estimated pass rate can round to one even when an endpoint fails the predicate.
-fn covers_int_range(op: BinaryOp, lit: &ScalarValue, stats: Option<&ColumnStats>) -> bool {
-    let Some(((lo, hi), value)) = rg_int_bounds(stats).zip(scalar_as_i128(lit)) else {
+fn covers_int_range(
+    op: BinaryOp,
+    lit: &ScalarValue,
+    dt: &DataType,
+    stats: Option<&ColumnStats>,
+) -> bool {
+    let Some(((lo, hi), value)) = rg_int_bounds(stats, Some(dt)).zip(scalar_as_i128(lit, Some(dt)))
+    else {
         return false;
     };
     match op {
@@ -700,7 +737,7 @@ fn estimate_int_rf_selectivity(
     col_stats: Option<&ColumnStats>,
 ) -> f64 {
     let clamped = estimated_selectivity.clamp(1e-6, 1.0);
-    if let Some((rg_lo, rg_hi)) = rg_int_bounds(col_stats) {
+    if let Some((rg_lo, rg_hi)) = rg_int_bounds(col_stats, None) {
         let range_sel = estimate_rg_int_overlap(rg_lo, rg_hi, min, max);
         return if has_exact_or_bloom {
             range_sel.min(clamped)
@@ -756,8 +793,8 @@ pub(super) fn estimate_cmp_rg_selectivity(
     if op == BinaryOp::Eq {
         return None;
     }
-    let (rg_lo, rg_hi) = rg_int_bounds(col_stats)?;
-    let (lo, hi) = cmp_int_interval(op, lit)?;
+    let (rg_lo, rg_hi) = rg_int_bounds(col_stats, None)?;
+    let (lo, hi) = cmp_int_interval(op, lit, None)?;
     Some(estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi))
 }
 

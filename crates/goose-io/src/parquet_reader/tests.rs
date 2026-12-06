@@ -291,6 +291,51 @@ fn same_column_cmp_bounds_match_between_selectivity() {
         split_stages[0].est_selectivity,
         between_stages[0].est_selectivity
     );
+
+    // Contradictory bounds (x > 30 AND x < 20) collapse to an empty interval (0.0).
+    let impossible = [
+        goose_ir::col("x").gt(goose_ir::lit(30_i64)),
+        goose_ir::col("x").lt(goose_ir::lit(20_i64)),
+    ];
+    let impossible_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &impossible);
+    assert_eq!(impossible_stages[0].est_selectivity, 0.0);
+
+    // Fixed-scale Decimal column `<` uses RG min/max statistics rather than constant 0.5.
+    let dec_ty =
+        parse_message_type("message root { REQUIRED INT64 qty (DECIMAL(15, 2)); }").unwrap();
+    let dec_desc = Arc::new(SchemaDescriptor::new(Arc::new(dec_ty)));
+    let dec_schema = Schema::new(vec![Field::new("qty", DataType::Decimal(15, 2), false)]);
+    let dec_sel = |min_scaled: i64, max_scaled: i64| {
+        let st = Statistics::Int64(ValueStatistics::new(
+            Some(min_scaled),
+            Some(max_scaled),
+            None,
+            Some(0),
+            false,
+        ));
+        let col = ColumnChunkMetaData::builder(dec_desc.column(0))
+            .set_total_compressed_size(10_000)
+            .set_total_uncompressed_size(100_000)
+            .set_statistics(st)
+            .build()
+            .unwrap();
+        let rg = RowGroupMetaData::builder(dec_desc.clone())
+            .set_num_rows(10_000)
+            .set_column_metadata(vec![col])
+            .build()
+            .unwrap();
+        let pred = [
+            goose_ir::col("qty").lt(goose_ir::Expr::Literal(ScalarValue::Decimal128(
+                2400, 15, 2,
+            ))),
+        ];
+        super::filter::collect_early_stages(&[0], &dec_schema, &rg, None, &[], &pred)[0]
+            .est_selectivity
+    };
+    let narrow_dec = dec_sel(100, 5000);
+    let wide_dec = dec_sel(100, 10000);
+    assert!(narrow_dec > wide_dec && narrow_dec < 0.5 && wide_dec < 0.3);
 }
 
 #[test]
