@@ -673,7 +673,7 @@ impl DistinctAggregation<'_> {
                 false,
                 Some(&mut charge),
             )?;
-            charge.try_resize(state.approx_memory_bytes())
+            state.charge_to(&mut charge)
         });
         match attempt {
             Ok(()) => {
@@ -1059,4 +1059,105 @@ fn ordered_float_key(value: f64) -> u64 {
 
 fn float_from_key(key: u64) -> f64 {
     f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN })
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::AggFunc;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::OperatorMetrics;
+
+    #[test]
+    fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let n = 1_000usize;
+        let keys: Vec<ScalarValue> = (0..n)
+            .map(|i| ScalarValue::Utf8(format!("{i:06}_{}", "x".repeat(500))))
+            .collect();
+        let vals: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+        let batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &keys).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let probe_pool = MemoryPool::unbounded();
+        let mut probe_buf = SpillableBatchBuffer::new(
+            Some(probe_pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "Probe",
+        );
+        probe_buf.push(batch.clone()).unwrap();
+        let input_bytes = probe_pool.reserved_bytes();
+        drop(probe_buf);
+
+        let pool = MemoryPool::unbounded();
+        let mut in_buf = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "DistinctInput",
+        );
+        in_buf.push(batch.slice(0, n / 2)).unwrap();
+        in_buf.push(batch.slice(n / 2, n - n / 2)).unwrap();
+        let input = in_buf.finish().unwrap();
+
+        let agg_expr = Expr::Aggregate {
+            func: AggFunc::Count,
+            args: vec![col("v")],
+            distinct: true,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        };
+        let exec = HashAggExec::new(
+            vec![col("k")],
+            &[agg_expr],
+            &schema,
+            HashAggMode::Single,
+            out_schema,
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        let distinct = DistinctAggregation {
+            exec: &exec,
+            resources: crate::operators::distinct::SetResources {
+                pool: Some(pool.clone()),
+                spill: None,
+                metrics: OperatorMetrics::new_arc(),
+            },
+            batch_size: 1024,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        let out = distinct.evaluate(input, 1).unwrap().into_batches().unwrap();
+        let total_rows: usize = out.iter().map(RowVector::active_rows).sum();
+        assert_eq!(total_rows, n);
+        let peak = pool.peak_bytes();
+        assert!(
+            peak < input_bytes * 2,
+            "peak memory ({peak}) double-charged the shared string slab (input_bytes={input_bytes})"
+        );
+        drop(out);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

@@ -78,6 +78,36 @@ fn permutation_swaps(indices: &[usize], width: usize) -> Option<Vec<(usize, usiz
     Some(swaps)
 }
 
+fn rollup_memory_limit(pool: Option<&Arc<MemoryPool>>, config: &ExecutionConfig) -> Option<usize> {
+    pool.filter(|p| p.is_bounded())
+        .map(|p| p.limit_bytes())
+        .or(config.memory_limit_bytes)
+}
+
+fn ingest_rollup_driver<'a>(
+    agg: &HashAggExec,
+    partial_schema: &Arc<Schema>,
+    indices: &[usize],
+    batches: impl Iterator<Item = &'a RowVector>,
+    pool: Option<&Arc<MemoryPool>>,
+) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {
+    let mut state = agg.new_driver_state();
+    let mut charge = MemoryReservation::new(pool.cloned(), "CascadingRollupState");
+    for b in batches {
+        let mut projected = RowVector::new_with_rows(
+            Arc::clone(partial_schema),
+            indices.iter().map(|&i| b.column(i).clone()).collect(),
+            b.num_rows,
+        )
+        .map_err(ExecError::from_vector)?;
+        projected.selection = b.selection.clone();
+        agg.ingest_driver_batch(&mut state, &projected, Some(&mut charge))?;
+        state.charge_to(&mut charge)?;
+    }
+    state.finish_ingest(&mut charge)?;
+    Ok((state, charge))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The executor consumes the grouping operator inputs and driver configuration"
@@ -238,26 +268,19 @@ pub(crate) fn execute(
             agg.enable_shared_partitions(
                 &partial_schema,
                 config.num_drivers,
-                config.memory_limit_bytes,
+                rollup_memory_limit(pool, config),
                 false,
             );
             agg.size_rollup_partitions(rows, count);
             let tasks = (0..count).collect::<Vec<_>>();
             let states = run_partition_merge_tasks(tasks, count, |d| {
-                let mut state = agg.new_driver_state();
-                let mut charge = MemoryReservation::new(pool.cloned(), "CascadingRollupState");
-                for (b, _) in batches.iter().skip(d).step_by(count) {
-                    let mut projected = RowVector::new_with_rows(
-                        partial_schema.clone(),
-                        indices.iter().map(|&i| b.column(i).clone()).collect(),
-                        b.num_rows,
-                    )
-                    .map_err(ExecError::from_vector)?;
-                    projected.selection = b.selection.clone();
-                    agg.ingest_driver_batch(&mut state, &projected, Some(&mut charge))?;
-                    state.charge_to(&mut charge)?;
-                }
-                Ok(vec![(state, charge)])
+                Ok(vec![ingest_rollup_driver(
+                    &agg,
+                    &partial_schema,
+                    &indices,
+                    batches.iter().skip(d).step_by(count).map(|(b, _)| b),
+                    pool,
+                )?])
             })?;
             // Ingestion used Final to merge state columns. Both the next level and
             // this level's output consume the combined states without evaluating raw arguments.
@@ -600,5 +623,72 @@ mod tests {
         assert_eq!(limited.reserved_bytes(), 0);
         assert_eq!(grouped, ungrouped);
         assert_eq!(grouped.len(), 10); // 6 level-0 + 3 level-1 + 1 grand total
+    }
+
+    #[test]
+    fn cascading_rollup_uses_bounded_pool_limit_and_finishes_ingest() {
+        let bounded = MemoryPool::new(4 * 1024 * 1024);
+        let unbounded = MemoryPool::unbounded();
+        let cfg = ExecutionConfig::default().with_num_drivers(2);
+        assert_eq!(
+            rollup_memory_limit(Some(&bounded), &cfg),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(rollup_memory_limit(Some(&unbounded), &cfg), None);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let mut agg = HashAggExec::new(
+            vec![col("k")],
+            &[goose_ir::count(col("c"))],
+            &schema,
+            HashAggMode::Final,
+            Arc::clone(&schema),
+            16,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&unbounded));
+        agg.enable_shared_partitions(
+            &schema,
+            2,
+            rollup_memory_limit(Some(&unbounded), &cfg),
+            false,
+        );
+        agg.size_rollup_partitions(40_000, 2);
+
+        let mk_batch = |start: i64, len: usize| {
+            let ks: Vec<_> = (start..start + len as i64)
+                .map(ScalarValue::Int64)
+                .collect();
+            let cs = vec![ScalarValue::Int64(1); len];
+            RowVector::new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &cs).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        let batches = [mk_batch(0, 20_000), mk_batch(20_000, 20_000)];
+        let (state, charge) =
+            ingest_rollup_driver(&agg, &schema, &[0, 1], batches.iter(), Some(&unbounded)).unwrap();
+        let DriverAggState::Radix(stage) = state else {
+            panic!("expected radix driver state after exceeding local threshold");
+        };
+        let total_reserved = unbounded.reserved_bytes();
+        assert!(total_reserved > 0);
+        let driver_bytes = charge.bytes();
+        drop(charge);
+        let piece_reserved = unbounded.reserved_bytes();
+        assert!(
+            piece_reserved > 0 && driver_bytes < total_reserved,
+            "finish_ingest must transfer radix partition reservations off the driver charge (total={total_reserved}, driver={driver_bytes}, pieces={piece_reserved})"
+        );
+        drop(stage);
+        assert_eq!(unbounded.reserved_bytes(), 0);
     }
 }
