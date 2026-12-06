@@ -544,6 +544,21 @@ fn join(
             // A producer can send mergeable states when the exchange can route
             // those states on the same keys. Final above the join combines states
             // for groups that occurred on more than one producer.
+            // Every partial key other than a join key already comes from GROUP BY.
+            // The unique Final fast path can carry a single join key through either
+            // equal column. Keep Partial on the receiver so it sees the whole group.
+            let keeps_join_key = || {
+                let [(left, right)] = on.as_slice() else {
+                    return false;
+                };
+                let schema = fs.merge(&ds);
+                let slot = |e: &Expr| goose_ir::properties::direct_slot(e, &schema);
+                let key_slots = [slot(left), slot(right)];
+                groups
+                    .iter()
+                    .filter_map(slot)
+                    .any(|i| key_slots.contains(&Some(i)))
+            };
             let exchange = match fact.as_ref() {
                 PhysicalPlan::Exchange {
                     input,
@@ -552,6 +567,7 @@ fn join(
                     Partitioning::Broadcast => Some((input, partitioning)),
                     Partitioning::Hash(route, _)
                         if !args.is_empty()
+                            && !keeps_join_key()
                             && route.iter().all(|key| {
                                 matches!(key, Expr::Column { .. }) && keys.contains(key)
                             }) =>
@@ -979,6 +995,30 @@ mod tests {
             )
             .unwrap()
             .is_none());
+            if route == Partitioning::Hash(vec![col("fk")], 4) {
+                for retained in [col("pk"), col("fk")] {
+                    let rewritten = join(
+                        &input,
+                        &[col("label"), retained],
+                        &[goose_ir::sum(amount.clone())],
+                        &HashMap::new(),
+                        None,
+                        &schema,
+                        AggregatePlacement::Distributed,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let PhysicalPlan::Project { input, .. } = rewritten else {
+                        panic!("expected eager projection")
+                    };
+                    let PhysicalPlan::HashJoin { right, .. } = *input else {
+                        panic!("expected join")
+                    };
+                    assert!(matches!(*right, PhysicalPlan::HashAgg {
+                        mode: HashAggMode::Partial, input, ..
+                    } if matches!(*input, PhysicalPlan::Exchange { .. })));
+                }
+            }
             for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount.clone())] {
                 let rewritten = join(
                     &input,
