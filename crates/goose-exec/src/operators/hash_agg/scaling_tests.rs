@@ -1817,7 +1817,7 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
     .unwrap()
     .with_memory_pool(Some(&pool));
     let keys = (-44..0).map(ScalarValue::Int32).collect::<Vec<_>>();
-    let batch = scalar_batch(schema, &[&keys]);
+    let batch = scalar_batch(schema.clone(), &[&keys]);
     let mut state = agg.new_driver_state();
     let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
     agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
@@ -1828,23 +1828,64 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
     // existing groups are selected and their 22 row indices fit comfortably.
     let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
     competitor.try_grow(pool.available_bytes() - 512).unwrap();
-    let selected = (0..44).map(|r| r % 2 == 0).collect::<Vec<_>>();
-    agg.ingest_driver_batch(
-        &mut state,
-        &batch.with_selection(goose_vector::SelectivityVector::from_bitmap(
-            Bitmap::from_bools(&selected),
-        )),
-        Some(&mut driver),
-    )
-    .unwrap();
+    // A million physical dictionary indices point to the same 44 keys. Only the
+    // first 22 indices are active. Exact admission must not expand that backing.
+    let physical = 1 << 20;
+    let labels = Arc::clone(batch.column(0));
+    let dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        indices: (0..physical)
+            .map(|i| (i % 44) as u32)
+            .collect::<Vec<_>>()
+            .into(),
+        values: labels,
+        nulls: None,
+    }));
+    let selected = (0..physical).map(|r| r < 22).collect::<Vec<_>>();
+    let selection = goose_vector::SelectivityVector::from_bitmap(Bitmap::from_bools(&selected));
+    let flat = Arc::new(Vector::Flat(goose_vector::FlatVector::Int32 {
+        values: vec![-44; physical].into(),
+        nulls: None,
+    }));
+    for column in [flat, dict] {
+        let hits = RowVector::new(schema.clone(), vec![column])
+            .unwrap()
+            .with_selection(selection.clone());
+        agg.ingest_driver_batch(&mut state, &hits, Some(&mut driver))
+            .unwrap();
+    }
+
+    // Distinct misses need temporary row references. A denied reservation must
+    // leave all counts untouched, including a hit at the start of the batch.
+    competitor.try_grow(pool.available_bytes() - 64).unwrap();
+    let values = (0..22)
+        .map(|i| ScalarValue::Int32(if i == 0 { -1 } else { i }))
+        .collect::<Vec<_>>();
+    let misses = scalar_batch(schema, &[&values]);
+    let err = agg
+        .ingest_driver_batch(&mut state, &misses, Some(&mut driver))
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert!(
+        err.message.contains("HashAggAdmissionMisses"),
+        "{}",
+        err.message
+    );
+    assert_eq!(pool.available_bytes(), 64);
+    drop(competitor);
+    agg.ingest_driver_batch(&mut state, &misses, Some(&mut driver))
+        .unwrap();
     let batches = agg.finalize_parallel(vec![state], 1, 128).unwrap();
-    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 44);
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 65);
     for b in batches {
         for row in 0..b.num_rows {
             let key = b.column(0).get_scalar(row).as_integer().unwrap();
             assert_eq!(
                 b.column(1).get_scalar(row),
-                ScalarValue::Int64(if key % 2 == 0 { 2 } else { 1 })
+                ScalarValue::Int64(match key {
+                    -44 => 24,
+                    -43..=-23 | -1 => 2,
+                    _ => 1,
+                })
             );
         }
     }

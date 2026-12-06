@@ -226,33 +226,31 @@ pub enum Vector {
 }
 
 impl Vector {
-    /// Borrows a Variant value, returning `None` for SQL NULL or a non-Variant vector.
-    pub fn variant_at(&self, mut row: usize) -> Option<VariantRef<'_>> {
-        let mut vector = self;
-        loop {
-            match vector {
-                Vector::Constant(c) => {
-                    return match &c.value {
-                        ScalarValue::Variant(v) => Some(v.as_ref()),
-                        _ => None,
-                    };
-                }
-                Vector::Dictionary(d) => {
-                    if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                        return None;
-                    }
-                    row = d.indices[row] as usize;
-                    vector = &d.values;
-                }
-                Vector::Flat(FlatVector::Variant {
-                    slices,
-                    arena,
-                    nulls,
-                }) if nulls.as_ref().is_none_or(|n| n.is_set(row)) => {
-                    return Some(slices[row].as_variant(arena.as_slice()));
-                }
-                Vector::Flat(_) => return None,
+    /// Resolve dictionary indices and validity without materializing the column.
+    /// A non-null row points into the underlying flat or constant vector.
+    pub fn decoded_row(&self, mut row: usize) -> Option<(&Vector, usize)> {
+        let mut source = self;
+        while let Vector::Dictionary(dict) = source {
+            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+                return None;
             }
+            row = dict.indices[row] as usize;
+            source = &dict.values;
+        }
+        (!source.is_null(row)).then_some((source, row))
+    }
+
+    /// Borrows a Variant value, returning `None` for SQL NULL or a non-Variant vector.
+    pub fn variant_at(&self, row: usize) -> Option<VariantRef<'_>> {
+        match self.decoded_row(row)? {
+            (Vector::Constant(c), _) => match &c.value {
+                ScalarValue::Variant(v) => Some(v.as_ref()),
+                _ => None,
+            },
+            (Vector::Flat(FlatVector::Variant { slices, arena, .. }), i) => {
+                Some(slices[i].as_variant(arena.as_slice()))
+            }
+            _ => None,
         }
     }
 

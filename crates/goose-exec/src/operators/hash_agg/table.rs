@@ -532,7 +532,17 @@ pub(crate) enum KeyColReader<'a> {
 }
 
 impl<'a> KeyColReader<'a> {
-    fn from_flat(flat: &'a FlatVector) -> Self {
+    /// Return the borrowed cell's reader and physical index, including outer dictionary NULLs.
+    pub(super) fn cell(column: &'a Vector, row: usize) -> (Self, usize) {
+        match column.decoded_row(row) {
+            Some((Vector::Flat(f), i)) => (Self::from_flat(f), i),
+            Some((Vector::Constant(c), i)) => (Self::Const(&c.value), i),
+            None => (Self::Const(&ScalarValue::Null(DataType::Null)), 0),
+            Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
+        }
+    }
+
+    pub(super) fn from_flat(flat: &'a FlatVector) -> Self {
         match flat {
             FlatVector::Int8 { .. }
             | FlatVector::Int16 { .. }
@@ -922,7 +932,7 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     const CACHE_HASH: bool = true;
     const TAG_SLOTS: bool = false;
     /// Verify a hash match while counting new groups before a slot replacement.
-    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool;
+    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool;
     const SEPARATE_NULL: bool = false;
     fn hash_at(&self, hashes: &[u64], group: usize) -> u64 {
         hashes[group]
@@ -1361,8 +1371,9 @@ impl I64KeyStore {
 
 impl GroupKeyStore for I64KeyStore {
     const SEPARATE_NULL: bool = true;
-    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
-        let bits = columns[0].word(row).expect("non-null integral key");
+    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+        let (reader, row) = KeyColReader::cell(&columns[0], row);
+        let bits = reader.word(row).expect("non-null integral key");
         let key = match self.key_type {
             DataType::Int8 => i64::from(bits as i8),
             DataType::Int16 => i64::from(bits as i16),
@@ -1640,8 +1651,9 @@ pub(crate) struct Utf8KeyStore {
 
 impl GroupKeyStore for Utf8KeyStore {
     const SEPARATE_NULL: bool = true;
-    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
-        match &columns[0] {
+    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+        let (reader, row) = KeyColReader::cell(&columns[0], row);
+        match &reader {
             KeyColReader::Utf8 { views, buffers, .. } => {
                 eq_stored_str_view(self.views[group], &self.arena, views[row], buffers)
             }
@@ -1990,10 +2002,11 @@ pub(crate) struct RowMergeCtx {
 }
 
 impl GroupKeyStore for RowKeyStore {
-    fn equals_input(&self, group: usize, columns: &[KeyColReader<'_>], row: usize) -> bool {
-        self.compare_order
-            .iter()
-            .all(|&i| self.key_cols[i].eq_reader(group, &columns[i], row))
+    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+        self.compare_order.iter().all(|&i| {
+            let (reader, pos) = KeyColReader::cell(&columns[i], row);
+            self.key_cols[i].eq_reader(group, &reader, pos)
+        })
     }
     type Config = Vec<DataType>;
     type EmitBacking = Vec<Arc<Vec<StringBuffer>>>;

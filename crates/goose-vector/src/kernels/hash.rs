@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use goose_ir::hash::hash_bytes;
 use goose_ir::hash::hash_bytes_with_seed;
 use goose_ir::hash::hash_u64;
@@ -50,6 +52,35 @@ pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: us
     } else {
         hash_vector(vec, hashes, index != 0);
     }
+}
+
+/// Hash one selected row with the same key encoding as `hash_key_column`.
+/// Dictionary indices and variable-width values are borrowed in place.
+pub fn hash_key_row(columns: &[Arc<Vector>], row: usize) -> u64 {
+    fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
+        match column.decoded_row(row) {
+            None => NULL_HASH,
+            Some((Vector::Constant(c), _)) => hash_scalar::<PAIR>(&c.value),
+            Some((Vector::Flat(flat), i)) => match flat {
+                FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
+                FlatVector::Binary { views, buffers, .. } => {
+                    hash_bytes(views[i].0.as_bytes(buffers))
+                }
+                FlatVector::Variant { slices, arena, .. } => {
+                    hash_value(slices[i].as_variant(arena))
+                }
+                fixed => hash_scalar::<PAIR>(&fixed.get_scalar(i)),
+            },
+            Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
+        }
+    }
+    if let [a, b] = columns {
+        return extend::<true>(component::<true>(a, row), component::<true>(b, row));
+    }
+    let (first, rest) = columns.split_first().expect("a grouping key has columns");
+    rest.iter().fold(component::<false>(first, row), |h, c| {
+        extend::<false>(h, component::<false>(c, row))
+    })
 }
 
 #[inline]

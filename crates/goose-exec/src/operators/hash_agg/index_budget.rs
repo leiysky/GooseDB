@@ -25,7 +25,6 @@ use super::adaptive::DriverAggState;
 use super::table::AggHashTable;
 use super::table::GroupKeyStore;
 use super::table::KeyColReader;
-use super::table::ResolvedKeyVec;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 
@@ -135,126 +134,93 @@ fn admit_table<K: GroupKeyStore>(
         }));
     }
 
-    // Under pressure admit only genuinely new keys. Leave native dictionary
-    // code-to-group scratch intact so retry and ordinary hits can reuse it.
-    let num_rows = batch.num_rows;
-    let all = SelectivityVector::all(num_rows);
-    let rows = batch.selection.as_ref().unwrap_or(&all);
-    let inputs: Vec<_> = columns
-        .iter()
-        .map(|c| ResolvedKeyVec::from_vector(c))
-        .collect();
-    let readers: Vec<_> = inputs.iter().map(ResolvedKeyVec::as_reader).collect();
-    let mut hashes = vec![0; num_rows];
-    for (i, col) in columns.iter().enumerate() {
-        goose_vector::hash_key_column(col, &mut hashes, i, columns.len());
-    }
-    match state {
-        AdaptiveState::Local { table, .. } => {
-            let mut misses: Vec<_> = rows
-                .iter_selected()
-                .filter(|&r| missing(table, columns, &readers, hashes[r], r))
-                .collect();
-            let additional = new_groups(table, &readers, &hashes, &mut misses);
-            drop(misses);
-            table.admit_groups(additional, charge)?;
-        }
-        AdaptiveState::Partitioned {
-            partitions,
-            part_rows,
-            ..
-        } => {
-            for bucket in part_rows.iter_mut() {
-                bucket.clear();
-            }
-            for r in rows.iter_selected() {
-                let p = if K::SEPARATE_NULL && columns[0].is_null(r) {
-                    0
-                } else {
-                    (hashes[r] >> 48) as usize & (partitions.len() - 1)
-                };
-                part_rows[p].push(r);
-            }
-            for (table, selected) in partitions.iter_mut().zip(part_rows) {
-                if table.needs_slots(selected.len()) {
-                    selected.retain(|&r| missing(table, columns, &readers, hashes[r], r));
-                    let additional = new_groups(table, &readers, &hashes, selected);
-                    table.admit_groups(additional, charge)?;
-                }
-            }
-        }
-    }
+    let all = SelectivityVector::all(batch.num_rows);
+    let selected = batch.selection.as_ref().unwrap_or(&all);
+    let tables = match state {
+        AdaptiveState::Local { table, .. } => std::slice::from_mut(table),
+        AdaptiveState::Partitioned { partitions, .. } => partitions.as_mut_slice(),
+    };
+    admit_selected(tables, columns, selected, count, charge)?;
     Ok(None)
 }
 
-fn missing<K: GroupKeyStore>(
-    table: &AggHashTable<K>,
+// The common case scans the selection once. Batching the partition counts on
+// the stack also lets us free every temporary reservation before rehashing.
+fn admit_selected<K: GroupKeyStore>(
+    tables: &mut [AggHashTable<K>],
     columns: &[Arc<Vector>],
-    readers: &[KeyColReader<'_>],
-    hash: u64,
-    row: usize,
-) -> bool {
-    !(K::SEPARATE_NULL && columns[0].is_null(row)
-        || table.contains_key(hash, |gid| table.keys.equals_input(gid, readers, row)))
+    selected: &SelectivityVector,
+    upper: usize,
+    retained: &mut MemoryReservation,
+) -> exn::Result<(), ExecError> {
+    const COUNTERS: usize = 64;
+    let mask = tables.len() - 1;
+    for (block, tables) in tables.chunks_mut(COUNTERS).enumerate() {
+        let first = block * COUNTERS;
+        let mut additional = [0usize; COUNTERS];
+        {
+            let mut scratch =
+                MemoryReservation::new(retained.pool().cloned(), "HashAggAdmissionMisses");
+            let mut misses: Vec<(u64, usize)> = Vec::new();
+            for row in selected.iter_selected() {
+                if K::SEPARATE_NULL && columns[0].is_null(row) {
+                    continue;
+                }
+                let hash = goose_vector::hash_key_row(columns, row);
+                let part = (hash >> 48) as usize & mask;
+                let Some(table) = part.checked_sub(first).and_then(|i| tables.get(i)) else {
+                    continue;
+                };
+                if !table.needs_slots(upper)
+                    || table.contains_key(hash, |gid| table.keys.equals_input(gid, columns, row))
+                {
+                    continue;
+                }
+                if misses.len() == misses.capacity() {
+                    let old = misses.capacity();
+                    let target = old.max(1).saturating_mul(2);
+                    let entry = size_of::<(u64, usize)>();
+                    scratch.try_resize(target.saturating_add(old).saturating_mul(entry))?;
+                    misses.reserve_exact(target - old);
+                    scratch.shrink(old * entry);
+                }
+                misses.push((hash, row));
+            }
+            misses.sort_unstable_by_key(|&(hash, _)| hash);
+            for bucket in misses.chunk_by_mut(|a, b| a.0 == b.0) {
+                let part = (bucket[0].0 >> 48) as usize & mask;
+                let mut unique = 1;
+                for i in 1..bucket.len() {
+                    if !bucket[..unique].iter().any(|&(_, prior)| {
+                        columns.iter().all(|c| same_input(c, prior, bucket[i].1))
+                    }) {
+                        bucket.swap(unique, i);
+                        unique += 1;
+                    }
+                }
+                additional[part - first] += unique;
+            }
+        }
+        for (table, count) in tables.iter_mut().zip(additional) {
+            table.admit_groups(count, retained)?;
+        }
+    }
+    Ok(())
 }
 
-fn new_groups<K: GroupKeyStore>(
-    table: &AggHashTable<K>,
-    readers: &[KeyColReader<'_>],
-    hashes: &[u64],
-    misses: &mut [usize],
-) -> usize {
-    if !table.needs_slots(misses.len()) {
-        return 0;
-    }
-    misses.sort_unstable_by_key(|&r| hashes[r]);
-    let mut additional = 0;
-    for bucket in misses.chunk_by_mut(|a, b| hashes[*a] == hashes[*b]) {
-        let mut unique = 1;
-        for i in 1..bucket.len() {
-            let row = bucket[i];
-            if !bucket[..unique]
-                .iter()
-                .any(|&r| readers.iter().all(|c| equal_rows(c, row, r)))
-            {
-                bucket.swap(unique, i);
-                unique += 1;
+fn same_input(column: &Vector, a: usize, b: usize) -> bool {
+    // Non-null indices from the same column resolve to the same leaf vector.
+    match (column.decoded_row(a), column.decoded_row(b)) {
+        (None, None) | (Some((Vector::Constant(_), _)), Some(_)) => true,
+        (Some((Vector::Flat(flat), a)), Some((_, b))) => match KeyColReader::from_flat(flat) {
+            KeyColReader::Utf8 { views, buffers, .. } => {
+                views[a].as_bytes(buffers) == views[b].as_bytes(buffers)
             }
-        }
-        additional += unique;
-    }
-    additional
-}
-
-fn equal_rows(reader: &KeyColReader<'_>, a: usize, b: usize) -> bool {
-    match reader {
-        KeyColReader::Const(_) => true,
-        KeyColReader::Utf8 {
-            views,
-            buffers,
-            nulls,
-        } => {
-            match (
-                nulls.is_none_or(|n| n.is_set(a)),
-                nulls.is_none_or(|n| n.is_set(b)),
-            ) {
-                (true, true) => views[a].as_bytes(buffers) == views[b].as_bytes(buffers),
-                (left, right) => left == right,
+            KeyColReader::Variant { slices, arena, .. } => {
+                slices[a].as_variant(arena) == slices[b].as_variant(arena)
             }
-        }
-        KeyColReader::Variant {
-            slices,
-            arena,
-            nulls,
-        } => {
-            match (
-                nulls.is_none_or(|n| n.is_set(a)),
-                nulls.is_none_or(|n| n.is_set(b)),
-            ) {
-                (true, true) => slices[a].as_variant(arena) == slices[b].as_variant(arena),
-                (left, right) => left == right,
-            }
-        }
-        fixed => fixed.word(a) == fixed.word(b),
+            fixed => fixed.word(a) == fixed.word(b),
+        },
+        _ => false,
     }
 }

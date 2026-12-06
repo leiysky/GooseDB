@@ -119,6 +119,7 @@ pub use kernels::eval_string_upper_lower;
 pub use kernels::eval_unary_neg;
 pub use kernels::eval_unary_not;
 pub use kernels::hash_key_column;
+pub use kernels::hash_key_row;
 pub use kernels::hash_vector;
 pub use kernels::select_boolean;
 pub use kernels::try_cast_vector;
@@ -235,6 +236,48 @@ mod tests {
             kernels::hash_key_column(&Vector::Flat(dict.to_flat()), &mut flat_pair, index, 2);
             kernels::hash_key_column(&dict, &mut dictionary_pair, index, 2);
             assert_eq!(dictionary_pair, flat_pair);
+        }
+    }
+
+    #[test]
+    fn selected_key_hashes_match_batch_hashes_through_nested_dictionaries() {
+        let values = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("out of line grouping label".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("other".into()),
+            ],
+        )
+        .unwrap();
+        let dictionary = |values: Vector, indices: &[u32], valid: &[bool]| {
+            Vector::Dictionary(DictionaryVector {
+                values: Arc::new(values),
+                indices: AlignedBuffer::from_slice(indices),
+                nulls: Some(Bitmap::from_bools(valid)),
+            })
+        };
+        let labels = Arc::new(dictionary(
+            dictionary(values, &[0, 2, 1, 0], &[true, true, true, false]),
+            &[0, 1, 2, 3, 1],
+            &[true, true, true, true, false],
+        ));
+        let constant = Arc::new(Vector::Constant(ConstantVector {
+            value: ScalarValue::Int64(-42),
+            len: 5,
+        }));
+        for columns in [
+            vec![labels.clone()],
+            vec![constant.clone(), labels.clone()],
+            vec![labels.clone(), constant, labels],
+        ] {
+            let mut hashes = [0; 5];
+            for (i, col) in columns.iter().enumerate() {
+                hash_key_column(col, &mut hashes, i, columns.len());
+            }
+            for (row, expected) in hashes.into_iter().enumerate() {
+                assert_eq!(hash_key_row(&columns, row), expected);
+            }
         }
     }
 
