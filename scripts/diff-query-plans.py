@@ -356,14 +356,26 @@ def save_capture(
 
 
 def load_capture(capture_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+    if not capture_dir.is_dir():
+        raise ValueError(f"Plan capture directory does not exist: {capture_dir}")
+    plans: dict[str, str] = {}
+    for p in sorted(capture_dir.glob("*.plan"), key=lambda x: natural_sort_key(x.stem)):
+        plans[p.stem] = p.read_text(encoding="utf-8")
     manifest_path = capture_dir / "manifest.json"
     errors: dict[str, str] = {}
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         errors = manifest.get("failed", {})
-    plans: dict[str, str] = {}
-    for p in sorted(capture_dir.glob("*.plan"), key=lambda x: natural_sort_key(x.stem)):
-        plans[p.stem] = p.read_text(encoding="utf-8")
+        expected = set(manifest.get("captured", []))
+        actual = set(plans.keys())
+        if expected != actual:
+            missing = sorted(expected - actual, key=natural_sort_key)
+            extra = sorted(actual - expected, key=natural_sort_key)
+            raise ValueError(
+                f"Manifest mismatch in {capture_dir}: missing={missing}, extra={extra}"
+            )
+    if not plans and not errors:
+        raise ValueError(f"Empty plan capture directory: {capture_dir}")
     return plans, errors
 
 
@@ -563,6 +575,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
+    if report["total"] == 0:
+        print("Error: no query plans were compared (total=0)", file=sys.stderr)
+        return 1
     if report["failed"] > 0:
         return 1
     if args.expect_empty_diff and (
@@ -612,6 +627,18 @@ class PlanDiffSelfTest(unittest.TestCase):
         self.assertEqual(report["changed_queries"], ["q1"])
         self.assertIn("-HashAgg(Single)", report["diffs"]["q1"])
         self.assertIn("+HashAgg(Final)", report["diffs"]["q1"])
+
+    def test_load_capture_rejects_empty_dir_and_manifest_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty"
+            empty.mkdir()
+            with self.assertRaises(ValueError):
+                load_capture(empty)
+            mismatch = Path(tmp) / "mismatch"
+            save_capture(mismatch, {"q1": "== Physical Plan ==\nScan\n"}, {}, {})
+            (mismatch / "q1.plan").unlink()
+            with self.assertRaises(ValueError):
+                load_capture(mismatch)
 
 
 def build_parser() -> argparse.ArgumentParser:
