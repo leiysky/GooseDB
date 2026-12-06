@@ -155,6 +155,7 @@ fn admit_selected<K: GroupKeyStore>(
 ) -> exn::Result<(), ExecError> {
     const COUNTERS: usize = 64;
     let mask = tables.len() - 1;
+    let static_layout = tables.first().and_then(|t| t.keys.static_packed_layout());
     for (block, tables) in tables.chunks_mut(COUNTERS).enumerate() {
         let first = block * COUNTERS;
         let mut additional = [0usize; COUNTERS];
@@ -166,7 +167,10 @@ fn admit_selected<K: GroupKeyStore>(
                 if K::SEPARATE_NULL && columns[0].is_null(row) {
                     continue;
                 }
-                let hash = goose_vector::hash_key_row(columns, row);
+                let hash = match static_layout.as_ref() {
+                    Some(layout) => layout.hash_input_row(columns, row),
+                    None => goose_vector::hash_key_row(columns, row),
+                };
                 let part = (hash >> 48) as usize & mask;
                 let Some(table) = part.checked_sub(first).and_then(|i| tables.get(i)) else {
                     continue;

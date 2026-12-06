@@ -933,6 +933,9 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     const TAG_SLOTS: bool = false;
     /// Verify a hash match while counting new groups before a slot replacement.
     fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool;
+    fn static_packed_layout(&self) -> Option<super::packed::Layout> {
+        None
+    }
     const SEPARATE_NULL: bool = false;
     fn hash_at(&self, hashes: &[u64], group: usize) -> u64 {
         hashes[group]
@@ -2060,6 +2063,9 @@ impl GroupKeyStore for RowKeyStore {
             let (reader, pos) = KeyColReader::cell(&columns[i], row);
             self.key_cols[i].eq_reader(group, &reader, pos)
         })
+    }
+    fn static_packed_layout(&self) -> Option<super::packed::Layout> {
+        super::packed::Layout::static_fixed(&self.key_types)
     }
     type Config = Vec<DataType>;
     type EmitBacking = Vec<Arc<Vec<StringBuffer>>>;

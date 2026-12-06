@@ -329,8 +329,14 @@ impl GenericAggTable {
         let readers = resolved.each_ref().map(ResolvedKeyVec::as_reader);
         self.keys.prepare_batch_readers(&readers, 0);
         let mut hashes = [0; SLOTS];
-        for (i, key) in unique.iter().enumerate() {
-            goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
+        if let Some(layout) = super::packed::Layout::static_fixed(&self.keys.key_types) {
+            for (i, dst) in hashes[..used].iter_mut().enumerate() {
+                *dst = layout.hash_readers_row(&readers, i);
+            }
+        } else {
+            for (i, key) in unique.iter().enumerate() {
+                goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
+            }
         }
         for (i, hash) in hashes[..used].iter().enumerate() {
             seen[i] = self.find_or_insert_row(&readers, i, *hash);

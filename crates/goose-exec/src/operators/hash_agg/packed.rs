@@ -33,7 +33,7 @@ struct FieldBits {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Layout {
+pub(crate) struct Layout {
     fields: Vec<FieldBits>,
     bits: u32,
 }
@@ -160,6 +160,40 @@ impl Layout {
             return None;
         }
         Some(Self { fields, bits })
+    }
+
+    pub(super) fn hash_readers_row(&self, readers: &[KeyColReader<'_>], row: usize) -> u64 {
+        let mut word = 0u128;
+        for (&field, reader) in self.fields.iter().zip(readers) {
+            debug_assert!(matches!(field.enc, IntEnc::Full));
+            word |= match reader.word(row) {
+                Some(bits) => bits << field.offset,
+                None => 1u128 << field.null_bit.expect("static layout has null bits"),
+            };
+        }
+        self.hash_word(word)
+    }
+
+    pub(super) fn hash_input_row(&self, columns: &[Arc<Vector>], row: usize) -> u64 {
+        let mut word = 0u128;
+        for (&field, column) in self.fields.iter().zip(columns) {
+            debug_assert!(matches!(field.enc, IntEnc::Full));
+            let (reader, pos) = KeyColReader::cell(column, row);
+            word |= match reader.word(pos) {
+                Some(bits) => bits << field.offset,
+                None => 1u128 << field.null_bit.expect("static layout has null bits"),
+            };
+        }
+        self.hash_word(word)
+    }
+
+    #[inline]
+    fn hash_word(&self, word: u128) -> u64 {
+        if self.bits <= 64 {
+            goose_ir::hash::hash_u64(word as u64)
+        } else {
+            goose_ir::hash::hash_bytes(&word.to_le_bytes())
+        }
     }
 
     fn new(
@@ -975,5 +1009,133 @@ mod tests {
         assert_eq!(h_no_nulls[0], h_mixed[0]);
         assert_eq!(h_mixed[1], h_const[0]);
         assert_ne!(h_no_nulls[0], h_mixed[1]);
+
+        let layout = Layout::static_fixed(&types).unwrap();
+        assert_eq!(layout.hash_input_row(&batch_no_nulls, 0), h_no_nulls[0]);
+        assert_eq!(layout.hash_input_row(&batch_mixed, 0), h_mixed[0]);
+        assert_eq!(layout.hash_input_row(&batch_mixed, 1), h_mixed[1]);
+        assert_eq!(layout.hash_input_row(&batch_const_null, 0), h_const[0]);
+
+        let dict_col0 = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            indices: goose_vector::AlignedBuffer::from_slice(&[0, 1]),
+            values: Arc::new(
+                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
+                    .unwrap(),
+            ),
+            nulls: None,
+        }));
+        let batch_dict = vec![
+            dict_col0,
+            batch_mixed[1].clone(),
+            batch_mixed[2].clone(),
+            batch_mixed[3].clone(),
+            batch_mixed[4].clone(),
+        ];
+        assert_eq!(layout.hash_input_row(&batch_dict, 0), h_mixed[0]);
+        assert_eq!(layout.hash_input_row(&batch_dict, 1), h_mixed[1]);
+
+        // Also verify <= 64-bit u64 static layout parity between batch, readers, and input_row.
+        let narrow_types = [UInt8, Int16];
+        let narrow_layout = Layout::static_fixed(&narrow_types).unwrap();
+        let narrow_batch = vec![
+            Arc::new(
+                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(7), ScalarValue::Null(UInt8)])
+                    .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(&Int16, &[ScalarValue::Int16(-12), ScalarValue::Int16(42)])
+                    .unwrap(),
+            ),
+        ];
+        let mut narrow_hashes = Vec::new();
+        assert!(fill_static_hashes(
+            &narrow_types,
+            &narrow_batch,
+            &mut narrow_hashes
+        ));
+        let resolved: Vec<ResolvedKeyVec<'_>> = narrow_batch
+            .iter()
+            .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
+            .collect();
+        let readers: Vec<KeyColReader<'_>> =
+            resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+        for (row, &expected) in narrow_hashes.iter().enumerate() {
+            assert_eq!(narrow_layout.hash_input_row(&narrow_batch, row), expected);
+            assert_eq!(narrow_layout.hash_readers_row(&readers, row), expected);
+        }
+    }
+
+    #[test]
+    fn dictionary_pairs_and_flat_batches_share_static_packed_hashes() {
+        use DataType::*;
+        let key_types = vec![UInt8, Int16];
+        let mut table = GenericAggTable::new(key_types.clone(), Arc::new(vec![]), 16);
+        let left_vals = Arc::new(
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(1), ScalarValue::UInt8(2)]).unwrap(),
+        );
+        let right_vals = Arc::new(
+            Vector::from_scalars(&Int16, &[ScalarValue::Int16(10), ScalarValue::Int16(-20)])
+                .unwrap(),
+        );
+        let n = 64usize;
+        let left_indices: Vec<u32> = (0..n).map(|i| (i % 2) as u32).collect();
+        let right_indices: Vec<u32> = (0..n).map(|i| ((i / 2) % 2) as u32).collect();
+        let dict_keys = vec![
+            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                indices: goose_vector::AlignedBuffer::from_slice(&left_indices),
+                values: left_vals,
+                nulls: None,
+            })),
+            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                indices: goose_vector::AlignedBuffer::from_slice(&right_indices),
+                values: right_vals,
+                nulls: None,
+            })),
+        ];
+        let mut gids = Vec::new();
+        assert!(table
+            .dictionary_pairs(&dict_keys, &[], n, &mut gids)
+            .is_some());
+        assert_eq!(table.num_groups, 4);
+
+        let flat_keys = [
+            Arc::new(
+                Vector::from_scalars(
+                    &UInt8,
+                    &[
+                        ScalarValue::UInt8(1),
+                        ScalarValue::UInt8(2),
+                        ScalarValue::UInt8(1),
+                        ScalarValue::UInt8(2),
+                    ],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &Int16,
+                    &[
+                        ScalarValue::Int16(10),
+                        ScalarValue::Int16(10),
+                        ScalarValue::Int16(-20),
+                        ScalarValue::Int16(-20),
+                    ],
+                )
+                .unwrap(),
+            ),
+        ];
+        let resolved: Vec<ResolvedKeyVec<'_>> = flat_keys
+            .iter()
+            .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
+            .collect();
+        let readers: Vec<KeyColReader<'_>> =
+            resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+        let layout = Layout::static_fixed(&key_types).unwrap();
+        let batch = Packed::batch_static(layout, &readers, 4, None);
+        let mut hashes = Vec::new();
+        batch.fill_hashes(&mut hashes);
+        gids.clear();
+        table.probe_batch(Some(&batch), &readers, &hashes, &[], &mut gids);
+        assert_eq!(table.num_groups, 4);
     }
 }

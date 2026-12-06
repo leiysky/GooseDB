@@ -1972,3 +1972,68 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
         }
     }
 }
+
+#[test]
+fn index_budget_exact_miss_probe_matches_static_packed_hashes() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::UInt8, false),
+        Field::new("k1", DataType::UInt16, false),
+        Field::new("k2", DataType::Int32, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        schema.field(2).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let k0: Vec<_> = (0..11u8).map(ScalarValue::UInt8).collect();
+    let k1: Vec<_> = (0..11u16).map(|i| ScalarValue::UInt16(i * 10)).collect();
+    let k2: Vec<_> = (0..11i32).map(|i| ScalarValue::Int32(2000 + i)).collect();
+    let batch = scalar_batch(schema.clone(), &[&k0, &k1, &k2]);
+
+    for promote in [false, true] {
+        let pool = crate::MemoryPool::new(16 << 20);
+        let agg = HashAggExec::new(
+            vec![col("k0"), col("k1"), col("k2")],
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            output.clone(),
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
+        let mut state = agg.new_driver_state();
+        if promote {
+            state.promote_if_needed(4, 0);
+        }
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        let (private, slabs) = state.memory_breakdown();
+        driver.resize_state(private, slabs).unwrap();
+
+        // Exhaust all free pool bytes so speculative slot credit fails and
+        // exact miss admission must match every existing static-packed group.
+        let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+        competitor.try_grow(pool.available_bytes()).unwrap();
+        assert!(
+            index_budget::admit(&mut state, &batch.columns, &batch, Some(&mut driver))
+                .unwrap()
+                .is_none()
+        );
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        drop(competitor);
+
+        let batches = agg.finalize_parallel(vec![state], 1, 128).unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 11);
+        for b in batches {
+            for row in 0..b.num_rows {
+                assert_eq!(b.column(3).get_scalar(row), ScalarValue::Int64(2));
+            }
+        }
+    }
+}
