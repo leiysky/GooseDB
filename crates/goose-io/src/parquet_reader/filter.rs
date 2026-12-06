@@ -414,63 +414,101 @@ fn for_each_early_predicate<'a>(
     }
 }
 
-/// Continuous selectivity for one predicate on a row group, or `None` when the
-/// predicate is a proven tautology on that row group and can be omitted.
-fn pred_rg_selectivity(
+fn cmp_int_interval(op: BinaryOp, lit: &ScalarValue) -> Option<(i128, i128)> {
+    let v = scalar_as_i128(lit)?;
+    match op {
+        BinaryOp::Eq => Some((v, v)),
+        BinaryOp::Lt => Some((i128::MIN, v.saturating_sub(1))),
+        BinaryOp::LtEq => Some((i128::MIN, v)),
+        BinaryOp::Gt => Some((v.saturating_add(1), i128::MAX)),
+        BinaryOp::GtEq => Some((v, i128::MAX)),
+        _ => None,
+    }
+}
+
+fn pred_int_interval(pred: &EarlyPredicate) -> Option<(i128, i128)> {
+    match pred {
+        EarlyPredicate::Cmp { op, lit } => cmp_int_interval(*op, lit),
+        EarlyPredicate::Between { low, high } => {
+            Some((scalar_as_i128(low)?, scalar_as_i128(high)?))
+        }
+        _ => None,
+    }
+}
+
+fn is_rg_tautology(
     pred: &EarlyPredicate,
     dt: &DataType,
     non_null: bool,
     col_stats: Option<&ColumnStats>,
-) -> Option<f64> {
-    let stats_span = rg_int_bounds(col_stats).map(|(lo, hi)| (hi - lo) as f64 + 1.0);
-    Some(match pred {
-        EarlyPredicate::Runtime(rf) => estimate_rf_rg_selectivity(rf, col_stats),
-        EarlyPredicate::IsNull => {
-            if non_null {
-                0.0
-            } else {
-                0.04
-            }
-        }
-        EarlyPredicate::IsNotNull if non_null => return None,
-        EarlyPredicate::IsNotNull => 0.96,
-        EarlyPredicate::Cmp {
-            op: BinaryOp::Eq, ..
-        } => match stats_span {
-            Some(span) if span > 1.0 => (1.0 / span).clamp(1e-6, 0.25),
-            _ => 0.01,
-        },
+) -> bool {
+    if !non_null {
+        return false;
+    }
+    match pred {
+        EarlyPredicate::IsNotNull => true,
         EarlyPredicate::Cmp { op, lit } => {
-            if non_null
-                && scalar_compatible_with_col(lit, dt)
-                && covers_int_range(*op, lit, col_stats)
-            {
-                return None;
-            }
-            estimate_cmp_rg_selectivity(*op, lit, col_stats).unwrap_or(0.5)
+            scalar_compatible_with_col(lit, dt) && covers_int_range(*op, lit, col_stats)
         }
-        EarlyPredicate::Between { low, high } => match (
-            rg_int_bounds(col_stats),
-            scalar_as_i128(low),
-            scalar_as_i128(high),
-        ) {
-            (Some((rg_lo, rg_hi)), Some(lo), Some(hi)) => {
-                estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi)
+        _ => false,
+    }
+}
+
+/// Combined continuous selectivity for all predicates on one column in a row group.
+/// Integer range bounds (`Cmp`/`Between`) on the same column are intersected into a
+/// single interval before computing overlap against row-group min/max statistics.
+fn stage_rg_selectivity(
+    preds: &[EarlyPredicate],
+    non_null: bool,
+    col_stats: Option<&ColumnStats>,
+) -> f64 {
+    let rg_bounds = rg_int_bounds(col_stats);
+    let stats_span = rg_bounds.map(|(lo, hi)| (hi - lo) as f64 + 1.0);
+    let mut int_range: Option<(i128, i128)> = None;
+    let mut sel = 1.0;
+    for pred in preds {
+        if rg_bounds.is_some() {
+            if let Some((lo, hi)) = pred_int_interval(pred) {
+                int_range = Some(match int_range {
+                    Some((a, b)) => (a.max(lo), b.min(hi)),
+                    None => (lo, hi),
+                });
+                continue;
             }
-            _ => 0.25,
-        },
-        EarlyPredicate::InSet(vals) => {
-            if vals.is_empty() {
-                0.0
-            } else {
-                match stats_span {
-                    Some(span) if span > 0.0 => (vals.len() as f64 / span).clamp(1e-6, 1.0),
-                    _ => (vals.len() as f64 * 0.02).clamp(1e-5, 0.5),
+        }
+        sel *= match pred {
+            EarlyPredicate::Runtime(rf) => estimate_rf_rg_selectivity(rf, col_stats),
+            EarlyPredicate::IsNull => {
+                if non_null {
+                    0.0
+                } else {
+                    0.04
                 }
             }
-        }
-        EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => 0.5,
-    })
+            EarlyPredicate::IsNotNull => 0.96,
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq, ..
+            } => 0.01,
+            EarlyPredicate::Cmp { .. } | EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => {
+                0.5
+            }
+            EarlyPredicate::Between { .. } => 0.25,
+            EarlyPredicate::InSet(vals) => {
+                if vals.is_empty() {
+                    0.0
+                } else {
+                    match stats_span {
+                        Some(span) if span > 0.0 => (vals.len() as f64 / span).clamp(1e-6, 1.0),
+                        _ => (vals.len() as f64 * 0.02).clamp(1e-5, 0.5),
+                    }
+                }
+            }
+        };
+    }
+    if let (Some((rg_lo, rg_hi)), Some((lo, hi))) = (rg_bounds, int_range) {
+        sel *= estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi);
+    }
+    sel.clamp(0.0, 1.0)
 }
 
 /// Relative per-row predicate work in machine words. Bitmaps and scalar bounds
@@ -528,7 +566,7 @@ pub(super) fn collect_early_stages(
     }
 
     let mut cached_stats: HashMap<usize, (bool, Option<ColumnStats>)> = HashMap::new();
-    let mut grouped: HashMap<usize, (f64, Vec<EarlyPredicate>)> = HashMap::new();
+    let mut grouped: HashMap<usize, Vec<EarlyPredicate>> = HashMap::new();
     let push_pred = |col_idx: usize, pred: EarlyPredicate| {
         let dt = &full_schema.field(col_idx).data_type;
         let (non_null, col_stats) = cached_stats.entry(col_idx).or_insert_with(|| {
@@ -539,12 +577,10 @@ pub(super) fn collect_early_stages(
             let stats = extract_rg_col_stats_with_order(rg_meta, col_idx, dt, col_order);
             (non_null, stats)
         });
-        let Some(sel) = pred_rg_selectivity(&pred, dt, *non_null, col_stats.as_ref()) else {
+        if is_rg_tautology(&pred, dt, *non_null, col_stats.as_ref()) {
             return;
-        };
-        let entry = grouped.entry(col_idx).or_insert((1.0, Vec::new()));
-        entry.0 = (entry.0 * sel).clamp(0.0, 1.0);
-        entry.1.push(pred);
+        }
+        grouped.entry(col_idx).or_default().push(pred);
     };
 
     for_each_early_predicate(
@@ -557,12 +593,18 @@ pub(super) fn collect_early_stages(
 
     let mut stages: Vec<FilterStage> = grouped
         .into_iter()
-        .map(|(col_idx, (est_selectivity, preds))| FilterStage {
-            col_idx,
-            output_pos: col_idx_to_out_pos.get(&col_idx).copied(),
-            est_selectivity,
-            compressed_bytes: rg_meta.column(col_idx).compressed_size(),
-            preds,
+        .map(|(col_idx, preds)| {
+            let (non_null, col_stats) = cached_stats
+                .get(&col_idx)
+                .map(|(nn, st)| (*nn, st.as_ref()))
+                .unwrap_or((false, None));
+            FilterStage {
+                col_idx,
+                output_pos: col_idx_to_out_pos.get(&col_idx).copied(),
+                est_selectivity: stage_rg_selectivity(&preds, non_null, col_stats),
+                compressed_bytes: rg_meta.column(col_idx).compressed_size(),
+                preds,
+            }
         })
         .collect();
     if stages.len() > 1 {
@@ -705,20 +747,18 @@ pub(super) fn estimate_rf_rg_selectivity(
     }
 }
 
+#[cfg(test)]
 pub(super) fn estimate_cmp_rg_selectivity(
     op: BinaryOp,
     lit: &ScalarValue,
     col_stats: Option<&ColumnStats>,
 ) -> Option<f64> {
-    let (rg_lo, rg_hi) = rg_int_bounds(col_stats)?;
-    let v = scalar_as_i128(lit)?;
-    match op {
-        BinaryOp::Lt => Some(estimate_rg_int_overlap(rg_lo, rg_hi, i128::MIN, v - 1)),
-        BinaryOp::LtEq => Some(estimate_rg_int_overlap(rg_lo, rg_hi, i128::MIN, v)),
-        BinaryOp::Gt => Some(estimate_rg_int_overlap(rg_lo, rg_hi, v + 1, i128::MAX)),
-        BinaryOp::GtEq => Some(estimate_rg_int_overlap(rg_lo, rg_hi, v, i128::MAX)),
-        _ => None,
+    if op == BinaryOp::Eq {
+        return None;
     }
+    let (rg_lo, rg_hi) = rg_int_bounds(col_stats)?;
+    let (lo, hi) = cmp_int_interval(op, lit)?;
+    Some(estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi))
 }
 
 fn push_unique_col(out: &mut Vec<usize>, col_idx: usize) {

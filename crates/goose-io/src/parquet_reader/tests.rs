@@ -218,6 +218,79 @@ fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
         &[sql_range],
     );
     assert_eq!(mixed[0].col_idx, 1);
+
+    // An Empty runtime filter always reports 0.0 selectivity and sorts ahead of
+    // non-empty stages regardless of column byte size.
+    let empty_rf = RuntimeFilter::empty("parts");
+    assert_eq!(estimate_rf_rg_selectivity(&empty_rf, None), 0.0);
+    let selective_orders = RuntimeFilter::from_exact_i64_bitset("orders", 0, 63, vec![1], 0.001);
+    let with_empty = super::filter::collect_early_stages(
+        &[0, 1],
+        &schema,
+        &group,
+        None,
+        &[selective_orders, empty_rf],
+        &[],
+    );
+    assert_eq!(with_empty[0].col_idx, 1);
+    assert_eq!(with_empty[0].est_selectivity, 0.0);
+}
+
+#[test]
+fn same_column_cmp_bounds_match_between_selectivity() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::statistics::Statistics;
+    use parquet::file::statistics::ValueStatistics;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    let ty = parse_message_type("message root { REQUIRED INT64 x; }").unwrap();
+    let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+    let stats = Statistics::Int64(ValueStatistics::new(
+        Some(1),
+        Some(100),
+        None,
+        Some(0),
+        false,
+    ));
+    let col = ColumnChunkMetaData::builder(desc.column(0))
+        .set_total_compressed_size(10_000)
+        .set_total_uncompressed_size(100_000)
+        .set_statistics(stats)
+        .build()
+        .unwrap();
+    let group = RowGroupMetaData::builder(desc)
+        .set_num_rows(10_000)
+        .set_column_metadata(vec![col])
+        .build()
+        .unwrap();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+
+    let split_bounds = [
+        goose_ir::col("x").gte(goose_ir::lit(20_i64)),
+        goose_ir::col("x").lt(goose_ir::lit(30_i64)),
+    ];
+    let between_bound = [goose_ir::Expr::Between {
+        expr: Box::new(goose_ir::col("x")),
+        low: Box::new(goose_ir::lit(20_i64)),
+        high: Box::new(goose_ir::lit(29_i64)),
+        negated: false,
+    }];
+    let split_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &split_bounds);
+    let between_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &between_bound);
+    assert!((split_stages[0].est_selectivity - 0.10).abs() < 1e-12);
+    assert_eq!(
+        split_stages[0].est_selectivity,
+        between_stages[0].est_selectivity
+    );
 }
 
 #[test]
