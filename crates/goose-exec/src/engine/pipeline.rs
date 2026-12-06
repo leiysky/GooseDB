@@ -84,6 +84,8 @@ use crate::operators::hash_join::spill::GraceSource;
 use crate::operators::hash_join::spill::SpillKeyRange;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
+use crate::operators::hash_join::RF_DEFAULT_SELECTIVITY;
+use crate::operators::hash_join::RF_MAX_SELECTIVITY;
 use crate::operators::project::ProjectOp;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::LocalTopNState;
@@ -569,6 +571,20 @@ fn fold_elided_join_projections(
     Ok((!needed.iter().copied().eq(0..spec.schema.len())).then_some(needed))
 }
 
+fn estimate_build_selectivity(
+    build_rows: usize,
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> f64 {
+    if build_rows == 0 {
+        0.0
+    } else {
+        plan_base_rows(plan, ctx.catalog).map_or(RF_DEFAULT_SELECTIVITY, |base| {
+            (build_rows as f64 / base.max(1) as f64).min(1.0)
+        })
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Internal RF elision probe checks table source capability, build batches, and memory pool charge"
@@ -597,13 +613,7 @@ fn try_build_elided_exact_rf(
         return Ok(None);
     };
     let build_rows: usize = build_batches.iter().map(RowVector::active_rows).sum();
-    let est_sel = if build_rows == 0 {
-        0.0
-    } else {
-        plan_base_rows(right, ctx.catalog).map_or(0.25, |base| {
-            (build_rows as f64 / base.max(1) as f64).clamp(0.0, 1.0)
-        })
-    };
+    let est_sel = estimate_build_selectivity(build_rows, right, ctx);
     let mut charge = MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilter");
     let Some(rf) = HashJoinTable::try_build_reserved_exact_rf(
         build_batches,
@@ -644,17 +654,12 @@ fn collect_join_advisory_filters(
     };
     if !spec.keys.is_empty() {
         let rows = ht.build_batch.num_rows;
-        let sel = if rows == 0 {
-            0.0
-        } else {
-            plan_base_rows(right, ctx.catalog)
-                .map_or(0.25, |base| (rows as f64 / base.max(1) as f64).min(1.0))
-        };
+        let sel = estimate_build_selectivity(rows, right, ctx);
         // Separate key filters cannot exploit joint selectivity through an aggregation.
         // Avoid constructing them for an unreduced grouped build.
         if (multiple_keys && !spec.grouped)
             || rows == 0
-            || (plan_has_filter_or_reduction(right) && sel < 0.90)
+            || (plan_has_filter_or_reduction(right) && sel < RF_MAX_SELECTIVITY)
         {
             for (i, name) in &spec.keys {
                 let Some(field) = scan_s.field_by_name(name) else {
@@ -736,10 +741,9 @@ fn sibling_filters(
                 Some(BuiltJoin::ElidedExactRf { rf, .. }) => std::slice::from_ref(rf),
                 _ => continue,
             };
-            for rf in previous
-                .iter()
-                .filter(|rf| &rf.column_name == name && rf.estimated_selectivity < 0.9)
-            {
+            for rf in previous.iter().filter(|rf| {
+                &rf.column_name == name && rf.estimated_selectivity < RF_MAX_SELECTIVITY
+            }) {
                 let mut routed = rf.clone().advisory();
                 routed.column_name.clone_from(&dest);
                 filters.push(routed);
@@ -1819,10 +1823,9 @@ fn decompose_for_sink<'plan>(
             }
             match &built_joins[next_idx] {
                 Some(BuiltJoin::Full { table, .. }) => {
-                    let base = plan_base_rows(source, ctx.catalog);
-                    let selectivity =
-                        base.map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
-                    if selectivity < 0.9 {
+                    let selectivity = plan_base_rows(source, ctx.catalog)
+                        .map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
+                    if selectivity < RF_MAX_SELECTIVITY {
                         incoming = table
                             .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
                             .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());

@@ -37,12 +37,13 @@ use goose_vector::Vector;
 use goose_vector::EXACT_BITSET_MAX_SPAN;
 use parking_lot::Mutex;
 
+use super::attach_rf_logical_type;
 use super::direct_memory_budget_from_pool;
-use super::exact_rf_bitset_allowed;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
 use super::HashJoinTable;
 use super::DEFAULT_RF_MEMORY_BUDGET_BYTES;
+use super::RF_DEFAULT_SELECTIVITY;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::estimate_batches_bytes;
@@ -903,7 +904,7 @@ impl HashJoinTable {
 
         let span = (max_k as i128) - (min_k as i128);
         let budget = rf_memory_budget_from_pool(charge.pool());
-        if !exact_rf_bitset_allowed(span, valid_cnt, budget) {
+        if !goose_vector::exact_bitset_allowed_with_budget(span, valid_cnt, budget) {
             // Elision replaces the entire lookup. Its buckets and row links alone
             // can cost more than an exact bitmap on a moderately sparse key.
             // If the bucket count overflows, no lookup savings can be credited.
@@ -1037,13 +1038,7 @@ impl HashJoinTable {
     ) -> Option<RuntimeFilter> {
         let rf =
             self.filter_for_key(index, probe_col_name, probe_col_type, estimated_selectivity)?;
-        Some(match probe_col_type {
-            DataType::Date32 => rf.with_date32(),
-            DataType::TimestampMicros | DataType::Decimal(..) => {
-                rf.with_logical_type(probe_col_type.clone())
-            }
-            _ => rf,
-        })
+        Some(attach_rf_logical_type(rf, probe_col_type))
     }
 
     /// Builds an advisory min/max range runtime filter for a probe column constrained by a
@@ -1162,20 +1157,20 @@ impl HashJoinTable {
             return None;
         }
         let rf = if probe_is_i32 {
-            let rf = RuntimeFilter::from_i32_range(probe_col_name, lo as i32, hi as i32, 0.25);
-            if *probe_col_type == DataType::Date32 {
-                rf.with_date32()
-            } else {
-                rf
-            }
+            RuntimeFilter::from_i32_range(
+                probe_col_name,
+                lo as i32,
+                hi as i32,
+                RF_DEFAULT_SELECTIVITY,
+            )
         } else {
-            let rf = RuntimeFilter::from_i64_range(probe_col_name, lo as i64, hi as i64, 0.25);
-            if *probe_col_type == DataType::TimestampMicros {
-                rf.with_logical_type(DataType::TimestampMicros)
-            } else {
-                rf
-            }
+            RuntimeFilter::from_i64_range(
+                probe_col_name,
+                lo as i64,
+                hi as i64,
+                RF_DEFAULT_SELECTIVITY,
+            )
         };
-        Some(rf)
+        Some(attach_rf_logical_type(rf, probe_col_type))
     }
 }

@@ -48,10 +48,32 @@ struct DomainField {
 
 /// Proven injective layouts for the same eight-byte probe kernel.
 enum NarrowDomain {
+    SingleInt,
     Integer(Vec<DomainField>),
     Text(ShortText),
     Scalar,
     Decimal(i8),
+}
+
+#[inline(always)]
+fn to_i64<T: Into<i64>>(v: T) -> i64 {
+    v.into()
+}
+
+macro_rules! with_int_slice {
+    ($key:expr, |$slice:ident| $body:expr) => {
+        match $key {
+            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                let $slice = values.as_slice();
+                $body
+            }
+            _ => unreachable!(),
+        }
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +195,6 @@ enum Storage {
         max: i64,
         distinct: usize,
     },
-    PackedU64(Vec<u64>),
     DomainU64 {
         values: Vec<u64>,
         layout: NarrowDomain,
@@ -188,9 +209,7 @@ enum Storage {
 impl Storage {
     fn bucket(&self, row: usize, slots: usize) -> usize {
         match self {
-            Self::PackedU64(values) | Self::DomainU64 { values, .. } => {
-                hash_u64(values[row]) as usize & (slots - 1)
-            }
+            Self::DomainU64 { values, .. } => hash_u64(values[row]) as usize & (slots - 1),
             Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
             Self::Generic(hashes) => hashes[row] as usize & (slots - 1),
             Self::All | Self::Empty | Self::Direct { .. } => unreachable!(),
@@ -229,19 +248,11 @@ fn width(t: &DataType) -> Option<u32> {
 
 // Append fields in build-layout order for single-key integer packing.
 fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
-    match key {
-        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-            for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
-                *dst = v as i64 as u64;
-            }
+    with_int_slice!(key, |s| {
+        for (dst, &v) in out.iter_mut().zip(&s[start..]) {
+            *dst = to_i64(v) as u64;
         }
-        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-            for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
-                *dst = v as u64;
-            }
-        }
-        _ => unreachable!(),
-    }
+    });
 }
 
 /// Computes per-column `(min, max)` across all rows where every key column is non-null.
@@ -265,23 +276,13 @@ fn compute_domain_bounds(
                 any = start < end;
                 for (ci, key) in keys.iter().enumerate() {
                     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-                    match key {
-                        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                            for &v in &values.as_slice()[start..end] {
-                                let v = v as i64;
-                                lo = lo.min(v);
-                                hi = hi.max(v);
-                            }
+                    with_int_slice!(key, |s| {
+                        for &v in &s[start..end] {
+                            let v = to_i64(v);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
                         }
-                        FlatVector::Int64 { values, .. }
-                        | FlatVector::TimestampMicros { values, .. } => {
-                            for &v in &values.as_slice()[start..end] {
-                                lo = lo.min(v);
-                                hi = hi.max(v);
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
+                    });
                     mins[ci] = lo;
                     maxs[ci] = hi;
                 }
@@ -293,13 +294,7 @@ fn compute_domain_bounds(
                     }
                     any = true;
                     for (ci, key) in keys.iter().enumerate() {
-                        let v = match key {
-                            FlatVector::Int32 { values, .. }
-                            | FlatVector::Date32 { values, .. } => values.as_slice()[r] as i64,
-                            FlatVector::Int64 { values, .. }
-                            | FlatVector::TimestampMicros { values, .. } => values.as_slice()[r],
-                            _ => unreachable!(),
-                        };
+                        let v = with_int_slice!(key, |s| to_i64(s[r]));
                         mins[ci] = mins[ci].min(v);
                         maxs[ci] = maxs[ci].max(v);
                     }
@@ -365,21 +360,12 @@ where
         }
         let min = field.min as u64;
         let shift = field.shift;
-        match key {
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
-                    let delta = (v as i64 as u64).wrapping_sub(min);
-                    *dst |= T::from(delta) << shift;
-                }
+        with_int_slice!(key, |s| {
+            for (dst, &v) in out.iter_mut().zip(&s[start..]) {
+                let delta = (to_i64(v) as u64).wrapping_sub(min);
+                *dst |= T::from(delta) << shift;
             }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
-                    let delta = (v as u64).wrapping_sub(min);
-                    *dst |= T::from(delta) << shift;
-                }
-            }
-            _ => unreachable!(),
-        }
+        });
     }
 }
 
@@ -401,43 +387,32 @@ where
         let min = field.min as u64;
         let span = field.span;
         let shift = field.shift;
-        macro_rules! scan_col {
-            ($slice:expr, $conv:expr) => {{
-                let slice = &$slice[..n];
-                if span == 0 {
-                    for (r, &v) in slice.iter().enumerate() {
-                        if ($conv(v)).wrapping_sub(min) != 0 {
-                            oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                                .unset(r);
-                        }
-                    }
-                } else if span == u64::MAX {
-                    for (dst, &v) in out.iter_mut().zip(slice) {
-                        let delta = ($conv(v)).wrapping_sub(min);
-                        *dst |= T::from(delta) << shift;
-                    }
-                } else {
-                    for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
-                        let delta = ($conv(v)).wrapping_sub(min);
-                        if delta > span {
-                            oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                                .unset(r);
-                        } else {
-                            *dst |= T::from(delta) << shift;
-                        }
+        with_int_slice!(key, |s| {
+            let slice = &s[..n];
+            if span == 0 {
+                for (r, &v) in slice.iter().enumerate() {
+                    if (to_i64(v) as u64).wrapping_sub(min) != 0 {
+                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                            .unset(r);
                     }
                 }
-            }};
-        }
-        match key {
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                scan_col!(values.as_slice(), |v: i32| v as i64 as u64);
+            } else if span == u64::MAX {
+                for (dst, &v) in out.iter_mut().zip(slice) {
+                    let delta = (to_i64(v) as u64).wrapping_sub(min);
+                    *dst |= T::from(delta) << shift;
+                }
+            } else {
+                for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
+                    let delta = (to_i64(v) as u64).wrapping_sub(min);
+                    if delta > span {
+                        oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                            .unset(r);
+                    } else {
+                        *dst |= T::from(delta) << shift;
+                    }
+                }
             }
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                scan_col!(values.as_slice(), |v: i64| v as u64);
-            }
-            _ => unreachable!(),
-        }
+        });
     }
     match (base_valid, oob.map(MutableBitmap::freeze)) {
         (Some(a), Some(b)) => Some(a.bitwise_and(&b)),
@@ -704,27 +679,9 @@ impl Lookup {
                 // portion once uniqueness has been established from the input itself.
                 match reserve(cost(slots, 0)) {
                     Ok(()) => {
-                        let (buckets, next, distinct) = match &keys[0] {
-                            FlatVector::Int32 { values, .. }
-                            | FlatVector::Date32 { values, .. } => build_direct(
-                                values.as_slice(),
-                                valid.as_ref(),
-                                min,
-                                slots,
-                                workers,
-                                valid_cnt,
-                            ),
-                            FlatVector::Int64 { values, .. }
-                            | FlatVector::TimestampMicros { values, .. } => build_direct(
-                                values.as_slice(),
-                                valid.as_ref(),
-                                min,
-                                slots,
-                                workers,
-                                valid_cnt,
-                            ),
-                            _ => unreachable!(),
-                        };
+                        let (buckets, next, distinct) = with_int_slice!(&keys[0], |s| {
+                            build_direct(s, valid.as_ref(), min, slots, workers, valid_cnt)
+                        });
                         if next.is_empty() {
                             reserve(key_bytes.saturating_add(slots.saturating_mul(4)))?;
                         }
@@ -742,9 +699,12 @@ impl Lookup {
                 }
             }
             reserve(cost(hashed_slots, 8))?;
-            Storage::PackedU64(fill_chunks(rows, workers, |start, out| {
-                pack_single_u64(&keys[0], start, out)
-            }))
+            Storage::DomainU64 {
+                values: fill_chunks(rows, workers, |start, out| {
+                    pack_single_u64(&keys[0], start, out)
+                }),
+                layout: NarrowDomain::SingleInt,
+            }
         } else if keys.len() >= 2 && all_int {
             match compute_domain_bounds(&keys, valid.as_ref(), rows, workers) {
                 None => {
@@ -910,7 +870,11 @@ impl Lookup {
         if matches!(self.storage, Storage::Direct { .. }) {
             return self.next.is_empty().then(|| self.keys[0].data_type());
         }
-        let Storage::PackedU64(values) = &self.storage else {
+        let Storage::DomainU64 {
+            values,
+            layout: NarrowDomain::SingleInt,
+        } = &self.storage
+        else {
             return None;
         };
         let mut remaining = self.rows;
@@ -930,7 +894,7 @@ impl Lookup {
 
     pub(crate) fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
         match &self.storage {
-            Storage::DomainU64 { values, .. } | Storage::PackedU64(values) => Some((
+            Storage::DomainU64 { values, .. } => Some((
                 values.as_slice(),
                 self.buckets.as_slice(),
                 self.next.as_slice(),
@@ -966,7 +930,7 @@ impl Lookup {
         }
         let storage_bytes = match &self.storage {
             Storage::All | Storage::Empty | Storage::Direct { .. } => 0,
-            Storage::PackedU64(values) | Storage::DomainU64 { values, .. } => {
+            Storage::DomainU64 { values, .. } => {
                 values.capacity().saturating_mul(std::mem::size_of::<u64>())
             }
             Storage::DomainU128 { values, .. } => values
@@ -1014,10 +978,7 @@ impl Lookup {
                 } => {
                     matches!(keys, [FlatVector::Decimal128 { .. }])
                 }
-                Storage::Direct { .. }
-                | Storage::PackedU64(_)
-                | Storage::DomainU64 { .. }
-                | Storage::DomainU128 { .. } => {
+                Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                     keys.len() == self.keys.len()
                         && keys.iter().zip(&self.keys).all(|(p, b)| {
                             let (pt, bt) = (p.data_type(), b.data_type());
@@ -1048,7 +1009,11 @@ impl Lookup {
         if compatible {
             match &self.storage {
                 Storage::All | Storage::Empty => {}
-                Storage::Direct { .. } | Storage::PackedU64(_) => {
+                Storage::Direct { .. }
+                | Storage::DomainU64 {
+                    layout: NarrowDomain::SingleInt,
+                    ..
+                } => {
                     scratch.0.resize(rows, 0);
                     pack_single_u64(&keys[0], 0, scratch.0);
                 }
@@ -1115,12 +1080,7 @@ pub(crate) struct Probe<'a> {
 
 impl Probe<'_> {
     pub(crate) fn hashed_u64_slices(&self) -> Option<(&[u64], Option<&Bitmap>)> {
-        if self.compatible
-            && matches!(
-                self.index.storage,
-                Storage::DomainU64 { .. } | Storage::PackedU64(_)
-            )
-        {
+        if self.compatible && matches!(self.index.storage, Storage::DomainU64 { .. }) {
             Some((self.narrow, self.valid.as_ref()))
         } else {
             None
@@ -1178,7 +1138,7 @@ impl Probe<'_> {
                     }
                 }
             }
-            Storage::PackedU64(values) | Storage::DomainU64 { values, .. } => {
+            Storage::DomainU64 { values, .. } => {
                 let k = self.narrow[row];
                 let slot = hash_u64(k) as usize & mask;
                 chain!(slot, |br: usize| values[br] == k);
@@ -1621,7 +1581,13 @@ mod tests {
             nulls: None,
         };
         let index = Lookup::build(vec![key], 4, 1).unwrap();
-        assert!(matches!(index.storage, Storage::PackedU64(_)));
+        assert!(matches!(
+            index.storage,
+            Storage::DomainU64 {
+                layout: NarrowDomain::SingleInt,
+                ..
+            }
+        ));
     }
 
     #[test]

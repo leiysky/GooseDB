@@ -30,10 +30,10 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
-use goose_vector::exact_bitset_allowed_with_budget;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::RuntimeFilter;
 use lookup::Lookup;
 use parking_lot::Mutex;
 
@@ -45,6 +45,8 @@ use crate::metrics::OperatorMetrics;
 pub(super) const EMPTY_BUCKET: u32 = u32::MAX;
 pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
 pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
+pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 
 pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.map(|p| p.limit_bytes()).filter(|&l| l < usize::MAX) {
@@ -68,9 +70,12 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
     }
 }
 
-#[inline]
-fn exact_rf_bitset_allowed(span: i128, valid_cnt: usize, max_bitset_bytes: usize) -> bool {
-    exact_bitset_allowed_with_budget(span, valid_cnt, max_bitset_bytes)
+pub(super) fn attach_rf_logical_type(rf: RuntimeFilter, ty: &DataType) -> RuntimeFilter {
+    match ty {
+        DataType::Date32 => rf.with_date32(),
+        DataType::TimestampMicros | DataType::Decimal(..) => rf.with_logical_type(ty.clone()),
+        _ => rf,
+    }
 }
 
 pub(super) use goose_ir::hash::hash_u64;

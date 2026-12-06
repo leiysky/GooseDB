@@ -200,7 +200,7 @@ impl SpillKeyRange {
         // Bound it by the headroom for a direct-address lookup and by its density.
         let budget = super::direct_memory_budget_from_pool(charge.pool())
             .min(super::rf_memory_budget_from_pool(charge.pool()).saturating_mul(4));
-        if !super::exact_rf_bitset_allowed(span, rows, budget) {
+        if !goose_vector::exact_bitset_allowed_with_budget(span, rows, budget) {
             return Ok(None);
         }
         let words = (span as usize + 1).div_ceil(64);

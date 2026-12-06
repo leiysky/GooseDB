@@ -200,13 +200,15 @@ impl HashJoinTable {
         let bloom_bytes = BloomFilter::estimated_bytes(distinct);
         // A large, nearly full bitmap on an unfiltered build makes the probe decode its
         // key for little pruning. Keep compact exact filters when the Bloom does not fit.
-        let max_exact_bytes =
-            if sel >= 0.90 && bloom_bytes > remaining && distinct as i128 * 4 >= (span + 1) * 3 {
-                remaining.min(64 * 1024)
-            } else {
-                remaining
-            };
-        if exact_rf_bitset_allowed(span, distinct, max_exact_bytes) {
+        let max_exact_bytes = if sel >= super::RF_MAX_SELECTIVITY
+            && bloom_bytes > remaining
+            && distinct as i128 * 4 >= (span + 1) * 3
+        {
+            remaining.min(64 * 1024)
+        } else {
+            remaining
+        };
+        if goose_vector::exact_bitset_allowed_with_budget(span, distinct, max_exact_bytes) {
             let words = (usize::try_from(span).ok()? + 1).div_ceil(64);
             if claim(words * 8) {
                 let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
@@ -261,7 +263,7 @@ impl HashJoinTable {
             }
         }
         if let Some(plan) = CompressedBitsetPlan::new(span, key.len(), distinct, max_exact_bytes)
-            .filter(|plan| sel < 0.90 && claim(plan.max_bytes()))
+            .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
         {
             let reserved = plan.max_bytes();
             let offsets = (0..key.len())
@@ -281,7 +283,7 @@ impl HashJoinTable {
         // A selective build can still reject most probe rows at twice the usual
         // load (about eight bits per distinct key). Insert every build key and
         // keep the range fallback if even this smaller filter is too expensive.
-        let bloom_capacity = if bloom_bytes > remaining && sel < 0.90 {
+        let bloom_capacity = if bloom_bytes > remaining && sel < super::RF_MAX_SELECTIVITY {
             distinct.div_ceil(2)
         } else {
             distinct
@@ -304,7 +306,7 @@ impl HashJoinTable {
                 sparse_bytes,
             )
         } else {
-            (sel < 0.90).then_some(range)
+            (sel < super::RF_MAX_SELECTIVITY).then_some(range)
         }
     }
 }
