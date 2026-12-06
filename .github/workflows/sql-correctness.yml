@@ -33,7 +33,7 @@ jobs:
           PROPTEST_CASES: 10000
         run: |
           export PROPTEST_RNG_SEED=$(python3 -c 'import secrets; print(secrets.randbits(64))')
-          echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED"
+          echo "Replay locally with PROPTEST_CASES=$PROPTEST_CASES PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test --locked --release -p goose-exec --lib layout_property"
           cargo test --locked --release -p goose-exec --lib layout_property
       - name: Keep minimized regressions
         if: failure()
