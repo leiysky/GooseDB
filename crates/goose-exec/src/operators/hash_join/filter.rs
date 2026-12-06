@@ -17,47 +17,59 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_ir::ScalarValue;
 use goose_vector::runtime_filter::CompressedBitsetPlan;
 use goose_vector::BloomFilter;
 use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 
 use super::*;
 use crate::pool::MorselThreadPool;
 
+pub(super) enum IntKeySource<'a> {
+    Flat(&'a FlatVector),
+    Vector(&'a Vector),
+}
+
 pub(super) struct IntKeyChunk<'a> {
-    pub(super) flat: &'a FlatVector,
+    pub(super) source: IntKeySource<'a>,
     pub(super) sel: Option<&'a SelectivityVector>,
     pub(super) range: Range<usize>,
 }
 
 #[inline]
-pub(super) fn visit_int_chunk(
-    chunk: &IntKeyChunk<'_>,
+fn visit_int_flat(
+    flat: &FlatVector,
+    indices: Option<&[u32]>,
+    outer_nulls: Option<&Bitmap>,
+    sel: Option<&SelectivityVector>,
+    range: Range<usize>,
     narrow: bool,
     mut f: impl FnMut(i64) -> bool,
 ) -> Option<bool> {
     macro_rules! scan {
-        ($slice:expr, $nulls:expr, $convert:expr) => {{
+        ($slice:expr, $nulls:expr, $conv:expr) => {{
             let nulls = $nulls.as_ref();
             let mut step = |row: usize| -> Option<bool> {
-                if nulls.is_some_and(|bm| !bm.is_set(row)) {
+                if outer_nulls.is_some_and(|bm| !bm.is_set(row)) {
                     return Some(true);
                 }
-                let v: i64 = $convert($slice[row])?;
-                if narrow && i32::try_from(v).is_err() {
+                let i = indices.map_or(row, |ix| ix[row] as usize);
+                if nulls.is_some_and(|bm| !bm.is_set(i)) {
                     return Some(true);
                 }
-                Some(f(v))
+                let v: i64 = $conv($slice[i])?;
+                Some((narrow && i32::try_from(v).is_err()) || f(v))
             };
-            if let Some(s) = chunk.sel {
+            if let Some(s) = sel {
                 for r in s.iter_selected() {
                     if !step(r)? {
                         return Some(false);
                     }
                 }
             } else {
-                for r in chunk.range.clone() {
+                for r in range {
                     if !step(r)? {
                         return Some(false);
                     }
@@ -66,7 +78,7 @@ pub(super) fn visit_int_chunk(
             Some(true)
         }};
     }
-    match chunk.flat {
+    match flat {
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
             scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
         }
@@ -80,51 +92,91 @@ pub(super) fn visit_int_chunk(
     }
 }
 
+#[inline]
+pub(super) fn visit_int_chunk(
+    chunk: &IntKeyChunk<'_>,
+    narrow: bool,
+    mut f: impl FnMut(i64) -> bool,
+) -> Option<bool> {
+    match chunk.source {
+        IntKeySource::Flat(flat) | IntKeySource::Vector(Vector::Flat(flat)) => {
+            visit_int_flat(flat, None, None, chunk.sel, chunk.range.clone(), narrow, f)
+        }
+        IntKeySource::Vector(Vector::Constant(c)) => {
+            if c.value.is_null() {
+                return Some(true);
+            }
+            let v = match &c.value {
+                ScalarValue::Int32(x) | ScalarValue::Date32(x) => i64::from(*x),
+                ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
+                ScalarValue::Decimal128(x, ..) => i64::try_from(*x).ok()?,
+                _ => return None,
+            };
+            if narrow && i32::try_from(v).is_err() {
+                return Some(true);
+            }
+            let count = chunk
+                .sel
+                .map_or(chunk.range.len(), SelectivityVector::active_count);
+            Some((0..count).all(|_| f(v)))
+        }
+        IntKeySource::Vector(Vector::Dictionary(dict)) => {
+            let owned_vals;
+            let vals = match dict.values.as_ref() {
+                Vector::Flat(f) => f,
+                other => {
+                    owned_vals = other.to_flat();
+                    &owned_vals
+                }
+            };
+            visit_int_flat(
+                vals,
+                Some(dict.indices.as_slice()),
+                dict.nulls.as_ref(),
+                chunk.sel,
+                chunk.range.clone(),
+                narrow,
+                f,
+            )
+        }
+    }
+}
+
+#[inline]
 pub(super) fn fill_exact_bitset_chunk(
     bits: &mut [u64],
     chunk: &IntKeyChunk<'_>,
-    bounds: (i64, i64),
+    (lo, hi): (i64, i64),
     narrow: bool,
     unique: bool,
 ) -> bool {
-    fn run<const UNIQUE: bool>(
-        bits: &mut [u64],
-        chunk: &IntKeyChunk<'_>,
-        (lo, hi): (i64, i64),
-        narrow: bool,
-    ) -> bool {
-        let span = hi.abs_diff(lo);
-        visit_int_chunk(chunk, narrow, |v| {
-            let off = (v as u64).wrapping_sub(lo as u64);
-            if off > span {
-                return false;
-            }
-            let word = &mut bits[(off >> 6) as usize];
-            let bit = 1u64 << (off & 63);
-            if UNIQUE && (*word & bit) != 0 {
-                return false;
-            }
-            *word |= bit;
-            true
-        }) == Some(true)
-    }
-    if unique {
-        run::<true>(bits, chunk, bounds, narrow)
-    } else {
-        run::<false>(bits, chunk, bounds, narrow)
-    }
+    let span = hi.abs_diff(lo);
+    visit_int_chunk(chunk, narrow, |v| {
+        let off = (v as u64).wrapping_sub(lo as u64);
+        if off > span {
+            return false;
+        }
+        let word = &mut bits[(off >> 6) as usize];
+        let bit = 1u64 << (off & 63);
+        if unique && (*word & bit) != 0 {
+            return false;
+        }
+        *word |= bit;
+        true
+    }) == Some(true)
 }
 
 pub(super) fn fill_exact_bitset_chunks(
     chunks: &[IntKeyChunk<'_>],
     bounds: (i64, i64),
-    words: usize,
     narrow: bool,
     unique: bool,
     parallel: bool,
     local_merge: Option<(usize, Option<&Arc<MemoryPool>>)>,
 ) -> Option<Vec<u64>> {
     let (lo, hi) = bounds;
+    let span = hi.abs_diff(lo);
+    let words = (usize::try_from(span).ok()? + 1).div_ceil(64);
     if !parallel || chunks.len() <= 1 {
         let mut bits = vec![0u64; words];
         return chunks
@@ -152,7 +204,6 @@ pub(super) fn fill_exact_bitset_chunks(
             }
         }
     }
-    let span = hi.abs_diff(lo);
     let atomics: Vec<_> = (0..words).map(|_| AtomicU64::new(0)).collect();
     let failed = AtomicBool::new(false);
     MorselThreadPool::global().scope(chunks.len(), &|ci| {
@@ -232,7 +283,7 @@ impl DistinctSketch {
 }
 
 impl HashJoinTable {
-    pub(super) fn filter_for_key(
+    pub fn build_runtime_filter_at(
         &self,
         index: usize,
         name: &str,
@@ -246,7 +297,7 @@ impl HashJoinTable {
             return None;
         }
         let Some(table) = &self.index else {
-            return Some(RuntimeFilter::empty(name));
+            return Some(RuntimeFilter::empty_for_type(name, target));
         };
         if table.is_null_safe_key(index) {
             return None;
@@ -308,7 +359,7 @@ impl HashJoinTable {
             _ => return None,
         }
         let full = IntKeyChunk {
-            flat: key,
+            source: IntKeySource::Flat(key),
             sel: None,
             range: 0..key.len(),
         };
@@ -332,7 +383,7 @@ impl HashJoinTable {
             (lo, hi, sketch.count())
         };
         if lo > hi {
-            return Some(RuntimeFilter::empty(name));
+            return Some(RuntimeFilter::empty_for_type(name, target));
         }
         let span = i128::from(hi) - i128::from(lo);
         let range = RuntimeFilter::from_int_domain(name, target, lo, hi, None, sel)?;
@@ -354,7 +405,7 @@ impl HashJoinTable {
                 let chunk = key.len().div_ceil(workers);
                 let chunks: Vec<_> = (0..workers)
                     .map(|w| IntKeyChunk {
-                        flat: key,
+                        source: IntKeySource::Flat(key),
                         sel: None,
                         range: w * chunk..((w + 1) * chunk).min(key.len()),
                     })
@@ -362,7 +413,6 @@ impl HashJoinTable {
                 let bits = fill_exact_bitset_chunks(
                     &chunks,
                     (lo, hi),
-                    words,
                     narrow,
                     false,
                     workers > 1,
@@ -378,7 +428,7 @@ impl HashJoinTable {
                 );
             }
         }
-        let value = |i: usize| -> Option<i64> {
+        let value = |i: usize| {
             if key.is_null(i) {
                 return None;
             }

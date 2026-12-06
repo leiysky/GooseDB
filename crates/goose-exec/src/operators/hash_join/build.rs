@@ -38,6 +38,7 @@ use super::direct_memory_budget_from_pool;
 use super::filter::fill_exact_bitset_chunks;
 use super::filter::visit_int_chunk;
 use super::filter::IntKeyChunk;
+use super::filter::IntKeySource;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
 use super::HashJoinTable;
@@ -51,32 +52,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
-enum MaybeFlat {
-    Shared(Arc<Vector>),
-    Owned(FlatVector),
-}
-
-impl MaybeFlat {
-    fn from_vector(v: Arc<Vector>) -> Self {
-        if matches!(v.as_ref(), Vector::Flat(_)) {
-            Self::Shared(v)
-        } else {
-            Self::Owned(v.to_flat())
-        }
-    }
-
-    fn as_flat(&self) -> &FlatVector {
-        match self {
-            Self::Shared(v) => match v.as_ref() {
-                Vector::Flat(f) => f,
-                _ => unreachable!("Shared variant always holds Vector::Flat"),
-            },
-            Self::Owned(f) => f,
-        }
-    }
-}
-
-type BuildKeyStats = exn::Result<Option<(MaybeFlat, i64, i64, usize)>, ExecError>;
+type BuildKeyStats = exn::Result<Option<(Option<Arc<Vector>>, i64, i64, usize)>, ExecError>;
 
 fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     slices: &[&[T]],
@@ -780,12 +756,7 @@ impl HashJoinTable {
 
         let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
             if b.active_rows() == 0 {
-                return Ok(Some((
-                    MaybeFlat::from_vector(Arc::new(Vector::new_null(DataType::Int64, 0))),
-                    i64::MAX,
-                    i64::MIN,
-                    0,
-                )));
+                return Ok(Some((None, i64::MAX, i64::MIN, 0)));
             }
             let kv = eval_expr(build_key_expr, b)?;
             if (kv.data_type() == DataType::Date32) != (*probe_col_type == DataType::Date32)
@@ -796,12 +767,9 @@ impl HashJoinTable {
             {
                 return Ok(None);
             }
-            let key = MaybeFlat::from_vector(kv);
-            let mut lo = i64::MAX;
-            let mut hi = i64::MIN;
-            let mut cnt = 0usize;
+            let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
             let chunk = IntKeyChunk {
-                flat: key.as_flat(),
+                source: IntKeySource::Vector(kv.as_ref()),
                 sel: b.selection.as_ref(),
                 range: 0..b.num_rows,
             };
@@ -815,7 +783,7 @@ impl HashJoinTable {
             {
                 return Ok(None);
             }
-            Ok(Some((key, lo, hi, cnt)))
+            Ok(Some((Some(kv), lo, hi, cnt)))
         };
 
         let use_parallel = batches.len() >= 2
@@ -846,7 +814,10 @@ impl HashJoinTable {
                 min_k = min_k.min(lo);
                 max_k = max_k.max(hi);
                 valid_cnt += cnt;
-                eval_keys.push((kv, batches[bi].selection.clone()));
+                eval_keys.push((
+                    kv.expect("non-empty batch key"),
+                    batches[bi].selection.clone(),
+                ));
             }
         }
 
@@ -872,28 +843,27 @@ impl HashJoinTable {
             }
         }
 
-        let num_bits = (span as usize) + 1;
-        let num_words = num_bits.div_ceil(64);
+        let num_words = ((span as usize) + 1).div_ceil(64);
         if charge.try_resize(num_words.saturating_mul(8)).is_err() {
             return Ok(None);
         }
         let chunks: Vec<_> = eval_keys
             .iter()
-            .map(|(k, sel)| IntKeyChunk {
-                flat: k.as_flat(),
+            .map(|(kv, sel)| IntKeyChunk {
+                source: IntKeySource::Vector(kv.as_ref()),
                 sel: sel.as_ref(),
-                range: 0..k.as_flat().len(),
+                range: 0..kv.len(),
             })
             .collect();
         let Some(bitset) = fill_exact_bitset_chunks(
             &chunks,
             (min_k, max_k),
-            num_words,
             probe_is_i32,
             check_unique,
             use_parallel,
             None,
         ) else {
+            let _ = charge.try_resize(0);
             return Ok(None);
         };
         let Some(rf) = RuntimeFilter::from_int_domain(
@@ -904,6 +874,7 @@ impl HashJoinTable {
             Some(bitset.into()),
             estimated_selectivity,
         ) else {
+            let _ = charge.try_resize(0);
             return Ok(None);
         };
         metrics.add_rows_in(total_active as u64);
@@ -919,16 +890,6 @@ impl HashJoinTable {
         estimated_selectivity: f64,
     ) -> Option<RuntimeFilter> {
         self.build_runtime_filter_at(0, probe_col_name, probe_col_type, estimated_selectivity)
-    }
-
-    pub fn build_runtime_filter_at(
-        &self,
-        index: usize,
-        probe_col_name: &str,
-        probe_col_type: &DataType,
-        estimated_selectivity: f64,
-    ) -> Option<RuntimeFilter> {
-        self.filter_for_key(index, probe_col_name, probe_col_type, estimated_selectivity)
     }
 
     /// Builds an advisory min/max range runtime filter for a probe column constrained by a
@@ -959,20 +920,19 @@ impl HashJoinTable {
             return Some(RuntimeFilter::empty(probe_col_name));
         }
 
-        let key = MaybeFlat::from_vector(Arc::clone(col));
-        let flat = key.as_flat();
-        let probe_is_i32 = match (probe_col_type, flat) {
-            (DataType::Int32, FlatVector::Int32 { .. } | FlatVector::Int64 { .. })
-            | (DataType::Date32, FlatVector::Date32 { .. }) => true,
-            (DataType::Int64, FlatVector::Int32 { .. } | FlatVector::Int64 { .. })
-            | (DataType::TimestampMicros, FlatVector::TimestampMicros { .. }) => false,
+        let col_dt = col.data_type();
+        let probe_is_i32 = match (probe_col_type, &col_dt) {
+            (DataType::Int32, DataType::Int32 | DataType::Int64)
+            | (DataType::Date32, DataType::Date32) => true,
+            (DataType::Int64, DataType::Int32 | DataType::Int64)
+            | (DataType::TimestampMicros, DataType::TimestampMicros) => false,
             _ => return None,
         };
 
         let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
             let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
             let chunk = IntKeyChunk {
-                flat,
+                source: IntKeySource::Vector(col.as_ref()),
                 sel: None,
                 range: start..end,
             };

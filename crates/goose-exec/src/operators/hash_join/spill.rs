@@ -213,11 +213,8 @@ impl SpillKeyRange {
             for index in 0..reader.num_batches() {
                 check()?;
                 let batch = reader.read_batch(index).map_err(ExecError::from_io)?;
-                let Vector::Flat(flat) = batch.column(0).as_ref() else {
-                    return Ok(None);
-                };
                 let chunk = super::filter::IntKeyChunk {
-                    flat,
+                    source: super::filter::IntKeySource::Vector(batch.column(0).as_ref()),
                     sel: batch.selection.as_ref(),
                     range: 0..batch.num_rows,
                 };
@@ -252,7 +249,7 @@ impl SpillKeyRange {
             self.high.load(Ordering::Relaxed),
         );
         let rf = if lo > hi {
-            RuntimeFilter::empty(self.target.name.as_str())
+            RuntimeFilter::empty_for_type(self.target.name.as_str(), &self.target.data_type)
         } else {
             RuntimeFilter::from_int_domain(
                 self.target.name.as_str(),

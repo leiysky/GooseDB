@@ -214,6 +214,21 @@ impl RuntimeFilter {
         }
     }
 
+    fn target_logical_type(target: &DataType) -> Option<DataType> {
+        match target {
+            DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(..) => {
+                Some(target.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn empty_for_type(column_name: impl Into<String>, target: &DataType) -> Self {
+        let mut rf = Self::empty(column_name);
+        rf.logical_type = Self::target_logical_type(target);
+        rf
+    }
+
     /// Membership will be checked again by a downstream join.
     pub fn advisory(mut self) -> Self {
         self.advisory = true;
@@ -253,25 +268,21 @@ impl RuntimeFilter {
         estimated_selectivity: f64,
     ) -> Option<Self> {
         let exact_bitset = exact_bitset.map(Arc::new);
-        let (kind, logical_type) = match target {
-            DataType::Int32 | DataType::Date32 => (
-                RuntimeFilterKind::Int32 {
-                    min: i32::try_from(min).ok()?,
-                    max: i32::try_from(max).ok()?,
-                    exact_bitset,
-                    bloom: None,
-                },
-                (*target == DataType::Date32).then_some(DataType::Date32),
-            ),
-            DataType::Int64 | DataType::TimestampMicros | DataType::Decimal(..) => (
+        let kind = match target {
+            DataType::Int32 | DataType::Date32 => RuntimeFilterKind::Int32 {
+                min: i32::try_from(min).ok()?,
+                max: i32::try_from(max).ok()?,
+                exact_bitset,
+                bloom: None,
+            },
+            DataType::Int64 | DataType::TimestampMicros | DataType::Decimal(..) => {
                 RuntimeFilterKind::Int64 {
                     min,
                     max,
                     exact_bitset,
                     bloom: None,
-                },
-                (*target != DataType::Int64).then(|| target.clone()),
-            ),
+                }
+            }
             _ => return None,
         };
         Some(Self {
@@ -279,22 +290,15 @@ impl RuntimeFilter {
             column_name: column_name.into(),
             kind,
             estimated_selectivity: estimated_selectivity.clamp(0.0, 1.0),
-            logical_type,
+            logical_type: Self::target_logical_type(target),
             advisory: false,
         })
     }
 
     /// Constructs a min/max range-only Int32/Date32 runtime filter (no Bloom/bitset allocation).
     pub fn from_i32_range(col: impl Into<String>, min: i32, max: i32, sel: f64) -> Self {
-        Self::from_int_domain(
-            col,
-            &DataType::Int32,
-            i64::from(min),
-            i64::from(max),
-            None,
-            sel,
-        )
-        .expect("i32 bounds fit Int32 domain")
+        Self::from_int_domain(col, &DataType::Int32, min.into(), max.into(), None, sel)
+            .expect("i32 bounds fit Int32 domain")
     }
 
     /// Constructs a min/max range-only Int64/TimestampMicros runtime filter.
@@ -336,38 +340,26 @@ impl RuntimeFilter {
         let capacity = set.words.len() as u64 * 64;
         let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
         let density = occupied as f64 / span.saturating_add(1).min(capacity) as f64;
-        let (exact_bitset, bloom, estimated_selectivity) = if span >= capacity {
-            (
-                None,
-                Some(Arc::new(BloomFilter::from_blocks(set.words.clone()))),
-                density.powi(3),
-            )
+        let ty = if field.data_type == DataType::Int32 {
+            &DataType::Int32
         } else {
-            (Some(Arc::new(set.words.clone().into())), None, density)
+            &DataType::Int64
         };
-        let kind = if field.data_type == DataType::Int32 {
-            RuntimeFilterKind::Int32 {
-                min: set.base as i32,
-                max: set.max as i32,
-                exact_bitset,
-                bloom,
-            }
+        let (bitset, sel) = if span >= capacity {
+            (None, density.powi(3))
         } else {
-            RuntimeFilterKind::Int64 {
-                min: set.base,
-                max: set.max,
-                exact_bitset,
-                bloom,
-            }
+            (Some(set.words.clone().into()), density)
         };
-        Self {
-            producer_join_id: None,
-            column_name: field.name.clone(),
-            kind,
-            estimated_selectivity,
-            logical_type: None,
-            advisory: false,
+        let mut rf = Self::from_int_domain(&field.name, ty, set.base, set.max, bitset, sel)
+            .expect("exchange key bounds fit target width");
+        if span >= capacity {
+            if let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
+                &mut rf.kind
+            {
+                *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
+            }
         }
+        rf
     }
 
     /// Constructs an exact Int32/Date32 bitset runtime filter from precomputed bounds & bitset.
@@ -381,8 +373,8 @@ impl RuntimeFilter {
         Self::from_int_domain(
             col,
             &DataType::Int32,
-            i64::from(min),
-            i64::from(max),
+            min.into(),
+            max.into(),
             Some(bitset.into()),
             sel,
         )
@@ -421,11 +413,13 @@ impl RuntimeFilter {
         let (min, max) = values().fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
         let span = i128::from(max) - i128::from(min);
         let sel = (keys.len() as f64 / (span + 1) as f64).clamp(1e-5, 1.0);
-        let range = if narrow {
-            Self::from_i32_range(column_name, min as i32, max as i32, sel)
+        let ty = if narrow {
+            &DataType::Int32
         } else {
-            Self::from_i64_range(column_name, min, max, sel)
+            &DataType::Int64
         };
+        let range = Self::from_int_domain(column_name, ty, min, max, None, sel)
+            .expect("integer keys fit target width");
         if should_use_exact_bitset(span, keys.len()) {
             range
                 .with_integer_bitset(values(), (span as usize / 64 + 1) * 8)
@@ -1046,5 +1040,21 @@ mod domain_tests {
         )
         .is_none());
         assert!(RuntimeFilter::from_int_domain("s", &DataType::Utf8, 0, 1, None, 0.5).is_none());
+        assert_eq!(
+            RuntimeFilter::empty_for_type("d", &DataType::Date32).logical_type(),
+            Some(&DataType::Date32)
+        );
+        assert_eq!(
+            RuntimeFilter::empty_for_type("ts", &DataType::TimestampMicros).logical_type(),
+            Some(&DataType::TimestampMicros)
+        );
+        assert_eq!(
+            RuntimeFilter::empty_for_type("dec", &dec).logical_type(),
+            Some(&dec)
+        );
+        assert_eq!(
+            RuntimeFilter::empty_for_type("i", &DataType::Int64).logical_type(),
+            None
+        );
     }
 }
