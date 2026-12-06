@@ -71,9 +71,8 @@ impl StatisticsProvider for CatalogStatsOverlay<'_> {
     }
 
     fn equality_rows(&self, table: &str, col: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
-        self.stats
-            .and_then(|s| s.equality_rows(table, col, value))
-            .or_else(|| self.catalog.get(table)?.estimated_equality_rows(col, value))
+        // Source split frequencies only apply to single-equality scans via `split_equality_rows`.
+        self.stats?.equality_rows(table, col, value)
     }
 }
 
