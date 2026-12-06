@@ -1085,7 +1085,9 @@ impl ParquetTableSource {
         )
         .then(metadata::ByteDomain::default);
         let mut distinct_sum = Some(0u64);
+        let mut non_null_lower_sum = Some(0u64);
         let mut largest_group = 0;
+        let mut endpoints = HashSet::<&ScalarValue>::new();
         let mut previous_max: Option<&ScalarValue> = None;
         // Nondecreasing integer ranges can share their boundary key. Subtract
         // it once at each transition to retain a lower estimate for the union.
@@ -1132,15 +1134,115 @@ impl ParquetTableSource {
                     same_value = false;
                 }
                 let leaves = &file.root_leaf_ranges[root];
+                let chunk = (leaves.len() == 1).then(|| rg.column(leaves.start));
                 bytes = bytes.and_then(|domain| {
-                    let chunk = (leaves.len() == 1).then(|| rg.column(leaves.start))?;
-                    domain.add(st, rows, chunk.unencoded_byte_array_data_bytes()?)
+                    domain.add(st, rows, chunk?.unencoded_byte_array_data_bytes()?)
                 });
-                let count = constant.map(|_| 1).or_else(|| {
-                    (leaves.len() == 1)
-                        .then(|| rg.column(leaves.start).statistics())?
-                        .and_then(|s| s.distinct_count_opt())
+                let parquet_stats = chunk.and_then(|c| c.statistics());
+                let group_no_null = st.null_count == Some(0);
+                let count = constant
+                    .map(|_| 1)
+                    .or_else(|| parquet_stats.and_then(|s| s.distinct_count_opt()));
+                // Parquet's `distinct_count` is measured in the physical domain and
+                // does not standardize whether NULL is included. Keep raw `count`
+                // for upper bounds (decoding can only merge values, never split);
+                // only accept physical `distinct_count` as a non-null lower bound
+                // when decoding is injective into the logical domain, subtracting 1
+                // on groups that may contain NULLs.
+                let logical_distinct_count = chunk.is_some_and(|c| {
+                    let dt = &self.schema.field(col).data_type;
+                    if dt.is_float() {
+                        return false;
+                    }
+                    if matches!(dt, DataType::Decimal(_, _))
+                        && c.column_descr().physical_type() == parquet::basic::Type::BYTE_ARRAY
+                    {
+                        return false;
+                    }
+                    matches!(
+                        metadata::scalar_encoding(c.column_descr()),
+                        Ok(None
+                            | Some(
+                                metadata::ScalarEncoding::TimestampMillis
+                                    | metadata::ScalarEncoding::TimeMillis
+                                    | metadata::ScalarEncoding::Uuid
+                            ))
+                    )
                 });
+                let non_null_lower_count = constant.map(|_| 1).or_else(|| {
+                    logical_distinct_count
+                        .then(|| parquet_stats.and_then(|s| s.distinct_count_opt()))
+                        .flatten()
+                        .map(|n| {
+                            if group_no_null {
+                                n
+                            } else {
+                                n.saturating_sub(1)
+                            }
+                        })
+                });
+                // Count row-group endpoints as witnessed values only when proven:
+                // - ByteArray / FixedLenByteArray preserve Thrift exactness flags.
+                // - Integer/boolean stats drop explicit exact=false in parquet-rs, so require a
+                //   dense unscaled interval on a proven-no-NULL (or constant) group where
+                //   `non_null_lower_count == span`, proving every value in [min, max] occurs.
+                let unscaled_discrete = |v: &ScalarValue| match v {
+                    ScalarValue::Boolean(b) => Some(i128::from(*b)),
+                    ScalarValue::Date32(n) => Some(i128::from(*n)),
+                    ScalarValue::TimestampMicros(n) => Some(i128::from(*n)),
+                    ScalarValue::Decimal128(n, _, _) => Some(*n),
+                    _ => v.as_integer(),
+                };
+                let (min_witnessed, max_witnessed) = match parquet_stats {
+                    Some(
+                        s @ (parquet::file::statistics::Statistics::ByteArray(_)
+                        | parquet::file::statistics::Statistics::FixedLenByteArray(_)),
+                    ) => (s.min_is_exact(), s.max_is_exact()),
+                    Some(
+                        parquet::file::statistics::Statistics::Boolean(_)
+                        | parquet::file::statistics::Statistics::Int32(_)
+                        | parquet::file::statistics::Statistics::Int64(_),
+                    ) => {
+                        let unscaled = chunk.is_some_and(|c| {
+                            metadata::scalar_encoding(c.column_descr())
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        });
+                        let dense = unscaled
+                            && (constant.is_some() || group_no_null)
+                            && non_null_lower_count.is_some()
+                            && st
+                                .min
+                                .as_ref()
+                                .and_then(unscaled_discrete)
+                                .zip(st.max.as_ref().and_then(unscaled_discrete))
+                                .and_then(|(l, h)| crate::stats::integer_domain_span(l, h))
+                                == non_null_lower_count;
+                        (dense, dense)
+                    }
+                    _ => (false, false),
+                };
+                let valid_witness = |v: &ScalarValue| {
+                    !matches!(
+                        v,
+                        ScalarValue::Float32(_) | ScalarValue::Float64(_) | ScalarValue::Null(_)
+                    )
+                };
+                if let Some(v) = st
+                    .min
+                    .as_ref()
+                    .filter(|v| min_witnessed && valid_witness(v))
+                {
+                    endpoints.insert(v);
+                }
+                if let Some(v) = st
+                    .max
+                    .as_ref()
+                    .filter(|v| max_witnessed && valid_witness(v))
+                {
+                    endpoints.insert(v);
+                }
                 shared_endpoints = shared_endpoints.and_then(|shared| {
                     let low = st.min.as_ref()?;
                     let high = st.max.as_ref()?;
@@ -1156,7 +1258,10 @@ impl ParquetTableSource {
                         _ => None,
                     }
                 });
-                largest_group = largest_group.max(count.unwrap_or(0));
+                largest_group = largest_group.max(non_null_lower_count.unwrap_or(0));
+                non_null_lower_sum = non_null_lower_sum
+                    .zip(non_null_lower_count)
+                    .map(|(sum, n)| sum.saturating_add(n));
                 distinct_sum = distinct_sum
                     .zip(count)
                     .map(|(sum, n)| sum.saturating_add(n));
@@ -1173,17 +1278,25 @@ impl ParquetTableSource {
                 .chain(bytes.and_then(metadata::ByteDomain::ndv))
                 .min()?
         };
+        let lower = largest_group.max(endpoints.len() as u64);
         // A missing count leaves only the ceiling. For ordered ranges with
         // complete counts, add every group and remove shared boundary values.
-        let point = distinct_sum
-            .filter(|_| largest_group > 0 && !same_value)
-            .map(|sum| {
-                shared_endpoints.map_or(largest_group, |n| sum.saturating_sub(n).max(largest_group))
-            });
+        let point = non_null_lower_sum
+            .filter(|_| lower > 0 && !same_value)
+            .map(|sum| shared_endpoints.map_or(lower, |n| sum.saturating_sub(n).max(lower)));
         let domain = |include_null: bool| {
             let limit = estimate
                 .saturating_add(u64::from(include_null && has_null))
                 .min(self.total_rows.costing_value());
+            let proven_lower = lower
+                .saturating_add(u64::from(include_null && proven_null))
+                .min(limit);
+            if proven_lower == limit {
+                return Estimate::Exact {
+                    value: limit,
+                    source: Provenance::ParquetFooter,
+                };
+            }
             match point {
                 Some(value) => Estimate::Capped {
                     point: value
