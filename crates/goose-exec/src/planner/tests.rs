@@ -1627,3 +1627,43 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
     let rows: usize = batches.iter().map(|b| b.num_rows).sum();
     assert_eq!(rows, 2 + 2 + 16 * 3);
 }
+
+#[test]
+fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert("t".into(), Arc::new(Stats(schema.clone())));
+    let scan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("t", schema.clone()),
+    };
+    let agg_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let partial = PhysicalPlan::HashAgg {
+        input: Box::new(scan),
+        group_exprs: vec![col("k")],
+        aggr_exprs: vec![goose_ir::count(col("v"))],
+        mode: HashAggMode::Partial,
+        schema: agg_schema.clone(),
+        default_key_positions: vec![],
+        default_groups: vec![],
+    };
+    let final_agg = PhysicalPlan::HashAgg {
+        input: Box::new(partial),
+        group_exprs: vec![col("k")],
+        aggr_exprs: vec![goose_ir::count(col("v"))],
+        mode: HashAggMode::Final,
+        schema: agg_schema,
+        default_key_positions: vec![],
+        default_groups: vec![],
+    };
+    let est = cardinality::estimated_filter_rows(&final_agg, &catalog).unwrap();
+    assert!(
+        est <= 150.0,
+        "expected grouped Final HashAgg estimate near NDV=100, got {est}"
+    );
+}
