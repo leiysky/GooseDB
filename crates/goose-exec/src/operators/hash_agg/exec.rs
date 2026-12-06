@@ -633,14 +633,7 @@ impl HashAggExec {
         }
         let final_stage = self.mode == HashAggMode::Final;
         if self.agg_specs.iter().any(|s| {
-            // Single-stage centered standard deviation consumes one integer argument.
-            // Its local and radix accumulators use the same typed moments state.
-            let centered_integer = self.mode == HashAggMode::Single
-                && s.func == AggFunc::StddevSampCentered
-                && s.input_type.is_integer()
-                && s.order_by.is_empty()
-                && s.extra_arg.is_none();
-            (s.func.is_extended() && !centered_integer)
+            !s.supports_radix_staging()
                 || (!final_stage
                     && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
         }) {
