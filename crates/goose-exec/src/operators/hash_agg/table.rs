@@ -1227,6 +1227,59 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
+    pub(super) fn split_into_partitions_nonempty(
+        mut self,
+        num_partitions: usize,
+    ) -> Vec<(usize, Self)> {
+        if self.num_groups == 0 {
+            return Vec::new();
+        }
+        let p_mask = num_partitions - 1;
+        let mut counts = vec![0usize; num_partitions];
+        let null_group = self.keys.null_group();
+        for o_gid in 0..self.num_groups {
+            let p = if null_group == Some(o_gid as u32) {
+                0
+            } else {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                ((h >> 48) as usize) & p_mask
+            };
+            counts[p] += 1;
+        }
+        let cfg = self.keys.config();
+        let mut bucket_to_dense = vec![u32::MAX; num_partitions];
+        let mut buckets = Vec::new();
+        let mut parts = Vec::new();
+        for (p, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let init_cap = (count * 10 / 7 + 1).next_power_of_two().max(16);
+            bucket_to_dense[p] = parts.len() as u32;
+            buckets.push(p);
+            parts.push(Self::with_config(
+                &cfg,
+                Arc::clone(&self.accs.specs),
+                init_cap,
+            ));
+        }
+        let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
+        for o_gid in 0..self.num_groups {
+            let h = self.keys.hash_at(&self.hashes, o_gid);
+            let p = if null_group == Some(o_gid as u32) {
+                0
+            } else {
+                ((h >> 48) as usize) & p_mask
+            };
+            let d = bucket_to_dense[p] as usize;
+            let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
+            parts[d]
+                .accs
+                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+        }
+        buckets.into_iter().zip(parts).collect()
+    }
+
     pub(super) fn split_into_partitions(mut self, num_partitions: usize) -> Vec<Self> {
         let p_mask = num_partitions - 1;
         let cfg = self.keys.config();

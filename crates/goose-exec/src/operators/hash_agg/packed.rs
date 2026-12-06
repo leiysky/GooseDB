@@ -121,6 +121,47 @@ pub(super) fn inline_word(view: goose_vector::StringView) -> u32 {
 }
 
 impl Layout {
+    /// Schema-determined packed layout reserving one null bit per key column so
+    /// packed words and hashes remain invariant across batches, drivers and spills.
+    /// Restricts 2-column schemas to <= 64 bits so 2-column Int32 pairs keep the
+    /// narrower u64 layout and pair hash path when non-null.
+    pub(super) fn static_fixed(types: &[DataType]) -> Option<Self> {
+        if types.len() < 2 {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(types.len());
+        let mut bits = 0u32;
+        for ty in types {
+            let width = match ty {
+                DataType::Boolean => 1,
+                DataType::Int8 | DataType::UInt8 => 8,
+                DataType::Int16 | DataType::UInt16 => 16,
+                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => 32,
+                DataType::Int64
+                | DataType::UInt64
+                | DataType::TimestampMicros
+                | DataType::Float64 => 64,
+                _ => return None,
+            };
+            let offset = bits;
+            bits += width;
+            let null_bit = Some(bits);
+            bits += 1;
+            if bits > 128 {
+                return None;
+            }
+            fields.push(FieldBits {
+                offset,
+                null_bit,
+                enc: IntEnc::Full,
+            });
+        }
+        if types.len() == 2 && bits > 64 {
+            return None;
+        }
+        Some(Self { fields, bits })
+    }
+
     fn new(
         types: &[DataType],
         readers: &[KeyColReader<'_>],
@@ -396,16 +437,63 @@ impl Packed {
             _ => unreachable!(),
         }
     }
+    pub(super) fn batch_static(
+        layout: Layout,
+        readers: &[KeyColReader<'_>],
+        n: usize,
+        scratch: Option<Self>,
+    ) -> Self {
+        let words = scratch.map(|s| s.words);
+        let mut batch = match (words, layout.bits <= 64) {
+            (Some(Words::Small(mut v)), true) => {
+                v.clear();
+                Self {
+                    layout,
+                    words: Words::Small(v),
+                }
+            }
+            (Some(Words::Large(mut v)), false) => {
+                v.clear();
+                Self {
+                    layout,
+                    words: Words::Large(v),
+                }
+            }
+            _ => Self::empty(layout),
+        };
+        batch.append(n, readers);
+        batch
+    }
+    pub(super) fn fill_hashes(&self, hashes: &mut Vec<u64>) {
+        match &self.words {
+            Words::Small(words) => {
+                hashes.resize(words.len(), 0);
+                for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
+                    *dst = goose_ir::hash::hash_u64(word);
+                }
+            }
+            Words::Large(words) => {
+                hashes.resize(words.len(), 0);
+                for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
+                    *dst = goose_ir::hash::hash_bytes(&word.to_le_bytes());
+                }
+            }
+        }
+    }
     pub(super) fn batch(
         tables: &[GenericAggTable],
         readers: &[KeyColReader<'_>],
         n: usize,
         scratch: Option<Self>,
     ) -> Option<Self> {
+        let types = &tables.first()?.keys.key_types;
+        if let Some(layout) = Layout::static_fixed(types) {
+            return Some(Self::batch_static(layout, readers, n, scratch));
+        }
         let (fields, words) = scratch
             .map(|s| (s.layout.fields, Some(s.words)))
             .unwrap_or_default();
-        let layout = Layout::new(&tables.first()?.keys.key_types, readers, tables, fields)?;
+        let layout = Layout::new(types, readers, tables, fields)?;
         let mut batch = match (words, layout.bits <= 64) {
             (Some(Words::Small(mut v)), true) => {
                 v.clear();
@@ -426,6 +514,25 @@ impl Packed {
         batch.append(n, readers);
         Some(batch)
     }
+}
+
+pub(super) fn fill_static_hashes(
+    types: &[DataType],
+    key_vecs: &[Arc<Vector>],
+    hashes: &mut Vec<u64>,
+) -> bool {
+    let Some(layout) = Layout::static_fixed(types) else {
+        return false;
+    };
+    let n = key_vecs.first().map_or(0, |v| v.len());
+    let resolved: Vec<ResolvedKeyVec<'_>> = key_vecs
+        .iter()
+        .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
+        .collect();
+    let readers: Vec<KeyColReader<'_>> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+    let batch = Packed::batch_static(layout, &readers, n, None);
+    batch.fill_hashes(hashes);
+    true
 }
 
 impl GenericAggTable {
@@ -807,5 +914,66 @@ mod tests {
         let mut gids = Vec::new();
         triple.probe_batch(packed.as_ref(), &readers, &[7, 7], &[], &mut gids);
         assert_eq!(gids, vec![0, 1]);
+    }
+
+    #[test]
+    fn static_packed_hashes_stay_invariant_across_null_encodings() {
+        use DataType::*;
+        // 2-column Int32 stays on dynamic u64 / pair-hash path.
+        assert!(Layout::static_fixed(&[Int32, Int32]).is_none());
+        // 2-column narrow pair <= 64 bits and 5-column narrow+Int32 <= 128 bits qualify.
+        assert!(Layout::static_fixed(&[UInt8, Int32]).is_some());
+        let types = [UInt8, UInt16, UInt8, Int32, Int32];
+        assert!(Layout::static_fixed(&types).is_some());
+
+        // Same non-null row with nulls=None vs nulls=Some(mixed) vs Constant must hash identically.
+        let batch_no_nulls = vec![
+            Arc::new(Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3)]).unwrap()),
+            Arc::new(Vector::from_scalars(&UInt16, &[ScalarValue::UInt16(711)]).unwrap()),
+            Arc::new(Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2)]).unwrap()),
+            Arc::new(Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999)]).unwrap()),
+            Arc::new(Vector::from_scalars(&Int32, &[ScalarValue::Int32(12)]).unwrap()),
+        ];
+        let batch_mixed = vec![
+            Arc::new(
+                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
+                    .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &UInt16,
+                    &[ScalarValue::UInt16(711), ScalarValue::Null(UInt16)],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2), ScalarValue::UInt8(0)])
+                    .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999), ScalarValue::Int32(0)])
+                    .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(&Int32, &[ScalarValue::Int32(12), ScalarValue::Int32(0)])
+                    .unwrap(),
+            ),
+        ];
+        let batch_const_null = vec![
+            Arc::new(Vector::new_constant(ScalarValue::Null(UInt8), 1)),
+            Arc::new(Vector::new_constant(ScalarValue::Null(UInt16), 1)),
+            Arc::new(Vector::new_constant(ScalarValue::UInt8(0), 1)),
+            Arc::new(Vector::new_constant(ScalarValue::Int32(0), 1)),
+            Arc::new(Vector::new_constant(ScalarValue::Int32(0), 1)),
+        ];
+        let mut h_no_nulls = Vec::new();
+        let mut h_mixed = Vec::new();
+        let mut h_const = Vec::new();
+        assert!(fill_static_hashes(&types, &batch_no_nulls, &mut h_no_nulls));
+        assert!(fill_static_hashes(&types, &batch_mixed, &mut h_mixed));
+        assert!(fill_static_hashes(&types, &batch_const_null, &mut h_const));
+        assert_eq!(h_no_nulls[0], h_mixed[0]);
+        assert_eq!(h_mixed[1], h_const[0]);
+        assert_ne!(h_no_nulls[0], h_mixed[1]);
     }
 }

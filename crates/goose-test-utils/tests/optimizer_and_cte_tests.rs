@@ -2791,3 +2791,193 @@ fn group_dictionary_decodes_labels_and_keeps_text_used_by_an_aggregate() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn multi_column_build_dictionaries_preserve_groups_and_spill() {
+    let fact = Schema::new(vec![
+        Field::new("item_fk", DataType::Int32, false),
+        Field::new("cc_fk", DataType::Int32, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("moy", DataType::Int32, false),
+        Field::new("amt", DataType::Int64, false),
+    ]);
+    let item = Schema::new(vec![
+        Field::new("i_pk", DataType::Int32, false),
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("brand", DataType::Utf8, true),
+    ]);
+    let cc = Schema::new(vec![
+        Field::new("cc_pk", DataType::Int32, false),
+        Field::new("cc_name", DataType::Utf8, true),
+    ]);
+    let cats = [Some("Electronics"), Some("Books"), None, Some("Sports")];
+    let brands = [
+        Some("exportibrand #1001"),
+        Some("amalgamalg #2002"),
+        None,
+        Some("univamalg #3003"),
+    ];
+    let centers = [
+        Some("North Midwest"),
+        Some("Pacific Northwest"),
+        None,
+        Some("Mid Atlantic"),
+    ];
+    let item_rows = row_batch(
+        &item,
+        &[
+            (0..64).map(ScalarValue::Int32).collect(),
+            (0..64)
+                .map(|i| {
+                    cats[i % 4].map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                        ScalarValue::Utf8(s.into())
+                    })
+                })
+                .collect(),
+            (0..64)
+                .map(|i| {
+                    brands[(i / 2) % 4].map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                        ScalarValue::Utf8(s.into())
+                    })
+                })
+                .collect(),
+        ],
+    );
+    let cc_rows = row_batch(
+        &cc,
+        &[
+            (0..6).map(ScalarValue::Int32).collect(),
+            (0..6)
+                .map(|i| {
+                    centers[i % 4].map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                        ScalarValue::Utf8(s.into())
+                    })
+                })
+                .collect(),
+        ],
+    );
+    let n = 4096usize;
+    let fact_rows = row_batch(
+        &fact,
+        &[
+            (0..n)
+                .map(|i| ScalarValue::Int32((i % 64) as i32))
+                .collect(),
+            (0..n).map(|i| ScalarValue::Int32((i % 6) as i32)).collect(),
+            (0..n)
+                .map(|i| ScalarValue::Int32(1998 + (i % 3) as i32))
+                .collect(),
+            (0..n)
+                .map(|i| ScalarValue::Int32(1 + (i % 12) as i32))
+                .collect(),
+            (0..n)
+                .map(|i| ScalarValue::Int64((i % 19) as i64))
+                .collect(),
+        ],
+    );
+    let mut expected = std::collections::BTreeMap::new();
+    for i in 0..n {
+        let cat = cats[(i % 64) % 4].map(str::to_owned);
+        let brand = brands[((i % 64) / 2) % 4].map(str::to_owned);
+        let center = centers[(i % 6) % 4].map(str::to_owned);
+        let yr = 1998 + (i % 3) as i32;
+        let moy = 1 + (i % 12) as i32;
+        *expected
+            .entry((cat, brand, center, yr, moy))
+            .or_insert(0_i64) += (i % 19) as i64;
+    }
+    let sql = "SELECT cat, brand, cc_name, yr, moy, SUM(amt)
+               FROM f JOIN item ON item_fk = i_pk JOIN cc ON cc_fk = cc_pk
+               GROUP BY cat, brand, cc_name, yr, moy";
+
+    let mut ctx = SessionContext::new();
+    ctx.register_memory("f", fact.clone(), vec![fact_rows.clone()]);
+    ctx.register_memory("item", item.clone(), vec![item_rows.clone()]);
+    ctx.register_memory("cc", cc.clone(), vec![cc_rows.clone()]);
+    let (batches, profile) = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let tree = profile.format_tree();
+    assert!(
+        tree.contains("dictionary group key=cat")
+            && tree.contains("dictionary group key=brand")
+            && tree.contains("dictionary group key=cc_name"),
+        "{tree}"
+    );
+    let extract = |batches: Vec<RowVector>| {
+        let mut got = std::collections::BTreeMap::new();
+        for batch in batches {
+            for i in batch.active_indices() {
+                let r = batch.get_row(i);
+                let text = |v: &ScalarValue| match v {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Utf8(s) => Some(s.to_string()),
+                    other => panic!("expected text, got {other:?}"),
+                };
+                let ScalarValue::Int32(yr) = r[3] else {
+                    panic!("expected yr")
+                };
+                let ScalarValue::Int32(moy) = r[4] else {
+                    panic!("expected moy")
+                };
+                let ScalarValue::Int64(sum) = r[5] else {
+                    panic!("expected sum")
+                };
+                assert!(got
+                    .insert((text(&r[0]), text(&r[1]), text(&r[2]), yr, moy), sum)
+                    .is_none());
+            }
+        }
+        got
+    };
+    assert_eq!(extract(batches), expected);
+
+    // Tight memory with high group cardinality forces disk spill on the multi-dictionary +
+    // static-packed-hash path.
+    let dir = TestDir::new("multi-dict-spill");
+    let config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(128)
+        .with_memory_limit_bytes(Some(192 << 10));
+    let mut tight = SessionContext::with_config(config).with_spill_dir(dir.path());
+    let mut many_groups = fact_rows.clone();
+    let many_moy: Vec<_> = (0..n).map(|i| ScalarValue::Int32(i as i32)).collect();
+    many_groups.columns[3] = Arc::new(Vector::from_scalars(&DataType::Int32, &many_moy).unwrap());
+    let mut expected_spilled = std::collections::BTreeMap::new();
+    for i in 0..n {
+        let cat = cats[(i % 64) % 4].map(str::to_owned);
+        let brand = brands[((i % 64) / 2) % 4].map(str::to_owned);
+        let center = centers[(i % 6) % 4].map(str::to_owned);
+        let yr = 1998 + (i % 3) as i32;
+        let moy = i as i32;
+        *expected_spilled
+            .entry((cat, brand, center, yr, moy))
+            .or_insert(0_i64) += (i % 19) as i64;
+    }
+    tight.register_memory(
+        "f",
+        fact,
+        (0..n)
+            .step_by(128)
+            .map(|i| many_groups.slice(i, 128))
+            .collect(),
+    );
+    tight.register_memory("item", item, vec![item_rows]);
+    tight.register_memory("cc", cc, vec![cc_rows]);
+    let (spilled_batches, spilled_profile) = tight
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let spilled_tree = spilled_profile.format_tree();
+    assert!(
+        spilled_tree.contains("dictionary group key=cat")
+            && spilled_tree.contains("dictionary group key=brand")
+            && spilled_tree.contains("dictionary group key=cc_name")
+            && spilled_profile.aggregate_spilled_bytes() > 0,
+        "{spilled_tree}"
+    );
+    assert_eq!(extract(spilled_batches), expected_spilled);
+}

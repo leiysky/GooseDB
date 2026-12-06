@@ -190,6 +190,63 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
 }
 
 #[test]
+fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
+    let types = vec![
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt8,
+        DataType::Int32,
+        DataType::Int32,
+    ];
+    let mut t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
+    let cols = [
+        Arc::new(
+            Vector::from_scalars(&DataType::UInt8, &[0, 1, 2, 3].map(ScalarValue::UInt8)).unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::UInt16,
+                &[10, 20, 30, 40].map(ScalarValue::UInt16),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(&DataType::UInt8, &[1, 1, 2, 2].map(ScalarValue::UInt8)).unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[1999, 1999, 2000, 2000].map(ScalarValue::Int32),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(&DataType::Int32, &[1, 2, 3, 4].map(ScalarValue::Int32)).unwrap(),
+        ),
+    ];
+    let resolved: Vec<_> = cols
+        .iter()
+        .map(|c| ResolvedKeyVec::from_vector(c.as_ref()))
+        .collect();
+    let readers: Vec<_> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+    let packed = packed::Packed::batch(std::slice::from_ref(&t), &readers, 4, None).unwrap();
+    // Force all 4 keys into 2 distinct buckets out of 256.
+    let hashes = [5u64 << 48, 5u64 << 48, 200u64 << 48, 200u64 << 48];
+    let mut gids = Vec::new();
+    t.probe_batch(Some(&packed), &readers, &hashes, &[], &mut gids);
+    assert_eq!(gids, vec![0, 1, 2, 3]);
+
+    let nonempty = t.split_into_partitions_nonempty(256);
+    assert_eq!(nonempty.len(), 2);
+    assert_eq!(nonempty[0].0, 5);
+    assert_eq!(nonempty[0].1.num_groups, 2);
+    assert_eq!(nonempty[0].1.keys.packed.as_ref().unwrap().len(), 2);
+    assert_eq!(nonempty[1].0, 200);
+    assert_eq!(nonempty[1].1.num_groups, 2);
+    assert_eq!(nonempty[1].1.keys.packed.as_ref().unwrap().len(), 2);
+}
+
+#[test]
 fn string_group_counts_survive_parallel_reduction_and_mixed_promotion() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("s", DataType::Utf8, true),

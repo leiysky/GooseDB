@@ -87,9 +87,15 @@ fn partition_batch_by_leading_keys(
     parts: usize,
 ) -> Vec<Vec<u32>> {
     let n = batch.num_rows;
-    hash_buf.resize(n, 0);
-    for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
-        goose_vector::hash_key_column(col, hash_buf, ki, num_keys);
+    let key_types: Vec<_> = batch.schema.fields[..num_keys]
+        .iter()
+        .map(|f| f.data_type.clone())
+        .collect();
+    if !super::packed::fill_static_hashes(&key_types, &batch.columns[..num_keys], hash_buf) {
+        hash_buf.resize(n, 0);
+        for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
+            goose_vector::hash_key_column(col, hash_buf, ki, num_keys);
+        }
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();

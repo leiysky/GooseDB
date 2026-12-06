@@ -859,8 +859,9 @@ where
             .fold(0usize, usize::saturating_add)
             .saturating_sub(slabs.values().sum());
         let fanout = locals
-            .len()
-            .saturating_mul(radix_partitions)
+            .iter()
+            .map(|t| t.num_groups.min(radix_partitions))
+            .fold(0usize, usize::saturating_add)
             .saturating_mul(size_of::<AggHashTable<K>>() + 128);
         let estimate = saved.saturating_mul(2).saturating_add(fanout);
         if let Err(err) = split_charge.try_resize(estimate) {
@@ -1222,10 +1223,10 @@ fn split_locals_parallel<K: GroupKeyStore>(
         return Ok(per_part);
     }
     let split_all = run_partition_merge_tasks(locals, num_drivers, |tbl| {
-        Ok(vec![tbl.split_into_partitions(radix_partitions)])
+        Ok(vec![tbl.split_into_partitions_nonempty(radix_partitions)])
     })?;
     for parts in split_all {
-        for (p, t) in parts.into_iter().enumerate() {
+        for (p, t) in parts {
             if t.num_groups > 0 {
                 per_part[p].push(t);
             }

@@ -26,48 +26,82 @@ use crate::planner::properties::join_input_slots;
 
 // Price one pass over the build, then require reuse on both sides of the join.
 const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;
+const MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW: usize = 8;
 const MIN_BUILD_ROWS_PER_LABEL: usize = 4;
+const SMALL_BUILD_LABEL_CAP: usize = 4096;
 const MIN_PROBE_ROWS_PER_LABEL: usize = 64;
+// Packed keys already encode strings of 3 bytes or fewer directly without a dictionary.
+const PACKED_INLINE_STR_MAX: u32 = 3;
 
 pub(super) struct GroupDictionary {
     pub input_slot: usize,
     pub group_slot: usize,
+    pub code_type: DataType,
     pub description: String,
     labels: Arc<Vector>,
     _reservation: MemoryReservation,
 }
 
-impl GroupDictionary {
-    pub(super) fn decode(
-        &mut self,
-        batches: BatchStream,
-        schema: &Schema,
-        ctx: &ExecutionContext<'_>,
-        metrics: &Arc<OperatorMetrics>,
-    ) -> exn::Result<BatchStream, ExecError> {
-        let schema = Arc::new(schema.clone());
-        let start = Instant::now();
-        // The encoding reservation stays live through recovery. The output buffer also
-        // charges the shared label slabs once while it holds any resident decoded batches.
-        let result = map_group_output(batches, ctx, metrics, |mut batch| {
-            let FlatVector::UInt32 { values, nulls } = batch.columns[self.group_slot].to_flat()
-            else {
-                return Err(exn::Exn::new(ExecError::internal(
-                    "invalid dictionary group ID type",
-                )));
-            };
-            batch.columns[self.group_slot] = Arc::new(Vector::Dictionary(DictionaryVector {
+fn widen_indices(
+    column: &Vector,
+) -> exn::Result<
+    (
+        goose_vector::AlignedBuffer<u32>,
+        Option<goose_vector::Bitmap>,
+    ),
+    ExecError,
+> {
+    match column.to_flat() {
+        FlatVector::UInt8 { values, nulls } => {
+            let mut out = MutableBuffer::<u32>::with_capacity(values.len());
+            for &v in values.as_slice() {
+                out.push(u32::from(v));
+            }
+            Ok((out.freeze(), nulls))
+        }
+        FlatVector::UInt16 { values, nulls } => {
+            let mut out = MutableBuffer::<u32>::with_capacity(values.len());
+            for &v in values.as_slice() {
+                out.push(u32::from(v));
+            }
+            Ok((out.freeze(), nulls))
+        }
+        FlatVector::UInt32 { values, nulls } => Ok((values, nulls)),
+        _ => Err(exn::Exn::new(ExecError::internal(
+            "invalid dictionary group ID type",
+        ))),
+    }
+}
+
+pub(super) fn decode_all(
+    dictionaries: &mut [GroupDictionary],
+    batches: BatchStream,
+    schema: &Schema,
+    ctx: &ExecutionContext<'_>,
+    metrics: &Arc<OperatorMetrics>,
+) -> exn::Result<BatchStream, ExecError> {
+    let schema = Arc::new(schema.clone());
+    let start = Instant::now();
+    // Encoding reservations stay live through recovery. The output buffer also
+    // charges shared label slabs once while it holds any resident decoded batches.
+    let result = map_group_output(batches, ctx, metrics, |mut batch| {
+        for dict in dictionaries.iter() {
+            let (values, nulls) = widen_indices(&batch.columns[dict.group_slot])?;
+            batch.columns[dict.group_slot] = Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: values,
-                values: self.labels.clone(),
+                values: dict.labels.clone(),
                 nulls,
             }));
-            batch.schema = schema.clone();
-            Ok(batch)
-        })?;
-        self.description
-            .push_str(&format!(", decode us={}", start.elapsed().as_micros()));
-        Ok(result)
+        }
+        batch.schema = schema.clone();
+        Ok(batch)
+    })?;
+    let decode_us = start.elapsed().as_micros();
+    if let Some(last) = dictionaries.last_mut() {
+        last.description
+            .push_str(&format!(", decode us={decode_us}"));
     }
+    Ok(result)
 }
 
 /// Use the same payload-lineage proof as deferred grouping. Every intermediate
@@ -106,6 +140,7 @@ fn payload_route<'a>(
 
 struct EncodedColumn {
     codes: Vector,
+    code_type: DataType,
     labels: Vector,
     reservation: MemoryReservation,
 }
@@ -113,6 +148,7 @@ struct EncodedColumn {
 fn encode(
     column: &Vector,
     max_labels: usize,
+    allow_inline: bool,
     pool: Option<Arc<crate::MemoryPool>>,
 ) -> Option<EncodedColumn> {
     let Vector::Flat(FlatVector::Utf8 {
@@ -123,7 +159,20 @@ fn encode(
     else {
         return None;
     };
-    if max_labels == 0 || !views.as_slice().iter().any(|v| !v.is_inline()) {
+    let has_out_of_line = views.as_slice().iter().any(|v| !v.is_inline());
+    let max_labels = if has_out_of_line {
+        max_labels
+    } else if allow_inline
+        && views
+            .as_slice()
+            .iter()
+            .any(|v| v.len > PACKED_INLINE_STR_MAX)
+    {
+        max_labels.min(u16::MAX as usize + 1)
+    } else {
+        return None;
+    };
+    if max_labels == 0 {
         return None;
     }
     // Budget the codes, borrowed-key map and representative rows before allocating.
@@ -195,11 +244,50 @@ fn encode(
         label_views.push(view);
     }
     reservation.shrink(scratch);
+    let (codes, code_type) = if n <= u8::MAX as usize + 1 {
+        let narrow_bytes = views.len();
+        reservation.try_grow(narrow_bytes).ok()?;
+        let mut narrow = MutableBuffer::<u8>::with_capacity(views.len());
+        for &c in codes.as_slice() {
+            narrow.push(c as u8);
+        }
+        drop(codes);
+        reservation.shrink(code_bytes);
+        (
+            Vector::Flat(FlatVector::UInt8 {
+                values: narrow.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt8,
+        )
+    } else if n <= u16::MAX as usize + 1 {
+        let narrow_bytes = views.len().checked_mul(size_of::<u16>())?;
+        reservation.try_grow(narrow_bytes).ok()?;
+        let mut narrow = MutableBuffer::<u16>::with_capacity(views.len());
+        for &c in codes.as_slice() {
+            narrow.push(c as u16);
+        }
+        drop(codes);
+        reservation.shrink(code_bytes);
+        (
+            Vector::Flat(FlatVector::UInt16 {
+                values: narrow.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt16,
+        )
+    } else {
+        (
+            Vector::Flat(FlatVector::UInt32 {
+                values: codes.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt32,
+        )
+    };
     Some(EncodedColumn {
-        codes: Vector::Flat(FlatVector::UInt32 {
-            values: codes.freeze(),
-            nulls: nulls.clone(),
-        }),
+        codes,
+        code_type,
         labels: Vector::Flat(FlatVector::Utf8 {
             views: label_views.freeze(),
             buffers: Arc::new(vec![StringBuffer::from(payload)]),
@@ -245,7 +333,7 @@ pub(super) fn prepare(
     steps: &mut [StreamStep],
     req: &GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
-) -> Option<GroupDictionary> {
+) -> Vec<GroupDictionary> {
     if req.mode != HashAggMode::Single
         || !req.default_groups.is_empty()
         || ctx.worker_shard.is_some()
@@ -259,7 +347,7 @@ pub(super) fn prepare(
             .iter()
             .any(|s| matches!(s, StreamStep::HashJoinProbe { .. }))
     {
-        return None;
+        return Vec::new();
     }
     let input = req.input.schema();
     let mut referenced = HashSet::new();
@@ -271,8 +359,12 @@ pub(super) fn prepare(
         expr.referenced_keys_in(&input, &mut referenced);
     }
     for key in &referenced {
-        input.index_of_key(key)?;
+        if input.index_of_key(key).is_none() {
+            return Vec::new();
+        }
     }
+    let mut encoded_dicts = Vec::new();
+    let mut encoded_groups = HashSet::new();
     for step_idx in 0..steps.len() {
         let (prefix, suffix) = steps.split_at_mut(step_idx + 1);
         let Some(StreamStep::HashJoinProbe {
@@ -312,7 +404,9 @@ pub(super) fn prepare(
             let Some(route) = payload_route(suffix, output_schema, join_slot) else {
                 continue;
             };
-            let input_slot = *route.last()?;
+            let Some(&input_slot) = route.last() else {
+                continue;
+            };
             let field = input.field(input_slot);
             if referenced.contains(&field.key())
                 || bare_column_index(&goose_ir::col_ref(field), &input) != Some(input_slot)
@@ -327,7 +421,7 @@ pub(super) fn prepare(
             let Some((group_slot, _)) = uses.next() else {
                 continue;
             };
-            if uses.next().is_some() {
+            if uses.next().is_some() || encoded_groups.contains(&group_slot) {
                 continue;
             }
             let Some(estimate) = probe_rows(req.input, input_slot, ctx) else {
@@ -336,9 +430,15 @@ pub(super) fn prepare(
             if build_rows == 0 || build_rows > estimate / MIN_PROBE_ROWS_PER_BUILD_ROW {
                 continue;
             }
+            let build_cap = if build_rows <= SMALL_BUILD_LABEL_CAP {
+                build_rows
+            } else {
+                (build_rows / MIN_BUILD_ROWS_PER_LABEL).max(SMALL_BUILD_LABEL_CAP)
+            };
             let max_labels = (estimate / MIN_PROBE_ROWS_PER_LABEL)
-                .min(build_rows / MIN_BUILD_ROWS_PER_LABEL)
+                .min(build_cap)
                 .min(u32::MAX as usize);
+            let allow_inline = build_rows <= estimate / MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
             let packed = if output_projection.is_some() {
                 table.right_col_map.as_ref().map_or(right, |m| m[right])
             } else {
@@ -348,14 +448,16 @@ pub(super) fn prepare(
             let Some(encoded) = encode(
                 &table.build_batch.columns[packed],
                 max_labels,
+                allow_inline,
                 ctx.memory_pool.clone(),
             ) else {
                 continue;
             };
+            let code_type = encoded.code_type;
             table.build_batch.columns[packed] = Arc::new(encoded.codes);
             Arc::make_mut(&mut table.build_batch.schema).fields[packed].data_type =
-                DataType::UInt32;
-            Arc::make_mut(output_schema).fields[join_slot].data_type = DataType::UInt32;
+                code_type.clone();
+            Arc::make_mut(output_schema).fields[join_slot].data_type = code_type.clone();
             let mut field = output_schema.field(join_slot).clone();
             for (op, path) in suffix.iter_mut().zip(route.windows(2)) {
                 let schema = match op {
@@ -364,7 +466,7 @@ pub(super) fn prepare(
                         output_schema,
                         ..
                     } => {
-                        probe_schema.fields[path[0]].data_type = DataType::UInt32;
+                        probe_schema.fields[path[0]].data_type = code_type.clone();
                         output_schema
                     }
                     StreamStep::Project { op, .. } => {
@@ -374,17 +476,26 @@ pub(super) fn prepare(
                     _ => unreachable!("verified payload path"),
                 };
                 let out = &mut Arc::make_mut(schema).fields[path[1]];
-                out.data_type = DataType::UInt32;
+                out.data_type = code_type.clone();
                 field = out.clone();
             }
-            return Some(GroupDictionary {
-                input_slot, group_slot,
-                description: format!("dictionary group key={}, distinct={}, build rows={build_rows}, estimated probe rows={estimate}, encode us={}", field.name, encoded.labels.len(), start.elapsed().as_micros()),
-                labels: Arc::new(encoded.labels), _reservation: encoded.reservation,
+            encoded_groups.insert(group_slot);
+            encoded_dicts.push(GroupDictionary {
+                input_slot,
+                group_slot,
+                code_type,
+                description: format!(
+                    "dictionary group key={}, distinct={}, build rows={build_rows}, estimated probe rows={estimate}, encode us={}",
+                    field.name,
+                    encoded.labels.len(),
+                    start.elapsed().as_micros()
+                ),
+                labels: Arc::new(encoded.labels),
+                _reservation: encoded.reservation,
             });
         }
     }
-    None
+    encoded_dicts
 }
 
 #[cfg(test)]
@@ -403,16 +514,16 @@ mod tests {
         ];
         let input = Vector::from_scalars(&DataType::Utf8, &text).unwrap();
         let codes = [
-            ScalarValue::UInt32(0),
-            ScalarValue::Null(DataType::UInt32),
-            ScalarValue::UInt32(1),
+            ScalarValue::UInt8(0),
+            ScalarValue::Null(DataType::UInt8),
+            ScalarValue::UInt8(1),
         ];
         let schema = Schema::new(vec![
             Field::new("label", DataType::Utf8, true),
             Field::new("sum", DataType::Int64, false),
         ]);
         let mut id_schema = schema.clone();
-        id_schema.fields[0].data_type = DataType::UInt32;
+        id_schema.fields[0].data_type = DataType::UInt8;
         let id_schema = Arc::new(id_schema);
         let config = crate::ExecutionConfig::default();
         let catalog = Default::default();
@@ -426,14 +537,16 @@ mod tests {
                     std::env::temp_dir(),
                 )));
             let metrics = OperatorMetrics::new_arc();
-            let encoded = encode(&input, 2, Some(pool.clone())).unwrap();
-            let mut dictionary = GroupDictionary {
+            let encoded = encode(&input, 2, false, Some(pool.clone())).unwrap();
+            assert_eq!(encoded.code_type, DataType::UInt8);
+            let mut dictionaries = vec![GroupDictionary {
                 input_slot: 0,
                 group_slot: 0,
+                code_type: encoded.code_type,
                 description: String::new(),
                 labels: Arc::new(encoded.labels),
                 _reservation: encoded.reservation,
-            };
+            }];
             let batch = |index: usize| {
                 let ids: Vec<_> = codes.iter().cycle().take(rows).cloned().collect();
                 let sums: Vec<_> = (index * rows..(index + 1) * rows)
@@ -442,7 +555,7 @@ mod tests {
                 RowVector::new_with_rows(
                     id_schema.clone(),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::UInt32, &ids).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::UInt8, &ids).unwrap()),
                         Arc::new(Vector::from_scalars(&DataType::Int64, &sums).unwrap()),
                     ],
                     rows,
@@ -450,8 +563,8 @@ mod tests {
                 .unwrap()
             };
             let stream = BatchStream::from_references((0..batches).map(batch).collect());
-            let output = dictionary.decode(stream, &schema, &ctx, &metrics).unwrap();
-            drop(dictionary);
+            let output = decode_all(&mut dictionaries, stream, &schema, &ctx, &metrics).unwrap();
+            drop(dictionaries);
             let charged = pool.reserved_bytes();
             if batches == 1 {
                 first_charge = charged;
@@ -492,13 +605,12 @@ mod tests {
         rows.insert(1, ScalarValue::Null(DataType::Utf8));
         let input = Vector::from_scalars(&DataType::Utf8, &rows).unwrap();
         let pool = crate::MemoryPool::new(1 << 20);
-        assert!(encode(&input, 2, Some(pool.clone())).is_none());
+        assert!(encode(&input, 2, false, Some(pool.clone())).is_none());
         assert_eq!(pool.reserved_bytes(), 0);
-        let encoded = encode(&input, 3, Some(pool.clone())).unwrap();
+        let encoded = encode(&input, 3, false, Some(pool.clone())).unwrap();
+        assert_eq!(encoded.code_type, DataType::UInt8);
         assert_eq!(encoded.labels.len(), 3);
-        let FlatVector::UInt32 { values, nulls } = encoded.codes.to_flat() else {
-            unreachable!()
-        };
+        let (values, nulls) = widen_indices(&encoded.codes).unwrap();
         let decoded = Vector::Dictionary(DictionaryVector {
             indices: values,
             nulls,
@@ -510,10 +622,36 @@ mod tests {
         drop(encoded.reservation);
         assert_eq!(pool.reserved_bytes(), 0);
         let tight = crate::MemoryPool::new(1);
-        assert!(encode(&input, 3, Some(tight.clone())).is_none());
+        assert!(encode(&input, 3, false, Some(tight.clone())).is_none());
         assert_eq!(tight.reserved_bytes(), 0);
+        let short =
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("abc".into())]).unwrap();
+        assert!(encode(&short, 1, true, None).is_none());
         let inline =
-            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("tiny".into())]).unwrap();
-        assert!(encode(&inline, 1, None).is_none());
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("Electronics".into())])
+                .unwrap();
+        assert!(encode(&inline, 1, false, None).is_none());
+        let encoded_inline = encode(&inline, 1, true, Some(pool.clone())).unwrap();
+        assert_eq!(encoded_inline.code_type, DataType::UInt8);
+        drop(encoded_inline.reservation);
+        assert_eq!(pool.reserved_bytes(), 0);
+        // 257 distinct values must select UInt16 rather than truncating to UInt8.
+        let wide: Vec<_> = (0..257)
+            .map(|i| ScalarValue::Utf8(format!("category-{i:04}")))
+            .collect();
+        let wide_vec = Vector::from_scalars(&DataType::Utf8, &wide).unwrap();
+        let encoded_wide = encode(&wide_vec, 257, true, Some(pool.clone())).unwrap();
+        assert_eq!(encoded_wide.code_type, DataType::UInt16);
+        let (values, nulls) = widen_indices(&encoded_wide.codes).unwrap();
+        let decoded_wide = Vector::Dictionary(DictionaryVector {
+            indices: values,
+            nulls,
+            values: Arc::new(encoded_wide.labels),
+        });
+        for (i, value) in wide.into_iter().enumerate() {
+            assert_eq!(decoded_wide.get_scalar(i), value);
+        }
+        drop(encoded_wide.reservation);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

@@ -918,7 +918,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
             .then_some(())?;
         Some((fetch, order, order_slots(output_steps, req.schema, order)?))
     });
-    let mut dictionary = None;
+    let mut dictionaries = Vec::new();
     let (eff_group_exprs, eff_input_schema, eff_agg_schema, deferred_fd) = if let Some(positional) =
         req.positional_input
     {
@@ -941,11 +941,11 @@ pub(super) fn execute_grouping_filtered<'plan>(
             None => {
                 let mut input = req.input.schema();
                 let mut output = req.schema.clone();
-                dictionary = dictionary::prepare(&mut steps, &req, ctx);
+                dictionaries = dictionary::prepare(&mut steps, &req, ctx);
                 let mut groups = req.group_exprs;
-                if let Some(encoded) = &dictionary {
-                    input.fields[encoded.input_slot].data_type = DataType::UInt32;
-                    output.fields[encoded.group_slot].data_type = DataType::UInt32;
+                for encoded in &dictionaries {
+                    input.fields[encoded.input_slot].data_type = encoded.code_type.clone();
+                    output.fields[encoded.group_slot].data_type = encoded.code_type.clone();
                     groups[encoded.group_slot] = goose_ir::col_ref(input.field(encoded.input_slot));
                 }
                 (groups, input, output, None)
@@ -970,7 +970,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
     .with_memory_pool(ctx.memory_pool.as_ref());
     agg_exec_inner.positional_groups = req.positional_input.is_some();
     let candidate =
-        if deferred_fd.is_some() || dictionary.is_some() || !req.default_groups.is_empty() {
+        if deferred_fd.is_some() || !dictionaries.is_empty() || !req.default_groups.is_empty() {
             None
         } else if agg_exec_inner.can_finalize_unique_partial(&eff_input_schema)
             && is_unique_final_agg_pipeline(
@@ -1033,7 +1033,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
         Some(StreamStep::Filter { op, .. })
             if !use_raw_spill
                 && deferred_fd.is_none()
-                && dictionary.is_none()
+                && dictionaries.is_empty()
                 && req.default_groups.is_empty()
                 && !agg_exec_inner.group_exprs.is_empty()
                 && matches!(
@@ -1094,8 +1094,9 @@ pub(super) fn execute_grouping_filtered<'plan>(
             ctx,
         )?
     };
-    if let Some(encoded) = &mut dictionary {
-        out_batches = encoded.decode(out_batches, req.schema, ctx, &metrics)?;
+    if !dictionaries.is_empty() {
+        out_batches =
+            dictionary::decode_all(&mut dictionaries, out_batches, req.schema, ctx, &metrics)?;
     }
     let mut prefix = None;
     if let Some(fd) = &deferred_fd {
@@ -1160,10 +1161,15 @@ pub(super) fn execute_grouping_filtered<'plan>(
                 req.operator,
                 fd.group_slots.len() - fd.reduced_group_len
             ),
-            None => match dictionary {
-                Some(encoded) => format!("{} [{}]", req.operator, encoded.description),
-                None => req.operator,
-            },
+            None if !dictionaries.is_empty() => {
+                let desc = dictionaries
+                    .iter()
+                    .map(|d| d.description.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("{} [{desc}]", req.operator)
+            }
+            None => req.operator,
         },
         metrics: metrics.snapshot(),
         children: vec![source_profile],
