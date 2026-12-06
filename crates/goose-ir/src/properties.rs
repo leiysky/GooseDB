@@ -791,15 +791,15 @@ pub fn expr_numeric_bound(
             let lb = expr_numeric_bound(left, schema, decimal_types, col_bound)?;
             let rb = expr_numeric_bound(right, schema, decimal_types, col_bound)?;
             match (lb, rb, &out_ty) {
-                (NumericBound::Integer(alo, ahi), NumericBound::Integer(blo, bhi), t)
+                (NumericBound::Integer(a_lo, a_hi), NumericBound::Integer(b_lo, b_hi), t)
                     if t.is_integer()
                         && *op != BinaryOp::Mul
                         && left.data_type(schema).ok().as_ref() == Some(t)
                         && right.data_type(schema).ok().as_ref() == Some(t) =>
                 {
                     let (lo, hi) = match op {
-                        BinaryOp::Add => (alo.checked_add(blo)?, ahi.checked_add(bhi)?),
-                        _ => (alo.checked_sub(bhi)?, ahi.checked_sub(blo)?),
+                        BinaryOp::Add => (a_lo.checked_add(b_lo)?, a_hi.checked_add(b_hi)?),
+                        _ => (a_lo.checked_sub(b_hi)?, a_hi.checked_sub(b_lo)?),
                     };
                     valid_int(lo, hi, t)
                 }
