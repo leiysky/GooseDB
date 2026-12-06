@@ -47,6 +47,8 @@ impl GroupDictionary {
     ) -> exn::Result<BatchStream, ExecError> {
         let schema = Arc::new(schema.clone());
         let start = Instant::now();
+        // The encoding reservation stays live through recovery. The output buffer also
+        // charges the shared label slabs once while it holds any resident decoded batches.
         let result = map_group_output(batches, ctx, metrics, |mut batch| {
             let FlatVector::UInt32 { values, nulls } = batch.columns[self.group_slot].to_flat()
             else {
@@ -388,6 +390,92 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
+        use goose_ir::Field;
+
+        let long = ScalarValue::Utf8("z".repeat(8192));
+        let text = [
+            long,
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8(String::new()),
+        ];
+        let input = Vector::from_scalars(&DataType::Utf8, &text).unwrap();
+        let codes = [
+            ScalarValue::UInt32(0),
+            ScalarValue::Null(DataType::UInt32),
+            ScalarValue::UInt32(1),
+        ];
+        let schema = Schema::new(vec![
+            Field::new("label", DataType::Utf8, true),
+            Field::new("sum", DataType::Int64, false),
+        ]);
+        let mut id_schema = schema.clone();
+        id_schema.fields[0].data_type = DataType::UInt32;
+        let id_schema = Arc::new(id_schema);
+        let config = crate::ExecutionConfig::default();
+        let catalog = Default::default();
+        let rows = 192;
+        let mut first_charge = 0;
+        for batches in [1, 2, 12] {
+            let pool = crate::MemoryPool::new(64 << 10);
+            let ctx = ExecutionContext::local(&config, &catalog)
+                .with_memory_pool(pool.clone())
+                .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(
+                    std::env::temp_dir(),
+                )));
+            let metrics = OperatorMetrics::new_arc();
+            let encoded = encode(&input, 2, Some(pool.clone())).unwrap();
+            let mut dictionary = GroupDictionary {
+                input_slot: 0,
+                group_slot: 0,
+                description: String::new(),
+                labels: Arc::new(encoded.labels),
+                _reservation: encoded.reservation,
+            };
+            let batch = |index: usize| {
+                let ids: Vec<_> = codes.iter().cycle().take(rows).cloned().collect();
+                let sums: Vec<_> = (index * rows..(index + 1) * rows)
+                    .map(|i| ScalarValue::Int64(i as i64))
+                    .collect();
+                RowVector::new_with_rows(
+                    id_schema.clone(),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::UInt32, &ids).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &sums).unwrap()),
+                    ],
+                    rows,
+                )
+                .unwrap()
+            };
+            let stream = BatchStream::from_references((0..batches).map(batch).collect());
+            let output = dictionary.decode(stream, &schema, &ctx, &metrics).unwrap();
+            drop(dictionary);
+            let charged = pool.reserved_bytes();
+            if batches == 1 {
+                first_charge = charged;
+            } else if batches == 2 {
+                // A second copy of the 8 KiB label alone would exceed this delta.
+                assert!((first_charge + 1..first_charge + 8192).contains(&charged));
+            }
+            assert_eq!(metrics.snapshot().spilled_bytes > 0, batches == 12);
+            let mut count = 0;
+            while let Some(batch) = output.next_batch().unwrap() {
+                assert_eq!(batch.schema.as_ref(), &schema);
+                for i in batch.active_indices() {
+                    assert_eq!(batch.columns[0].get_scalar(i), text[count % text.len()]);
+                    assert_eq!(
+                        batch.columns[1].get_scalar(i),
+                        ScalarValue::Int64(count as i64)
+                    );
+                    count += 1;
+                }
+            }
+            assert_eq!(count, rows * batches);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
 
     #[test]
     fn preserves_nulls_and_full_string_equality_under_a_distinct_limit() {
