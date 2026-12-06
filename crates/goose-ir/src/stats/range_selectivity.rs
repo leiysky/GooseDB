@@ -142,18 +142,18 @@ fn conjunction_fraction(
             remaining.push(term);
         }
     }
+    let mut covered: HashSet<_> = columns.keys().map(|&idx| schema.field(idx).key()).collect();
     let mut used_stats = !columns.is_empty();
     let mut other = 1.0;
     for term in &remaining {
         let mut refs = HashSet::new();
         term.referenced_keys_in(schema, &mut refs);
-        let disjoint = columns
-            .keys()
-            .all(|&idx| !refs.contains(&schema.field(idx).key()));
-        if let Some(fraction) = disjoint
+        if let Some(fraction) = refs
+            .is_disjoint(&covered)
             .then(|| disjoint_branch_fraction(term, schema, column_stats, frequency))
             .flatten()
         {
+            covered.extend(refs);
             other *= fraction;
             used_stats = true;
         } else {
@@ -795,6 +795,22 @@ mod tests {
         )
         .unwrap();
         assert!((overlapping - 0.05).abs() < 1e-12);
+        // Two disjoint OR terms sharing a column do not multiply both via
+        // disjoint_branch_fraction; the second falls back to avoid double-counting `a`.
+        let second_or = binary(
+            eq(&a, 1),
+            BinaryOp::Or,
+            binary(eq(&a, 2), BinaryOp::And, eq(&c, 5)),
+        );
+        let shared_ors = with_frequency(
+            &[expr(2), second_or],
+            &wide_schema,
+            column,
+            frequencies,
+            |_| 0.5,
+        )
+        .unwrap();
+        assert!((shared_ors - 0.055).abs() < 1e-12);
         // Nullable OR arm (a = 1 OR a IS NULL) cannot prove disjointness.
         let nullable_arm = binary(eq(&a, 1), BinaryOp::Or, Expr::IsNull(Box::new(col_ref(&a))));
         let with_nullable = binary(nullable_arm, BinaryOp::Or, arm(2));
