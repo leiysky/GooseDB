@@ -408,11 +408,13 @@ impl StageDag {
             }
             node => {
                 let keep = match node {
+                    // A final aggregate can rely on its partial input already owning
+                    // each group. Keep that layout through the partial to the join.
                     PhysicalPlan::HashAgg {
                         mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
                         ..
-                    }
-                    | PhysicalPlan::TopN { .. }
+                    } => keep,
+                    PhysicalPlan::TopN { .. }
                     | PhysicalPlan::Sort { .. }
                     | PhysicalPlan::Limit { .. }
                     | PhysicalPlan::Sink { .. } => false,
