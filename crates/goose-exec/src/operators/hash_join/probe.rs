@@ -851,6 +851,7 @@ impl HashJoinTable {
         let cap = (probe_rows.saturating_mul(bn)).min(chunk_limit);
         let mut p_idx = Vec::with_capacity(cap);
         let mut b_idx = Vec::with_capacity(cap);
+        let mut downstream_ns = 0u64;
 
         let mut flush_cross =
             |p_idxs: &mut Vec<u32>, b_idxs: &mut Vec<u32>| -> exn::Result<(), ExecError> {
@@ -891,7 +892,10 @@ impl HashJoinTable {
                 }
                 self.metrics.add_rows_out(out.num_rows as u64);
                 self.metrics.add_batches_out(1);
-                emit_batch(out)
+                let d0 = Instant::now();
+                let res = emit_batch(out);
+                downstream_ns = downstream_ns.saturating_add(d0.elapsed().as_nanos() as u64);
+                res
             };
 
         for pr in 0..probe_rows as u32 {
@@ -904,7 +908,8 @@ impl HashJoinTable {
             }
         }
         flush_cross(&mut p_idx, &mut b_idx)?;
-        self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+        self.metrics
+            .add_wall_ns((t0.elapsed().as_nanos() as u64).saturating_sub(downstream_ns));
         Ok(())
     }
 }

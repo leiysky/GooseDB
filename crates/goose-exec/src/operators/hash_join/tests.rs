@@ -886,6 +886,54 @@ fn negative_keys_with_nulls_use_direct_lookup_and_probe_chunks_skewed_and_cross_
     );
 }
 
+#[test]
+fn cross_join_probe_excludes_downstream_emit_time_from_wall_ns() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let out_schema = Arc::new(schema.merge(&schema));
+    let build = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2))],
+    )
+    .unwrap();
+    let probe = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(2), 2))],
+    )
+    .unwrap();
+    let metrics = OperatorMetrics::new_arc();
+    let ht = HashJoinTable::build(
+        vec![build],
+        Arc::clone(&schema),
+        &[],
+        JoinType::Cross,
+        None,
+        Arc::clone(&metrics),
+    )
+    .unwrap();
+    let before = metrics.snapshot().wall_time_ns;
+    let spec = super::ProbeSpec {
+        probe_keys: &[],
+        residual_filter: None,
+        output_schema: &out_schema,
+        output_projection: None,
+        batch_size: 4_096,
+    };
+    let mut scratch = JoinProbeScratch::default();
+    let mut rows = 0usize;
+    ht.probe_with_scratch(&probe, &spec, &mut scratch, |batch| {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        rows += batch.num_rows;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, 4);
+    let probe_wall_ns = metrics.snapshot().wall_time_ns.saturating_sub(before);
+    assert!(
+        probe_wall_ns < 20_000_000,
+        "cross join wall_ns ({probe_wall_ns} ns) should exclude 40ms downstream emit"
+    );
+}
+
 mod multikey_rf_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
