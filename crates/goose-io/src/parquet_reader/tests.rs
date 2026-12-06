@@ -128,8 +128,7 @@ fn sparse_stages_keep_required_membership_and_static_predicates() {
     let mut stage = FilterStage {
         col_idx: 0,
         output_pos: None,
-        sel_rank: 4,
-        sel_pct: 90,
+        est_selectivity: 0.90,
         compressed_bytes: 100000,
         preds: vec![EarlyPredicate::Runtime(bloom.advisory())],
     };
@@ -202,6 +201,23 @@ fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
     assert_eq!(first_column(0.06, 0.007), 1);
     assert_eq!(first_column(0.06, 0.06), 1);
     assert_eq!(first_column(0.01, 0.95), 0);
+
+    // Mixing a SQL range predicate with integer RFs keeps the same work / rejected-row
+    // ordering instead of falling back to coarse rank buckets.
+    let orders = RuntimeFilter::from_i64_range("orders", 0, 63, 0.06)
+        .with_integer_bloom([0, 1].into_iter(), 2)
+        .unwrap();
+    let parts = RuntimeFilter::from_exact_i64_bitset("parts", 0, 63, vec![1], 0.06);
+    let sql_range = goose_ir::col("orders").gt(goose_ir::lit(0_i64));
+    let mixed = super::filter::collect_early_stages(
+        &[0, 1],
+        &schema,
+        &group,
+        None,
+        &[orders, parts],
+        &[sql_range],
+    );
+    assert_eq!(mixed[0].col_idx, 1);
 }
 
 #[test]
@@ -242,24 +258,21 @@ fn online_feedback_reorders_filter_stages_and_disables_ineffective_advisory_rf()
         FilterStage {
             col_idx: 0,
             output_pos: None,
-            sel_rank: 1,
-            sel_pct: 5,
+            est_selectivity: 0.05,
             compressed_bytes: 1000,
             preds: vec![EarlyPredicate::Runtime(rf_a)],
         },
         FilterStage {
             col_idx: 1,
             output_pos: Some(0),
-            sel_rank: 4,
-            sel_pct: 50,
+            est_selectivity: 0.50,
             compressed_bytes: 2000,
             preds: vec![EarlyPredicate::Runtime(rf_b)],
         },
         FilterStage {
             col_idx: 2,
             output_pos: None,
-            sel_rank: 4,
-            sel_pct: 50,
+            est_selectivity: 0.50,
             compressed_bytes: 2000,
             preds: vec![EarlyPredicate::Runtime(rf_mandatory)],
         },

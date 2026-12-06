@@ -81,8 +81,7 @@ impl<'a> SparseRowGroups<'a> {
 pub(super) struct FilterStage {
     pub(super) col_idx: usize,
     pub(super) output_pos: Option<usize>,
-    pub(super) sel_rank: u8,
-    pub(super) sel_pct: u8,
+    pub(super) est_selectivity: f64,
     pub(super) compressed_bytes: i64,
     pub(super) preds: Vec<EarlyPredicate>,
 }
@@ -318,7 +317,8 @@ pub(super) fn is_unprojected_advisory_stage(stage: &FilterStage) -> bool {
 }
 
 /// Reorders filter stages online using empirical nanoseconds spent per eliminated row once
-/// every stage has passed warmup, while always keeping zero-match (`sel_rank == 0`) stages first.
+/// every stage has passed warmup, while always keeping zero-match (`est_selectivity == 0.0`) stages
+/// first.
 pub(super) fn reorder_stages_with_feedback(
     stages: &mut [FilterStage],
     feedback: Option<&AdaptiveFilterFeedback>,
@@ -336,7 +336,7 @@ pub(super) fn reorder_stages_with_feedback(
         return;
     }
     stages.sort_by_key(|s| {
-        let is_empty = s.sel_rank == 0;
+        let is_empty = s.est_selectivity == 0.0;
         let score = fb.cost_per_eliminated_ns(s.col_idx).unwrap_or(u64::MAX / 2);
         (if is_empty { 0u8 } else { 1u8 }, score, s.col_idx)
     });
@@ -414,106 +414,102 @@ fn for_each_early_predicate<'a>(
     }
 }
 
-fn stage_pred_rank_pct(
+/// Continuous selectivity for one predicate on a row group, or `None` when the
+/// predicate is a proven tautology on that row group and can be omitted.
+fn pred_rg_selectivity(
     pred: &EarlyPredicate,
-    col_idx: usize,
-    full_schema: &Schema,
-    rg_meta: &RowGroupMetaData,
-    file_meta: Option<&FileMetaData>,
-) -> Option<(u8, u8)> {
-    let col_order = file_meta.map(|meta| meta.column_order(col_idx));
-    let column = rg_meta.column(col_idx);
-    let non_null = column.column_descr().max_def_level() == 0
-        || column.statistics().and_then(|stats| stats.null_count_opt()) == Some(0);
+    dt: &DataType,
+    non_null: bool,
+    col_stats: Option<&ColumnStats>,
+) -> Option<f64> {
+    let stats_span = rg_int_bounds(col_stats).map(|(lo, hi)| (hi - lo) as f64 + 1.0);
     Some(match pred {
-        EarlyPredicate::Runtime(rf) => {
-            let col_stats = extract_rg_col_stats_with_order(
-                rg_meta,
-                col_idx,
-                &full_schema.field(col_idx).data_type,
-                col_order,
-            );
-            let eff_sel = estimate_rf_rg_selectivity(rf, col_stats.as_ref());
-            if matches!(rf.kind, RuntimeFilterKind::Empty) || eff_sel == 0.0 {
-                (0, 0)
+        EarlyPredicate::Runtime(rf) => estimate_rf_rg_selectivity(rf, col_stats),
+        EarlyPredicate::IsNull => {
+            if non_null {
+                0.0
             } else {
-                let pct = (eff_sel.clamp(0.0, 1.0) * 100.0).round() as u8;
-                let rank = if eff_sel < 0.15 { 1 } else { 4 };
-                (rank, pct)
+                0.04
             }
         }
-        EarlyPredicate::IsNull => (1, 4),
         EarlyPredicate::IsNotNull if non_null => return None,
-        EarlyPredicate::IsNotNull => (6, 95),
+        EarlyPredicate::IsNotNull => 0.96,
         EarlyPredicate::Cmp {
             op: BinaryOp::Eq, ..
-        } => (2, 10),
+        } => match stats_span {
+            Some(span) if span > 1.0 => (1.0 / span).clamp(1e-6, 0.25),
+            _ => 0.01,
+        },
         EarlyPredicate::Cmp { op, lit } => {
-            let col_stats = extract_rg_col_stats_with_order(
-                rg_meta,
-                col_idx,
-                &full_schema.field(col_idx).data_type,
-                col_order,
-            );
             if non_null
-                && scalar_compatible_with_col(lit, &full_schema.field(col_idx).data_type)
-                && covers_int_range(*op, lit, col_stats.as_ref())
+                && scalar_compatible_with_col(lit, dt)
+                && covers_int_range(*op, lit, col_stats)
             {
                 return None;
             }
-            match estimate_cmp_rg_selectivity(*op, lit, col_stats.as_ref()) {
-                Some(eff_sel) => {
-                    let pct = (eff_sel.clamp(0.0, 1.0) * 100.0).round() as u8;
-                    let rank = if eff_sel == 0.0 {
-                        0
-                    } else if eff_sel < 0.15 {
-                        2
-                    } else if eff_sel < 0.35 {
-                        3
-                    } else {
-                        5
-                    };
-                    (rank, pct)
-                }
-                None => (5, 50),
-            }
+            estimate_cmp_rg_selectivity(*op, lit, col_stats).unwrap_or(0.5)
         }
-        EarlyPredicate::Between { .. } => (3, 25),
-        EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => (4, 50),
+        EarlyPredicate::Between { low, high } => match (
+            rg_int_bounds(col_stats),
+            scalar_as_i128(low),
+            scalar_as_i128(high),
+        ) {
+            (Some((rg_lo, rg_hi)), Some(lo), Some(hi)) => {
+                estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi)
+            }
+            _ => 0.25,
+        },
         EarlyPredicate::InSet(vals) => {
-            if vals.len() <= 1 {
-                (2, 10)
+            if vals.is_empty() {
+                0.0
             } else {
-                (3, 25)
+                match stats_span {
+                    Some(span) if span > 0.0 => (vals.len() as f64 / span).clamp(1e-6, 1.0),
+                    _ => (vals.len() as f64 * 0.02).clamp(1e-5, 0.5),
+                }
             }
         }
+        EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => 0.5,
     })
 }
 
-/// Relative work for one decoded integer key. A bitmap checks one offset. A
-/// blocked Bloom hashes the key and checks three bits in a single fetched word.
-fn integer_probe_work(stage: &FilterStage) -> Option<i64> {
-    let [EarlyPredicate::Runtime(rf)] = stage.preds.as_slice() else {
-        return None;
-    };
-    match &rf.kind {
-        RuntimeFilterKind::Int32 {
-            exact_bitset,
-            bloom,
-            ..
-        }
-        | RuntimeFilterKind::Int64 {
-            exact_bitset,
-            bloom,
-            ..
-        } => {
-            if exact_bitset.is_some() {
-                Some(1)
+/// Relative per-row predicate work in machine words. Bitmaps and scalar bounds
+/// check one word; blocked Blooms hash and probe three bits; string probes scan bytes.
+fn pred_probe_words(pred: &EarlyPredicate) -> i64 {
+    match pred {
+        EarlyPredicate::Runtime(rf) => match &rf.kind {
+            RuntimeFilterKind::Empty => 0,
+            RuntimeFilterKind::Int32 {
+                exact_bitset,
+                bloom,
+                ..
+            }
+            | RuntimeFilterKind::Int64 {
+                exact_bitset,
+                bloom,
+                ..
+            } => {
+                if exact_bitset.is_some() {
+                    1
+                } else if bloom.is_some() {
+                    4
+                } else {
+                    1
+                }
+            }
+            RuntimeFilterKind::Utf8 { .. } => 6,
+            RuntimeFilterKind::Range { .. } => 1,
+        },
+        EarlyPredicate::IsNull | EarlyPredicate::IsNotNull => 0,
+        EarlyPredicate::Cmp { .. } | EarlyPredicate::Between { .. } => 1,
+        EarlyPredicate::InSet(vals) => {
+            if vals.len() <= 4 {
+                1
             } else {
-                bloom.as_ref().map(|_| 4)
+                2
             }
         }
-        _ => None,
+        EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => 6,
     }
 }
 
@@ -531,19 +527,24 @@ pub(super) fn collect_early_stages(
         col_idx_to_out_pos.entry(schema_idx).or_insert(pos);
     }
 
-    let mut grouped: HashMap<usize, (u8, u8, Vec<EarlyPredicate>)> = HashMap::new();
+    let mut cached_stats: HashMap<usize, (bool, Option<ColumnStats>)> = HashMap::new();
+    let mut grouped: HashMap<usize, (f64, Vec<EarlyPredicate>)> = HashMap::new();
     let push_pred = |col_idx: usize, pred: EarlyPredicate| {
-        let Some((rank, pct)) =
-            stage_pred_rank_pct(&pred, col_idx, full_schema, rg_meta, file_meta)
-        else {
+        let dt = &full_schema.field(col_idx).data_type;
+        let (non_null, col_stats) = cached_stats.entry(col_idx).or_insert_with(|| {
+            let col_order = file_meta.map(|meta| meta.column_order(col_idx));
+            let column = rg_meta.column(col_idx);
+            let non_null = column.column_descr().max_def_level() == 0
+                || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
+            let stats = extract_rg_col_stats_with_order(rg_meta, col_idx, dt, col_order);
+            (non_null, stats)
+        });
+        let Some(sel) = pred_rg_selectivity(&pred, dt, *non_null, col_stats.as_ref()) else {
             return;
         };
-        let entry = grouped.entry(col_idx).or_insert((rank, pct, Vec::new()));
-        if (rank, pct) < (entry.0, entry.1) {
-            entry.0 = rank;
-            entry.1 = pct;
-        }
-        entry.2.push(pred);
+        let entry = grouped.entry(col_idx).or_insert((1.0, Vec::new()));
+        entry.0 = (entry.0 * sel).clamp(0.0, 1.0);
+        entry.1.push(pred);
     };
 
     for_each_early_predicate(
@@ -556,46 +557,31 @@ pub(super) fn collect_early_stages(
 
     let mut stages: Vec<FilterStage> = grouped
         .into_iter()
-        .map(|(col_idx, (sel_rank, sel_pct, preds))| {
-            let compressed_bytes = rg_meta.column(col_idx).compressed_size();
-            let output_pos = col_idx_to_out_pos.get(&col_idx).copied();
-            FilterStage {
-                col_idx,
-                output_pos,
-                sel_rank,
-                sel_pct,
-                compressed_bytes,
-                preds,
-            }
+        .map(|(col_idx, (est_selectivity, preds))| FilterStage {
+            col_idx,
+            output_pos: col_idx_to_out_pos.get(&col_idx).copied(),
+            est_selectivity,
+            compressed_bytes: rg_meta.column(col_idx).compressed_size(),
+            preds,
         })
         .collect();
-    if stages.len() > 1 && stages.iter().all(|s| integer_probe_work(s).is_some()) {
+    if stages.len() > 1 {
+        let rg_rows = rg_meta.num_rows().max(0);
         stages.sort_by_key(|s| {
             let column = rg_meta.column(s.col_idx);
-            // Express the per-row predicate work in machine words alongside
-            // compressed input and decoded page bytes. All stages see the same
-            // group, so its row count cancels from expected rows eliminated.
-            let probe_bytes = rg_meta.num_rows().saturating_mul(
-                integer_probe_work(s).unwrap_or_default() * size_of::<u64>() as i64,
-            );
-            let work = s
-                .compressed_bytes
-                .saturating_add(column.uncompressed_size())
-                .saturating_add(probe_bytes);
-            let cost = work
-                .saturating_mul(100)
-                .checked_div(i64::from(100 - s.sel_pct))
-                .unwrap_or(i64::MAX);
-            (s.sel_rank != 0, cost, s.col_idx)
-        });
-    } else {
-        stages.sort_by_key(|s| {
-            (
-                s.sel_rank,
-                s.compressed_bytes.saturating_mul(i64::from(s.sel_pct)),
-                s.compressed_bytes,
-                s.col_idx,
-            )
+            let probe_words: i64 = s.preds.iter().map(pred_probe_words).sum();
+            let probe_bytes =
+                rg_rows.saturating_mul(probe_words.saturating_mul(size_of::<u64>() as i64));
+            let work = (s.compressed_bytes.max(0) as f64)
+                + (column.uncompressed_size().max(0) as f64)
+                + (probe_bytes.max(0) as f64);
+            let reject = (1.0 - s.est_selectivity).max(0.0);
+            let cost = if reject > 0.0 {
+                work / reject
+            } else {
+                f64::INFINITY
+            };
+            (s.est_selectivity > 0.0, cost.to_bits(), s.col_idx)
         });
     }
     stages
@@ -735,53 +721,6 @@ pub(super) fn estimate_cmp_rg_selectivity(
     }
 }
 
-fn estimate_stage_selectivity(stage: &FilterStage, col_stats: Option<&ColumnStats>) -> f64 {
-    let stats_span: Option<f64> = rg_int_bounds(col_stats).map(|(lo, hi)| (hi - lo) as f64 + 1.0);
-
-    let mut sel = 1.0f64;
-    for pred in &stage.preds {
-        let p = match pred {
-            EarlyPredicate::Runtime(rf) => estimate_rf_rg_selectivity(rf, col_stats),
-            EarlyPredicate::Cmp {
-                op: BinaryOp::Eq, ..
-            } => match stats_span {
-                Some(span) if span > 1.0 => (1.0 / span).clamp(1e-6, 0.25),
-                _ => 0.01,
-            },
-            EarlyPredicate::Between { low, high } => {
-                match (
-                    rg_int_bounds(col_stats),
-                    scalar_as_i128(low),
-                    scalar_as_i128(high),
-                ) {
-                    (Some((rg_lo, rg_hi)), Some(lo), Some(hi)) => {
-                        estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi)
-                    }
-                    _ => 0.25,
-                }
-            }
-            EarlyPredicate::InSet(vals) => {
-                if vals.is_empty() {
-                    0.0
-                } else {
-                    match stats_span {
-                        Some(span) if span > 0.0 => (vals.len() as f64 / span).clamp(1e-6, 1.0),
-                        _ => (vals.len() as f64 * 0.02).clamp(1e-5, 0.5),
-                    }
-                }
-            }
-            EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => 0.5,
-            EarlyPredicate::IsNull => 0.04,
-            EarlyPredicate::IsNotNull => 0.96,
-            EarlyPredicate::Cmp { op, lit } => {
-                estimate_cmp_rg_selectivity(*op, lit, col_stats).unwrap_or(0.5)
-            }
-        };
-        sel *= p;
-    }
-    sel.clamp(0.0, 1.0)
-}
-
 fn push_unique_col(out: &mut Vec<usize>, col_idx: usize) {
     if !out.contains(&col_idx) {
         out.push(col_idx);
@@ -799,7 +738,6 @@ pub(super) fn select_prefetch_columns(
     proj_indices: &[usize],
     stages: &[FilterStage],
     rg_rows: usize,
-    rg_stats: &[Option<ColumnStats>],
 ) -> Vec<usize> {
     let mut cols = Vec::with_capacity(proj_indices.len() + stages.len());
     if stages.is_empty() {
@@ -809,15 +747,7 @@ pub(super) fn select_prefetch_columns(
         return cols;
     }
 
-    let mut stage_sels = Vec::with_capacity(stages.len());
-    let mut combined_sel = 1.0f64;
-    for stage in stages {
-        let s =
-            estimate_stage_selectivity(stage, rg_stats.get(stage.col_idx).and_then(|o| o.as_ref()));
-        stage_sels.push(s);
-        combined_sel *= s;
-    }
-
+    let combined_sel: f64 = stages.iter().map(|s| s.est_selectivity).product();
     let expected_surviving = combined_sel * (rg_rows as f64);
     if expected_surviving >= 1.0 {
         for stage in stages {
@@ -831,9 +761,9 @@ pub(super) fn select_prefetch_columns(
 
     // Ultra-selective regime: prefetch only filter columns up to the stage that drops E[rows] < 1.0
     let mut running_expected = rg_rows as f64;
-    for (stage, sel) in stages.iter().zip(stage_sels) {
+    for stage in stages {
         push_unique_col(&mut cols, stage.col_idx);
-        running_expected *= sel;
+        running_expected *= stage.est_selectivity;
         if running_expected < 1.0 {
             break;
         }
