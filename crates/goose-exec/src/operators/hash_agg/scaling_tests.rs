@@ -1275,3 +1275,38 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         }
     }
 }
+
+#[test]
+fn row_probe_index_expands_under_load_only_when_replacement_fits() {
+    use crate::memory_pool::MemoryReservation;
+    let mut t = GenericAggTable::new(vec![DataType::Int64, DataType::Int64], Arc::new(vec![]), 64);
+    let col = Vector::from_scalars(
+        &DataType::Int64,
+        &(0..23).map(ScalarValue::Int64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let resolved = ResolvedKeyVec::from_vector(&col);
+    let readers = [resolved.as_reader(), resolved.as_reader()];
+    let pool = crate::MemoryPool::new(512);
+    let mut scratch = MemoryReservation::new(Some(Arc::clone(&pool)), "test");
+    for r in 0..22 {
+        assert_eq!(t.find_or_insert_row(&readers, r, r as u64), r as u32);
+    }
+    t.reserve_probe_slots(&mut scratch);
+    assert_eq!(t.slots.len(), 64);
+    assert_eq!(t.find_or_insert_row(&readers, 22, 22), 22);
+    scratch.try_grow(1).unwrap();
+    t.reserve_probe_slots(&mut scratch);
+    assert_eq!((t.slots.len(), scratch.bytes()), (64, 1));
+    scratch.shrink(1);
+    t.reserve_probe_slots(&mut scratch);
+    assert_eq!((t.slots.len(), scratch.bytes()), (128, 256));
+    assert_eq!(pool.peak_bytes(), 512);
+    t.reserve_probe_slots(&mut scratch);
+    assert_eq!(t.slots.len(), 128);
+    for r in 0..23 {
+        assert_eq!(t.find_or_insert_row(&readers, r, r as u64), r as u32);
+    }
+    drop(scratch);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

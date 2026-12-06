@@ -1093,11 +1093,16 @@ impl HashAggExec {
         &self,
         adaptive: &mut AdaptiveState<super::table::RowKeyStore>,
         key_vecs: &[Arc<Vector>],
-        active_n: usize,
         active_indices: &[usize],
         num_rows: usize,
         values_in: &IngestValues,
+        transient: &mut crate::memory_pool::MemoryReservation,
     ) -> exn::Result<(), ExecError> {
+        let active_n = if active_indices.is_empty() {
+            num_rows
+        } else {
+            active_indices.len()
+        };
         if let AdaptiveState::Local {
             table,
             gids_buf,
@@ -1150,6 +1155,9 @@ impl HashAggExec {
                     hash_buf.len(),
                     reuse,
                 );
+                if packed.is_none() {
+                    table.reserve_probe_slots(transient);
+                }
                 table.probe_batch(
                     packed.as_ref(),
                     &readers,
@@ -1188,6 +1196,9 @@ impl HashAggExec {
                             &readers,
                             super::table::StringArena::headroom(self.memory_pool.as_deref()),
                         );
+                        if packed.is_none() {
+                            partitions[p].reserve_probe_slots(transient);
+                        }
                         partitions[p].probe_batch(
                             packed.as_ref(),
                             &readers,
@@ -1381,7 +1392,7 @@ impl HashAggExec {
                 * size_of::<u32>();
         let mut transient = crate::memory_pool::MemoryReservation::new(
             self.memory_pool.clone(),
-            "HashAggRowIndices",
+            "HashAggIngestScratch",
         );
         if let Err(error) = transient.try_grow(active_n.saturating_mul(scratch_per_row)) {
             if batch.num_rows <= 1 {
@@ -1491,10 +1502,10 @@ impl HashAggExec {
                 self.ingest_row(
                     adaptive,
                     &key_vecs,
-                    active_n,
                     &active_indices,
                     batch.num_rows,
                     &values_in,
+                    &mut transient,
                 )?;
             }
             DriverAggState::Radix(_) => {
