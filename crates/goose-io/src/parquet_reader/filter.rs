@@ -470,7 +470,9 @@ fn stage_rg_selectivity(
     col_stats: Option<&ColumnStats>,
 ) -> f64 {
     let rg_bounds = rg_int_bounds(col_stats, Some(dt));
-    let stats_span = rg_bounds.map(|(lo, hi)| (hi - lo) as f64 + 1.0);
+    let stats_span = rg_bounds
+        .filter(|&(lo, hi)| hi >= lo)
+        .map(|(lo, hi)| hi.abs_diff(lo) as f64 + 1.0);
     let mut int_range: Option<(i128, i128)> = None;
     let mut sel = 1.0;
     for pred in preds {
@@ -724,8 +726,8 @@ fn estimate_rg_int_overlap(rg_lo: i128, rg_hi: i128, pred_lo: i128, pred_hi: i12
     }
     let ov_lo = rg_lo.max(pred_lo);
     let ov_hi = rg_hi.min(pred_hi);
-    let rg_span = (rg_hi - rg_lo) as f64 + 1.0;
-    let ov_span = (ov_hi - ov_lo) as f64 + 1.0;
+    let rg_span = rg_hi.abs_diff(rg_lo) as f64 + 1.0;
+    let ov_span = ov_hi.abs_diff(ov_lo) as f64 + 1.0;
     (ov_span / rg_span).clamp(1e-6, 1.0)
 }
 

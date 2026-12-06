@@ -336,6 +336,56 @@ fn same_column_cmp_bounds_match_between_selectivity() {
     let narrow_dec = dec_sel(100, 5000);
     let wide_dec = dec_sel(100, 10000);
     assert!(narrow_dec > wide_dec && narrow_dec < 0.5 && wide_dec < 0.3);
+
+    // Full-span DECIMAL(38, 0) [-(10^38 - 1), 10^38 - 1] exceeds i128::MAX in span;
+    // unsigned abs_diff must avoid overflow so `big >= 0` estimates ~0.5.
+    let max_dec38 = 10_i128.pow(38) - 1;
+    let big_ty = parse_message_type(
+        "message root { REQUIRED FIXED_LEN_BYTE_ARRAY (16) big (DECIMAL(38, 0)); }",
+    )
+    .unwrap();
+    let big_desc = Arc::new(SchemaDescriptor::new(Arc::new(big_ty)));
+    let big_stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+        Some(parquet::data_type::FixedLenByteArray::from(
+            (-max_dec38).to_be_bytes().to_vec(),
+        )),
+        Some(parquet::data_type::FixedLenByteArray::from(
+            max_dec38.to_be_bytes().to_vec(),
+        )),
+        None,
+        Some(0),
+        false,
+    ));
+    let big_col = ColumnChunkMetaData::builder(big_desc.column(0))
+        .set_total_compressed_size(10_000)
+        .set_total_uncompressed_size(100_000)
+        .set_statistics(big_stats)
+        .build()
+        .unwrap();
+    let big_rg = RowGroupMetaData::builder(big_desc)
+        .set_num_rows(10_000)
+        .set_column_metadata(vec![big_col])
+        .build()
+        .unwrap();
+    let big_schema = Schema::new(vec![Field::new("big", DataType::Decimal(38, 0), false)]);
+    let half_pred =
+        [goose_ir::col("big").gte(goose_ir::Expr::Literal(ScalarValue::Decimal128(0, 38, 0)))];
+    let half_sel =
+        super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &half_pred)[0]
+            .est_selectivity;
+    assert!((half_sel - 0.5).abs() < 1e-6, "got {half_sel}");
+    let in_pred = [goose_ir::Expr::InList {
+        expr: Box::new(goose_ir::col("big")),
+        list: vec![
+            goose_ir::Expr::Literal(ScalarValue::Decimal128(0, 38, 0)),
+            goose_ir::Expr::Literal(ScalarValue::Decimal128(1, 38, 0)),
+        ],
+        negated: false,
+    }];
+    let in_sel =
+        super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &in_pred)[0]
+            .est_selectivity;
+    assert!((in_sel - 1e-6).abs() < 1e-12, "got {in_sel}");
 }
 
 #[test]
