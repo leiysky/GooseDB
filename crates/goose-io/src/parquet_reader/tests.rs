@@ -128,8 +128,7 @@ fn sparse_stages_keep_required_membership_and_static_predicates() {
     let mut stage = FilterStage {
         col_idx: 0,
         output_pos: None,
-        sel_rank: 4,
-        sel_pct: 90,
+        est_selectivity: 0.90,
         compressed_bytes: 100000,
         preds: vec![EarlyPredicate::Runtime(bloom.advisory())],
     };
@@ -202,6 +201,191 @@ fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
     assert_eq!(first_column(0.06, 0.007), 1);
     assert_eq!(first_column(0.06, 0.06), 1);
     assert_eq!(first_column(0.01, 0.95), 0);
+
+    // Mixing a SQL range predicate with integer RFs keeps the same work / rejected-row
+    // ordering instead of falling back to coarse rank buckets.
+    let orders = RuntimeFilter::from_i64_range("orders", 0, 63, 0.06)
+        .with_integer_bloom([0, 1].into_iter(), 2)
+        .unwrap();
+    let parts = RuntimeFilter::from_exact_i64_bitset("parts", 0, 63, vec![1], 0.06);
+    let sql_range = goose_ir::col("orders").gt(goose_ir::lit(0_i64));
+    let mixed = super::filter::collect_early_stages(
+        &[0, 1],
+        &schema,
+        &group,
+        None,
+        &[orders, parts],
+        &[sql_range],
+    );
+    assert_eq!(mixed[0].col_idx, 1);
+
+    // An Empty runtime filter always reports 0.0 selectivity and sorts ahead of
+    // non-empty stages regardless of column byte size.
+    let empty_rf = RuntimeFilter::empty("parts");
+    assert_eq!(estimate_rf_rg_selectivity(&empty_rf, None), 0.0);
+    let selective_orders = RuntimeFilter::from_exact_i64_bitset("orders", 0, 63, vec![1], 0.001);
+    let with_empty = super::filter::collect_early_stages(
+        &[0, 1],
+        &schema,
+        &group,
+        None,
+        &[selective_orders, empty_rf],
+        &[],
+    );
+    assert_eq!(with_empty[0].col_idx, 1);
+    assert_eq!(with_empty[0].est_selectivity, 0.0);
+}
+
+#[test]
+fn same_column_cmp_bounds_match_between_selectivity() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::statistics::Statistics;
+    use parquet::file::statistics::ValueStatistics;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    let ty = parse_message_type("message root { REQUIRED INT64 x; }").unwrap();
+    let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+    let stats = Statistics::Int64(ValueStatistics::new(
+        Some(1),
+        Some(100),
+        None,
+        Some(0),
+        false,
+    ));
+    let col = ColumnChunkMetaData::builder(desc.column(0))
+        .set_total_compressed_size(10_000)
+        .set_total_uncompressed_size(100_000)
+        .set_statistics(stats)
+        .build()
+        .unwrap();
+    let group = RowGroupMetaData::builder(desc)
+        .set_num_rows(10_000)
+        .set_column_metadata(vec![col])
+        .build()
+        .unwrap();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+
+    let split_bounds = [
+        goose_ir::col("x").gte(goose_ir::lit(20_i64)),
+        goose_ir::col("x").lt(goose_ir::lit(30_i64)),
+    ];
+    let between_bound = [goose_ir::Expr::Between {
+        expr: Box::new(goose_ir::col("x")),
+        low: Box::new(goose_ir::lit(20_i64)),
+        high: Box::new(goose_ir::lit(29_i64)),
+        negated: false,
+    }];
+    let split_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &split_bounds);
+    let between_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &between_bound);
+    assert!((split_stages[0].est_selectivity - 0.10).abs() < 1e-12);
+    assert_eq!(
+        split_stages[0].est_selectivity,
+        between_stages[0].est_selectivity
+    );
+
+    // Contradictory bounds (x > 30 AND x < 20) collapse to an empty interval (0.0).
+    let impossible = [
+        goose_ir::col("x").gt(goose_ir::lit(30_i64)),
+        goose_ir::col("x").lt(goose_ir::lit(20_i64)),
+    ];
+    let impossible_stages =
+        super::filter::collect_early_stages(&[0], &schema, &group, None, &[], &impossible);
+    assert_eq!(impossible_stages[0].est_selectivity, 0.0);
+
+    // Fixed-scale Decimal column `<` uses RG min/max statistics rather than constant 0.5.
+    let dec_ty =
+        parse_message_type("message root { REQUIRED INT64 qty (DECIMAL(15, 2)); }").unwrap();
+    let dec_desc = Arc::new(SchemaDescriptor::new(Arc::new(dec_ty)));
+    let dec_schema = Schema::new(vec![Field::new("qty", DataType::Decimal(15, 2), false)]);
+    let dec_sel = |min_scaled: i64, max_scaled: i64| {
+        let st = Statistics::Int64(ValueStatistics::new(
+            Some(min_scaled),
+            Some(max_scaled),
+            None,
+            Some(0),
+            false,
+        ));
+        let col = ColumnChunkMetaData::builder(dec_desc.column(0))
+            .set_total_compressed_size(10_000)
+            .set_total_uncompressed_size(100_000)
+            .set_statistics(st)
+            .build()
+            .unwrap();
+        let rg = RowGroupMetaData::builder(dec_desc.clone())
+            .set_num_rows(10_000)
+            .set_column_metadata(vec![col])
+            .build()
+            .unwrap();
+        let pred = [
+            goose_ir::col("qty").lt(goose_ir::Expr::Literal(ScalarValue::Decimal128(
+                2400, 15, 2,
+            ))),
+        ];
+        super::filter::collect_early_stages(&[0], &dec_schema, &rg, None, &[], &pred)[0]
+            .est_selectivity
+    };
+    let narrow_dec = dec_sel(100, 5000);
+    let wide_dec = dec_sel(100, 10000);
+    assert!(narrow_dec > wide_dec && narrow_dec < 0.5 && wide_dec < 0.3);
+
+    // Full-span DECIMAL(38, 0) [-(10^38 - 1), 10^38 - 1] exceeds i128::MAX in span;
+    // unsigned abs_diff must avoid overflow so `big >= 0` estimates ~0.5.
+    let max_dec38 = 10_i128.pow(38) - 1;
+    let big_ty = parse_message_type(
+        "message root { REQUIRED FIXED_LEN_BYTE_ARRAY (16) big (DECIMAL(38, 0)); }",
+    )
+    .unwrap();
+    let big_desc = Arc::new(SchemaDescriptor::new(Arc::new(big_ty)));
+    let big_stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+        Some(parquet::data_type::FixedLenByteArray::from(
+            (-max_dec38).to_be_bytes().to_vec(),
+        )),
+        Some(parquet::data_type::FixedLenByteArray::from(
+            max_dec38.to_be_bytes().to_vec(),
+        )),
+        None,
+        Some(0),
+        false,
+    ));
+    let big_col = ColumnChunkMetaData::builder(big_desc.column(0))
+        .set_total_compressed_size(10_000)
+        .set_total_uncompressed_size(100_000)
+        .set_statistics(big_stats)
+        .build()
+        .unwrap();
+    let big_rg = RowGroupMetaData::builder(big_desc)
+        .set_num_rows(10_000)
+        .set_column_metadata(vec![big_col])
+        .build()
+        .unwrap();
+    let big_schema = Schema::new(vec![Field::new("big", DataType::Decimal(38, 0), false)]);
+    let half_pred =
+        [goose_ir::col("big").gte(goose_ir::Expr::Literal(ScalarValue::Decimal128(0, 38, 0)))];
+    let half_sel =
+        super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &half_pred)[0]
+            .est_selectivity;
+    assert!((half_sel - 0.5).abs() < 1e-6, "got {half_sel}");
+    let in_pred = [goose_ir::Expr::InList {
+        expr: Box::new(goose_ir::col("big")),
+        list: vec![
+            goose_ir::Expr::Literal(ScalarValue::Decimal128(0, 38, 0)),
+            goose_ir::Expr::Literal(ScalarValue::Decimal128(1, 38, 0)),
+        ],
+        negated: false,
+    }];
+    let in_sel =
+        super::filter::collect_early_stages(&[0], &big_schema, &big_rg, None, &[], &in_pred)[0]
+            .est_selectivity;
+    assert!((in_sel - 1e-6).abs() < 1e-12, "got {in_sel}");
 }
 
 #[test]
@@ -242,24 +426,21 @@ fn online_feedback_reorders_filter_stages_and_disables_ineffective_advisory_rf()
         FilterStage {
             col_idx: 0,
             output_pos: None,
-            sel_rank: 1,
-            sel_pct: 5,
+            est_selectivity: 0.05,
             compressed_bytes: 1000,
             preds: vec![EarlyPredicate::Runtime(rf_a)],
         },
         FilterStage {
             col_idx: 1,
             output_pos: Some(0),
-            sel_rank: 4,
-            sel_pct: 50,
+            est_selectivity: 0.50,
             compressed_bytes: 2000,
             preds: vec![EarlyPredicate::Runtime(rf_b)],
         },
         FilterStage {
             col_idx: 2,
             output_pos: None,
-            sel_rank: 4,
-            sel_pct: 50,
+            est_selectivity: 0.50,
             compressed_bytes: 2000,
             preds: vec![EarlyPredicate::Runtime(rf_mandatory)],
         },

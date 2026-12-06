@@ -1919,7 +1919,6 @@ impl TableSource for ParquetTableSource {
                 let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
                     let plan = build_rg_prefetch_plan(
                         cf,
-                        rg_idx,
                         rg_meta,
                         rg_rows,
                         num_morsels_in_rg,
@@ -2374,7 +2373,6 @@ impl ParquetTableSource {
                 let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
                     let plan = build_rg_prefetch_plan(
                         cf,
-                        rg_idx,
                         rg_meta,
                         rg_rows,
                         num_morsels_in_rg,
@@ -2514,7 +2512,6 @@ pub(super) fn requested_columns(
 )]
 fn build_rg_prefetch_plan(
     cf: &CachedParquetFile,
-    rg_idx: usize,
     rg_meta: &RowGroupMetaData,
     rg_rows: usize,
     num_morsels_in_rg: usize,
@@ -2532,22 +2529,7 @@ fn build_rg_prefetch_plan(
         runtime_filters,
         scan_filters,
     );
-    let mapped_identity = cf.col_map.len() == physical_schema.len()
-        && cf
-            .col_map
-            .iter()
-            .enumerate()
-            .all(|(i, col)| *col == Some(i));
-    let stats = if mapped_identity {
-        std::borrow::Cow::Borrowed(cf.rg_stats[rg_idx].as_slice())
-    } else {
-        std::borrow::Cow::Owned(extract_rg_stats_with_metadata(
-            rg_meta,
-            cf.metadata.file_metadata(),
-            physical_schema,
-        ))
-    };
-    let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows, &stats);
+    let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
     let cols = prefetch_col_idxs
         .into_iter()
         .filter(|&column| {
