@@ -525,7 +525,7 @@ fn assign_stage_inputs(
     force_single_sink: bool,
     env: &TcpExecEnv<'_>,
 ) -> Result<StageInputPlan, DistributedError> {
-    let sources = FragmentSources::inspect(stage_plan, &env.stages.single.lock());
+    let sources = FragmentSources::inspect(stage_plan, env.stages);
     let source_eids = sources.exchanges;
     if force_single_sink || sources.single {
         let guard = env.stages.completed_exchanges.lock();

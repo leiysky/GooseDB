@@ -959,7 +959,7 @@ fn integer_group_reuse_merges_every_selected_partial() {
         let batch = scalar_batch(agg.partial_state_schema(), &[&keys, &counts]).with_selection(
             goose_vector::SelectivityVector::from_bitmap(Bitmap::from_bools(&selected)),
         );
-        agg.ingest_partial_batch(&mut state, &batch).unwrap();
+        agg.ingest_partial_batch(&mut state, &batch, None).unwrap();
     }
     for batch in agg.finalize_parallel(vec![state], 1, 11).unwrap() {
         for r in 0..batch.num_rows {
@@ -1180,13 +1180,25 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         filter: None,
         order_by: vec![],
     };
-    for radix in [false, true] {
+    for (mode, radix) in [
+        (HashAggMode::Single, false),
+        (HashAggMode::Single, true),
+        (HashAggMode::Partial, true),
+    ] {
+        let stage_output = if mode == HashAggMode::Partial {
+            Arc::new(Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("moments", DataType::Binary, true),
+            ]))
+        } else {
+            output.clone()
+        };
         let mut agg = HashAggExec::new(
             vec![col("k")],
             std::slice::from_ref(&expr),
             &schema,
-            HashAggMode::Single,
-            output.clone(),
+            mode.clone(),
+            stage_output.clone(),
             8,
             OperatorMetrics::new_arc(),
         )
@@ -1220,7 +1232,27 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
             .unwrap();
             states.push(state);
         }
-        let batches = agg.finalize_parallel(states, 2, 1024).unwrap();
+        let mut batches = agg.finalize_parallel(states, 2, 1024).unwrap();
+        if mode == HashAggMode::Partial {
+            let mut final_agg = HashAggExec::new(
+                vec![col("k")],
+                std::slice::from_ref(&expr),
+                &stage_output,
+                HashAggMode::Final,
+                output.clone(),
+                8,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap();
+            final_agg.enable_shared_partitions(&stage_output, 2, None, false);
+            let mut states = vec![final_agg.new_driver_state(), final_agg.new_driver_state()];
+            for (index, batch) in batches.iter().enumerate() {
+                let state = &mut states[index % 2];
+                final_agg.ingest_batch(state, batch).unwrap();
+                assert!(!matches!(state, DriverAggState::Radix(_)));
+            }
+            batches = final_agg.finalize_parallel(states, 2, 1024).unwrap();
+        }
         assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 8192);
         for b in batches {
             for i in 0..b.num_rows {
@@ -1241,5 +1273,110 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn row_probe_index_expands_under_load_only_when_replacement_fits() {
+    use crate::memory_pool::MemoryReservation;
+    let mut t = GenericAggTable::new(vec![DataType::Int64, DataType::Int64], Arc::new(vec![]), 64);
+    let col = Vector::from_scalars(
+        &DataType::Int64,
+        &(0..23).map(ScalarValue::Int64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let resolved = ResolvedKeyVec::from_vector(&col);
+    let readers = [resolved.as_reader(), resolved.as_reader()];
+    let pool = crate::MemoryPool::new(768);
+    let mut retained = MemoryReservation::new(Some(Arc::clone(&pool)), "test");
+    retained.try_grow(256).unwrap();
+    let mut other = MemoryReservation::new(Some(pool.clone()), "other driver");
+    for r in 0..22 {
+        assert_eq!(t.find_or_insert_row(&readers, r, r as u64), r as u32);
+    }
+    t.reserve_probe_slots(Some(&mut retained));
+    assert_eq!(t.slots.len(), 64);
+    assert_eq!(t.find_or_insert_row(&readers, 22, 22), 22);
+    other.try_grow(1).unwrap();
+    t.reserve_probe_slots(Some(&mut retained));
+    assert_eq!((t.slots.len(), retained.bytes()), (64, 256));
+    other.shrink(1);
+    t.reserve_probe_slots(Some(&mut retained));
+    assert_eq!((t.slots.len(), retained.bytes()), (128, 512));
+    assert_eq!(pool.peak_bytes(), 768);
+    t.reserve_probe_slots(Some(&mut retained));
+    assert_eq!(t.slots.len(), 128);
+    for r in 0..23 {
+        assert_eq!(t.find_or_insert_row(&readers, r, r as u64), r as u32);
+    }
+    drop(t);
+    drop(retained);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn probe_slot_growth_stays_charged_between_ingest_and_state_measurement() {
+    use crate::memory_pool::MemoryReservation;
+    fn slot_bytes(state: &DriverAggState) -> usize {
+        match state {
+            DriverAggState::Row(AdaptiveState::Local { table, .. }) => {
+                size_of_val(table.slots.as_slice())
+            }
+            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => partitions
+                .iter()
+                .map(|part| size_of_val(part.slots.as_slice()))
+                .sum(),
+            _ => unreachable!(),
+        }
+    }
+    for partitions in [1, 2] {
+        let pool = crate::MemoryPool::new(1 << 20);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let agg = HashAggExec::new(
+            vec![col("s"), col("n")],
+            &[],
+            &schema,
+            HashAggMode::Single,
+            schema.clone(),
+            partitions,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        let strings = vec![ScalarValue::Utf8("inline-key".into()); 38];
+        let ints = (0..38).map(ScalarValue::Int64).collect::<Vec<_>>();
+        let batch = scalar_batch(schema, &[&strings, &ints]);
+        let mut state = agg.new_driver_state();
+        let mut retained = MemoryReservation::new(Some(pool.clone()), "driver A");
+        agg.ingest_batch(&mut state, &batch.slice(0, 1)).unwrap();
+        state.promote_if_needed(partitions, 0);
+        agg.ingest_batch(&mut state, &batch).unwrap();
+        let (private, slabs) = state.memory_breakdown();
+        retained.resize_state(private, slabs).unwrap();
+        let slots_before = slot_bytes(&state);
+        let available_before = pool.available_bytes();
+
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut retained))
+            .unwrap();
+        let growth = slot_bytes(&state) - slots_before;
+        assert!(
+            growth > 0,
+            "expected a larger index in {partitions} partition(s)"
+        );
+        let mut competitor = MemoryReservation::new(Some(pool.clone()), "driver B");
+        assert!(
+            competitor.try_grow(available_before - growth + 1).is_err(),
+            "driver B could reserve driver A's live slots"
+        );
+        competitor.try_grow(pool.available_bytes()).unwrap();
+        let (private, slabs) = state.memory_breakdown();
+        retained.resize_state(private, slabs).unwrap();
+        drop(state);
+        drop(retained);
+        drop(competitor);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

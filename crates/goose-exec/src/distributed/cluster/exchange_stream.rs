@@ -665,6 +665,7 @@ pub(super) struct StageExchanges<'a> {
     pub(super) task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
     pub(super) task_details: bool,
     pub(super) single: Mutex<HashSet<u64>>,
+    pub(super) replicated: Mutex<HashSet<u64>>,
     pub(super) failure: Mutex<Option<DistributedError>>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) parent_cancelled: Option<&'a AtomicBool>,
@@ -701,6 +702,7 @@ impl<'a> StageExchanges<'a> {
                 .as_deref()
                 == Some("1"),
             single: Mutex::default(),
+            replicated: Mutex::default(),
             failure: Mutex::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             parent_cancelled: None,

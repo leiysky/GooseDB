@@ -44,7 +44,8 @@ impl AggregateDriver {
             rows: batch.active_rows(),
         });
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
-        self.exec.ingest_batch(state, batch)?;
+        self.exec
+            .ingest_driver_batch(state, batch, Some(&mut self.reservation))?;
         match state.charge_to(&mut self.reservation) {
             Err(err)
                 if err.code == ErrorCode::MemoryLimitExceeded

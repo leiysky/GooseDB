@@ -77,7 +77,12 @@ pub struct WorkerNode {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Observes only physical fragment dispatch and its terminal reply.
+pub type FragmentObserver =
+    Box<dyn Fn(u64, u64, usize, Option<u64>) -> Box<dyn FnOnce(&WireMessage) + Send> + Send + Sync>;
+
 pub(crate) struct WorkerState {
+    observer: Option<FragmentObserver>,
     retained: Arc<crate::distributed::retained::RetainedFrames>,
     slots: Arc<WorkerSlots>,
     cpu_pool: Arc<MorselThreadPool>,
@@ -129,8 +134,17 @@ impl WorkerNode {
         self.state.cpu_cores()
     }
 
+    /// Effective root, shuffle and default stage budgets, in bytes.
+    pub fn memory_limits(&self) -> (usize, usize, usize) {
+        (
+            self.state.memory.limit_bytes(),
+            self.state.retained.limit_bytes(),
+            self.state.stage_pool(None).limit_bytes(),
+        )
+    }
+
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(bind_addr, config, None, None)
+        Self::start_inner(bind_addr, config, None, None, None)
     }
 
     pub fn start_with_storage(
@@ -147,7 +161,17 @@ impl WorkerNode {
         storage: Arc<dyn WorkerStorageProvider>,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_inner(bind_addr, config, Some(storage), auth)
+        Self::start_inner(bind_addr, config, Some(storage), auth, None)
+    }
+
+    pub fn start_with_optional_observer(
+        bind_addr: &str,
+        config: ExecutionConfig,
+        storage: Arc<dyn WorkerStorageProvider>,
+        auth: Option<RpcAuthToken>,
+        observer: Option<FragmentObserver>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(bind_addr, config, Some(storage), auth, observer)
     }
 
     fn start_inner(
@@ -155,6 +179,7 @@ impl WorkerNode {
         config: ExecutionConfig,
         storage: Option<Arc<dyn WorkerStorageProvider>>,
         auth: Option<RpcAuthToken>,
+        observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
         let memory =
             MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
@@ -167,6 +192,7 @@ impl WorkerNode {
             .map_err(|e| DistributedError::transport(format!("local_addr error: {e}")))?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(WorkerState {
+            observer,
             retained: Arc::new(crate::distributed::retained::RetainedFrames::new(
                 shuffle_pool.clone(),
             )),
@@ -259,10 +285,46 @@ pub(super) fn handle_stage_request(
     shutdown: &AtomicBool,
     socket: Option<std::net::TcpStream>,
 ) -> WireMessage {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let finished = match (&state.observer, &msg) {
+        (
+            Some(observe),
+            WireMessage::RunStage {
+                job_id,
+                stage_id,
+                worker_id,
+                outgoing,
+                ..
+            },
+        ) => Some(observe(
+            *job_id,
+            *stage_id & !super::PREPARED_STAGE,
+            *worker_id,
+            outgoing.as_ref().and_then(|out| out.attempt),
+        )),
+        (
+            Some(observe),
+            WireMessage::RunSinkStage {
+                job_id,
+                stage_id,
+                worker_id,
+                ..
+            },
+        ) => Some(observe(
+            *job_id,
+            *stage_id & !super::PREPARED_STAGE,
+            *worker_id,
+            None,
+        )),
+        _ => None,
+    };
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch_worker_request(msg, state, shutdown, socket)
     }))
-    .unwrap_or_else(|_| WireMessage::error(ErrorCode::Internal, "Worker request panicked"))
+    .unwrap_or_else(|_| WireMessage::error(ErrorCode::Internal, "Worker request panicked"));
+    if let Some(finish) = finished {
+        finish(&reply);
+    }
+    reply
 }
 
 fn dispatch_worker_request(

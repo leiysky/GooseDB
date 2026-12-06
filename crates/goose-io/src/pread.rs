@@ -128,7 +128,10 @@ impl PreadFile {
     }
 
     pub fn open(path: &Path) -> exn::Result<Self, IoError> {
-        let file = File::open(path).map_err(|e| crate::local_access_error(path, e))?;
+        let file = File::open(path).map_err(|e| {
+            crate::execution_log::resource_error("data_file", "open", &e);
+            crate::local_access_error(path, e)
+        })?;
         let metadata = file
             .metadata()
             .map_err(|e| crate::local_access_error(path, e))?;

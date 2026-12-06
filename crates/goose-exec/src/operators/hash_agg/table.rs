@@ -2118,6 +2118,28 @@ impl GenericAggTable {
         }
     }
 
+    /// On repeated generic composite-key probes, let the index grow one
+    /// capacity class ahead of the ordinary 70% insertion threshold.
+    /// Charge the entire replacement while the old array is still live.
+    /// Leave the net growth in the retained driver charge until state reconciliation.
+    /// A denied reservation leaves the ordinary insertion policy in effect.
+    pub(super) fn reserve_probe_slots(
+        &mut self,
+        retained: Option<&mut crate::memory_pool::MemoryReservation>,
+    ) {
+        if self.num_groups < self.slots.len().saturating_mul(7).div_ceil(20) {
+            return;
+        }
+        let Some(retained) = retained else {
+            return;
+        };
+        let old_bytes = size_of_val(self.slots.as_slice());
+        if retained.try_grow(old_bytes.saturating_mul(2)).is_ok() {
+            self.rehash();
+            retained.shrink(old_bytes);
+        }
+    }
+
     #[inline(always)]
     fn row_eq_readers(&self, gid: usize, readers: &[KeyColReader<'_>], row: usize) -> bool {
         self.keys

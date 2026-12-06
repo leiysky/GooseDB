@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Log distributed scheduling, worker membership, fragment outcomes and recovery as JSON on service stderr.
+
 - Reuse the input memory reservation when the finest ROLLUP level only reorders columns. On single-process TPC-DS SF100 query 67 with 16 cores, this reduced elapsed time by 7.5% across three paired cold reads.
 
 - Size each buffered ROLLUP level from its input rows and available query memory. This reduced single-process TPC-DS SF100 query 18 elapsed time by 31.6% in three paired cold runs.

@@ -45,6 +45,7 @@ use super::table::KeyColReader;
 use super::table::ResolvedKeyVec;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
+use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::partition_batch;
 use crate::spill_buffer::BatchStream;
@@ -623,14 +624,7 @@ impl HashAggExec {
         }
         let final_stage = self.mode == HashAggMode::Final;
         if self.agg_specs.iter().any(|s| {
-            // Single-stage centered standard deviation consumes one integer argument.
-            // Its local and radix accumulators use the same typed moments state.
-            let centered_integer = self.mode == HashAggMode::Single
-                && s.func == AggFunc::StddevSampCentered
-                && s.input_type.is_integer()
-                && s.order_by.is_empty()
-                && s.extra_arg.is_none();
-            (s.func.is_extended() && !centered_integer)
+            !s.supports_radix_staging(final_stage)
                 || (!final_stage
                     && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
         }) {
@@ -749,10 +743,11 @@ impl HashAggExec {
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
+        retained: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         debug_assert!(!self.use_radix && self.can_streaming_partial_flush());
         // An over-budget input slice can be retried after discarding its table.
-        self.ingest_batch_impl(state, batch, false, false, false)
+        self.ingest_batch_impl(state, batch, false, false, false, Some(retained))
     }
 
     pub(crate) fn can_spill(&self) -> bool {
@@ -784,12 +779,29 @@ impl HashAggExec {
         Arc::new(Schema::new(fields))
     }
 
-    pub fn ingest_batch(
+    #[cfg(test)]
+    pub(crate) fn ingest_batch(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
     ) -> exn::Result<(), ExecError> {
-        self.ingest_batch_impl(state, batch, self.mode == HashAggMode::Final, true, true)
+        self.ingest_driver_batch(state, batch, None)
+    }
+
+    pub(crate) fn ingest_driver_batch(
+        &self,
+        state: &mut DriverAggState,
+        batch: &RowVector,
+        retained: Option<&mut MemoryReservation>,
+    ) -> exn::Result<(), ExecError> {
+        self.ingest_batch_impl(
+            state,
+            batch,
+            self.mode == HashAggMode::Final,
+            true,
+            true,
+            retained,
+        )
     }
 
     /// Ingests a spilled partial-state batch during Phase 2 without double-counting input metrics
@@ -798,8 +810,9 @@ impl HashAggExec {
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
+        retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
-        self.ingest_batch_impl(state, batch, true, false, false)
+        self.ingest_batch_impl(state, batch, true, false, false, retained)
     }
 
     fn ingest_i64(
@@ -1024,11 +1037,16 @@ impl HashAggExec {
         &self,
         adaptive: &mut AdaptiveState<super::table::RowKeyStore>,
         key_vecs: &[Arc<Vector>],
-        active_n: usize,
         active_indices: &[usize],
         num_rows: usize,
         values_in: &IngestValues,
+        mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
+        let active_n = if active_indices.is_empty() {
+            num_rows
+        } else {
+            active_indices.len()
+        };
         if let AdaptiveState::Local {
             table,
             gids_buf,
@@ -1081,6 +1099,9 @@ impl HashAggExec {
                     hash_buf.len(),
                     reuse,
                 );
+                if packed.is_none() {
+                    table.reserve_probe_slots(retained.as_deref_mut());
+                }
                 table.probe_batch(
                     packed.as_ref(),
                     &readers,
@@ -1119,6 +1140,9 @@ impl HashAggExec {
                             &readers,
                             super::table::StringArena::headroom(self.memory_pool.as_deref()),
                         );
+                        if packed.is_none() {
+                            partitions[p].reserve_probe_slots(retained.as_deref_mut());
+                        }
                         partitions[p].probe_batch(
                             packed.as_ref(),
                             &readers,
@@ -1146,6 +1170,7 @@ impl HashAggExec {
         active_indices: &[usize],
         num_rows: usize,
         values_in: IngestValues,
+        mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
         let DriverAggState::Radix(stage) = state else {
             unreachable!()
@@ -1217,7 +1242,7 @@ impl HashAggExec {
             };
             let batches = shared::finalize_radix(vec![staged], &params)?;
             for batch in batches {
-                self.ingest_partial_batch(state, &batch)?;
+                self.ingest_partial_batch(state, &batch, retained.as_deref_mut())?;
             }
             state.promote_if_needed(self.num_partitions, 0);
         }
@@ -1292,6 +1317,7 @@ impl HashAggExec {
         final_stage: bool,
         record_input_metrics: bool,
         allow_promote: bool,
+        mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
         let t0 = Instant::now();
         let active_n = batch.active_rows();
@@ -1310,10 +1336,7 @@ impl HashAggExec {
         let scratch_per_row = usize::from(sparse.is_some()) * size_of::<usize>()
             + usize::from(final_stage && matches!(state, DriverAggState::Global { .. }))
                 * size_of::<u32>();
-        let mut transient = crate::memory_pool::MemoryReservation::new(
-            self.memory_pool.clone(),
-            "HashAggRowIndices",
-        );
+        let mut transient = MemoryReservation::new(self.memory_pool.clone(), "HashAggRowIndices");
         if let Err(error) = transient.try_grow(active_n.saturating_mul(scratch_per_row)) {
             if batch.num_rows <= 1 {
                 return Err(error);
@@ -1326,6 +1349,7 @@ impl HashAggExec {
                     final_stage,
                     false,
                     allow_promote,
+                    retained.as_deref_mut(),
                 )?;
             }
             return Ok(());
@@ -1419,17 +1443,28 @@ impl HashAggExec {
                 )?;
             }
             DriverAggState::Row(adaptive) => {
+                // A metered index may grow early only against its owner's live reservation.
+                // Unmetered callers can use the batch scratch without charging a pool.
+                let slot_charge =
+                    retained.or_else(|| self.memory_pool.is_none().then_some(&mut transient));
                 self.ingest_row(
                     adaptive,
                     &key_vecs,
-                    active_n,
                     &active_indices,
                     batch.num_rows,
                     &values_in,
+                    slot_charge,
                 )?;
             }
             DriverAggState::Radix(_) => {
-                self.ingest_radix(state, &key_vecs, &active_indices, batch.num_rows, values_in)?;
+                self.ingest_radix(
+                    state,
+                    &key_vecs,
+                    &active_indices,
+                    batch.num_rows,
+                    values_in,
+                    retained,
+                )?;
             }
         }
 

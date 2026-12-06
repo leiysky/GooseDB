@@ -256,7 +256,7 @@ pub(crate) fn execute(
                     )
                     .map_err(ExecError::from_vector)?;
                     projected.selection = b.selection.clone();
-                    agg.ingest_batch(&mut state, &projected)?;
+                    agg.ingest_driver_batch(&mut state, &projected, Some(&mut charge))?;
                     state.charge_to(&mut charge)?;
                 }
                 Ok(vec![(state, charge)])

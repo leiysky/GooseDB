@@ -308,3 +308,50 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 Type `?`, `help`, `\?` or `.help` on its own line for commands and sample queries. Change session preferences with `.set key value`, for example `.set edit_mode vi`, `.set history_hints off`, `.set history_file ./session.history`, `.set history_size 500`, `.set color off`, `.set format csv` or `.set timing on`. A nonempty `NO_COLOR` disables colors. These changes last until the session exits.
 
 History saves to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).
+
+### Following a distributed job in the execution log
+
+`goose serve` and `goose worker` write one JSON object per execution event to
+stderr through logforth. The startup banner also appears on stderr. To save only
+execution events from a captured log, run:
+
+```sh
+jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jsonl
+```
+
+At startup, check the service version, thread count, memory limit, file descriptor
+limits and available bytes on the configured scratch filesystem. Worker startup
+includes the shared worker pool, shuffle pool and default per-stage limit in bytes.
+A coordinator reports its requested remote stage limit. A null budget indicates
+an unbounded or inapplicable limit. A job can request a smaller stage limit. For a job,
+follow these records in order:
+
+1. Find its `scheduling_decision` by `job_id`. The candidates list identifies
+   the selected workers. Pool admission also records requested and granted
+   widths, leased slots and workers excluded from consideration.
+2. If a worker is missing, match its registration generation to `worker_offline`
+   or `worker_probe_failed`. A missed heartbeat and a failed transport probe
+   have distinct reasons. A worker reports unsuccessful heartbeats and whether
+   it will re-register. Match a worker's `registration_failed` to the coordinator
+   warning using the worker ID and HTTP status to find the probe error code and errno. Healthy heartbeats do not produce a record per interval.
+3. Follow `execution_started.execution_id` from the coordinator to the worker.
+   Each `fragment_dispatch` identifies the stage, logical fragment, destination
+   RPC address and replay flag. The worker records the start and terminal outcome.
+   Fields unavailable at an event are JSON null. Worker-local events use
+   `execution_id` to join back to the coordinator's public job ID.
+4. On success, inspect rows out, operator output bytes, scanned bytes, elapsed
+   microseconds, spilled bytes and peak memory. On Linux the FD peak is a
+   process-wide sample taken at fragment boundaries and approximately every
+   100 ms during execution. Concurrent fragments share the process count and a
+   shorter spike can fall between samples. When the Linux procfs directory size
+   is zero, the sampler counts entries in `/proc/self/fd` and excludes the
+   descriptor it opened for the count. Unsupported measurements are null.
+5. On failure, match the error code and available OS errno to a resource event.
+   File categories distinguish retained exchange frames, receiver batches,
+   operator spill and data files. Transport probe errors identify sockets.
+   Recovery records identify a fragment replay or a job retry.
+
+The default filter is `warn,goose_execution=info`. Set
+`RUST_LOG=warn,goose_execution=off` on the coordinator and every worker for
+a logging-disabled comparison. Execution events omit SQL, credentials, request
+bodies and row data.

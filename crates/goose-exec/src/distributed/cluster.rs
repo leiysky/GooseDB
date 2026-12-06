@@ -43,11 +43,13 @@ pub use coordinator::Coordinator;
 pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
 use goose_ir::ErrorCode;
+use goose_ir::Partitioning;
 use goose_vector::MemoryTableSource;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
+pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 
 use super::protocol::EncodedStageScan;
@@ -283,44 +285,137 @@ struct FragmentSources {
     single: bool,
 }
 
+/// Where a fragment's complete logical input can be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readers {
+    Single,
+    Replicated,
+    Sharded,
+}
+
+impl Readers {
+    fn partition(part: &Partitioning) -> Self {
+        match part {
+            Partitioning::Single => Self::Single,
+            Partitioning::Broadcast => Self::Replicated,
+            _ => Self::Sharded,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Sharded, _) | (_, Self::Sharded) => Self::Sharded,
+            (Self::Single, _) | (_, Self::Single) => Self::Single,
+            _ => Self::Replicated,
+        }
+    }
+
+    fn source(id: u64, singles: &HashSet<u64>, replicas: &HashSet<u64>) -> Self {
+        if singles.contains(&id) {
+            Self::Single
+        } else if replicas.contains(&id) {
+            Self::Replicated
+        } else {
+            Self::Sharded
+        }
+    }
+}
+
 impl FragmentSources {
-    fn inspect(plan: &PhysicalPlan, singles: &HashSet<u64>) -> Self {
+    fn inspect(plan: &PhysicalPlan, state: &StageExchanges<'_>) -> Self {
         let mut sources = Self::default();
-        sources.single = sources.collect(plan, singles);
+        sources.single = sources.collect(plan, &state.single.lock(), &state.replicated.lock())
+            == Readers::Single;
         sources
     }
 
     #[stacksafe::stacksafe]
-    fn collect(&mut self, plan: &PhysicalPlan, singles: &HashSet<u64>) -> bool {
+    fn collect(
+        &mut self,
+        plan: &PhysicalPlan,
+        singles: &HashSet<u64>,
+        replicas: &HashSet<u64>,
+    ) -> Readers {
         match plan {
-            PhysicalPlan::OrderedProducer { .. } => true,
+            PhysicalPlan::OrderedProducer { .. } => Readers::Single,
             PhysicalPlan::ExchangeSource { exchange_id, .. } => {
                 if !self.exchanges.contains(exchange_id) {
                     self.exchanges.push(*exchange_id);
                 }
-                singles.contains(exchange_id)
+                Readers::source(*exchange_id, singles, replicas)
             }
             PhysicalPlan::Scan { .. }
             | PhysicalPlan::Values { .. }
             | PhysicalPlan::EmptyRelation { .. } => {
                 self.has_leaf = true;
-                false
-            }
-            PhysicalPlan::Union { inputs, .. } | PhysicalPlan::SetOperation { inputs, .. } => {
-                // Every independent input must already be single. Visit all of
-                // them even if an earlier branch needs the whole worker ring.
-                inputs.iter().fold(!inputs.is_empty(), |single, p| {
-                    self.collect(p, singles) & single
-                })
+                Readers::Sharded
             }
             p => {
-                let mut one = false;
-                p.for_each_child(|child| one |= self.collect(child, singles));
-                one && !matches!(
+                let mut readers = None;
+                p.for_each_child(|c| {
+                    let next = self.collect(c, singles, replicas);
+                    readers = Some(readers.map_or(next, |r: Readers| r.combine(next)));
+                });
+                if matches!(
                     p,
                     PhysicalPlan::WithCtes { .. } | PhysicalPlan::Exchange { .. }
-                )
+                ) {
+                    Readers::Sharded
+                } else {
+                    readers.unwrap_or(Readers::Sharded)
+                }
             }
+        }
+    }
+}
+
+/// A join with one gathered input needs every row of its other input on worker
+/// zero. Insert the gather while exchange boundaries can still become stages.
+/// A replicated peer already supplies a complete copy to that worker.
+#[stacksafe::stacksafe]
+fn align_single_join_inputs(
+    plan: &mut PhysicalPlan,
+    singles: &HashSet<u64>,
+    replicas: &HashSet<u64>,
+) -> Readers {
+    use PhysicalPlan as P;
+    match plan {
+        P::OrderedProducer { .. } => Readers::Single,
+        P::ExchangeSource { exchange_id, .. } => Readers::source(*exchange_id, singles, replicas),
+        P::Exchange {
+            partitioning,
+            input,
+        } => {
+            align_single_join_inputs(input, singles, replicas);
+            Readers::partition(partitioning)
+        }
+        P::HashJoin { left, right, .. } | P::AsofJoin { left, right, .. } => {
+            let l = align_single_join_inputs(left, singles, replicas);
+            let r = align_single_join_inputs(right, singles, replicas);
+            let peer = match (l, r) {
+                (Readers::Single, Readers::Sharded) => right,
+                (Readers::Sharded, Readers::Single) => left,
+                _ => return l.combine(r),
+            };
+            **peer = P::Exchange {
+                input: Box::new(peer.take()),
+                partitioning: Partitioning::Single,
+            };
+            Readers::Single
+        }
+        P::WithCtes { ctes, body } => {
+            for def in ctes {
+                align_single_join_inputs(&mut def.plan, singles, replicas);
+            }
+            align_single_join_inputs(body, singles, replicas)
+        }
+        p => {
+            let mut result = None;
+            p.for_each_child_mut(|child| {
+                let child = align_single_join_inputs(child, singles, replicas);
+                result = Some(result.map_or(child, |r: Readers| r.combine(child)));
+            });
+            result.unwrap_or(Readers::Sharded)
         }
     }
 }

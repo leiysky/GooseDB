@@ -68,6 +68,8 @@ pub struct WorkerEntry {
     pub generation: u64,
     #[serde(default)]
     pub instance_id: u64,
+    #[serde(skip)]
+    pub(crate) offline_reason: Option<&'static str>,
     #[serde(skip, default = "Instant::now")]
     last_seen: Instant,
     #[serde(skip)]
@@ -78,6 +80,17 @@ pub struct WorkerEntry {
     maintenance_leases: usize,
 }
 impl WorkerEntry {
+    fn mark_offline(&mut self, reason: &'static str) {
+        self.state = WorkerLifecycleState::Offline;
+        self.offline_reason = Some(reason);
+        goose_io::execution_log::warning("worker_offline", || {
+            serde_json::json!({
+                "worker_id": self.worker_id, "reason": reason, "generation": self.generation,
+                "last_heartbeat_ms": self.last_heartbeat_ms
+            })
+        });
+    }
+
     pub(super) fn idle_for_extra_work(&self) -> bool {
         self.active_tasks == 0 && self.maintenance_leases == 0
     }
@@ -303,15 +316,18 @@ impl ClusterState {
             .store(timeout_ms.max(100), Ordering::Relaxed);
     }
 
+    pub(crate) fn valid_worker_id(id: &str) -> bool {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
     pub(crate) fn validate_worker_endpoint(
         worker_id: &str,
         rpc_addr: &str,
     ) -> exn::Result<(), ControlError> {
-        if worker_id.is_empty()
-            || !worker_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !Self::valid_worker_id(worker_id) {
             exn::bail!(ControlError::invalid_sql(
                 "Worker ID must contain only letters, digits, hyphens, underscores or dots"
             ));
@@ -383,6 +399,7 @@ impl ClusterState {
             registered_at_ms: now,
             state: WorkerLifecycleState::Joining,
             generation: self.worker_generation.fetch_add(1, Ordering::Relaxed),
+            offline_reason: None,
             last_seen: Instant::now(),
             drain_sample: None,
             idle_since: None,
@@ -406,11 +423,17 @@ impl ClusterState {
             )));
         }
         entry.state = WorkerLifecycleState::Healthy;
+        entry.offline_reason = None;
         entry.idle_since = Some(Instant::now());
         entry.last_seen = Instant::now();
         entry.last_heartbeat_ms = now_epoch_ms();
         let snapshot = entry.clone();
         drop(live);
+        goose_io::execution_log::event("worker_registered", || {
+            serde_json::json!({
+                "worker_id":snapshot.worker_id, "generation":snapshot.generation,"instance_id":snapshot.instance_id
+            })
+        });
         self.wake_pool();
         Ok(snapshot)
     }
@@ -424,7 +447,7 @@ impl ClusterState {
                     WorkerLifecycleState::Draining | WorkerLifecycleState::Offline
                 )
             {
-                entry.state = WorkerLifecycleState::Offline;
+                entry.mark_offline("probe_failed");
                 drop(live);
                 self.wake_pool();
                 return true;
@@ -471,10 +494,10 @@ impl ClusterState {
 
     /// Verify transport independently of the SQL error. A worker which replied
     /// with an application error (including a draining worker) is reachable.
-    fn transport_responds(&self, addr: &str) -> bool {
+    fn check_transport(&self, addr: &str) -> exn::Result<(), goose_exec::DistributedError> {
         let auth = self.rpc_auth();
         let _scope = goose_exec::distributed::transport::RpcAuthScope::enter(auth.as_ref());
-        goose_exec::distributed::transport::probe_worker(addr).is_ok()
+        goose_exec::distributed::transport::probe_worker(addr)
     }
 
     pub(crate) fn evict_unreachable_workers(&self, addrs: &[String]) -> usize {
@@ -485,7 +508,13 @@ impl ClusterState {
                 .filter(|worker| addrs.contains(&worker.rpc_addr))
             {
                 goose_exec::distributed::transport::spawn_rpc(scope, move || {
-                    if !self.transport_responds(&entry.rpc_addr) {
+                    if let Err(e) = self.check_transport(&entry.rpc_addr) {
+                        goose_io::execution_log::warning("worker_probe_failed", || {
+                            serde_json::json!({
+                                "worker_id":entry.worker_id,"file_category":"socket","errno":goose_io::execution_log::os_errno(&e.message),
+                                "error_code":e.code.as_str()
+                            })
+                        });
                         self.invalidate_worker(entry);
                     }
                 });
@@ -557,7 +586,7 @@ impl ClusterState {
             .into());
         }
         if entry.stale_at(now, self.stale_timeout()) {
-            entry.state = WorkerLifecycleState::Offline;
+            entry.mark_offline("heartbeat_timeout");
         }
         if entry.state == WorkerLifecycleState::Offline {
             return Err(ControlError::not_found(format!(
@@ -618,7 +647,7 @@ impl ClusterState {
         let mut guard = self.workers.write();
         for entry in guard.values_mut() {
             if entry.stale_at(now, timeout) {
-                entry.state = WorkerLifecycleState::Offline;
+                entry.mark_offline("heartbeat_timeout");
                 evicted += 1;
             }
         }
@@ -632,6 +661,7 @@ impl ClusterState {
     fn effective_worker(mut entry: WorkerEntry, timeout: std::time::Duration) -> WorkerEntry {
         if entry.stale_at(Instant::now(), timeout) {
             entry.state = WorkerLifecycleState::Offline;
+            entry.offline_reason = Some("heartbeat_timeout");
         }
         entry
     }

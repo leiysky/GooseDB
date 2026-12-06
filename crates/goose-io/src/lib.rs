@@ -39,6 +39,7 @@ mod cached_reader;
 pub mod credentials;
 mod delegation;
 pub mod error;
+pub mod execution_log;
 pub mod format_spi;
 pub mod glob_hive;
 pub mod goose_db;

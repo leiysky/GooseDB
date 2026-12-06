@@ -159,8 +159,65 @@ impl BatchOutput<'_> {
 
 enum PayloadColumn {
     Cached(Vector),
+    Native {
+        chunk: ColumnChunkSlice,
+        rows: usize,
+        block: Option<(usize, Vector)>,
+    },
     Indexed(Option<(std::ops::Range<usize>, Vector)>),
     Sequential(Box<ColumnReader>),
+}
+
+// A short series of native gathers can share one compressed chunk. For larger
+// chunks or much smaller windows keep the existing forward-only page reader.
+fn native_window_column(
+    native: &NativeColumns<'_>,
+    col: usize,
+    dt: &DataType,
+    active: Option<&[u32]>,
+    column_budget: usize,
+    scratch_budget: usize,
+    batch_size: usize,
+) -> exn::Result<Option<PayloadColumn>, IoError> {
+    let meta = native.group.column(col);
+    if native.pages.is_some()
+        || !supports_native_col(native.group, col, dt)
+        || (dt.is_variable_width()
+            && (*dt != DataType::Utf8 || meta.dictionary_page_offset().is_none()))
+    {
+        return Ok(None);
+    }
+    let (start, len) = meta.byte_range();
+    // Keep compressed inputs and decoded blocks bounded separately. The
+    // remaining budget covers the callback batch and shared decoder scratch.
+    let share = column_budget / 3;
+    if len > share as u64
+        || meta.uncompressed_size() < 0
+        || meta.uncompressed_size() as u64 > column_budget as u64
+    {
+        return Ok(None);
+    }
+    let selected = active.map_or(native.morsel.num_rows, <[u32]>::len);
+    let row_width = dt.nominal_byte_width() + 1;
+    let usable = |rows: usize| rows >= batch_size && selected.div_ceil(rows.max(1)) <= 8;
+    if !usable(share / row_width) {
+        return Ok(None);
+    }
+    let chunk = native.load(col, active, start, len as usize)?;
+    let Some((storage, max_value)) =
+        crate::parquet_decoder::window_decode_bounds(chunk.data(), dt, scratch_budget)
+    else {
+        return Ok(None);
+    };
+    let rows = share.saturating_sub(storage) / row_width.saturating_add(max_value);
+    if !usable(rows) {
+        return Ok(None);
+    }
+    Ok(Some(PayloadColumn::Native {
+        chunk,
+        rows,
+        block: None,
+    }))
 }
 
 /// Filter columns have already been evaluated across the morsel. Each remaining
@@ -191,6 +248,16 @@ fn emit_payload_windows(
             && supports_native_col(rg, col, dt)
         {
             PayloadColumn::Indexed(None)
+        } else if let Some(column) = native_window_column(
+            native,
+            col,
+            dt,
+            active,
+            output.max_bytes / indices.len().max(1),
+            output.max_bytes / 3,
+            batch_size,
+        )? {
+            column
         } else {
             PayloadColumn::Sequential(Box::new(native.reader_at(col, morsel.start_row_in_rg)?))
         });
@@ -212,6 +279,41 @@ fn emit_payload_windows(
         let end = start.saturating_add(width_rows).min(total);
         let mut vecs = Vec::with_capacity(columns.len());
         for (pos, col) in columns.iter_mut().enumerate() {
+            if let PayloadColumn::Native { chunk, rows, block } = col {
+                // Align refills to callback boundaries so each result is a
+                // slice of one retained vector, even if batch widths shrink.
+                if block.as_ref().is_none_or(|(from, v)| end > from + v.len()) {
+                    *block = None;
+                    let stop = start
+                        .saturating_add(*rows / width_rows * width_rows)
+                        .min(total);
+                    let (base, count, selected) = match active {
+                        Some(a) => (
+                            morsel.start_row_in_rg,
+                            morsel.num_rows,
+                            Some(&a[start..stop]),
+                        ),
+                        None => (morsel.start_row_in_rg + start, stop - start, None),
+                    };
+                    *block = gather_payload_column_with_loader(
+                        rg,
+                        indices[pos],
+                        &schema.field(pos).data_type,
+                        base,
+                        count,
+                        selected,
+                        |_, _| Ok(chunk.clone()),
+                    )?
+                    .map(|v| (start, v));
+                }
+                if let Some((from, v)) = block {
+                    vecs.push(Arc::new(v.slice(start - *from, end - start)));
+                    continue;
+                }
+                *col = PayloadColumn::Sequential(Box::new(
+                    native.reader_at(indices[pos], morsel.start_row_in_rg + cursor)?,
+                ));
+            }
             if let PayloadColumn::Indexed(page) = col {
                 let col_idx = indices[pos];
                 let dt = &schema.field(pos).data_type;
@@ -228,7 +330,7 @@ fn emit_payload_windows(
                 ));
             }
             let vec = match col {
-                PayloadColumn::Indexed(_) => unreachable!(),
+                PayloadColumn::Native { .. } | PayloadColumn::Indexed(_) => unreachable!(),
                 PayloadColumn::Cached(v) => v.slice(start, end - start),
                 PayloadColumn::Sequential(reader) => {
                     let dt = &schema.field(pos).data_type;

@@ -226,6 +226,13 @@ impl StageDag {
         plan: &mut PhysicalPlan,
         mut build: Build<'_>,
     ) -> Result<(Self, Inputs), DistributedError> {
+        if build.workers > 1 {
+            super::align_single_join_inputs(
+                plan,
+                &build.state.single.lock(),
+                &build.state.replicated.lock(),
+            );
+        }
         let mut graph = Self::default();
         let exchanged = graph.bind(plan, &HashMap::new());
         build.local_ctes &= !exchanged;
@@ -408,11 +415,13 @@ impl StageDag {
             }
             node => {
                 let keep = match node {
+                    // A final aggregate can rely on its partial input already owning
+                    // each group. Keep that layout through the partial to the join.
                     PhysicalPlan::HashAgg {
                         mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
                         ..
-                    }
-                    | PhysicalPlan::TopN { .. }
+                    } => keep,
+                    PhysicalPlan::TopN { .. }
                     | PhysicalPlan::Sort { .. }
                     | PhysicalPlan::Limit { .. }
                     | PhysicalPlan::Sink { .. } => false,
@@ -468,6 +477,8 @@ impl StageDag {
         }
         if matches!(part, Partitioning::Single) {
             build.state.single.lock().insert(exchange);
+        } else if matches!(part, Partitioning::Broadcast) {
+            build.state.replicated.lock().insert(exchange);
         }
         let source = build.state.source(exchange, input);
         let mut inputs = Inputs::default();
@@ -798,6 +809,7 @@ impl StageDag {
                                 );
                         if small {
                             super::aqe::promote_exchange_to_broadcast(eid, env)?;
+                            env.stages.replicated.lock().insert(eid);
                         }
                         small
                     } else {

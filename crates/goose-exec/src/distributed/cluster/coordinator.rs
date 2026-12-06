@@ -150,7 +150,7 @@ impl LocalStages<'_> {
         sink: Option<(&Arc<dyn SinkRuntime>, &str)>,
     ) -> Result<StageRows<Vec<u8>>, DistributedError> {
         let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
-        let sources = FragmentSources::inspect(plan, &self.state.single.lock());
+        let sources = FragmentSources::inspect(plan, self.state);
         let n = if single_sink || sources.single {
             1
         } else {
@@ -515,6 +515,31 @@ pub(super) fn send_tracked_stage(
     attempt_id: Option<u64>,
     replay: bool,
 ) -> Result<WireMessage, DistributedError> {
+    if let Some(observer) = env.config.dispatch_observer {
+        if let WireMessage::RunStage {
+            stage_id,
+            worker_id,
+            ..
+        }
+        | WireMessage::RunSinkStage {
+            stage_id,
+            worker_id,
+            ..
+        } = msg
+        {
+            (observer.emit)(
+                observer.job,
+                env.job_id,
+                crate::config::DispatchEvent::Fragment {
+                    stage: *stage_id & !super::PREPARED_STAGE,
+                    shard: *worker_id,
+                    attempt: attempt_id,
+                    address: addr,
+                    replay,
+                },
+            );
+        }
+    }
     let Some(tails) = &env.stages.task_tails else {
         return send_stage_rpc(env, addr, msg);
     };
@@ -940,6 +965,9 @@ impl Coordinator {
             ExecutionMode::DistributedTcp { worker_addrs } => {
                 goose_vector::ScanByteBudget::current().set_cpu_workers(worker_addrs);
                 goose_vector::ScanByteBudget::current().set_distributed_execution_id(job_id);
+                if let Some(observer) = config.dispatch_observer {
+                    (observer.emit)(observer.job, job_id, crate::config::DispatchEvent::Started);
+                }
                 if worker_addrs.is_empty() {
                     exn::bail!(DistributedError::internal(
                         "DistributedTcp requires at least one worker address"
@@ -1192,6 +1220,21 @@ impl Coordinator {
                             .take(membership.map_or(worker_addrs.len(), |members| members.capacity))
                             .collect();
                         if !workers.is_empty() {
+                            if let Some(observer) = config.dispatch_observer {
+                                (observer.emit)(
+                                    observer.job,
+                                    job_id,
+                                    crate::config::DispatchEvent::Restart {
+                                        reason: if lost_fragment {
+                                            "lost_fragment"
+                                        } else {
+                                            "live_pipeline_failed"
+                                        },
+                                        error: error.code,
+                                        remaining_workers: workers.len(),
+                                    },
+                                );
+                            }
                             let mut retry =
                                 config
                                     .clone()
@@ -1953,3 +1996,7 @@ fn run_tasks<I: Send, T: Send>(
         None => Ok(results.into_iter().flatten().collect()),
     }
 }
+
+#[cfg(test)]
+#[path = "single_join_tests.rs"]
+mod single_join_tests;
