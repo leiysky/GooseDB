@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod dictionary;
 pub(super) mod partial;
 mod ranges;
 pub(super) mod sink;
@@ -824,7 +825,7 @@ fn reconstruct_deferred_fd_batches(
     metrics: &Arc<OperatorMetrics>,
 ) -> exn::Result<BatchStream, ExecError> {
     let out_schema = Arc::new(schema.clone());
-    let reconstruct = |batch: &RowVector| -> exn::Result<RowVector, ExecError> {
+    let reconstruct = |batch: RowVector| -> exn::Result<RowVector, ExecError> {
         let mut cols = Vec::with_capacity(schema.len());
         let mut build_rows = None;
         for (gi, slot) in fd.group_slots.iter().enumerate() {
@@ -852,6 +853,15 @@ fn reconstruct_deferred_fd_batches(
         RowVector::new_with_rows(Arc::clone(&out_schema), cols, batch.num_rows)
             .map_err(ExecError::from_vector)
     };
+    map_group_output(out_batches, ctx, metrics, reconstruct)
+}
+
+fn map_group_output(
+    out_batches: BatchStream,
+    ctx: &ExecutionContext<'_>,
+    metrics: &Arc<OperatorMetrics>,
+    reconstruct: impl Fn(RowVector) -> exn::Result<RowVector, ExecError>,
+) -> exn::Result<BatchStream, ExecError> {
     let mut out = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
@@ -860,7 +870,7 @@ fn reconstruct_deferred_fd_batches(
     );
     while let Some(batch) = out_batches.next_batch()? {
         ctx.check_cancelled()?;
-        out.push(reconstruct(&batch)?)?;
+        out.push(reconstruct(batch)?)?;
     }
     out.finish()
 }
@@ -908,32 +918,40 @@ pub(super) fn execute_grouping_filtered<'plan>(
             .then_some(())?;
         Some((fetch, order, order_slots(output_steps, req.schema, order)?))
     });
-    let (eff_group_exprs, eff_input_schema, eff_agg_schema, deferred_fd) =
-        if let Some(positional) = req.positional_input {
-            (
-                req.group_exprs,
-                positional.clone(),
-                req.schema.clone(),
-                None,
-            )
-        } else {
-            match try_defer_unique_join_group_keys(
-                &mut steps,
-                &req,
-                rank.as_ref().map_or(&[], |(_, _, slots)| slots.as_slice()),
-                ctx.memory_pool
-                    .as_ref()
-                    .map_or(usize::MAX, |p| p.limit_bytes() / 3),
-            ) {
-                Some((g, in_s, out_s, fd)) => (g, in_s, out_s, Some(fd)),
-                None => (
-                    req.group_exprs,
-                    req.input.schema(),
-                    req.schema.clone(),
-                    None,
-                ),
+    let mut dictionary = None;
+    let (eff_group_exprs, eff_input_schema, eff_agg_schema, deferred_fd) = if let Some(positional) =
+        req.positional_input
+    {
+        (
+            req.group_exprs,
+            positional.clone(),
+            req.schema.clone(),
+            None,
+        )
+    } else {
+        match try_defer_unique_join_group_keys(
+            &mut steps,
+            &req,
+            rank.as_ref().map_or(&[], |(_, _, slots)| slots.as_slice()),
+            ctx.memory_pool
+                .as_ref()
+                .map_or(usize::MAX, |p| p.limit_bytes() / 3),
+        ) {
+            Some((g, in_s, out_s, fd)) => (g, in_s, out_s, Some(fd)),
+            None => {
+                let mut input = req.input.schema();
+                let mut output = req.schema.clone();
+                dictionary = dictionary::prepare(&mut steps, &req, ctx);
+                let mut groups = req.group_exprs;
+                if let Some(encoded) = &dictionary {
+                    input.fields[encoded.input_slot].data_type = DataType::UInt32;
+                    output.fields[encoded.group_slot].data_type = DataType::UInt32;
+                    groups[encoded.group_slot] = goose_ir::col_ref(input.field(encoded.input_slot));
+                }
+                (groups, input, output, None)
             }
-        };
+        }
+    };
     let metrics = OperatorMetrics::new_arc();
     // A global result belongs to the Single exchange's first worker. A UNION
     // stage can also run this branch on workers with no input for that exchange.
@@ -951,28 +969,29 @@ pub(super) fn execute_grouping_filtered<'plan>(
     )?
     .with_memory_pool(ctx.memory_pool.as_ref());
     agg_exec_inner.positional_groups = req.positional_input.is_some();
-    let candidate = if deferred_fd.is_some() || !req.default_groups.is_empty() {
-        None
-    } else if agg_exec_inner.can_finalize_unique_partial(&eff_input_schema)
-        && is_unique_final_agg_pipeline(
-            req.input,
-            &source,
-            &steps,
-            agg_exec_inner.group_exprs.len(),
-        )
-    {
-        Some(unique::Candidate::Partial)
-    } else if req.positional_input.is_none() {
-        unique::Candidate::new(
-            req.input,
-            req.aggr_exprs,
-            &agg_exec_inner,
-            &eff_input_schema,
-            ctx,
-        )
-    } else {
-        None
-    };
+    let candidate =
+        if deferred_fd.is_some() || dictionary.is_some() || !req.default_groups.is_empty() {
+            None
+        } else if agg_exec_inner.can_finalize_unique_partial(&eff_input_schema)
+            && is_unique_final_agg_pipeline(
+                req.input,
+                &source,
+                &steps,
+                agg_exec_inner.group_exprs.len(),
+            )
+        {
+            Some(unique::Candidate::Partial)
+        } else if req.positional_input.is_none() {
+            unique::Candidate::new(
+                req.input,
+                req.aggr_exprs,
+                &agg_exec_inner,
+                &eff_input_schema,
+                ctx,
+            )
+        } else {
+            None
+        };
     let mut source = source;
     if let Some(candidate) = candidate {
         let proven = if matches!(candidate, unique::Candidate::Partial) {
@@ -1017,6 +1036,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
         Some(StreamStep::Filter { op, .. })
             if !use_raw_spill
                 && deferred_fd.is_none()
+                && dictionary.is_none()
                 && req.default_groups.is_empty()
                 && !agg_exec_inner.group_exprs.is_empty()
                 && matches!(
@@ -1077,6 +1097,9 @@ pub(super) fn execute_grouping_filtered<'plan>(
             ctx,
         )?
     };
+    if let Some(encoded) = &mut dictionary {
+        out_batches = encoded.decode(out_batches, req.schema, ctx, &metrics)?;
+    }
     let mut prefix = None;
     if let Some(fd) = &deferred_fd {
         if let Some((fetch, order, slots)) = rank.filter(|(n, _, _)| {
@@ -1140,7 +1163,10 @@ pub(super) fn execute_grouping_filtered<'plan>(
                 req.operator,
                 fd.group_slots.len() - fd.reduced_group_len
             ),
-            None => req.operator,
+            None => match dictionary {
+                Some(encoded) => format!("{} [{}]", req.operator, encoded.description),
+                None => req.operator,
+            },
         },
         metrics: metrics.snapshot(),
         children: vec![source_profile],

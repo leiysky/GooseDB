@@ -2617,3 +2617,90 @@ fn eager_case_subtraction_preserves_overflow_on_matched_and_unmatched_rows() {
         );
     }
 }
+
+#[test]
+fn group_dictionary_decodes_labels_and_keeps_text_used_by_an_aggregate() {
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(2));
+    let fact = Schema::new(vec![
+        Field::new("fk", DataType::Int32, false),
+        Field::new("bucket", DataType::Int32, false),
+        Field::new("units", DataType::Int32, false),
+    ]);
+    let dim = Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("price", DataType::Int32, false),
+    ]);
+    let labels = [
+        None,
+        Some("long label alpha"),
+        Some("long label beta"),
+        Some(""),
+    ];
+    let fact_rows = row_batch(
+        &fact,
+        &[
+            (0..4096).map(|r| ScalarValue::Int32(r % 32)).collect(),
+            (0..4096).map(|r| ScalarValue::Int32(r % 3)).collect(),
+            (0..4096).map(|r| ScalarValue::Int32(r % 7)).collect(),
+        ],
+    );
+    let dim_rows = row_batch(
+        &dim,
+        &[
+            (0..32).map(ScalarValue::Int32).collect(),
+            (0..32)
+                .map(|i| {
+                    labels[i % 4].map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                        ScalarValue::Utf8(s.into())
+                    })
+                })
+                .collect(),
+            (0..32).map(|r| ScalarValue::Int32(r % 5 + 1)).collect(),
+        ],
+    );
+    ctx.register_memory("f", fact, vec![fact_rows]);
+    ctx.register_memory("d", dim, vec![dim_rows]);
+    let mut expected = std::collections::BTreeMap::new();
+    for i in 0..4096 {
+        *expected
+            .entry((labels[i % 4].map(str::to_owned), (i % 3) as i32))
+            .or_insert(0_i64) += ((i % 7) * ((i % 32) % 5 + 1)) as i64;
+    }
+    for (extra, should_encode) in [("", true), (", min(label)", false)] {
+        let sql = format!("SELECT label, bucket, SUM(units*price){extra} FROM f JOIN d ON fk=dk GROUP BY label, bucket");
+        let (batches, profile) = ctx
+            .fixture_query(&sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let profile = profile.format_tree();
+        assert_eq!(
+            profile.contains("dictionary group key=label"),
+            should_encode,
+            "{profile}"
+        );
+        let mut actual = std::collections::BTreeMap::new();
+        for batch in batches {
+            for i in batch.active_indices() {
+                let row = batch.get_row(i);
+                let label = match &row[0] {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Utf8(s) => Some(s.to_string()),
+                    v => panic!("expected text label, got {v:?}"),
+                };
+                let ScalarValue::Int32(bucket) = row[1] else {
+                    panic!("expected group bucket")
+                };
+                let ScalarValue::Int64(sum) = row[2] else {
+                    panic!("expected SUM")
+                };
+                if !should_encode {
+                    assert_eq!(row[0], row[3]);
+                }
+                assert!(actual.insert((label, bucket), sum).is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
