@@ -22,6 +22,61 @@ use super::*;
 
 type Catalog = HashMap<String, Arc<dyn TableSource>>;
 
+/// Adapts a live `Catalog` with an optional external `StatisticsProvider` into a
+/// single `StatisticsProvider` for logical and physical cardinality estimation.
+pub(crate) struct CatalogStatsOverlay<'a> {
+    catalog: &'a Catalog,
+    stats: Option<&'a dyn StatisticsProvider>,
+}
+
+impl<'a> CatalogStatsOverlay<'a> {
+    pub(crate) fn new(catalog: &'a Catalog, stats: Option<&'a dyn StatisticsProvider>) -> Self {
+        Self { catalog, stats }
+    }
+}
+
+impl StatisticsProvider for CatalogStatsOverlay<'_> {
+    fn table_stats(&self, table: &str) -> Option<goose_ir::TableStatistics> {
+        let source = self.catalog.get(table);
+        let fallback = self.stats.and_then(|s| s.table_stats(table));
+        (source.is_some() || fallback.is_some()).then(|| goose_ir::TableStatistics {
+            num_rows: source
+                .and_then(|s| s.estimated_row_count())
+                .or_else(|| fallback.as_ref()?.num_rows),
+            total_byte_size: source
+                .and_then(|s| s.estimated_size_bytes())
+                .or_else(|| fallback.as_ref()?.total_byte_size),
+        })
+    }
+
+    fn column_stats(&self, table: &str, col: &str) -> Option<goose_ir::ColumnStatistics> {
+        self.stats
+            .and_then(|s| s.column_stats(table, col))
+            .or_else(|| self.catalog.get(table)?.column_stats(col))
+    }
+
+    fn distinct_estimate(&self, table: &str, col: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.stats
+            .and_then(|s| s.column_stats(table, col))
+            .and_then(|s| s.distinct_count)
+            .or_else(|| self.catalog.get(table)?.distinct_estimate(col))
+            .or_else(|| self.stats?.distinct_estimate(table, col))
+    }
+
+    fn column_distinct_count(&self, table: &str, col: &str) -> Option<u64> {
+        self.catalog
+            .get(table)
+            .and_then(|s| s.estimated_distinct_count(col))
+            .or_else(|| self.stats?.column_distinct_count(table, col))
+    }
+
+    fn equality_rows(&self, table: &str, col: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
+        self.stats
+            .and_then(|s| s.equality_rows(table, col, value))
+            .or_else(|| self.catalog.get(table)?.estimated_equality_rows(col, value))
+    }
+}
+
 /// Split domains may overlap even when each split has an exact local NDV.
 pub(crate) fn split_equality_rows(
     filters: &[Expr],
@@ -54,21 +109,10 @@ pub(super) fn scan(
     stats: Option<&dyn StatisticsProvider>,
     fallback: Option<f64>,
 ) -> Option<CardinalityEstimate> {
-    let source = catalog.get(&spec.table_name);
-    // A source frequency covers only the equality whose split metadata was read.
-    goose_ir::stats::scan_cardinality(
-        spec,
-        filters,
-        stats,
-        goose_ir::stats::ScanRows {
-            total: source.and_then(|s| s.estimated_row_count()),
-            matching: split_equality_rows(filters, source),
-        },
-        fallback,
-        |name| source?.column_stats(name),
-        |name| source?.estimated_distinct_count(name),
-    )
-    .map(|estimate| estimate.cardinality())
+    let overlay = CatalogStatsOverlay::new(catalog, stats);
+    let matching = split_equality_rows(filters, catalog.get(&spec.table_name));
+    goose_ir::stats::scan_cardinality(spec, filters, Some(&overlay), matching, fallback)
+        .map(goose_ir::stats::RowEstimate::cardinality)
 }
 pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
     match plan {

@@ -63,28 +63,10 @@ pub fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
     }
 }
 
-/// Estimates a set of predicates, charging repeated bounds on one column once.
-pub fn filter_selectivity(
-    filters: &[Expr],
-    scan: Option<(&TableScanSpec, f64)>,
-    stats: Option<&dyn StatisticsProvider>,
-    ndv: impl Fn(&str) -> Option<u64>,
-) -> f64 {
-    filter_domains(
-        filters,
-        scan,
-        |name| stats?.column_stats(&scan?.0.table_name, name),
-        ndv,
-        stats,
-    )
-    .0
-}
-
 fn filter_domains(
     filters: &[Expr],
-    scan: Option<(&TableScanSpec, f64)>,
-    column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
-    ndv: impl Fn(&str) -> Option<u64>,
+    spec: &TableScanSpec,
+    base: f64,
     stats: Option<&dyn StatisticsProvider>,
 ) -> (f64, Provenance) {
     if filters.is_empty() {
@@ -95,14 +77,15 @@ fn filter_domains(
         .cloned()
         .flat_map(crate::split_conjunction)
         .collect();
-    let mut seen: HashSet<_> = scan
-        .into_iter()
-        .flat_map(|(s, _)| terms.iter().flat_map(|f| scan_bounds(f, &s.schema)))
+    let mut seen: HashSet<_> = terms
+        .iter()
+        .flat_map(|f| scan_bounds(f, &spec.schema))
         .collect();
     let terms: Vec<_> = terms
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
+    let table = &spec.table_name;
     // The same callbacks that price a predicate record the evidence they used.
     let used_default = std::cell::Cell::new(false);
     let used_ndv = std::cell::Cell::new(false);
@@ -126,7 +109,7 @@ fn filter_domains(
         let name = columns.into_iter().next().unwrap();
         let fraction = literal_domain(e, &name)
             .and_then(|n| {
-                ndv(&name).map(|d| {
+                stats?.column_distinct_count(table, &name).map(|d| {
                     used_ndv.set(true);
                     (n as f64 / d.max(1) as f64).min(1.0)
                 })
@@ -134,19 +117,17 @@ fn filter_domains(
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
-    if let Some((spec, base)) = scan {
-        if let Some(sel) = super::range_selectivity::with_frequency(
-            &terms,
-            &spec.schema,
-            |field| Some((column(&field.name)?, base)),
-            |field, literal| {
-                (base > 0.0).then_some(())?;
-                Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
-            },
-            |e| fallback(e).1,
-        ) {
-            return (sel, label(true));
-        }
+    if let Some(sel) = super::range_selectivity::with_frequency(
+        &terms,
+        &spec.schema,
+        |field| Some((stats?.column_stats(table, &field.name)?, base)),
+        |field, literal| {
+            (base > 0.0).then_some(())?;
+            Some(stats?.equality_rows(table, &field.name, literal)? / base)
+        },
+        |e| fallback(e).1,
+    ) {
+        return (sel, label(true));
     }
     used_default.set(false);
     used_ndv.set(false);
@@ -167,26 +148,6 @@ fn filter_domains(
         (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
         label(false),
     )
-}
-
-/// Estimates the scan fraction using static column statistics and predicate domains.
-pub fn scan_selectivity(
-    spec: &TableScanSpec,
-    filters: &[Expr],
-    base: f64,
-    stats: Option<&dyn StatisticsProvider>,
-    ndv: impl Fn(&str) -> Option<u64>,
-) -> f64 {
-    filter_selectivity(filters, Some((spec, base)), stats, |name| {
-        ndv(name).or_else(|| stats.and_then(|s| s.column_distinct_count(&spec.table_name, name)))
-    })
-}
-
-/// Live source estimates. A measured frequency describes the full predicate list.
-#[derive(Default)]
-pub struct ScanRows {
-    pub total: Option<Estimate<u64>>,
-    pub matching: Option<f64>,
 }
 
 /// Base rows and rows after filtering, with independent evidence.
@@ -221,22 +182,17 @@ impl RowEstimate {
     }
 }
 
-/// Row and distinct counts supplied by a source take precedence over single-table
-/// catalog estimates. An explicit costing default keeps an unknown source
-/// distinct from a source known to have zero rows.
+/// Estimate scan cardinality from a `StatisticsProvider`, optional measured
+/// single-equality row count, and optional default base rows.
 pub fn scan_cardinality(
     spec: &TableScanSpec,
     filters: &[Expr],
     stats: Option<&dyn StatisticsProvider>,
-    source: ScanRows,
+    matching: Option<f64>,
     fallback: Option<f64>,
-    column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
-    ndv: impl Fn(&str) -> Option<u64>,
 ) -> Option<RowEstimate> {
-    let table = &spec.table_name;
-    let base = source
-        .total
-        .or_else(|| stats?.table_stats(table)?.num_rows)
+    let base = stats
+        .and_then(|s| s.table_stats(&spec.table_name)?.num_rows)
         .map(Estimate::as_rows)
         .or_else(|| {
             fallback.map(|value| Estimate::Point {
@@ -245,29 +201,19 @@ pub fn scan_cardinality(
             })
         })
         .or_else(|| {
-            source.matching.map(|value| Estimate::Point {
+            matching.map(|value| Estimate::Point {
                 value,
                 source: Provenance::SourceMatching,
             })
         })?;
     let base_rows = base.costing_value();
-    let mut output = if let Some(value) = source.matching {
+    let mut output = if let Some(value) = matching {
         Estimate::Point {
             value,
             source: Provenance::SourceMatching,
         }
     } else {
-        let (fraction, origin) = filter_domains(
-            filters,
-            Some((spec, base_rows)),
-            |name| {
-                stats
-                    .and_then(|s| s.column_stats(table, name))
-                    .or_else(|| column(name))
-            },
-            |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
-            stats,
-        );
+        let (fraction, origin) = filter_domains(filters, spec, base_rows, stats);
         if origin == Provenance::Unfiltered {
             base
         } else {

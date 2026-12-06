@@ -413,17 +413,9 @@ pub fn estimate_cardinality_with_ctes<'a>(
 ) -> CardinalityEstimate {
     let estimates = ctes
         .iter()
-        .map(|(&id, &rows)| {
-            (
-                id,
-                (
-                    RowEstimate::modeled(rows, Provenance::Logical),
-                    cte_plan(id),
-                ),
-            )
-        })
+        .map(|(&id, &rows)| (id, RowEstimate::modeled(rows, Provenance::Logical)))
         .collect();
-    estimate_with_ctes(plan, stats, &estimates).cardinality()
+    estimate_with_evidence(plan, stats, &estimates, cte_plan).cardinality()
 }
 
 pub fn estimate_with_evidence<'a>(
@@ -444,16 +436,8 @@ fn estimate_scan(
     filters: &[Expr],
     stats: Option<&dyn StatisticsProvider>,
 ) -> RowEstimate {
-    let mut estimate = super::scan_cardinality(
-        spec,
-        filters,
-        stats,
-        Default::default(),
-        Some(DEFAULT_BASE_ROWS),
-        |_| None,
-        |_| None,
-    )
-    .expect("optimizer provides a default scan cardinality");
+    let mut estimate = super::scan_cardinality(spec, filters, stats, None, Some(DEFAULT_BASE_ROWS))
+        .expect("optimizer provides a default scan cardinality");
     for value in [&mut estimate.base, &mut estimate.output] {
         if value.costing_value() < 1. {
             *value = Estimate::Point {
@@ -474,6 +458,51 @@ pub fn filter_chain<'a>(input: &'a LogicalPlan, predicate: &Expr) -> (&'a Logica
         node = input;
     }
     (node, filters)
+}
+
+/// Selectivity of a filter chain above a non-scan node using resolved column
+/// statistics. Returns `(fraction, used_default)` when statistics apply.
+pub fn resolved_filter_selectivity(
+    cur: &LogicalPlan,
+    filters: &[Expr],
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<(f64, bool)> {
+    let used_default = std::cell::Cell::new(false);
+    let sel = estimate_filter_selectivity(
+        filters,
+        &cur.schema(),
+        |field| {
+            let origin = resolve_column_origin(
+                cur,
+                field.column_id(),
+                field.qualifier.as_deref(),
+                &field.name,
+                ctes,
+            )?;
+            // Base-table NULL counts cannot describe rows added by outer joins.
+            if origin.null_padded || origin.filtered {
+                return None;
+            }
+            let column = stats.column_stats(origin.table, &origin.column)?;
+            let rows = stats
+                .table_stats(origin.table)
+                .and_then(|t| t.num_rows)
+                .map_or_else(
+                    || {
+                        used_default.set(true);
+                        DEFAULT_BASE_ROWS
+                    },
+                    |n| n.costing_value() as f64,
+                );
+            Some((column, rows))
+        },
+        |e| {
+            used_default.set(true);
+            estimate_predicate_selectivity(e)
+        },
+    )?;
+    Some((sel, used_default.get()))
 }
 
 /// Estimates grouped output rows from key domains.
@@ -721,55 +750,21 @@ fn estimate_node<'a>(
                 if let LogicalPlan::TableScan(spec) = cur {
                     filters.extend_from_slice(&spec.filters);
                     return estimate_scan(spec, &filters, Some(stats));
-                } else {
-                    let definitions = cte_definitions(ctes);
-                    let used_default = std::cell::Cell::new(false);
-                    if let Some(sel) = estimate_filter_selectivity(
-                        &filters,
-                        &cur.schema(),
-                        |field| {
-                            let origin = resolve_column_origin(
-                                cur,
-                                field.column_id(),
-                                field.qualifier.as_deref(),
-                                &field.name,
-                                &definitions,
-                            )?;
-                            // Base-table NULL counts cannot describe rows added by outer joins.
-                            if origin.null_padded || origin.filtered {
-                                return None;
-                            }
-                            let column = stats.column_stats(origin.table, &origin.column)?;
-                            let rows = stats
-                                .table_stats(origin.table)
-                                .and_then(|t| t.num_rows)
-                                .map_or_else(
-                                    || {
-                                        used_default.set(true);
-                                        DEFAULT_BASE_ROWS
-                                    },
-                                    |n| n.costing_value() as f64,
-                                );
-                            Some((column, rows))
-                        },
-                        |e| {
-                            used_default.set(true);
-                            estimate_predicate_selectivity(e)
-                        },
-                    ) {
-                        let child = assess(cur, ctes);
-                        return RowEstimate {
-                            base: child.base,
-                            output: Estimate::Point {
-                                value: (child.output.costing_value() * sel).max(1.0),
-                                source: if used_default.get() || child.uses_default() {
-                                    Provenance::MixedDefault
-                                } else {
-                                    Provenance::Distribution
-                                },
+                } else if let Some((sel, filter_used_default)) =
+                    resolved_filter_selectivity(cur, &filters, stats, &cte_definitions(ctes))
+                {
+                    let child = assess(cur, ctes);
+                    return RowEstimate {
+                        base: child.base,
+                        output: Estimate::Point {
+                            value: (child.output.costing_value() * sel).max(1.0),
+                            source: if filter_used_default || child.uses_default() {
+                                Provenance::MixedDefault
+                            } else {
+                                Provenance::Distribution
                             },
-                        };
-                    }
+                        },
+                    };
                 }
             }
             let child = assess(input, ctes);

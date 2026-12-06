@@ -14,7 +14,6 @@
 
 //! Query-scoped estimates for deciding which side of a join can be replicated.
 use goose_ir::stats::cardinality as rows;
-use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::CardinalityEstimate;
 
 use super::*;
@@ -380,15 +379,12 @@ impl<'a> PlanSizer<'a> {
     pub fn cte_partitioning(&self, id: u64) -> Option<Partitioning> {
         self.cte_partitionings.get(&id).cloned().flatten()
     }
+    fn overlay(&self) -> cardinality::CatalogStatsOverlay<'a> {
+        cardinality::CatalogStatsOverlay::new(self.catalog, self.stats)
+    }
+
     fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
-        key_domain(p, e, &HashMap::new(), |table, col| {
-            self.stats
-                .and_then(|s| s.column_stats(table, col))
-                .and_then(|s| s.distinct_count)
-                .or_else(|| self.catalog.get(table)?.distinct_estimate(col))
-                .or_else(|| self.stats?.distinct_estimate(table, col))
-        })
-        .map(goose_ir::stats::Estimate::costing_value)
+        rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &HashMap::new())
     }
 
     pub(super) fn preferred_positions(
@@ -633,11 +629,21 @@ impl<'a> PlanSizer<'a> {
                     return self.scan(s, &filters);
                 }
                 let c = self.size(node);
-                scaled(
-                    c,
-                    c.est_rows
-                        * goose_ir::stats::filter_selectivity(&filters, None, self.stats, |_| None),
+                let sel = rows::resolved_filter_selectivity(
+                    node,
+                    &filters,
+                    &self.overlay(),
+                    &HashMap::new(),
                 )
+                .map(|(sel, _)| sel)
+                .unwrap_or_else(|| {
+                    filters
+                        .iter()
+                        .map(goose_ir::stats::estimate_predicate_selectivity)
+                        .product::<f64>()
+                        .clamp(1e-5, 1.0)
+                });
+                scaled(c, c.est_rows * sel)
             }
             LogicalPlan::Project {
                 input,
@@ -702,10 +708,9 @@ impl<'a> PlanSizer<'a> {
             }
             LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
                 let children: Vec<_> = inputs.iter().map(|i| self.size(i)).collect();
-                let op = if let LogicalPlan::SetOperation { op, .. } = p {
-                    Some(*op)
-                } else {
-                    None
+                let op = match p {
+                    LogicalPlan::SetOperation { op, .. } => Some(*op),
+                    _ => None,
                 };
                 let bound = rows::set_bound(op, children.iter().map(|c| c.cardinality()));
                 let union_rows = children.iter().map(|c| c.est_rows).sum();
@@ -977,5 +982,31 @@ mod tests {
         });
         assert_eq!(empty.est_rows, 0.0);
         assert_eq!(empty.est_bytes, 0);
+    }
+
+    #[test]
+    fn non_scan_filter_sizes_use_resolved_column_statistics() {
+        let key = Field::new("key", DataType::Int64, true);
+        let projected = Field::new("k", DataType::Int64, true);
+        let scan = LogicalPlan::TableScan(TableScanSpec::new(
+            "fixture",
+            Schema::new(vec![key.clone()]),
+        ));
+        let proj = LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![goose_ir::col_ref(&key).alias("k")],
+            schema: Schema::new(vec![projected.clone()]),
+        };
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(proj),
+            predicate: goose_ir::col_ref(&projected)
+                .gte(goose_ir::lit(20_i64))
+                .and(goose_ir::col_ref(&projected).lt(goose_ir::lit(30_i64))),
+        };
+        let catalog = HashMap::new();
+        let mut sizer = PlanSizer::new_with_stats(&catalog, Some(&Bounds));
+        // Bounds reports 1000 rows, 100 nulls (900 non-null) uniformly over [0, 99]:
+        // [20, 30) covers 10 of 100 discrete keys -> 90 surviving rows.
+        assert!((sizer.size(&filtered).est_rows - 90.0).abs() < 1e-12);
     }
 }
