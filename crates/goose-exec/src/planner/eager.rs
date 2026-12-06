@@ -169,8 +169,13 @@ fn cheaper_partial_under_expand(
         + groups.min(rows) * (join_width + final_width * 2 + state_width * 2) as f64;
     with_pushdown < without_pushdown
 }
-fn has_fact_bindings(expr: &Expr, fact_schema: &Schema) -> bool {
-    !expr.any_expr(&mut |node| match node {
+// Moving a scalar expression below the join also changes its available bindings.
+fn total_argument(
+    expr: &Expr,
+    fact_schema: &Schema,
+    bounds: Option<(bool, Option<goose_ir::properties::ColBound<'_>>)>,
+) -> bool {
+    let unavailable = expr.any_expr(&mut |node| match node {
         Expr::Column {
             id,
             qualifier,
@@ -181,47 +186,13 @@ fn has_fact_bindings(expr: &Expr, fact_schema: &Schema) -> bool {
             .is_none(),
         Expr::OuterColumn { .. } | Expr::Aggregate { .. } | Expr::WindowFunction(_) => true,
         _ => false,
-    })
-}
-
-// Moving a scalar expression below the join also changes its available bindings.
-fn total_argument(expr: &Expr, fact_schema: &Schema) -> bool {
-    has_fact_bindings(expr, fact_schema)
-        && expr.is_infallible_with(Some(fact_schema), false, &|func| {
-            func == goose_ir::ScalarFunc::Coalesce
-        })
-}
-
-/// Check aggregate inputs on the fact side before an inner join can discard rows,
-/// discharging bounded integer/decimal arithmetic through the shared interval prover.
-fn total_argument_with_bounds(
-    expr: &Expr,
-    fact: &PhysicalPlan,
-    fact_schema: &Schema,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-    allow_decimal_type_bounds: bool,
-) -> bool {
-    let lookup = |slot: usize| {
-        let (PhysicalPlan::Scan { spec }, field) = super::properties::filter_origin(
-            fact,
-            slot,
-            super::properties::LineageUse::ExchangeSource,
-        )?
-        else {
-            return None;
-        };
-        let (lo, hi) = catalog.get(&spec.table_name)?.integer_bounds(&field.name)?;
-        Some(goose_ir::bounds::NumericBound::Integer { lo, hi })
-    };
-    has_fact_bindings(expr, fact_schema)
-        && expr.is_infallible_with_bounds(
+    });
+    !unavailable
+        && expr.is_infallible_with(
             Some(fact_schema),
             false,
             &|func| func == goose_ir::ScalarFunc::Coalesce,
-            Some(goose_ir::bounds::BoundContext::with_columns(
-                allow_decimal_type_bounds,
-                &lookup,
-            )),
+            bounds,
         )
 }
 
@@ -305,7 +276,7 @@ fn join(
     {
         // Inlining the referenced columns must not drop an error on another column.
         let input_schema = input.schema();
-        if !exprs.iter().all(|e| total_argument(e, &input_schema)) {
+        if !exprs.iter().all(|e| total_argument(e, &input_schema, None)) {
             return Ok(None);
         }
         for expr in groups.iter_mut().chain(&mut args) {
@@ -408,7 +379,7 @@ fn join(
         g.referenced_keys_in(&ds, &mut columns);
         if !columns.is_empty() && columns.iter().all(|c| ds.index_of_key(c).is_some()) {
             dimension_key = true;
-        } else if !total_argument(g, &fs) {
+        } else if !total_argument(g, &fs, None) {
             return Ok(None);
         }
     }
@@ -438,10 +409,22 @@ fn join(
         let Expr::Aggregate { args: inputs, .. } = a else {
             return Ok(None);
         };
-        for e in inputs {
-            if !total_argument_with_bounds(e, fact, &fs, catalog, exact) {
-                return Ok(None);
-            }
+        let col_bound = |slot: usize| match super::properties::filter_origin(
+            fact,
+            slot,
+            super::properties::LineageUse::ExchangeSource,
+        ) {
+            Some((PhysicalPlan::Scan { spec }, field)) => catalog
+                .get(&spec.table_name)?
+                .integer_bounds(&field.name)
+                .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi)),
+            _ => None,
+        };
+        if !inputs
+            .iter()
+            .all(|e| total_argument(e, &fs, Some((exact, Some(&col_bound)))))
+        {
+            return Ok(None);
         }
     }
     let mut keys = Vec::new();
@@ -460,7 +443,7 @@ fn join(
     }
     let mut output_slots = Vec::with_capacity(groups.len());
     for g in &groups {
-        if total_argument(g, &fs) {
+        if total_argument(g, &fs, None) {
             let idx = keys.iter().position(|k| k == g).unwrap_or_else(|| {
                 keys.push(g.clone());
                 keys.len() - 1
@@ -728,8 +711,8 @@ fn conditional_join(
         };
         if pred.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
             || value.any_expr(&mut |e| matches!(e, Expr::Try(_) | Expr::ScalarFunction { .. }))
-            || !total_argument(pred, &ds)
-            || !total_argument(value, &fs)
+            || !total_argument(pred, &ds, None)
+            || !total_argument(value, &fs, None)
             || value.data_type(&fs).ok().as_ref() != Some(case_type)
             || (*func == AggFunc::Sum
                 && !case_type.is_signed_integer()
@@ -1008,14 +991,15 @@ mod tests {
             right: Box::new(right),
             data_type: DataType::Float64,
         };
-        assert!(total_argument(&divide(lit(2i64)), &schema));
-        assert!(!total_argument(&divide(lit(0i64)), &schema));
+        assert!(total_argument(&divide(lit(2i64)), &schema, None));
+        assert!(!total_argument(&divide(lit(0i64)), &schema, None));
         let wide = Schema::new(vec![Field::new("x", DataType::Decimal(38, 2), true)]);
-        assert!(total_argument(&divide(lit(2i64)), &wide));
-        assert!(!total_argument(&divide(col("x")), &schema));
+        assert!(total_argument(&divide(lit(2i64)), &wide, None));
+        assert!(!total_argument(&divide(col("x")), &schema, None));
         assert!(!total_argument(
             &goose_ir::cast(col("text"), DataType::Int64),
-            &schema
+            &schema,
+            None,
         ));
         assert!(total_argument(
             &Expr::ScalarFunction {
@@ -1023,12 +1007,14 @@ mod tests {
                 args: vec![col("x"), lit(0i64)],
                 data_type: DataType::Null,
             },
-            &schema
+            &schema,
+            None,
         ));
-        assert!(!total_argument(&col("dimension_value"), &schema));
+        assert!(!total_argument(&col("dimension_value"), &schema, None));
         assert!(!total_argument(
             &Expr::Try(Box::new(col("dimension_value"))),
-            &schema
+            &schema,
+            None,
         ));
     }
 }

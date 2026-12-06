@@ -399,34 +399,31 @@ impl Expr {
     /// Whether this bound expression can safely be evaluated on additional rows.
     /// Only expressions known to succeed for every value of their input types qualify.
     pub fn is_infallible(&self) -> bool {
-        self.is_infallible_with(None, true, &|f| {
-            matches!(f, ScalarFunc::ExtractEpoch | ScalarFunc::TryStrptime)
-        })
+        self.is_infallible_with(
+            None,
+            true,
+            &|f| matches!(f, ScalarFunc::ExtractEpoch | ScalarFunc::TryStrptime),
+            None,
+        )
     }
 
     /// Proves totality of a bound expression. The input schema supplies column types when
     /// available. Set `outer_in_scope` only when evaluation preserves the enclosing query
-    /// bindings.
+    /// bindings. Pass `bounds` to discharge bounded integer/decimal arithmetic.
     #[stacksafe]
     pub fn is_infallible_with(
         &self,
         schema: Option<&Schema>,
         outer_in_scope: bool,
         scalar_is_total: &impl Fn(ScalarFunc) -> bool,
+        bounds: Option<(bool, Option<crate::properties::ColBound<'_>>)>,
     ) -> bool {
-        self.is_infallible_with_bounds(schema, outer_in_scope, scalar_is_total, None)
-    }
-
-    #[stacksafe::stacksafe]
-    pub fn is_infallible_with_bounds(
-        &self,
-        schema: Option<&Schema>,
-        outer_in_scope: bool,
-        scalar_is_total: &impl Fn(ScalarFunc) -> bool,
-        bounds: Option<crate::bounds::BoundContext<'_>>,
-    ) -> bool {
-        let safe = |expr: &Expr| {
-            expr.is_infallible_with_bounds(schema, outer_in_scope, scalar_is_total, bounds)
+        let safe = |e: &Expr| e.is_infallible_with(schema, outer_in_scope, scalar_is_total, bounds);
+        let bounded = || {
+            schema.zip(bounds).is_some_and(|(s, (dec, cb))| {
+                crate::properties::expr_numeric_bound(self, s, dec, &|i| cb.and_then(|f| f(i)))
+                    .is_some()
+            })
         };
         let ty = |expr: &Expr| {
             let t = expr.get_type();
@@ -463,10 +460,7 @@ impl Expr {
                 ..
             } => safe(expr),
             Self::Cast { expr, data_type } => {
-                (cast_is_total(expr, data_type) && safe(expr))
-                    || schema
-                        .zip(bounds)
-                        .is_some_and(|(s, ctx)| ctx.expr_bound(self, s).is_some())
+                (cast_is_total(expr, data_type) && safe(expr)) || bounded()
             }
             Self::BinaryExpr {
                 left,
@@ -474,11 +468,7 @@ impl Expr {
                 right,
                 data_type,
             } => {
-                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-                    && schema
-                        .zip(bounds)
-                        .is_some_and(|(s, ctx)| ctx.expr_bound(self, s).is_some())
-                {
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) && bounded() {
                     return true;
                 }
                 let a = ty(left);

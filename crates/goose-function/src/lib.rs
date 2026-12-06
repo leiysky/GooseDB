@@ -56,26 +56,16 @@ pub use vectorize::vectorize_2_nullable_fallible;
 pub use vectorize::vectorize_3;
 pub use vectorize::vectorize_3_fallible;
 
-/// Whether a bound expression can be evaluated outside its current selection.
-pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_ir::Schema>) -> bool {
-    expr_is_infallible_with_bounds(expr, schema, None)
+/// Whether a registered scalar function never errors on valid typed inputs.
+pub fn scalar_is_total(func: goose_ir::ScalarFunc) -> bool {
+    FuncRegistry::get()
+        .scalar(func)
+        .is_some_and(|entry| !entry.sig.fallible)
 }
 
-pub fn expr_is_infallible_with_bounds(
-    expr: &goose_ir::Expr,
-    schema: Option<&goose_ir::Schema>,
-    bounds: Option<goose_ir::bounds::BoundContext<'_>>,
-) -> bool {
-    expr.is_infallible_with_bounds(
-        schema,
-        false,
-        &|func| {
-            FuncRegistry::get()
-                .scalar(func)
-                .is_some_and(|entry| !entry.sig.fallible)
-        },
-        bounds,
-    )
+/// Whether a bound expression can be evaluated outside its current selection.
+pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_ir::Schema>) -> bool {
+    expr.is_infallible_with(schema, false, &scalar_is_total, None)
 }
 
 #[cfg(test)]

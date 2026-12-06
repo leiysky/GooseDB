@@ -16,7 +16,6 @@
 //! `Expr`), query-unique `ColumnId` identity, 8-byte trailer-rooted binary
 //! `Variant`, `SinkSpec`, and `StatisticsProvider`. Shared query hashing uses XXH3 from `hashcrew`.
 
-pub mod bounds;
 pub mod decimal;
 pub mod display;
 pub mod error;

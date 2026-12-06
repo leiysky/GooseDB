@@ -154,7 +154,12 @@ pub fn singleton_aggregate_expr(mut agg: &Expr, schema: &Schema) -> Option<Expr>
         } => {
             args.iter()
                 .all(|arg| column_slot(arg, schema).is_some() || matches!(arg, Expr::Literal(_)))
-                && e.is_infallible_with(Some(schema), false, &|f| f == crate::ScalarFunc::Coalesce)
+                && e.is_infallible_with(
+                    Some(schema),
+                    false,
+                    &|f| f == crate::ScalarFunc::Coalesce,
+                    None,
+                )
         }
         _ => column_slot(e, schema).is_some(),
     };
@@ -709,6 +714,134 @@ fn node_is_infallible(plan: &LogicalPlan) -> bool {
         _ => false,
     }
 }
+
+/// Proven value bound for a numeric expression and every intermediate inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumericBound {
+    /// Closed signed integer interval `[lo, hi]` with `lo <= hi`.
+    Integer(i128, i128),
+    /// Maximum absolute decimal coefficient `|coeff| <= max_abs` at `scale`.
+    Decimal(i128, i8),
+}
+
+pub type ColBound<'a> = &'a dyn Fn(usize) -> Option<NumericBound>;
+
+fn valid_int(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
+    (lo <= hi
+        && ScalarValue::from_integer(lo, ty).is_ok()
+        && ScalarValue::from_integer(hi, ty).is_ok())
+    .then_some(NumericBound::Integer(lo, hi))
+}
+
+/// Evaluate a sound numeric bound for `expr` and every intermediate value.
+#[stacksafe::stacksafe]
+pub fn expr_numeric_bound(
+    expr: &Expr,
+    schema: &Schema,
+    decimal_types: bool,
+    col_bound: &impl Fn(usize) -> Option<NumericBound>,
+) -> Option<NumericBound> {
+    use crate::decimal;
+    use crate::BinaryOp;
+    let to_dec = |b| match b {
+        NumericBound::Decimal(m, s) => Some((m, s)),
+        NumericBound::Integer(lo, hi) => Some((lo.checked_abs()?.max(hi.checked_abs()?), 0)),
+    };
+    match expr {
+        Expr::Alias { expr, .. } => expr_numeric_bound(expr, schema, decimal_types, col_bound),
+        Expr::Literal(v) => v
+            .as_integer()
+            .and_then(|n| valid_int(n, n, &v.data_type()))
+            .or_else(|| {
+                let (c, s) = decimal::coefficient(v)?;
+                Some(NumericBound::Decimal(c.checked_abs()?, s))
+            }),
+        Expr::Column { .. } => {
+            let slot = column_slot(expr, schema)?;
+            let ty = &schema.field(slot).data_type;
+            match col_bound(slot) {
+                Some(NumericBound::Integer(lo, hi)) if ty.is_integer() => valid_int(lo, hi, ty),
+                Some(b @ NumericBound::Decimal(m, s))
+                    if m >= 0 && matches!(decimal::parts(ty), Some((_, ts)) if ts == s) =>
+                {
+                    Some(b)
+                }
+                _ => {
+                    let (p, s) = decimal_types.then(|| decimal::parts(ty)).flatten()?;
+                    Some(NumericBound::Decimal(10_i128.checked_pow(p.into())? - 1, s))
+                }
+            }
+        }
+        Expr::Cast { expr, data_type } if data_type.is_integer() => {
+            match expr_numeric_bound(expr, schema, decimal_types, col_bound)? {
+                NumericBound::Integer(lo, hi) => valid_int(lo, hi, data_type),
+                NumericBound::Decimal(..) => None,
+            }
+        }
+        Expr::BinaryExpr {
+            left,
+            op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
+            right,
+            data_type,
+        } => {
+            let out_ty = match data_type {
+                DataType::Null => expr.data_type(schema).ok()?,
+                ty => ty.clone(),
+            };
+            let lb = expr_numeric_bound(left, schema, decimal_types, col_bound)?;
+            let rb = expr_numeric_bound(right, schema, decimal_types, col_bound)?;
+            match (lb, rb, &out_ty) {
+                (NumericBound::Integer(alo, ahi), NumericBound::Integer(blo, bhi), t)
+                    if t.is_integer()
+                        && *op != BinaryOp::Mul
+                        && left.data_type(schema).ok().as_ref() == Some(t)
+                        && right.data_type(schema).ok().as_ref() == Some(t) =>
+                {
+                    let (lo, hi) = match op {
+                        BinaryOp::Add => (alo.checked_add(blo)?, ahi.checked_add(bhi)?),
+                        _ => (alo.checked_sub(bhi)?, ahi.checked_sub(blo)?),
+                    };
+                    valid_int(lo, hi, t)
+                }
+                (a, b, DataType::Decimal(p, s)) => {
+                    let op = if *op == BinaryOp::Sub {
+                        BinaryOp::Add
+                    } else {
+                        *op
+                    };
+                    Some(NumericBound::Decimal(
+                        decimal::fixed_arithmetic(to_dec(a)?, op, to_dec(b)?, *p, *s).ok()?,
+                        *s,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prove that `SUM(input)` into `output` cannot overflow over at most `max_rows` inputs.
+pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<NumericBound> {
+    let (in_mag, scale) = match input {
+        DataType::Decimal(p, s) => (10_u128.checked_pow(u32::from(*p))? - 1, *s),
+        _ if input.is_signed_integer() => (1_u128 << (input.integer_bits()? - 1), 0),
+        _ if input.is_unsigned_integer() => ((1_u128 << input.integer_bits()?) - 1, 0),
+        _ => return None,
+    };
+    let out_mag = match output {
+        DataType::Decimal(out, os) if *os == scale => 10_u128.checked_pow(u32::from(*out))? - 1,
+        DataType::Int64 if input.is_signed_integer() => 1_u128 << 63,
+        DataType::UInt64 if input.is_unsigned_integer() => u128::from(u64::MAX),
+        _ => return None,
+    };
+    let total = u128::from(max_rows).checked_mul(in_mag)?;
+    (total <= out_mag).then_some(match output {
+        DataType::Decimal(_, s) => NumericBound::Decimal(total as i128, *s),
+        _ => NumericBound::Integer(0, 0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +911,99 @@ mod tests {
         let p = LogicalProperties::derive(&replaced);
         assert!(!p.unique_on(&[0]));
         assert!(p.ordering.is_empty());
+    }
+
+    #[test]
+    fn numeric_bounds_prove_fitting_and_reject_overflow() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("u", DataType::UInt16, false),
+            Field::new("d", DataType::Decimal(38, 2), true),
+        ]);
+        let a = crate::col_typed(None, "a", DataType::Int32);
+        let u = crate::col_typed(None, "u", DataType::UInt16);
+        let d = crate::col_typed(None, "d", DataType::Decimal(38, 2));
+        let bound_a = |lo, hi| move |slot| (slot == 0).then_some(NumericBound::Integer(lo, hi));
+
+        let expr = (a.clone() + Expr::Literal(ScalarValue::Int32(10)))
+            - Expr::Literal(ScalarValue::Int32(3));
+        assert_eq!(
+            expr_numeric_bound(&expr, &schema, false, &bound_a(-5, 20)),
+            Some(NumericBound::Integer(2, 27))
+        );
+        assert_eq!(
+            expr_numeric_bound(
+                &(a.clone() + Expr::Literal(ScalarValue::Int32(1))),
+                &schema,
+                false,
+                &bound_a(0, i128::from(i32::MAX)),
+            ),
+            None
+        );
+        assert_eq!(
+            expr_numeric_bound(
+                &(u - Expr::Literal(ScalarValue::UInt16(5))),
+                &schema,
+                false,
+                &|slot| (slot == 1).then_some(NumericBound::Integer(3, 10)),
+            ),
+            None
+        );
+        let narrowed = Expr::Cast {
+            expr: Box::new(a),
+            data_type: DataType::Int16,
+        };
+        assert_eq!(
+            expr_numeric_bound(&narrowed, &schema, false, &bound_a(-100, 100)),
+            Some(NumericBound::Integer(-100, 100))
+        );
+        assert_eq!(
+            expr_numeric_bound(
+                &narrowed,
+                &schema,
+                false,
+                &bound_a(0, i128::from(i16::MAX) + 1)
+            ),
+            None
+        );
+
+        let scaled = d.clone() * Expr::Literal(ScalarValue::Int32(-5));
+        assert_eq!(
+            expr_numeric_bound(&scaled, &schema, true, &|slot| {
+                (slot == 2).then_some(NumericBound::Decimal(1000, 2))
+            }),
+            Some(NumericBound::Decimal(5000, 2))
+        );
+        assert_eq!(expr_numeric_bound(&scaled, &schema, true, &|_| None), None);
+
+        let half = d * Expr::Literal(ScalarValue::Decimal128(5, 1, 1));
+        let lookup = |slot: usize| (slot == 2).then_some(NumericBound::Decimal(1_000_000, 2));
+        assert!(half.is_infallible_with(
+            Some(&schema),
+            false,
+            &|_| false,
+            Some((true, Some(&lookup))),
+        ));
+        assert!(!half.is_infallible_with(Some(&schema), false, &|_| false, None));
+
+        assert_eq!(
+            sum_bound(
+                &DataType::Decimal(15, 2),
+                &DataType::Decimal(38, 2),
+                6_000_000
+            ),
+            Some(NumericBound::Decimal(5_999_999_999_999_994_000_000, 2))
+        );
+        assert_eq!(
+            sum_bound(&DataType::Decimal(38, 2), &DataType::Decimal(38, 2), 2),
+            None
+        );
+        assert!(sum_bound(&DataType::Int32, &DataType::Int64, 1_u64 << 32).is_some());
+        assert!(sum_bound(&DataType::Int32, &DataType::Int64, (1_u64 << 32) + 1).is_none());
+        assert!(sum_bound(&DataType::UInt32, &DataType::UInt64, 1 + (1_u64 << 32)).is_some());
+        assert!(sum_bound(&DataType::UInt32, &DataType::UInt64, 2 + (1_u64 << 32)).is_none());
+        assert!(sum_bound(&DataType::Int32, &DataType::UInt64, 1).is_none());
+        assert!(sum_bound(&DataType::Int32, &DataType::Decimal(38, 0), 1_000_000_000).is_some());
+        assert!(sum_bound(&DataType::Float64, &DataType::Decimal(38, 0), 1).is_none());
     }
 }

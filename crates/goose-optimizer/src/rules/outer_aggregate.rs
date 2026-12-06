@@ -319,9 +319,15 @@ pub(super) fn place(
 // cancellation across keys. Bound the exact decimal partial by the maximum
 // possible number of input rows. The final cast checks only the merged value.
 fn wide_sum(value: Expr, ty: &DataType, max_rows: Option<usize>) -> Option<Expr> {
-    if !goose_ir::bounds::wide_decimal_sum_fits(ty, max_rows.unwrap_or(usize::MAX) as u64) {
-        return None;
-    }
+    let scale = match ty {
+        DataType::Decimal(_, s) => *s,
+        _ => 0,
+    };
+    goose_ir::properties::sum_bound(
+        ty,
+        &DataType::Decimal(38, scale),
+        max_rows.unwrap_or(usize::MAX) as u64,
+    )?;
     Some(sum(if matches!(ty, DataType::Decimal(..)) {
         value
     } else {

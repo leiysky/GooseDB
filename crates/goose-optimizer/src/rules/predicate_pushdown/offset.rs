@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 
-use goose_ir::bounds::integer_bounds;
+use goose_ir::properties::expr_numeric_bound;
+use goose_ir::properties::NumericBound;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
@@ -62,9 +63,12 @@ fn bounds(
     definitions: &HashMap<u64, &LogicalPlan>,
     stats: Option<&dyn StatisticsProvider>,
 ) -> Option<(i128, i128)> {
-    integer_bounds(expr, &input.schema_ref(), &|slot| {
-        column_bounds(input, slot, definitions, stats)
-    })
+    match expr_numeric_bound(expr, &input.schema_ref(), false, &|slot| {
+        column_bounds(input, slot, definitions, stats).map(|(lo, hi)| NumericBound::Integer(lo, hi))
+    })? {
+        NumericBound::Integer(lo, hi) => Some((lo, hi)),
+        NumericBound::Decimal(..) => None,
+    }
 }
 
 #[stacksafe::stacksafe]
