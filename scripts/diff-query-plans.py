@@ -174,10 +174,15 @@ def build_explain_fragment(name: str, sql: str, verbose: bool) -> str:
     return "\n".join(lines)
 
 
-def parse_marked_output(stdout: str, names: list[str]) -> dict[str, str]:
-    """Extract per-query EXPLAIN output between BEGIN and END sentinels."""
+def parse_marked_output(stdout: str, names: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract per-query EXPLAIN output between BEGIN and END sentinels.
+
+    Returns `(plans, errors)`. Every captured plan must have a matching END sentinel
+    and a non-empty normalized body.
+    """
     lines = stdout.splitlines()
     result: dict[str, str] = {}
+    errors: dict[str, str] = {}
     i = 0
     n = len(lines)
     name_set = set(names)
@@ -196,13 +201,23 @@ def parse_marked_output(stdout: str, names: list[str]) -> dict[str, str]:
                 while i < n and lines[i].strip() != end_marker:
                     body.append(lines[i].rstrip())
                     i += 1
+                if i >= n or lines[i].strip() != end_marker:
+                    errors[qname] = f"missing END sentinel ({end_marker})"
+                    continue
                 # Skip END marker (header + value row).
                 while i < n and lines[i].strip() == end_marker:
                     i += 1
-                result[qname] = normalize_plan("\n".join(body))
+                plan = normalize_plan("\n".join(body))
+                if not plan:
+                    errors[qname] = "empty plan output"
+                else:
+                    result[qname] = plan
                 continue
         i += 1
-    return result
+    for qname in names:
+        if qname not in result and qname not in errors:
+            errors[qname] = f"missing BEGIN sentinel ({BEGIN_PREFIX}{qname})"
+    return result, errors
 
 
 def normalize_plan(plan: str) -> str:
@@ -299,18 +314,28 @@ def capture_plans(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Capture normalized EXPLAIN plans. Uses one session first; falls back per-query on error."""
     names = list(queries.keys())
-    full_script = "\n".join(
-        build_explain_fragment(name, queries[name], verbose) for name in names
-    ) + "\n"
-    proc = run_goose_script(goose_bin, warehouse, full_script, threads, memory_limit)
-    if proc.returncode == 0:
-        parsed = parse_marked_output(proc.stdout, names)
-        if len(parsed) == len(names):
-            return parsed, {}
+    explainable_names: list[str] = []
+    pre_errors: dict[str, str] = {}
+    for name in names:
+        stmts = split_sql_statements(queries[name])
+        if not any(is_explainable_query(s) for s in stmts):
+            pre_errors[name] = "no explainable SQL statement"
+        else:
+            explainable_names.append(name)
+
+    if not pre_errors and explainable_names:
+        full_script = "\n".join(
+            build_explain_fragment(name, queries[name], verbose) for name in explainable_names
+        ) + "\n"
+        proc = run_goose_script(goose_bin, warehouse, full_script, threads, memory_limit)
+        if proc.returncode == 0:
+            parsed, parse_errors = parse_marked_output(proc.stdout, explainable_names)
+            if len(parsed) == len(explainable_names) and not parse_errors:
+                return parsed, {}
 
     # Fallback: isolate per-query execution so one failing query does not block others.
     plans: dict[str, str] = {}
-    errors: dict[str, str] = {}
+    errors: dict[str, str] = dict(pre_errors)
 
     def run_one(name: str) -> tuple[str, str | None, str | None]:
         frag = build_explain_fragment(name, queries[name], verbose) + "\n"
@@ -318,13 +343,15 @@ def capture_plans(
         if res.returncode != 0:
             msg = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
             return name, None, msg
-        parsed = parse_marked_output(res.stdout, [name])
+        parsed, parse_errors = parse_marked_output(res.stdout, [name])
+        if name in parse_errors:
+            return name, None, parse_errors[name]
         if name not in parsed:
             return name, None, "missing plan sentinel in stdout"
         return name, parsed[name], None
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        for name, plan, err in pool.map(run_one, names):
+        for name, plan, err in pool.map(run_one, explainable_names):
             if err is not None:
                 errors[name] = err
             else:
@@ -339,6 +366,9 @@ def save_capture(
     errors: dict[str, str],
     meta: dict,
 ) -> None:
+    for name, plan in plans.items():
+        if not plan.strip():
+            raise ValueError(f"Refusing to save empty plan for query {name!r}")
     output_dir.mkdir(parents=True, exist_ok=True)
     for old in output_dir.glob("*.plan"):
         old.unlink()
@@ -360,7 +390,10 @@ def load_capture(capture_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
         raise ValueError(f"Plan capture directory does not exist: {capture_dir}")
     plans: dict[str, str] = {}
     for p in sorted(capture_dir.glob("*.plan"), key=lambda x: natural_sort_key(x.stem)):
-        plans[p.stem] = p.read_text(encoding="utf-8")
+        content = p.read_text(encoding="utf-8")
+        if not content.strip():
+            raise ValueError(f"Empty plan file: {p}")
+        plans[p.stem] = content
     manifest_path = capture_dir / "manifest.json"
     errors: dict[str, str] = {}
     if manifest_path.exists():
@@ -412,6 +445,12 @@ def diff_captures(
         if c is None:
             removed.append(name)
             continue
+        if not b.strip() or not c.strip():
+            failed[name] = {
+                "baseline": "empty plan" if not b.strip() else None,
+                "candidate": "empty plan" if not c.strip() else None,
+            }
+            continue
         if b == c:
             unchanged.append(name)
         else:
@@ -429,6 +468,7 @@ def diff_captures(
 
     return {
         "total": len(all_names),
+        "non_empty_compared": len(unchanged) + len(changed),
         "unchanged": len(unchanged),
         "changed": len(changed),
         "added": len(added),
@@ -548,10 +588,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
     report = diff_captures(
         base_plans, base_errors, cand_plans, cand_errors, base_label=base_label, cand_label=cand_label
     )
+    expected_count = args.expect_count if args.expect_count is not None else report["total"]
     print(
-        f"Plan diff summary: total={report['total']} unchanged={report['unchanged']} "
+        f"Compared {report['non_empty_compared']}/{expected_count} non-empty plans "
+        f"(total={report['total']} unchanged={report['unchanged']} "
         f"changed={report['changed']} added={report['added']} removed={report['removed']} "
-        f"failed={report['failed']}"
+        f"failed={report['failed']})"
     )
     if report["changed_queries"]:
         print("Changed queries:", ", ".join(report["changed_queries"]))
@@ -575,8 +617,14 @@ def cmd_diff(args: argparse.Namespace) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    if report["total"] == 0:
-        print("Error: no query plans were compared (total=0)", file=sys.stderr)
+    if report["total"] == 0 or report["non_empty_compared"] == 0:
+        print("Error: no non-empty query plans were compared", file=sys.stderr)
+        return 1
+    if args.expect_count is not None and report["non_empty_compared"] != args.expect_count:
+        print(
+            f"Error: expected {args.expect_count} non-empty plans, compared {report['non_empty_compared']}",
+            file=sys.stderr,
+        )
         return 1
     if report["failed"] > 0:
         return 1
@@ -616,29 +664,131 @@ class PlanDiffSelfTest(unittest.TestCase):
             "== Physical Plan ==\nHashJoin\n"
             f"{END_PREFIX}q2\n{END_PREFIX}q2\n"
         )
-        base = parse_marked_output(stdout, ["q1", "q2"])
+        base, errs = parse_marked_output(stdout, ["q1", "q2"])
+        self.assertEqual(errs, {})
         self.assertEqual(base["q1"], "== Physical Plan ==\nHashAgg(Single)\n")
         cand = dict(base)
         cand["q1"] = "== Physical Plan ==\nHashAgg(Final)\n  HashAgg(Partial)\n"
         report = diff_captures(base, {}, cand, {})
         self.assertEqual(report["total"], 2)
+        self.assertEqual(report["non_empty_compared"], 2)
         self.assertEqual(report["unchanged"], 1)
         self.assertEqual(report["changed"], 1)
         self.assertEqual(report["changed_queries"], ["q1"])
         self.assertIn("-HashAgg(Single)", report["diffs"]["q1"])
         self.assertIn("+HashAgg(Final)", report["diffs"]["q1"])
 
-    def test_load_capture_rejects_empty_dir_and_manifest_mismatch(self):
+    def test_parse_marked_output_requires_end_sentinel_and_non_empty_plan(self):
+        missing_end = f"{BEGIN_PREFIX}q1\n{BEGIN_PREFIX}q1\n== Physical Plan ==\nScan\n"
+        plans, errs = parse_marked_output(missing_end, ["q1"])
+        self.assertEqual(plans, {})
+        self.assertIn("missing END sentinel", errs["q1"])
+
+        empty_body = f"{BEGIN_PREFIX}q1\n{BEGIN_PREFIX}q1\n\n{END_PREFIX}q1\n{END_PREFIX}q1\n"
+        plans, errs = parse_marked_output(empty_body, ["q1"])
+        self.assertEqual(plans, {})
+        self.assertEqual(errs["q1"], "empty plan output")
+
+    def test_load_capture_rejects_empty_dir_empty_plan_and_manifest_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             empty = Path(tmp) / "empty"
             empty.mkdir()
             with self.assertRaises(ValueError):
                 load_capture(empty)
+            zero = Path(tmp) / "zero"
+            zero.mkdir()
+            (zero / "q1.plan").write_text("", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_capture(zero)
             mismatch = Path(tmp) / "mismatch"
             save_capture(mismatch, {"q1": "== Physical Plan ==\nScan\n"}, {}, {})
             (mismatch / "q1.plan").unlink()
             with self.assertRaises(ValueError):
                 load_capture(mismatch)
+
+    def test_comment_only_sql_and_expect_count_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qdir = root / "queries"
+            qdir.mkdir()
+            (qdir / "q1.sql").write_text("-- only a comment\n/* block */\n", encoding="utf-8")
+            fake_goose = root / "fake-goose"
+            fake_goose.write_text(
+                "#!/usr/bin/env python3\n"
+                "import re, sys\n"
+                "sql_path = sys.argv[sys.argv.index('-f') + 1]\n"
+                "text = open(sql_path, encoding='utf-8').read()\n"
+                "for line in text.splitlines():\n"
+                "    m = re.match(r\"SELECT '(__GOOSE_PLAN_(?:BEGIN|END)__:[^']+)';\", line)\n"
+                "    if m:\n"
+                "        print(m.group(1))\n"
+                "        print(m.group(1))\n"
+                "    elif line.startswith('EXPLAIN'):\n"
+                "        print('== Physical Plan ==')\n"
+                "        print('Scan')\n",
+                encoding="utf-8",
+            )
+            fake_goose.chmod(0o755)
+            out_dir = root / "out"
+            parser = build_parser()
+            cap_args = parser.parse_args(
+                [
+                    "capture",
+                    "--goose",
+                    str(fake_goose),
+                    "--warehouse",
+                    str(root),
+                    "--queries-dir",
+                    str(qdir),
+                    "--output",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(cmd_capture(cap_args), 1)
+            self.assertFalse((out_dir / "q1.plan").exists())
+
+            # Two 0-byte .plan directories must fail diff --expect-empty-diff.
+            z1, z2 = root / "z1", root / "z2"
+            z1.mkdir()
+            z2.mkdir()
+            (z1 / "q1.plan").write_text("", encoding="utf-8")
+            (z2 / "q1.plan").write_text("", encoding="utf-8")
+            diff_zero = parser.parse_args(
+                ["diff", "--baseline", str(z1), "--candidate", str(z2), "--expect-empty-diff"]
+            )
+            with self.assertRaises(ValueError):
+                cmd_diff(diff_zero)
+
+            # --expect-count rejects when fewer non-empty plans were compared.
+            p1, p2 = root / "p1", root / "p2"
+            save_capture(p1, {"q1": "== Physical Plan ==\nScan\n"}, {}, {})
+            save_capture(p2, {"q1": "== Physical Plan ==\nScan\n"}, {}, {})
+            diff_short = parser.parse_args(
+                [
+                    "diff",
+                    "--baseline",
+                    str(p1),
+                    "--candidate",
+                    str(p2),
+                    "--expect-empty-diff",
+                    "--expect-count",
+                    "121",
+                ]
+            )
+            self.assertEqual(cmd_diff(diff_short), 1)
+            diff_ok = parser.parse_args(
+                [
+                    "diff",
+                    "--baseline",
+                    str(p1),
+                    "--candidate",
+                    str(p2),
+                    "--expect-empty-diff",
+                    "--expect-count",
+                    "1",
+                ]
+            )
+            self.assertEqual(cmd_diff(diff_ok), 0)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -674,6 +824,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--expect-empty-diff",
         action="store_true",
         help="Exit non-zero if any query plan changed, was added/removed, or failed",
+    )
+    dif.add_argument(
+        "--expect-count",
+        type=int,
+        help="Fail unless exactly N non-empty plans were compared",
     )
     add_exec_opts(dif)
 
