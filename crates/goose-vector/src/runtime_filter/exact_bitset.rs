@@ -50,12 +50,6 @@ fn competitive_exact_bytes(key_count: usize) -> usize {
     )
 }
 
-#[inline]
-pub(super) fn should_use_exact_bitset(span: i128, key_count: usize) -> bool {
-    let default_max_bytes = ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8);
-    exact_bitset_allowed_with_budget(span, key_count, default_max_bytes)
-}
-
 /// Exact offsets stored densely or with one rank entry per 4096 values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExactBitset {

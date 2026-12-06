@@ -42,7 +42,6 @@ use super::filter::IntKeySource;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
 use super::HashJoinTable;
-use super::DEFAULT_RF_MEMORY_BUDGET_BYTES;
 use super::RF_DEFAULT_SELECTIVITY;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
@@ -325,14 +324,16 @@ fn try_build_typed_exact_rf(
     let (probe_col_name, probe_col_type) = probe_col;
     let start = Instant::now();
     let rows = batches.iter().map(RowVector::active_rows).sum::<usize>();
-    if BloomFilter::estimated_bytes(rows) > DEFAULT_RF_MEMORY_BUDGET_BYTES {
+    let budget = rf_memory_budget_from_pool(charge.pool());
+    if BloomFilter::estimated_bytes(rows) > budget {
         return Ok(None);
     }
     let scratch = rows.saturating_mul(16);
     let max_filter = BloomFilter::estimated_bytes(rows)
         .saturating_mul(4)
         .max(8192)
-        .min(((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8));
+        .min(((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8))
+        .min(budget);
     if charge
         .try_resize(scratch.saturating_add(max_filter))
         .is_err()
@@ -344,9 +345,14 @@ fn try_build_typed_exact_rf(
         .filter(|b| b.active_rows() > 0)
         .map(|b| eval_expr(build_key_expr, &b.compact()).map(|v| v.to_flat()))
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(rf) = RuntimeFilter::from_key_vectors(probe_col_name, probe_col_type, &vectors)
-        .filter(RuntimeFilter::is_exact)
-    else {
+    let Some(rf) = RuntimeFilter::from_key_vectors_with_budget(
+        probe_col_name,
+        probe_col_type,
+        &vectors,
+        budget,
+    )
+    .filter(RuntimeFilter::is_exact) else {
+        let _ = charge.try_resize(0);
         return Ok(None);
     };
     if join_type == JoinType::Inner {
@@ -360,9 +366,13 @@ fn try_build_typed_exact_rf(
                 exact_bitset: Some(set),
                 ..
             } => set.cardinality(),
-            _ => return Ok(None),
+            _ => {
+                let _ = charge.try_resize(0);
+                return Ok(None);
+            }
         };
         if valid != distinct {
+            let _ = charge.try_resize(0);
             return Ok(None);
         }
     }
