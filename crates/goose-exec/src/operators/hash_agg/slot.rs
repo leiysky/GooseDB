@@ -65,10 +65,13 @@ pub struct AggSpec {
 impl AggSpec {
     /// Radix staging stores one vector per raw argument. Ordinarily supported
     /// aggregates can also stage their encoded states when merging partials.
-    pub(super) fn supports_radix_staging(&self) -> bool {
+    pub(super) fn supports_radix_staging(&self, merging_partials: bool) -> bool {
         match self.func {
             AggFunc::StddevSampCentered => {
-                self.input_type.is_integer() && self.extra_arg.is_none() && self.order_by.is_empty()
+                !merging_partials
+                    && self.input_type.is_integer()
+                    && self.extra_arg.is_none()
+                    && self.order_by.is_empty()
             }
             func => !func.is_extended(),
         }

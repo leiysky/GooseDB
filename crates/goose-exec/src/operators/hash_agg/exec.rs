@@ -633,7 +633,7 @@ impl HashAggExec {
         }
         let final_stage = self.mode == HashAggMode::Final;
         if self.agg_specs.iter().any(|s| {
-            !s.supports_radix_staging()
+            !s.supports_radix_staging(final_stage)
                 || (!final_stage
                     && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
         }) {

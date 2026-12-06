@@ -1234,7 +1234,7 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         }
         let mut batches = agg.finalize_parallel(states, 2, 1024).unwrap();
         if mode == HashAggMode::Partial {
-            let final_agg = HashAggExec::new(
+            let mut final_agg = HashAggExec::new(
                 vec![col("k")],
                 std::slice::from_ref(&expr),
                 &stage_output,
@@ -1244,11 +1244,14 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
                 OperatorMetrics::new_arc(),
             )
             .unwrap();
-            let mut state = final_agg.new_driver_state();
-            for batch in &batches {
-                final_agg.ingest_batch(&mut state, batch).unwrap();
+            final_agg.enable_shared_partitions(&stage_output, 2, None, false);
+            let mut states = vec![final_agg.new_driver_state(), final_agg.new_driver_state()];
+            for (index, batch) in batches.iter().enumerate() {
+                let state = &mut states[index % 2];
+                final_agg.ingest_batch(state, batch).unwrap();
+                assert!(!matches!(state, DriverAggState::Radix(_)));
             }
-            batches = final_agg.finalize_parallel(vec![state], 1, 1024).unwrap();
+            batches = final_agg.finalize_parallel(states, 2, 1024).unwrap();
         }
         assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 8192);
         for b in batches {
