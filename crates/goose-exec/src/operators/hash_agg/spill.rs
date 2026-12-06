@@ -432,7 +432,8 @@ impl AggSpillCoordinator {
                     reservation
                         .try_grow(batch.num_rows.saturating_mul(self.exec.est_entry_bytes))?;
                 }
-                self.exec.ingest_partial_batch(&mut state, &batch)?;
+                self.exec
+                    .ingest_partial_batch(&mut state, &batch, Some(&mut reservation))?;
                 let (private, slabs) = state.memory_breakdown();
                 reservation.resize_state(private, slabs)?;
             }
@@ -628,8 +629,14 @@ impl DistinctAggregation<'_> {
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
             for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
                 check_cancelled(self.cancelled, self.parent_cancelled)?;
-                self.exec
-                    .ingest_batch_impl(&mut state, batch, false, false, true)?;
+                self.exec.ingest_batch_impl(
+                    &mut state,
+                    batch,
+                    false,
+                    false,
+                    true,
+                    Some(&mut charge),
+                )?;
                 let (private, slabs) = state.memory_breakdown();
                 charge.resize_state(private, slabs)?;
             }
@@ -660,8 +667,14 @@ impl DistinctAggregation<'_> {
         let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
         let attempt = input.visit_batches(self.resources.pool.as_ref(), |batch| {
             check_cancelled(self.cancelled, self.parent_cancelled)?;
-            self.exec
-                .ingest_batch_impl(&mut state, &batch, false, false, false)?;
+            self.exec.ingest_batch_impl(
+                &mut state,
+                &batch,
+                false,
+                false,
+                false,
+                Some(&mut charge),
+            )?;
             charge.try_resize(state.approx_memory_bytes())
         });
         match attempt {

@@ -200,7 +200,8 @@ impl<'a> DriverPartialAgg<'a> {
             self.flush(ctx)?;
         }
         let had_groups = self.state.has_groups();
-        self.exec.ingest_streaming_partial(&mut self.state, batch)?;
+        self.exec
+            .ingest_streaming_partial(&mut self.state, batch, &mut self.reservation)?;
         let (private, slabs) = self.state.memory_breakdown();
         let state_bytes = slabs.values().copied().fold(private, usize::saturating_add);
         let charge = self.reservation.resize_state(private, slabs);
