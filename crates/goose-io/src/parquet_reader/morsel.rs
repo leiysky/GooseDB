@@ -948,75 +948,6 @@ fn read_native_columns(
     Ok(Some(()))
 }
 
-#[inline(never)]
-fn read_parquet_morsel_object_store(
-    os_ctx: &ObjectStoreMorselContext,
-    pages: Option<&PageScanPlan>,
-    proj_indices: &[usize],
-    proj_schema: &Arc<Schema>,
-    morsel: &ParquetMorsel,
-    b_size: usize,
-    output: &mut BatchOutput<'_>,
-) -> exn::Result<(), IoError> {
-    let _release_guard = TicketReleaseGuard(os_ctx.prefetch_ticket.as_deref());
-    let prefetched = match &os_ctx.prefetch_ticket {
-        Some(ticket) => ticket.try_get_chunks()?,
-        None => None,
-    };
-    let rg_meta = os_ctx.file_metadata.row_group(morsel.row_group_idx);
-    let mut stages = collect_early_stages(
-        proj_indices,
-        &morsel.full_schema,
-        rg_meta,
-        Some(os_ctx.file_metadata.file_metadata()),
-        &morsel.runtime_filters,
-        &morsel.scan_filters,
-    );
-    reorder_stages_with_feedback(&mut stages, morsel.filter_feedback.as_deref());
-
-    if can_use_native_morsel(&stages, rg_meta, proj_indices, &morsel.full_schema) {
-        if let Some(()) = read_native_columns(
-            NativeColumns {
-                input: ColumnInput::Object(os_ctx, prefetched.as_deref()),
-                group: rg_meta,
-                pages,
-                morsel,
-                fetched: HashMap::new(),
-            },
-            proj_indices,
-            proj_schema,
-            b_size,
-            output,
-            &stages,
-        )? {
-            return Ok(());
-        }
-    }
-
-    read_parquet_morsel_fallback(
-        rg_meta,
-        |col_idx| {
-            let chunk =
-                if let Some(chunk) = prefetched.as_ref().and_then(|chunks| chunks.get(&col_idx)) {
-                    chunk.clone()
-                } else {
-                    let (start, len) = rg_meta.column(col_idx).byte_range();
-                    let len = usize::try_from(len).map_err(|_| {
-                        IoError::data_corruption("Parquet column chunk exceeds addressable size")
-                    })?;
-                    fetch_object_chunk(os_ctx, &morsel.file_key, start, len)?
-                };
-            open_slice_column_reader(rg_meta, col_idx, chunk)
-        },
-        proj_indices,
-        proj_schema,
-        morsel,
-        b_size,
-        &stages,
-        output,
-    )
-}
-
 pub(super) fn dictionary_first_range(
     column: &parquet::file::metadata::ColumnChunkMetaData,
     dt: &DataType,
@@ -1302,40 +1233,15 @@ pub(crate) fn stream_planned_parquet_morsel(
         Ok::<_, exn::Exn<IoError>>(None)
     };
 
-    if let Some(os_ctx) = morsel.object_store.as_deref() {
-        validate_projection(&os_ctx.file_metadata)?;
-        return if crate::parquet_variant::has_nested_parquet_fields(&os_ctx.file_metadata) {
-            if let Some((native, indices)) = try_mixed_layout(&os_ctx.file_metadata, &mut output)? {
-                read_parquet_morsel_object_store(
-                    native.object_store.as_deref().expect("cloned object store"),
-                    None,
-                    &indices,
-                    &proj_schema,
-                    &native,
-                    b_size,
-                    &mut output,
-                )
-            } else {
-                Ok(())
-            }
-        } else {
-            read_parquet_morsel_object_store(
-                os_ctx,
-                pages,
-                &proj_indices,
-                &proj_schema,
-                morsel,
-                b_size,
-                &mut output,
-            )
-        };
-    }
-
-    // Local PreadFile zero-overhead fast path (100% synchronous, zero tokio involvement)
+    let _release_guard = TicketReleaseGuard(
+        morsel
+            .object_store
+            .as_deref()
+            .and_then(|ctx| ctx.prefetch_ticket.as_deref()),
+    );
     let mut owned_pread: Option<PreadFile> = None;
-    let owned_reader: Option<Arc<SerializedFileReader<PreadFile>>> = match &morsel.cached_reader {
-        Some(_) => None,
-        None => {
+    let owned_reader: Option<Arc<SerializedFileReader<PreadFile>>> =
+        if morsel.object_store.is_none() && morsel.cached_reader.is_none() {
             let pread = match &morsel.pread_file {
                 Some(p) => p.clone(),
                 None => PreadFile::open(Path::new(&morsel.file_key))?,
@@ -1345,38 +1251,91 @@ pub(crate) fn stream_planned_parquet_morsel(
             })?);
             owned_pread = Some(pread);
             Some(reader)
-        }
+        } else {
+            None
+        };
+    let local_reader = morsel.cached_reader.as_deref().or(owned_reader.as_deref());
+    let meta = match morsel.object_store.as_deref() {
+        Some(os_ctx) => os_ctx.file_metadata.as_ref(),
+        None => local_reader.expect("local morsel reader").metadata(),
     };
-    let file_reader = morsel
-        .cached_reader
-        .as_deref()
-        .or(owned_reader.as_deref())
-        .unwrap();
-    validate_projection(file_reader.metadata())?;
-    let layout = if crate::parquet_variant::has_nested_parquet_fields(file_reader.metadata()) {
-        let Some(layout) = try_mixed_layout(file_reader.metadata(), &mut output)? else {
+    validate_projection(meta)?;
+    let layout = if crate::parquet_variant::has_nested_parquet_fields(meta) {
+        let Some(layout) = try_mixed_layout(meta, &mut output)? else {
             return Ok(());
         };
         Some(layout)
     } else {
         None
     };
+    let pages = if layout.is_some() { None } else { pages };
     let (morsel, proj_indices) = match &layout {
         Some((native, indices)) => (native, indices),
         None => (morsel, &proj_indices),
     };
-    let rg_meta = file_reader.metadata().row_group(morsel.row_group_idx);
+    let rg_meta = meta.row_group(morsel.row_group_idx);
     let mut stages = collect_early_stages(
         proj_indices,
         &morsel.full_schema,
         rg_meta,
-        Some(file_reader.metadata().file_metadata()),
+        Some(meta.file_metadata()),
         &morsel.runtime_filters,
         &morsel.scan_filters,
     );
     reorder_stages_with_feedback(&mut stages, morsel.filter_feedback.as_deref());
+    let use_native = can_use_native_morsel(&stages, rg_meta, proj_indices, &morsel.full_schema);
 
-    if can_use_native_morsel(&stages, rg_meta, proj_indices, &morsel.full_schema) {
+    if let Some(os_ctx) = morsel.object_store.as_deref() {
+        let prefetched = match &os_ctx.prefetch_ticket {
+            Some(ticket) => ticket.try_get_chunks()?,
+            None => None,
+        };
+        if use_native
+            && read_native_columns(
+                NativeColumns {
+                    input: ColumnInput::Object(os_ctx, prefetched.as_deref()),
+                    group: rg_meta,
+                    pages,
+                    morsel,
+                    fetched: HashMap::new(),
+                },
+                proj_indices,
+                &proj_schema,
+                b_size,
+                &mut output,
+                &stages,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+        return read_parquet_morsel_fallback(
+            rg_meta,
+            |col_idx| {
+                let chunk = if let Some(chunk) =
+                    prefetched.as_ref().and_then(|chunks| chunks.get(&col_idx))
+                {
+                    chunk.clone()
+                } else {
+                    let (start, len) = rg_meta.column(col_idx).byte_range();
+                    let len = usize::try_from(len).map_err(|_| {
+                        IoError::data_corruption("Parquet column chunk exceeds addressable size")
+                    })?;
+                    fetch_object_chunk(os_ctx, &morsel.file_key, start, len)?
+                };
+                open_slice_column_reader(rg_meta, col_idx, chunk)
+            },
+            proj_indices,
+            &proj_schema,
+            morsel,
+            b_size,
+            &stages,
+            &mut output,
+        );
+    }
+
+    let file_reader = local_reader.expect("local morsel reader");
+    if use_native {
         let pread_ref: &PreadFile = match (&morsel.pread_file, &owned_pread) {
             (Some(p), _) => p,
             (None, Some(p)) => p,
@@ -1400,7 +1359,7 @@ pub(crate) fn stream_planned_parquet_morsel(
                 .get_column_reader(col_idx)
                 .map_err(|error| crate::object_store::parquet_error_to_io(error).into())
         };
-        if let Some(()) = read_native_columns(
+        if read_native_columns(
             NativeColumns {
                 input: ColumnInput::Local(pread_ref, &mut open),
                 group: rg_meta,
@@ -1413,7 +1372,9 @@ pub(crate) fn stream_planned_parquet_morsel(
             b_size,
             &mut output,
             &stages,
-        )? {
+        )?
+        .is_some()
+        {
             return Ok(());
         }
     }
@@ -1580,11 +1541,14 @@ fn read_parquet_morsel_fallback(
     Ok(())
 }
 
-fn build_delete_selectivity(
+pub(crate) fn build_delete_selectivity(
     chunk: usize,
     batch_file_start: u64,
     del_set: &roaring::RoaringTreemap,
 ) -> Option<SelectivityVector> {
+    if del_set.is_empty() {
+        return None;
+    }
     let mut any_deleted = false;
     let mut mb = MutableBitmap::with_capacity(chunk);
     for i in 0..chunk {

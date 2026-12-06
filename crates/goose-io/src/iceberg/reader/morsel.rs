@@ -384,21 +384,11 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
 
 fn build_pos_delete_selection(morsel: &IcebergAdaptedMorsel) -> Option<SelectivityVector> {
     let del_set = morsel.delete_positions.as_ref()?;
-    if del_set.is_empty() {
-        return None;
-    }
-    let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-    let mut any_del = false;
-    let mut mb = MutableBitmap::with_capacity(morsel.num_rows);
-    for i in 0..morsel.num_rows {
-        if del_set.contains(base + i as u64) {
-            any_del = true;
-            mb.push(false);
-        } else {
-            mb.push(true);
-        }
-    }
-    any_del.then(|| SelectivityVector::from_bitmap(mb.freeze()))
+    crate::parquet_reader::morsel::build_delete_selectivity(
+        morsel.num_rows,
+        morsel.rg_file_row_offset + morsel.start_row_in_rg as u64,
+        del_set,
+    )
 }
 
 fn load_table_columns(
