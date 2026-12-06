@@ -216,39 +216,32 @@ impl SpillKeyRange {
                 let Vector::Flat(flat) = batch.column(0).as_ref() else {
                     return Ok(None);
                 };
-                let complete = super::build::visit_valid_int_rows(
+                let chunk = super::filter::IntKeyChunk {
                     flat,
-                    batch.selection.as_ref(),
-                    batch.num_rows,
+                    sel: batch.selection.as_ref(),
+                    range: 0..batch.num_rows,
+                };
+                if !super::filter::fill_exact_bitset_chunk(
+                    &mut bits,
+                    &chunk,
+                    (lo, hi),
                     is_i32,
-                    |v| {
-                        if v < lo || v > hi {
-                            return false;
-                        }
-                        let offset = v.abs_diff(lo) as usize;
-                        let word = &mut bits[offset / 64];
-                        let bit = 1 << (offset % 64);
-                        let existed = *word & bit != 0;
-                        *word |= bit;
-                        !unique || !existed
-                    },
-                );
-                if complete != Some(true) {
+                    unique,
+                ) {
                     return Ok(None);
                 }
             }
         }
         charge.shrink(decoder);
-        let name = &self.target.name;
-        let filter = if is_i32 {
-            RuntimeFilter::from_exact_i32_bitset(name, lo as i32, hi as i32, bits, 1.)
-        } else {
-            RuntimeFilter::from_exact_i64_bitset(name, lo, hi, bits, 1.)
-        };
-        let filter = if self.target.data_type == DataType::Date32 {
-            filter.with_date32()
-        } else {
-            filter
+        let Some(filter) = RuntimeFilter::from_int_domain(
+            &self.target.name,
+            &self.target.data_type,
+            lo,
+            hi,
+            Some(bits.into()),
+            1.,
+        ) else {
+            return Ok(None);
         };
         Ok(Some((filter, rows)))
     }
@@ -258,17 +251,20 @@ impl SpillKeyRange {
             self.low.load(Ordering::Relaxed),
             self.high.load(Ordering::Relaxed),
         );
-        let name = self.target.name.as_str();
         let rf = if lo > hi {
-            RuntimeFilter::empty(name)
-        } else if matches!(self.target.data_type, DataType::Int32 | DataType::Date32) {
-            RuntimeFilter::from_i32_range(name, lo as i32, hi as i32, 1.)
+            RuntimeFilter::empty(self.target.name.as_str())
         } else {
-            RuntimeFilter::from_i64_range(name, lo, hi, 1.)
+            RuntimeFilter::from_int_domain(
+                self.target.name.as_str(),
+                &self.target.data_type,
+                lo,
+                hi,
+                None,
+                1.,
+            )
+            .expect("SpillKeyRange only tracks integer-domain join keys")
         };
-        rf.with_logical_type(self.target.data_type.clone())
-            .with_producer_join_id(join_id)
-            .advisory()
+        rf.with_producer_join_id(join_id).advisory()
     }
 }
 

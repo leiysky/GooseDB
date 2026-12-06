@@ -319,13 +319,12 @@ impl CandidateIndex {
             .clone()
             .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
         let selectivity = count as f64 / domain as f64;
-        let range = match right.schema().field(self.spec.right_key).data_type {
-            DataType::Int32 => {
-                RuntimeFilter::from_i32_range(name, lo as i32, hi as i32, selectivity)
-            }
-            DataType::Int64 => RuntimeFilter::from_i64_range(name, lo, hi, selectivity),
-            _ => return None,
-        };
+        let schema = right.schema();
+        let dt = &schema.field(self.spec.right_key).data_type;
+        if !matches!(dt, DataType::Int32 | DataType::Int64) {
+            return None;
+        }
+        let range = RuntimeFilter::from_int_domain(name, dt, lo, hi, None, selectivity)?;
         let span = i128::from(hi) - i128::from(lo);
         let exact_bytes = usize::try_from(span / 64 + 1)
             .unwrap_or(usize::MAX)

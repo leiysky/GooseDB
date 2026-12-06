@@ -12,15 +12,169 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_vector::runtime_filter::CompressedBitsetPlan;
 use goose_vector::BloomFilter;
 use goose_vector::RuntimeFilter;
+use goose_vector::SelectivityVector;
 
 use super::*;
 use crate::pool::MorselThreadPool;
+
+pub(super) struct IntKeyChunk<'a> {
+    pub(super) flat: &'a FlatVector,
+    pub(super) sel: Option<&'a SelectivityVector>,
+    pub(super) range: Range<usize>,
+}
+
+#[inline]
+pub(super) fn visit_int_chunk(
+    chunk: &IntKeyChunk<'_>,
+    narrow: bool,
+    mut f: impl FnMut(i64) -> bool,
+) -> Option<bool> {
+    macro_rules! scan {
+        ($slice:expr, $nulls:expr, $convert:expr) => {{
+            let nulls = $nulls.as_ref();
+            let mut step = |row: usize| -> Option<bool> {
+                if nulls.is_some_and(|bm| !bm.is_set(row)) {
+                    return Some(true);
+                }
+                let v: i64 = $convert($slice[row])?;
+                if narrow && i32::try_from(v).is_err() {
+                    return Some(true);
+                }
+                Some(f(v))
+            };
+            if let Some(s) = chunk.sel {
+                for r in s.iter_selected() {
+                    if !step(r)? {
+                        return Some(false);
+                    }
+                }
+            } else {
+                for r in chunk.range.clone() {
+                    if !step(r)? {
+                        return Some(false);
+                    }
+                }
+            }
+            Some(true)
+        }};
+    }
+    match chunk.flat {
+        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
+        }
+        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
+            scan!(values.as_slice(), nulls, Some)
+        }
+        FlatVector::Decimal128 { values, nulls, .. } => {
+            scan!(values.as_slice(), nulls, |v| i64::try_from(v).ok())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn fill_exact_bitset_chunk(
+    bits: &mut [u64],
+    chunk: &IntKeyChunk<'_>,
+    bounds: (i64, i64),
+    narrow: bool,
+    unique: bool,
+) -> bool {
+    fn run<const UNIQUE: bool>(
+        bits: &mut [u64],
+        chunk: &IntKeyChunk<'_>,
+        (lo, hi): (i64, i64),
+        narrow: bool,
+    ) -> bool {
+        let span = hi.abs_diff(lo);
+        visit_int_chunk(chunk, narrow, |v| {
+            let off = (v as u64).wrapping_sub(lo as u64);
+            if off > span {
+                return false;
+            }
+            let word = &mut bits[(off >> 6) as usize];
+            let bit = 1u64 << (off & 63);
+            if UNIQUE && (*word & bit) != 0 {
+                return false;
+            }
+            *word |= bit;
+            true
+        }) == Some(true)
+    }
+    if unique {
+        run::<true>(bits, chunk, bounds, narrow)
+    } else {
+        run::<false>(bits, chunk, bounds, narrow)
+    }
+}
+
+pub(super) fn fill_exact_bitset_chunks(
+    chunks: &[IntKeyChunk<'_>],
+    bounds: (i64, i64),
+    words: usize,
+    narrow: bool,
+    unique: bool,
+    parallel: bool,
+    local_merge: Option<(usize, Option<&Arc<MemoryPool>>)>,
+) -> Option<Vec<u64>> {
+    let (lo, hi) = bounds;
+    if !parallel || chunks.len() <= 1 {
+        let mut bits = vec![0u64; words];
+        return chunks
+            .iter()
+            .all(|c| fill_exact_bitset_chunk(&mut bits, c, bounds, narrow, unique))
+            .then_some(bits);
+    }
+    if !unique {
+        if let Some((budget, pool)) = local_merge {
+            let scratch_bytes = words.saturating_mul(chunks.len()).saturating_mul(8);
+            let mut scratch = MemoryReservation::new(pool.cloned(), "RuntimeFilterScratch");
+            if scratch_bytes <= budget && scratch.try_grow(scratch_bytes).is_ok() {
+                let locals = MorselThreadPool::global().map(chunks.len(), chunks.len(), |w| {
+                    let mut bits = vec![0u64; words];
+                    fill_exact_bitset_chunk(&mut bits, &chunks[w], bounds, narrow, false)
+                        .then_some(bits)
+                });
+                let mut bits = vec![0u64; words];
+                for local in locals {
+                    for (out, v) in bits.iter_mut().zip(local?) {
+                        *out |= v;
+                    }
+                }
+                return Some(bits);
+            }
+        }
+    }
+    let span = hi.abs_diff(lo);
+    let atomics: Vec<_> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let failed = AtomicBool::new(false);
+    MorselThreadPool::global().scope(chunks.len(), &|ci| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
+            let off = (v as u64).wrapping_sub(lo as u64);
+            if off > span {
+                return false;
+            }
+            let bit = 1u64 << (off & 63);
+            let prev = atomics[(off >> 6) as usize].fetch_or(bit, Ordering::Relaxed);
+            !unique || (prev & bit) == 0
+        });
+        if ok != Some(true) {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    (!failed.load(Ordering::Relaxed))
+        .then(|| atomics.into_iter().map(AtomicU64::into_inner).collect())
+}
 
 /// A small exact set for low-cardinality columns promotes to 1024 HyperLogLog registers.
 struct DistinctSketch {
@@ -153,50 +307,35 @@ impl HashJoinTable {
             (DataType::Decimal(_, s), DataType::Decimal(_, t)) if s == t => {}
             _ => return None,
         }
-        let value = |i: usize| -> Option<i64> {
-            if key.is_null(i) {
-                return None;
-            }
-            let v = match key {
-                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                    i64::from(values[i])
-                }
-                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                    values[i]
-                }
-                FlatVector::Decimal128 { values, .. } => i64::try_from(values[i]).ok()?,
-                _ => return None,
-            };
-            (!narrow || i32::try_from(v).is_ok()).then_some(v)
+        let full = IntKeyChunk {
+            flat: key,
+            sel: None,
+            range: 0..key.len(),
         };
-        // An unrepresentable decimal could equal a probe value. Suppress this optional filter.
-        if let FlatVector::Decimal128 { values, .. } = key {
-            if (0..key.len()).any(|i| !key.is_null(i) && i64::try_from(values[i]).is_err()) {
-                return None;
-            }
-        }
-        let direct = table.direct_domain().filter(|&(lo, hi, _)| {
-            !narrow || (i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok())
-        });
-        let (lo, hi, distinct) = direct.unwrap_or_else(|| {
+        let direct = (!matches!(key, FlatVector::Decimal128 { .. }))
+            .then(|| table.direct_domain())
+            .flatten()
+            .filter(|&(lo, hi, _)| {
+                !narrow || (i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok())
+            });
+        let (lo, hi, distinct) = if let Some(d) = direct {
+            d
+        } else {
             let mut sketch = DistinctSketch::new();
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-            for v in (0..key.len()).filter_map(value) {
+            visit_int_chunk(&full, narrow, |v| {
                 lo = lo.min(v);
                 hi = hi.max(v);
                 sketch.add(goose_ir::hash::hash_u64(v as u64));
-            }
+                true
+            })?;
             (lo, hi, sketch.count())
-        });
+        };
         if lo > hi {
             return Some(RuntimeFilter::empty(name));
         }
         let span = i128::from(hi) - i128::from(lo);
-        let range = if narrow {
-            RuntimeFilter::from_i32_range(name, lo as i32, hi as i32, sel)
-        } else {
-            RuntimeFilter::from_i64_range(name, lo, hi, sel)
-        };
+        let range = RuntimeFilter::from_int_domain(name, target, lo, hi, None, sel)?;
         let bloom_bytes = BloomFilter::estimated_bytes(distinct);
         // A large, nearly full bitmap on an unfiltered build makes the probe decode its
         // key for little pruning. Keep compact exact filters when the Bloom does not fit.
@@ -213,55 +352,48 @@ impl HashJoinTable {
             if claim(words * 8) {
                 let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
                 let chunk = key.len().div_ceil(workers);
-                let fill = |worker: usize, bits: &mut [u64]| {
-                    for v in
-                        (worker * chunk..((worker + 1) * chunk).min(key.len())).filter_map(value)
-                    {
-                        let bit = (v as u64).wrapping_sub(lo as u64) as usize;
-                        bits[bit / 64] |= 1 << (bit % 64);
-                    }
-                };
-                let mut scratch =
-                    MemoryReservation::new(self.rf_pool.clone(), "RuntimeFilterScratch");
-                let bits = if workers == 1 {
-                    let mut bits = vec![0; words];
-                    fill(0, &mut bits);
-                    bits
-                } else if words.saturating_mul(workers).saturating_mul(8)
-                    <= remaining.saturating_sub(words * 8)
-                    && scratch
-                        .try_grow(words.saturating_mul(workers).saturating_mul(8))
-                        .is_ok()
-                {
-                    let locals = MorselThreadPool::global().map(workers, workers, |w| {
-                        let mut bits = vec![0; words];
-                        fill(w, &mut bits);
-                        bits
-                    });
-                    let mut bits = vec![0; words];
-                    for local in locals {
-                        for (out, v) in bits.iter_mut().zip(local) {
-                            *out |= v;
-                        }
-                    }
-                    bits
-                } else {
-                    let bits = (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
-                    MorselThreadPool::global().scope(workers, &|w| {
-                        for v in (w * chunk..((w + 1) * chunk).min(key.len())).filter_map(value) {
-                            let bit = (v as u64).wrapping_sub(lo as u64) as usize;
-                            bits[bit / 64].fetch_or(1 << (bit % 64), Ordering::Relaxed);
-                        }
-                    });
-                    bits.into_iter().map(AtomicU64::into_inner).collect()
-                };
-                return Some(if narrow {
-                    RuntimeFilter::from_exact_i32_bitset(name, lo as i32, hi as i32, bits, sel)
-                } else {
-                    RuntimeFilter::from_exact_i64_bitset(name, lo, hi, bits, sel)
-                });
+                let chunks: Vec<_> = (0..workers)
+                    .map(|w| IntKeyChunk {
+                        flat: key,
+                        sel: None,
+                        range: w * chunk..((w + 1) * chunk).min(key.len()),
+                    })
+                    .collect();
+                let bits = fill_exact_bitset_chunks(
+                    &chunks,
+                    (lo, hi),
+                    words,
+                    narrow,
+                    false,
+                    workers > 1,
+                    Some((remaining.saturating_sub(words * 8), self.rf_pool.as_ref())),
+                )?;
+                return RuntimeFilter::from_int_domain(
+                    name,
+                    target,
+                    lo,
+                    hi,
+                    Some(bits.into()),
+                    sel,
+                );
             }
         }
+        let value = |i: usize| -> Option<i64> {
+            if key.is_null(i) {
+                return None;
+            }
+            let v = match key {
+                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                    i64::from(values[i])
+                }
+                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                    values[i]
+                }
+                FlatVector::Decimal128 { values, .. } => i64::try_from(values[i]).ok()?,
+                _ => return None,
+            };
+            (!narrow || i32::try_from(v).is_ok()).then_some(v)
+        };
         if let Some(plan) = CompressedBitsetPlan::new(span, key.len(), distinct, max_exact_bytes)
             .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
         {
@@ -274,11 +406,7 @@ impl HashJoinTable {
                 return Some(range);
             };
             reservation.shrink(reserved - bits.allocated_bytes());
-            return Some(if narrow {
-                RuntimeFilter::from_exact_i32_bitset(name, lo as i32, hi as i32, bits, sel)
-            } else {
-                RuntimeFilter::from_exact_i64_bitset(name, lo, hi, bits, sel)
-            });
+            return RuntimeFilter::from_int_domain(name, target, lo, hi, Some(bits), sel);
         }
         // A selective build can still reject most probe rows at twice the usual
         // load (about eight bits per distinct key). Insert every build key and
