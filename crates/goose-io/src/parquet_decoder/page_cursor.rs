@@ -148,6 +148,312 @@ where
     load_chunk(chunk_start, chunk_len)
 }
 
+#[inline]
+pub(super) fn slice_page_active(
+    active: &[u32],
+    ov_start: usize,
+    ov_end: usize,
+    morsel_start: usize,
+) -> &[u32] {
+    let lo = (ov_start - morsel_start) as u32;
+    let hi = (ov_end - morsel_start) as u32;
+    &active[active.partition_point(|&r| r < lo)..active.partition_point(|&r| r < hi)]
+}
+
+pub(super) struct DataPageWindow<'a> {
+    pub(super) raw: thrift_scan::RawPage<'a>,
+    pub(super) page_row_base: usize,
+    pub(super) ov_start: usize,
+    pub(super) ov_end: usize,
+    pub(super) local_start: usize,
+    pub(super) local_end: usize,
+    pub(super) is_comp: bool,
+    pub(super) v2_prefix: usize,
+    pub(super) page_enc: Encoding,
+    pub(super) active: Option<&'a [u32]>,
+}
+
+impl<'a> DataPageWindow<'a> {
+    /// Collapse an active slice that covers every row of this page overlap so callers can take
+    /// their dense decoder fast path.
+    #[inline]
+    pub(super) fn non_dense_active(&self, morsel_start: usize) -> Option<&'a [u32]> {
+        let lo = (self.ov_start - morsel_start) as u32;
+        let hi = (self.ov_end - morsel_start) as u32;
+        self.active
+            .filter(|rows| rows.len() != (hi - lo) as usize || !rows.iter().copied().eq(lo..hi))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DictMode {
+    Skip,
+    Defer,
+    Eager,
+}
+
+pub(super) enum PageStep<'a> {
+    Done,
+    Fallback,
+    EagerDict(PendingDict<'a>),
+    Data(DataPageWindow<'a>),
+}
+
+/// Shared column-chunk page cursor for both filter and payload-gather decoding.
+/// Handles compression gating, OffsetIndex row alignment, deferred/eager dictionary
+/// capture, page-overlap skipping, and one-shot active-row slicing per page.
+pub(super) struct ChunkPageCursor<'a> {
+    scanner: FastPageScanner<'a>,
+    indexed_rows: Option<std::slice::Iter<'a, std::ops::Range<usize>>>,
+    compression: Compression,
+    row_group_rows: usize,
+    morsel_start: usize,
+    target_start: usize,
+    target_end: usize,
+    page_row_base: usize,
+    pending_dict: Option<PendingDict<'a>>,
+    has_dict: bool,
+    dict_mode: DictMode,
+    active_rows: Option<&'a [u32]>,
+}
+
+impl<'a> ChunkPageCursor<'a> {
+    pub(super) fn new(
+        chunk_slice: &'a ColumnChunkSlice,
+        rg_meta: &RowGroupMetaData,
+        col_meta: &ColumnChunkMetaData,
+        morsel_start: usize,
+        target: std::ops::Range<usize>,
+        active_rows: Option<&'a [u32]>,
+        dict_mode: DictMode,
+    ) -> exn::Result<Option<Self>, IoError> {
+        let compression = col_meta.compression();
+        if !matches!(
+            compression,
+            Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
+        ) {
+            return Ok(None);
+        }
+        let row_group_rows = usize::try_from(rg_meta.num_rows())
+            .map_err(|_| IoError::data_corruption("Invalid Parquet row group size"))?;
+        Ok(Some(Self {
+            scanner: FastPageScanner::new(chunk_slice.data().as_ref()),
+            indexed_rows: chunk_slice.indexed_rows().map(<[_]>::iter),
+            compression,
+            row_group_rows,
+            morsel_start,
+            target_start: target.start,
+            target_end: target.end,
+            page_row_base: 0,
+            pending_dict: None,
+            has_dict: false,
+            dict_mode,
+            active_rows,
+        }))
+    }
+
+    #[inline]
+    pub(super) fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    #[inline]
+    pub(super) fn page_row_base(&self) -> usize {
+        self.page_row_base
+    }
+
+    #[inline]
+    pub(super) fn has_indexed_rows(&self) -> bool {
+        self.indexed_rows.is_some()
+    }
+
+    #[inline]
+    pub(super) fn take_pending_dict(&mut self) -> Option<PendingDict<'a>> {
+        self.pending_dict.take()
+    }
+
+    pub(super) fn next_step(&mut self) -> exn::Result<PageStep<'a>, IoError> {
+        loop {
+            if self.page_row_base >= self.target_end {
+                return Ok(PageStep::Done);
+            }
+            let raw = match self.scanner.next_page() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(PageStep::Done),
+                Err(FastPageError::Fallback) => return Ok(PageStep::Fallback),
+                Err(FastPageError::Invalid(e)) => {
+                    return Err(exn::Exn::new(IoError::data_corruption(e)));
+                }
+            };
+            let (p_rows, is_comp, v2_prefix, page_enc) = match raw.kind {
+                RawPageKind::Index => continue,
+                RawPageKind::Dictionary { .. } if self.dict_mode == DictMode::Skip => continue,
+                RawPageKind::Dictionary { num_values } => {
+                    if self.has_dict {
+                        return Err(exn::Exn::new(IoError::data_corruption(
+                            "Multiple Parquet dictionary pages in one column chunk",
+                        )));
+                    }
+                    self.has_dict = true;
+                    let pd = PendingDict {
+                        compressed: raw.compressed,
+                        uncompressed_size: raw.uncompressed_size,
+                        num_values,
+                    };
+                    if self.dict_mode == DictMode::Eager {
+                        return Ok(PageStep::EagerDict(pd));
+                    }
+                    self.pending_dict = Some(pd);
+                    continue;
+                }
+                RawPageKind::DataV1 {
+                    num_values,
+                    encoding,
+                    ..
+                } => (num_values, true, 0usize, encoding),
+                RawPageKind::DataV2 {
+                    num_values,
+                    encoding,
+                    def_levels_byte_len,
+                    rep_levels_byte_len,
+                    is_compressed,
+                    ..
+                } => (
+                    num_values,
+                    is_compressed,
+                    def_levels_byte_len + rep_levels_byte_len,
+                    encoding,
+                ),
+            };
+
+            if let Some(pages) = &mut self.indexed_rows {
+                let rows = pages
+                    .next()
+                    .filter(|rows| rows.len() == p_rows)
+                    .ok_or_else(|| {
+                        IoError::data_corruption("Parquet OffsetIndex row count mismatch")
+                    })?;
+                self.page_row_base = rows.start;
+            }
+            let page_row_base = self.page_row_base;
+            let page_end = page_row_base
+                .checked_add(p_rows)
+                .filter(|&end| end <= self.row_group_rows)
+                .ok_or_else(|| {
+                    IoError::data_corruption("Parquet page rows exceed the row group size")
+                })?;
+            self.page_row_base = page_end;
+            if page_end <= self.target_start {
+                continue;
+            }
+            if page_row_base >= self.target_end {
+                return Ok(PageStep::Done);
+            }
+            let ov_start = self.target_start.max(page_row_base);
+            let ov_end = self.target_end.min(page_end);
+            let active = self
+                .active_rows
+                .map(|rows| slice_page_active(rows, ov_start, ov_end, self.morsel_start));
+            if active.is_some_and(<[u32]>::is_empty) {
+                continue;
+            }
+            return Ok(PageStep::Data(DataPageWindow {
+                raw,
+                page_row_base,
+                ov_start,
+                ov_end,
+                local_start: ov_start - page_row_base,
+                local_end: ov_end - page_row_base,
+                is_comp,
+                v2_prefix,
+                page_enc,
+                active,
+            }));
+        }
+    }
+}
+
+pub(super) fn validate_raw_fixed_dict<'a>(
+    compressed: &'a [u8],
+    dict_slice: &[u8],
+    num_values: usize,
+    compression: Compression,
+    dt: &DataType,
+) -> exn::Result<DictBytes<'a>, IoError> {
+    let need = num_values
+        .checked_mul(fixed_elem_size(dt))
+        .ok_or_else(|| IoError::data_corruption("Parquet dictionary size overflow"))?;
+    if dict_slice.len() < need {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Truncated DictionaryPage buffer: {} < {need}",
+            dict_slice.len()
+        ))));
+    }
+    Ok(if compression == Compression::UNCOMPRESSED {
+        DictBytes::Chunk(&compressed[..need])
+    } else {
+        DictBytes::Scratch(need)
+    })
+}
+
+pub(super) fn check_plain_fixed_len(
+    values_buf: &[u8],
+    non_null_count: usize,
+    dt: &DataType,
+) -> exn::Result<(), IoError> {
+    let need = non_null_count
+        .checked_mul(fixed_elem_size(dt))
+        .ok_or_else(|| IoError::data_corruption("Parquet PLAIN size overflow"))?;
+    if values_buf.len() < need {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Truncated PLAIN page buffer: {} < {need}",
+            values_buf.len()
+        ))));
+    }
+    Ok(())
+}
+
+pub(super) fn decode_plain_or_rle_page(
+    parsed: &ParsedDataPage<'_>,
+    dt: &DataType,
+    col_meta: &ColumnChunkMetaData,
+    rle_buf: &mut Vec<u32>,
+) -> exn::Result<Vector, IoError> {
+    let dense = if parsed.encoding == Encoding::RLE {
+        decode_rle_bool_values(parsed.values_buf, parsed.non_null_count, rle_buf)?
+    } else {
+        decode_plain_values(parsed.values_buf, parsed.non_null_count, dt, col_meta)?
+    };
+    match &parsed.valid_bm {
+        None => Ok(dense),
+        Some(bm) => expand_plain_with_nulls(&dense, bm, parsed.page_rows, dt),
+    }
+}
+
+pub(super) fn flush_typed_sink(
+    typed_sink: &mut Option<TypedSink>,
+    plain_pieces: &mut Vec<Vector>,
+    dt: &DataType,
+) {
+    if let Some(sink) = typed_sink.take() {
+        if sink.len() > 0 {
+            plain_pieces.push(sink.finish(None, dt));
+        }
+    }
+}
+
+pub(super) fn concat_pieces(
+    mut pieces: Vec<Vector>,
+    dt: &DataType,
+) -> exn::Result<Vector, IoError> {
+    if pieces.len() == 1 {
+        Ok(pieces.pop().unwrap())
+    } else {
+        let refs: Vec<&Vector> = pieces.iter().collect();
+        Vector::concat(dt, &refs).map_err(IoError::from_vector)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +475,30 @@ mod tests {
         assert_eq!(buffers.iter().map(|b| b.len()).sum::<usize>(), text.len());
         ids[144] = 1;
         assert!(dict.take(&ids, &DataType::Utf8, &[]).is_err());
+    }
+
+    #[test]
+    fn expand_plain_with_nulls_shares_utf8_buffers_and_rejects_short_values() {
+        let long = "long_non_inline_string_payload_for_zero_copy_scatter";
+        let mut sb = StringViewBuilder::with_capacity(2);
+        sb.try_append_str("tiny").unwrap();
+        sb.try_append_str(long).unwrap();
+        let dense = Vector::Flat(sb.finish());
+
+        let mut valid = MutableBitmap::new_all_unset(4);
+        valid.set(1);
+        valid.set(3);
+        let valid_bm = valid.freeze();
+        let expanded = expand_plain_with_nulls(&dense, &valid_bm, 4, &DataType::Utf8).unwrap();
+        assert_eq!(expanded.get_scalar(0), ScalarValue::Null(DataType::Utf8));
+        assert_eq!(expanded.get_scalar(1), ScalarValue::Utf8("tiny".into()));
+        assert_eq!(expanded.get_scalar(2), ScalarValue::Null(DataType::Utf8));
+        assert_eq!(expanded.get_scalar(3), ScalarValue::Utf8(long.into()));
+
+        // Valid bitmap with more set bits than dense values must return an error instead of
+        // panicking.
+        let mut too_many = MutableBitmap::new_all_set(3);
+        too_many.set(0);
+        assert!(expand_plain_with_nulls(&dense, &too_many.freeze(), 3, &DataType::Utf8).is_err());
     }
 }

@@ -1049,24 +1049,30 @@ fn filter_column_morsel_from_chunk(
             .transpose()?;
         return Ok(Some((rows, cache)));
     }
-    let compression = col_meta.compression();
-    if !matches!(
-        compression,
-        Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
-    ) {
-        return Ok(None);
-    }
-    let row_group_rows = usize::try_from(rg_meta.num_rows())
-        .map_err(|_| IoError::data_corruption("Invalid Parquet row group size"))?;
-    let chunk_bytes: &[u8] = chunk_slice.data().as_ref();
-    let mut scanner = FastPageScanner::new(chunk_bytes);
-    let mut indexed_rows = chunk_slice.indexed_rows().map(<[_]>::iter);
-
     let all_dict_only = is_all_dictionary_encoded(col_meta);
+    let dict_mode = if validity_only {
+        DictMode::Skip
+    } else if active_in.is_none() && all_dict_only {
+        DictMode::Eager
+    } else {
+        DictMode::Defer
+    };
+    let Some(mut cursor) = ChunkPageCursor::new(
+        &chunk_slice,
+        rg_meta,
+        col_meta,
+        morsel_start,
+        morsel_start..morsel_end,
+        active_in,
+        dict_mode,
+    )?
+    else {
+        return Ok(None);
+    };
+    let compression = cursor.compression();
     let mut scratch_guard = ScratchGuard::acquire();
     let scratch = &mut scratch_guard.0;
 
-    let mut pending_dict: Option<PendingDict<'_>> = None;
     let mut dict_state = FilterDictState::None;
     let init_cap = match active_in {
         Some(a) => a.len(),
@@ -1090,241 +1096,154 @@ fn filter_column_morsel_from_chunk(
     let mut kept_dict_ids: Vec<u32> = Vec::new();
     let mut typed_sink: Option<TypedSink> = None;
     let mut plain_pieces: Vec<Vector> = Vec::new();
-    let mut page_row_base = 0usize;
+
+    struct FilterDictCfg<'c> {
+        compression: Compression,
+        col_meta: &'c ColumnChunkMetaData,
+        dt: &'c DataType,
+        compiled: Option<&'c CompiledPreds<'c>>,
+        preds: &'c [EarlyPredicate],
+        keep_values: bool,
+    }
+    fn materialize_dict<'a>(
+        pd: PendingDict<'a>,
+        cfg: &FilterDictCfg<'_>,
+        scratch: &mut DecoderScratch,
+        lazy_active: Option<&[u32]>,
+        short_circuit_empty: bool,
+    ) -> exn::Result<Option<FilterDictState<'a>>, IoError> {
+        let dict_slice = decompress_raw_page(
+            cfg.compression,
+            pd.compressed,
+            pd.uncompressed_size,
+            true,
+            0,
+            &mut scratch.dict_buf,
+        )?;
+        let nv = pd.num_values;
+        if let Some(comp) = cfg.compiled {
+            let buf =
+                validate_raw_fixed_dict(pd.compressed, dict_slice, nv, cfg.compression, cfg.dt)?;
+            let lazy = lazy_active.is_some_and(|act| act.len().saturating_mul(2) < nv);
+            let pass_count = if lazy {
+                None
+            } else {
+                let pass_cnt =
+                    eval_compiled_on_raw_dict(comp, dict_slice, nv, &mut scratch.dict_pass_words);
+                if pass_cnt == 0 && short_circuit_empty {
+                    return Ok(None);
+                }
+                Some(pass_cnt)
+            };
+            Ok(Some(FilterDictState::RawFixed {
+                buf,
+                num_values: nv,
+                pass_count,
+            }))
+        } else {
+            let (values, d_sel) = non_fixed_dictionary(
+                cfg.col_meta,
+                cfg.dt,
+                cfg.preds,
+                pd.compressed,
+                dict_slice,
+                nv,
+                cfg.keep_values,
+            )?;
+            if d_sel.active_count() == 0 && short_circuit_empty {
+                return Ok(None);
+            }
+            Ok(Some(FilterDictState::Decoded {
+                values,
+                pass: d_sel,
+            }))
+        }
+    }
+    let dict_cfg = FilterDictCfg {
+        compression,
+        col_meta,
+        dt,
+        compiled: compiled.as_ref(),
+        preds,
+        keep_values,
+    };
+    let ensure_pass_count = |pass_count: &mut Option<usize>,
+                             comp: &CompiledPreds,
+                             raw_buf: &[u8],
+                             dict_nv: usize,
+                             dict_pass_words: &mut Vec<u64>|
+     -> usize {
+        *pass_count.get_or_insert_with(|| {
+            eval_compiled_on_raw_dict(comp, raw_buf, dict_nv, dict_pass_words)
+        })
+    };
+    let flush_kept_dict = |kept_dict_ids: &mut Vec<u32>,
+                           dict_state: &FilterDictState<'_>,
+                           dict_buf: &[u8],
+                           plain_pieces: &mut Vec<Vector>|
+     -> exn::Result<(), IoError> {
+        if kept_dict_ids.is_empty() {
+            return Ok(());
+        }
+        match dict_state {
+            FilterDictState::Decoded { values, .. } => {
+                plain_pieces.push(values.take(kept_dict_ids, dt, dict_buf)?);
+            }
+            FilterDictState::RawFixed { buf, .. } => {
+                let mut sink = TypedSink::with_capacity(dt, kept_dict_ids.len()).unwrap();
+                sink.push_raw_dict_ids(buf.as_slice(dict_buf), kept_dict_ids);
+                plain_pieces.push(sink.finish(None, dt));
+            }
+            FilterDictState::None => {}
+        }
+        kept_dict_ids.clear();
+        Ok(())
+    };
 
     loop {
-        if page_row_base >= morsel_end {
-            break;
-        }
-        let raw_page = match scanner.next_page() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(FastPageError::Fallback) => return Ok(None),
-            Err(FastPageError::Invalid(e)) => {
-                return Err(exn::Exn::new(IoError::data_corruption(e)));
-            }
-        };
-
-        let page_active = match raw_page.kind {
-            RawPageKind::Index => continue,
-            RawPageKind::Dictionary { .. } if validity_only => continue,
-            RawPageKind::Dictionary { num_values } => {
-                if !matches!(dict_state, FilterDictState::None) || pending_dict.is_some() {
-                    return Err(exn::Exn::new(IoError::data_corruption(
-                        "Multiple Parquet dictionary pages in one column chunk",
-                    )));
-                }
-                if active_in.is_none() && all_dict_only {
-                    // Dense all-dictionary column: decompress & evaluate dictionary immediately
-                    // so we can short-circuit the entire morsel if 0 dictionary entries match.
-                    let dict_slice = decompress_raw_page(
-                        compression,
-                        raw_page.compressed,
-                        raw_page.uncompressed_size,
-                        true,
-                        0,
-                        &mut scratch.dict_buf,
-                    )?;
-                    if let Some(comp) = &compiled {
-                        let elem_sz = fixed_elem_size(dt);
-                        let need = num_values.checked_mul(elem_sz).ok_or_else(|| {
-                            IoError::data_corruption("Parquet dictionary size overflow")
-                        })?;
-                        if dict_slice.len() < need {
-                            return Err(exn::Exn::new(IoError::data_corruption(format!(
-                                "Truncated DictionaryPage buffer: {} < {need}",
-                                dict_slice.len()
-                            ))));
-                        }
-                        let pass_cnt = eval_compiled_on_raw_dict(
-                            comp,
-                            dict_slice,
-                            num_values,
-                            &mut scratch.dict_pass_words,
-                        );
-                        if pass_cnt == 0 {
-                            return Ok(Some((Vec::new(), None)));
-                        }
-                        let buf = if compression == Compression::UNCOMPRESSED {
-                            DictBytes::Chunk(&raw_page.compressed[..need])
-                        } else {
-                            DictBytes::Scratch(need)
-                        };
-                        dict_state = FilterDictState::RawFixed {
-                            buf,
-                            num_values,
-                            pass_count: Some(pass_cnt),
-                        };
-                    } else {
-                        let (values, d_sel) = non_fixed_dictionary(
-                            col_meta,
-                            dt,
-                            preds,
-                            raw_page.compressed,
-                            dict_slice,
-                            num_values,
-                            keep_values,
-                        )?;
-                        if d_sel.active_count() == 0 {
-                            return Ok(Some((Vec::new(), None)));
-                        }
-                        dict_state = FilterDictState::Decoded {
-                            values,
-                            pass: d_sel,
-                        };
-                    }
-                } else {
-                    // Defer dictionary decompression until an overlapping RLE_DICTIONARY page is
-                    // seen!
-                    pending_dict = Some(PendingDict {
-                        compressed: raw_page.compressed,
-                        uncompressed_size: raw_page.uncompressed_size,
-                        num_values,
-                    });
-                }
+        let page = match cursor.next_step()? {
+            PageStep::Done => break,
+            PageStep::Fallback => return Ok(None),
+            PageStep::EagerDict(pd) => {
+                let Some(state) = materialize_dict(pd, &dict_cfg, scratch, None, true)? else {
+                    return Ok(Some((Vec::new(), None)));
+                };
+                dict_state = state;
                 continue;
             }
-            RawPageKind::DataV1 {
-                num_values: p_rows, ..
-            }
-            | RawPageKind::DataV2 {
-                num_values: p_rows, ..
-            } => {
-                if let Some(pages) = &mut indexed_rows {
-                    let rows = pages
-                        .next()
-                        .filter(|rows| rows.len() == p_rows)
-                        .ok_or_else(|| {
-                            IoError::data_corruption("Parquet OffsetIndex row count mismatch")
-                        })?;
-                    page_row_base = rows.start;
-                }
-                let p_end = page_row_base
-                    .checked_add(p_rows)
-                    .filter(|&end| end <= row_group_rows)
-                    .ok_or_else(|| {
-                        IoError::data_corruption("Parquet page rows exceed the row group size")
-                    })?;
-                if p_end <= morsel_start || page_row_base >= morsel_end {
-                    page_row_base = p_end;
-                    continue;
-                }
-                let lo = (page_row_base.max(morsel_start) - morsel_start) as u32;
-                let hi = (p_end.min(morsel_end) - morsel_start) as u32;
-                let selected = active_in.map(|rows| {
-                    &rows[rows.partition_point(|&r| r < lo)..rows.partition_point(|&r| r < hi)]
-                });
-                if selected.is_some_and(<[u32]>::is_empty) {
-                    page_row_base = p_end;
-                    continue;
-                }
-                // Page-index pruning often retains complete pages. Use the dense decoder for
-                // those pages even when adjacent pages have sparse selections.
-                selected.filter(|rows| {
-                    rows.len() != (hi - lo) as usize || !rows.iter().copied().eq(lo..hi)
-                })
-            }
+            PageStep::Data(page) => page,
         };
+        let page_row_base = page.page_row_base;
+        let ov_start = page.ov_start;
+        let ov_end = page.ov_end;
+        let local_start = page.local_start;
+        let local_end = page.local_end;
+        let page_active = page.non_dense_active(morsel_start);
 
-        let (is_comp, v2_prefix, page_enc) = match raw_page.kind {
-            RawPageKind::DataV1 { encoding, .. } => (true, 0usize, encoding),
-            RawPageKind::DataV2 {
-                encoding,
-                def_levels_byte_len,
-                rep_levels_byte_len,
-                is_compressed,
-                ..
-            } => (
-                is_compressed,
-                def_levels_byte_len + rep_levels_byte_len,
-                encoding,
-            ),
-            _ => unreachable!(),
-        };
-
-        // Materialize deferred dictionary ONLY when an RLE_DICTIONARY / PLAIN_DICTIONARY page is
-        // actually reached
         if matches!(
-            page_enc,
+            page.page_enc,
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         ) {
-            if let Some(pd) = pending_dict.take() {
-                let dict_slice = decompress_raw_page(
-                    compression,
-                    pd.compressed,
-                    pd.uncompressed_size,
-                    true,
-                    0,
-                    &mut scratch.dict_buf,
-                )?;
-                let nv = pd.num_values;
-                if let Some(comp) = &compiled {
-                    let elem_sz = fixed_elem_size(dt);
-                    let need = nv.checked_mul(elem_sz).ok_or_else(|| {
-                        IoError::data_corruption("Parquet dictionary size overflow")
-                    })?;
-                    if dict_slice.len() < need {
-                        return Err(exn::Exn::new(IoError::data_corruption(format!(
-                            "Truncated DictionaryPage buffer: {} < {need}",
-                            dict_slice.len()
-                        ))));
-                    }
-                    let lazy = active_in.is_some_and(|act| act.len().saturating_mul(2) < nv);
-                    let pass_count = if lazy {
-                        None
-                    } else {
-                        let pass_cnt = eval_compiled_on_raw_dict(
-                            comp,
-                            dict_slice,
-                            nv,
-                            &mut scratch.dict_pass_words,
-                        );
-                        if pass_cnt == 0 && all_dict_only {
-                            return Ok(Some((Vec::new(), None)));
-                        }
-                        Some(pass_cnt)
-                    };
-                    let buf = if compression == Compression::UNCOMPRESSED {
-                        DictBytes::Chunk(&pd.compressed[..need])
-                    } else {
-                        DictBytes::Scratch(need)
-                    };
-                    dict_state = FilterDictState::RawFixed {
-                        buf,
-                        num_values: nv,
-                        pass_count,
-                    };
-                } else {
-                    let (values, d_sel) = non_fixed_dictionary(
-                        col_meta,
-                        dt,
-                        preds,
-                        pd.compressed,
-                        dict_slice,
-                        nv,
-                        keep_values,
-                    )?;
-                    if d_sel.active_count() == 0 && all_dict_only {
-                        return Ok(Some((Vec::new(), None)));
-                    }
-                    dict_state = FilterDictState::Decoded {
-                        values,
-                        pass: d_sel,
-                    };
-                }
+            if let Some(pd) = cursor.take_pending_dict() {
+                let Some(state) =
+                    materialize_dict(pd, &dict_cfg, scratch, active_in, all_dict_only)?
+                else {
+                    return Ok(Some((Vec::new(), None)));
+                };
+                dict_state = state;
             }
         }
 
         let page_bytes = decompress_raw_page(
             compression,
-            raw_page.compressed,
-            raw_page.uncompressed_size,
-            is_comp,
-            v2_prefix,
+            page.raw.compressed,
+            page.raw.uncompressed_size,
+            page.is_comp,
+            page.v2_prefix,
             &mut scratch.page_buf,
         )?;
         let Some(parsed) = parse_raw_data_page(
-            &raw_page.kind,
+            &page.raw.kind,
             page_bytes,
             max_def,
             &mut scratch.def_scratch,
@@ -1332,19 +1251,6 @@ fn filter_column_morsel_from_chunk(
         else {
             return Ok(None);
         };
-        let page_end = page_row_base + parsed.page_rows;
-        if page_end <= morsel_start {
-            page_row_base = page_end;
-            continue;
-        }
-        if page_row_base >= morsel_end {
-            break;
-        }
-
-        let ov_start = morsel_start.max(page_row_base);
-        let ov_end = morsel_end.min(page_end);
-        let local_start = ov_start - page_row_base;
-        let local_end = ov_end - page_row_base;
 
         if validity_only {
             let lo = (ov_start - morsel_start) as u32;
@@ -1374,13 +1280,11 @@ fn filter_column_morsel_from_chunk(
             } else if !nulls {
                 out_active.extend(lo..hi);
             }
-            page_row_base = page_end;
             continue;
         }
         match parsed.encoding {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if parsed.non_null_count == 0 {
-                    page_row_base = page_end;
                     continue;
                 }
                 if parsed.values_buf.is_empty() {
@@ -1400,13 +1304,11 @@ fn filter_column_morsel_from_chunk(
                     } => {
                         let raw_buf = raw_buf_ref.as_slice(&scratch.dict_buf);
                         let comp = compiled.as_ref().unwrap();
+                        let dict_len = *dict_nv;
                         match &parsed.valid_bm {
                             None => {
                                 if let Some(act_slice) = page_active {
                                     if pass_count.is_none() && plain_pieces.is_empty() {
-                                        // Lazy sparse path: evaluate predicate ONLY on active rows,
-                                        // writing surviving values directly into `typed_sink` (or
-                                        // discarding)!
                                         if typed_sink.is_none() {
                                             typed_sink = TypedSink::with_capacity_or_discard(
                                                 dt,
@@ -1429,25 +1331,16 @@ fn filter_column_morsel_from_chunk(
                                             sink,
                                         )?;
                                     } else {
-                                        // Ensure dict_pass_words is built
-                                        let pcnt = match *pass_count {
-                                            Some(c) => c,
-                                            None => {
-                                                let c = eval_compiled_on_raw_dict(
-                                                    comp,
-                                                    raw_buf,
-                                                    *dict_nv,
-                                                    &mut scratch.dict_pass_words,
-                                                );
-                                                *pass_count = Some(c);
-                                                c
-                                            }
-                                        };
-                                        if pcnt == 0 {
-                                            page_row_base = page_end;
+                                        if ensure_pass_count(
+                                            pass_count,
+                                            comp,
+                                            raw_buf,
+                                            dict_len,
+                                            &mut scratch.dict_pass_words,
+                                        ) == 0
+                                        {
                                             continue;
                                         }
-                                        let dict_len = *dict_nv;
                                         filter_rle_active_with(
                                             rle_data,
                                             bit_width,
@@ -1469,28 +1362,17 @@ fn filter_column_morsel_from_chunk(
                                         )?;
                                     }
                                 } else {
-                                    // Dense non-null RLE_DICTIONARY filter (active_in == None):
-                                    // Fused unpack + dict_pass_words check without touching
-                                    // `rle_buf`!
-                                    let pcnt = match *pass_count {
-                                        Some(c) => c,
-                                        None => {
-                                            let c = eval_compiled_on_raw_dict(
-                                                comp,
-                                                raw_buf,
-                                                *dict_nv,
-                                                &mut scratch.dict_pass_words,
-                                            );
-                                            *pass_count = Some(c);
-                                            c
-                                        }
-                                    };
-                                    if pcnt == 0 {
-                                        page_row_base = page_end;
+                                    if ensure_pass_count(
+                                        pass_count,
+                                        comp,
+                                        raw_buf,
+                                        dict_len,
+                                        &mut scratch.dict_pass_words,
+                                    ) == 0
+                                    {
                                         continue;
                                     }
                                     let base_m = (ov_start - morsel_start) as u32;
-                                    let dict_len = *dict_nv;
                                     filter_rle_dict_dense(
                                         rle_data,
                                         bit_width,
@@ -1501,34 +1383,21 @@ fn filter_column_morsel_from_chunk(
                                         &scratch.dict_pass_words,
                                         dict_len,
                                         &mut out_active,
-                                        if keep_values {
-                                            Some(&mut kept_dict_ids)
-                                        } else {
-                                            None
-                                        },
+                                        keep_values.then_some(&mut kept_dict_ids),
                                     )?;
                                 }
                             }
                             Some(bm) => {
-                                // Nullable RLE_DICTIONARY page with RawFixed dictionary
-                                let pcnt = match *pass_count {
-                                    Some(c) => c,
-                                    None => {
-                                        let c = eval_compiled_on_raw_dict(
-                                            comp,
-                                            raw_buf,
-                                            *dict_nv,
-                                            &mut scratch.dict_pass_words,
-                                        );
-                                        *pass_count = Some(c);
-                                        c
-                                    }
-                                };
-                                if pcnt == 0 {
-                                    page_row_base = page_end;
+                                if ensure_pass_count(
+                                    pass_count,
+                                    comp,
+                                    raw_buf,
+                                    dict_len,
+                                    &mut scratch.dict_pass_words,
+                                ) == 0
+                                {
                                     continue;
                                 }
-                                let dict_len = *dict_nv;
                                 filter_rle_nullable_with(
                                     bm,
                                     rle_data,
@@ -1558,7 +1427,6 @@ fn filter_column_morsel_from_chunk(
                     FilterDictState::Decoded { pass: d_sel, .. } => {
                         let count = d_sel.active_count();
                         if count == 0 {
-                            page_row_base = page_end;
                             continue;
                         }
                         let all = count == d_sel.len();
@@ -1590,8 +1458,6 @@ fn filter_column_morsel_from_chunk(
                                         selected,
                                     )?;
                                 } else {
-                                    // Dense Utf8/Decoded dict filter: copy small dict pass bitmap
-                                    // into scratch words
                                     let base_m = (ov_start - morsel_start) as u32;
                                     if let Some(bm) = d_sel.as_bitmap() {
                                         let nw = bm.num_words();
@@ -1610,11 +1476,7 @@ fn filter_column_morsel_from_chunk(
                                             &scratch.dict_pass_words,
                                             d_sel.len(),
                                             &mut out_active,
-                                            if keep_values {
-                                                Some(&mut kept_dict_ids)
-                                            } else {
-                                                None
-                                            },
+                                            keep_values.then_some(&mut kept_dict_ids),
                                         )?;
                                     } else {
                                         decode_dict_ids(
@@ -1668,30 +1530,18 @@ fn filter_column_morsel_from_chunk(
                         sink.push_raw_dict_ids(buf.as_slice(&scratch.dict_buf), &kept_dict_ids);
                         kept_dict_ids.clear();
                     } else if !plain_pieces.is_empty() {
-                        let piece = match &dict_state {
-                            FilterDictState::Decoded { values, .. } => {
-                                values.take(&kept_dict_ids, dt, &scratch.dict_buf)?
-                            }
-                            FilterDictState::RawFixed { buf, .. } => {
-                                let mut sink =
-                                    TypedSink::with_capacity(dt, kept_dict_ids.len()).unwrap();
-                                sink.push_raw_dict_ids(
-                                    buf.as_slice(&scratch.dict_buf),
-                                    &kept_dict_ids,
-                                );
-                                sink.finish(None, dt)
-                            }
-                            FilterDictState::None => unreachable!(),
-                        };
-                        plain_pieces.push(piece);
-                        kept_dict_ids.clear();
+                        flush_kept_dict(
+                            &mut kept_dict_ids,
+                            &dict_state,
+                            &scratch.dict_buf,
+                            &mut plain_pieces,
+                        )?;
                     }
                 }
             }
             Encoding::PLAIN | Encoding::RLE
                 if parsed.encoding == Encoding::PLAIN || *dt == DataType::Boolean =>
             {
-                // A filter-only byte column needs row positions, not a vector of strings.
                 if parsed.encoding == Encoding::PLAIN
                     && !keep_values
                     && page_active.is_none()
@@ -1710,30 +1560,17 @@ fn filter_column_morsel_from_chunk(
                                 .take_while(|&i| i < local_end)
                                 .map(|i| (page_row_base + i - morsel_start) as u32),
                         );
-                        page_row_base = page_end;
                         continue;
                     }
                 }
-                // Fast zero-allocation in-place PLAIN path for non-null fixed-width columns!
                 if parsed.encoding == Encoding::PLAIN
                     && compiled
                         .as_ref()
                         .is_some_and(|_| parsed.valid_bm.is_none() && plain_pieces.is_empty())
                 {
                     let predicate = compiled.as_ref().unwrap();
-                    let elem_sz = fixed_elem_size(dt);
-                    let need = parsed
-                        .non_null_count
-                        .checked_mul(elem_sz)
-                        .ok_or_else(|| IoError::data_corruption("Parquet PLAIN size overflow"))?;
-                    if parsed.values_buf.len() < need {
-                        return Err(exn::Exn::new(IoError::data_corruption(format!(
-                            "Truncated PLAIN page buffer: {} < {need}",
-                            parsed.values_buf.len()
-                        ))));
-                    }
+                    check_plain_fixed_len(parsed.values_buf, parsed.non_null_count, dt)?;
 
-                    // Promote any prior RawFixed dict IDs seamlessly into `typed_sink`
                     if keep_values && !kept_dict_ids.is_empty() {
                         if typed_sink.is_none() {
                             typed_sink =
@@ -1764,63 +1601,29 @@ fn filter_column_morsel_from_chunk(
                         typed_sink.as_mut().unwrap(),
                     );
                 } else {
-                    // Fallback for nullable PLAIN, Utf8 PLAIN, or non-compiled predicates
                     if keep_values {
-                        if let Some(sink) = typed_sink.take() {
-                            if sink.len() > 0 {
-                                plain_pieces.push(sink.finish(None, dt));
-                            }
-                        }
-                        if !kept_dict_ids.is_empty() {
-                            match &dict_state {
-                                FilterDictState::Decoded { values, .. } => {
-                                    plain_pieces.push(values.take(
-                                        &kept_dict_ids,
-                                        dt,
-                                        &scratch.dict_buf,
-                                    )?);
-                                }
-                                FilterDictState::RawFixed { buf, .. } => {
-                                    let mut s =
-                                        TypedSink::with_capacity(dt, kept_dict_ids.len()).unwrap();
-                                    s.push_raw_dict_ids(
-                                        buf.as_slice(&scratch.dict_buf),
-                                        &kept_dict_ids,
-                                    );
-                                    plain_pieces.push(s.finish(None, dt));
-                                }
-                                FilterDictState::None => {}
-                            }
-                            kept_dict_ids.clear();
-                        }
+                        flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
+                        flush_kept_dict(
+                            &mut kept_dict_ids,
+                            &dict_state,
+                            &scratch.dict_buf,
+                            &mut plain_pieces,
+                        )?;
                     }
 
-                    let dense = if parsed.encoding == Encoding::RLE {
-                        decode_rle_bool_values(
-                            parsed.values_buf,
-                            parsed.non_null_count,
-                            &mut scratch.rle_buf,
-                        )?
-                    } else {
-                        decode_plain_values(parsed.values_buf, parsed.non_null_count, dt, col_meta)?
-                    };
-                    let full_page_vec = match &parsed.valid_bm {
-                        None => dense,
-                        Some(bm) => expand_plain_with_nulls(&dense, bm, parsed.page_rows, dt)?,
-                    };
+                    let full_page_vec =
+                        decode_plain_or_rle_page(&parsed, dt, col_meta, &mut scratch.rle_buf)?;
                     let slice_len = local_end - local_start;
                     let ov_vec = full_page_vec.slice(local_start, slice_len);
 
-                    let init_sel = if let Some(rows) = page_active {
+                    let init_sel = page_active.map(|rows| {
                         let lo_m = (ov_start - morsel_start) as u32;
                         let mut mb = MutableBitmap::new_all_unset(slice_len);
                         for &m_row in rows {
                             mb.set((m_row - lo_m) as usize);
                         }
-                        Some(SelectivityVector::from_bitmap(mb.freeze()))
-                    } else {
-                        None
-                    };
+                        SelectivityVector::from_bitmap(mb.freeze())
+                    });
 
                     let passed_sel = eval_early_predicates(preds, &ov_vec, init_sel.as_ref())?;
                     if passed_sel.active_count() > 0 {
@@ -1837,18 +1640,16 @@ fn filter_column_morsel_from_chunk(
             }
             _ => return Ok(None),
         }
-
-        page_row_base = page_end;
     }
 
-    let expected_end = if indexed_rows.is_some() {
+    let expected_end = if cursor.has_indexed_rows() {
         active_in
             .and_then(|rows| rows.last())
             .map_or(morsel_end, |&row| morsel_start + row as usize + 1)
     } else {
         morsel_end
     };
-    if page_row_base < expected_end {
+    if cursor.page_row_base() < expected_end {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Parquet column ended before the requested morsel",
         )));
@@ -1874,10 +1675,6 @@ fn filter_column_morsel_from_chunk(
             FilterDictState::RawFixed { buf, .. } => {
                 let raw_slice = buf.as_slice(&scratch.dict_buf);
                 let elem_sz = fixed_elem_size(dt);
-                // If dictionary is compact (e.g. lo_discount, lo_orderdate), copy small dict bytes
-                // and defer materialization; if dictionary is large (> surviving payload),
-                // materialize ONLY the surviving values directly so we never clone
-                // a 1 MiB dictionary!
                 if raw_slice.len() <= kept_dict_ids.len().saturating_mul(elem_sz) {
                     Some(CachedFilterCol::RawFixedDict {
                         active_rows: out_active.clone(),
@@ -1907,17 +1704,10 @@ fn filter_column_morsel_from_chunk(
             }),
             FilterDictState::None => None,
         }
-    } else if plain_pieces.len() == 1 {
-        Some(CachedFilterCol::Values {
-            active_rows: out_active.clone(),
-            vec: plain_pieces.into_iter().next().unwrap(),
-        })
     } else {
-        let refs: Vec<&Vector> = plain_pieces.iter().collect();
-        let merged = Vector::concat(dt, &refs).map_err(IoError::from_vector)?;
         Some(CachedFilterCol::Values {
             active_rows: out_active.clone(),
-            vec: merged,
+            vec: concat_pieces(plain_pieces, dt)?,
         })
     };
 
