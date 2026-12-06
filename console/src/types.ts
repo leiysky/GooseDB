@@ -252,6 +252,36 @@ export interface SinkCommitSummary {
   snapshot_id?: number | null;
 }
 
+export interface WorkspacePlanMount {
+  name: string;
+  kind: string;
+  uri: string;
+  auth: string;
+  tables: string[] | null;
+  deferred_fields: string[];
+}
+
+export interface WorkspacePlanSecret {
+  name: string;
+  kind: string;
+  scope: string | null;
+  sources: string[];
+  deferred_fields: string[];
+}
+
+export interface WorkspacePlan {
+  database: string | null;
+  mounts: WorkspacePlanMount[];
+  secrets: WorkspacePlanSecret[];
+}
+
+export interface WorkspaceValidationResponse {
+  declarations: number;
+  default_stage_execution_mode?: string;
+  plan?: WorkspacePlan;
+  formatted?: string;
+}
+
 export interface SqlLocation {
   primary: { start: number; end: number };
   related?: { start: number; end: number } | null;

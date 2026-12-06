@@ -54,9 +54,12 @@ export interface SqlEditorHandle {
   insertAtCursor: (text: string) => void;
   getSelection: () => { from: number; to: number };
   focus: () => void;
+  jumpToLine: (lineNumber: number) => void;
 }
 
 interface SqlEditorProps {
+  id?: string;
+  autoFocus?: boolean;
   issue: EditorIssue | null;
   value: string;
   onChange: (next: string) => void;
@@ -186,7 +189,7 @@ function buildSqlExtensions(catalog: CatalogView | null) {
 }
 
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
-  { value, onChange, onRun, onSelectionChange, catalog, issue },
+  { id = "sql-input", autoFocus = true, value, onChange, onRun, onSelectionChange, catalog, issue },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -222,6 +225,17 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       },
       focus() {
         viewRef.current?.focus();
+      },
+      jumpToLine(lineNumber: number) {
+        const view = viewRef.current;
+        if (!view) return;
+        const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
+        const line = view.state.doc.line(clamped);
+        view.dispatch({
+          selection: { anchor: line.from },
+          effects: EditorView.scrollIntoView(line.from, { y: "center" }),
+        });
+        view.focus();
       },
     }),
     [],
@@ -283,7 +297,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
 
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
-    view.focus();
+    if (autoFocus) view.focus();
     onSelectionChangeRef.current?.({ from: 0, to: 0 });
     return () => {
       view.destroy();
@@ -337,5 +351,5 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     });
   }, [catalog]);
 
-  return <div ref={hostRef} id="sql-input" className="h-full w-full overflow-hidden" />;
+  return <div ref={hostRef} id={id} className="h-full w-full overflow-hidden" />;
 });

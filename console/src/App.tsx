@@ -475,7 +475,7 @@ export function App() {
       >
         {/* Brand Header */}
         <div
-          className="flex h-[50px] items-center justify-between px-3"
+          className="flex h-[44px] items-center justify-between px-3"
           style={{ borderBottom: "1px solid var(--border-soft)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
@@ -613,7 +613,7 @@ export function App() {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Topbar */}
         <header
-          className="flex h-[50px] shrink-0 items-center justify-between gap-3 px-4"
+          className="flex h-[44px] shrink-0 items-center justify-between gap-3 px-4"
           style={{ background: "var(--surface)", borderBottom: "var(--bw) solid var(--border)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">

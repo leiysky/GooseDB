@@ -12,6 +12,7 @@ import type {
   TableMaintenanceReport,
   WorkerEntry,
   WorkerSlotsResponse,
+  WorkspaceValidationResponse,
 } from "./types";
 
 const BEARER_KEY = "goose_console_bearer";
@@ -148,7 +149,7 @@ export const api = {
   cancelJob(jobId: number): Promise<JobRecord> {
     return requestJson(`/api/v1/jobs/${jobId}`, { method: "DELETE" });
   },
-  validateWorkspace(dsl: string, signal?: AbortSignal): Promise<{ declarations: number }> {
+  validateWorkspace(dsl: string, signal?: AbortSignal): Promise<WorkspaceValidationResponse> {
     return requestJson("/api/v1/jobs/validate-workspace", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

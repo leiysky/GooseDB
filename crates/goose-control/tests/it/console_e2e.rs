@@ -532,3 +532,34 @@ async fn console_request_origin_and_local_file_permissions() {
     }
     http_server.stop().await;
 }
+
+#[tokio::test]
+async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let url = format!("{}/api/v1/jobs/validate-workspace", http_server.url());
+
+    let dsl = "mount lake iceberg \"s3://demo-bucket/warehouse\"\nmount tpch sample \"tpch\"\n";
+    let ok = http_post_json(&url, &json!(dsl)).await.unwrap();
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+    let body: Value = serde_json::from_slice(&ok.body).unwrap();
+    assert_eq!(body["declarations"], 2);
+    assert_eq!(body["plan"]["mounts"][0]["name"], "lake");
+    assert_eq!(body["plan"]["mounts"][0]["kind"], "iceberg");
+    assert_eq!(
+        body["plan"]["mounts"][0]["uri"],
+        "s3://demo-bucket/warehouse"
+    );
+    assert_eq!(body["plan"]["mounts"][1]["name"], "tpch");
+    assert!(body["formatted"]
+        .as_str()
+        .unwrap_or("")
+        .contains("mount lake"));
+
+    let bad = http_post_json(&url, &json!("mount = broken"))
+        .await
+        .unwrap();
+    assert_eq!(bad.status, 400);
+
+    http_server.stop().await;
+}

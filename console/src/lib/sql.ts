@@ -11,6 +11,7 @@ export interface TargetStatement {
   sql: string;
   mode: "selection" | "statement" | "all";
   statementCount: number;
+  statementIndex: number;
 }
 
 export type ParamKind = "string" | "number" | "boolean" | "json";
@@ -28,6 +29,8 @@ export interface ColumnQuickStats {
   min?: string;
   max?: string;
   avg?: number;
+  histogram?: { from: number; to: number; count: number }[];
+  topValues?: { label: string; count: number; pct: number }[];
 }
 
 /**
@@ -194,6 +197,7 @@ export function extractTargetStatement(
       sql: doc.trim(),
       mode: "all",
       statementCount: spans.length,
+      statementIndex: 1,
     };
   }
 
@@ -207,6 +211,7 @@ export function extractTargetStatement(
         sql: selected,
         mode: "selection",
         statementCount: spans.length,
+        statementIndex: 1,
       };
     }
   }
@@ -217,17 +222,20 @@ export function extractTargetStatement(
       sql: spans[0]?.sql ?? doc.trim(),
       mode: "all",
       statementCount: spans.length,
+      statementIndex: 1,
     };
   }
 
   // Find statement enclosing cursor, or nearest preceding non-empty statement.
-  for (const sp of spans) {
+  for (let idx = 0; idx < spans.length; idx += 1) {
+    const sp = spans[idx];
     if (lo >= sp.from && lo <= sp.to) {
       return {
         from: doc.indexOf(sp.sql, sp.from),
         sql: sp.sql,
         mode: "statement",
         statementCount: spans.length,
+        statementIndex: idx + 1,
       };
     }
   }
@@ -238,6 +246,7 @@ export function extractTargetStatement(
         sql: spans[idx].sql,
         mode: "statement",
         statementCount: spans.length,
+        statementIndex: idx + 1,
       };
     }
   }
@@ -246,6 +255,7 @@ export function extractTargetStatement(
     sql: spans[0].sql,
     mode: "statement",
     statementCount: spans.length,
+    statementIndex: 1,
   };
 }
 
@@ -361,6 +371,8 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
     let nonNull = 0;
     let nullCount = 0;
     const distinctSet = new Set<string>();
+    const freq = new Map<string, number>();
+    const nums: number[] = [];
     let allNumeric = true;
     let numMin = Infinity;
     let numMax = -Infinity;
@@ -377,8 +389,12 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
       nonNull += 1;
       const key = typeof v === "object" ? JSON.stringify(v) : String(v);
       if (distinctSet.size < 10_000) distinctSet.add(key);
+      if (freq.size < 2000 || freq.has(key)) {
+        freq.set(key, (freq.get(key) ?? 0) + 1);
+      }
 
       if (typeof v === "number" && Number.isFinite(v)) {
+        nums.push(v);
         if (v < numMin) numMin = v;
         if (v > numMax) numMax = v;
         numSum += v;
@@ -391,6 +407,18 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
 
     const nullPct = total > 0 ? (nullCount / total) * 100 : 0;
     if (nonNull > 0 && allNumeric) {
+      const binCount = numMax === numMin ? 1 : Math.min(12, Math.max(2, distinctSet.size));
+      const width = binCount === 1 ? 1 : (numMax - numMin) / binCount;
+      const counts = new Array<number>(binCount).fill(0);
+      for (const n of nums) {
+        const idx = binCount === 1 ? 0 : Math.min(binCount - 1, Math.floor((n - numMin) / width));
+        counts[idx] += 1;
+      }
+      const histogram = counts.map((count, i) => ({
+        from: numMin + i * width,
+        to: i === binCount - 1 ? numMax : numMin + (i + 1) * width,
+        count,
+      }));
       return {
         nonNull,
         nullCount,
@@ -399,8 +427,19 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
         min: Number.isInteger(numMin) ? numMin.toLocaleString() : numMin.toFixed(2),
         max: Number.isInteger(numMax) ? numMax.toLocaleString() : numMax.toFixed(2),
         avg: numSum / nonNull,
+        histogram,
       };
     }
+
+    const topValues = Array.from(freq.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 6)
+      .map(([label, count]) => ({
+        label,
+        count,
+        pct: nonNull > 0 ? (count / nonNull) * 100 : 0,
+      }));
+
     return {
       nonNull,
       nullCount,
@@ -408,6 +447,7 @@ export function computeColumnStats(rows: unknown[][], schema: FieldDto[]): Colum
       distinct: distinctSet.size,
       min: strMin?.slice(0, 24),
       max: strMax?.slice(0, 24),
+      topValues,
     };
   });
 }

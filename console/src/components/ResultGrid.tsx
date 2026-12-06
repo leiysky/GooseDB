@@ -1,8 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BarChart2 } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { fmtMs, fmtNum, formatCell } from "../lib/format";
-import { computeColumnStats, rowsToMarkdown, rowsToTsv } from "../lib/sql";
+import { rowsToMarkdown, rowsToTsv } from "../lib/sql";
 import type { JobRecord } from "../types";
+import { ColumnStatsPanel } from "./ColumnStatsPanel";
 
 const ROW_HEIGHT = 28;
 const PAGE = 256;
@@ -50,12 +52,16 @@ export function ResultGrid({
   runTitle,
   ranAtMs,
   stale = false,
+  headerLeft,
+  headerRight,
   toast,
 }: {
   job: JobRecord;
   runTitle?: string;
   ranAtMs?: number | null;
   stale?: boolean;
+  headerLeft?: ReactNode;
+  headerRight?: ReactNode;
   toast: (message: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -67,6 +73,7 @@ export function ResultGrid({
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [inspect, setInspect] = useState<number | null>(null);
+  const [showColumns, setShowColumns] = useState(false);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<{ index: number; descending: boolean } | null>(null);
   const [cell, setCell] = useState<{ index: number; name: string; text: string } | null>(null);
@@ -144,11 +151,6 @@ export function ResultGrid({
     return rows;
   }, [page, inspect, filter, sort]);
 
-  const stats = useMemo(
-    () => (inspect === null ? null : computeColumnStats(sample.map((r) => r.row), job.schema)),
-    [inspect, sample, job.schema],
-  );
-
   const shown = useMemo(() => {
     if (inspect !== null) return sample;
     if (!page) return [];
@@ -183,43 +185,59 @@ export function ResultGrid({
   return (
     <div className={`result-workspace${stale ? " result-stale" : ""}`}>
       <div className="result-summary">
-        <span className="result-summary-main" role="status">
-          {runPrefix && <span className="result-run-origin">{runPrefix} · </span>}
-          {error
-            ? "Could not load rows"
-            : !total
-              ? "0 rows"
-              : !ready && shown.length === 0
-                ? "Loading rows…"
-                : inspect !== null && page
-                  ? `Inspecting rows ${fmtNum(offset + 1)}–${fmtNum(offset + page.rows.length)} of ${fmtNum(total)}`
-                  : `Rows ${fmtNum(displayFirst)}–${fmtNum(displayLast)} of ${fmtNum(total)}`}
-          {" · "}
-          {fmtMs(job.wall_ms)}
-          {stale && <span className="pill warn ml-2">Outdated · SQL edited</span>}
-        </span>
-        {total > 0 && (
-          <button
-            className="soft-btn result-inspect-btn"
-            onClick={() => {
-              const nextInspect = inspect === null ? offset : null;
-              setInspect(nextInspect);
-              setFilter("");
-              setSort(null);
-              setCell(null);
-              if (host.current) {
-                host.current.scrollTop =
-                  nextInspect !== null
-                    ? 0
-                    : virtualMaxScroll > 0
-                      ? ((offset * ROW_HEIGHT) / virtualMaxScroll) * realMaxScroll
-                      : 0;
-              }
-            }}
-          >
-            {inspect === null ? "Inspect rows" : "Back to all rows"}
-          </button>
-        )}
+        <div className="result-summary-left">
+          {headerLeft}
+          <span className="result-summary-main" role="status">
+            {runPrefix && <span className="result-run-origin">{runPrefix} · </span>}
+            {error
+              ? "Could not load rows"
+              : !total
+                ? "0 rows"
+                : !ready && shown.length === 0
+                  ? "Loading rows…"
+                  : inspect !== null && page
+                    ? `Inspecting rows ${fmtNum(offset + 1)}–${fmtNum(offset + page.rows.length)} of ${fmtNum(total)}`
+                    : `Rows ${fmtNum(displayFirst)}–${fmtNum(displayLast)} of ${fmtNum(total)}`}
+            {" · "}
+            {fmtMs(job.wall_ms)}
+            {stale && <span className="pill warn ml-2">Outdated · SQL edited</span>}
+          </span>
+        </div>
+        <div className="result-summary-right">
+          {total > 0 && job.schema.length > 0 && (
+            <button
+              className={`soft-btn result-inspect-btn${showColumns ? " result-btn-active" : ""}`}
+              aria-pressed={showColumns}
+              onClick={() => setShowColumns((v) => !v)}
+            >
+              <BarChart2 size={12} />
+              Columns
+            </button>
+          )}
+          {total > 0 && (
+            <button
+              className={`soft-btn result-inspect-btn${inspect !== null ? " result-btn-active" : ""}`}
+              onClick={() => {
+                const nextInspect = inspect === null ? offset : null;
+                setInspect(nextInspect);
+                setFilter("");
+                setSort(null);
+                setCell(null);
+                if (host.current) {
+                  host.current.scrollTop =
+                    nextInspect !== null
+                      ? 0
+                      : virtualMaxScroll > 0
+                        ? ((offset * ROW_HEIGHT) / virtualMaxScroll) * realMaxScroll
+                        : 0;
+                }
+              }}
+            >
+              {inspect === null ? "Inspect rows" : "Back to all rows"}
+            </button>
+          )}
+          {headerRight}
+        </div>
       </div>
       {inspect !== null && (
         <div className="result-tools">
@@ -247,96 +265,96 @@ export function ResultGrid({
           </button>
         </div>
       )}
-      <div
-        className="result-scroll"
-        ref={host}
-        tabIndex={0}
-        aria-label="Result rows"
-        onScroll={(e) => setTop(e.currentTarget.scrollTop)}
-      >
-        <table className="result-grid">
-          <thead ref={theadRef}>
-            <tr>
-              <th className="row-num-col">#</th>
-              {job.schema.map((col, i) => {
-                const meta = colMeta[i];
-                return (
-                  <th key={i} className={meta.numeric ? "numeric" : ""} title={`${col.name} (${col.data_type})`}>
-                    <span className="col-head">
-                      <span className="col-type-icon" aria-hidden="true">
-                        {meta.glyph}
-                      </span>
-                      {inspect === null ? (
-                        <span className="col-name">{col.name}</span>
-                      ) : (
-                        <button
-                          className="col-name underline decoration-dotted underline-offset-2"
-                          title="Sort inspected rows"
-                          onClick={() =>
-                            setSort((previous) =>
-                              previous?.index === i && previous.descending
-                                ? null
-                                : { index: i, descending: previous?.index === i },
-                            )
-                          }
-                        >
-                          {col.name}
-                          {sort?.index === i ? (sort.descending ? " ↓" : " ↑") : ""}
-                        </button>
-                      )}
-                      <small>{meta.label}</small>
-                    </span>
-                    {stats && (
-                      <div className="col-stats">
-                        {stats[i].distinct} unique · {stats[i].nullPct.toFixed(0)}% null
-                        {stats[i].min !== undefined && (
-                          <div>
-                            {stats[i].min} … {stats[i].max}
-                            {stats[i].avg !== undefined && ` · avg ${stats[i].avg!.toFixed(1)}`}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {before > 0 && (
-              <tr aria-hidden="true">
-                <td className="spacer" colSpan={job.schema.length + 1} style={{ height: before }} />
-              </tr>
-            )}
-            {shown.map(({ row, index }) => (
-              <tr key={index} data-row={index + 1}>
-                <th scope="row" className="row-num-col">
-                  {fmtNum(index + 1)}
-                </th>
-                {row.map((value, i) => {
-                  const f = formatCell(value);
+      <div className="result-body">
+        <div
+          className="result-scroll"
+          ref={host}
+          tabIndex={0}
+          aria-label="Result rows"
+          onScroll={(e) => setTop(e.currentTarget.scrollTop)}
+        >
+          <table className="result-grid">
+            <thead ref={theadRef}>
+              <tr>
+                <th className="row-num-col">#</th>
+                {job.schema.map((col, i) => {
+                  const meta = colMeta[i];
                   return (
-                    <td
-                      key={i}
-                      className={f.kind === "num" ? "numeric" : ""}
-                      onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
-                      onDoubleClick={() =>
-                        navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
-                      }
-                    >
-                      {f.text}
-                    </td>
+                    <th key={i} className={meta.numeric ? "numeric" : ""} title={`${col.name} (${col.data_type})`}>
+                      <span className="col-head">
+                        <span className="col-type-icon" aria-hidden="true">
+                          {meta.glyph}
+                        </span>
+                        {inspect === null ? (
+                          <span className="col-name">{col.name}</span>
+                        ) : (
+                          <button
+                            className="col-name underline decoration-dotted underline-offset-2"
+                            title="Sort inspected rows"
+                            onClick={() =>
+                              setSort((previous) =>
+                                previous?.index === i && previous.descending
+                                  ? null
+                                  : { index: i, descending: previous?.index === i },
+                              )
+                            }
+                          >
+                            {col.name}
+                            {sort?.index === i ? (sort.descending ? " ↓" : " ↑") : ""}
+                          </button>
+                        )}
+                        <small>{meta.label}</small>
+                      </span>
+                    </th>
                   );
                 })}
               </tr>
-            ))}
-            {after > 0 && (
-              <tr aria-hidden="true">
-                <td className="spacer" colSpan={job.schema.length + 1} style={{ height: after }} />
-              </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {before > 0 && (
+                <tr aria-hidden="true">
+                  <td className="spacer" colSpan={job.schema.length + 1} style={{ height: before }} />
+                </tr>
+              )}
+              {shown.map(({ row, index }) => (
+                <tr key={index} data-row={index + 1}>
+                  <th scope="row" className="row-num-col">
+                    {fmtNum(index + 1)}
+                  </th>
+                  {row.map((value, i) => {
+                    const f = formatCell(value);
+                    return (
+                      <td
+                        key={i}
+                        className={f.kind === "num" ? "numeric" : ""}
+                        onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
+                        onDoubleClick={() =>
+                          navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
+                        }
+                      >
+                        {f.text}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+              {after > 0 && (
+                <tr aria-hidden="true">
+                  <td className="spacer" colSpan={job.schema.length + 1} style={{ height: after }} />
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        {showColumns && page && (
+          <ColumnStatsPanel
+            schema={job.schema}
+            rows={sample.map((r) => r.row)}
+            offset={page.offset}
+            totalRows={total}
+            onClose={() => setShowColumns(false)}
+          />
+        )}
       </div>
       {cell && (
         <aside className="cell-value">

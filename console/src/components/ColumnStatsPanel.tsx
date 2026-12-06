@@ -1,0 +1,156 @@
+import { X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { fmtNum } from "../lib/format";
+import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
+import type { FieldDto } from "../types";
+
+function typeGlyph(rawType: string): string {
+  const label = rawType.toLowerCase();
+  if (/^(u?int|bigint|smallint|tinyint|hugeint|float|double|real|decimal|numeric)/.test(label)) return "123";
+  if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
+  if (/^bool/.test(label)) return "T/F";
+  if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
+  if (/^(struct|list|map|json|array|union)/.test(label)) return "{}";
+  return "·";
+}
+
+function fmtEdge(n: number): string {
+  return Number.isInteger(n) ? fmtNum(n) : n.toFixed(1);
+}
+
+function DistributionChart({ stat }: { stat: ColumnQuickStats }) {
+  if (stat.histogram && stat.histogram.length > 0) {
+    const maxCount = Math.max(1, ...stat.histogram.map((b) => b.count));
+    const width = 100;
+    const height = 28;
+    const gap = 1.5;
+    const barW = (width - gap * (stat.histogram.length - 1)) / stat.histogram.length;
+    return (
+      <svg
+        className="col-sparkline"
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="Numeric distribution"
+      >
+        {stat.histogram.map((b, idx) => {
+          const h = Math.max(2, (b.count / maxCount) * (height - 2));
+          const x = idx * (barW + gap);
+          const y = height - h;
+          return (
+            <rect
+              key={idx}
+              x={x}
+              y={y}
+              width={Math.max(1, barW)}
+              height={h}
+              rx={1}
+              fill="var(--accent)"
+              opacity={0.78}
+            >
+              <title>{`${fmtEdge(b.from)} – ${fmtEdge(b.to)}: ${fmtNum(b.count)} rows`}</title>
+            </rect>
+          );
+        })}
+      </svg>
+    );
+  }
+  if (stat.topValues && stat.topValues.length > 0) {
+    const maxPct = Math.max(1, ...stat.topValues.map((v) => v.pct));
+    return (
+      <div className="col-top-bars">
+        {stat.topValues.slice(0, 4).map((v) => (
+          <div key={v.label} className="col-top-row" title={`${v.label}: ${fmtNum(v.count)} (${v.pct.toFixed(1)}%)`}>
+            <span className="col-top-label">{v.label || "(empty)"}</span>
+            <span className="col-top-track">
+              <span className="col-top-fill" style={{ width: `${Math.max(4, (v.pct / maxPct) * 100)}%` }} />
+            </span>
+            <span className="col-top-pct">{v.pct.toFixed(0)}%</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return <div className="col-empty-dist">All NULL</div>;
+}
+
+export function ColumnStatsPanel({
+  schema,
+  rows,
+  offset,
+  totalRows,
+  onClose,
+}: {
+  schema: FieldDto[];
+  rows: unknown[][];
+  offset: number;
+  totalRows: number;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const stats = useMemo(() => computeColumnStats(rows, schema), [rows, schema]);
+  const needle = query.trim().toLowerCase();
+  const items = useMemo(
+    () =>
+      schema
+        .map((col, idx) => ({ col, stat: stats[idx] }))
+        .filter(({ col }) => !needle || col.name.toLowerCase().includes(needle) || col.data_type.toLowerCase().includes(needle)),
+    [schema, stats, needle],
+  );
+
+  const exact = rows.length >= totalRows;
+  const scopeLabel = exact
+    ? `${fmtNum(schema.length)} columns · all ${fmtNum(totalRows)} rows`
+    : `${fmtNum(schema.length)} columns · rows ${fmtNum(offset + 1)}–${fmtNum(offset + rows.length)} of ${fmtNum(totalRows)}`;
+
+  return (
+    <aside className="col-panel" aria-label="Column details">
+      <div className="col-panel-head">
+        <div>
+          <div className="col-panel-title">Columns</div>
+          <div className="col-panel-scope">{scopeLabel}</div>
+        </div>
+        <button className="icon-btn !h-6 !w-6" title="Close column details" onClick={onClose}>
+          <X size={13} />
+        </button>
+      </div>
+      {schema.length > 4 && (
+        <div className="col-panel-filter">
+          <input
+            className="nb-input !h-7 !text-[12px]"
+            placeholder="Filter columns..."
+            aria-label="Filter columns"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      )}
+      <div className="col-panel-list">
+        {items.map(({ col, stat }) => (
+          <div key={col.name} className="col-stat-card">
+            <div className="col-stat-head">
+              <span className="col-type-icon" aria-hidden="true">
+                {typeGlyph(col.data_type)}
+              </span>
+              <span className="col-stat-name" title={col.name}>
+                {col.name}
+              </span>
+              <span className="col-stat-type">{col.data_type.toLowerCase()}</span>
+            </div>
+            <DistributionChart stat={stat} />
+            <div className="col-stat-meta">
+              <span>{fmtNum(stat.distinct)} unique</span>
+              <span>{stat.nullPct.toFixed(0)}% null</span>
+              {stat.min !== undefined && (
+                <span className="col-stat-range" title={`${stat.min} … ${stat.max}`}>
+                  {stat.min} … {stat.max}
+                  {stat.avg !== undefined ? ` · avg ${stat.avg.toFixed(1)}` : ""}
+                </span>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </aside>
+  );
+}

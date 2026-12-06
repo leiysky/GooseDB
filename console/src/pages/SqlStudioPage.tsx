@@ -2,9 +2,11 @@ import {
   Bookmark,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Download,
   Files,
   FolderOpen,
+  HardDrive,
   PanelLeft,
   Play,
   Plus,
@@ -17,6 +19,12 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
+import {
+  defaultCellState,
+  NotebookCellsView,
+  type NotebookCell,
+  type NotebookCellState,
+} from "../components/NotebookCells";
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
 import { ResultGrid } from "../components/ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
@@ -35,6 +43,7 @@ import {
   extractTargetStatement,
   parseByteSizeInput,
   parseParamValue,
+  splitSqlStatements,
   type ParamEntry,
   type ParamKind,
 } from "../lib/sql";
@@ -46,6 +55,7 @@ import type {
   SandboxPosture,
   SqlLocation,
   StageExecutionMode,
+  WorkspacePlan,
 } from "../types";
 
 export interface SqlWorksheetTab {
@@ -67,11 +77,27 @@ interface TabLimits {
   maxScanBytes: string;
 }
 
+interface FailedStatementInfo {
+  index: number;
+  total: number;
+  line: number | null;
+  message: string;
+}
+
+interface SucceededStatementResult {
+  job: JobRecord;
+  statementIndex: number;
+  statementTotal: number;
+  ranAtMs: number;
+}
+
 interface TabExecutionState {
   dockTab: "results" | "profile" | "rbo" | "plans";
   activeJob: JobRecord | null;
   runError: string | null;
   issue: EditorIssue | null;
+  failedStatement: FailedStatementInfo | null;
+  lastSucceeded: SucceededStatementResult | null;
   executedSql: string | null;
   ranAtMs: number | null;
   stageMode: StageExecutionMode;
@@ -87,6 +113,8 @@ function defaultTabState(): TabExecutionState {
     activeJob: null,
     runError: null,
     issue: null,
+    failedStatement: null,
+    lastSucceeded: null,
     executedSql: null,
     ranAtMs: null,
     stageMode: "auto",
@@ -95,7 +123,44 @@ function defaultTabState(): TabExecutionState {
   };
 }
 
+function lineNumberAtOffset(doc: string, offset: number | null): number | null {
+  if (offset === null || offset < 0) return null;
+  let line = 1;
+  for (let i = 0; i < offset && i < doc.length; i += 1) {
+    if (doc[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+function storageBadgeForUri(uri: string | null | undefined): { scheme: string; remote: boolean } | null {
+  if (!uri) return null;
+  const lower = uri.toLowerCase();
+  if (lower.startsWith("s3://") || lower.startsWith("s3a://")) return { scheme: "S3", remote: true };
+  if (lower.startsWith("gs://") || lower.startsWith("gcs://")) return { scheme: "GCS", remote: true };
+  if (lower.startsWith("az://") || lower.startsWith("abfs://") || lower.startsWith("abfss://")) {
+    return { scheme: "Azure", remote: true };
+  }
+  if (lower.startsWith("http:") || lower.startsWith("https:")) return { scheme: "HTTP", remote: true };
+  if (lower.startsWith("file://") || uri.startsWith("/") || uri.includes("/")) {
+    return { scheme: "Local", remote: false };
+  }
+  return null;
+}
+
 const SAVED_QUERIES_KEY = "goose_console_saved_queries";
+const TAB_CELLS_KEY = "goose_console_tab_cells";
+
+function readTabExtraCells(): Record<string, NotebookCell[]> {
+  try {
+    const raw = window.localStorage.getItem(TAB_CELLS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, NotebookCell[]>;
+    if (parsed && typeof parsed === "object") return parsed;
+  } catch {
+    // Ignore.
+  }
+  return {};
+}
 
 function readSavedQueries(): SavedQueryItem[] {
   try {
@@ -112,10 +177,10 @@ function readSavedQueries(): SavedQueryItem[] {
 }
 
 const WORKSPACE_TEMPLATES: { label: string; dsl: string }[] = [
-  { label: "+ Iceberg", dsl: 'mount lake = iceberg("s3://bucket/warehouse")' },
-  { label: "+ Parquet", dsl: 'mount events = parquet("/data/events/*.parquet")' },
-  { label: "+ Goose DB", dsl: 'mount app = goose("/data/app.goose")' },
-  { label: "+ Stage Mode", dsl: 'set stage_execution_mode = "interactive"' },
+  { label: "+ Iceberg", dsl: 'mount lake iceberg "s3://bucket/warehouse"' },
+  { label: "+ Directory", dsl: 'mount events directory "s3://bucket/events"' },
+  { label: "+ Sample", dsl: 'mount tpch sample "tpch"' },
+  { label: "+ S3 Secret", dsl: 'secret cred s3 { region = "us-east-1" }' },
 ];
 
 interface SqlStudioPageProps {
@@ -147,7 +212,18 @@ interface SqlStudioPageProps {
 
 interface CatalogGroup {
   ns: string;
-  items: { name: string; fq: string; kind: string; rows?: number | null; fields: FieldDto[] }[];
+  items: {
+    name: string;
+    fq: string;
+    kind: string;
+    rows?: number | null;
+    bytes?: number | null;
+    location?: string | null;
+    paths: string[];
+    snapshotId?: number | null;
+    formatVersion?: number | null;
+    fields: FieldDto[];
+  }[];
 }
 
 export function SqlStudioPage({
@@ -203,10 +279,19 @@ export function SqlStudioPage({
     text: "Ephemeral tab workspace",
     tone: "",
   });
+  const [wsPlan, setWsPlan] = useState<WorkspacePlan | null>(null);
+  const [wsFormatted, setWsFormatted] = useState<string | null>(null);
+  const [wsPlanOpen, setWsPlanOpen] = useState(false);
 
-  const [editorPct, setEditorPct] = useState(42);
+  const [manualEditorPx, setManualEditorPx] = useState<number | null>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [tabExtraCells, setTabExtraCells] = useState<Record<string, NotebookCell[]>>(readTabExtraCells);
+  const [cellStates, setCellStates] = useState<Record<string, NotebookCellState>>({});
+  const [focusCellId, setFocusCellId] = useState<string | null>(null);
+  const cellAbortsRef = useRef<Record<string, AbortController>>({});
+  const cellSeqRef = useRef(1);
 
   // Per-tab execution states keyed by tab ID
   const [tabStates, setTabStates] = useState<Record<string, TabExecutionState>>({});
@@ -268,7 +353,7 @@ export function SqlStudioPage({
     };
   }, []);
 
-  // Persist saved queries to localStorage
+  // Persist saved queries & notebook extra cells to localStorage
   useEffect(() => {
     try {
       window.localStorage.setItem(SAVED_QUERIES_KEY, JSON.stringify(savedQueries));
@@ -276,6 +361,14 @@ export function SqlStudioPage({
       // Ignore.
     }
   }, [savedQueries]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TAB_CELLS_KEY, JSON.stringify(tabExtraCells));
+    } catch {
+      // Ignore.
+    }
+  }, [tabExtraCells]);
 
   // 100ms elapsed ticker while running
   useEffect(() => {
@@ -331,8 +424,8 @@ export function SqlStudioPage({
     const onMove = (e: MouseEvent) => {
       const box = splitContainerRef.current?.getBoundingClientRect();
       if (!box || box.height <= 0) return;
-      const pct = Math.min(72, Math.max(20, ((e.clientY - box.top) / box.height) * 100));
-      setEditorPct(pct);
+      const nextPx = Math.min(Math.round(box.height * 0.72), Math.max(110, Math.round(e.clientY - box.top)));
+      setManualEditorPx(nextPx);
     };
     const onUp = () => setDraggingSplit(false);
     window.addEventListener("mousemove", onMove);
@@ -369,25 +462,73 @@ export function SqlStudioPage({
 
   const catalogGroups = useMemo<CatalogGroup[]>(() => {
     const map = new Map<string, CatalogGroup["items"]>();
-    const add = (fq: string, kind: string, rows?: number | null, fields: FieldDto[] = []) => {
+    const add = (
+      fq: string,
+      kind: string,
+      opts: {
+        rows?: number | null;
+        bytes?: number | null;
+        location?: string | null;
+        paths?: string[];
+        snapshotId?: number | null;
+        formatVersion?: number | null;
+        fields?: FieldDto[];
+      } = {},
+    ) => {
       const parts = fq.split(".");
       const ns = parts.length > 1 ? parts.slice(0, -1).join(".") : "default";
       const name = parts[parts.length - 1] ?? fq;
       const list = map.get(ns) ?? [];
       if (!list.some((x) => x.fq === fq)) {
-        list.push({ name, fq, kind, rows, fields });
+        list.push({
+          name,
+          fq,
+          kind,
+          rows: opts.rows,
+          bytes: opts.bytes,
+          location: opts.location,
+          paths: opts.paths ?? [],
+          snapshotId: opts.snapshotId,
+          formatVersion: opts.formatVersion,
+          fields: opts.fields ?? [],
+        });
         map.set(ns, list);
       }
     };
     if (catalog) {
       for (const t of catalog.tables) {
         const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
-        add(fq, t.kind, t.estimated_rows, t.schema_fields ?? []);
+        add(fq, t.kind, {
+          rows: t.estimated_rows,
+          bytes: t.estimated_bytes,
+          location: t.location,
+          paths: t.paths ?? [],
+          snapshotId: t.snapshot_id,
+          formatVersion: t.format_version,
+          fields: t.schema_fields ?? [],
+        });
       }
       for (const [catName, members] of Object.entries(catalog.catalogs || {})) {
         for (const m of members) {
           const fq = m.includes(".") ? m : `${catName}.${m}`;
-          add(fq, catName === "sample" ? "sample" : "mount", null, []);
+          add(fq, catName === "sample" ? "sample" : "mount");
+        }
+      }
+    }
+    if (wsPlan?.mounts.length) {
+      for (const mount of wsPlan.mounts) {
+        const list = map.get("workspace") ?? [];
+        const fq = `workspace.${mount.name}`;
+        if (!list.some((x) => x.fq === fq)) {
+          list.push({
+            name: mount.name,
+            fq,
+            kind: mount.kind,
+            location: mount.uri,
+            paths: mount.tables?.map((t) => `${mount.name}.${t}`) ?? [],
+            fields: [],
+          });
+          map.set("workspace", list);
         }
       }
     }
@@ -399,11 +540,13 @@ export function SqlStudioPage({
           (it) =>
             !q ||
             it.fq.toLowerCase().includes(q) ||
+            (it.location?.toLowerCase().includes(q) ?? false) ||
+            it.paths.some((p) => p.toLowerCase().includes(q)) ||
             it.fields.some((f) => f.name.toLowerCase().includes(q)),
         ),
       }))
       .filter((g) => g.items.length > 0);
-  }, [catalog, explorerFilter]);
+  }, [catalog, wsPlan, explorerFilter]);
 
   const historyItems = useMemo(() => {
     const q = explorerFilter.trim().toLowerCase();
@@ -452,41 +595,50 @@ export function SqlStudioPage({
     async (mode: "run" | "explain" | "async", sqlOverride?: string, forceAll = false) => {
       const targetTabId = activeTabId;
       const sel = editorRef.current?.getSelection() ?? selection;
-      const extracted = sqlOverride
-        ? { from: -1, sql: sqlOverride.trim(), mode: "all" as const }
-        : extractTargetStatement(sql, sel.from, sel.to, forceAll);
-      let querySql = extracted.sql.trim();
-      if (!querySql) {
+      const docSnapshot = sql;
+      const spans = splitSqlStatements(docSnapshot);
+      const runSequence =
+        !sqlOverride && mode === "run" && forceAll && spans.length > 1
+          ? spans.map((sp, idx) => ({
+              sql: sp.sql,
+              from: docSnapshot.indexOf(sp.sql, sp.from),
+              index: idx + 1,
+              total: spans.length,
+            }))
+          : (() => {
+              const extracted = sqlOverride
+                ? {
+                    from: sqlOverride.trim() === docSnapshot.trim() ? docSnapshot.indexOf(sqlOverride.trim()) : -1,
+                    sql: sqlOverride.trim(),
+                    mode: "all" as const,
+                    statementCount: 1,
+                    statementIndex: 1,
+                  }
+                : extractTargetStatement(docSnapshot, sel.from, sel.to, forceAll);
+              const trimmed = extracted.sql.trim();
+              return trimmed
+                ? [
+                    {
+                      sql: trimmed,
+                      from: extracted.from,
+                      index: extracted.statementIndex,
+                      total: Math.max(1, extracted.statementCount),
+                    },
+                  ]
+                : [];
+            })();
+
+      if (runSequence.length === 0) {
         onToast("Enter a SQL statement first.", "warn");
         return;
       }
-      if (mode === "explain" && !/^explain\b/i.test(querySql)) {
-        querySql = `EXPLAIN VERBOSE ${querySql}`;
-      }
-
-      const docSnapshot = sql;
-      const issueFor = (message: string, location?: SqlLocation | null) => {
-        const from = sqlOverride
-          ? querySql === docSnapshot.trim()
-            ? docSnapshot.indexOf(querySql)
-            : -1
-          : extracted.from;
-        return makeEditorIssue(
-          docSnapshot,
-          querySql,
-          from,
-          mode === "explain" && !/^explain\b/i.test(extracted.sql) ? 16 : 0,
-          message,
-          location,
-        );
-      };
 
       // Build typed $params map if parameters are present
-      const paramNames = extractNamedParams(querySql);
+      const allParamNames = Array.from(new Set(runSequence.flatMap((s) => extractNamedParams(s.sql))));
       let paramsPayload: Record<string, unknown> | undefined;
-      if (paramNames.length > 0) {
+      if (allParamNames.length > 0) {
         const parsedMap: Record<string, unknown> = {};
-        for (const name of paramNames) {
+        for (const name of allParamNames) {
           const entry = currentTabState.params[name] ?? { raw: "", kind: "string" as ParamKind };
           const res = parseParamValue(entry);
           if (!res.ok) {
@@ -541,72 +693,111 @@ export function SqlStudioPage({
         dockTab: "results",
         runError: null,
         issue: null,
+        failedStatement: null,
+        lastSucceeded: runSequence.length > 1 ? null : p.lastSucceeded,
       }));
 
+      const wsTrim = workspace.trim();
+      let lastOk: SucceededStatementResult | null = null;
+
       try {
-        const wsTrim = workspace.trim();
-        let job = await api.submitJob(
-          {
-            sql: querySql,
-            workspace: wsTrim ? wsTrim : undefined,
-            wait_ms: 0,
-            params: paramsPayload,
-            stage_execution_mode:
-              currentTabState.stageMode !== "auto" ? currentTabState.stageMode : undefined,
-            timeout_ms: parsedTimeout,
-            memory_limit: parsedMem,
-            max_scan_bytes: parsedScan,
-          },
-          ctrl.signal,
-        );
-        if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
-        updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
+        for (const step of runSequence) {
+          let querySql = step.sql;
+          const explainPrefix = mode === "explain" && !/^explain\b/i.test(querySql) ? 16 : 0;
+          if (explainPrefix > 0) {
+            querySql = `EXPLAIN VERBOSE ${querySql}`;
+          }
+          const issueFor = (message: string, location?: SqlLocation | null) =>
+            makeEditorIssue(docSnapshot, querySql, step.from, explainPrefix, message, location);
 
-        if (mode === "async") {
-          setRunningTabId(null);
-          setRunStartMs(null);
-          onJobFinished();
-          onToast(`Submitted async job #${job.job_id}`);
-          onNavigateJobs(job.job_id);
-          return;
-        }
+          try {
+            let job = await api.submitJob(
+              {
+                sql: querySql,
+                workspace: wsTrim ? wsTrim : undefined,
+                wait_ms: 0,
+                params: paramsPayload,
+                stage_execution_mode:
+                  currentTabState.stageMode !== "auto" ? currentTabState.stageMode : undefined,
+                timeout_ms: parsedTimeout,
+                memory_limit: parsedMem,
+                max_scan_bytes: parsedScan,
+              },
+              ctrl.signal,
+            );
+            if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
+            updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
 
-        while (!isTerminalJobState(job.state)) {
-          job = await api.pollJob(job.job_id, 1000, ctrl.signal);
-          if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
-          updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
-        }
+            if (mode === "async") {
+              setRunningTabId(null);
+              setRunStartMs(null);
+              onJobFinished();
+              onToast(`Submitted async job #${job.job_id}`);
+              onNavigateJobs(job.job_id);
+              return;
+            }
 
-        if (job.state.toUpperCase() === "FAILED") {
-          const errMsg = job.error || "Query failed.";
-          updateTabState(targetTabId, (p) => ({
-            ...p,
-            runError: errMsg,
-            issue: issueFor(errMsg, job.sql_location),
-            executedSql: docSnapshot,
-            ranAtMs: Date.now(),
-          }));
-        } else if (job.state.toUpperCase() === "CANCELLED") {
-          onToast(`Job #${job.job_id} cancelled`, "warn");
-        } else {
-          updateTabState(targetTabId, (p) => ({
-            ...p,
-            executedSql: docSnapshot,
-            ranAtMs: Date.now(),
-            dockTab: mode === "explain" && !job.explain_text ? "plans" : "results",
-          }));
+            while (!isTerminalJobState(job.state)) {
+              job = await api.pollJob(job.job_id, 1000, ctrl.signal);
+              if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
+              updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
+            }
+
+            if (job.state.toUpperCase() === "FAILED") {
+              const errMsg = job.error || "Query failed.";
+              const issue = issueFor(errMsg, job.sql_location);
+              const line = lineNumberAtOffset(docSnapshot, issue.from ?? (step.from >= 0 ? step.from : null));
+              updateTabState(targetTabId, (p) => ({
+                ...p,
+                runError: errMsg,
+                issue,
+                failedStatement: { index: step.index, total: step.total, line, message: issue.summary },
+                lastSucceeded: lastOk ?? (p.lastSucceeded && p.lastSucceeded.statementIndex !== step.index ? p.lastSucceeded : null),
+                executedSql: docSnapshot,
+                ranAtMs: Date.now(),
+              }));
+              onJobFinished();
+              return;
+            }
+            if (job.state.toUpperCase() === "CANCELLED") {
+              onToast(`Job #${job.job_id} cancelled`, "warn");
+              onJobFinished();
+              return;
+            }
+
+            lastOk = {
+              job,
+              statementIndex: step.index,
+              statementTotal: step.total,
+              ranAtMs: Date.now(),
+            };
+            updateTabState(targetTabId, (p) => ({
+              ...p,
+              activeJob: job,
+              lastSucceeded: lastOk,
+              failedStatement: null,
+              executedSql: docSnapshot,
+              ranAtMs: lastOk!.ranAtMs,
+              dockTab: mode === "explain" && !job.explain_text ? "plans" : "results",
+            }));
+          } catch (err) {
+            if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
+            const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+            const issue = issueFor(msg, err instanceof ApiError ? err.location : null);
+            const line = lineNumberAtOffset(docSnapshot, issue.from ?? (step.from >= 0 ? step.from : null));
+            updateTabState(targetTabId, (p) => ({
+              ...p,
+              runError: msg,
+              issue,
+              failedStatement: { index: step.index, total: step.total, line, message: issue.summary },
+              lastSucceeded: lastOk ?? (p.lastSucceeded && p.lastSucceeded.statementIndex !== step.index ? p.lastSucceeded : null),
+              executedSql: docSnapshot,
+              ranAtMs: Date.now(),
+            }));
+            return;
+          }
         }
         onJobFinished();
-      } catch (err) {
-        if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
-        updateTabState(targetTabId, (p) => ({
-          ...p,
-          runError: msg,
-          issue: issueFor(msg, err instanceof ApiError ? err.location : null),
-          executedSql: docSnapshot,
-          ranAtMs: Date.now(),
-        }));
       } finally {
         if (runId === activeRunEpochRef.current) {
           setRunningTabId(null);
@@ -633,6 +824,177 @@ export function SqlStudioPage({
   const runError = currentTabState.runError;
   const dockTab = currentTabState.dockTab;
 
+  const extraCells = tabExtraCells[activeTabId] ?? [];
+  const notebookMode = extraCells.length > 0;
+  const allNotebookCells: NotebookCell[] = useMemo(
+    () => (notebookMode ? [{ id: `${activeTabId}:cell-0`, sql }, ...extraCells] : []),
+    [notebookMode, activeTabId, sql, extraCells],
+  );
+
+  const updateCellState = useCallback(
+    (cellId: string, updater: (prev: NotebookCellState) => NotebookCellState) => {
+      setCellStates((prev) => ({
+        ...prev,
+        [cellId]: updater(prev[cellId] ?? defaultCellState()),
+      }));
+    },
+    [],
+  );
+
+  function handleAddCell() {
+    const newId = `${activeTabId}:cell-${Date.now()}-${cellSeqRef.current++}`;
+    setTabExtraCells((prev) => ({
+      ...prev,
+      [activeTabId]: [...(prev[activeTabId] ?? []), { id: newId, sql: "" }],
+    }));
+    // Carry existing primary result into Cell 1 state so nothing is lost on transition.
+    if (!notebookMode && (activeJob || runError)) {
+      const firstId = `${activeTabId}:cell-0`;
+      setCellStates((prev) => ({
+        ...prev,
+        [firstId]: {
+          running: false,
+          job: activeJob,
+          runError,
+          issue: currentTabState.issue,
+          executedSql: currentTabState.executedSql,
+          ranAtMs: currentTabState.ranAtMs,
+        },
+      }));
+    }
+    setFocusCellId(newId);
+  }
+
+  function handleChangeNotebookCellSql(cellId: string, nextSql: string) {
+    if (cellId === `${activeTabId}:cell-0`) {
+      onSqlChange(nextSql);
+      return;
+    }
+    setTabExtraCells((prev) => ({
+      ...prev,
+      [activeTabId]: (prev[activeTabId] ?? []).map((c) => (c.id === cellId ? { ...c, sql: nextSql } : c)),
+    }));
+  }
+
+  function handleDeleteNotebookCell(cellId: string) {
+    cellAbortsRef.current[cellId]?.abort();
+    delete cellAbortsRef.current[cellId];
+    if (cellId === `${activeTabId}:cell-0`) {
+      const [promoted, ...rest] = extraCells;
+      if (promoted) {
+        onSqlChange(promoted.sql);
+        setTabExtraCells((prev) => ({ ...prev, [activeTabId]: rest }));
+      }
+      return;
+    }
+    setTabExtraCells((prev) => ({
+      ...prev,
+      [activeTabId]: (prev[activeTabId] ?? []).filter((c) => c.id !== cellId),
+    }));
+  }
+
+  function handleMoveNotebookCell(cellId: string, delta: -1 | 1) {
+    const list = allNotebookCells.map((c) => ({ ...c }));
+    const idx = list.findIndex((c) => c.id === cellId);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= list.length) return;
+    [list[idx], list[target]] = [list[target], list[idx]];
+    onSqlChange(list[0].sql);
+    setTabExtraCells((prev) => ({
+      ...prev,
+      [activeTabId]: list.slice(1).map((c, i) => ({
+        id: c.id === `${activeTabId}:cell-0` ? `${activeTabId}:cell-${Date.now()}-${i}` : c.id,
+        sql: c.sql,
+      })),
+    }));
+  }
+
+  const runNotebookCell = useCallback(
+    async (cellId: string) => {
+      const targetCell = allNotebookCells.find((c) => c.id === cellId);
+      const cellSql = targetCell?.sql ?? "";
+      const trimmed = cellSql.trim();
+      if (!trimmed) {
+        onToast("Enter a SQL statement first.", "warn");
+        return;
+      }
+      cellAbortsRef.current[cellId]?.abort();
+      const ctrl = new AbortController();
+      cellAbortsRef.current[cellId] = ctrl;
+      updateCellState(cellId, (p) => ({ ...p, running: true, runError: null, issue: null }));
+      const wsTrim = workspace.trim();
+      const startOffset = cellSql.indexOf(trimmed);
+      try {
+        let job = await api.submitJob(
+          {
+            sql: trimmed,
+            workspace: wsTrim ? wsTrim : undefined,
+            wait_ms: 0,
+            stage_execution_mode:
+              currentTabState.stageMode !== "auto" ? currentTabState.stageMode : undefined,
+          },
+          ctrl.signal,
+        );
+        while (!isTerminalJobState(job.state)) {
+          job = await api.pollJob(job.job_id, 1000, ctrl.signal);
+        }
+        if (ctrl.signal.aborted) return;
+        if (job.state.toUpperCase() === "FAILED") {
+          const errMsg = job.error || "Query failed.";
+          updateCellState(cellId, (p) => ({
+            ...p,
+            running: false,
+            job,
+            runError: errMsg,
+            issue: makeEditorIssue(cellSql, trimmed, startOffset, 0, errMsg, job.sql_location),
+            executedSql: cellSql,
+            ranAtMs: Date.now(),
+          }));
+        } else {
+          updateCellState(cellId, (p) => ({
+            ...p,
+            running: false,
+            job,
+            runError: null,
+            issue: null,
+            executedSql: cellSql,
+            ranAtMs: Date.now(),
+          }));
+        }
+        onJobFinished();
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+        updateCellState(cellId, (p) => ({
+          ...p,
+          running: false,
+          runError: msg,
+          issue: makeEditorIssue(cellSql, trimmed, startOffset, 0, msg, err instanceof ApiError ? err.location : null),
+          executedSql: cellSql,
+          ranAtMs: Date.now(),
+        }));
+      }
+    },
+    [allNotebookCells, workspace, currentTabState.stageMode, onJobFinished, onToast, updateCellState],
+  );
+
+  async function runAllNotebookCells() {
+    for (const c of allNotebookCells) {
+      if (c.sql.trim()) {
+        await runNotebookCell(c.id);
+      }
+    }
+  }
+
+  function handleCancelNotebookCell(cellId: string) {
+    const job = cellStates[cellId]?.job;
+    cellAbortsRef.current[cellId]?.abort();
+    if (job && !isTerminalJobState(job.state)) {
+      void api.cancelJob(job.job_id).catch(() => {});
+    }
+    updateCellState(cellId, (p) => ({ ...p, running: false }));
+  }
+
   async function handleCancel() {
     if (!activeJob) return;
     try {
@@ -648,37 +1010,52 @@ export function SqlStudioPage({
     }
   }
 
-  async function handleValidateWorkspace() {
+  async function handleInspectWorkspace(showPlan: boolean) {
     const trimmed = workspace.trim();
     if (!trimmed) {
       setWsStatus({ text: "Workspace is empty", tone: "" });
+      setWsPlan(null);
+      setWsFormatted(null);
+      setWsPlanOpen(false);
       return;
     }
     try {
       const res = await api.validateWorkspace(trimmed);
-      setWsStatus({ text: `${res.declarations} declarations valid`, tone: "ok" });
-      onToast(`Workspace valid (${res.declarations} declarations)`);
+      setWsStatus({ text: `OK · ${res.declarations} declarations`, tone: "ok" });
+      setWsPlan(res.plan ?? null);
+      setWsFormatted(res.formatted ?? null);
+      setWsPlanOpen(showPlan && Boolean(res.plan));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Validation failed";
+      const msg = err instanceof Error ? err.message : "Check failed";
       setWsStatus({ text: msg, tone: "err" });
-      onToast(msg, "err");
+      setWsPlan(null);
+      setWsFormatted(null);
+      setWsPlanOpen(false);
+    }
+  }
+
+  async function handleExportJob(jobId: number, format: "csv" | "tsv" | "jsonl" | "json") {
+    try {
+      const blob = await api.exportJobResults(jobId, format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `goose-job-${jobId}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onToast(`Exported job #${jobId} as ${format.toUpperCase()}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Export failed", "err");
     }
   }
 
   async function handleExport(format: "csv" | "tsv" | "jsonl" | "json") {
-    if (!activeJob) return;
-    try {
-      const blob = await api.exportJobResults(activeJob.job_id, format);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `goose-job-${activeJob.job_id}.${format}`;
-      a.click();
-      URL.revokeObjectURL(url);
-      onToast(`Exported job #${activeJob.job_id} as ${format.toUpperCase()}`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Export failed", "err");
-    }
+    const exportTarget =
+      activeJob?.state.toUpperCase() === "SUCCEEDED"
+        ? activeJob
+        : currentTabState.lastSucceeded?.job ?? activeJob;
+    if (!exportTarget) return;
+    await handleExportJob(exportTarget.job_id, format);
   }
 
   function handleSaveCurrentQuery() {
@@ -769,24 +1146,21 @@ export function SqlStudioPage({
     };
   }, [tabs, activeTabId, maxVisibleTabs]);
 
-  const runLabel =
-    targetStmt.mode === "selection"
-      ? "Run Selection"
-      : targetStmt.mode === "statement"
-        ? "Run Statement"
-        : "Run Query";
-
   const prog = activeJob?.progress;
+  const displayJob =
+    activeJob?.state.toUpperCase() === "SUCCEEDED"
+      ? activeJob
+      : currentTabState.lastSucceeded?.job ?? null;
   const showInsight =
     (prog?.active_workers ?? 0) > 1 ||
-    (activeJob?.state === "SUCCEEDED" &&
-      (activeJob.needed_workers ?? 0) > 1 &&
-      activeJob.routing_mode?.toLowerCase().includes("distributed")) ||
-    (activeJob?.profile?.shuffle?.edges?.length ?? 0) > 0
+    (displayJob?.state === "SUCCEEDED" &&
+      (displayJob.needed_workers ?? 0) > 1 &&
+      displayJob.routing_mode?.toLowerCase().includes("distributed")) ||
+    (displayJob?.profile?.shuffle?.edges?.length ?? 0) > 0
       ? "Multiple workers"
-      : (prog?.spilled_bytes ?? 0) > 0 || Boolean(activeJob?.result?.spilled)
+      : (prog?.spilled_bytes ?? 0) > 0 || Boolean(displayJob?.result?.spilled)
         ? "Spilled to disk"
-        : (activeJob?.wall_ms ?? 0) >= 2000
+        : (displayJob?.wall_ms ?? 0) >= 2000
           ? "Slow query"
           : "";
   const resultStale = Boolean(
@@ -797,10 +1171,129 @@ export function SqlStudioPage({
       ? Math.min(100, Math.round((prog.splits_done / prog.splits_total) * 100))
       : null;
 
+  const hasVisibleResult = Boolean(displayJob && !displayJob.explain_text && !running && dockTab === "results");
+  const sqlLineCount = Math.max(1, sql.split("\n").length);
+  const issueLines = currentTabState.issue?.document === sql ? 2 : 0;
+  const extraChromePx = (workspaceOpen ? (wsPlanOpen ? 260 : 164) : 0) + (detectedParams.length > 0 ? 38 : 0);
+  const autoEditorBodyPx = hasVisibleResult
+    ? Math.min(240, Math.max(66, (sqlLineCount + issueLines) * 22 + 30))
+    : Math.min(310, Math.max(154, Math.max(6, sqlLineCount + issueLines) * 22 + 24));
+  const editorCardHeightPx = manualEditorPx ?? 38 + autoEditorBodyPx + extraChromePx;
+
+  const dockTabsLeft = (
+    <div className="flex h-full items-center gap-1.5">
+      <button
+        className={`tab-btn ${dockTab === "results" ? "active" : ""}`}
+        onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "results" }))}
+      >
+        Results
+      </button>
+      {(activeJob || displayJob) && (dockTab !== "results" || showInsight) && (
+        <details className="workbench-menu">
+          <summary className={showInsight ? "insight-trigger" : ""}>
+            {showInsight ? `${showInsight} · Profile & plan ▾` : "Query details ▾"}
+          </summary>
+          <div
+            className="menu-body menu-body-left"
+            onClick={(e) => {
+              const d = e.currentTarget.closest("details");
+              if (d) d.open = false;
+            }}
+          >
+            <button
+              className={`soft-btn w-full justify-start ${dockTab === "profile" ? "font-semibold" : ""}`}
+              onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }))}
+            >
+              Query profile
+            </button>
+            <button
+              className={`soft-btn w-full justify-between ${dockTab === "rbo" ? "font-semibold" : ""}`}
+              onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "rbo" }))}
+            >
+              <span>Optimizer trace</span>
+              {(activeJob ?? displayJob)?.rbo_trace && (activeJob ?? displayJob)!.rbo_trace!.length > 0 && (
+                <span className="pill">{(activeJob ?? displayJob)!.rbo_trace!.length}</span>
+              )}
+            </button>
+            <button
+              className={`soft-btn w-full justify-start ${dockTab === "plans" ? "font-semibold" : ""}`}
+              onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "plans" }))}
+            >
+              Query plans
+            </button>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+
+  const exportControl = displayJob && !displayJob.explain_text && (
+    <div className="flex items-center gap-1">
+      <button
+        id="export-csv"
+        className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
+        onClick={() => void handleExport("csv")}
+      >
+        <Download size={11} />
+        Export CSV
+      </button>
+      <div className="relative">
+        <button
+          className="soft-btn soft-btn-outlined !h-6 !px-1.5 !text-[11px]"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExportOpen((v) => !v);
+          }}
+        >
+          <span className="sr-only">Other export formats</span>
+          <ChevronDown size={11} />
+        </button>
+        {exportOpen && (
+          <div
+            className="nb-modal absolute top-[calc(100%+4px)] right-0 z-30 flex w-[160px] flex-col gap-0.5 p-1"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              id="export-jsonl"
+              className="soft-btn justify-start !h-7 !text-[11.5px]"
+              onClick={() => {
+                setExportOpen(false);
+                void handleExport("jsonl");
+              }}
+            >
+              <Download size={11} />
+              Download JSONL
+            </button>
+            <button
+              className="soft-btn justify-start !h-7 !text-[11.5px]"
+              onClick={() => {
+                setExportOpen(false);
+                void handleExport("tsv");
+              }}
+            >
+              <Download size={11} />
+              Download TSV
+            </button>
+            <button
+              className="soft-btn justify-start !h-7 !text-[11.5px]"
+              onClick={() => {
+                setExportOpen(false);
+                void handleExport("json");
+              }}
+            >
+              <Download size={11} />
+              Download JSON
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <section
       id="page-sql"
-      className="flex h-full w-full gap-2.5 overflow-hidden p-3"
+      className="flex h-full w-full gap-2 overflow-hidden p-2"
       style={{ background: "var(--bg)" }}
     >
       {/* Left Schema / Saved / History / Snippets Explorer Container */}
@@ -907,8 +1400,12 @@ export function SqlStudioPage({
                         {!collapsed && (
                           <div className="mt-0.5 flex flex-col gap-0.5 pl-3">
                             {grp.items.map((item) => {
-                              const hasCols = item.fields.length > 0;
+                              const hasDetails =
+                                item.fields.length > 0 ||
+                                Boolean(item.location) ||
+                                item.paths.length > 0;
                               const isExp = !!expandedTables[item.fq];
+                              const storage = storageBadgeForUri(item.location ?? item.paths[0]);
                               const previewSql = `SELECT *\nFROM ${quoteIdent(item.fq)}\nLIMIT 100;`;
                               const summarizeSql = `SUMMARIZE ${quoteIdent(item.fq)};`;
                               return (
@@ -916,9 +1413,13 @@ export function SqlStudioPage({
                                   <div className="group flex w-full min-w-0 items-center gap-1 rounded px-1.5 py-1 hover:bg-[var(--surface-subtle)]">
                                     <button
                                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                                      title={hasCols ? "Click to expand columns (click a column to insert at cursor)" : `Load query for ${item.fq}`}
+                                      title={
+                                        hasDetails
+                                          ? "Click to expand columns and storage paths"
+                                          : `Load query for ${item.fq}`
+                                      }
                                       onClick={() => {
-                                        if (hasCols) {
+                                        if (hasDetails) {
                                           setExpandedTables((prev) => ({ ...prev, [item.fq]: !prev[item.fq] }));
                                         } else {
                                           onSqlChange(previewSql);
@@ -926,7 +1427,7 @@ export function SqlStudioPage({
                                         }
                                       }}
                                     >
-                                      {hasCols ? (
+                                      {hasDetails ? (
                                         isExp ? (
                                           <ChevronDown size={12} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
                                         ) : (
@@ -942,17 +1443,27 @@ export function SqlStudioPage({
                                         {item.name}
                                       </span>
                                     </button>
-                                    <span
-                                      className={`pill shrink-0 !px-1.5 !py-0 !text-[9px] group-hover:hidden ${
-                                        item.kind === "iceberg"
-                                          ? "info"
-                                          : item.kind === "goose"
-                                            ? "accent"
-                                            : ""
-                                      }`}
-                                    >
-                                      {item.kind.toUpperCase()}
-                                    </span>
+                                    <div className="flex shrink-0 items-center gap-1 group-hover:hidden">
+                                      {storage && (
+                                        <span className="pill !px-1 !py-0 !text-[9px]" title={item.location ?? item.paths[0]}>
+                                          {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
+                                          {storage.scheme}
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`pill !px-1.5 !py-0 !text-[9px] ${
+                                          item.kind === "iceberg"
+                                            ? "info"
+                                            : item.kind === "goose"
+                                              ? "accent"
+                                              : ""
+                                        }`}
+                                      >
+                                        {item.kind === "iceberg" && item.formatVersion
+                                          ? `ICEBERG v${item.formatVersion}`
+                                          : item.kind.toUpperCase()}
+                                      </span>
+                                    </div>
                                     <div className="hidden shrink-0 items-center gap-1 group-hover:inline-flex">
                                       <button
                                         className="rounded px-1.5 py-0.5 text-[10px] font-bold"
@@ -979,8 +1490,53 @@ export function SqlStudioPage({
                                       </button>
                                     </div>
                                   </div>
-                                  {hasCols && isExp && (
+                                  {hasDetails && isExp && (
                                     <div className="mb-1 flex flex-col gap-0.5 pl-5">
+                                      {(item.location || item.paths.length > 0 || item.snapshotId != null) && (
+                                        <div className="catalog-storage-box">
+                                          {item.location && (
+                                            <button
+                                              className="catalog-path-btn"
+                                              title={`Click to insert query for ${item.location}`}
+                                              onClick={() => {
+                                                const q =
+                                                  item.kind === "parquet"
+                                                    ? `SELECT * FROM read_parquet('${item.location}') LIMIT 100;`
+                                                    : previewSql;
+                                                onSqlChange(q);
+                                              }}
+                                            >
+                                              {item.location}
+                                            </button>
+                                          )}
+                                          {item.paths
+                                            .filter((p) => p !== item.location)
+                                            .slice(0, 3)
+                                            .map((p) => (
+                                              <button
+                                                key={p}
+                                                className="catalog-path-btn"
+                                                title={`Click to query ${p}`}
+                                                onClick={() =>
+                                                  onSqlChange(
+                                                    p.endsWith(".parquet")
+                                                      ? `SELECT * FROM read_parquet('${p}') LIMIT 100;`
+                                                      : previewSql,
+                                                  )
+                                                }
+                                              >
+                                                {p}
+                                              </button>
+                                            ))}
+                                          {(item.snapshotId != null || item.bytes != null) && (
+                                            <div className="catalog-storage-meta">
+                                              {item.snapshotId != null && <span>snap #{item.snapshotId}</span>}
+                                              {item.rows != null && <span>{fmtNum(item.rows)} rows</span>}
+                                              {item.bytes != null && <span>{fmtBytes(item.bytes)}</span>}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
                                       {item.fields.map((f) => (
                                         <button
                                           key={f.name}
@@ -1159,11 +1715,11 @@ export function SqlStudioPage({
         {/* Top Editor Card Container */}
         <div
           className="nb-card nb-card-overflow shrink-0"
-          style={{ height: `calc(${editorPct}% - 5px)` }}
+          style={notebookMode ? undefined : { height: editorCardHeightPx }}
         >
           {/* Multi-Tab Worksheet Bar + Action Toolbar */}
           <div
-            className="flex h-[42px] shrink-0 items-center justify-between gap-2 rounded-t-[5px] px-3"
+            className="flex h-[38px] shrink-0 items-center justify-between gap-2 rounded-t-[5px] px-3"
             style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-soft)" }}
           >
             <div ref={tabStripRef} className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -1491,22 +2047,35 @@ export function SqlStudioPage({
                 </div>
               </details>
 
-              {running ? (
+              {notebookMode ? (
+                <button
+                  className="nb-btn nb-btn-run"
+                  title="Run all notebook cells in order"
+                  onClick={() => void runAllNotebookCells()}
+                >
+                  <Play size={12} fill="currentColor" />
+                  Run all
+                </button>
+              ) : running ? (
                 <button id="btn-cancel-sql" className="nb-btn nb-btn-danger" onClick={() => void handleCancel()}>
                   <Square size={12} fill="currentColor" />
                   Cancel
                 </button>
               ) : (
-                <button className="nb-btn nb-btn-run" onClick={() => void executeQuery("run")}>
+                <button
+                  className="nb-btn nb-btn-run"
+                  title={`Run statement or selection (${modKey}+Enter); Shift+${modKey}+Enter runs all statements`}
+                  onClick={() => void executeQuery("run")}
+                >
                   <Play size={12} fill="currentColor" />
-                  {runLabel}
+                  Run
                   <kbd>{modKey} ↵</kbd>
                 </button>
               )}
             </div>
           </div>
 
-          {/* Collapsible Workspace Drawer */}
+          {/* Collapsible Workspace Drawer (Goosefile Check & Plan) */}
           <details
             id="workspace-drawer"
             open={workspaceOpen}
@@ -1518,8 +2087,8 @@ export function SqlStudioPage({
             <div className="flex flex-col gap-2 px-3.5 py-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mono text-[11px] font-bold uppercase" style={{ color: "var(--ink-2)" }}>
-                    Ephemeral Tab Workspace DSL
+                  <span className="text-[11.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                    Goosefile Workspace
                   </span>
                   {WORKSPACE_TEMPLATES.map((tpl) => (
                     <button
@@ -1534,15 +2103,40 @@ export function SqlStudioPage({
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   <span className={`pill ${wsStatus.tone}`}>{wsStatus.text}</span>
-                  <button className="soft-btn soft-btn-outlined !h-6 !text-[11px]" onClick={() => void handleValidateWorkspace()}>
-                    Validate
+                  <button
+                    id="btn-workspace-check"
+                    className="soft-btn soft-btn-outlined !h-6 !text-[11px]"
+                    onClick={() => void handleInspectWorkspace(false)}
+                  >
+                    Check
                   </button>
+                  <button
+                    id="btn-workspace-plan"
+                    className="soft-btn soft-btn-outlined !h-6 !text-[11px]"
+                    onClick={() => void handleInspectWorkspace(true)}
+                  >
+                    Plan
+                  </button>
+                  {wsFormatted && wsFormatted.trim() !== workspace.trim() && (
+                    <button
+                      className="soft-btn soft-btn-outlined !h-6 !text-[11px]"
+                      onClick={() => {
+                        onWorkspaceChange(wsFormatted);
+                        setWsFormatted(null);
+                      }}
+                    >
+                      Format
+                    </button>
+                  )}
                   <button
                     className="soft-btn !h-6 !text-[11px]"
                     onClick={() => {
                       onWorkspaceChange("");
+                      setWsPlan(null);
+                      setWsFormatted(null);
+                      setWsPlanOpen(false);
                       setWsStatus({ text: "Cleared", tone: "" });
                     }}
                   >
@@ -1552,11 +2146,57 @@ export function SqlStudioPage({
               </div>
               <textarea
                 id="workspace-input"
-                className="nb-input mono !h-[96px] py-1.5 text-[12px]"
-                placeholder='mount lake = iceberg("s3://bucket/warehouse")'
+                className="nb-input mono !h-[84px] py-1.5 text-[12px]"
+                placeholder='mount lake iceberg "s3://bucket/warehouse"'
                 value={workspace}
                 onChange={(e) => onWorkspaceChange(e.target.value)}
               />
+              {wsPlanOpen && wsPlan && (
+                <div id="workspace-plan-view" className="workspace-plan-box">
+                  <div className="workspace-plan-head">
+                    <span>
+                      Default database: <code>{wsPlan.database ?? "(session default)"}</code>
+                    </span>
+                    <button className="soft-btn !h-5 !px-1.5 !text-[11px]" onClick={() => setWsPlanOpen(false)}>
+                      Hide plan
+                    </button>
+                  </div>
+                  {wsPlan.mounts.length === 0 && wsPlan.secrets.length === 0 ? (
+                    <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
+                      No mounts or credentials declared.
+                    </div>
+                  ) : (
+                    <div className="workspace-plan-list">
+                      {wsPlan.mounts.map((m) => (
+                        <div key={m.name} className="workspace-plan-row">
+                          <span className="pill info !py-0">mount</span>
+                          <code className="font-semibold">{m.name}</code>
+                          <span className="pill !py-0">{m.kind}</span>
+                          <code className="truncate text-[11px]" style={{ color: "var(--ink-2)" }}>
+                            {m.uri}
+                          </code>
+                          <span className="ml-auto text-[11px]" style={{ color: "var(--ink-3)" }}>
+                            auth={m.auth} · {m.tables ? m.tables.join(", ") : "runtime discovery"}
+                          </span>
+                        </div>
+                      ))}
+                      {wsPlan.secrets.map((sec) => (
+                        <div key={sec.name} className="workspace-plan-row">
+                          <span className="pill warn !py-0">secret</span>
+                          <code className="font-semibold">{sec.name}</code>
+                          <span className="pill !py-0">{sec.kind}</span>
+                          <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+                            scope={sec.scope ?? "(unscoped)"}
+                          </span>
+                          <span className="ml-auto text-[11px]" style={{ color: "var(--ink-3)" }}>
+                            sources={sec.sources.join(" → ") || "default"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </details>
 
@@ -1620,279 +2260,269 @@ export function SqlStudioPage({
             </div>
           )}
 
-          {/* CodeMirror 6 SQL Editor */}
-          <div className="min-h-0 flex-1 overflow-hidden rounded-b-[5px]">
-            <SqlEditor
-              ref={editorRef}
-              value={sql}
-              issue={currentTabState.issue?.document === sql ? currentTabState.issue : null}
-              onChange={onSqlChange}
-              onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
-              onSelectionChange={setSelection}
-              catalog={catalog}
-            />
-          </div>
-          {runError &&
-            (!currentTabState.issue ||
-              (currentTabState.issue.document === sql && currentTabState.issue.from === null)) && (
-              <details className="query-error">
-                <summary>
-                  <span className="query-error-msg">{runError.split("\n")[0]}</span>
-                  <span className="query-error-toggle">Details</span>
-                </summary>
-                <pre>{runError}</pre>
-              </details>
-            )}
+          {!notebookMode && (
+            <>
+              {/* CodeMirror 6 SQL Editor */}
+              <div className="min-h-0 flex-1 overflow-hidden rounded-b-[5px]">
+                <SqlEditor
+                  ref={editorRef}
+                  value={sql}
+                  issue={currentTabState.issue?.document === sql ? currentTabState.issue : null}
+                  onChange={onSqlChange}
+                  onRun={(forceAll) => void executeQuery("run", undefined, forceAll)}
+                  onSelectionChange={setSelection}
+                  catalog={catalog}
+                />
+              </div>
+              {runError &&
+                (!currentTabState.issue ||
+                  (currentTabState.issue.document === sql && currentTabState.issue.from === null)) && (
+                  <details className="query-error">
+                    <summary>
+                      <span className="query-error-msg">{runError.split("\n")[0]}</span>
+                      <span className="query-error-toggle">Details</span>
+                    </summary>
+                    <pre>{runError}</pre>
+                  </details>
+                )}
+            </>
+          )}
         </div>
 
-        {/* Drag Resizer */}
-        <div
-          className={`split-handle ${draggingSplit ? "dragging" : ""}`}
-          onMouseDown={() => setDraggingSplit(true)}
-          title="Drag to resize editor and output"
-        />
+        {notebookMode ? (
+          <div className="mt-2 min-h-0 flex-1 overflow-y-auto pr-0.5">
+            <NotebookCellsView
+              cells={allNotebookCells}
+              cellStates={cellStates}
+              focusCellId={focusCellId}
+              catalog={catalog}
+              modKey={modKey}
+              onChangeCellSql={handleChangeNotebookCellSql}
+              onRunCell={(id) => void runNotebookCell(id)}
+              onCancelCell={handleCancelNotebookCell}
+              onRunAllCells={() => void runAllNotebookCells()}
+              onAddCell={handleAddCell}
+              onMoveCell={handleMoveNotebookCell}
+              onDeleteCell={handleDeleteNotebookCell}
+              onExportCsv={(jobId) => void handleExportJob(jobId, "csv")}
+              onToast={onToast}
+            />
+          </div>
+        ) : (
+          <>
+            {/* Drag Resizer */}
+            <div
+              className={`split-handle ${draggingSplit ? "dragging" : ""}`}
+              onMouseDown={() => setDraggingSplit(true)}
+              onDoubleClick={() => setManualEditorPx(null)}
+              title="Drag to resize editor and output (double-click to auto-fit)"
+            />
 
-        {/* Bottom Output & White-Box Profile Dock Container */}
-        <div className="nb-card min-h-0 flex-1">
-          <div
-            className="flex h-[40px] shrink-0 items-center justify-between gap-3 px-3.5"
-            style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-soft)" }}
-          >
-            <div className="flex h-full items-center gap-1.5">
-              <button
-                className={`tab-btn ${dockTab === "results" ? "active" : ""}`}
-                onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "results" }))}
-              >
-                Results
-              </button>
-              {activeJob && (dockTab !== "results" || showInsight) && (
-                <details className="workbench-menu">
-                  <summary className={showInsight ? "insight-trigger" : ""}>
-                    {showInsight ? `${showInsight} · Profile & plan ▾` : "Query details ▾"}
-                  </summary>
-                  <div
-                    className="menu-body menu-body-left"
-                    onClick={(e) => {
-                      const d = e.currentTarget.closest("details");
-                      if (d) d.open = false;
-                    }}
-                  >
-                    <button
-                      className={`soft-btn w-full justify-start ${dockTab === "profile" ? "font-semibold" : ""}`}
-                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "profile" }))}
-                    >
-                      Query profile
-                    </button>
-                    <button
-                      className={`soft-btn w-full justify-between ${dockTab === "rbo" ? "font-semibold" : ""}`}
-                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "rbo" }))}
-                    >
-                      <span>Optimizer trace</span>
-                      {activeJob?.rbo_trace && activeJob.rbo_trace.length > 0 && (
-                        <span className="pill">{activeJob.rbo_trace.length}</span>
-                      )}
-                    </button>
-                    <button
-                      className={`soft-btn w-full justify-start ${dockTab === "plans" ? "font-semibold" : ""}`}
-                      onClick={() => updateTabState(activeTabId, (p) => ({ ...p, dockTab: "plans" }))}
-                    >
-                      Query plans
-                    </button>
+            {/* Bottom Output & White-Box Profile Dock Container */}
+            <div className="nb-card min-h-0 flex-1">
+              {!hasVisibleResult && (
+                <div
+                  className="flex h-[38px] shrink-0 items-center justify-between gap-3 px-3.5"
+                  style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-soft)" }}
+                >
+                  {dockTabsLeft}
+                  <div className="flex items-center gap-1.5">
+                    {running ? (
+                      <span className="pill info">
+                        {activeJob?.progress?.phase || activeJob?.state || "RUNNING"} · {(elapsedMs / 1000).toFixed(1)}s
+                        {activeJob?.progress?.bytes_scanned
+                          ? ` · ${fmtBytes(activeJob.progress.bytes_scanned)}`
+                          : ""}
+                      </span>
+                    ) : activeJob ? (
+                      <>
+                        {activeJob.state.toUpperCase() !== "SUCCEEDED" && (
+                          <span className={`pill ${statePillTone(activeJob.state)}`}>{activeJob.state}</span>
+                        )}
+                        {exportControl}
+                      </>
+                    ) : null}
                   </div>
-                </details>
+                </div>
               )}
-            </div>
 
-            <div className="flex items-center gap-1.5">
-              {running ? (
-                <span className="pill info">
-                  {activeJob?.progress?.phase || activeJob?.state || "RUNNING"} · {(elapsedMs / 1000).toFixed(1)}s
-                  {activeJob?.progress?.bytes_scanned
-                    ? ` · ${fmtBytes(activeJob.progress.bytes_scanned)}`
-                    : ""}
-                </span>
-              ) : activeJob ? (
-                <>
-                  {activeJob.state.toUpperCase() !== "SUCCEEDED" && (
-                    <span className={`pill ${statePillTone(activeJob.state)}`}>{activeJob.state}</span>
-                  )}
-                  {activeJob.state.toUpperCase() === "SUCCEEDED" && !activeJob.explain_text && (
-                    <>
-                      <button
-                        id="export-csv"
-                        className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                        onClick={() => void handleExport("csv")}
+              <div className="min-h-0 flex-1 overflow-auto">
+                {dockTab === "results" && (
+                  <div className="flex h-full flex-col">
+                    {/* Live Running Progress Banner */}
+                    {running && (
+                      <div
+                        className="mx-3 mt-3 flex flex-col gap-2 rounded px-3.5 py-2.5 text-[12px]"
+                        style={{
+                          background: "var(--info-soft)",
+                          color: "var(--info-text)",
+                          border: "1px solid var(--info)",
+                        }}
                       >
-                        <Download size={11} />
-                        Export CSV
-                      </button>
-                      <div className="relative">
-                        <button
-                          className="soft-btn soft-btn-outlined !h-6 !px-1.5 !text-[11px]"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setExportOpen((v) => !v);
-                          }}
-                        >
-                          <span className="sr-only">Other export formats</span>
-                          <ChevronDown size={11} />
-                        </button>
-                        {exportOpen && (
-                          <div
-                            className="nb-modal absolute top-[calc(100%+4px)] right-0 z-30 flex w-[160px] flex-col gap-0.5 p-1"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              id="export-jsonl"
-                              className="soft-btn justify-start !h-7 !text-[11.5px]"
-                              onClick={() => {
-                                setExportOpen(false);
-                                void handleExport("jsonl");
-                              }}
-                            >
-                              <Download size={11} />
-                              Download JSONL
-                            </button>
-                            <button
-                              className="soft-btn justify-start !h-7 !text-[11.5px]"
-                              onClick={() => {
-                                setExportOpen(false);
-                                void handleExport("tsv");
-                              }}
-                            >
-                              <Download size={11} />
-                              Download TSV
-                            </button>
-                            <button
-                              className="soft-btn justify-start !h-7 !text-[11.5px]"
-                              onClick={() => {
-                                setExportOpen(false);
-                                void handleExport("json");
-                              }}
-                            >
-                              <Download size={11} />
-                              Download JSON
-                            </button>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 font-bold">
+                            <span>{prog?.phase || activeJob?.state || "RUNNING"}</span>
+                            <span className="mono">{(elapsedMs / 1000).toFixed(1)}s</span>
+                            {prog && prog.total_stages > 0 && (
+                              <span className="mono">
+                                · Stage {prog.current_stage}/{prog.total_stages}
+                              </span>
+                            )}
+                            {prog && prog.active_workers > 0 && (
+                              <span className="mono">· {prog.active_workers} workers</span>
+                            )}
+                          </div>
+                          <div className="mono flex flex-wrap items-center gap-2 text-[11px]">
+                            {prog && prog.bytes_scanned > 0 && (
+                              <span>
+                                Scan {fmtBytes(prog.bytes_scanned)}
+                                {prog.estimated_scan_bytes > 0 ? ` / ~${fmtBytes(prog.estimated_scan_bytes)}` : ""}
+                              </span>
+                            )}
+                            {prog && prog.rows_scanned > 0 && <span>· {fmtNum(prog.rows_scanned)} rows</span>}
+                            {prog && prog.spilled_bytes > 0 && (
+                              <span className="pill warn">Spill {fmtBytes(prog.spilled_bytes)}</span>
+                            )}
+                          </div>
+                        </div>
+                        {splitPct != null && (
+                          <div className="flex items-center gap-2">
+                            <div className="bar-track flex-1" style={{ height: 6 }}>
+                              <div className="bar-seg" style={{ width: `${splitPct}%`, background: "var(--info)" }} />
+                            </div>
+                            <span className="mono text-[10.5px] font-bold">
+                              {prog?.splits_done}/{prog?.splits_total} splits ({splitPct}%)
+                            </span>
                           </div>
                         )}
                       </div>
-                    </>
-                  )}
-                </>
-              ) : null}
-            </div>
-          </div>
+                    )}
 
-          <div className="min-h-0 flex-1 overflow-auto">
-            {dockTab === "results" && (
-              <div className="flex h-full flex-col">
-                {/* Live Running Progress Banner */}
-                {running && (
-                  <div
-                    className="mx-3 mt-3 flex flex-col gap-2 rounded px-3.5 py-2.5 text-[12px]"
-                    style={{
-                      background: "var(--info-soft)",
-                      color: "var(--info-text)",
-                      border: "1px solid var(--info)",
-                    }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 font-bold">
-                        <span>{prog?.phase || activeJob?.state || "RUNNING"}</span>
-                        <span className="mono">{(elapsedMs / 1000).toFixed(1)}s</span>
-                        {prog && prog.total_stages > 0 && (
-                          <span className="mono">
-                            · Stage {prog.current_stage}/{prog.total_stages}
-                          </span>
-                        )}
-                        {prog && prog.active_workers > 0 && (
-                          <span className="mono">· {prog.active_workers} workers</span>
-                        )}
-                      </div>
-                      <div className="mono flex flex-wrap items-center gap-2 text-[11px]">
-                        {prog && prog.bytes_scanned > 0 && (
-                          <span>
-                            Scan {fmtBytes(prog.bytes_scanned)}
-                            {prog.estimated_scan_bytes > 0 ? ` / ~${fmtBytes(prog.estimated_scan_bytes)}` : ""}
-                          </span>
-                        )}
-                        {prog && prog.rows_scanned > 0 && <span>· {fmtNum(prog.rows_scanned)} rows</span>}
-                        {prog && prog.spilled_bytes > 0 && (
-                          <span className="pill warn">Spill {fmtBytes(prog.spilled_bytes)}</span>
-                        )}
-                      </div>
-                    </div>
-                    {splitPct != null && (
-                      <div className="flex items-center gap-2">
-                        <div className="bar-track flex-1" style={{ height: 6 }}>
-                          <div className="bar-seg" style={{ width: `${splitPct}%`, background: "var(--info)" }} />
-                        </div>
-                        <span className="mono text-[10.5px] font-bold">
-                          {prog?.splits_done}/{prog?.splits_total} splits ({splitPct}%)
+                    {currentTabState.failedStatement && displayJob && !running && (
+                      <div className="statement-fail-banner" role="alert">
+                        <span className="statement-fail-title">
+                          {currentTabState.failedStatement.total > 1
+                            ? `Statement ${currentTabState.failedStatement.index} of ${currentTabState.failedStatement.total} failed`
+                            : "Statement failed"}
+                          :
                         </span>
+                        <span className="statement-fail-msg">{currentTabState.failedStatement.message}</span>
+                        {currentTabState.lastSucceeded && currentTabState.lastSucceeded.statementTotal > 1 && (
+                          <span className="statement-fail-note">
+                            Showing Statement {currentTabState.lastSucceeded.statementIndex} result below
+                          </span>
+                        )}
+                        {currentTabState.failedStatement.line != null && (
+                          <button
+                            className="statement-fail-jump"
+                            onClick={() => editorRef.current?.jumpToLine(currentTabState.failedStatement!.line!)}
+                          >
+                            Jump to line {currentTabState.failedStatement.line}
+                          </button>
+                        )}
                       </div>
                     )}
+
+                    {activeJob?.sink_summary && (
+                      <div
+                        className="mx-3 mt-3 flex flex-wrap items-center gap-3 rounded px-3.5 py-2 text-[12px]"
+                        style={{ background: "var(--ok-soft)", color: "var(--ok-text)" }}
+                      >
+                        <strong>Sink Committed</strong>
+                        {activeJob.sink_summary.location && (
+                          <span className="mono">{activeJob.sink_summary.location}</span>
+                        )}
+                        {activeJob.sink_summary.rows_written != null && (
+                          <span className="mono">{fmtNum(activeJob.sink_summary.rows_written)} rows</span>
+                        )}
+                        {activeJob.sink_summary.bytes_written != null && (
+                          <span className="mono">{fmtBytes(activeJob.sink_summary.bytes_written)}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {activeJob?.explain_text ? (
+                      <div className="p-3.5">
+                        <HighlightedPlan text={activeJob.explain_text} />
+                      </div>
+                    ) : displayJob && !running ? (
+                      <ResultGrid
+                        key={displayJob.job_id}
+                        job={displayJob}
+                        runTitle={
+                          currentTabState.lastSucceeded && currentTabState.lastSucceeded.statementTotal > 1
+                            ? `${activeTab?.title ?? "Query"} · Statement ${currentTabState.lastSucceeded.statementIndex}`
+                            : activeTab?.title
+                        }
+                        ranAtMs={currentTabState.lastSucceeded?.ranAtMs ?? currentTabState.ranAtMs}
+                        stale={resultStale}
+                        headerLeft={dockTabsLeft}
+                        headerRight={exportControl}
+                        toast={onToast}
+                      />
+                    ) : currentTabState.failedStatement && !running ? (
+                      <div className="statement-fail-card" role="alert">
+                        <div className="statement-fail-card-title">
+                          {currentTabState.failedStatement.total > 1
+                            ? `Statement ${currentTabState.failedStatement.index} of ${currentTabState.failedStatement.total} failed`
+                            : "Statement failed"}
+                        </div>
+                        <div className="statement-fail-card-msg">{currentTabState.failedStatement.message}</div>
+                        <div className="flex items-center gap-2 pt-1">
+                          {currentTabState.failedStatement.line != null && (
+                            <button
+                              className="soft-btn soft-btn-outlined !h-7 !text-[12px]"
+                              onClick={() => editorRef.current?.jumpToLine(currentTabState.failedStatement!.line!)}
+                            >
+                              Jump to line {currentTabState.failedStatement.line}
+                            </button>
+                          )}
+                          {currentTabState.failedStatement.total > 1 && (
+                            <button
+                              className="soft-btn soft-btn-outlined !h-7 !text-[12px]"
+                              onClick={() => void executeQuery("run", undefined, true)}
+                            >
+                              Run all statements
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : !runError && !running ? (
+                      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+                        <div className="text-[13px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                          No results yet
+                        </div>
+                        <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                          Press <span className="pill">{modKey} + Enter</span> to run the active statement or selection, or{" "}
+                          <span className="pill">Shift + {modKey} + Enter</span> to run all statements.
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 )}
 
-                {activeJob?.sink_summary && (
-                  <div
-                    className="mx-3 mt-3 flex flex-wrap items-center gap-3 rounded px-3.5 py-2 text-[12px]"
-                    style={{ background: "var(--ok-soft)", color: "var(--ok-text)" }}
-                  >
-                    <strong>Sink Committed</strong>
-                    {activeJob.sink_summary.location && (
-                      <span className="mono">{activeJob.sink_summary.location}</span>
-                    )}
-                    {activeJob.sink_summary.rows_written != null && (
-                      <span className="mono">{fmtNum(activeJob.sink_summary.rows_written)} rows</span>
-                    )}
-                    {activeJob.sink_summary.bytes_written != null && (
-                      <span className="mono">{fmtBytes(activeJob.sink_summary.bytes_written)}</span>
-                    )}
-                  </div>
+                {dockTab === "profile" && (
+                  <ProfileDag profile={(activeJob ?? displayJob)?.profile} job={activeJob ?? displayJob} running={running} />
                 )}
-
-                {activeJob?.explain_text ? (
-                  <div className="p-3.5">
-                    <HighlightedPlan text={activeJob.explain_text} />
-                  </div>
-                ) : activeJob?.state.toUpperCase() === "SUCCEEDED" && !running ? (
-                  <ResultGrid
-                    key={activeJob.job_id}
-                    job={activeJob}
-                    runTitle={activeTab?.title}
-                    ranAtMs={currentTabState.ranAtMs}
-                    stale={resultStale}
-                    toast={onToast}
+                {dockTab === "rbo" && <RboTraceView trace={(activeJob ?? displayJob)?.rbo_trace} />}
+                {dockTab === "plans" && (
+                  <PlansTabs
+                    logical={(activeJob ?? displayJob)?.logical_plan}
+                    optimized={(activeJob ?? displayJob)?.optimized_plan}
+                    physical={(activeJob ?? displayJob)?.physical_plan}
                   />
-                ) : !runError && !running ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-                    <div className="text-[13px] font-semibold" style={{ color: "var(--ink-2)" }}>
-                      No results yet
-                    </div>
-                    <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
-                      Press <span className="pill">{modKey} + Enter</span> to run the active statement or selection, or{" "}
-                      <span className="pill">Shift + {modKey} + Enter</span> to run the entire worksheet.
-                    </div>
-                  </div>
-                ) : null}
+                )}
               </div>
-            )}
+            </div>
 
-            {dockTab === "profile" && (
-              <ProfileDag profile={activeJob?.profile} job={activeJob} running={running} />
-            )}
-            {dockTab === "rbo" && <RboTraceView trace={activeJob?.rbo_trace} />}
-            {dockTab === "plans" && (
-              <PlansTabs
-                logical={activeJob?.logical_plan}
-                optimized={activeJob?.optimized_plan}
-                physical={activeJob?.physical_plan}
-              />
-            )}
-          </div>
-        </div>
+            <div className="add-cell-strip">
+              <button id="btn-add-cell" className="add-cell-btn" onClick={handleAddCell}>
+                <Plus size={12} />
+                Add cell
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </section>
   );

@@ -222,14 +222,27 @@ pub(super) async fn route(
 ) -> HttpOut {
     let path = req.path.strip_prefix("/api/v1/jobs").unwrap_or(&req.path);
     if path == "/validate-workspace" && req.method == "POST" {
-        let Ok(value) = serde_json::from_slice(&req.body) else {
+        let Ok(value) = serde_json::from_slice::<Value>(&req.body) else {
             return error(400, "Expected workspace text or object");
         };
+        let dsl = value.as_str().map(str::to_owned);
         return match crate::jobs::parse_remote_workspace(value) {
-            Ok(spec) => HttpOut::json(
-                200,
-                &serde_json::json!({"declarations": spec.mounts.len() + spec.secrets.len(), "default_stage_execution_mode":control.catalog.read_session().config().stage_execution_mode.as_str()}),
-            ),
+            Ok(spec) => {
+                let mut body = serde_json::json!({
+                    "declarations": spec.mounts.len() + spec.secrets.len(),
+                    "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),
+                });
+                if let Some(source) = dsl {
+                    if let Ok(inspection) = goose_io::workspace::document::Document::inspect(
+                        &source,
+                        goose_io::workspace::WorkspacePosture::RemoteUntrusted,
+                    ) {
+                        body["plan"] = serde_json::json!(inspection.plan);
+                        body["formatted"] = serde_json::json!(inspection.formatted);
+                    }
+                }
+                HttpOut::json(200, &body)
+            }
             Err(e) => HttpOut::error(&e),
         };
     }
