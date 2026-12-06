@@ -342,7 +342,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                     Self::Partitioned { .. } => unreachable!(),
                 })
                 .collect();
-            return merge_tables_largest_first(tables).emit_final_batches(
+            return merge_tables_largest_first(tables, false).emit_final_batches(
                 output_schema,
                 mode,
                 batch_size,
@@ -370,7 +370,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
         let tasks: Vec<_> = per_part.into_iter().filter(|v| !v.is_empty()).collect();
         run_partition_merge_tasks(tasks, num_drivers, |tbls| {
-            let base = merge_tables_largest_first(tbls);
+            let base = merge_tables_largest_first(tbls, true);
             base.emit_final_batches(output_schema, mode, batch_size, sink)
         })
     }
@@ -391,6 +391,7 @@ pub(super) fn estimate_remaining_groups(
 
 pub(super) fn merge_tables_largest_first<K: GroupKeyStore>(
     mut tbls: Vec<AggHashTable<K>>,
+    reserve_after_first: bool,
 ) -> AggHashTable<K> {
     let largest = tbls
         .iter()
@@ -399,18 +400,21 @@ pub(super) fn merge_tables_largest_first<K: GroupKeyStore>(
         .unwrap()
         .0;
     let mut base = tbls.swap_remove(largest);
-    let mut iter = tbls.into_iter().filter(|t| t.num_groups > 0);
-    if let Some(first) = iter.next() {
-        let before = base.num_groups;
-        let first_groups = first.num_groups;
-        base.merge_from(first);
-        let remaining: Vec<_> = iter.collect();
-        let rem_groups: usize = remaining.iter().map(|t| t.num_groups).sum();
-        let est = estimate_remaining_groups(base.num_groups - before, first_groups, rem_groups);
-        if est > 0 {
-            base.reserve_for_additional(est);
+    let mut iter = tbls.into_iter();
+    if reserve_after_first {
+        if let Some(first) = iter.next() {
+            let before = base.num_groups;
+            let first_groups = first.num_groups;
+            base.merge_from(first);
+            let remaining: usize = iter.as_slice().iter().map(|t| t.num_groups).sum();
+            let est = estimate_remaining_groups(base.num_groups - before, first_groups, remaining);
+            if est > 0 {
+                base.reserve_for_additional(est);
+            }
         }
-        for other in remaining {
+    }
+    for other in iter {
+        if other.num_groups > 0 {
             base.merge_from(other);
         }
     }

@@ -1140,7 +1140,7 @@ pub(super) fn finalize_radix(
                 let Vector::Flat(flat) = &key_vec else {
                     unreachable!()
                 };
-                tbl.probe_utf8_batch(flat, &hashes, &[], true, headroom(), gids);
+                tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), gids);
                 piece.part
             },
         ),
@@ -1215,7 +1215,7 @@ fn init_partition_table<K: GroupKeyStore>(
     if locals.is_empty() {
         AggHashTable::with_config(cfg, Arc::clone(specs), 16)
     } else {
-        super::adaptive::merge_tables_largest_first(locals)
+        super::adaptive::merge_tables_largest_first(locals, false)
     }
 }
 

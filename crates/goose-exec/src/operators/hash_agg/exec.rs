@@ -974,7 +974,7 @@ impl HashAggExec {
                 table.probe_utf8_batch(
                     flat,
                     hash_buf,
-                    active_indices,
+                    (!active_indices.is_empty()).then_some(active_indices),
                     true,
                     large_slab_headroom,
                     gids_buf,
@@ -1005,7 +1005,14 @@ impl HashAggExec {
                     }
                     let tbl = &mut partitions[p];
                     let gids = &mut part_gids[p];
-                    tbl.probe_utf8_batch(flat, hash_buf, rows, p == 0, large_slab_headroom, gids);
+                    tbl.probe_utf8_batch(
+                        flat,
+                        hash_buf,
+                        Some(rows),
+                        p == 0,
+                        large_slab_headroom,
+                        gids,
+                    );
                     values_in.update_accs(&mut tbl.accs, gids, rows)?;
                 }
                 Ok(())

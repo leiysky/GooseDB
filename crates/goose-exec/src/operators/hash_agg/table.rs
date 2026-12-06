@@ -1768,7 +1768,7 @@ impl Utf8AggTable {
         &mut self,
         flat: &FlatVector,
         hashes: &[u64],
-        selected: &[usize],
+        selected: Option<&[usize]>,
         check_nulls: bool,
         headroom: usize,
         out: &mut Vec<u32>,
@@ -1776,36 +1776,25 @@ impl Utf8AggTable {
         #[inline(always)]
         fn probe(
             table: &mut Utf8AggTable,
-            flat: &FlatVector,
+            buffers: &[StringBuffer],
+            nulls: Option<&Bitmap>,
             hashes: &[u64],
-            check_nulls: bool,
             base: Option<u32>,
-            rows: impl ExactSizeIterator<Item = usize>,
+            rows: impl ExactSizeIterator<Item = (usize, StringView)>,
             out: &mut Vec<u32>,
         ) {
-            let FlatVector::Utf8 {
-                views,
-                buffers,
-                nulls,
-            } = flat
-            else {
-                unreachable!()
-            };
-            let views = views.as_slice();
             out.clear();
             out.reserve(rows.len());
-            match nulls.as_ref().filter(|_| check_nulls) {
+            match nulls {
                 None => {
-                    for r in rows {
-                        out.push(
-                            table.find_or_insert_view_with_base(views[r], buffers, base, hashes[r]),
-                        );
+                    for (r, v) in rows {
+                        out.push(table.find_or_insert_view_with_base(v, buffers, base, hashes[r]));
                     }
                 }
                 Some(bm) => {
-                    for r in rows {
+                    for (r, v) in rows {
                         out.push(if bm.is_set(r) {
-                            table.find_or_insert_view_with_base(views[r], buffers, base, hashes[r])
+                            table.find_or_insert_view_with_base(v, buffers, base, hashes[r])
                         } else {
                             table.find_or_insert_null()
                         });
@@ -1813,22 +1802,36 @@ impl Utf8AggTable {
                 }
             }
         }
-        let FlatVector::Utf8 { views, buffers, .. } = flat else {
+        let FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        } = flat
+        else {
             unreachable!()
         };
+        let views = views.as_slice();
+        let nulls = nulls.as_ref().filter(|_| check_nulls);
         let base = self.keys.arena.prepare_shared_input(buffers, headroom);
-        if selected.is_empty() {
-            probe(self, flat, hashes, check_nulls, base, 0..views.len(), out);
-        } else {
-            probe(
+        match selected {
+            None => probe(
                 self,
-                flat,
+                buffers,
+                nulls,
                 hashes,
-                check_nulls,
                 base,
-                selected.iter().copied(),
+                views.iter().copied().enumerate(),
                 out,
-            );
+            ),
+            Some(rows) => probe(
+                self,
+                buffers,
+                nulls,
+                hashes,
+                base,
+                rows.iter().map(|&r| (r, views[r])),
+                out,
+            ),
         }
     }
 }
