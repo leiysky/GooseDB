@@ -47,13 +47,19 @@ pub(super) fn batch(
                 selected[base + j]
             };
             let h = hashes[*r];
-            let entry = table.slots[h as usize & mask];
-            *g = if entry != u32::MAX && table.hashes[entry as usize] == h {
-                hits = true;
-                entry
-            } else {
-                u32::MAX
-            };
+            let home = h as usize & mask;
+            *g = u32::MAX;
+            for slot in [home, (home + 1) & mask] {
+                let entry = table.slots[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                if table.hashes[entry as usize] == h {
+                    *g = entry;
+                    hits = true;
+                    break;
+                }
+            }
         }
         if hits {
             for &i in &table.keys.compare_order {

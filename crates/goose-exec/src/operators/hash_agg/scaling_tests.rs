@@ -39,6 +39,28 @@ fn string_group_tags_survive_rehash_and_full_hash_collisions() {
 }
 
 #[test]
+fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
+    let mut table = GenericAggTable::new(vec![DataType::Int32], Arc::new(vec![]), 16);
+    let col =
+        Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();
+    let resolved = ResolvedKeyVec::from_vector(&col);
+    let readers = [resolved.as_reader()];
+    let home = table.slots.len() as u64 - 1;
+    let other = home + table.slots.len() as u64;
+    let hashes = [home, other, other];
+    let mut groups = Vec::new();
+
+    table.probe_batch(None, &readers, &hashes, &[0, 1], &mut groups);
+    assert_eq!(groups, [0, 1]);
+    assert_eq!(table.slots[0], 1);
+
+    groups.clear();
+    table.probe_batch(None, &readers, &hashes, &[2, 1, 2, 0], &mut groups);
+    assert_eq!(groups, [2, 1, 2, 0]);
+    assert_eq!(table.num_groups, 3);
+}
+
+#[test]
 fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
     let mut table =
         GenericAggTable::new(vec![DataType::Int32, DataType::Utf8], Arc::new(vec![]), 16);
