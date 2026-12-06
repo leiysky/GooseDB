@@ -53,15 +53,10 @@ use crate::spill_buffer::SpillableBatchBuffer;
 fn key_entry_bytes(dt: &DataType) -> usize {
     match dt {
         DataType::Null => 0,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => 8,
-        DataType::Boolean => 1,
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => 4,
-        DataType::Int64 | DataType::TimestampMicros | DataType::Float64 => 8,
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 => 2,
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => 4,
+        DataType::Int64 | DataType::UInt64 | DataType::TimestampMicros | DataType::Float64 => 8,
         DataType::Decimal(..) => 16,
         DataType::Utf8 | DataType::Binary => 32,
         DataType::Variant => 48,
@@ -134,12 +129,18 @@ pub(super) fn should_use_radix_scatter(
         return false;
     }
     let u = (groups as f64) / (rows_seen as f64);
+    // Radix stages 100% of raw input rows (risking multi-GB RSS when an early window
+    // later collapses into repeated groups). Only abandon in-place pre-aggregation
+    // when early uniqueness is genuinely high (>= 75%).
+    if u < 0.75 {
+        return false;
+    }
     let entry = entry_bytes.max(16) as f64;
     let peer_frac = (num_drivers - 1) as f64 / (num_drivers as f64);
     let partitioned_extra = u * ((entry + 64.0) + peer_frac * (2.0 * entry + 64.0));
-    // Include one cache-line scatter/reprobe penalty per staged row to match the
-    // 64 B random-access unit charged on the partitioned side.
-    let radix_extra = (stage_row_bytes.max(8) as f64) * 2.0 + 64.0;
+    // Include 256-way scatter write (64 B) plus Phase-2 re-probe (48 B) cache-line
+    // penalties per staged row to match the 64 B random-access unit on Partitioned.
+    let radix_extra = (stage_row_bytes.max(8) as f64) * 2.0 + 112.0;
     partitioned_extra >= radix_extra
 }
 

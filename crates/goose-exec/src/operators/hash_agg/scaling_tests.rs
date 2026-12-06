@@ -657,6 +657,9 @@ fn adaptive_radix_cost_model_and_thresholds_scale_with_width_drivers_and_memory(
     // Wide Utf8 with 50x reduction stays Partitioned, high-NDV switches to Radix.
     assert!(!should_use_radix_scatter(1_000, 50_000, 120, 110, 16));
     assert!(should_use_radix_scatter(4_000, 5_000, 120, 110, 16));
+    // Narrow packed keys with moderate early uniqueness (~60%) must stay Partitioned
+    // rather than staging raw rows across 256 radix buffers.
+    assert!(!should_use_radix_scatter(3_000, 5_000, 36, 45, 16));
 }
 
 #[test]
