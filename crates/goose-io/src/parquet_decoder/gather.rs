@@ -150,6 +150,17 @@ pub(super) fn gather_rle_raw_dict_dense<T: FixedLe>(
 // Definition levels & PLAIN page decoders
 // ============================================================================
 
+macro_rules! dispatch_sink {
+    ($sink:expr, $s:ident => $body:expr) => {
+        match $sink {
+            TypedSink::I32($s) => $body,
+            TypedSink::I64($s) => $body,
+            TypedSink::F32($s) => $body,
+            TypedSink::F64($s) => $body,
+        }
+    };
+}
+
 /// Helper to push a slice of active rows from raw fixed-width PLAIN or raw fixed-width
 /// RLE_DICTIONARY directly into a `TypedSink`.
 #[expect(
@@ -230,17 +241,7 @@ fn gather_rle_raw_dict_page_typed(
         Ok(())
     }
 
-    macro_rules! dispatch_sink {
-        ($s:ident => $body:expr) => {
-            match sink {
-                TypedSink::I32($s) => $body,
-                TypedSink::I64($s) => $body,
-                TypedSink::F32($s) => $body,
-                TypedSink::F64($s) => $body,
-            }
-        };
-    }
-    dispatch_sink!(s => run_gather(
+    dispatch_sink!(sink, s => run_gather(
         raw_dict_buf,
         rle_data,
         bit_width,
@@ -285,17 +286,7 @@ fn gather_plain_page_typed(
         }
     }
 
-    macro_rules! dispatch_sink {
-        ($s:ident => $body:expr) => {
-            match sink {
-                TypedSink::I32($s) => $body,
-                TypedSink::I64($s) => $body,
-                TypedSink::F32($s) => $body,
-                TypedSink::F64($s) => $body,
-            }
-        };
-    }
-    dispatch_sink!(s => run_plain_gather(
+    dispatch_sink!(sink, s => run_plain_gather(
         values_buf,
         morsel_start,
         page_row_base,

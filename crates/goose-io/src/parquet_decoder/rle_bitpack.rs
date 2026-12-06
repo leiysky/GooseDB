@@ -820,17 +820,16 @@ pub(super) fn decode_plain_values(
                     out.try_append(value).map_err(crate::error::from_vector)?;
                 }
             } else {
-                let mut remaining = buf;
+                let mut pos = 0;
                 for _ in 0..count {
-                    let (length, rest) = remaining
-                        .split_first_chunk::<4>()
-                        .ok_or_else(|| IoError::data_corruption("Truncated binary length"))?;
-                    let length = u32::from_le_bytes(*length) as usize;
-                    let (value, rest) = rest
-                        .split_at_checked(length)
-                        .ok_or_else(|| IoError::data_corruption("Truncated binary payload"))?;
-                    out.try_append(value).map_err(crate::error::from_vector)?;
-                    remaining = rest;
+                    let (start, end) = next_plain_byte_array_range(
+                        buf,
+                        &mut pos,
+                        "Truncated binary length",
+                        "Truncated binary payload",
+                    )?;
+                    out.try_append(&buf[start..end])
+                        .map_err(crate::error::from_vector)?;
                 }
             }
             Ok(Vector::Flat(out.finish()))
@@ -863,6 +862,41 @@ pub(super) fn gather_plain_utf8(
     Ok(Vector::Flat(out.finish()))
 }
 
+#[inline(always)]
+pub(super) fn next_plain_byte_array_range(
+    buf: &[u8],
+    pos: &mut usize,
+    len_err: &'static str,
+    payload_err: &'static str,
+) -> exn::Result<(usize, usize), IoError> {
+    let len = buf
+        .get(*pos..)
+        .and_then(|s| s.first_chunk::<4>())
+        .ok_or_else(|| IoError::data_corruption(len_err))?;
+    let start = *pos + 4;
+    let end = start
+        .checked_add(u32::from_le_bytes(*len) as usize)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| IoError::data_corruption(payload_err))?;
+    *pos = end;
+    Ok((start, end))
+}
+
+#[inline(always)]
+pub(super) fn checked_plain_utf8<'a>(
+    page: Option<&'a str>,
+    bytes: &'a [u8],
+    start: usize,
+    end: usize,
+    err_prefix: &'static str,
+) -> exn::Result<&'a str, IoError> {
+    if let Some(s) = page.and_then(|p| p.get(start..end)) {
+        return Ok(s);
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .map_err(|e| exn::Exn::new(IoError::data_corruption(format!("{err_prefix}: {e}"))))
+}
+
 /// Validate every encoded value, including those omitted by the selection.
 fn visit_plain_utf8(
     buf: &[u8],
@@ -889,25 +923,16 @@ fn visit_plain_utf8(
             }
             continue;
         }
-        let len = buf
-            .get(pos..)
-            .and_then(|s| s.first_chunk::<4>())
-            .ok_or_else(|| IoError::data_corruption("Truncated PLAIN BYTE_ARRAY len"))?;
-        pos += 4;
-        let end = pos
-            .checked_add(u32::from_le_bytes(*len) as usize)
-            .filter(|&e| e <= buf.len())
-            .ok_or_else(|| IoError::data_corruption("Truncated PLAIN BYTE_ARRAY payload"))?;
-        let s = match text.and_then(|page| page.get(pos..end)) {
-            Some(s) => s,
-            None => std::str::from_utf8(&buf[pos..end]).map_err(|e| {
-                IoError::data_corruption(format!("Invalid UTF-8 in parquet PLAIN page: {e}"))
-            })?,
-        };
+        let (start, end) = next_plain_byte_array_range(
+            buf,
+            &mut pos,
+            "Truncated PLAIN BYTE_ARRAY len",
+            "Truncated PLAIN BYTE_ARRAY payload",
+        )?;
+        let s = checked_plain_utf8(text, buf, start, end, "Invalid UTF-8 in parquet PLAIN page")?;
         if keep {
-            emit(Some((pos, s)))?;
+            emit(Some((start, s)))?;
         }
-        pos = end;
     }
     Ok(())
 }
@@ -1146,62 +1171,9 @@ pub(super) fn expand_plain_with_nulls(
 }
 
 pub(super) fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
-    let Some(nb) = nulls else {
-        return vec;
-    };
-    macro_rules! with_nulls {
-        ($variant:ident, $values:expr) => {
-            Vector::Flat(FlatVector::$variant {
-                values: $values,
-                nulls: Some(nb),
-            })
-        };
-    }
-    match vec {
-        Vector::Flat(
-            flat @ (FlatVector::Int8 { .. }
-            | FlatVector::Int16 { .. }
-            | FlatVector::UInt8 { .. }
-            | FlatVector::UInt16 { .. }
-            | FlatVector::UInt32 { .. }
-            | FlatVector::UInt64 { .. }),
-        ) => Vector::Flat(flat.with_validity(Some(nb))),
-
-        Vector::Flat(flat @ FlatVector::Binary { .. }) => {
-            Vector::Flat(flat.with_validity(Some(nb)))
-        }
-        Vector::Flat(FlatVector::Decimal128 {
-            values,
-            precision,
-            scale,
-            ..
-        }) => Vector::Flat(FlatVector::Decimal128 {
-            values,
-            precision,
-            scale,
-            nulls: Some(nb),
-        }),
-        Vector::Flat(FlatVector::Int32 { values, .. }) => with_nulls!(Int32, values),
-        Vector::Flat(FlatVector::Date32 { values, .. }) => with_nulls!(Date32, values),
-        Vector::Flat(FlatVector::Int64 { values, .. }) => with_nulls!(Int64, values),
-        Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
-            with_nulls!(TimestampMicros, values)
-        }
-        Vector::Flat(FlatVector::Float32 { values, .. }) => with_nulls!(Float32, values),
-        Vector::Flat(FlatVector::Float64 { values, .. }) => with_nulls!(Float64, values),
-        Vector::Flat(FlatVector::Boolean { values, len, .. }) => {
-            Vector::Flat(FlatVector::Boolean {
-                values,
-                nulls: Some(nb),
-                len,
-            })
-        }
-        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => Vector::Flat(FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls: Some(nb),
-        }),
-        other => other,
+    match (vec, nulls) {
+        (Vector::Flat(flat), Some(nb)) => Vector::Flat(flat.with_validity(Some(nb))),
+        (vec, _) => vec,
     }
 }
 

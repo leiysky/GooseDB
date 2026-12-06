@@ -111,17 +111,13 @@ fn visit_bytes(
 ) -> exn::Result<(), IoError> {
     let mut pos = 0;
     for _ in 0..values {
-        let start = pos + 4;
-        let length = bytes
-            .get(pos..start)
-            .ok_or_else(|| IoError::data_corruption("Truncated Parquet dictionary length"))?;
-        let length = u32::from_le_bytes(length.try_into().expect("length width")) as usize;
-        let end = start
-            .checked_add(length)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| IoError::data_corruption("Truncated Parquet dictionary value"))?;
+        let (start, end) = super::rle_bitpack::next_plain_byte_array_range(
+            bytes,
+            &mut pos,
+            "Truncated Parquet dictionary length",
+            "Truncated Parquet dictionary value",
+        )?;
         visit(start, end)?;
-        pos = end;
     }
     Ok(())
 }
@@ -132,14 +128,13 @@ fn checked_text<'a>(
     start: usize,
     end: usize,
 ) -> exn::Result<&'a str, IoError> {
-    if let Some(value) = page.and_then(|s| s.get(start..end)) {
-        return Ok(value);
-    }
-    std::str::from_utf8(&bytes[start..end]).map_err(|e| {
-        exn::Exn::new(IoError::data_corruption(format!(
-            "Invalid Parquet dictionary UTF-8: {e}"
-        )))
-    })
+    super::rle_bitpack::checked_plain_utf8(
+        page,
+        bytes,
+        start,
+        end,
+        "Invalid Parquet dictionary UTF-8",
+    )
 }
 
 /// Each end offset needs one word under the native page-size limit. The next value
