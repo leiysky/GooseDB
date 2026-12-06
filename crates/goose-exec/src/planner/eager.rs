@@ -541,19 +541,34 @@ fn join(
             (base, states)
         }
         None if cheaper => {
-            // Each producer must aggregate its own rows before the exchange
-            // replicates them. The final aggregate merges the partial states.
-            if let PhysicalPlan::Exchange {
-                input,
-                partitioning: Partitioning::Broadcast,
-            } = fact.as_ref()
-            {
+            // A producer can send mergeable states when the exchange can route
+            // those states on the same keys. Final above the join combines states
+            // for groups that occurred on more than one producer.
+            let exchange = match fact.as_ref() {
+                PhysicalPlan::Exchange {
+                    input,
+                    partitioning,
+                } => match partitioning {
+                    Partitioning::Broadcast => Some((input, partitioning)),
+                    Partitioning::Hash(route, _)
+                        if !args.is_empty()
+                            && route.iter().all(|key| {
+                                matches!(key, Expr::Column { .. }) && keys.contains(key)
+                            }) =>
+                    {
+                        Some((input, partitioning))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((input, partitioning)) = exchange {
                 let (p, states) =
                     super::aggregate::partial((**input).clone(), keys, &args, Some(&reserved))?;
                 (
                     PhysicalPlan::Exchange {
                         input: Box::new(p),
-                        partitioning: Partitioning::Broadcast,
+                        partitioning: partitioning.clone(),
                     },
                     states,
                 )
@@ -921,7 +936,7 @@ mod tests {
 
     use super::*;
     #[test]
-    fn eager_average_and_integer_sum_broadcast_partial_states() {
+    fn eager_exchange_routes_partial_states_only_on_retained_keys() {
         let values = |names: [&str; 2], n| PhysicalPlan::Values {
             schema: Schema::new(
                 names
@@ -934,63 +949,80 @@ mod tests {
         let dim = values(["pk", "label"], 2);
         let schema = dim.schema().merge(&fact.schema());
         let amount = col_ref(fact.schema().field(1));
-        let input = PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(dim),
-            right: Box::new(PhysicalPlan::Exchange {
-                input: Box::new(fact),
-                partitioning: Partitioning::Broadcast,
-            }),
-            schema: schema.clone(),
-            join_type: JoinType::Inner,
-            on: vec![(col("pk"), col("fk"))],
-            filter: None,
-            null_equals_null: vec![],
-            output_projection: None,
-        };
-        assert!(plan(
-            &input,
-            &[col("label")],
-            &[goose_ir::count_distinct(amount.clone())],
-            &schema,
-            4,
-            &HashMap::new(),
-            None,
-        )
-        .unwrap()
-        .is_none());
-        for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount)] {
-            let rewritten = join(
+        for route in [
+            Partitioning::Broadcast,
+            Partitioning::Hash(vec![col("fk")], 4),
+            Partitioning::Hash(vec![col("amount")], 4),
+        ] {
+            let input = PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(dim.clone()),
+                right: Box::new(PhysicalPlan::Exchange {
+                    input: Box::new(fact.clone()),
+                    partitioning: route.clone(),
+                }),
+                schema: schema.clone(),
+                join_type: JoinType::Inner,
+                on: vec![(col("pk"), col("fk"))],
+                filter: None,
+                null_equals_null: vec![],
+                output_projection: None,
+            };
+            assert!(plan(
                 &input,
                 &[col("label")],
-                &[agg],
+                &[goose_ir::count_distinct(amount.clone())],
+                &schema,
+                4,
                 &HashMap::new(),
                 None,
-                &schema,
-                AggregatePlacement::Distributed,
             )
             .unwrap()
-            .unwrap();
-            let PhysicalPlan::Project { input, .. } = rewritten else {
-                panic!("expected eager projection")
-            };
-            let PhysicalPlan::HashJoin { right, .. } = *input else {
-                panic!("expected join")
-            };
-            let PhysicalPlan::Exchange {
-                input,
-                partitioning: Partitioning::Broadcast,
-            } = *right
-            else {
-                panic!("the join must receive broadcast partial states")
-            };
-            assert!(matches!(
-                *input,
-                PhysicalPlan::HashAgg {
-                    mode: HashAggMode::Partial,
-                    ..
+            .is_none());
+            for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount.clone())] {
+                let rewritten = join(
+                    &input,
+                    &[col("label")],
+                    &[agg],
+                    &HashMap::new(),
+                    None,
+                    &schema,
+                    AggregatePlacement::Distributed,
+                )
+                .unwrap()
+                .unwrap();
+                let PhysicalPlan::Project { input, .. } = rewritten else {
+                    panic!("expected eager projection")
+                };
+                let PhysicalPlan::HashJoin { right, .. } = *input else {
+                    panic!("expected join")
+                };
+                if route == Partitioning::Hash(vec![col("amount")], 4) {
+                    assert!(matches!(
+                        *right,
+                        PhysicalPlan::HashAgg {
+                            mode: HashAggMode::Partial,
+                            ..
+                        }
+                    ));
+                    continue;
                 }
-            ));
+                let PhysicalPlan::Exchange {
+                    input,
+                    partitioning,
+                } = *right
+                else {
+                    panic!("the join must receive exchanged partial states")
+                };
+                assert_eq!(partitioning, route);
+                assert!(matches!(
+                    *input,
+                    PhysicalPlan::HashAgg {
+                        mode: HashAggMode::Partial,
+                        ..
+                    }
+                ));
+            }
         }
     }
 
