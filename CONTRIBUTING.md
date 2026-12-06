@@ -218,7 +218,8 @@ Exercise the public entry point for observable behavior. Put a private invariant
 
 Run `cargo test --locked -p goose-exec --lib layout_property` for the fixed-seed suite.
 Set `PROPTEST_CASES=10000` and `PROPTEST_RNG_SEED` to a recorded unsigned integer
-to replay a longer run. Proptest shrinks a failure and saves its seed in
+to replay a longer run. The nightly SQL correctness workflow logs its random seed and
+runs 10,000 cases per property, including the TCP adaptive join check. Proptest shrinks a failure and saves its seed in
 `proptest-regressions/`; commit the regression file with the fix.
 
 ### Seeded SQL correctness tests

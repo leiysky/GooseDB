@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8bcd3c4c2ed9063119c8807a9c5b84166e2569ceb84e78d0e10dfb6063b19f1a # shrinks to workers_used = 2, extra = []
+cc c0837bae93aa3d7134732ee90198b54c644d4d56f65012029433131f6baac12e # ASOF with one Single input lost matches on the sharded side

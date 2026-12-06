@@ -18,87 +18,13 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::Vector;
 
 use super::super::stage_layout::Layouts;
+use super::layout_test_workers::install;
+use super::layout_test_workers::rows;
+use super::layout_test_workers::with_workers;
 use super::*;
-use crate::planner::properties::Distribution;
 use crate::planner::PhysicalPlan as P;
-
-type Row = Vec<ScalarValue>;
-
-fn rows(batches: &[RowVector]) -> Vec<Row> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            batch.active_indices().map(|i| {
-                batch
-                    .columns
-                    .iter()
-                    .map(|column| column.get_scalar(i))
-                    .collect()
-            })
-        })
-        .collect()
-}
-
-// Install the real exchange output at its physical reader. Keep row and replica
-// identities outside the schema so they cannot change DISTINCT or join semantics.
-fn install(
-    local: &LocalStages<'_>,
-    layouts: &Layouts,
-    schema: &Schema,
-    input: &[Row],
-    part: &Partitioning,
-) -> P {
-    let id = local.state.next_exchange.fetch_add(1, Ordering::Relaxed);
-
-    let source = P::ExchangeSource {
-        exchange_id: id,
-        schema: schema.clone(),
-        has_filter_or_reduction: false,
-        estimated_base_rows: None,
-    };
-
-    layouts.publish(id, part, &source, Distribution::Any);
-    if *part == Partitioning::Single {
-        local.state.single.lock().insert(id);
-    }
-    if *part == Partitioning::Broadcast {
-        local.state.replicated.lock().insert(id);
-    }
-    let rr = Default::default();
-    let mut inboxes = local.inboxes.lock();
-    for row in input {
-        let columns = row
-            .iter()
-            .map(|v| Arc::new(Vector::new_constant(v.clone(), 1)))
-            .collect();
-        let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
-        for (worker, batch) in partition_batch(batch, part, local.workers, &rr).unwrap() {
-            inboxes.entry((worker, id)).or_default().push(batch);
-        }
-    }
-    source
-}
-
-fn with_workers<T>(workers: usize, test: impl FnOnce(&LocalStages<'_>, &Layouts) -> T) -> T {
-    let catalog = HashMap::new();
-    let config = ExecutionConfig::default();
-    let state = StageExchanges::new(&catalog, None);
-
-    test(
-        &LocalStages {
-            execution: 1,
-            workers,
-            state: &state,
-            config: &config,
-            inboxes: Default::default(),
-            output: None,
-        },
-        &Layouts::new(None, 1),
-    )
-}
 
 #[test]
 fn single_and_sharded_join_preserves_every_matching_row() {
@@ -110,7 +36,7 @@ fn single_and_sharded_join_preserves_every_matching_row() {
     let sharded: Vec<_> = (0..4).map(row).collect();
     let mut observations = vec![];
     for single_on_left in [false, true] {
-        with_workers(4, |local, layouts| {
+        with_workers(4, &ExecutionConfig::default(), true, |local, layouts| {
             let single = install(local, layouts, &schema, &[row(99)], &Partitioning::Single);
             let shards = install(
                 local,
@@ -161,34 +87,40 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
     ] {
         for single_left in [true, false] {
             let execute = |workers, peer: Partitioning| {
-                with_workers(workers, |local, layouts| {
-                    let single =
-                        install(local, layouts, &schema, &singleton, &Partitioning::Single);
-                    let other = install(local, layouts, &schema, &shards, &peer);
-                    let (left, right) = if single_left {
-                        (single, other)
-                    } else {
-                        (other, single)
-                    };
-                    let fields =
-                        kind.output_columns(schema.fields.clone(), schema.fields.clone(), |f| {
-                            f.nullable = true
-                        });
-                    let plan = P::HashJoin {
-                        left: Box::new(left),
-                        right: Box::new(right),
-                        on: vec![(col("k"), col("k"))],
-                        join_type: kind,
-                        filter: None,
-                        null_equals_null: vec![],
-                        build_side: Default::default(),
-                        output_projection: None,
-                        schema: Schema::new(fields),
-                    };
-                    let mut result = rows(&local.execute(&plan, layouts, None).unwrap().0);
-                    result.sort();
-                    result
-                })
+                with_workers(
+                    workers,
+                    &ExecutionConfig::default(),
+                    true,
+                    |local, layouts| {
+                        let single =
+                            install(local, layouts, &schema, &singleton, &Partitioning::Single);
+                        let other = install(local, layouts, &schema, &shards, &peer);
+                        let (left, right) = if single_left {
+                            (single, other)
+                        } else {
+                            (other, single)
+                        };
+                        let fields = kind.output_columns(
+                            schema.fields.clone(),
+                            schema.fields.clone(),
+                            |f| f.nullable = true,
+                        );
+                        let plan = P::HashJoin {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            on: vec![(col("k"), col("k"))],
+                            join_type: kind,
+                            filter: None,
+                            null_equals_null: vec![],
+                            build_side: Default::default(),
+                            output_projection: None,
+                            schema: Schema::new(fields),
+                        };
+                        let mut result = rows(&local.execute(&plan, layouts, None).unwrap().0);
+                        result.sort();
+                        result
+                    },
+                )
             };
             let expected = execute(1, Partitioning::Single);
             for peer in [
@@ -210,7 +142,7 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
 fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
     let row = vec![ScalarValue::Int32(7)];
-    with_workers(4, |local, _| {
+    with_workers(4, &ExecutionConfig::default(), true, |local, _| {
         let mut layouts = Layouts::new(None, 1);
         let single = install(
             local,

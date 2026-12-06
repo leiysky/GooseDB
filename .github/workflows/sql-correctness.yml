@@ -23,6 +23,26 @@ permissions:
   contents: read
 
 jobs:
+  layout-properties:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Check distributed layout properties
+        env:
+          PROPTEST_CASES: 10000
+        run: |
+          export PROPTEST_RNG_SEED=$(python3 -c 'import secrets; print(secrets.randbits(64))')
+          echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED"
+          cargo test --locked --release -p goose-exec --lib layout_property
+      - name: Keep minimized regressions
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: layout-property-regressions
+          path: crates/goose-exec/proptest-regressions
+          if-no-files-found: ignore
+
   build:
     runs-on: ubuntu-24.04
     outputs:

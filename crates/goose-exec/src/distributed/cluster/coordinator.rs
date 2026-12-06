@@ -2022,3 +2022,11 @@ mod single_join_tests;
 #[cfg(test)]
 #[path = "stage_layout_tests.rs"]
 mod stage_layout_tests;
+
+#[cfg(test)]
+#[path = "layout_test_workers.rs"]
+mod layout_test_workers;
+
+#[cfg(test)]
+#[path = "layout_execution_tests.rs"]
+mod layout_property_execution;
