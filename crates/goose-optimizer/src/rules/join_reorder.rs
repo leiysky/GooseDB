@@ -120,25 +120,9 @@ impl JoinReorder {
     }
 }
 
-impl OptimizerRule for JoinReorder {
-    fn name(&self) -> &'static str {
-        "JoinReorder"
-    }
-
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        self.optimize_with_stats(plan, None)
-    }
-
-    fn optimize_with_stats(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        self.search(plan, stats, None)
-    }
-}
-
 impl JoinReorder {
+    pub(crate) const NAME: &'static str = "JoinReorder";
+
     pub(crate) fn search(
         &self,
         plan: LogicalPlan,
@@ -1695,9 +1679,7 @@ mod tests {
                 vec![(goose_ir::col("k1"), goose_ir::col("k2"))],
             );
             let expected = plan.schema();
-            let (plan, _) = JoinReorder::LOCAL
-                .optimize_with_stats(plan, Some(&stats))
-                .unwrap();
+            let (plan, _) = JoinReorder::LOCAL.search(plan, Some(&stats), None).unwrap();
             assert_eq!(plan.schema(), expected);
             let join = match &plan {
                 LogicalPlan::Project { input, .. } => input.as_ref(),
@@ -1942,9 +1924,7 @@ mod tests {
             dim_b,
             vec![(col_ref(&using_key), col_ref(&b_key))],
         );
-        let (reordered, changed) = JoinReorder::LOCAL
-            .optimize_with_stats(j2, Some(&stats))
-            .unwrap();
+        let (reordered, changed) = JoinReorder::LOCAL.search(j2, Some(&stats), None).unwrap();
         assert!(
             changed,
             "Expected 3-way JOIN through trivial USING Project to reorder"
@@ -2033,9 +2013,7 @@ mod tests {
                 (col_ref(&inv_date), col_ref(&d2_sk)),
             ],
         );
-        let (reordered, _) = JoinReorder::LOCAL
-            .optimize_with_stats(j3, Some(&stats))
-            .unwrap();
+        let (reordered, _) = JoinReorder::LOCAL.search(j3, Some(&stats), None).unwrap();
         let tree = reordered.display_tree();
         // Neither fact table may be joined on single-key M:N `inv_item_sk = cs_item_sk` alone:
         // the cycle-closing date dimension (`d2`) must join before `inv` and `sales` meet so the

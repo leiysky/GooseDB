@@ -25,6 +25,7 @@ pub use scan::scan_selectivity;
 pub use scan::RowEstimate;
 pub use scan::ScanRows;
 mod range_selectivity;
+pub use bounds::column_literal;
 pub use bounds::disjunction_arms;
 pub use bounds::scan_bounds;
 pub use range_selectivity::estimate_filter_selectivity;

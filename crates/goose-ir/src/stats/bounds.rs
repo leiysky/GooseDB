@@ -44,7 +44,7 @@ pub fn disjunction_arms(expr: &Expr) -> Vec<&Expr> {
     arms(expr, &mut out);
     out
 }
-fn column_literal<'a>(a: &'a Expr, b: &'a Expr) -> Option<(&'a Expr, &'a ScalarValue)> {
+pub fn column_literal<'a>(a: &'a Expr, b: &'a Expr) -> Option<(&'a Expr, &'a ScalarValue)> {
     match (a, b) {
         (c @ Expr::Column { .. }, Expr::Literal(v)) => Some((c, v)),
         _ => None,

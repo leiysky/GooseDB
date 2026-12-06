@@ -21,7 +21,6 @@ use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 pub(super) fn side_predicate(
     expr: &Expr,
@@ -51,12 +50,7 @@ pub(super) fn side_predicate(
     projected.into_iter().reduce(Expr::or)
 }
 
-fn column_literal<'a>(a: &'a Expr, b: &'a Expr) -> Option<(&'a Expr, &'a ScalarValue)> {
-    match (a, b) {
-        (c @ Expr::Column { .. }, Expr::Literal(v)) => Some((c, v)),
-        _ => None,
-    }
-}
+use goose_ir::stats::column_literal;
 
 pub(super) fn fold_equalities(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
     fn terms(expr: &Expr) -> Option<(&Expr, Vec<Expr>)> {
@@ -114,6 +108,7 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::LogicalPlan;
+    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
 
     use super::*;

@@ -88,35 +88,28 @@ fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, Expr)> {
                 map_columns(e, |c| Some(unalias(exprs.get(slot(c, schema)?)?).clone()))?;
             lineage(input, &translated)
         }
-        LogicalPlan::TableScan(scan) => {
-            let mut scan = scan.clone();
-            scan.projection = None;
-            let full_schema = scan.projected_schema();
+        other => {
+            let widened;
+            let (plan, schema) = match other {
+                LogicalPlan::TableScan(scan) => {
+                    let mut scan = scan.clone();
+                    scan.projection = None;
+                    let schema = scan.projected_schema();
+                    widened = LogicalPlan::TableScan(scan);
+                    (&widened, schema)
+                }
+                plan => (plan, plan.schema()),
+            };
             let expr = map_columns(e, |c| {
-                let idx = slot(c, &full_schema)?;
+                let idx = slot(c, &schema)?;
                 Some(col_with_id(
                     ColumnId(u32::try_from(idx + 1).ok()?),
                     None,
                     String::new(),
-                    full_schema.field(idx).data_type.clone(),
+                    schema.field(idx).data_type.clone(),
                 ))
             })?;
-            Some((canonical(&LogicalPlan::TableScan(scan))?, expr))
-        }
-        _ => {
-            let schema = p.schema();
-            Some((
-                canonical(p)?,
-                map_columns(e, |c| {
-                    let idx = slot(c, &schema)?;
-                    Some(col_with_id(
-                        ColumnId(u32::try_from(idx + 1).ok()?),
-                        None,
-                        String::new(),
-                        schema.field(idx).data_type.clone(),
-                    ))
-                })?,
-            ))
+            Some((canonical(plan)?, expr))
         }
     }
 }

@@ -134,6 +134,13 @@ impl Default for Optimizer {
     }
 }
 
+const POST_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
+    &rules::common_subplans::CommonSubplans,
+    &rules::cte::SharedCteFilters,
+    &rules::projection_pruning::FinalProjectionPruning,
+    &RedundantElimination,
+];
+
 impl Optimizer {
     pub fn new() -> Self {
         Self::for_worker_pool(1, 0)
@@ -318,33 +325,42 @@ impl Optimizer {
         )
     }
 
+    fn apply_rules(
+        &self,
+        mut plan: LogicalPlan,
+        rules: &[&dyn OptimizerRule],
+        iteration: usize,
+        stats: Option<&dyn StatisticsProvider>,
+        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        let mut any_changed = false;
+        for &rule in rules {
+            if self.skipped_rule == Some(rule.name()) {
+                continue;
+            }
+            let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
+            observe(iteration, rule.name(), changed, &next_plan);
+            plan = next_plan;
+            any_changed |= changed;
+        }
+        Ok((plan, any_changed))
+    }
+
     fn normalize(
         &self,
         mut plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<(LogicalPlan, usize), IrError> {
-        for rule in &self.normalize_rules {
-            if self.skipped_rule == Some(rule.name()) {
-                continue;
-            }
-            let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
-            observe(0, rule.name(), changed, &next_plan);
-            plan = next_plan;
-        }
+        let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
+        (plan, _) = self.apply_rules(plan, &norm, 0, stats, observe)?;
+        let main: Vec<_> = self.rules.iter().map(|r| r.as_ref()).collect();
         let mut next_iter = 0usize;
         for iteration in 0..self.max_iterations {
             next_iter = iteration + 1;
-            let mut any_changed = false;
-            for rule in &self.rules {
-                if self.skipped_rule == Some(rule.name()) {
-                    continue;
-                }
-                let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
-                observe(iteration, rule.name(), changed, &next_plan);
-                plan = next_plan;
-                any_changed |= changed;
-            }
+            let (next_plan, any_changed) =
+                self.apply_rules(plan, &main, iteration, stats, observe)?;
+            plan = next_plan;
             if !any_changed {
                 break;
             }
@@ -352,21 +368,12 @@ impl Optimizer {
         // Admission and execution must see the same materialized scans and
         // projected widths, including common subplans and grouped membership.
         if self.topology.is_some() {
-            for rule in [
-                &rules::aggregate_membership::GroupedMembership as &dyn OptimizerRule,
+            let pre: &[&dyn OptimizerRule] = &[
+                &rules::aggregate_membership::GroupedMembership,
                 &rules::intersect_inputs::IntersectInputs,
-                &rules::common_subplans::CommonSubplans,
-                &rules::cte::SharedCteFilters,
-                &rules::projection_pruning::FinalProjectionPruning,
-                &RedundantElimination,
-            ] {
-                if self.skipped_rule == Some(rule.name()) {
-                    continue;
-                }
-                let (next, changed) = rule.optimize_with_stats(plan, stats)?;
-                observe(next_iter, rule.name(), changed, &next);
-                plan = next;
-            }
+            ];
+            (plan, _) = self.apply_rules(plan, pre, next_iter, stats, observe)?;
+            (plan, _) = self.apply_rules(plan, POST_LAYOUT_RULES, next_iter, stats, observe)?;
         }
         Ok((plan, next_iter))
     }
@@ -391,31 +398,23 @@ impl Optimizer {
                 }
             }
         }
-        if let Some(rule) = pool.filter(|rule| self.skipped_rule != Some(rule.name())) {
+        if let Some(rule) = pool.filter(|_| self.skipped_rule != Some(JoinReorder::NAME)) {
             let (next, changed) = rule.search(plan, stats, join_trace)?;
-            observe(next_iter, rule.name(), changed, &next);
+            observe(next_iter, JoinReorder::NAME, changed, &next);
             plan = next;
             // Reordering exposes new join inputs for predicate and aggregate
             // placement. Revisit those rules without starting a second search.
             if changed {
-                for dependent in [
-                    &PredicatePushdown as &dyn OptimizerRule,
+                let dependent: &[&dyn OptimizerRule] = &[
+                    &PredicatePushdown,
                     &rules::join_reductions::JoinReductions,
                     &rules::existential::ExistentialSelfJoin,
-                    // Independent join searches can expose the same filtered
-                    // dimension after their candidate trees have been reordered.
-                    &rules::common_subplans::CommonSubplans,
-                    &rules::cte::SharedCteFilters,
-                    &rules::projection_pruning::FinalProjectionPruning,
-                    &RedundantElimination,
-                ] {
-                    if self.skipped_rule == Some(dependent.name()) {
-                        continue;
-                    }
-                    let (next, changed) = dependent.optimize_with_stats(plan, stats)?;
-                    observe(next_iter + 1, dependent.name(), changed, &next);
-                    plan = next;
-                }
+                ];
+                (plan, _) = self.apply_rules(plan, dependent, next_iter + 1, stats, observe)?;
+                // Independent join searches can expose the same filtered
+                // dimension after their candidate trees have been reordered.
+                (plan, _) =
+                    self.apply_rules(plan, POST_LAYOUT_RULES, next_iter + 1, stats, observe)?;
             }
         }
         Ok(plan)
