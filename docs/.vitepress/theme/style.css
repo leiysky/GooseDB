@@ -3935,6 +3935,7 @@ html.dark .flow-widget {
 }
 
 .dag-node.is-hovered,
+.dag-node.is-heat-hovered,
 .dag-node.is-selected {
   opacity: 1;
 }
@@ -3944,6 +3945,20 @@ html.dark .flow-widget {
   stroke: var(--flow-card-border);
   stroke-width: 1;
   transition: stroke 120ms ease, fill 120ms ease;
+}
+
+.dag-node-heat-tint {
+  transition: fill 120ms ease, stroke 120ms ease;
+}
+
+.dag-thread-badge-text {
+  font: 700 8.5px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.dag-node.is-heat-hovered .dag-node-bg {
+  stroke: var(--brand-text);
+  stroke-width: 2;
 }
 
 .dag-node.is-idle .dag-node-bg {
@@ -4074,6 +4089,12 @@ html.dark .flow-widget {
   font-variant-numeric: tabular-nums;
 }
 
+.flow-readout-thread-tag {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--flow-border));
+  color: var(--warn);
+}
+
 .flow-readout-close {
   margin-left: auto;
   display: inline-flex;
@@ -4149,6 +4170,300 @@ html.dark .flow-widget {
 .flow-w-gap {
   color: var(--warn);
   font-weight: 600;
+}
+
+/* Per-Thread CPU Heat Strip */
+.flow-heat-panel {
+  gap: 6px;
+}
+
+.flow-heat-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+  min-height: 22px;
+}
+
+.flow-heat-hd-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vp-doc .flow-widget .flow-heat-title {
+  margin: 0;
+  color: var(--ink);
+  font: 600 12.5px/1.3 var(--font-sans);
+}
+
+.flow-heat-active-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 120px;
+  width: 120px;
+  box-sizing: border-box;
+  padding: 1px 8px;
+  border: 1px solid var(--flow-border);
+  border-radius: 999px;
+  background: var(--flow-canvas-bg);
+  color: var(--ink-2);
+  font: 600 11px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.flow-heat-active-pill.is-zh {
+  flex: 0 0 108px;
+  width: 108px;
+}
+
+.flow-heat-active-pill.is-stall {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.flow-heat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font: 500 11px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.flow-heat-legend-bar {
+  display: inline-block;
+  width: 84px;
+  height: 8px;
+  border-radius: 4px;
+  border: 1px solid var(--flow-border);
+}
+
+.flow-heat-body {
+  padding: 6px 10px 8px 6px;
+  border: 1px solid var(--flow-border-subtle);
+  border-radius: 9px;
+  background: var(--flow-canvas-bg);
+}
+
+.flow-heat-axis-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 3px;
+}
+
+.flow-heat-rail-spacer {
+  flex: 0 0 44px;
+  width: 44px;
+}
+
+.flow-heat-axis {
+  position: relative;
+  flex: 1 1 auto;
+  height: 13px;
+}
+
+.flow-heat-tick {
+  position: absolute;
+  top: 0;
+  color: var(--ink-muted);
+  font: 500 9.5px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.flow-heat-tick.is-start {
+  transform: none;
+}
+
+.flow-heat-tick.is-mid {
+  transform: translateX(-50%);
+}
+
+.flow-heat-tick.is-end {
+  transform: translateX(-100%);
+}
+
+.flow-heat-grid {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.flow-heat-rail {
+  position: relative;
+  flex: 0 0 38px;
+  width: 38px;
+  user-select: none;
+}
+
+.flow-heat-rail-label {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 2px;
+  color: var(--ink-muted);
+  font: 500 8.5px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: color 90ms ease;
+}
+
+.flow-heat-rail-label.is-main {
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 9.5px;
+}
+
+.flow-heat-rail-label.is-hovered {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.flow-heat-rail-sep {
+  position: absolute;
+  left: 4px;
+  right: 0;
+  height: 0;
+  border-top: 1px dashed var(--flow-border);
+  transform: translateY(-0.5px);
+}
+
+.flow-heat-plot-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--flow-border);
+  border-radius: 5px;
+  overflow: hidden;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+  background: var(--flow-card-bg);
+}
+
+.flow-heat-canvas {
+  display: block;
+  width: 100%;
+}
+
+.flow-heat-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1.5px;
+  margin-left: -0.75px;
+  background: #0f172a;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8);
+  pointer-events: none;
+  will-change: transform;
+  z-index: 4;
+}
+
+.flow-heat-playhead-cap {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 0;
+  height: 0;
+  transform: translateX(-50%);
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid #0f172a;
+}
+
+html[data-palette="dark"] .flow-heat-playhead,
+html.dark .flow-heat-playhead {
+  background: #f8fafc;
+  box-shadow: 0 0 0 1px rgba(13, 16, 22, 0.86);
+}
+
+html[data-palette="dark"] .flow-heat-playhead-cap,
+html.dark .flow-heat-playhead-cap {
+  border-top-color: #f8fafc;
+}
+
+.flow-heat-tip {
+  position: absolute;
+  z-index: 8;
+  pointer-events: none;
+  padding: 5px 9px;
+  border: 1px solid var(--flow-border);
+  border-radius: 7px;
+  background: var(--flow-card-bg);
+  box-shadow: var(--flow-shadow-outer);
+  font: 500 11px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+  white-space: nowrap;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-heat-tip-top,
+.flow-heat-tip-bot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.flow-heat-tip-bot {
+  margin-top: 2px;
+}
+
+.flow-heat-tip-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  flex-shrink: 0;
+}
+
+html[data-palette="dark"] .flow-heat-tip-swatch,
+html.dark .flow-heat-tip-swatch {
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.flow-heat-tip-thread {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.flow-heat-tip-sep {
+  color: var(--ink-muted);
+}
+
+.flow-heat-tip-time {
+  color: var(--ink-2);
+}
+
+.flow-heat-tip-cpu {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.flow-heat-tip-op {
+  color: var(--brand-text);
+  font-weight: 600;
+}
+
+.flow-heat-tip-op.is-idle {
+  color: var(--ink-muted);
+  font-weight: 500;
 }
 
 /* Multi-Worker Storage-Tier Swimlane */
@@ -4295,6 +4610,9 @@ html.dark .playhead-head {
   .dag-edge-group,
   .dag-node,
   .dag-node-bg,
+  .dag-node-heat-tint,
+  .flow-heat-active-pill,
+  .flow-heat-rail-label,
   .flow-phase-chip {
     transition: none;
   }

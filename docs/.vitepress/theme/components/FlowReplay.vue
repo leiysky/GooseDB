@@ -15,7 +15,7 @@
 -->
 <script setup lang="ts">
 import { withBase } from 'vitepress'
-import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import {
   computeEdgeStrokeWidth,
   formatOperatorLabel,
@@ -60,6 +60,23 @@ import {
   type SampleGap,
   type WorkerSamplePoint,
 } from '../../flow/parser'
+import {
+  buildHeatLegendGradient,
+  buildThreadHeatMatrix,
+  computeHeatStripRowGeometry,
+  computeOperatorThreadHeat,
+  computeThreadActivityAtTime,
+  hitTestThreadHeatMatrix,
+  sampleOperatorCardHeatColors,
+  sampleThreadHeatColor,
+  type HeatColorMode,
+  type HeatStripRowGeometry,
+  type OperatorCardHeatColors,
+  type OperatorThreadHeat,
+  type ThreadActivitySummary,
+  type ThreadHeatHit,
+  type ThreadHeatMatrix,
+} from '../../flow/threadHeat'
 
 type PresetKey = 'q1' | 'q9' | 'q9-before'
 
@@ -127,13 +144,20 @@ const speed = ref<number>(1)
 const smartPacing = ref<boolean>(true)
 const selectedOpId = ref<string | null>(null)
 const hoveredOpId = ref<string | null>(null)
+const heatHoveredOpId = ref<string | null>(null)
 const prefersReducedMotion = ref<boolean>(false)
+const isDarkMode = ref<boolean>(false)
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const swimlaneSvgRef = ref<SVGSVGElement | null>(null)
 const inlineTimelineSvgRef = ref<SVGSVGElement | null>(null)
+const heatCanvasRef = ref<HTMLCanvasElement | null>(null)
+const heatPlotWrapRef = ref<HTMLDivElement | null>(null)
+const heatCanvasWidth = ref<number>(0)
+const hoveredHeatCell = ref<ThreadHeatHit | null>(null)
+const heatHoverPointer = ref<{ x: number; y: number } | null>(null)
 const isScrubbing = ref<boolean>(false)
-const scrubTarget = ref<'swim' | 'inline'>('swim')
+const scrubTarget = ref<'swim' | 'inline' | 'heat'>('swim')
 
 // Per-edge accumulated dash phases (in SVG units, modulo FLOW_DASH_PERIOD).
 // Accumulated continuously inside the RAF loop so smooth rate changes never
@@ -150,6 +174,14 @@ let lastRafTs = 0
 let lastTextFlushTs = 0
 let reducedMotionAccumMs = 0
 let reducedMotionMql: MediaQueryList | null = null
+let themeObserver: MutationObserver | null = null
+let heatResizeObserver: ResizeObserver | null = null
+
+function syncDarkMode() {
+  if (typeof document === 'undefined') return
+  const el = document.documentElement
+  isDarkMode.value = el.classList.contains('dark') || el.dataset.palette === 'dark'
+}
 
 function syncPlayheadImmediate(nextMs: number) {
   playheadMs.value = nextMs
@@ -324,6 +356,9 @@ function applyParsedTrace(parsed: ParsedFlowTrace, source: PresetKey | 'custom',
   activeSource.value = source
   selectedOpId.value = null
   hoveredOpId.value = null
+  heatHoveredOpId.value = null
+  hoveredHeatCell.value = null
+  heatHoverPointer.value = null
   loadError.value = ''
   if (typeof explicitT === 'number' && Number.isFinite(explicitT)) {
     syncPlayheadImmediate(Math.max(parsed.minT, Math.min(parsed.maxT, explicitT)))
@@ -388,6 +423,14 @@ function onDrop(event: DragEvent) {
 }
 
 onMounted(() => {
+  syncDarkMode()
+  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+    themeObserver = new MutationObserver(syncDarkMode)
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-palette'],
+    })
+  }
   let preset: PresetKey = props.initialQuery
   let explicitT: number | undefined
   if (typeof window !== 'undefined') {
@@ -419,6 +462,14 @@ onBeforeUnmount(() => {
   if (reducedMotionMql) {
     reducedMotionMql.removeEventListener('change', onReducedMotionChange)
     reducedMotionMql = null
+  }
+  if (themeObserver) {
+    themeObserver.disconnect()
+    themeObserver = null
+  }
+  if (heatResizeObserver) {
+    heatResizeObserver.disconnect()
+    heatResizeObserver = null
   }
 })
 
@@ -583,11 +634,110 @@ const throttledVisuals = computed<Record<string, SmoothedOperatorVisual>>(() => 
   return computeSmoothedOperatorVisuals(trace.value, throttledTextMs.value)
 })
 
+const heatColorMode = computed<HeatColorMode>(() => (isDarkMode.value ? 'dark' : 'light'))
+
+const threadHeatMatrix = computed<ThreadHeatMatrix | null>(() => {
+  if (!trace.value) return null
+  return buildThreadHeatMatrix(trace.value)
+})
+
+const heatRowGeom = computed<HeatStripRowGeometry>(() => {
+  const mat = threadHeatMatrix.value
+  if (!mat) return computeHeatStripRowGeometry(0, 0)
+  return computeHeatStripRowGeometry(mat.rowCount, mat.mainRowCount, {
+    mainRowH: 13,
+    workerRowH: 10,
+    mainGapH: 7,
+  })
+})
+
+const heatLegendGradient = computed<string>(() => buildHeatLegendGradient(heatColorMode.value))
+
+const threadActivity = computed<ThreadActivitySummary | null>(() => {
+  const mat = threadHeatMatrix.value
+  if (!mat) return null
+  const t = useThrottledText.value ? throttledTextMs.value : displayTimeMs.value
+  return computeThreadActivityAtTime(mat, t, cursorState.value.inGlobalGap)
+})
+
+const threadActivityLabel = computed<string>(() => {
+  const act = threadActivity.value
+  if (!act) return ''
+  if (cursorState.value.inGlobalGap) {
+    return isZh.value ? '采样缺口' : 'sample gap'
+  }
+  return isZh.value
+    ? `${act.activeThreads} / ${act.totalThreads} 活跃`
+    : `${act.activeThreads} / ${act.totalThreads} active`
+})
+
+const operatorThreadHeat = computed<Record<string, OperatorThreadHeat>>(() => {
+  const tr = trace.value
+  const mat = threadHeatMatrix.value
+  if (!tr || !mat) return {}
+  return computeOperatorThreadHeat(tr, mat, playheadMs.value, {
+    smooth: isPlaying.value && !isScrubbing.value && !prefersReducedMotion.value,
+    inGlobalGap: cursorState.value.inGlobalGap,
+  })
+})
+
+const throttledOperatorThreadHeat = computed<Record<string, OperatorThreadHeat>>(() => {
+  const tr = trace.value
+  const mat = threadHeatMatrix.value
+  if (!tr || !mat) return {}
+  if (!useThrottledText.value) return operatorThreadHeat.value
+  return computeOperatorThreadHeat(tr, mat, throttledTextMs.value, {
+    smooth: true,
+    inGlobalGap: cursorState.value.inGlobalGap,
+  })
+})
+
+const operatorHeatColorsMap = computed<Record<string, OperatorCardHeatColors | null>>(() => {
+  const out: Record<string, OperatorCardHeatColors | null> = {}
+  const heatMap = operatorThreadHeat.value
+  const mode = heatColorMode.value
+  for (const [id, heat] of Object.entries(heatMap)) {
+    out[id] = sampleOperatorCardHeatColors(heat, mode)
+  }
+  return out
+})
+
+function opHeatColors(opId: string): OperatorCardHeatColors | null {
+  return operatorHeatColorsMap.value[opId] ?? null
+}
+
+function nodeThreadBadge(opId: string): {
+  label: string
+  width: number
+  fill: string
+  stroke: string
+  text: string
+  isStall: boolean
+} | null {
+  const heat = throttledOperatorThreadHeat.value[opId]
+  if (!heat || heat.threadCount <= 0) return null
+  const colors = sampleOperatorCardHeatColors(heat, heatColorMode.value)
+  if (!colors) return null
+  const label = `${heat.threadCount}t`
+  const width = label.length >= 3 ? 25 : 20
+  return {
+    label,
+    width,
+    fill: colors.badgeFill,
+    stroke: colors.badgeStroke,
+    text: colors.badgeText,
+    isStall: heat.isSingleThreadHot,
+  }
+}
+
 const activePipelines = computed<Set<number>>(() => {
   const set = new Set<number>()
   if (!currentFrame.value || cursorState.value.inGlobalGap) return set
   for (const [id, op] of Object.entries(currentFrame.value.operators)) {
-    if (op.active || smoothedVisuals.value[id]?.active) set.add(op.pipeline)
+    const heat = operatorThreadHeat.value[id]
+    if (op.active || smoothedVisuals.value[id]?.active || (heat && heat.threadCount > 0)) {
+      set.add(op.pipeline)
+    }
   }
   return set
 })
@@ -1097,6 +1247,7 @@ const hoveredNodeData = computed<{
   topPct: number
   placeBelow: boolean
   summary: string
+  threadSuffix: string
 } | null>(() => {
   if (!hoveredOpId.value || !currentFrame.value) return null
   const node = dagLayout.value.nodes.find((n) => n.id === hoveredOpId.value)
@@ -1125,7 +1276,15 @@ const hoveredNodeData = computed<{
     summary = isZh.value ? `入 ${inR} · 出 ${outR}` : `In ${inR} · Out ${outR}`
   }
 
-  return { node, op, leftPct, topPct, placeBelow, summary }
+  const threadHeat = throttledOperatorThreadHeat.value[node.id]
+  const threadSuffix =
+    threadHeat && threadHeat.threadCount > 0
+      ? isZh.value
+        ? ` · ${threadHeat.threadCount} 线程`
+        : ` · ${threadHeat.threadCount}t`
+      : ''
+
+  return { node, op, leftPct, topPct, placeBelow, summary, threadSuffix }
 })
 
 function toggleSelectOp(node: PositionedNode) {
@@ -1478,6 +1637,289 @@ const inlinePlayheadX = computed(() => {
   return INLINE_PAD_L + playheadFrac.value * INLINE_PLOT_W
 })
 
+// ============================================================================
+// Per-Thread CPU Heat Strip (HiDPI Canvas + 60fps Playhead Hairline + Hit-Test)
+// ============================================================================
+
+const heatColorLutCache: Record<HeatColorMode, string[]> = {
+  light: Array.from({ length: 256 }, (_, i) => sampleThreadHeatColor(i / 255, 'light')),
+  dark: Array.from({ length: 256 }, (_, i) => sampleThreadHeatColor(i / 255, 'dark')),
+}
+
+const heatPlayheadPx = computed<number>(() => {
+  if (heatCanvasWidth.value <= 0) return 0
+  return playheadFrac.value * heatCanvasWidth.value
+})
+
+const heatAxisTicks = computed<Array<{ t: number; pct: number; align: 'start' | 'mid' | 'end' }>>(() => {
+  const mat = threadHeatMatrix.value
+  if (!mat) return []
+  const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
+  const ticks = timeTicks.value
+  return ticks.map((t, idx) => {
+    const pct = Math.max(0, Math.min(100, ((t - timeDomainStart.value) / span) * 100))
+    const align: 'start' | 'mid' | 'end' =
+      idx === 0 ? 'start' : idx === ticks.length - 1 && t === mat.maxT ? 'end' : 'mid'
+    return { t, pct, align }
+  })
+})
+
+function drawHeatCanvas() {
+  const canvas = heatCanvasRef.value
+  const mat = threadHeatMatrix.value
+  const cssW = heatCanvasWidth.value
+  if (!canvas || !mat || cssW <= 0) return
+
+  const geom = heatRowGeom.value
+  const cssH = geom.totalHeight
+  if (cssH <= 0) return
+
+  const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1
+  const targetW = Math.round(cssW * dpr)
+  const targetH = Math.round(cssH * dpr)
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW
+    canvas.height = targetH
+  }
+
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+  const mode = heatColorMode.value
+  const dark = mode === 'dark'
+  const lut = heatColorLutCache[mode]
+
+  ctx.fillStyle = dark ? '#11161f' : '#f4f7fb'
+  ctx.fillRect(0, 0, cssW, cssH)
+
+  const { rowCount, colCount, cpuBusy, present, colStartFrac, colEndFrac, mainRowCount } = mat
+  const colX1 = new Int32Array(colCount)
+  const colW = new Int32Array(colCount)
+  for (let c = 0; c < colCount; c++) {
+    const x1 = Math.floor(colStartFrac[c] * cssW)
+    const x2 = Math.ceil(colEndFrac[c] * cssW)
+    colX1[c] = x1
+    colW[c] = Math.max(1, x2 - x1)
+  }
+
+  for (let r = 0; r < rowCount; r++) {
+    const y = geom.rowTops[r]
+    const h = geom.rowHeights[r]
+    const rowOffset = r * colCount
+    for (let c = 0; c < colCount; c++) {
+      const idx = rowOffset + c
+      if (!present[idx]) continue
+      const bucket = Math.max(0, Math.min(255, Math.round(cpuBusy[idx] * 255)))
+      ctx.fillStyle = lut[bucket]
+      ctx.fillRect(colX1[c], y, colW[c], h)
+    }
+
+    // Subtle scanline divider between worker rows for crisp row separation
+    if (r >= mainRowCount && r < rowCount - 1) {
+      ctx.fillStyle = dark ? 'rgba(9, 13, 20, 0.42)' : 'rgba(255, 255, 255, 0.45)'
+      ctx.fillRect(0, y + h - 0.75, cssW, 0.75)
+    }
+  }
+
+  // Subtle dashed separator between coordinator (`main`) and worker pool
+  if (geom.separatorY !== null) {
+    ctx.save()
+    ctx.fillStyle = dark ? '#0d1016' : '#ffffff'
+    ctx.fillRect(0, geom.rowTops[mainRowCount] - geom.mainGapH, cssW, geom.mainGapH)
+    ctx.strokeStyle = dark ? 'rgba(148, 163, 184, 0.34)' : 'rgba(100, 116, 139, 0.35)'
+    ctx.lineWidth = 1
+    ctx.setLineDash([4, 3])
+    ctx.beginPath()
+    ctx.moveTo(0, geom.separatorY)
+    ctx.lineTo(cssW, geom.separatorY)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Highlight missing-sample global gaps if present
+  if (trace.value && trace.value.globalGaps.length > 0 && mat.durationMs > 0) {
+    ctx.save()
+    ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(100, 116, 139, 0.14)'
+    for (const g of trace.value.globalGaps) {
+      const gx1 = ((g.startMs - mat.minT) / mat.durationMs) * cssW
+      const gx2 = ((g.endMs - mat.minT) / mat.durationMs) * cssW
+      if (gx2 > gx1) {
+        ctx.fillRect(gx1, 0, gx2 - gx1, cssH)
+      }
+    }
+    ctx.restore()
+  }
+
+  // Subtle focus outline on hovered cell & row
+  const hover = hoveredHeatCell.value
+  if (hover && hover.rowIdx < rowCount && hover.colIdx < colCount) {
+    const ry = geom.rowTops[hover.rowIdx]
+    const rh = geom.rowHeights[hover.rowIdx]
+    ctx.fillStyle = dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.06)'
+    ctx.fillRect(0, ry, cssW, rh)
+
+    const cx = colX1[hover.colIdx]
+    const cw = Math.max(3, colW[hover.colIdx])
+    ctx.save()
+    ctx.strokeStyle = dark ? '#f8fafc' : '#0f172a'
+    ctx.lineWidth = 1.5
+    ctx.strokeRect(
+      Math.max(0.75, Math.min(cssW - cw - 0.75, cx)) + 0.25,
+      ry + 0.75,
+      Math.max(2, cw - 0.5),
+      Math.max(2, rh - 1.5),
+    )
+    ctx.restore()
+  }
+}
+
+watch(
+  heatPlotWrapRef,
+  (el) => {
+    if (heatResizeObserver) {
+      heatResizeObserver.disconnect()
+      heatResizeObserver = null
+    }
+    if (!el) {
+      heatCanvasWidth.value = 0
+      return
+    }
+    const updateWidth = () => {
+      const rect = el.getBoundingClientRect()
+      const w = Math.floor(rect.width)
+      if (w > 0 && w !== heatCanvasWidth.value) {
+        heatCanvasWidth.value = w
+      }
+    }
+    updateWidth()
+    if (typeof ResizeObserver !== 'undefined') {
+      heatResizeObserver = new ResizeObserver(updateWidth)
+      heatResizeObserver.observe(el)
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  [threadHeatMatrix, heatColorMode, heatCanvasWidth, hoveredHeatCell],
+  () => {
+    drawHeatCanvas()
+  },
+  { flush: 'post' },
+)
+
+function updateHeatHoverFromPointer(event: PointerEvent) {
+  const mat = threadHeatMatrix.value
+  const wrap = heatPlotWrapRef.value
+  if (!mat || !wrap) return
+  const rect = wrap.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const xPx = event.clientX - rect.left
+  const yPx = event.clientY - rect.top
+  const normX = Math.max(0, Math.min(1, xPx / rect.width))
+  const hit = hitTestThreadHeatMatrix(mat, heatRowGeom.value, normX, yPx)
+  hoveredHeatCell.value = hit
+  heatHoveredOpId.value = hit && hit.present ? hit.op : null
+  heatHoverPointer.value = hit ? { x: xPx, y: yPx } : null
+}
+
+function scrubFromHeatPointer(event: PointerEvent) {
+  if (!trace.value || !heatPlotWrapRef.value) return
+  const rect = heatPlotWrapRef.value.getBoundingClientRect()
+  if (rect.width <= 0) return
+  const rel = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  const rawT = trace.value.minT + rel * trace.value.durationMs
+  syncPlayheadImmediate(Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT)))
+}
+
+function onHeatPointerDown(event: PointerEvent) {
+  if (!trace.value || !threadHeatMatrix.value) return
+  stopPlayback()
+  isScrubbing.value = true
+  scrubTarget.value = 'heat'
+  ;(event.currentTarget as Element).setPointerCapture(event.pointerId)
+  scrubFromHeatPointer(event)
+  updateHeatHoverFromPointer(event)
+}
+
+function onHeatPointerMove(event: PointerEvent) {
+  if (isScrubbing.value && scrubTarget.value === 'heat') {
+    scrubFromHeatPointer(event)
+  }
+  updateHeatHoverFromPointer(event)
+}
+
+function onHeatPointerUp(event: PointerEvent) {
+  if (isScrubbing.value && scrubTarget.value === 'heat') {
+    isScrubbing.value = false
+    try {
+      ;(event.currentTarget as Element).releasePointerCapture(event.pointerId)
+    } catch {
+      // Ignore if capture was already released.
+    }
+  }
+}
+
+function onHeatPointerLeave() {
+  if (isScrubbing.value && scrubTarget.value === 'heat') return
+  hoveredHeatCell.value = null
+  heatHoveredOpId.value = null
+  heatHoverPointer.value = null
+}
+
+const hoveredHeatTooltip = computed<{
+  threadId: string
+  timeLabel: string
+  cpuLabel: string
+  opLabel: string
+  isIdle: boolean
+  swatchColor: string
+  style: Record<string, string>
+} | null>(() => {
+  const hit = hoveredHeatCell.value
+  const ptr = heatHoverPointer.value
+  const plotW = heatCanvasWidth.value
+  const plotH = heatRowGeom.value.totalHeight
+  if (!hit || !ptr || plotW <= 0 || plotH <= 0) return null
+
+  const opLabel = hit.op
+    ? `${opLabelById(hit.op)} (${hit.op})`
+    : isZh.value
+      ? '空闲'
+      : 'idle'
+
+  const estTipW = 224
+  const estTipH = 54
+  const pad = 8
+  const preferRight = ptr.x + 12 + estTipW <= plotW - pad
+
+  const rowTop = heatRowGeom.value.rowTops[hit.rowIdx]
+  const rowBottom = rowTop + heatRowGeom.value.rowHeights[hit.rowIdx]
+  const placeBelow = rowTop < estTipH + pad + 4
+  const rawTop = placeBelow ? rowBottom + 8 : rowTop - estTipH - 8
+  const topPx = Math.max(4, Math.min(Math.max(4, plotH - estTipH - 4), rawTop))
+
+  const style: Record<string, string> = {
+    top: `${Math.round(topPx)}px`,
+  }
+  if (preferRight) {
+    style.left = `${Math.round(Math.max(pad, ptr.x + 12))}px`
+  } else {
+    style.right = `${Math.round(Math.max(pad, plotW - ptr.x + 12))}px`
+  }
+
+  return {
+    threadId: hit.row.id,
+    timeLabel: formatTimeMs(hit.tMs),
+    cpuLabel: `${formatPercent(hit.cpuBusy)} CPU`,
+    opLabel,
+    isIdle: hit.op === null,
+    swatchColor: sampleThreadHeatColor(hit.cpuBusy, heatColorMode.value),
+    style,
+  }
+})
+
 function scrubFromPointer(event: PointerEvent, mode: 'swim' | 'inline') {
   if (!trace.value) return
   const svgEl = mode === 'inline' ? inlineTimelineSvgRef.value : swimlaneSvgRef.value
@@ -1503,7 +1945,7 @@ function onTrackPointerDown(event: PointerEvent, mode: 'swim' | 'inline') {
 }
 
 function onTrackPointerMove(event: PointerEvent) {
-  if (!isScrubbing.value) return
+  if (!isScrubbing.value || scrubTarget.value === 'heat') return
   scrubFromPointer(event, scrubTarget.value)
 }
 
@@ -1924,17 +2366,25 @@ const memoryKpiTooltip = computed(() => {
                       'is-active':
                         (Boolean(opState(node.id)?.active) || Boolean(smoothedVisuals[node.id]?.active)) &&
                         !cursorState.inGlobalGap,
-                      'is-done': isOpCompleted(opState(node.id)) && !smoothedVisuals[node.id]?.active,
+                      'is-thread-hot': Boolean(opHeatColors(node.id)),
+                      'is-heat-hovered': heatHoveredOpId === node.id,
+                      'is-done':
+                        isOpCompleted(opState(node.id)) &&
+                        !smoothedVisuals[node.id]?.active &&
+                        !opHeatColors(node.id),
                       'is-idle':
                         (opState(node.id)?.progress ?? 0) === 0 &&
                         !opState(node.id)?.active &&
-                        !smoothedVisuals[node.id]?.active,
+                        !smoothedVisuals[node.id]?.active &&
+                        !opHeatColors(node.id),
                       'is-dimmed':
                         hasActivePipeline &&
                         !opState(node.id)?.active &&
                         !smoothedVisuals[node.id]?.active &&
+                        !opHeatColors(node.id) &&
                         selectedOpId !== node.id &&
-                        hoveredOpId !== node.id,
+                        hoveredOpId !== node.id &&
+                        heatHoveredOpId !== node.id,
                       'is-selected': selectedOpId === node.id,
                       'is-hovered': hoveredOpId === node.id,
                     }"
@@ -1959,6 +2409,19 @@ const memoryKpiTooltip = computed(() => {
                       rx="8"
                       :filter="`url(#${nodeShadowId})`"
                     />
+                    <rect
+                      v-if="opHeatColors(node.id)"
+                      class="dag-node-heat-tint"
+                      :x="node.x + 0.5"
+                      :y="node.y + 0.5"
+                      :width="node.width - 1"
+                      :height="node.height - 1"
+                      rx="7.5"
+                      :fill="opHeatColors(node.id)!.fill"
+                      :stroke="opHeatColors(node.id)!.stroke"
+                      stroke-width="1.25"
+                      pointer-events="none"
+                    />
 
                     <!-- Operator title + optional table/subtype -->
                     <text
@@ -1978,6 +2441,34 @@ const memoryKpiTooltip = computed(() => {
                     >
                       {{ node.subtitle }}
                     </text>
+
+                    <!-- Non-shifting thread-activity pill straddling top-right corner -->
+                    <g
+                      v-if="nodeThreadBadge(node.id)"
+                      class="dag-node-thread-badge"
+                      :class="{ 'is-stall': nodeThreadBadge(node.id)!.isStall }"
+                      pointer-events="none"
+                    >
+                      <rect
+                        :x="node.x + node.width - nodeThreadBadge(node.id)!.width + 2"
+                        :y="node.y - 7"
+                        :width="nodeThreadBadge(node.id)!.width"
+                        height="14"
+                        rx="7"
+                        :fill="nodeThreadBadge(node.id)!.fill"
+                        :stroke="nodeThreadBadge(node.id)!.stroke"
+                        stroke-width="1"
+                      />
+                      <text
+                        class="dag-thread-badge-text"
+                        :x="node.x + node.width - nodeThreadBadge(node.id)!.width / 2 + 2"
+                        :y="node.y + 3"
+                        text-anchor="middle"
+                        :fill="nodeThreadBadge(node.id)!.text"
+                      >
+                        {{ nodeThreadBadge(node.id)!.label }}
+                      </text>
+                    </g>
                   </g>
                 </g>
 
@@ -2049,7 +2540,7 @@ const memoryKpiTooltip = computed(() => {
                   <span>·</span>
                   <span>{{ formatPercent(hoveredNodeData.op.progress) }}</span>
                   <span>·</span>
-                  <span>{{ opStatusText(hoveredNodeData.op) }}</span>
+                  <span>{{ opStatusText(hoveredNodeData.op) }}{{ hoveredNodeData.threadSuffix }}</span>
                 </div>
                 <div class="flow-hover-tip-rates">{{ hoveredNodeData.summary }}</div>
               </div>
@@ -2064,6 +2555,16 @@ const memoryKpiTooltip = computed(() => {
               <span v-if="selectedOp.table" class="flow-readout-tag">{{ selectedOp.table }}</span>
               <span class="flow-readout-tag">P{{ selectedOp.pipeline }}</span>
               <span class="flow-readout-tag">{{ formatPercent(selectedOp.progress) }} · {{ opStatusText(selectedOp) }}</span>
+              <span
+                v-if="throttledOperatorThreadHeat[selectedOp.op]?.threadCount"
+                class="flow-readout-tag flow-readout-thread-tag"
+              >
+                {{
+                  isZh
+                    ? `${throttledOperatorThreadHeat[selectedOp.op].threadCount} 活跃线程`
+                    : `${throttledOperatorThreadHeat[selectedOp.op].threadCount} active thread${throttledOperatorThreadHeat[selectedOp.op].threadCount === 1 ? '' : 's'}`
+                }}
+              </span>
               <button
                 type="button"
                 class="flow-readout-close"
@@ -2154,6 +2655,153 @@ const memoryKpiTooltip = computed(() => {
                 <template v-else>
                   <span class="flow-w-gap">{{ isZh ? '无样本' : 'gap' }}</span>
                 </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Thread CPU Heat Strip (ONLY rendered when trace contains per-thread telemetry) -->
+        <div v-if="threadHeatMatrix" class="flow-panel flow-heat-panel">
+          <div class="flow-heat-hd">
+            <div class="flow-heat-hd-left">
+              <h3 class="flow-heat-title">
+                {{ isZh ? '线程 CPU 热度' : 'Worker / Thread CPU Heat' }}
+              </h3>
+              <span
+                class="flow-heat-active-pill"
+                :class="{
+                  'is-stall': threadActivity?.isSingleThreadStall,
+                  'is-zh': isZh,
+                }"
+                :title="
+                  isZh
+                    ? '当前时刻 CPU 忙度 ≥ 25% 的活跃线程数'
+                    : 'Active threads (CPU busy >= 25%) at the playhead'
+                "
+              >
+                {{ threadActivityLabel }}
+              </span>
+            </div>
+
+            <div
+              class="flow-heat-legend"
+              :title="
+                isZh
+                  ? '点击或拖动热力图定位时间轴；悬停单元格查看线程、耗时与算子'
+                  : 'Click or drag to scrub; hover any cell to inspect thread, timestamp, CPU, and operator'
+              "
+            >
+              <span class="flow-heat-legend-bound">0%</span>
+              <span class="flow-heat-legend-bar" :style="{ background: heatLegendGradient }" />
+              <span class="flow-heat-legend-bound">100% CPU</span>
+            </div>
+          </div>
+
+          <div class="flow-heat-body">
+            <!-- Linear time axis ticks aligned 1:1 with canvas plot -->
+            <div class="flow-heat-axis-row" aria-hidden="true">
+              <div class="flow-heat-rail-spacer" />
+              <div class="flow-heat-axis">
+                <span
+                  v-for="tick in heatAxisTicks"
+                  :key="`htick-${tick.t}`"
+                  class="flow-heat-tick"
+                  :class="`is-${tick.align}`"
+                  :style="{ left: `${tick.pct.toFixed(3)}%` }"
+                >
+                  {{ formatTimeMs(tick.t) }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Rail + HiDPI Canvas + Continuous 60fps Playhead + Bounded Tooltip -->
+            <div class="flow-heat-grid">
+              <div
+                class="flow-heat-rail"
+                :style="{ height: `${heatRowGeom.totalHeight}px` }"
+              >
+                <span
+                  v-for="(row, rIdx) in threadHeatMatrix.rows"
+                  :key="row.key"
+                  class="flow-heat-rail-label"
+                  :class="{
+                    'is-main': row.isMain,
+                    'is-hovered': hoveredHeatCell?.rowIdx === rIdx,
+                  }"
+                  :style="{
+                    top: `${heatRowGeom.rowTops[rIdx]}px`,
+                    height: `${heatRowGeom.rowHeights[rIdx]}px`,
+                  }"
+                  :title="row.id"
+                >
+                  {{ row.shortLabel }}
+                </span>
+                <span
+                  v-if="heatRowGeom.separatorY !== null"
+                  class="flow-heat-rail-sep"
+                  :style="{ top: `${heatRowGeom.separatorY}px` }"
+                  aria-hidden="true"
+                />
+              </div>
+
+              <div
+                ref="heatPlotWrapRef"
+                class="flow-heat-plot-wrap"
+                :style="{ height: `${heatRowGeom.totalHeight}px` }"
+                role="application"
+                :aria-label="
+                  isZh
+                    ? '线程 CPU 热度时间轴矩阵（点击或拖动以定位，悬停查看单元格详情）'
+                    : 'Per-thread CPU heat timeline matrix (click or drag to scrub, hover to inspect)'
+                "
+                @pointerdown="onHeatPointerDown"
+                @pointermove="onHeatPointerMove"
+                @pointerup="onHeatPointerUp"
+                @pointercancel="onHeatPointerUp"
+                @pointerleave="onHeatPointerLeave"
+              >
+                <canvas
+                  ref="heatCanvasRef"
+                  class="flow-heat-canvas"
+                  :style="{ height: `${heatRowGeom.totalHeight}px` }"
+                />
+
+                <!-- Continuous 60fps playhead hairline (GPU-composited, zero canvas redraws) -->
+                <div
+                  class="flow-heat-playhead"
+                  :style="{ transform: `translate3d(${heatPlayheadPx.toFixed(2)}px, 0, 0)` }"
+                  aria-hidden="true"
+                >
+                  <span class="flow-heat-playhead-cap" />
+                </div>
+
+                <!-- Bounded cell hover tooltip (clamped inside container, never clips or shifts) -->
+                <div
+                  v-if="hoveredHeatTooltip"
+                  class="flow-heat-tip"
+                  :style="hoveredHeatTooltip.style"
+                  role="tooltip"
+                >
+                  <div class="flow-heat-tip-top">
+                    <span
+                      class="flow-heat-tip-swatch"
+                      :style="{ background: hoveredHeatTooltip.swatchColor }"
+                    />
+                    <strong class="flow-heat-tip-thread">{{ hoveredHeatTooltip.threadId }}</strong>
+                    <span class="flow-heat-tip-sep">·</span>
+                    <span class="flow-heat-tip-time">{{ hoveredHeatTooltip.timeLabel }}</span>
+                  </div>
+                  <div class="flow-heat-tip-bot">
+                    <span class="flow-heat-tip-cpu">{{ hoveredHeatTooltip.cpuLabel }}</span>
+                    <span class="flow-heat-tip-sep">·</span>
+                    <span
+                      class="flow-heat-tip-op"
+                      :class="{ 'is-idle': hoveredHeatTooltip.isIdle }"
+                    >
+                      {{ hoveredHeatTooltip.opLabel }}
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

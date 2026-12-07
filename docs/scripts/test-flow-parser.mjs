@@ -54,6 +54,20 @@ import {
   SMART_NORMAL_SPEED,
   SMART_SLOWMO_SPEED,
 } from '../.vitepress/flow/pacing.ts'
+import {
+  buildHeatLegendGradient,
+  buildThreadHeatMatrix,
+  compareThreadIds,
+  computeHeatStripRowGeometry,
+  computeOperatorThreadHeat,
+  computeThreadActivityAtTime,
+  formatThreadShortLabel,
+  hitTestThreadHeatMatrix,
+  sampleOperatorCardHeatColors,
+  sampleThreadHeatColor,
+  sampleThreadHeatRgb,
+  sortThreadIds,
+} from '../.vitepress/flow/threadHeat.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const docsRoot = path.resolve(__dirname, '..')
@@ -867,6 +881,152 @@ function testSmartPacingAndPhases() {
   assert.ok(detectQueryPhases(q1).length >= 2, 'Q1 auto-detects clickable execution phases')
 }
 
+function testThreadHeatMatrixAndOperatorHeat() {
+  // 1. Numeric sorting: main first, then goose-worker-0..15 numerically (never lexicographic!)
+  const shuffled = [
+    'goose-worker-10',
+    'goose-worker-2',
+    'goose-worker-15',
+    'goose-worker-1',
+    'main',
+    'goose-worker-0',
+    'goose-worker-11',
+    'goose-worker-9',
+    'goose-worker-14',
+    'goose-worker-3',
+  ]
+  const sorted = sortThreadIds(shuffled)
+  assert.deepEqual(sorted, [
+    'main',
+    'goose-worker-0',
+    'goose-worker-1',
+    'goose-worker-2',
+    'goose-worker-3',
+    'goose-worker-9',
+    'goose-worker-10',
+    'goose-worker-11',
+    'goose-worker-14',
+    'goose-worker-15',
+  ])
+  assert.ok(compareThreadIds('main', 'goose-worker-0') < 0, 'main always precedes worker-0')
+  assert.ok(compareThreadIds('goose-worker-2', 'goose-worker-10') < 0, 'numeric sort puts worker-2 before worker-10')
+  assert.equal(formatThreadShortLabel('main'), 'main')
+  assert.equal(formatThreadShortLabel('goose-worker-0'), 'w0')
+  assert.equal(formatThreadShortLabel('goose-worker-15'), 'w15')
+
+  // 2. Q1 (no threads[]): returns null cleanly
+  const q1 = parseFlowJsonl(readFileSync(path.join(samplesDir, 'q1.real.jsonl'), 'utf8'))
+  assert.equal(buildThreadHeatMatrix(q1), null, 'Q1 without threads[] returns null heat matrix')
+
+  // 3. Q9 (before #251): single-thread stall around 4,400ms
+  const q9Before = parseFlowJsonl(readFileSync(path.join(samplesDir, 'q9-before251.real.jsonl'), 'utf8'))
+  const beforeMat = buildThreadHeatMatrix(q9Before)
+  assert.ok(beforeMat !== null, 'Q9 before251 builds non-null heat matrix')
+  assert.equal(beforeMat.rowCount, 17, '1 main + 16 worker rows')
+  assert.equal(beforeMat.mainRowCount, 1)
+  assert.equal(beforeMat.workerThreadCount, 16)
+  assert.equal(beforeMat.colCount, q9Before.frames.length)
+  assert.deepEqual(
+    beforeMat.rows.map((r) => r.id),
+    ['main', ...Array.from({ length: 16 }, (_, i) => `goose-worker-${i}`)],
+    'before251 matrix rows are sorted main first then goose-worker-0..15 numerically',
+  )
+  assert.deepEqual(
+    beforeMat.rows.map((r) => r.shortLabel),
+    ['main', ...Array.from({ length: 16 }, (_, i) => `w${i}`)],
+  )
+
+  const stallAct = computeThreadActivityAtTime(beforeMat, 4400)
+  assert.ok(stallAct.activeThreads <= 2 && stallAct.activeThreads >= 1, `stall active threads (${stallAct.activeThreads}) <= 2`)
+  assert.equal(stallAct.activeMainThreads, 1, 'main thread is hot during before251 stall')
+  assert.equal(stallAct.activeWorkerThreads, 0, 'worker pool is idle during before251 stall')
+  assert.equal(stallAct.isSingleThreadStall, true, 'stall frame flagged as single-thread stall')
+
+  const stallCol = stallAct.colIndex
+  const mainCpu = beforeMat.cpuBusy[0 * beforeMat.colCount + stallCol]
+  const mainOp = beforeMat.ops[0 * beforeMat.colCount + stallCol]
+  assert.ok(mainCpu > 0.7, `main cpu_busy (${mainCpu.toFixed(2)}) > 0.7 during stall`)
+  assert.ok(mainOp !== null && mainOp === 'n12', `main active op (${String(mainOp)}) is non-null n12 HashAgg`)
+  let coldWorkers = 0
+  for (let r = 1; r < beforeMat.rowCount; r++) {
+    const wCpu = beforeMat.cpuBusy[r * beforeMat.colCount + stallCol]
+    if (wCpu < 0.15) coldWorkers++
+  }
+  assert.ok(coldWorkers >= 15, `at least 15 workers cold (<0.15 CPU) during stall (got ${coldWorkers})`)
+
+  // Operator card heat during before251 stall: n12 HashAgg is hot with 1t, all shares in [0, 1] and sum <= 1
+  const stallOpHeat = computeOperatorThreadHeat(q9Before, beforeMat, 4400, { smooth: false })
+  assert.equal(stallOpHeat.n12.threadCount, 1, 'HashAgg n12 shows 1 active thread during stall')
+  assert.equal(stallOpHeat.n12.isSingleThreadHot, true, 'HashAgg n12 flagged as single-thread hot during stall')
+  assert.ok(stallOpHeat.n12.visualHeat >= 0.5, 'HashAgg n12 has clearly visible card heat during stall')
+  assert.ok(sampleOperatorCardHeatColors(stallOpHeat.n12, 'light') !== null)
+  assert.ok(sampleOperatorCardHeatColors(stallOpHeat.n12, 'dark') !== null)
+  let stallShareSum = 0
+  for (const h of Object.values(stallOpHeat)) {
+    assert.ok(h.share >= 0 && h.share <= 1, `share ${h.share} bounded in [0, 1]`)
+    assert.ok(h.visualHeat >= 0 && h.visualHeat <= 1, `visualHeat ${h.visualHeat} bounded in [0, 1]`)
+    stallShareSum += h.share
+  }
+  assert.ok(stallShareSum <= 1.0001, `sum of operator shares (${stallShareSum.toFixed(4)}) <= 1`)
+
+  // 4. Q9 (after #251): parallel probe window around 4,060ms
+  const q9After = parseFlowJsonl(readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8'))
+  const afterMat = buildThreadHeatMatrix(q9After)
+  assert.ok(afterMat !== null, 'Q9 after251 builds non-null heat matrix')
+  assert.equal(afterMat.rowCount, 17)
+  assert.equal(afterMat.colCount, q9After.frames.length)
+
+  const probeAct = computeThreadActivityAtTime(afterMat, 4060)
+  assert.ok(
+    probeAct.activeWorkerThreads >= 12,
+    `Q9 after251 probe at ~4060ms has >= 12 active workers (got ${probeAct.activeWorkerThreads})`,
+  )
+  assert.equal(probeAct.isSingleThreadStall, false)
+
+  for (const smooth of [false, true]) {
+    const probeOpHeat = computeOperatorThreadHeat(q9After, afterMat, 4060, { smooth })
+    let sumShare = 0
+    let sumThreads = 0
+    for (const h of Object.values(probeOpHeat)) {
+      assert.ok(h.share >= 0 && h.share <= 1, `probe share (${h.share}) bounded in [0, 1]`)
+      assert.ok(h.visualHeat >= 0 && h.visualHeat <= 1, `probe visualHeat (${h.visualHeat}) bounded in [0, 1]`)
+      sumShare += h.share
+      sumThreads += h.threadCount
+    }
+    assert.ok(sumShare <= 1.0001 && sumShare > 0.5, `probe share sum (${sumShare.toFixed(3)}) sane (smooth=${smooth})`)
+    assert.ok(sumThreads >= 12, `probe operators attribute >= 12 active threads (got ${sumThreads}, smooth=${smooth})`)
+  }
+
+  // 5. Color ramp & hit-test lookup sanity
+  for (const mode of ['light', 'dark']) {
+    const coldRgb = sampleThreadHeatRgb(0, mode)
+    const hotRgb = sampleThreadHeatRgb(1, mode)
+    const coldWarmth = coldRgb[0] - coldRgb[2]
+    const hotWarmth = hotRgb[0] - hotRgb[2]
+    assert.ok(hotWarmth > coldWarmth + 100, `${mode} ramp shifts strongly from cool to hot (${coldWarmth} -> ${hotWarmth})`)
+    assert.ok(sampleThreadHeatColor(0.5, mode).startsWith('rgb('))
+    assert.ok(buildHeatLegendGradient(mode).startsWith('linear-gradient(90deg,'))
+  }
+
+  const geom = computeHeatStripRowGeometry(beforeMat.rowCount, beforeMat.mainRowCount)
+  assert.ok(geom.separatorY !== null && geom.totalHeight > 150)
+  const stallFrac = (beforeMat.timestamps[stallCol] - beforeMat.minT) / beforeMat.durationMs
+  const hitMain = hitTestThreadHeatMatrix(beforeMat, geom, stallFrac, geom.rowTops[0] + 4)
+  assert.ok(hitMain !== null)
+  assert.equal(hitMain.row.id, 'main')
+  assert.equal(hitMain.op, 'n12')
+  assert.ok(hitMain.cpuBusy > 0.7)
+
+  const hitSep = hitTestThreadHeatMatrix(beforeMat, geom, stallFrac, geom.separatorY)
+  assert.equal(hitSep, null, 'clicking inside separator gap returns null')
+
+  const hitWorker7 = hitTestThreadHeatMatrix(beforeMat, geom, stallFrac, geom.rowTops[8] + 4)
+  assert.ok(hitWorker7 !== null)
+  assert.equal(hitWorker7.row.id, 'goose-worker-7')
+  assert.equal(hitWorker7.op, null)
+  assert.ok(hitWorker7.cpuBusy < 0.15)
+}
+
 testRealSampleQ1()
 testRealSampleQ9()
 testRealSampleQ9Before251()
@@ -879,5 +1039,6 @@ testFormattersAndHelpers()
 testFrameInterpolation()
 testSmoothingAndBurstDecayTail()
 testSmartPacingAndPhases()
+testThreadHeatMatrixAndOperatorHeat()
 
-console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, interpolation & flow speed, global edge width, temporal smoothing + 500ms decay tail, smart pacing & phase chapters passed)')
+console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, interpolation & flow speed, global edge width, temporal smoothing + 500ms decay tail, smart pacing & phase chapters, thread heat matrix & operator card heat passed)')
