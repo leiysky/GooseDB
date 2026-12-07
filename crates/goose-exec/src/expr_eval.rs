@@ -566,6 +566,7 @@ fn gather_try_result(
 #[stacksafe]
 /// Returns `true` when evaluating `expr` through `eval_expr_with_active(..., active)`
 /// never triggers a runtime error on unselected rows.
+#[stacksafe]
 fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
     match expr {
         Expr::Column { .. } | Expr::Literal(_) => true,
@@ -607,6 +608,7 @@ fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
     }
 }
 
+#[stacksafe]
 pub(crate) fn filter_with<'a>(
     expr: &'a Expr,
     batch: &RowVector,

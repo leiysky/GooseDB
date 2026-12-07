@@ -148,6 +148,7 @@ fn compact_value(
 
 /// Returns `true` if `expr` cannot fail on `batch.selection` because every fallible
 /// sub-expression has already succeeded and been cached on `batch.selection`.
+#[stacksafe::stacksafe]
 fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
     if expr.is_infallible() || cache.iter().any(|(key, _)| *key == expr) {
         return true;
@@ -181,6 +182,7 @@ fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
 
 /// The cache contains masks on the original active domain. A fallible right
 /// conjunct still evaluates only on rows selected by its left conjunct.
+#[stacksafe::stacksafe]
 fn predicate_mask<'a>(
     expr: &'a Expr,
     batch: &RowVector,
