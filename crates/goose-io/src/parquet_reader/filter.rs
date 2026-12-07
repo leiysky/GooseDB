@@ -851,6 +851,17 @@ pub(super) fn select_prefetch_columns(
     cols
 }
 
+/// Minimum estimated combined row-group selectivity required before local NVMe background
+/// prefetch speculatively reads payload columns alongside filter columns.
+///
+/// Unlike remote object storage (where avoiding a multi-millisecond TTFB round-trip justifies
+/// fetching payload whenever `E[surviving] >= 1.0`), local NVMe has sub-millisecond latency:
+/// fetching large payload columns ahead of a selective filter wastes NVMe bandwidth, memory,
+/// and CPU on rows/row-groups that the filter eliminates. Below this threshold, local prefetch
+/// fetches only active filter columns and leaves payload columns to post-filter coalesced reads
+/// on surviving row groups.
+pub(super) const LOCAL_PREFETCH_PAYLOAD_MIN_SELECTIVITY: f64 = 0.10;
+
 /// File-scoped precomputed filter metadata for O(1) per-RG prefetch column selection.
 ///
 /// Hoists schema lookup, `scan_runtime_filters`, `EarlyPredicate` construction, and
@@ -859,6 +870,7 @@ pub(super) fn select_prefetch_columns(
 /// Parquet RG statistics on every row group.
 pub(super) struct PrefetchColumnSelector {
     all_cols: Vec<usize>,
+    all_filter_cols: Vec<usize>,
     filter_groups: Vec<(usize, DataType, Vec<EarlyPredicate>, i64)>,
 }
 
@@ -890,8 +902,10 @@ impl PrefetchColumnSelector {
             .collect();
         filter_groups.sort_unstable_by_key(|(col_idx, _, _, _)| *col_idx);
 
+        let mut all_filter_cols = Vec::with_capacity(filter_groups.len());
         let mut all_cols = Vec::with_capacity(proj_indices.len() + filter_groups.len());
         for &(col_idx, _, _, _) in &filter_groups {
+            push_unique_col(&mut all_filter_cols, col_idx);
             push_unique_col(&mut all_cols, col_idx);
         }
         for &ci in proj_indices {
@@ -900,6 +914,7 @@ impl PrefetchColumnSelector {
 
         Self {
             all_cols,
+            all_filter_cols,
             filter_groups,
         }
     }
@@ -911,19 +926,48 @@ impl PrefetchColumnSelector {
             .is_ok()
     }
 
-    /// Selects the columns to prefetch for one surviving row group using its already-cached
-    /// [`ColumnStats`]. On the common path (`filter_groups.is_empty()` or `E[surviving] >= 1.0`),
-    /// returns `Cow::Borrowed(&self.all_cols)` with zero heap allocations.
+    /// Selects the columns to prefetch for one surviving row group on remote object storage.
+    /// On the common path (`filter_groups.is_empty()` or `E[surviving] >= 1.0`), returns
+    /// `Cow::Borrowed(&self.all_cols)` with zero heap allocations.
     pub(super) fn select_for_rg<'a>(
         &'a self,
         rg_meta: &RowGroupMetaData,
         rg_stats: &[Option<ColumnStats>],
         rg_rows: usize,
     ) -> std::borrow::Cow<'a, [usize]> {
+        self.select_for_rg_with_payload_threshold(rg_meta, rg_stats, rg_rows, None)
+    }
+
+    /// Selects the columns to prefetch for one surviving row group on local NVMe storage.
+    /// When `combined_sel < LOCAL_PREFETCH_PAYLOAD_MIN_SELECTIVITY`, withholds payload columns
+    /// and prefetches only active filter columns so selective scans never speculatively read
+    /// unused payload bytes ahead of filtering.
+    pub(super) fn select_for_local_rg<'a>(
+        &'a self,
+        rg_meta: &RowGroupMetaData,
+        rg_stats: &[Option<ColumnStats>],
+        rg_rows: usize,
+    ) -> std::borrow::Cow<'a, [usize]> {
+        self.select_for_rg_with_payload_threshold(
+            rg_meta,
+            rg_stats,
+            rg_rows,
+            Some(LOCAL_PREFETCH_PAYLOAD_MIN_SELECTIVITY),
+        )
+    }
+
+    fn select_for_rg_with_payload_threshold<'a>(
+        &'a self,
+        rg_meta: &RowGroupMetaData,
+        rg_stats: &[Option<ColumnStats>],
+        rg_rows: usize,
+        min_payload_selectivity: Option<f64>,
+    ) -> std::borrow::Cow<'a, [usize]> {
         if self.filter_groups.is_empty() {
             return std::borrow::Cow::Borrowed(&self.all_cols);
         }
         let mut combined_sel = 1.0f64;
+        let mut any_tautology = false;
         for &(col_idx, ref dt, ref preds, _) in &self.filter_groups {
             let column = rg_meta.column(col_idx);
             let non_null = column.column_descr().max_def_level() == 0
@@ -933,12 +977,33 @@ impl PrefetchColumnSelector {
                 .iter()
                 .all(|p| is_rg_tautology(p, dt, non_null, col_stats));
             if all_tautology {
+                any_tautology = true;
                 continue;
             }
             combined_sel *= stage_rg_selectivity(preds, dt, non_null, col_stats);
         }
-        if combined_sel * (rg_rows as f64) >= 1.0 {
-            return std::borrow::Cow::Borrowed(&self.all_cols);
+        let expected_surviving = combined_sel * (rg_rows as f64);
+        if expected_surviving >= 1.0 {
+            if min_payload_selectivity.is_none_or(|min_sel| combined_sel >= min_sel) {
+                return std::borrow::Cow::Borrowed(&self.all_cols);
+            }
+            if !any_tautology {
+                return std::borrow::Cow::Borrowed(&self.all_filter_cols);
+            }
+            let mut active_filters = Vec::with_capacity(self.filter_groups.len());
+            for &(col_idx, ref dt, ref preds, _) in &self.filter_groups {
+                let column = rg_meta.column(col_idx);
+                let non_null = column.column_descr().max_def_level() == 0
+                    || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
+                let col_stats = rg_stats.get(col_idx).and_then(Option::as_ref);
+                if !preds
+                    .iter()
+                    .all(|p| is_rg_tautology(p, dt, non_null, col_stats))
+                {
+                    push_unique_col(&mut active_filters, col_idx);
+                }
+            }
+            return std::borrow::Cow::Owned(active_filters);
         }
 
         // Ultra-selective regime (`E[surviving] < 1.0`): rank active filter stages by cost
@@ -1121,6 +1186,82 @@ mod prefetch_selector_tests {
             PrefetchColumnSelector::new(&proj, &schema, std::slice::from_ref(&ultra_rf), &[]);
         let got_ultra = ultra_selector.select_for_rg(&rg_meta, &rg_stats, rg_rows);
         assert_eq!(got_ultra.as_ref(), expected_ultra.as_slice());
+        assert_eq!(got_ultra.as_ref(), &[1usize]);
+    }
+
+    #[test]
+    fn local_prefetch_selector_withholds_payload_on_selective_scans() {
+        let schema = Schema::new(
+            (0..6)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+                .collect(),
+        );
+        let rg_rows = 122_880usize;
+        let rg_meta = test_rg_meta(6, rg_rows as i64);
+        let rg_stats: Vec<Option<ColumnStats>> = (0..6)
+            .map(|_| {
+                Some(ColumnStats {
+                    min: Some(ScalarValue::Int64(1)),
+                    max: Some(ScalarValue::Int64(10_000_000)),
+                    null_count: Some(0),
+                })
+            })
+            .collect();
+        let proj = [0usize, 1, 2, 3, 4];
+
+        // 1. Broad scan (`combined_sel = 0.25 >= 0.10`): local prefetch reads all filter + payload
+        //    columns with zero allocation (`Cow::Borrowed`).
+        let broad_rf = RuntimeFilter::from_i64_range("c1", 1, 5_000_000, 0.25);
+        let broad_sel =
+            PrefetchColumnSelector::new(&proj, &schema, std::slice::from_ref(&broad_rf), &[]);
+        let got_broad = broad_sel.select_for_local_rg(&rg_meta, &rg_stats, rg_rows);
+        assert!(matches!(got_broad, Cow::Borrowed(_)));
+        let mut broad_sorted = got_broad.to_vec();
+        broad_sorted.sort_unstable();
+        assert_eq!(broad_sorted, vec![0, 1, 2, 3, 4]);
+
+        // 2. Selective scan (`combined_sel = 0.02 < 0.10`, yet `E[surviving] = 2457 >= 1.0`, like
+        //    Q06 / Q12 / Q14 / DS07 / DS27): object-store still prefetches all columns to save
+        //    TTFB, whereas local NVMe prefetches ONLY active filter columns (`c0`, `c1`) with zero
+        //    allocation (`Cow::Borrowed`) and leaves payload (`c2`, `c3`, `c4`) for post-filter
+        //    coalesced reads.
+        let sel_keys: Vec<i64> = (1..=1_000i64).map(|x| x * 5_000).collect();
+        let sel_rf = RuntimeFilter::from_i64_keys("c1", &sel_keys).with_selectivity(0.04);
+        let sel_filters = vec![col("c0").lt(lit(5_000_000i64))];
+        let selective = PrefetchColumnSelector::new(
+            &proj,
+            &schema,
+            std::slice::from_ref(&sel_rf),
+            &sel_filters,
+        );
+        let got_obj = selective.select_for_rg(&rg_meta, &rg_stats, rg_rows);
+        assert_eq!(got_obj.len(), 5);
+        let got_local = selective.select_for_local_rg(&rg_meta, &rg_stats, rg_rows);
+        assert!(matches!(got_local, Cow::Borrowed(_)));
+        assert_eq!(got_local.as_ref(), &[0usize, 1usize]);
+
+        // 3. Tautology + selective filter (`c0 >= 1` is tautological on this RG; `c1` RF = 0.04):
+        //    local prefetch skips both payload columns AND the tautology filter column `c0`.
+        let taut_filters = vec![col("c0").gte(lit(1i64))];
+        let taut_sel = PrefetchColumnSelector::new(
+            &proj,
+            &schema,
+            std::slice::from_ref(&sel_rf),
+            &taut_filters,
+        );
+        let got_taut = taut_sel.select_for_local_rg(&rg_meta, &rg_stats, rg_rows);
+        assert_eq!(got_taut.as_ref(), &[1usize]);
+
+        // 4. Ultra-selective (`E[surviving] < 1.0`): local prefetch also takes only the ranked
+        //    filter prefix.
+        let ultra_rf = RuntimeFilter::from_i64_range("c1", 42, 42, 1e-7);
+        let ultra_sel = PrefetchColumnSelector::new(
+            &proj,
+            &schema,
+            std::slice::from_ref(&ultra_rf),
+            &sel_filters,
+        );
+        let got_ultra = ultra_sel.select_for_local_rg(&rg_meta, &rg_stats, rg_rows);
         assert_eq!(got_ultra.as_ref(), &[1usize]);
     }
 }

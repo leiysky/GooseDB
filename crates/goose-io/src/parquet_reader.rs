@@ -2496,9 +2496,10 @@ impl ParquetTableSource {
                 pages.is_none(),
                 num_morsels_in_rg > 0,
             ) {
-                let prefetch_cols = selector.select_for_rg(rg_meta, &cf.rg_stats[rg_idx], rg_rows);
                 match rg_plans {
                     PlannedPrefetch::Object(plans) => {
+                        let prefetch_cols =
+                            selector.select_for_rg(rg_meta, &cf.rg_stats[rg_idx], rg_rows);
                         let rg_plan = RgPrefetchPlan::from_column_indices(
                             cf.key.clone(),
                             cf.file_size,
@@ -2521,6 +2522,11 @@ impl ParquetTableSource {
                     }
                     PlannedPrefetch::Local(plans) => {
                         if let Some(pread) = &cf.pread {
+                            let prefetch_cols = selector.select_for_local_rg(
+                                rg_meta,
+                                &cf.rg_stats[rg_idx],
+                                rg_rows,
+                            );
                             let rg_plan = LocalRgPrefetchPlan::from_column_indices(
                                 pread.clone(),
                                 rg_meta,

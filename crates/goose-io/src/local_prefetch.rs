@@ -97,6 +97,25 @@ pub struct LocalRgPrefetchPlan {
     pub cols: Vec<(usize, u64, usize)>,
     /// Number of `ParquetMorsel`s referencing this RG slot.
     pub morsel_count: usize,
+    /// True when at least two non-empty column chunks are strictly adjacent on disk and can
+    /// be merged into fewer `pread` syscalls.
+    pub has_adjacent_spans: bool,
+}
+
+fn has_adjacent_column_spans(cols: &[(usize, u64, usize)]) -> bool {
+    if cols.len() < 2 {
+        return false;
+    }
+    let mut intervals: Vec<(u64, u64)> = cols
+        .iter()
+        .filter(|&&(_, _, len)| len > 0)
+        .filter_map(|&(_, start, len)| start.checked_add(len as u64).map(|end| (start, end)))
+        .collect();
+    if intervals.len() < 2 {
+        return false;
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    intervals.windows(2).any(|w| w[0].1 == w[1].0)
 }
 
 impl LocalRgPrefetchPlan {
@@ -116,11 +135,24 @@ impl LocalRgPrefetchPlan {
                 Ok((ci, start, len))
             })
             .collect::<exn::Result<Vec<_>, IoError>>()?;
+        let has_adjacent_spans = has_adjacent_column_spans(&cols);
         Ok(Self {
             file,
             cols,
             morsel_count,
+            has_adjacent_spans,
         })
+    }
+
+    #[cfg(test)]
+    fn for_test(file: PreadFile, cols: Vec<(usize, u64, usize)>, morsel_count: usize) -> Self {
+        let has_adjacent_spans = has_adjacent_column_spans(&cols);
+        Self {
+            file,
+            cols,
+            morsel_count,
+            has_adjacent_spans,
+        }
     }
 
     fn total_bytes(&self) -> usize {
@@ -249,6 +281,31 @@ pub(crate) fn read_local_ranges_coalesced(
         return Ok(Vec::new());
     }
     let file_len = parquet::file::reader::Length::len(file);
+    if ranges.len() == 1 {
+        let range = ranges[0];
+        if range.end().is_none_or(|end| end > file_len) {
+            exn::bail!(IoError::data_corruption(format!(
+                "Local Parquet column chunk {range:?} exceeds file length {file_len}"
+            )));
+        }
+        if range.len == 0 {
+            return Ok(vec![Bytes::new()]);
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            exn::bail!(IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Local Parquet prefetch cancelled",
+            ));
+        }
+        let bytes = if let Some(pool) = pool {
+            let mut pooled = pool.acquire(range.len, charge.cloned());
+            file.read_exact_at(range.start, pooled.as_mut_slice())?;
+            Bytes::from_owner(pooled)
+        } else {
+            file.read_bytes_at(range.start, range.len)?
+        };
+        return Ok(vec![bytes]);
+    }
     for range in ranges {
         if range.end().is_none_or(|end| end > file_len) {
             exn::bail!(IoError::data_corruption(format!(
@@ -383,18 +440,19 @@ fn fetch_plan_chunks(
 }
 
 struct SlotPermits {
-    /// Held while the slot is in-flight or waiting unclaimed in the lookahead buffer.
-    /// Released immediately when a compute worker claims the slot so the driver
-    /// pipelines the next RG ahead of decompression/decoding.
-    lookahead: Option<OwnedSemaphorePermit>,
-    /// Held until all morsels sharing this RG retire so total prefetched bytes stay bounded.
+    /// Held while the slot is unclaimed in background flight or waiting in the lookahead buffer.
+    /// Released immediately when a compute worker claims the slot so the driver keeps `depth`
+    /// unclaimed slots pipelined ahead of active workers.
+    _lookahead: OwnedSemaphorePermit,
+    /// Held while the slot is unclaimed so speculative buffered bytes stay bounded without
+    /// stalling lookahead while compute workers decode active row groups.
     _bytes: OwnedSemaphorePermit,
 }
 
 enum SlotState {
     Pending,
     InFlight {
-        claimed: bool,
+        permits: Option<SlotPermits>,
     },
     Complete {
         result: Result<Arc<Chunks>, IoError>,
@@ -404,6 +462,9 @@ enum SlotState {
 }
 
 struct RgSlot {
+    /// Set once the slot is started by background prefetch, claimed by a demand worker, or
+    /// retired, letting the prefetch driver skip already-handled slots without locking.
+    claimed: AtomicBool,
     state: Mutex<SlotState>,
     cvar: Condvar,
     remaining_morsels: AtomicUsize,
@@ -412,6 +473,7 @@ struct RgSlot {
 impl RgSlot {
     fn new(morsel_count: usize) -> Self {
         Self {
+            claimed: AtomicBool::new(false),
             state: Mutex::new(SlotState::Pending),
             cvar: Condvar::new(),
             remaining_morsels: AtomicUsize::new(morsel_count),
@@ -419,6 +481,7 @@ impl RgSlot {
     }
 
     fn retire(&self) {
+        self.claimed.store(true, Ordering::Release);
         let previous = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let previous = std::mem::replace(&mut *guard, SlotState::Released);
@@ -440,7 +503,6 @@ struct LocalPrefetchHubInner {
     coalesce: CoalesceOptions,
     plans: Vec<LocalRgPrefetchPlan>,
     slots: Vec<RgSlot>,
-    high_water: AtomicUsize,
     cancelled: AtomicBool,
     lookahead_sem: Arc<Semaphore>,
     global_bg_sem: Arc<Semaphore>,
@@ -457,7 +519,6 @@ struct LocalPrefetchHubInner {
 struct BlockingFetchGuard {
     inner: Arc<LocalPrefetchHubInner>,
     slot_id: usize,
-    permits: Option<SlotPermits>,
     finished: bool,
 }
 
@@ -469,7 +530,6 @@ impl Drop for BlockingFetchGuard {
                 Err(exn::Exn::new(IoError::data_corruption(
                     "Local Parquet prefetch task cancelled or panicked",
                 ))),
-                None,
             );
         }
     }
@@ -507,9 +567,9 @@ impl LocalPrefetchHubInner {
         state: &mut SlotState,
         permits: SlotPermits,
         bg_permit: OwnedSemaphorePermit,
-    ) -> bool {
+    ) -> Result<(), (SlotPermits, OwnedSemaphorePermit)> {
         if !matches!(state, SlotState::Pending) || self.is_cancelled() {
-            return false;
+            return Err((permits, bg_permit));
         }
         let mut charge = None;
         if let Some(budget) = &self.memory {
@@ -520,16 +580,18 @@ impl LocalPrefetchHubInner {
                 .is_err()
             {
                 // Skip speculative work under memory pressure; demand reads retry cleanly.
-                return false;
+                return Err((permits, bg_permit));
             }
             charge = Some(Arc::new(memory));
         }
 
-        *state = SlotState::InFlight { claimed: false };
+        self.slots[slot_id].claimed.store(true, Ordering::Release);
+        *state = SlotState::InFlight {
+            permits: Some(permits),
+        };
         let safety = BlockingFetchGuard {
             inner: Arc::clone(self),
             slot_id,
-            permits: Some(permits),
             finished: false,
         };
         let host = Arc::clone(&self.host);
@@ -576,74 +638,81 @@ impl LocalPrefetchHubInner {
                 }
                 res
             };
-            let permits = safety.permits.take();
-            safety.inner.finish_slot(slot_id, result, permits);
+            safety.inner.finish_slot(slot_id, result);
             safety.finished = true;
         });
         drop(handle);
-        true
+        Ok(())
     }
 
-    fn finish_slot(
-        &self,
-        slot_id: usize,
-        result: exn::Result<Chunks, IoError>,
-        mut permits: Option<SlotPermits>,
-    ) {
+    fn finish_slot(&self, slot_id: usize, result: exn::Result<Chunks, IoError>) {
         let slot = &self.slots[slot_id];
-        let mut released_lookahead = None;
+        let mut dropped_permits = None;
         {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let SlotState::InFlight { claimed } = *state {
-                if claimed {
-                    if let Some(p) = permits.as_mut() {
-                        released_lookahead = p.lookahead.take();
-                    }
-                }
+            if let SlotState::InFlight { permits } = &mut *state {
+                let carried = permits.take();
+                let complete_result = result.map(Arc::new).map_err(|e| (*e).clone());
+                let kept_permits = if complete_result.is_ok() {
+                    carried
+                } else {
+                    dropped_permits = carried;
+                    None
+                };
                 *state = SlotState::Complete {
-                    result: result.map(Arc::new).map_err(|e| (*e).clone()),
-                    permits,
+                    result: complete_result,
+                    permits: kept_permits,
                 };
                 slot.cvar.notify_all();
-            } else {
-                // Slot was already retired while in flight; drop permits outside the lock.
-                released_lookahead = permits.and_then(|mut p| p.lookahead.take());
             }
         }
-        drop(released_lookahead);
+        drop(dropped_permits);
     }
 
     fn get_slot_blocking(
         self: &Arc<Self>,
         slot_id: usize,
     ) -> exn::Result<Option<Arc<Chunks>>, IoError> {
-        self.high_water.fetch_max(slot_id + 1, Ordering::AcqRel);
         let slot = self
             .slots
             .get(slot_id)
             .ok_or_else(|| IoError::transport(format!("Unknown local prefetch slot {slot_id}")))?;
+        let plan = &self.plans[slot_id];
         let mut run_demand = false;
-        let mut released_lookahead = None;
+        let mut released_permits = None;
         let immediate = {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match &mut *state {
                     SlotState::Complete { result, permits } => {
-                        if let Some(p) = permits.as_mut() {
-                            released_lookahead = p.lookahead.take();
-                        }
+                        released_permits = permits.take();
                         break Some(result.clone().map(Some).map_err(exn::Exn::new));
                     }
                     SlotState::Released => break Some(Ok(None)),
                     SlotState::Pending => {
-                        // Claim directly on the calling worker (zero thread-hop overhead,
-                        // zero deadlock even when lookahead/byte permits are saturated).
-                        *state = SlotState::InFlight { claimed: true };
+                        slot.claimed.store(true, Ordering::Release);
+                        // Demand reads never wait on background prefetch semaphores. When a
+                        // single-morsel RG has no adjacent column spans to coalesce, release
+                        // immediately so the worker streams directly through `PreadFile` with
+                        // zero buffer-pool/map overhead and full stage-by-stage early exit.
+                        if plan.morsel_count <= 1 && !plan.has_adjacent_spans {
+                            *state = SlotState::Released;
+                            break Some(Ok(None));
+                        }
+                        *state = SlotState::InFlight { permits: None };
                         run_demand = true;
                         break None;
                     }
-                    SlotState::InFlight { claimed } => {
-                        *claimed = true;
+                    SlotState::InFlight { permits } => {
+                        // A worker is now actively waiting on this slot; immediately release
+                        // its unclaimed lookahead/byte permits outside the slot lock so the
+                        // driver keeps pipelining ahead without stalling.
+                        if let Some(p) = permits.take() {
+                            drop(state);
+                            drop(p);
+                            state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         state = match self.deadline.remaining_ms() {
                             Some(0) => exn::bail!(IoError::new(
                                 goose_ir::ErrorCode::Cancelled,
@@ -661,7 +730,7 @@ impl LocalPrefetchHubInner {
                 }
             }
         };
-        drop(released_lookahead);
+        drop(released_permits);
         if let Some(res) = immediate {
             return res;
         }
@@ -669,17 +738,13 @@ impl LocalPrefetchHubInner {
         let mut demand_guard = BlockingFetchGuard {
             inner: Arc::clone(self),
             slot_id,
-            permits: None,
             finished: false,
         };
         let charge = match &self.memory {
             Some(budget) => {
                 let mut memory = crate::memory::IoMemoryCharge::new(Some(budget.clone()));
                 if memory
-                    .grow_to(
-                        self.plans[slot_id].total_bytes(),
-                        "Local Parquet coalesced read",
-                    )
+                    .grow_to(plan.total_bytes(), "Local Parquet coalesced read")
                     .is_err()
                 {
                     // Under tight memory limits, fall back to column-by-column streaming reads
@@ -693,7 +758,7 @@ impl LocalPrefetchHubInner {
             None => None,
         };
         let result = fetch_plan_chunks(
-            &self.plans[slot_id],
+            plan,
             self.coalesce,
             Some(&self.buf_pool),
             charge.as_ref(),
@@ -810,7 +875,6 @@ impl LocalPrefetchHub {
             coalesce,
             plans,
             slots,
-            high_water: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             lookahead_sem: Arc::new(Semaphore::new(depth)),
             global_bg_sem: Arc::clone(&io.local_prefetch_semaphore),
@@ -843,27 +907,22 @@ impl LocalPrefetchHub {
                         drop(lookahead);
                         break;
                     }
-                    // Advance past any slots already claimed by compute workers.
-                    let hw = driver_inner.high_water.load(Ordering::Acquire);
-                    if hw > next_slot {
-                        next_slot = hw;
-                    }
+                    // Advance monotonically in strict disk order, skipping slots already
+                    // claimed by demand workers or retired so worker skew never causes
+                    // out-of-order jumps that stall lookahead permits on distant row groups.
                     let mut chosen = None;
                     while next_slot < total {
                         let sid = next_slot;
                         next_slot += 1;
                         let slot = &driver_inner.slots[sid];
-                        if slot.remaining_morsels.load(Ordering::Acquire) == 0 {
+                        if slot.claimed.load(Ordering::Acquire)
+                            || slot.remaining_morsels.load(Ordering::Acquire) == 0
+                            || driver_inner.plans[sid].cols.is_empty()
+                        {
                             continue;
                         }
-                        if driver_inner.plans[sid].cols.is_empty() {
-                            continue;
-                        }
-                        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if matches!(*state, SlotState::Pending) {
-                            chosen = Some(sid);
-                            break;
-                        }
+                        chosen = Some(sid);
+                        break;
                     }
                     let Some(slot_id) = chosen else {
                         drop(lookahead);
@@ -878,8 +937,8 @@ impl LocalPrefetchHub {
                         drop(lookahead);
                         break;
                     }
-                    // Host-wide background concurrency cap prevents background I/O threads
-                    // from oversubscribing compute cores on CPU-bound / concurrent queries.
+                    // Host-wide background concurrency cap bounds speculative prefetch threads
+                    // across concurrent queries while never blocking direct demand reads.
                     let bg_permit = Arc::clone(&driver_inner.global_bg_sem)
                         .acquire_owned(1)
                         .await;
@@ -890,18 +949,21 @@ impl LocalPrefetchHub {
                         break;
                     }
                     let slot = &driver_inner.slots[slot_id];
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let started = driver_inner.start_background_slot(
-                        slot_id,
-                        &mut state,
-                        SlotPermits {
-                            lookahead: Some(lookahead),
-                            _bytes: bytes,
-                        },
-                        bg_permit,
-                    );
-                    drop(state);
-                    let _ = started;
+                    let unused = {
+                        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                        driver_inner
+                            .start_background_slot(
+                                slot_id,
+                                &mut state,
+                                SlotPermits {
+                                    _lookahead: lookahead,
+                                    _bytes: bytes,
+                                },
+                                bg_permit,
+                            )
+                            .err()
+                    };
+                    drop(unused);
                 }
             })
         });
@@ -1048,11 +1110,11 @@ mod tests {
         let mut plans = Vec::new();
         for rg in 0..8usize {
             let base = (rg * 4096) as u64;
-            plans.push(LocalRgPrefetchPlan {
-                file: pread.clone(),
-                cols: vec![(0, base, 512), (2, base + 512, 1024), (5, base + 2048, 256)],
-                morsel_count: if rg == 0 { 2 } else { 1 },
-            });
+            plans.push(LocalRgPrefetchPlan::for_test(
+                pread.clone(),
+                vec![(0, base, 512), (2, base + 512, 1024), (5, base + 2048, 256)],
+                if rg == 0 { 2 } else { 1 },
+            ));
         }
 
         let hub = LocalPrefetchHub::with_options(
@@ -1098,25 +1160,66 @@ mod tests {
     }
 
     #[test]
-    fn demand_read_never_deadlocks_under_tiny_byte_budget() {
-        let payload = vec![42u8; 32_768];
+    fn demand_read_never_deadlocks_under_tiny_byte_budget_or_saturated_bg_semaphore() {
+        let ctx = goose_ir::GlobalContext::isolated().build();
+        let _guard = ctx.enter();
+        let io = crate::IoGlobalContext::current();
+        // Saturate every background prefetch permit on this isolated host context to verify
+        // demand reads never block behind speculative background prefetching.
+        let cap = io.local_prefetch_semaphore.available_permits();
+        let _held_bg =
+            crate::block_on_io(Arc::clone(&io.local_prefetch_semaphore).acquire_owned(cap));
+
+        let payload: Vec<u8> = (0..32_768usize).map(|i| (i % 199) as u8).collect();
         let (_tmp, pread) = write_temp_file(&payload);
-        let plans: Vec<_> = (0..6)
-            .map(|rg| LocalRgPrefetchPlan {
-                file: pread.clone(),
-                cols: vec![(0, (rg * 4096) as u64, 4096)],
-                morsel_count: 1,
+
+        // Adjacent multi-column plans: demand reads must coalesce directly without waiting on
+        // the saturated background semaphore or tiny byte cap.
+        let adjacent_plans: Vec<_> = (0..6)
+            .map(|rg| {
+                let base = (rg * 4096) as u64;
+                LocalRgPrefetchPlan::for_test(
+                    pread.clone(),
+                    vec![(0, base, 2048), (1, base + 2048, 2048)],
+                    1,
+                )
             })
             .collect();
-        // Byte cap smaller than a single RG forces saturation; demand reads must still succeed.
-        let hub = LocalPrefetchHub::with_options(plans, 2, 1024, local_prefetch_coalesce_options());
+        let hub = LocalPrefetchHub::with_options(
+            adjacent_plans,
+            2,
+            1024,
+            local_prefetch_coalesce_options(),
+        );
         let tickets: Vec<_> = (0..6).map(|sid| hub.new_ticket(sid)).collect();
         tickets[0].arm();
-        for ticket in &tickets {
+        for (rg, ticket) in tickets.iter().enumerate() {
             let chunks = ticket.try_get_chunks().unwrap().unwrap();
-            assert_eq!(chunks[&0].data().len(), 4096);
+            let base = rg * 4096;
+            assert_eq!(chunks[&0].data().as_ref(), &payload[base..base + 2048]);
+            assert_eq!(
+                chunks[&1].data().as_ref(),
+                &payload[base + 2048..base + 4096]
+            );
             ticket.release();
         }
+
+        // Single-column non-adjacent Pending slot: demand read returns Ok(None) immediately
+        // for zero-overhead direct streaming in `morsel.rs`.
+        let single_plans = vec![LocalRgPrefetchPlan::for_test(
+            pread.clone(),
+            vec![(0, 0, 4096)],
+            1,
+        )];
+        let single_hub = LocalPrefetchHub::with_options(
+            single_plans,
+            2,
+            1024,
+            local_prefetch_coalesce_options(),
+        );
+        let single_ticket = single_hub.new_ticket(0);
+        assert!(single_ticket.try_get_chunks().unwrap().is_none());
+        single_ticket.release();
     }
 
     #[test]
@@ -1274,6 +1377,47 @@ mod tests {
             // Early exit drops unread morsels cleanly without hanging.
             let partial = scan_rows(depth, &[], true);
             assert_eq!(partial.len(), 2 * ROWS_PER_RG);
+        }
+    }
+
+    #[test]
+    fn monotonic_driver_does_not_skip_earlier_pending_slots_on_out_of_order_claim() {
+        let payload: Vec<u8> = (0..32_768usize).map(|i| (i % 233) as u8).collect();
+        let (_tmp, pread) = write_temp_file(&payload);
+        let plans: Vec<_> = (0..6)
+            .map(|rg| {
+                let base = (rg * 4096) as u64;
+                LocalRgPrefetchPlan::for_test(
+                    pread.clone(),
+                    vec![(0, base, 1024), (1, base + 1024, 1024)],
+                    1,
+                )
+            })
+            .collect();
+        let hub = LocalPrefetchHub::with_options(
+            plans,
+            4,
+            1024 * 1024,
+            local_prefetch_coalesce_options(),
+        );
+        // Simulate a fast worker claiming slot 4 out of order before arming/draining slots 0..3.
+        let t4 = hub.new_ticket(4);
+        let c4 = t4.try_get_chunks().unwrap().unwrap();
+        assert_eq!(c4[&0].data().as_ref(), &payload[16_384..17_408]);
+        t4.release();
+
+        // Allow driver to advance monotonically through slots 0..3 (skipping already-claimed 4).
+        std::thread::sleep(Duration::from_millis(25));
+        for rg in [0usize, 1, 2, 3, 5] {
+            let t = hub.new_ticket(rg);
+            let chunks = t.try_get_chunks().unwrap().unwrap();
+            let base = rg * 4096;
+            assert_eq!(chunks[&0].data().as_ref(), &payload[base..base + 1024]);
+            assert_eq!(
+                chunks[&1].data().as_ref(),
+                &payload[base + 1024..base + 2048]
+            );
+            t.release();
         }
     }
 }
