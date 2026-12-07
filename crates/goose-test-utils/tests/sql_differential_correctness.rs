@@ -1065,3 +1065,218 @@ fn null_safe_hash_join_matches_row_oracle_and_spills() {
         "the null-safe hash join must exercise Grace spill"
     );
 }
+
+#[test]
+fn flipped_full_join_and_window_post_filter_match_row_oracle() {
+    let mut ctx = SessionContext::new();
+    // Register small left table (10 rows) and large right table (200 rows) with
+    // colliding column names (`k`, `v`), NULL keys, duplicates, and unmatched keys.
+    let small_rows = "
+        VALUES
+            (CAST(NULL AS BIGINT), CAST(10 AS BIGINT)),
+            (CAST(NULL AS BIGINT), CAST(20 AS BIGINT)),
+            (1, 5),
+            (1, 50),
+            (2, 10),
+            (2, 100),
+            (3, 30),
+            (999, 1),
+            (1000, 2),
+            (1001, 3)
+    ";
+    let small_batches = ctx
+        .fixture_query(&format!(
+            "SELECT column1 AS k, column2 AS v FROM ({small_rows})"
+        ))
+        .unwrap()
+        .collect()
+        .unwrap();
+    let small_schema = small_batches[0].schema.as_ref().clone();
+    ctx.register_table(
+        "small_t",
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "small_t",
+            small_schema,
+            small_batches,
+        )),
+    );
+    let large_sql = "
+        SELECT
+            CASE
+                WHEN value IN (0, 1) THEN CAST(NULL AS BIGINT)
+                WHEN value IN (2, 3) THEN CAST(1 AS BIGINT)
+                WHEN value IN (4, 5) THEN CAST(2 AS BIGINT)
+                ELSE value
+            END AS k,
+            CAST(value * 10 AS BIGINT) AS v
+        FROM range(200) AS t(value)
+    ";
+    let large_batches = ctx.fixture_query(large_sql).unwrap().collect().unwrap();
+    let large_schema = large_batches[0].schema.as_ref().clone();
+    ctx.register_table(
+        "large_t",
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "large_t",
+            large_schema,
+            large_batches,
+        )),
+    );
+
+    // 1. Flipped FULL OUTER JOIN: NULL keys on both sides, duplicates, residual ON, and null-safe
+    //    IS NOT DISTINCT FROM — verify flip in physical plan + exact oracle match.
+    for (label, sql) in [
+        (
+            "equi_nulls_and_dups",
+            "SELECT l.k, l.v, r.k, r.v
+             FROM small_t l FULL OUTER JOIN large_t r ON l.k = r.k
+             ORDER BY l.k NULLS FIRST, l.v NULLS FIRST, r.k NULLS FIRST, r.v NULLS FIRST",
+        ),
+        (
+            "residual_non_equi_on",
+            "SELECT l.k, l.v, r.k, r.v
+             FROM small_t l FULL OUTER JOIN large_t r ON l.k = r.k AND l.v < r.v
+             ORDER BY l.k NULLS FIRST, l.v NULLS FIRST, r.k NULLS FIRST, r.v NULLS FIRST",
+        ),
+        (
+            "null_equals_null_full",
+            "SELECT l.k, l.v, r.k, r.v
+             FROM small_t l FULL OUTER JOIN large_t r ON l.k IS NOT DISTINCT FROM r.k
+             ORDER BY l.k NULLS FIRST, l.v NULLS FIRST, r.k NULLS FIRST, r.v NULLS FIRST",
+        ),
+    ] {
+        let df = ctx.fixture_query(sql).unwrap();
+        let plan = df.physical_plan().unwrap().display_tree();
+        let large_pos = plan
+            .find("MorselScanExec: large_t")
+            .unwrap_or_else(|| panic!("{label}: missing large_t scan:\n{plan}"));
+        let small_pos = plan
+            .find("MorselScanExec: small_t")
+            .unwrap_or_else(|| panic!("{label}: missing small_t scan:\n{plan}"));
+        assert!(
+            plan.contains("HashJoinExec (Full)") && large_pos < small_pos,
+            "{label}: expected FULL join to flip (large_t probe before small_t build):\n{plan}"
+        );
+        let oracle = eval_oracle(df.logical_plan(), &ctx).unwrap();
+        assert_eq!(collect_typed(&ctx, sql).0, oracle, "{label}");
+    }
+
+    // 2. Window post-filter end-to-end verification:
+    //    - infallible window-output-only filter pre-filters inside WindowExec
+    //    - fallible division filter is NOT moved earlier
+    //    - mixed input + window column filter is NOT moved earlier
+    let find_window_counts = |prof: &goose_exec::ExecutionProfile| -> (u64, u64) {
+        fn walk(n: &goose_exec::ExecutionProfileNode) -> Option<(u64, u64)> {
+            if n.operator == "WindowExec" {
+                return Some((n.metrics.rows_in, n.metrics.rows_out));
+            }
+            n.children.iter().find_map(walk)
+        }
+        walk(prof.root.as_ref().expect("expected profile root"))
+            .expect("expected WindowExec in execution profile")
+    };
+
+    let win_infallible = "
+        SELECT k, v, w1, w2
+        FROM (
+            SELECT
+                k,
+                v,
+                MAX(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w1,
+                SUM(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w2
+            FROM large_t
+            WHERE k IS NOT NULL
+        ) t
+        WHERE w2 > w1
+        ORDER BY k, v
+    ";
+    let df_inf = ctx.fixture_query(win_infallible).unwrap();
+    let oracle_inf = eval_oracle(df_inf.logical_plan(), &ctx).unwrap();
+    let (_, prof_inf) = df_inf.collect_with_profile().unwrap();
+    let (w_in, w_out) = find_window_counts(&prof_inf);
+    assert!(
+        w_out < w_in,
+        "infallible window-only filter should pre-filter inside WindowExec (in={w_in}, out={w_out})"
+    );
+    assert_eq!(collect_typed(&ctx, win_infallible).0, oracle_inf);
+
+    let win_batches = ctx
+        .fixture_query("SELECT CAST(value AS BIGINT) AS value FROM range(25) AS t(value)")
+        .unwrap()
+        .collect()
+        .unwrap();
+    let win_schema = win_batches[0].schema.as_ref().clone();
+    ctx.register_table(
+        "win_t",
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "win_t",
+            win_schema,
+            win_batches,
+        )),
+    );
+
+    // Fallible filter (`CASE WHEN k > 0 THEN 100 / w > 0 ELSE FALSE END`) must NOT be
+    // pre-filtered inside WindowExec, and must avoid dividing by zero on `k = 0` (`w = 0`).
+    let win_fallible_guarded = "
+        SELECT k, w
+        FROM (
+            SELECT
+                value % 5 AS k,
+                SUM(CASE WHEN value % 5 = 0 THEN 0 ELSE 10 END)
+                    OVER (PARTITION BY value % 5 ORDER BY value ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w
+            FROM win_t
+        ) sub
+        WHERE CASE WHEN k > 0 THEN 100 / w > 0 ELSE FALSE END
+        ORDER BY k, w
+    ";
+    let df_fg = ctx.fixture_query(win_fallible_guarded).unwrap();
+    let oracle_fg = eval_oracle(df_fg.logical_plan(), &ctx).unwrap();
+    let (_, prof_fg) = df_fg.collect_with_profile().unwrap();
+    let (fg_in, fg_out) = find_window_counts(&prof_fg);
+    assert_eq!(fg_in, fg_out, "guarded fallible filter must not pre-filter");
+    assert_eq!(collect_typed(&ctx, win_fallible_guarded).0, oracle_fg);
+
+    // Pure window-column fallible division (`100 / w > 2`) must still stay in FilterExec.
+    let win_fallible_only = "
+        SELECT k, w
+        FROM (
+            SELECT
+                value % 5 AS k,
+                SUM(10) OVER (PARTITION BY value % 5 ORDER BY value ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w
+            FROM win_t
+        ) sub
+        WHERE 100 / w > 2
+        ORDER BY k, w
+    ";
+    let df_fo = ctx.fixture_query(win_fallible_only).unwrap();
+    let oracle_fo = eval_oracle(df_fo.logical_plan(), &ctx).unwrap();
+    let (_, prof_fo) = df_fo.collect_with_profile().unwrap();
+    let (fo_in, fo_out) = find_window_counts(&prof_fo);
+    assert_eq!(
+        fo_in, fo_out,
+        "fallible window-only division must not be moved into WindowExec"
+    );
+    assert_eq!(collect_typed(&ctx, win_fallible_only).0, oracle_fo);
+
+    // Non-splittable filter referencing both an input column and a window output must
+    // stay in FilterExec and preserve original semantics.
+    let win_mixed = "
+        SELECT k, w
+        FROM (
+            SELECT
+                value % 5 AS k,
+                SUM(10) OVER (PARTITION BY value % 5 ORDER BY value ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w
+            FROM win_t
+        ) sub
+        WHERE k * 10 + w > 40
+        ORDER BY k, w
+    ";
+    let df_mix = ctx.fixture_query(win_mixed).unwrap();
+    let oracle_mix = eval_oracle(df_mix.logical_plan(), &ctx).unwrap();
+    let (_, prof_mix) = df_mix.collect_with_profile().unwrap();
+    let (mix_in, mix_out) = find_window_counts(&prof_mix);
+    assert_eq!(
+        mix_in, mix_out,
+        "mixed input + window filter must not be moved into WindowExec"
+    );
+    assert_eq!(collect_typed(&ctx, win_mixed).0, oracle_mix);
+}
