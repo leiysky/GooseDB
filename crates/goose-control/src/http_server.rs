@@ -57,6 +57,9 @@ struct SandboxPosture {
     default_timeout_ms: Option<u64>,
     scratch_enabled: bool,
     object_cache_enabled: bool,
+    max_cell_input_rows: usize,
+    max_cell_input_bytes: usize,
+    notebooks_enabled: bool,
 }
 
 impl SandboxPosture {
@@ -75,6 +78,9 @@ impl SandboxPosture {
             default_timeout_ms: job.default_timeout_ms,
             scratch_enabled: control.spill_dir.is_some(),
             object_cache_enabled: goose_io::caching::process_cache().is_some(),
+            max_cell_input_rows: job.max_input_rows,
+            max_cell_input_bytes: job.max_input_bytes,
+            notebooks_enabled: job.notebooks_dir.is_some(),
         }
     }
 }
@@ -220,7 +226,7 @@ struct HeartbeatRequest {
 #[path = "http_jobs.rs"]
 mod jobs;
 
-async fn route_request(
+pub(crate) async fn route_request(
     req: ParsedHttpRequest,
     local: SocketAddr,
     control: &ControlPlane,
@@ -284,7 +290,7 @@ async fn route_with_cors(
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
             .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id")
-            .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
                 "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms",
@@ -320,6 +326,7 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
         req.path.as_str(),
         "/api/v1/jobs"
             | "/api/v1/jobs/validate-workspace"
+            | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
     ) || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
@@ -373,13 +380,22 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
             ));
         }
     }
+    let notebook_route =
+        req.path == "/api/v1/notebooks" || req.path.starts_with("/api/v1/notebooks/");
     let maintenance_table = req
         .path
         .strip_prefix("/api/v1/tables/")
         .and_then(|path| path.strip_suffix("/maintenance"))
         .filter(|name| !name.is_empty() && !name.contains('/'));
     if !internal && !job_route && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
-        let scope = if req.method == "GET"
+        let scope = if notebook_route {
+            match req.method.as_str() {
+                "GET" => "query:read",
+                "POST" if req.path == "/api/v1/notebooks/check-versions" => "query:read",
+                "PUT" | "DELETE" => "query:write",
+                _ => "query:read",
+            }
+        } else if req.method == "GET"
             && (req.path == "/api/v1/tables" || (maintenance_table.is_some() && !admin))
         {
             "query:read"
@@ -447,6 +463,10 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
         scoped
     };
     match (req.method.as_str(), req.path.as_str()) {
+        (_, path) if path == "/api/v1/notebooks" || path.starts_with("/api/v1/notebooks/") => {
+            let scoped = request_control();
+            crate::notebooks::route(&req, &scoped).await
+        }
         (_, path) if path == "/api/v1/jobs" || path.starts_with("/api/v1/jobs/") => {
             let scoped = request_control();
             jobs::route(

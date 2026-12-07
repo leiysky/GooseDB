@@ -608,6 +608,18 @@ pub struct ServeArgs {
     /// Default estimated scan byte limit (e.g. 10GiB; env: GOOSE_DEFAULT_MAX_SCAN)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub default_max_scan: Option<ByteSize>,
+    /// Max rows allowed when reusing an upstream notebook cell result (default: 1000000; env:
+    /// GOOSE_MAX_CELL_INPUT_ROWS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "ROWS")]
+    pub max_cell_input_rows: Option<usize>,
+    /// Max logical bytes allowed when reusing an upstream notebook cell result (default: 128MiB;
+    /// env: GOOSE_MAX_CELL_INPUT_BYTES)
+    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    pub max_cell_input_bytes: Option<ByteSize>,
+    /// Directory for saving/loading plain-text `.goose.sql` notebooks (defaults to `<Goosefile
+    /// dir>/notebooks` when `-w` is used; env: GOOSE_NOTEBOOKS_DIR)
+    #[arg(help_heading = "Storage & Workspace", long, value_name = "DIR")]
+    pub notebooks_dir: Option<PathBuf>,
     /// HTTP API + Embedded Console bind address (default: 127.0.0.1:8080; env: GOOSE_HTTP_ADDR)
     #[arg(
         help_heading = "Network & Auth",

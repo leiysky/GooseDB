@@ -851,7 +851,98 @@ pub(crate) struct ResultData {
     pub schema: Arc<Schema>,
     storage: Storage,
 }
+struct MaterializedParquetTableSource {
+    alias: String,
+    schema: Arc<Schema>,
+    inner: ParquetTableSource,
+    // Keep the temporary disk spill file alive for the lifetime of this source.
+    _guard: Option<Arc<DiskResult>>,
+}
+
+impl TableSource for MaterializedParquetTableSource {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        &self.alias
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn supports_distributed_scan(&self) -> bool {
+        false
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[goose_ir::Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), goose_io::IoError>
+    {
+        self.inner.plan_morsels(projection, filters, morsel_size)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &goose_vector::IoMorsel,
+        morsel_size: usize,
+    ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+        let mut batches = self.inner.read_morsel(morsel, morsel_size)?;
+        let projection = morsel
+            .downcast_custom::<goose_io::ParquetMorsel>()
+            .and_then(|p| p.projection.as_deref());
+        for batch in &mut batches {
+            let projected_schema = match projection {
+                Some(cols) => Arc::new(Schema::new(
+                    cols.iter()
+                        .filter_map(|&idx| self.schema.fields.get(idx).cloned())
+                        .collect(),
+                )),
+                None => self.schema.clone(),
+            };
+            if projected_schema.fields.len() == batch.columns.len() {
+                batch.schema = projected_schema.clone();
+                for (i, f) in projected_schema.fields.iter().enumerate() {
+                    if f.data_type == DataType::Null {
+                        batch.columns[i] =
+                            Arc::new(Vector::new_null(DataType::Null, batch.num_rows));
+                    }
+                }
+            }
+        }
+        Ok(batches)
+    }
+}
+
 impl ResultData {
+    pub(super) fn into_table_source(self, alias: String) -> Arc<dyn TableSource> {
+        match self.storage {
+            Storage::Inline(batches) => Arc::new(goose_io::MemoryTableSource::new(
+                alias,
+                (*self.schema).clone(),
+                (*batches).clone(),
+            )),
+            Storage::Parquet(src, guard) => Arc::new(MaterializedParquetTableSource {
+                alias,
+                schema: self.schema,
+                inner: *src,
+                _guard: guard,
+            }),
+        }
+    }
+
     pub fn visit(
         self,
         mut offset: usize,

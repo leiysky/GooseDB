@@ -15,6 +15,49 @@ export interface SandboxPosture {
   default_timeout_ms: number | null;
   scratch_enabled: boolean;
   object_cache_enabled: boolean;
+  max_cell_input_rows?: number;
+  max_cell_input_bytes?: number;
+  notebooks_enabled?: boolean;
+}
+
+export interface SourceVersionDto {
+  table: string;
+  kind: string;
+  location?: string | null;
+  snapshot_id?: number | null;
+  etag?: string | null;
+  mtime_ms?: number | null;
+  size_bytes?: number | null;
+  fingerprint: string;
+}
+
+export interface SourceVersionDriftDto {
+  table: string;
+  kind: string;
+  previous_fingerprint: string;
+  current_fingerprint?: string | null;
+  previous_snapshot_id?: number | null;
+  current_snapshot_id?: number | null;
+  reason: string;
+}
+
+export interface NotebookMetaDto {
+  name: string;
+  title?: string | null;
+  updated_at_ms: number;
+  size_bytes: number;
+}
+
+export interface NotebookListResponse {
+  enabled: boolean;
+  notebooks: NotebookMetaDto[];
+}
+
+export interface NotebookFileResponse {
+  name: string;
+  content: string;
+  updated_at_ms: number;
+  size_bytes: number;
 }
 
 export interface CacheStats {
@@ -322,6 +365,7 @@ export interface JobRecord {
   error?: string | null;
   error_code?: string | null;
   explain_text?: string | null;
+  source_versions?: SourceVersionDto[];
 }
 
 export interface JobsListResponse {

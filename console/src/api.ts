@@ -6,8 +6,12 @@ import type {
   JobColumnStatsResponse,
   JobRecord,
   JobsListResponse,
+  NotebookFileResponse,
+  NotebookListResponse,
   QueryRecord,
   ResultChunkResponse,
+  SourceVersionDriftDto,
+  SourceVersionDto,
   StageExecutionMode,
   SqlLocation,
   TableMaintenanceReport,
@@ -134,6 +138,7 @@ export const api = {
       timeout_ms?: number;
       memory_limit?: number;
       max_scan_bytes?: number;
+      inputs?: Record<string, number>;
     },
     signal?: AbortSignal,
   ): Promise<JobRecord> {
@@ -155,6 +160,41 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(dsl),
+      signal,
+    });
+  },
+  listNotebooks(signal?: AbortSignal): Promise<NotebookListResponse> {
+    return requestJson("/api/v1/notebooks", { signal });
+  },
+  getNotebook(name: string, signal?: AbortSignal): Promise<NotebookFileResponse> {
+    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, { signal });
+  },
+  saveNotebook(
+    name: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<{ name: string; updated_at_ms: number; size_bytes: number }> {
+    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+      signal,
+    });
+  },
+  deleteNotebook(name: string, signal?: AbortSignal): Promise<{ deleted: boolean; name: string }> {
+    return requestJson(`/api/v1/notebooks/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+      signal,
+    });
+  },
+  checkNotebookVersions(
+    body: { workspace?: string; versions: SourceVersionDto[] },
+    signal?: AbortSignal,
+  ): Promise<{ changed: SourceVersionDriftDto[] }> {
+    return requestJson("/api/v1/notebooks/check-versions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
       signal,
     });
   },

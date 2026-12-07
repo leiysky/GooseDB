@@ -296,6 +296,9 @@ pub struct ServerSection {
     pub shuffle_uri: Option<String>,
     pub default_timeout_secs: Option<u64>,
     pub default_max_scan: Option<ByteSize>,
+    pub max_cell_input_rows: Option<usize>,
+    pub max_cell_input_bytes: Option<ByteSize>,
+    pub notebooks_dir: Option<PathBuf>,
     pub drain_timeout_secs: Option<u64>,
     pub idle_exit_secs: Option<u64>,
 }

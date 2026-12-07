@@ -60,6 +60,9 @@ pub(crate) struct ResolvedServeConfig {
     shuffle_uri: Option<String>,
     default_timeout_ms: Option<u64>,
     default_max_scan_bytes: Option<u64>,
+    max_cell_input_rows: Option<usize>,
+    max_cell_input_bytes: Option<usize>,
+    notebooks_dir: Option<PathBuf>,
     drain_timeout: Duration,
     pub(crate) idle_exit_secs: Option<u64>,
     pub(crate) bearer: Option<String>,
@@ -182,6 +185,32 @@ pub(crate) fn resolve_serve_config(
         file.server.default_max_scan,
     )?
     .map(ByteSize::as_u64);
+    let max_cell_input_rows = resolve_usize(
+        args.max_cell_input_rows,
+        "GOOSE_MAX_CELL_INPUT_ROWS",
+        file.server.max_cell_input_rows,
+    )?;
+    if max_cell_input_rows == Some(0) {
+        exn::bail!(CliError::invalid_arg(
+            "max-cell-input-rows must be greater than zero"
+        ));
+    }
+    let max_cell_input_bytes = resolve_size(
+        args.max_cell_input_bytes,
+        "GOOSE_MAX_CELL_INPUT_BYTES",
+        file.server.max_cell_input_bytes,
+    )?
+    .map(|b| usize::try_from(b.as_u64()).unwrap_or(usize::MAX));
+    if max_cell_input_bytes == Some(0) {
+        exn::bail!(CliError::invalid_arg(
+            "max-cell-input-bytes must be greater than zero"
+        ));
+    }
+    let notebooks_dir = args
+        .notebooks_dir
+        .clone()
+        .or_else(|| config::non_empty_env("GOOSE_NOTEBOOKS_DIR").map(PathBuf::from))
+        .or_else(|| file.server.notebooks_dir.clone());
 
     let drain_timeout =
         resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
@@ -233,6 +262,9 @@ pub(crate) fn resolve_serve_config(
         shuffle_uri,
         default_timeout_ms,
         default_max_scan_bytes,
+        max_cell_input_rows,
+        max_cell_input_bytes,
+        notebooks_dir,
         drain_timeout,
         idle_exit_secs,
         cluster_token: config::cluster_credential(args.cluster_token_file.as_deref(), &file.auth)?,
@@ -623,11 +655,36 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     let control = ControlPlane::new(config);
 
+    let ws_max_rows = spec.max_cell_input_rows().ok().flatten();
+    let ws_max_bytes = spec.max_cell_input_bytes().ok().flatten();
+    let notebooks_dir = resolved.notebooks_dir.clone().or_else(|| {
+        workspace_path.as_deref().and_then(|raw| {
+            if goose_io::is_remote_uri(raw) {
+                return None;
+            }
+            let p = PathBuf::from(raw);
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            Some(parent.join("notebooks"))
+        })
+    });
     let mut jobs = goose_control::JobOptions {
         authenticator,
         insecure_no_auth: insecure,
         default_timeout_ms: resolved.default_timeout_ms,
         default_max_scan_bytes: resolved.default_max_scan_bytes,
+        max_input_rows: resolved
+            .max_cell_input_rows
+            .or(ws_max_rows)
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
+        max_input_bytes: resolved
+            .max_cell_input_bytes
+            .or(ws_max_bytes)
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
+        notebooks_dir,
         scratch_dir: resolved.scratch_dir.clone(),
         ..Default::default()
     };

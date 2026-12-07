@@ -119,6 +119,25 @@ fn ident(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
+fn parse_workspace_byte_size(raw: &str) -> Option<u64> {
+    let s = raw.trim().replace('_', "");
+    if s.is_empty() {
+        return None;
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let num = s[..split].parse::<u64>().ok()?;
+    let unit = s[split..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024u64 * 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    num.checked_mul(mult)
+}
+
 fn check_key(key: &str) -> exn::Result<(), IoError> {
     let k = key.to_ascii_lowercase();
     let normalized = k
@@ -392,6 +411,47 @@ impl WorkspaceSpec {
             .transpose()
     }
 
+    /// Optional cell materialized input row cap (`set max_cell_input_rows = 2000000`).
+    pub fn max_cell_input_rows(&self) -> exn::Result<Option<usize>, IoError> {
+        let Some(value) = self.settings.get("max_cell_input_rows") else {
+            return Ok(None);
+        };
+        let n = match value {
+            Value::Number(num) => num.as_u64(),
+            Value::String(s) => s.trim().replace('_', "").parse::<u64>().ok(),
+            _ => None,
+        }
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            IoError::invalid_sql(
+                "Setting 'max_cell_input_rows' must be a positive integer (e.g. 1000000)",
+            )
+        })?;
+        Ok(Some(n))
+    }
+
+    /// Optional cell materialized input byte cap (`set max_cell_input_bytes = "256MiB"` or integer
+    /// bytes).
+    pub fn max_cell_input_bytes(&self) -> exn::Result<Option<usize>, IoError> {
+        let Some(value) = self.settings.get("max_cell_input_bytes") else {
+            return Ok(None);
+        };
+        let bytes = match value {
+            Value::Number(num) => num.as_u64(),
+            Value::String(s) => parse_workspace_byte_size(s),
+            _ => None,
+        }
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            IoError::invalid_sql(
+                "Setting 'max_cell_input_bytes' must be a positive byte count or size string (e.g. \"128MiB\")",
+            )
+        })?;
+        Ok(Some(bytes))
+    }
+
     pub fn validate(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
         self.validate_fields(posture)?;
         self.validate_scopes(|_| false, |name| format!("secret '{name}'"))
@@ -440,6 +500,8 @@ impl WorkspaceSpec {
             }
         }
         self.stage_execution_mode()?;
+        self.max_cell_input_rows()?;
+        self.max_cell_input_bytes()?;
         self.read_limits()?;
         for (key, val) in &self.settings {
             check_key(key)
