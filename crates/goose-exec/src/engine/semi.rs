@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_vector::FlatVector;
+
 use super::*;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -119,6 +121,100 @@ pub(super) fn build(
 
 // Walk resident vectors twice, first for the domain and then for membership. Even
 // a sparse dictionary or selection retains only its original backing allocation.
+fn visit_batch_integers(batch: &RowVector, slot: usize, mut observe: impl FnMut(i64)) {
+    let column = batch.column(slot);
+    match (column.as_ref(), batch.selection.as_ref()) {
+        (
+            Vector::Flat(FlatVector::Int64 {
+                values,
+                nulls: None,
+            }),
+            None,
+        ) => {
+            for &v in values.as_slice() {
+                observe(v);
+            }
+        }
+        (
+            Vector::Flat(FlatVector::Int32 {
+                values,
+                nulls: None,
+            }),
+            None,
+        ) => {
+            for &v in values.as_slice() {
+                observe(i64::from(v));
+            }
+        }
+        (
+            Vector::Flat(FlatVector::Int64 {
+                values,
+                nulls: Some(valid),
+            }),
+            None,
+        ) => {
+            let slice = values.as_slice();
+            for row in valid.iter_set_bits() {
+                observe(slice[row]);
+            }
+        }
+        (
+            Vector::Flat(FlatVector::Int32 {
+                values,
+                nulls: Some(valid),
+            }),
+            None,
+        ) => {
+            let slice = values.as_slice();
+            for row in valid.iter_set_bits() {
+                observe(i64::from(slice[row]));
+            }
+        }
+        (Vector::Flat(FlatVector::Int64 { values, nulls }), Some(sel)) => {
+            let slice = values.as_slice();
+            match nulls {
+                None => {
+                    for row in sel.iter_selected() {
+                        observe(slice[row]);
+                    }
+                }
+                Some(valid) => {
+                    for row in sel.iter_selected() {
+                        if valid.is_set(row) {
+                            observe(slice[row]);
+                        }
+                    }
+                }
+            }
+        }
+        (Vector::Flat(FlatVector::Int32 { values, nulls }), Some(sel)) => {
+            let slice = values.as_slice();
+            match nulls {
+                None => {
+                    for row in sel.iter_selected() {
+                        observe(i64::from(slice[row]));
+                    }
+                }
+                Some(valid) => {
+                    for row in sel.iter_selected() {
+                        if valid.is_set(row) {
+                            observe(i64::from(slice[row]));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            for value in batch
+                .active_indices()
+                .filter_map(|row| super::witness::integer(column, row))
+            {
+                observe(value);
+            }
+        }
+    }
+}
+
 fn integer_filter(
     probe: &BatchStream,
     slot: usize,
@@ -131,29 +227,50 @@ fn integer_filter(
     if budget < goose_vector::BloomFilter::estimated_bytes(0) {
         return Ok(None);
     }
-    let visit = |observe: &mut dyn FnMut(i64)| {
+    let n = probe.num_rows();
+    let workers = ctx.config.num_drivers.max(1);
+    let resident = probe.memory_batches();
+    let parallel = resident
+        .as_ref()
+        .is_some_and(|b| b.len() >= 2 && n >= 16_384 && workers >= 2);
+
+    let (min, max) = if let (true, Some(batches)) = (parallel, resident.as_ref()) {
+        let extrema = crate::pool::MorselThreadPool::global().map(
+            batches.len(),
+            workers.min(batches.len()),
+            |bi| -> exn::Result<(i64, i64), ExecError> {
+                ctx.check_cancelled()?;
+                let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+                visit_batch_integers(&batches[bi], slot, |v| {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                });
+                Ok((lo, hi))
+            },
+        );
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for res in extrema {
+            let (blo, bhi) = res?;
+            lo = lo.min(blo);
+            hi = hi.max(bhi);
+        }
+        (lo, hi)
+    } else {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
             ctx.check_cancelled()?;
-            let column = batch.column(slot);
-            for value in batch
-                .active_indices()
-                .filter_map(|row| super::witness::integer(column, row))
-            {
-                observe(value);
-            }
+            visit_batch_integers(&batch, slot, |v| {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            });
             Ok(())
-        })
+        })?;
+        (lo, hi)
     };
-    let (mut min, mut max) = (i64::MAX, i64::MIN);
-    visit(&mut |v| {
-        min = min.min(v);
-        max = max.max(v);
-    })?;
     if min > max {
         return Ok(Some(RuntimeFilter::empty(name)));
     }
     let span = i128::from(max) - i128::from(min);
-    let n = probe.num_rows();
     let exact = goose_vector::exact_bitset_allowed_with_budget(span, n, budget);
     let bytes = if exact {
         (span as usize + 1).div_ceil(64) * 8
@@ -164,18 +281,58 @@ fn integer_filter(
     if charge.try_grow(bytes).is_err() {
         return Ok(None);
     }
-    let mut words = vec![0; bytes / 8];
-    visit(&mut |v| {
-        if exact {
-            let offset = v.abs_diff(min) as usize;
-            words[offset / 64] |= 1 << (offset % 64);
-        } else {
-            goose_vector::BloomFilter::insert_block_hash(
-                &mut words,
-                goose_ir::hash::hash_u64(v as u64),
-            );
+    let mut parallel_scratch =
+        MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilterScratch");
+    let use_parallel_exact =
+        exact && parallel && resident.is_some() && parallel_scratch.try_grow(bytes).is_ok();
+    let words: Vec<u64> = if let (true, Some(batches)) = (use_parallel_exact, resident.as_ref()) {
+        let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..bytes / 8)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        let results = crate::pool::MorselThreadPool::global().map(
+            batches.len(),
+            workers.min(batches.len()),
+            |bi| -> exn::Result<(), ExecError> {
+                ctx.check_cancelled()?;
+                visit_batch_integers(&batches[bi], slot, |v| {
+                    let offset = v.abs_diff(min) as usize;
+                    let mask = 1u64 << (offset % 64);
+                    let word = &atomic_words[offset / 64];
+                    if word.load(std::sync::atomic::Ordering::Relaxed) & mask == 0 {
+                        word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                Ok(())
+            },
+        );
+        for res in results {
+            res?;
         }
-    })?;
+        let words = atomic_words
+            .into_iter()
+            .map(std::sync::atomic::AtomicU64::into_inner)
+            .collect();
+        drop(parallel_scratch);
+        words
+    } else {
+        let mut words = vec![0u64; bytes / 8];
+        probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
+            ctx.check_cancelled()?;
+            visit_batch_integers(&batch, slot, |v| {
+                if exact {
+                    let offset = v.abs_diff(min) as usize;
+                    words[offset / 64] |= 1 << (offset % 64);
+                } else {
+                    goose_vector::BloomFilter::insert_block_hash(
+                        &mut words,
+                        goose_ir::hash::hash_u64(v as u64),
+                    );
+                }
+            });
+            Ok(())
+        })?;
+        words
+    };
     Ok(Some(RuntimeFilter::from_exchange_keys(
         &goose_ir::Field::new(name, dt.clone(), true),
         &goose_ir::ScanKeySet {
@@ -230,5 +387,95 @@ mod tests {
         }
         assert_eq!(remaining, 0);
         assert_eq!(charge.bytes(), 520);
+    }
+
+    #[test]
+    fn parallel_integer_membership_matches_serial_with_nulls_and_selection() {
+        use goose_vector::SelectivityVector;
+
+        let catalog = HashMap::new();
+        let cfg_serial = ExecutionConfig::default().with_num_drivers(1);
+        let cfg_parallel = ExecutionConfig::default().with_num_drivers(4);
+        let ctx_serial = ExecutionContext::local(&cfg_serial, &catalog);
+        let ctx_parallel = ExecutionContext::local(&cfg_parallel, &catalog);
+
+        for dt in [DataType::Int64, DataType::Int32] {
+            let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+                "k",
+                dt.clone(),
+                true,
+            )]));
+            // 4 batches × 5,000 rows = 20,000 rows (>= 16,384 parallel threshold),
+            // mixing dense, nullable, and selected batches.
+            let mut batches = Vec::new();
+            let mut expected = std::collections::HashSet::new();
+            for bi in 0..4usize {
+                let mut scalars = Vec::with_capacity(5000);
+                for i in 0..5000usize {
+                    let raw = (bi * 7000 + i * 2) as i64 - 10_000;
+                    let is_null = bi % 2 == 1 && i % 11 == 0;
+                    if is_null {
+                        scalars.push(ScalarValue::Null(dt.clone()));
+                    } else if dt == DataType::Int64 {
+                        scalars.push(ScalarValue::Int64(raw));
+                    } else {
+                        scalars.push(ScalarValue::Int32(raw as i32));
+                    }
+                }
+                let col = Arc::new(goose_vector::Vector::from_scalars(&dt, &scalars).unwrap());
+                let mut batch = RowVector::new(schema.clone(), vec![col]).unwrap();
+                if bi >= 2 {
+                    let mask: Vec<bool> = (0..5000).map(|i| i % 3 == 0).collect();
+                    batch.selection = Some(SelectivityVector::from_bitmap(
+                        goose_vector::Bitmap::from_bools(&mask),
+                    ));
+                }
+                for row in batch.active_indices() {
+                    match batch.column(0).get_scalar(row) {
+                        ScalarValue::Int64(v) => {
+                            expected.insert(v);
+                        }
+                        ScalarValue::Int32(v) => {
+                            expected.insert(i64::from(v));
+                        }
+                        _ => {}
+                    }
+                }
+                batches.push(batch);
+            }
+
+            let stream = BatchStream::from_references(batches);
+            let mut charge_s = MemoryReservation::new(None, "serial");
+            let mut charge_p = MemoryReservation::new(None, "parallel");
+            let rf_s = integer_filter(&stream, 0, "k", &dt, 1 << 20, &mut charge_s, &ctx_serial)
+                .unwrap()
+                .unwrap();
+            let rf_p = integer_filter(&stream, 0, "k", &dt, 1 << 20, &mut charge_p, &ctx_parallel)
+                .unwrap()
+                .unwrap();
+            assert!(rf_s.is_exact());
+            assert!(rf_p.is_exact());
+            assert_eq!(charge_s.bytes(), charge_p.bytes());
+
+            // Probe every integer in the full domain plus out-of-range sentinels.
+            let probe_vals: Vec<ScalarValue> = (-10_005..=32_005i64)
+                .map(|v| {
+                    if dt == DataType::Int64 {
+                        ScalarValue::Int64(v)
+                    } else {
+                        ScalarValue::Int32(v as i32)
+                    }
+                })
+                .collect();
+            let probe_vec = goose_vector::Vector::from_scalars(&dt, &probe_vals).unwrap();
+            let sel_s = rf_s.eval_on_vector(&probe_vec, None);
+            let sel_p = rf_p.eval_on_vector(&probe_vec, None);
+            assert_eq!(sel_s.active_count(), expected.len());
+            assert_eq!(sel_p.active_count(), expected.len());
+            for (idx, val) in (-10_005..=32_005i64).enumerate() {
+                assert_eq!(sel_p.is_selected(idx), expected.contains(&val));
+                assert_eq!(sel_s.is_selected(idx), sel_p.is_selected(idx));
+            }
+        }
     }
 }
