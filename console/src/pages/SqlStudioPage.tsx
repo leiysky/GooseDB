@@ -42,8 +42,10 @@ import {
 import { HighlightedPlan, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
 import { ResultGrid } from "../components/ResultGrid";
 import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
+import { TableSummaryPanel } from "../components/TableSummaryPanel";
 import { WorkspaceEditor } from "../components/WorkspaceEditor";
 import { makeEditorIssue, type EditorIssue } from "../lib/editorIssue";
+import { invalidateTableSummaryCache, type TableSummaryTarget } from "../lib/tableSummary";
 import {
   fmtBytes,
   fmtMs,
@@ -250,18 +252,7 @@ interface SqlStudioPageProps {
 
 interface CatalogGroup {
   ns: string;
-  items: {
-    name: string;
-    fq: string;
-    kind: string;
-    rows?: number | null;
-    bytes?: number | null;
-    location?: string | null;
-    paths: string[];
-    snapshotId?: number | null;
-    formatVersion?: number | null;
-    fields: FieldDto[];
-  }[];
+  items: TableSummaryTarget[];
 }
 
 export function SqlStudioPage({
@@ -324,6 +315,10 @@ export function SqlStudioPage({
   const [manualEditorPx, setManualEditorPx] = useState<number | null>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const pageContainerRef = useRef<HTMLElement | null>(null);
+  const [inspectedTable, setInspectedTable] = useState<TableSummaryTarget | null>(null);
+  const [summaryPanelWidth, setSummaryPanelWidth] = useState(500);
+  const [draggingSummarySplit, setDraggingSummarySplit] = useState(false);
 
   const [tabExtraCells, setTabExtraCells] = useState<Record<string, NotebookCell[]>>(readTabExtraCells);
   const [tabNotebookMeta, setTabNotebookMeta] = useState<Record<string, TabNotebookMeta>>(readTabNotebookMeta);
@@ -485,6 +480,7 @@ export function SqlStudioPage({
     runAbortRef.current = null;
     setRunningTabId(null);
     setRunStartMs(null);
+    invalidateTableSummaryCache();
   }, [authEpoch]);
 
   // Drag resizer for Editor / Output split.
@@ -504,6 +500,25 @@ export function SqlStudioPage({
       window.removeEventListener("mouseup", onUp);
     };
   }, [draggingSplit]);
+
+  // Drag resizer for right-hand Table Summary side panel.
+  useEffect(() => {
+    if (!draggingSummarySplit) return;
+    const onMove = (e: MouseEvent) => {
+      const box = pageContainerRef.current?.getBoundingClientRect();
+      if (!box || box.width <= 0) return;
+      const maxWidth = Math.min(760, Math.max(380, Math.round(box.width * 0.58)));
+      const nextWidth = Math.min(maxWidth, Math.max(340, Math.round(box.right - e.clientX)));
+      setSummaryPanelWidth(nextWidth);
+    };
+    const onUp = () => setDraggingSummarySplit(false);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [draggingSummarySplit]);
 
   // Close popovers on outside click.
   useEffect(() => {
@@ -535,10 +550,12 @@ export function SqlStudioPage({
       fq: string,
       kind: string,
       opts: {
+        recordName?: string;
         rows?: number | null;
         bytes?: number | null;
         location?: string | null;
         paths?: string[];
+        partitionBy?: string[];
         snapshotId?: number | null;
         formatVersion?: number | null;
         fields?: FieldDto[];
@@ -552,11 +569,14 @@ export function SqlStudioPage({
         list.push({
           name,
           fq,
+          namespace: ns,
           kind,
+          recordName: opts.recordName,
           rows: opts.rows,
           bytes: opts.bytes,
           location: opts.location,
           paths: opts.paths ?? [],
+          partitionBy: opts.partitionBy ?? [],
           snapshotId: opts.snapshotId,
           formatVersion: opts.formatVersion,
           fields: opts.fields ?? [],
@@ -568,10 +588,12 @@ export function SqlStudioPage({
       for (const t of catalog.tables) {
         const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
         add(fq, t.kind, {
+          recordName: t.name,
           rows: t.estimated_rows,
           bytes: t.estimated_bytes,
           location: t.location,
           paths: t.paths ?? [],
+          partitionBy: t.partition_by ?? [],
           snapshotId: t.snapshot_id,
           formatVersion: t.format_version,
           fields: t.schema_fields ?? [],
@@ -592,9 +614,11 @@ export function SqlStudioPage({
           list.push({
             name: mount.name,
             fq,
+            namespace: "workspace",
             kind: mount.kind,
             location: mount.uri,
             paths: mount.tables?.map((t) => `${mount.name}.${t}`) ?? [],
+            partitionBy: [],
             fields: [],
           });
           map.set("workspace", list);
@@ -616,6 +640,16 @@ export function SqlStudioPage({
       }))
       .filter((g) => g.items.length > 0);
   }, [catalog, wsPlan, explorerFilter]);
+
+  // Keep inspected table metadata fresh when catalog refreshes (e.g. new snapshot_id).
+  const activeInspectedTable = useMemo<TableSummaryTarget | null>(() => {
+    if (!inspectedTable) return null;
+    for (const grp of catalogGroups) {
+      const fresh = grp.items.find((it) => it.fq === inspectedTable.fq);
+      if (fresh) return fresh;
+    }
+    return inspectedTable;
+  }, [inspectedTable, catalogGroups]);
 
   const historyItems = useMemo(() => {
     const q = explorerFilter.trim().toLowerCase();
@@ -1651,6 +1685,7 @@ export function SqlStudioPage({
   return (
     <section
       id="page-sql"
+      ref={pageContainerRef}
       className="flex h-full w-full gap-2 overflow-hidden p-2"
       style={{ background: "var(--bg)" }}
     >
@@ -1763,40 +1798,52 @@ export function SqlStudioPage({
                                 Boolean(item.location) ||
                                 item.paths.length > 0;
                               const isExp = !!expandedTables[item.fq];
+                              const isInspected = activeInspectedTable?.fq === item.fq;
                               const storage = storageBadgeForUri(item.location ?? item.paths[0]);
                               const previewSql = `SELECT *\nFROM ${quoteIdent(item.fq)}\nLIMIT 100;`;
-                              const summarizeSql = `SUMMARIZE ${quoteIdent(item.fq)};`;
                               return (
                                 <div key={item.fq}>
-                                  <div className="group flex w-full min-w-0 items-center gap-1 rounded px-1.5 py-1 hover:bg-[var(--surface-subtle)]">
-                                    <button
-                                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                                      title={
-                                        hasDetails
-                                          ? "Click to expand columns and storage paths"
-                                          : `Load query for ${item.fq}`
-                                      }
-                                      onClick={() => {
-                                        if (hasDetails) {
+                                  <div
+                                    className={`group flex w-full min-w-0 items-center gap-1 rounded px-1.5 py-1 ${
+                                      isInspected ? "catalog-row-selected" : "hover:bg-[var(--surface-subtle)]"
+                                    }`}
+                                  >
+                                    {hasDetails ? (
+                                      <button
+                                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--surface-hover)]"
+                                        title={isExp ? "Collapse columns and paths" : "Expand columns and paths"}
+                                        aria-label={isExp ? `Collapse ${item.name}` : `Expand ${item.name}`}
+                                        aria-expanded={isExp}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
                                           setExpandedTables((prev) => ({ ...prev, [item.fq]: !prev[item.fq] }));
-                                        } else {
-                                          onSqlChange(previewSql);
-                                          onToast(`Loaded ${item.fq}`);
-                                        }
-                                      }}
-                                    >
-                                      {hasDetails ? (
-                                        isExp ? (
-                                          <ChevronDown size={12} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                                        }}
+                                      >
+                                        {isExp ? (
+                                          <ChevronDown size={12} style={{ color: "var(--ink-muted)" }} />
                                         ) : (
-                                          <ChevronRight size={12} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
-                                        )
-                                      ) : (
-                                        <Table2 size={13} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
-                                      )}
+                                          <ChevronRight size={12} style={{ color: "var(--ink-muted)" }} />
+                                        )}
+                                      </button>
+                                    ) : (
+                                      <Table2
+                                        size={13}
+                                        className="ml-0.5 shrink-0"
+                                        style={{ color: isInspected ? "var(--accent)" : "var(--ink-muted)" }}
+                                      />
+                                    )}
+                                    <button
+                                      data-catalog-table={item.fq}
+                                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                      title={`Inspect table summary for ${item.fq}`}
+                                      onClick={() => setInspectedTable(item)}
+                                    >
                                       <span
                                         className="mono min-w-0 flex-1 truncate text-[12px]"
-                                        style={{ color: "var(--ink-2)" }}
+                                        style={{
+                                          color: isInspected ? "var(--ink)" : "var(--ink-2)",
+                                          fontWeight: isInspected ? 650 : undefined,
+                                        }}
                                       >
                                         {item.name}
                                       </span>
@@ -1824,27 +1871,20 @@ export function SqlStudioPage({
                                     </div>
                                     <div className="hidden shrink-0 items-center gap-1 group-hover:inline-flex">
                                       <button
-                                        className="rounded px-1.5 py-0.5 text-[10px] font-bold"
-                                        style={{ background: "var(--surface)", border: "1px solid var(--border-soft)", color: "var(--ink-2)" }}
-                                        title={`Run SUMMARIZE ${item.fq}`}
-                                        onClick={() => {
-                                          onSqlChange(summarizeSql);
-                                          void executeQuery("run", summarizeSql);
+                                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                        style={{
+                                          background: "var(--surface)",
+                                          border: "1px solid var(--border-soft)",
+                                          color: "var(--ink-2)",
+                                        }}
+                                        title={`Insert ${quoteIdent(item.fq)} at cursor`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          editorRef.current?.insertAtCursor(quoteIdent(item.fq));
+                                          onToast(`Inserted ${item.fq}`);
                                         }}
                                       >
-                                        Stats
-                                      </button>
-                                      <button
-                                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold"
-                                        style={{ background: "var(--accent-run-bg)", color: "var(--accent-run-ink)" }}
-                                        title={`Run SELECT * FROM ${item.fq} LIMIT 100`}
-                                        onClick={() => {
-                                          onSqlChange(previewSql);
-                                          void executeQuery("run", previewSql);
-                                        }}
-                                      >
-                                        <Play size={9} fill="currentColor" />
-                                        Run
+                                        Insert
                                       </button>
                                     </div>
                                   </div>
@@ -2929,6 +2969,34 @@ export function SqlStudioPage({
           </>
         )}
       </div>
+
+      {/* Right Table Summary Side Panel (Non-destructive catalog inspection) */}
+      {activeInspectedTable && (
+        <>
+          <div
+            className={`split-handle-col ${draggingSummarySplit ? "dragging" : ""}`}
+            onMouseDown={() => setDraggingSummarySplit(true)}
+            onDoubleClick={() => setSummaryPanelWidth(500)}
+            title="Drag to resize table summary panel (double-click to reset)"
+          />
+          <TableSummaryPanel
+            target={activeInspectedTable}
+            workspace={workspace}
+            authEpoch={authEpoch}
+            widthPx={summaryPanelWidth}
+            onQueryInEditor={(nextSql, label) => {
+              onSqlChange(nextSql);
+              onToast(label ? `Loaded query for ${label}` : "Loaded query in editor");
+            }}
+            onInsertColumn={(colName) => {
+              editorRef.current?.insertAtCursor(quoteIdent(colName));
+              onToast(`Inserted ${colName}`);
+            }}
+            onClose={() => setInspectedTable(null)}
+            onToast={onToast}
+          />
+        </>
+      )}
     </section>
   );
 }

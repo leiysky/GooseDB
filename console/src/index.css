@@ -1594,3 +1594,450 @@ html[data-palette="dark"] {
 .workbench-menu .menu-body .soft-btn.menu-split { justify-content: space-between; }
 .result-grid tbody td { cursor: pointer; }
 .result-grid th:first-child { min-width: 4.5em; }
+
+/* ============================================================================
+ * Table Summary Side Panel (SQL Studio catalog click inspection)
+ * ============================================================================ */
+
+.catalog-row-selected {
+  background: var(--accent-soft);
+}
+
+.split-handle-col {
+  width: 8px;
+  margin: 0 -6px;
+  background: transparent;
+  cursor: col-resize;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  z-index: 4;
+}
+
+.split-handle-col::after {
+  content: "";
+  width: 3px;
+  height: 44px;
+  border-radius: 3px;
+  background: var(--border-soft);
+  transition: background 90ms ease, height 90ms ease;
+}
+
+.split-handle-col:hover::after,
+.split-handle-col.dragging::after {
+  height: 64px;
+  background: var(--border);
+}
+
+.table-summary-panel {
+  min-width: 340px;
+  max-width: min(760px, 56vw);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ts-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 9px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+
+.ts-header-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-table-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-table-ns {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.ts-metric-sep {
+  color: var(--ink-muted);
+}
+
+.ts-metric-strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.ts-metric {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.ts-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 0 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+
+.ts-tab-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--ink-3);
+}
+
+.ts-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.ts-subbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-faint);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.ts-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 16px;
+  text-align: center;
+}
+
+.ts-profile-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.ts-col-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-faint);
+  transition: background 90ms ease;
+}
+
+.ts-col-row:hover {
+  background: var(--surface-subtle);
+}
+
+.ts-col-row:last-child {
+  border-bottom: none;
+}
+
+.ts-col-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ts-col-name-btn {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.ts-col-name-btn:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ts-col-type {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--syn-fn);
+  flex-shrink: 0;
+}
+
+.ts-col-badges {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ts-col-distinct {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.ts-col-null {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.ts-col-null.has-nulls {
+  color: var(--warn-text);
+}
+
+.ts-null-bar {
+  display: inline-block;
+  width: 28px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  border: 1px solid var(--border-faint);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ts-null-fill {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  opacity: 0.78;
+}
+
+.ts-col-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding-left: 26px;
+}
+
+.ts-col-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.ts-col-range > span:not(.ts-range-sep) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+}
+
+.ts-range-sep {
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.ts-col-dist {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ts-dist-svg {
+  width: 104px;
+  height: 16px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.ts-col-avg {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.ts-card-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-card-bar-track {
+  width: 64px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-faint);
+  overflow: hidden;
+}
+
+.ts-card-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  opacity: 0.72;
+  border-radius: 999px;
+}
+
+.ts-card-bar-label {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--ink-3);
+  min-width: 44px;
+  text-align: right;
+}
+
+.ts-all-null {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.ts-def-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ts-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-3);
+}
+
+.ts-kv-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 10px 11px;
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-faint);
+}
+
+.ts-kv-grid > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ts-kv-grid > div.ts-kv-wide {
+  grid-column: 1 / -1;
+}
+
+.ts-kv-grid dt {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.ts-kv-grid dd {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.ts-schema-table th,
+.ts-schema-table td {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
+.ts-ddl-pre {
+  font-size: 11.5px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.table-summary-panel .result-summary {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 34px;
+}
+
+.table-summary-panel .result-summary-left {
+  height: auto;
+  font-size: 11.5px;
+}

@@ -1,0 +1,1114 @@
+import {
+  Check,
+  Clock,
+  Cloud,
+  Code2,
+  Copy,
+  Database,
+  HardDrive,
+  RefreshCw,
+  Table2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError } from "../api";
+import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteIdent, tokenizeSql } from "../lib/format";
+import {
+  buildDescribeSql,
+  buildPreviewSql,
+  buildSummarizeSql,
+  buildTableDefinitionSql,
+  columnTypeGlyph,
+  computeNumericBoxGeometry,
+  getCachedTableSummary,
+  invalidateTableSummaryCache,
+  parseDescribeRows,
+  parseSummarizeRows,
+  storageSchemeForTarget,
+  tableSummaryCacheKey,
+  updateCachedTableSummary,
+  type DescribeColumnRow,
+  type SummarizeColumnRow,
+  type TableSummaryCacheEntry,
+  type TableSummaryTarget,
+} from "../lib/tableSummary";
+import type { JobRecord, TableMaintenanceReport } from "../types";
+import { ResultGrid } from "./ResultGrid";
+
+type SummaryTab = "profile" | "preview" | "definition";
+
+interface InFlightHandle {
+  controller: AbortController;
+  jobId: number | null;
+}
+
+interface TableSummaryPanelProps {
+  target: TableSummaryTarget;
+  workspace: string;
+  authEpoch: number;
+  widthPx: number;
+  onQueryInEditor: (sql: string, label?: string) => void;
+  onInsertColumn: (columnName: string) => void;
+  onClose: () => void;
+  onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
+}
+
+function fmtCompactNum(n: number | null): string {
+  if (n === null || !Number.isFinite(n)) return "—";
+  if (Number.isInteger(n)) return fmtNum(n);
+  const abs = Math.abs(n);
+  if (abs >= 1000) return n.toLocaleString(undefined, { maximumFractionDigits: 1 });
+  if (abs >= 10) return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return n.toLocaleString(undefined, { maximumFractionDigits: 3 });
+}
+
+function fmtBoundValue(raw: string | null): string {
+  if (raw === null) return "NULL";
+  if (/^-?\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n)) return fmtNum(n);
+  }
+  if (/^-?\d+\.\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return fmtCompactNum(n);
+  }
+  return raw;
+}
+
+function QuartileDistributionBar({ col }: { col: SummarizeColumnRow }) {
+  const geom = computeNumericBoxGeometry(col);
+  if (geom) {
+    const w = 120;
+    const h = 16;
+    const pad = 4;
+    const innerW = w - pad * 2;
+    const xOf = (pct: number) => pad + (pct / 100) * innerW;
+    const x25 = xOf(geom.q25Pct);
+    const x50 = xOf(geom.q50Pct);
+    const x75 = xOf(geom.q75Pct);
+    const boxX = Math.min(x25, x75);
+    const boxW = Math.max(2, Math.abs(x75 - x25));
+    const tooltipParts = [
+      `min ${fmtBoundValue(col.min)}`,
+      col.q25 !== null ? `q25 ${fmtCompactNum(col.q25)}` : null,
+      col.q50 !== null ? `median ${fmtCompactNum(col.q50)}` : null,
+      col.q75 !== null ? `q75 ${fmtCompactNum(col.q75)}` : null,
+      `max ${fmtBoundValue(col.max)}`,
+      col.avg !== null ? `avg ${fmtCompactNum(col.avg)}` : null,
+      col.std !== null ? `std ${fmtCompactNum(col.std)}` : null,
+    ].filter(Boolean);
+    return (
+      <svg
+        className="ts-dist-svg"
+        viewBox={`0 0 ${w} ${h}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`Numeric distribution for ${col.columnName}`}
+      >
+        <title>{tooltipParts.join(" · ")}</title>
+        <line x1={pad} y1={h / 2} x2={w - pad} y2={h / 2} stroke="var(--border-soft)" strokeWidth="1.5" />
+        <line x1={pad} y1={4} x2={pad} y2={h - 4} stroke="var(--ink-muted)" strokeWidth="1.2" />
+        <line x1={w - pad} y1={4} x2={w - pad} y2={h - 4} stroke="var(--ink-muted)" strokeWidth="1.2" />
+        <rect
+          x={boxX}
+          y={3}
+          width={boxW}
+          height={h - 6}
+          rx={2}
+          fill="var(--accent)"
+          fillOpacity={0.28}
+          stroke="var(--accent)"
+          strokeWidth="1.2"
+        />
+        <line x1={x50} y1={2} x2={x50} y2={h - 2} stroke="var(--accent)" strokeWidth="1.8" />
+        {geom.avgPct !== null && (
+          <circle cx={xOf(geom.avgPct)} cy={h / 2} r={2.2} fill="var(--ink)" />
+        )}
+      </svg>
+    );
+  }
+
+  const nullPct = col.nullPercentage ?? 0;
+  if (col.count !== null && col.count > 0 && nullPct >= 99.95) {
+    return <span className="ts-all-null">All NULL</span>;
+  }
+
+  const ratio =
+    col.count && col.count > 0 && col.approxUnique !== null
+      ? Math.max(0, Math.min(100, (col.approxUnique / col.count) * 100))
+      : null;
+
+  if (ratio !== null) {
+    const title = `~${fmtNum(col.approxUnique)} distinct of ${fmtNum(col.count)} rows (${ratio.toFixed(1)}% cardinality)`;
+    const label =
+      ratio >= 99 ? "unique" : ratio >= 1 ? `${ratio.toFixed(0)}% card.` : ratio > 0 ? "<1% card." : "0% card.";
+    return (
+      <div className="ts-card-bar" title={title}>
+        <div className="ts-card-bar-track">
+          <div className="ts-card-bar-fill" style={{ width: `${Math.max(4, ratio)}%` }} />
+        </div>
+        <span className="ts-card-bar-label">{label}</span>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+export function TableSummaryPanel({
+  target,
+  workspace,
+  authEpoch,
+  widthPx,
+  onQueryInEditor,
+  onInsertColumn,
+  onClose,
+  onToast,
+}: TableSummaryPanelProps) {
+  const [activeTab, setActiveTab] = useState<SummaryTab>("profile");
+  const [colFilter, setColFilter] = useState("");
+  const [copiedName, setCopiedName] = useState(false);
+  const [copiedDdl, setCopiedDdl] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  const cacheKey = useMemo(
+    () => tableSummaryCacheKey(target.fq, target.snapshotId, workspace),
+    [target.fq, target.snapshotId, workspace],
+  );
+
+  const [entry, setEntry] = useState<TableSummaryCacheEntry | null>(() => getCachedTableSummary(cacheKey) ?? null);
+  const [summarizeLoading, setSummarizeLoading] = useState(false);
+  const [summarizeError, setSummarizeError] = useState<string | null>(null);
+  const [summarizeFromCache, setSummarizeFromCache] = useState(false);
+
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const [describeLoading, setDescribeLoading] = useState(false);
+  const [maintLoading, setMaintLoading] = useState(false);
+
+  const inFlightRef = useRef<Map<string, InFlightHandle>>(new Map());
+  const epochRef = useRef(0);
+
+  const cancelSlot = useCallback((slot: string) => {
+    const handle = inFlightRef.current.get(slot);
+    if (!handle) return;
+    inFlightRef.current.delete(slot);
+    handle.controller.abort();
+    if (handle.jobId !== null) {
+      void api.cancelJob(handle.jobId).catch(() => {});
+    }
+  }, []);
+
+  const cancelAllInFlight = useCallback(() => {
+    for (const slot of Array.from(inFlightRef.current.keys())) {
+      cancelSlot(slot);
+    }
+  }, [cancelSlot]);
+
+  // Cancel everything on unmount.
+  useEffect(() => {
+    return () => {
+      cancelAllInFlight();
+    };
+  }, [cancelAllInFlight]);
+
+  // Reset transient state and cancel stale jobs when table/snapshot/auth changes.
+  useEffect(() => {
+    epochRef.current += 1;
+    cancelAllInFlight();
+    const cached = getCachedTableSummary(cacheKey) ?? null;
+    setEntry(cached);
+    setColFilter("");
+    setSummarizeError(null);
+    setPreviewError(null);
+    setSummarizeLoading(false);
+    setPreviewLoading(false);
+    setDescribeLoading(false);
+    setMaintLoading(false);
+    setSummarizeFromCache(Boolean(cached?.summarizeRows));
+  }, [cacheKey, authEpoch, refreshNonce, cancelAllInFlight]);
+
+  const runBackgroundQuery = useCallback(
+    async (slot: string, sql: string): Promise<JobRecord | null> => {
+      cancelSlot(slot);
+      const controller = new AbortController();
+      const handle: InFlightHandle = { controller, jobId: null };
+      inFlightRef.current.set(slot, handle);
+      const wsTrim = workspace.trim();
+
+      try {
+        let job = await api.submitJob(
+          {
+            sql,
+            workspace: wsTrim ? wsTrim : undefined,
+            wait_ms: 0,
+          },
+          controller.signal,
+        );
+        handle.jobId = job.job_id;
+        if (controller.signal.aborted) {
+          if (!isTerminalJobState(job.state)) {
+            void api.cancelJob(job.job_id).catch(() => {});
+          }
+          return null;
+        }
+        while (!isTerminalJobState(job.state)) {
+          job = await api.pollJob(job.job_id, 500, controller.signal);
+          if (controller.signal.aborted) {
+            if (!isTerminalJobState(job.state)) {
+              void api.cancelJob(job.job_id).catch(() => {});
+            }
+            return null;
+          }
+        }
+        // Clear jobId once terminal so cleanup doesn't cancel a finished job.
+        handle.jobId = null;
+        if (job.state.toUpperCase() === "FAILED") {
+          throw new Error(job.error || "Background query failed.");
+        }
+        if (job.state.toUpperCase() === "CANCELLED") {
+          return null;
+        }
+        return job;
+      } finally {
+        if (inFlightRef.current.get(slot) === handle) {
+          inFlightRef.current.delete(slot);
+        }
+      }
+    },
+    [cancelSlot, workspace],
+  );
+
+  // 1. Always load SUMMARIZE for the selected table (populates row count & Column Profile).
+  useEffect(() => {
+    const cached = getCachedTableSummary(cacheKey);
+    if (cached?.summarizeRows) {
+      setEntry(cached);
+      setSummarizeFromCache(true);
+      return;
+    }
+
+    const myEpoch = epochRef.current;
+    let active = true;
+    setSummarizeLoading(true);
+    setSummarizeError(null);
+    setSummarizeFromCache(false);
+
+    void (async () => {
+      try {
+        const job = await runBackgroundQuery("summarize", buildSummarizeSql(target.fq));
+        if (!active || epochRef.current !== myEpoch || !job) return;
+        const limit = Math.max(500, job.total_rows || 0);
+        const controller = new AbortController();
+        inFlightRef.current.set("summarize-rows", { controller, jobId: null });
+        const chunk = await api.jobResultRows(job.job_id, 0, limit, controller.signal);
+        if (!active || epochRef.current !== myEpoch) return;
+        const parsed = parseSummarizeRows(job.schema, chunk.rows);
+        const updated = updateCachedTableSummary(cacheKey, {
+          summarizeRows: parsed.columns,
+          summarizeRowCount: parsed.rowCount,
+          summarizeWallMs: job.wall_ms,
+          summarizeRanAtMs: job.finished_at_ms ?? Date.now(),
+        });
+        setEntry(updated);
+      } catch (err) {
+        if (!active || epochRef.current !== myEpoch) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+        setSummarizeError(msg);
+      } finally {
+        if (active && epochRef.current === myEpoch) {
+          setSummarizeLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      cancelSlot("summarize");
+      cancelSlot("summarize-rows");
+    };
+  }, [cacheKey, target.fq, refreshNonce, authEpoch, runBackgroundQuery, cancelSlot]);
+
+  // 2. Lazily execute SELECT * LIMIT 100 when Preview tab is opened (cached per table/snapshot).
+  useEffect(() => {
+    if (activeTab !== "preview") return;
+    const cached = getCachedTableSummary(cacheKey);
+    if (cached?.previewJob) {
+      setEntry(cached);
+      return;
+    }
+
+    const myEpoch = epochRef.current;
+    let active = true;
+    setPreviewLoading(true);
+    setPreviewError(null);
+
+    void (async () => {
+      try {
+        const job = await runBackgroundQuery("preview", buildPreviewSql(target.fq, 100));
+        if (!active || epochRef.current !== myEpoch || !job) return;
+        const updated = updateCachedTableSummary(cacheKey, {
+          previewJob: job,
+          previewRanAtMs: job.finished_at_ms ?? Date.now(),
+        });
+        setEntry(updated);
+      } catch (err) {
+        if (!active || epochRef.current !== myEpoch) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+        setPreviewError(msg);
+      } finally {
+        if (active && epochRef.current === myEpoch) {
+          setPreviewLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      cancelSlot("preview");
+    };
+  }, [activeTab, cacheKey, target.fq, refreshNonce, authEpoch, runBackgroundQuery, cancelSlot]);
+
+  // 3. Lazily enrich Definition tab with DESCRIBE (when catalog fields absent) & maintenance metadata.
+  useEffect(() => {
+    if (activeTab !== "definition") return;
+    const cached = getCachedTableSummary(cacheKey);
+    const needsDescribe =
+      target.fields.length === 0 &&
+      !(cached?.previewJob?.schema?.length) &&
+      !cached?.describedFields;
+    const needsMaint =
+      Boolean(target.recordName) &&
+      target.kind !== "sample" &&
+      cached?.maintenance === undefined &&
+      !cached?.maintenanceUnavailable;
+
+    if (!needsDescribe && !needsMaint) return;
+
+    const myEpoch = epochRef.current;
+    let active = true;
+
+    if (needsDescribe) {
+      setDescribeLoading(true);
+      void (async () => {
+        try {
+          const job = await runBackgroundQuery("describe", buildDescribeSql(target.fq));
+          if (!active || epochRef.current !== myEpoch || !job) return;
+          const controller = new AbortController();
+          inFlightRef.current.set("describe-rows", { controller, jobId: null });
+          const chunk = await api.jobResultRows(job.job_id, 0, Math.max(500, job.total_rows || 0), controller.signal);
+          if (!active || epochRef.current !== myEpoch) return;
+          const fields = parseDescribeRows(job.schema, chunk.rows);
+          const updated = updateCachedTableSummary(cacheKey, { describedFields: fields });
+          setEntry(updated);
+        } catch {
+          // Non-fatal: Definition falls back to SUMMARIZE columns cleanly.
+        } finally {
+          if (active && epochRef.current === myEpoch) {
+            setDescribeLoading(false);
+          }
+        }
+      })();
+    }
+
+    if (needsMaint && target.recordName) {
+      setMaintLoading(true);
+      const controller = new AbortController();
+      inFlightRef.current.set("maintenance", { controller, jobId: null });
+      const recordName = target.recordName;
+      void api
+        .tableMaintenance(recordName, controller.signal)
+        .then((report: TableMaintenanceReport) => {
+          if (!active || epochRef.current !== myEpoch) return;
+          const updated = updateCachedTableSummary(cacheKey, { maintenance: report });
+          setEntry(updated);
+        })
+        .catch(() => {
+          if (!active || epochRef.current !== myEpoch) return;
+          const updated = updateCachedTableSummary(cacheKey, {
+            maintenance: null,
+            maintenanceUnavailable: true,
+          });
+          setEntry(updated);
+        })
+        .finally(() => {
+          if (active && epochRef.current === myEpoch) {
+            setMaintLoading(false);
+          }
+        });
+    }
+
+    return () => {
+      active = false;
+      cancelSlot("describe");
+      cancelSlot("describe-rows");
+      cancelSlot("maintenance");
+    };
+  }, [
+    activeTab,
+    cacheKey,
+    target.fq,
+    target.fields.length,
+    target.kind,
+    target.recordName,
+    refreshNonce,
+    authEpoch,
+    runBackgroundQuery,
+    cancelSlot,
+  ]);
+
+  const storage = useMemo(() => storageSchemeForTarget(target), [target]);
+
+  const schemaFields = useMemo<DescribeColumnRow[]>(() => {
+    const partSet = new Set(target.partitionBy);
+    if (target.fields.length > 0) {
+      return target.fields.map((f) => ({
+        name: f.name,
+        dataType: f.data_type,
+        nullable: f.nullable,
+        partitionKey: partSet.has(f.name),
+      }));
+    }
+    if (entry?.describedFields && entry.describedFields.length > 0) {
+      return entry.describedFields;
+    }
+    if (entry?.previewJob && entry.previewJob.schema.length > 0) {
+      return entry.previewJob.schema.map((f) => ({
+        name: f.name,
+        dataType: f.data_type,
+        nullable: f.nullable,
+        partitionKey: partSet.has(f.name),
+      }));
+    }
+    if (entry?.summarizeRows && entry.summarizeRows.length > 0) {
+      return entry.summarizeRows.map((c) => ({
+        name: c.columnName,
+        dataType: c.columnType,
+        nullable: (c.nullPercentage ?? 0) > 0,
+        partitionKey: partSet.has(c.columnName),
+      }));
+    }
+    return [];
+  }, [target.fields, target.partitionBy, entry]);
+
+  const exactRowCount = entry?.summarizeRowCount ?? entry?.maintenance?.total_rows ?? null;
+  const displayRowsLabel =
+    exactRowCount !== null
+      ? `${fmtNum(exactRowCount)} rows`
+      : target.rows != null
+        ? `~${fmtNum(target.rows)} rows`
+        : summarizeLoading
+          ? "Counting…"
+          : "— rows";
+
+  const colCount =
+    entry?.summarizeRows?.length ??
+    (schemaFields.length > 0 ? schemaFields.length : null);
+
+  const displayBytes = target.bytes ?? entry?.maintenance?.total_bytes ?? null;
+
+  const filteredProfileCols = useMemo(() => {
+    const rows = entry?.summarizeRows ?? [];
+    const needle = colFilter.trim().toLowerCase();
+    if (!needle) return rows;
+    return rows.filter(
+      (c) => c.columnName.toLowerCase().includes(needle) || c.columnType.toLowerCase().includes(needle),
+    );
+  }, [entry?.summarizeRows, colFilter]);
+
+  const definitionSql = useMemo(
+    () => buildTableDefinitionSql(target, schemaFields),
+    [target, schemaFields],
+  );
+  const definitionTokens = useMemo(() => tokenizeSql(definitionSql), [definitionSql]);
+
+  const handleCopyName = () => {
+    const text = quoteIdent(target.fq);
+    navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedName(true);
+        onToast(`Copied ${text}`);
+        window.setTimeout(() => setCopiedName(false), 1500);
+      },
+      () => onToast("Copy unavailable", "warn"),
+    );
+  };
+
+  const handleCopyDdl = () => {
+    navigator.clipboard.writeText(definitionSql).then(
+      () => {
+        setCopiedDdl(true);
+        onToast("Copied table definition SQL");
+        window.setTimeout(() => setCopiedDdl(false), 1500);
+      },
+      () => onToast("Copy unavailable", "warn"),
+    );
+  };
+
+  const handleRefresh = () => {
+    invalidateTableSummaryCache(cacheKey);
+    cancelAllInFlight();
+    setEntry(null);
+    setSummarizeError(null);
+    setPreviewError(null);
+    setSummarizeFromCache(false);
+    setRefreshNonce((n) => n + 1);
+  };
+
+  const handleQueryInEditor = () => {
+    onQueryInEditor(buildPreviewSql(target.fq, 100), target.fq);
+  };
+
+  const maint = entry?.maintenance ?? null;
+
+  return (
+    <aside
+      id="table-summary-panel"
+      className="nb-card table-summary-panel h-full shrink-0"
+      style={{ width: widthPx }}
+      aria-label={`Table summary for ${target.fq}`}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      {/* Header */}
+      <div className="ts-header">
+        <div className="ts-header-top">
+          <div className="flex min-w-0 items-center gap-2">
+            <Table2 size={15} className="shrink-0" style={{ color: "var(--accent)" }} />
+            <div className="min-w-0">
+              <div className="ts-table-name" title={target.fq}>
+                {target.name}
+              </div>
+              <div className="ts-table-ns" title={target.namespace}>
+                {target.namespace}
+              </div>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              id="btn-table-query-editor"
+              className="soft-btn soft-btn-outlined !h-7 !px-2 !text-[11.5px]"
+              title={`Load SELECT query for ${target.fq} into SQL editor`}
+              onClick={handleQueryInEditor}
+            >
+              <Code2 size={12} />
+              Query in editor
+            </button>
+            <button
+              className="icon-btn !h-7 !w-7"
+              title={`Copy ${quoteIdent(target.fq)}`}
+              aria-label="Copy table name"
+              onClick={handleCopyName}
+            >
+              {copiedName ? <Check size={13} style={{ color: "var(--ok)" }} /> : <Copy size={13} />}
+            </button>
+            <button
+              className="icon-btn !h-7 !w-7"
+              title="Refresh table summary and preview"
+              aria-label="Refresh table summary"
+              onClick={handleRefresh}
+            >
+              <RefreshCw size={13} className={summarizeLoading || previewLoading ? "animate-spin" : ""} />
+            </button>
+            <button
+              id="btn-table-summary-close"
+              className="icon-btn !h-7 !w-7"
+              title="Close table summary (Esc)"
+              aria-label="Close table summary"
+              onClick={onClose}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+
+        {/* Metadata & Row/Column Metrics Strip */}
+        <div className="ts-meta-strip">
+          <span
+            className="pill !py-0 !text-[10px]"
+            title={target.location ?? target.paths[0] ?? `${storage.scheme} storage`}
+          >
+            {storage.remote ? (
+              <Cloud size={10} />
+            ) : storage.scheme === "Sample" ? (
+              <Database size={10} />
+            ) : (
+              <HardDrive size={10} />
+            )}
+            {storage.scheme}
+          </span>
+          {target.kind.toLowerCase() !== storage.scheme.toLowerCase() && (
+            <span
+              className={`pill !py-0 !text-[10px] ${
+                target.kind === "iceberg" ? "info" : target.kind === "goose" ? "accent" : ""
+              }`}
+            >
+              {target.kind === "iceberg" && target.formatVersion
+                ? `ICEBERG v${target.formatVersion}`
+                : target.kind.toUpperCase()}
+            </span>
+          )}
+          <span className="ts-metric-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="ts-metric-strong" data-testid="table-summary-row-count">
+            {displayRowsLabel}
+          </span>
+          {colCount !== null && (
+            <>
+              <span className="ts-metric-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="ts-metric">{fmtNum(colCount)} cols</span>
+            </>
+          )}
+          {displayBytes !== null && (
+            <>
+              <span className="ts-metric-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="ts-metric">{fmtBytes(displayBytes)}</span>
+            </>
+          )}
+          {target.snapshotId != null && (
+            <span className="pill !ml-auto !py-0 !text-[10px]" title={`Iceberg snapshot ${target.snapshotId}`}>
+              snap #{target.snapshotId}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-navigation Tabs */}
+      <div className="ts-tabs" role="tablist" aria-label="Table summary views">
+        <button
+          role="tab"
+          aria-selected={activeTab === "profile"}
+          className={`tab-btn ${activeTab === "profile" ? "active" : ""}`}
+          onClick={() => setActiveTab("profile")}
+        >
+          Column Profile
+          {colCount !== null && <span className="ts-tab-count">{colCount}</span>}
+        </button>
+        <button
+          role="tab"
+          aria-selected={activeTab === "preview"}
+          className={`tab-btn ${activeTab === "preview" ? "active" : ""}`}
+          onClick={() => setActiveTab("preview")}
+        >
+          Preview
+          <span className="ts-tab-count">100</span>
+        </button>
+        <button
+          role="tab"
+          aria-selected={activeTab === "definition"}
+          className={`tab-btn ${activeTab === "definition" ? "active" : ""}`}
+          onClick={() => setActiveTab("definition")}
+        >
+          Definition
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="ts-body">
+        {activeTab === "profile" && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="ts-subbar">
+              <input
+                className="nb-input !h-7 !text-[12px]"
+                placeholder="Filter columns by name or type..."
+                aria-label="Filter profiled columns"
+                value={colFilter}
+                onChange={(e) => setColFilter(e.target.value)}
+              />
+              <div className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-3)" }}>
+                {entry?.summarizeWallMs != null && (
+                  <span className="mono">{fmtMs(entry.summarizeWallMs)}</span>
+                )}
+                {summarizeFromCache && entry?.summarizeRows && (
+                  <span className="pill !py-0 !text-[9.5px]">Cached</span>
+                )}
+              </div>
+            </div>
+
+            {summarizeLoading && !entry?.summarizeRows ? (
+              <div className="ts-empty-state">
+                <RefreshCw size={15} className="animate-spin" style={{ color: "var(--accent)" }} />
+                <div className="text-[12.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                  Profiling {target.fq}…
+                </div>
+                <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
+                  Running <code>SUMMARIZE</code> in background — your SQL editor is untouched.
+                </div>
+              </div>
+            ) : summarizeError && !entry?.summarizeRows ? (
+              <div className="p-3">
+                <div className="statement-fail-card !m-0" role="alert">
+                  <div className="statement-fail-card-title">Could not profile table</div>
+                  <div className="statement-fail-card-msg">{summarizeError}</div>
+                  <div className="pt-1">
+                    <button className="soft-btn soft-btn-outlined !h-7 !text-[12px]" onClick={handleRefresh}>
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="ts-profile-list">
+                {filteredProfileCols.length === 0 ? (
+                  <div className="ts-empty-state">
+                    <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                      {colFilter.trim() ? "No columns match filter." : "No column profile rows returned."}
+                    </div>
+                  </div>
+                ) : (
+                  filteredProfileCols.map((col) => {
+                    const nullPct = col.nullPercentage ?? 0;
+                    const nonNullPct = Math.max(0, Math.min(100, 100 - nullPct));
+                    const hasNulls = nullPct > 0.01;
+                    const minLabel = fmtBoundValue(col.min);
+                    const maxLabel = fmtBoundValue(col.max);
+                    const hasRange = col.min !== null || col.max !== null;
+                    return (
+                      <div key={col.columnName} className="ts-col-row">
+                        <div className="ts-col-top">
+                          <span className="col-type-icon shrink-0" aria-hidden="true">
+                            {columnTypeGlyph(col.columnType)}
+                          </span>
+                          <button
+                            className="ts-col-name-btn"
+                            title={`Click to insert ${quoteIdent(col.columnName)} at cursor`}
+                            onClick={() => onInsertColumn(col.columnName)}
+                          >
+                            {col.columnName}
+                          </button>
+                          <span className="ts-col-type" title={col.columnType}>
+                            {col.columnType.toLowerCase()}
+                          </span>
+                          <div className="ts-col-badges">
+                            {col.approxUnique !== null && (
+                              <span
+                                className="ts-col-distinct"
+                                title={`Approx. ${fmtNum(col.approxUnique)} distinct values`}
+                              >
+                                ~{fmtNum(col.approxUnique)} dist.
+                              </span>
+                            )}
+                            <span
+                              className={`ts-col-null ${hasNulls ? "has-nulls" : ""}`}
+                              title={`${nullPct.toFixed(2)}% null`}
+                            >
+                              <span className="ts-null-bar" aria-hidden="true">
+                                <span
+                                  className="ts-null-fill"
+                                  style={{ width: `${nonNullPct}%` }}
+                                />
+                              </span>
+                              {nullPct.toFixed(nullPct > 0 && nullPct < 1 ? 1 : 0)}% null
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="ts-col-bottom">
+                          <div
+                            className="ts-col-range"
+                            title={hasRange ? `Min: ${col.min ?? "NULL"}\nMax: ${col.max ?? "NULL"}` : undefined}
+                          >
+                            {hasRange ? (
+                              <>
+                                <span>{minLabel}</span>
+                                <span className="ts-range-sep">…</span>
+                                <span>{maxLabel}</span>
+                              </>
+                            ) : (
+                              <span style={{ color: "var(--ink-muted)" }}>—</span>
+                            )}
+                          </div>
+                          <div className="ts-col-dist">
+                            <QuartileDistributionBar col={col} />
+                            {col.avg !== null && (
+                              <span
+                                className="ts-col-avg"
+                                title={
+                                  col.std !== null
+                                    ? `Mean: ${fmtCompactNum(col.avg)} · Std: ${fmtCompactNum(col.std)}`
+                                    : `Mean: ${fmtCompactNum(col.avg)}`
+                                }
+                              >
+                                avg {fmtCompactNum(col.avg)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === "preview" && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {previewLoading && !entry?.previewJob ? (
+              <div className="ts-empty-state">
+                <RefreshCw size={15} className="animate-spin" style={{ color: "var(--accent)" }} />
+                <div className="text-[12.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                  Loading 100-row preview…
+                </div>
+                <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
+                  Running <code>SELECT * FROM {quoteIdent(target.fq)} LIMIT 100</code>
+                </div>
+              </div>
+            ) : previewError && !entry?.previewJob ? (
+              <div className="p-3">
+                <div className="statement-fail-card !m-0" role="alert">
+                  <div className="statement-fail-card-title">Preview failed</div>
+                  <div className="statement-fail-card-msg">{previewError}</div>
+                  <div className="pt-1">
+                    <button className="soft-btn soft-btn-outlined !h-7 !text-[12px]" onClick={handleRefresh}>
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : entry?.previewJob ? (
+              <ResultGrid
+                key={`${cacheKey}:${entry.previewJob.job_id}`}
+                job={entry.previewJob}
+                runTitle="Preview"
+                ranAtMs={entry.previewRanAtMs}
+                toast={onToast}
+              />
+            ) : null}
+          </div>
+        )}
+
+        {activeTab === "definition" && (
+          <div className="ts-def-scroll">
+            {/* Table Metadata Block */}
+            <div className="ts-section">
+              <div className="ts-section-title">Metadata</div>
+              <dl className="ts-kv-grid">
+                <div>
+                  <dt>Table</dt>
+                  <dd className="mono">{target.fq}</dd>
+                </div>
+                <div>
+                  <dt>Format</dt>
+                  <dd className="mono">
+                    {target.kind.toUpperCase()}
+                    {target.formatVersion != null ? ` v${target.formatVersion}` : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Storage</dt>
+                  <dd className="mono">{storage.scheme}</dd>
+                </div>
+                <div>
+                  <dt>Rows</dt>
+                  <dd className="mono">{displayRowsLabel}</dd>
+                </div>
+                {displayBytes !== null && (
+                  <div>
+                    <dt>Size</dt>
+                    <dd className="mono">{fmtBytes(displayBytes)}</dd>
+                  </div>
+                )}
+                {target.snapshotId != null && (
+                  <div>
+                    <dt>Snapshot</dt>
+                    <dd className="mono">#{target.snapshotId}</dd>
+                  </div>
+                )}
+                {target.location && (
+                  <div className="ts-kv-wide">
+                    <dt>Location</dt>
+                    <dd className="mono break-all">{target.location}</dd>
+                  </div>
+                )}
+                {target.partitionBy.length > 0 && (
+                  <div className="ts-kv-wide">
+                    <dt>Partitioned by</dt>
+                    <dd className="flex flex-wrap gap-1">
+                      {target.partitionBy.map((pk) => (
+                        <span key={pk} className="pill !py-0">
+                          {pk}
+                        </span>
+                      ))}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+
+            {/* Schema Table */}
+            <div className="ts-section">
+              <div className="flex items-center justify-between">
+                <span className="ts-section-title">
+                  Schema {schemaFields.length > 0 ? `(${schemaFields.length} columns)` : ""}
+                </span>
+                {describeLoading && (
+                  <span className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+                    Describing…
+                  </span>
+                )}
+              </div>
+              {schemaFields.length > 0 ? (
+                <div className="overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
+                  <table className="goose-table ts-schema-table">
+                    <thead>
+                      <tr>
+                        <th>Column</th>
+                        <th>Type</th>
+                        <th>Nullable</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {schemaFields.map((f) => (
+                        <tr key={f.name}>
+                          <td>
+                            <button
+                              className="ts-col-name-btn"
+                              title={`Click to insert ${quoteIdent(f.name)} at cursor`}
+                              onClick={() => onInsertColumn(f.name)}
+                            >
+                              {f.name}
+                            </button>
+                            {f.partitionKey && (
+                              <span className="pill info ml-1.5 !py-0 !text-[9px]">PART</span>
+                            )}
+                          </td>
+                          <td className="mono text-[11.5px]" style={{ color: "var(--syn-fn)" }}>
+                            {f.dataType}
+                          </td>
+                          <td>
+                            <span className={`pill !py-0 !text-[10px] ${f.nullable ? "" : "ok"}`}>
+                              {f.nullable ? "nullable" : "not null"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                  {describeLoading ? "Loading schema…" : "Schema metadata unavailable."}
+                </div>
+              )}
+            </div>
+
+            {/* Formatted DDL Definition */}
+            <div className="ts-section">
+              <div className="flex items-center justify-between gap-2">
+                <span className="ts-section-title">Definition (SQL)</span>
+                <button className="soft-btn !h-6 !px-2 !text-[11px]" onClick={handleCopyDdl}>
+                  {copiedDdl ? <Check size={11} style={{ color: "var(--ok)" }} /> : <Copy size={11} />}
+                  {copiedDdl ? "Copied" : "Copy DDL"}
+                </button>
+              </div>
+              <pre className="plan-pre ts-ddl-pre">
+                {definitionTokens.map((tok, i) =>
+                  tok.cls ? (
+                    <span key={i} className={tok.cls}>
+                      {tok.text}
+                    </span>
+                  ) : (
+                    tok.text
+                  ),
+                )}
+              </pre>
+            </div>
+
+            {/* Storage & Iceberg Snapshot Summary (when available) */}
+            {maintLoading && (
+              <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
+                Loading storage &amp; snapshot metadata…
+              </div>
+            )}
+            {maint && (
+              <div className="ts-section">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="ts-section-title">Storage &amp; Snapshots</span>
+                  <span className={`pill !py-0 !text-[10px] ${maint.compaction_recommended ? "warn" : "ok"}`}>
+                    {maint.compaction_recommended ? "Compaction suggested" : "Healthy"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-[11.5px]">
+                  <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
+                    <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                      Files
+                    </div>
+                    <div className="mono font-bold">
+                      {fmtNum(maint.file_count)}
+                      {maint.small_file_count > 0 ? ` (${maint.small_file_count} small)` : ""}
+                    </div>
+                  </div>
+                  <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
+                    <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                      Avg File
+                    </div>
+                    <div className="mono font-bold">{fmtBytes(maint.avg_file_size_bytes)}</div>
+                  </div>
+                  <div className="rounded p-2" style={{ background: "var(--surface-subtle)" }}>
+                    <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                      Row Groups
+                    </div>
+                    <div className="mono font-bold">{fmtNum(maint.total_row_groups)}</div>
+                  </div>
+                </div>
+                {maint.snapshots.length > 0 && (
+                  <div
+                    className="flex max-h-[180px] flex-col divide-y overflow-y-auto rounded text-[11px]"
+                    style={{ border: "1px solid var(--border-soft)", borderColor: "var(--border-faint)" }}
+                  >
+                    {maint.snapshots.slice(0, 12).map((snap) => {
+                      const isCurrent = maint.current_snapshot_id === snap.snapshot_id;
+                      return (
+                        <div key={snap.snapshot_id} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="mono font-semibold" style={{ color: "var(--ink)" }}>
+                              #{snap.snapshot_id}
+                            </span>
+                            {isCurrent && <span className="pill ok !py-0 !text-[9px]">CURRENT</span>}
+                            {snap.operation && <span className="pill !py-0 !text-[9px]">{snap.operation}</span>}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
+                              {new Date(snap.timestamp_ms).toLocaleDateString()}
+                            </span>
+                            <button
+                              className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
+                              title={`Query snapshot ${snap.snapshot_id} in SQL editor`}
+                              onClick={() =>
+                                onQueryInEditor(
+                                  `SELECT *\nFROM ${quoteIdent(target.fq)} VERSION AS OF ${snap.snapshot_id}\nLIMIT 100;`,
+                                  `${target.fq} @ #${snap.snapshot_id}`,
+                                )
+                              }
+                            >
+                              <Clock size={10} />
+                              Query
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

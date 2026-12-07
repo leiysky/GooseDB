@@ -279,6 +279,8 @@ async fn console_html_includes_six_pages_without_external_assets() {
         "data-template",
         "fragment_attempts",
         "scan_timing",
+        "table-summary-panel",
+        "btn-table-query-editor",
     ] {
         assert!(
             html.contains(needle),
