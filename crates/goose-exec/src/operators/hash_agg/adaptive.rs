@@ -259,6 +259,13 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         matches!(self, Self::Partitioned { .. })
     }
 
+    fn partition_count(&self) -> usize {
+        match self {
+            Self::Local { .. } => 1,
+            Self::Partitioned { partitions, .. } => partitions.len(),
+        }
+    }
+
     fn local_groups(&self) -> usize {
         match self {
             Self::Local { table, .. } => table.num_groups,
@@ -303,6 +310,52 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 rows_seen,
                 radix_decided: false,
             };
+        }
+    }
+
+    /// Expands an already-`Partitioned` state to a larger power-of-two `target_partitions`
+    /// by splitting each existing partition independently into `target_partitions / old_parts`
+    /// sub-partitions, dropping each old partition immediately to bound peak memory.
+    fn repartition_to(&mut self, target_partitions: usize) {
+        let Self::Partitioned {
+            partitions,
+            part_rows,
+            part_gids,
+            ..
+        } = self
+        else {
+            self.force_promote(target_partitions);
+            return;
+        };
+        let old_parts = partitions.len();
+        if old_parts >= target_partitions {
+            return;
+        }
+        debug_assert!(old_parts.is_power_of_two() && target_partitions.is_power_of_two());
+        let old = std::mem::take(partitions);
+        let mut new_parts: Vec<Option<AggHashTable<K>>> =
+            (0..target_partitions).map(|_| None).collect();
+        for (p, tbl) in old.into_iter().enumerate() {
+            for (sub, sub_tbl) in tbl
+                .split_into_sub_partitions(old_parts, target_partitions)
+                .into_iter()
+                .enumerate()
+            {
+                new_parts[p + sub * old_parts] = Some(sub_tbl);
+            }
+        }
+        *partitions = new_parts.into_iter().map(Option::unwrap).collect();
+        part_rows.resize_with(target_partitions, Vec::new);
+        part_gids.resize_with(target_partitions, Vec::new);
+    }
+
+    fn ensure_partitioned(&mut self, target_partitions: usize) {
+        match self {
+            Self::Local { .. } => self.force_promote(target_partitions),
+            Self::Partitioned { partitions, .. } if partitions.len() < target_partitions => {
+                self.repartition_to(target_partitions);
+            }
+            Self::Partitioned { .. } => {}
         }
     }
 
@@ -385,14 +438,20 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             return table.emit_final_batches(&exec.output_schema, &exec.mode, batch_size, sink);
         }
 
+        let target_parts = states
+            .iter()
+            .map(Self::partition_count)
+            .max()
+            .unwrap_or(1)
+            .max(exec.initial_partition_count());
         let locked: Vec<_> = states.into_iter().map(|s| Mutex::new(Some(s))).collect();
         let promoted = MorselThreadPool::global().map(locked.len(), num_drivers, |i| {
             let mut st = locked[i].lock().take().unwrap();
-            st.force_promote(exec.num_partitions);
+            st.ensure_partitioned(target_parts);
             st
         });
         let mut per_part: Vec<Vec<AggHashTable<K>>> =
-            (0..exec.num_partitions).map(|_| Vec::new()).collect();
+            (0..target_parts).map(|_| Vec::new()).collect();
         for st in promoted {
             let Self::Partitioned { partitions, .. } = st else {
                 unreachable!()
@@ -642,6 +701,13 @@ impl DriverAggState {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.force_promote(num_partitions)),
+        }
+    }
+
+    pub(super) fn repartition_to(&mut self, target_partitions: usize) {
+        match self {
+            Self::Global { .. } | Self::Radix(_) => {}
+            other => on_adaptive!(other, s => s.repartition_to(target_partitions)),
         }
     }
 

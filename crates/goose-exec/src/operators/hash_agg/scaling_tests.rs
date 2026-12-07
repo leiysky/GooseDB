@@ -2439,3 +2439,445 @@ fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_o
     let low_out = low_agg.finalize_parallel(vec![low_state], 4, 512).unwrap();
     assert_eq!(low_out.iter().map(|b| b.num_rows).sum::<usize>(), 200);
 }
+
+#[test]
+fn adaptive_partitioned_fanout_stays_compact_on_small_wide_input() {
+    // DS20-shaped wide multi-key aggregation: 2 string columns + 2 integer codes + decimal key,
+    // ~4,096 distinct groups per driver across 16 drivers. With num_partitions = 64, progressive
+    // partitioning must keep each driver at 8 partitions (128 tables total instead of 1,024)
+    // rather than eagerly allocating 64 tables per driver.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("item_id", DataType::Utf8, false),
+        Field::new("item_desc", DataType::Utf8, false),
+        Field::new("cat", DataType::Int32, false),
+        Field::new("cls", DataType::Int32, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("item_id", DataType::Utf8, false),
+        Field::new("item_desc", DataType::Utf8, false),
+        Field::new("cat", DataType::Int32, false),
+        Field::new("cls", DataType::Int32, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]));
+    let group_exprs = vec![
+        col("item_id"),
+        col("item_desc"),
+        col("cat"),
+        col("cls"),
+        col("price"),
+    ];
+    let aggr_exprs = [goose_ir::sum(col("v"))];
+
+    let mut agg = HashAggExec::new(
+        group_exprs.clone(),
+        &aggr_exprs,
+        &schema,
+        HashAggMode::Single,
+        output.clone(),
+        64,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg.enable_shared_partitions(&schema, 16, None, false);
+
+    // 4,000 unique wide items; each 4,000-row batch repeats keys ~2x (u = 0.50 < 0.75)
+    // so the radix gate properly keeps this stream in Partitioned across 6 batches (24,000 rows).
+    let num_items = 4_000usize;
+    let desc_pad = "x".repeat(110);
+    let make_batch = |half: usize| {
+        let base = half * 2_000;
+        let ids: Vec<ScalarValue> = (0..4_000)
+            .map(|r| ScalarValue::Utf8(format!("ITEM_{:011}", base + (r % 2_000))))
+            .collect();
+        let descs: Vec<ScalarValue> = (0..4_000)
+            .map(|r| ScalarValue::Utf8(format!("desc_{:06}_{desc_pad}", base + (r % 2_000))))
+            .collect();
+        let cats: Vec<ScalarValue> = (0..4_000)
+            .map(|r| ScalarValue::Int32(((base + (r % 2_000)) % 3) as i32))
+            .collect();
+        let clss: Vec<ScalarValue> = (0..4_000)
+            .map(|r| ScalarValue::Int32(((base + (r % 2_000)) % 48) as i32))
+            .collect();
+        let prices: Vec<ScalarValue> = (0..4_000)
+            .map(|r| ScalarValue::Int64(100 + (base + (r % 2_000)) as i64))
+            .collect();
+        let vals: Vec<ScalarValue> = vec![ScalarValue::Int64(7); 4_000];
+        scalar_batch(
+            schema.clone(),
+            &[&ids, &descs, &cats, &clss, &prices, &vals],
+        )
+    };
+    let batch0 = make_batch(0);
+    let batch1 = make_batch(1);
+
+    let mut states = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut st = agg.new_driver_state();
+        for _ in 0..3 {
+            agg.ingest_batch(&mut st, &batch0).unwrap();
+            agg.ingest_batch(&mut st, &batch1).unwrap();
+        }
+        match &st {
+            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
+                assert_eq!(
+                    partitions.len(),
+                    8,
+                    "small wide Partitioned driver should stay at 8 partitions, not 64"
+                );
+            }
+            _ => panic!("expected Row::Partitioned"),
+        }
+        states.push(st);
+    }
+    let adaptive_mem: usize = states.iter().map(DriverAggState::approx_memory_bytes).sum();
+
+    // Compare against forcing all 64 partitions up front on the identical input.
+    let mut forced_states = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut st = agg.new_driver_state();
+        st.force_promote(64);
+        st.mark_radix_decided();
+        for _ in 0..3 {
+            agg.ingest_batch(&mut st, &batch0).unwrap();
+            agg.ingest_batch(&mut st, &batch1).unwrap();
+        }
+        forced_states.push(st);
+    }
+    let forced_64_mem: usize = forced_states
+        .iter()
+        .map(DriverAggState::approx_memory_bytes)
+        .sum();
+    assert!(
+        adaptive_mem < forced_64_mem,
+        "adaptive 8-partition state ({adaptive_mem} B) must use less memory than eager 64-partition state ({forced_64_mem} B)"
+    );
+
+    let out = agg.finalize_parallel(states, 4, 1024).unwrap();
+    let total_groups: usize = out.iter().map(|b| b.num_rows).sum();
+    assert_eq!(total_groups, num_items);
+    let total_sum: i64 = out
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |r| b.column(5).get_scalar(r)))
+        .map(|s| match s {
+            ScalarValue::Int64(v) => v,
+            other => panic!("unexpected sum {other:?}"),
+        })
+        .sum();
+    assert_eq!(total_sum, (4 * 6 * 4_000 * 7) as i64);
+}
+
+#[test]
+fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_stores() {
+    // Exercise Local + Partitioned(8) + Partitioned(16) + Partitioned(64) mixed across drivers
+    // with NULL keys (partition 0) on I64, Utf8, and Row key stores.
+    let n = 300i64;
+    let expected_sum: i64 = (0..n).map(|i| i + 1).sum::<i64>() * 4;
+
+    // 1. I64 key store
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let output = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let agg = HashAggExec::new(
+            vec![col("k")],
+            &[goose_ir::sum(col("v"))],
+            &schema,
+            HashAggMode::Single,
+            output,
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let ks: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 25 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(i)
+                }
+            })
+            .collect();
+        let vs: Vec<_> = (0..n).map(|i| ScalarValue::Int64(i + 1)).collect();
+        let batch = scalar_batch(schema, &[&ks, &vs]);
+
+        let mut s0 = agg.new_driver_state(); // stays Local
+        let mut s1 = agg.new_driver_state();
+        let mut s2 = agg.new_driver_state();
+        let mut s3 = agg.new_driver_state();
+        agg.ingest_batch(&mut s0, &batch).unwrap();
+        agg.ingest_batch(&mut s1, &batch).unwrap();
+        s1.force_promote(8);
+        agg.ingest_batch(&mut s2, &batch).unwrap();
+        s2.force_promote(8);
+        s2.repartition_to(16);
+        agg.ingest_batch(&mut s3, &batch).unwrap();
+        s3.force_promote(8);
+        s3.repartition_to(64);
+
+        let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
+        let groups: usize = out.iter().map(|b| b.num_rows).sum();
+        let expected_groups = (0..n).filter(|i| i % 25 != 0).count() + 1;
+        assert_eq!(groups, expected_groups);
+        let sum: i64 = out
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |r| b.column(1).get_scalar(r)))
+            .map(|s| match s {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected i64 sum {other:?}"),
+            })
+            .sum();
+        assert_eq!(sum, expected_sum);
+    }
+
+    // 2. Utf8 key store
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let output = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let agg = HashAggExec::new(
+            vec![col("k")],
+            &[goose_ir::sum(col("v"))],
+            &schema,
+            HashAggMode::Single,
+            output,
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let ks: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 25 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("long_key_prefix_for_utf8_{i:06}"))
+                }
+            })
+            .collect();
+        let vs: Vec<_> = (0..n).map(|i| ScalarValue::Int64(i + 1)).collect();
+        let batch = scalar_batch(schema, &[&ks, &vs]);
+
+        let mut s0 = agg.new_driver_state();
+        let mut s1 = agg.new_driver_state();
+        let mut s2 = agg.new_driver_state();
+        let mut s3 = agg.new_driver_state();
+        agg.ingest_batch(&mut s0, &batch).unwrap();
+        agg.ingest_batch(&mut s1, &batch).unwrap();
+        s1.force_promote(8);
+        agg.ingest_batch(&mut s2, &batch).unwrap();
+        s2.force_promote(8);
+        s2.repartition_to(16);
+        agg.ingest_batch(&mut s3, &batch).unwrap();
+        s3.force_promote(8);
+        s3.repartition_to(64);
+
+        let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
+        let groups: usize = out.iter().map(|b| b.num_rows).sum();
+        let expected_groups = (0..n).filter(|i| i % 25 != 0).count() + 1;
+        assert_eq!(groups, expected_groups);
+        let sum: i64 = out
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |r| b.column(1).get_scalar(r)))
+            .map(|s| match s {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected utf8 sum {other:?}"),
+            })
+            .sum();
+        assert_eq!(sum, expected_sum);
+    }
+
+    // 3. Row (multi-column) key store
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let output = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Utf8, true),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let agg = HashAggExec::new(
+            vec![col("k0"), col("k1")],
+            &[goose_ir::sum(col("v"))],
+            &schema,
+            HashAggMode::Single,
+            output,
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        let k0s: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 25 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(i)
+                }
+            })
+            .collect();
+        let k1s: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 25 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("row_key_payload_{i:06}"))
+                }
+            })
+            .collect();
+        let vs: Vec<_> = (0..n).map(|i| ScalarValue::Int64(i + 1)).collect();
+        let batch = scalar_batch(schema, &[&k0s, &k1s, &vs]);
+
+        let mut s0 = agg.new_driver_state();
+        let mut s1 = agg.new_driver_state();
+        let mut s2 = agg.new_driver_state();
+        let mut s3 = agg.new_driver_state();
+        agg.ingest_batch(&mut s0, &batch).unwrap();
+        agg.ingest_batch(&mut s1, &batch).unwrap();
+        s1.force_promote(8);
+        agg.ingest_batch(&mut s2, &batch).unwrap();
+        s2.force_promote(8);
+        s2.repartition_to(16);
+        agg.ingest_batch(&mut s3, &batch).unwrap();
+        s3.force_promote(8);
+        s3.repartition_to(64);
+
+        let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
+        let groups: usize = out.iter().map(|b| b.num_rows).sum();
+        let expected_groups = (0..n).filter(|i| i % 25 != 0).count() + 1;
+        assert_eq!(groups, expected_groups);
+        let sum: i64 = out
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |r| b.column(2).get_scalar(r)))
+            .map(|s| match s {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected row sum {other:?}"),
+            })
+            .sum();
+        assert_eq!(sum, expected_sum);
+    }
+}
+
+#[test]
+fn adaptive_partitioned_fanout_expands_progressively_to_full_partitions() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[goose_ir::sum(col("v"))],
+        &schema,
+        HashAggMode::Single,
+        output,
+        64,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut state = agg.new_driver_state();
+
+    // Feed 70,000 unique keys in 2,000-row batches and observe 8 -> 16 -> 64 expansion.
+    let mut saw_8 = false;
+    let mut saw_16 = false;
+    let mut saw_64 = false;
+    let total_keys = 70_000i64;
+    for base in (0..total_keys).step_by(2_000) {
+        let ks: Vec<_> = (base..base + 2_000).map(ScalarValue::Int64).collect();
+        let vs: Vec<_> = vec![ScalarValue::Int64(1); 2_000];
+        let batch = scalar_batch(schema.clone(), &[&ks, &vs]);
+        agg.ingest_batch(&mut state, &batch).unwrap();
+        if let DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) = &state {
+            match partitions.len() {
+                8 => saw_8 = true,
+                16 => saw_16 = true,
+                64 => saw_64 = true,
+                other => panic!("unexpected partition count {other}"),
+            }
+        }
+    }
+    assert!(saw_8, "must initially promote to 8 partitions");
+    assert!(saw_16, "must expand to 16 partitions at >= 16,384 groups");
+    assert!(saw_64, "must expand to 64 partitions at >= 65,536 groups");
+
+    let out = agg.finalize_parallel(vec![state], 4, 4096).unwrap();
+    let groups: usize = out.iter().map(|b| b.num_rows).sum();
+    assert_eq!(groups, total_keys as usize);
+}
+
+#[test]
+fn adaptive_partitioned_fanout_keeps_full_partitions_for_distinct_agg() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("cd", DataType::Int64, false),
+    ]));
+    let count_distinct = Expr::Aggregate {
+        func: AggFunc::Count,
+        args: vec![col("v")],
+        data_type: DataType::Int64,
+        distinct: true,
+        filter: None,
+        order_by: vec![],
+    };
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_distinct],
+        &schema,
+        HashAggMode::Single,
+        output,
+        64,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    assert_eq!(agg.initial_partition_count(), 64);
+
+    let mut state = agg.new_driver_state();
+    // Feed enough groups to trigger Local -> Partitioned promotion and verify it jumps
+    // straight to 64 partitions rather than shrinking to 8/16.
+    let num_groups = 4_000i64;
+    let ks: Vec<_> = (0..num_groups * 2)
+        .map(|i| ScalarValue::Int64(i % num_groups))
+        .collect();
+    let vs: Vec<_> = (0..num_groups * 2)
+        .map(|i| ScalarValue::Int64(i / num_groups))
+        .collect();
+    let batch = scalar_batch(schema, &[&ks, &vs]);
+    agg.ingest_batch(&mut state, &batch).unwrap();
+
+    match &state {
+        DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => {
+            assert_eq!(partitions.len(), 64);
+        }
+        _ => panic!("expected Partitioned state with full 64 partitions"),
+    }
+
+    let out = agg.finalize_parallel(vec![state], 4, 4096).unwrap();
+    let mut rows = 0usize;
+    for b in out {
+        rows += b.num_rows;
+        for r in 0..b.num_rows {
+            assert_eq!(b.column(1).get_scalar(r), ScalarValue::Int64(2));
+        }
+    }
+    assert_eq!(rows, num_groups as usize);
+}

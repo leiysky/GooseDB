@@ -1310,6 +1310,50 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         parts
     }
 
+    /// Splits a single partition from an `old_partitions`-way table into
+    /// `factor = new_partitions / old_partitions` finer sub-partitions using the next
+    /// `log2(factor)` hash bits above `old_partitions - 1`.
+    /// Each entry in partition `p` maps to sub-partition `sub` at global index `p + sub *
+    /// old_partitions`, which is bit-identical to `((h >> 48) as usize) & (new_partitions -
+    /// 1)`.
+    pub(super) fn split_into_sub_partitions(
+        mut self,
+        old_partitions: usize,
+        new_partitions: usize,
+    ) -> Vec<Self> {
+        debug_assert!(old_partitions.is_power_of_two());
+        debug_assert!(new_partitions.is_power_of_two() && new_partitions > old_partitions);
+        let factor = new_partitions / old_partitions;
+        let shift = old_partitions.trailing_zeros();
+        let sub_mask = factor - 1;
+        let cfg = self.keys.config();
+        if self.num_groups == 0 {
+            return (0..factor)
+                .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), 16))
+                .collect();
+        }
+        let per_part = (self.num_groups / factor).max(16);
+        let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
+        let mut parts: Vec<Self> = (0..factor)
+            .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
+            .collect();
+        let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
+        let null_group = self.keys.null_group();
+        for o_gid in 0..self.num_groups {
+            let h = self.keys.hash_at(&self.hashes, o_gid);
+            let sub = if null_group == Some(o_gid as u32) {
+                0
+            } else {
+                (((h >> 48) as usize) >> shift) & sub_mask
+            };
+            let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
+            parts[sub]
+                .accs
+                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+        }
+        parts
+    }
+
     pub(super) fn emit_batches_with(
         mut self,
         output_schema: &Arc<Schema>,

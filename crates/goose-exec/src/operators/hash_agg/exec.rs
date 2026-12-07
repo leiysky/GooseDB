@@ -126,6 +126,15 @@ pub(super) const DEFAULT_RADIX_MIN_UNIQUE_RATIO: f64 = 0.75;
 /// build-and-split work on wide-key high-cardinality inputs (which overflow `Local`'s L2
 /// budget in ~1K–4K rows) while keeping medium-NDV streams in the full observation window.
 /// Overridable via `GOOSE_HASH_AGG_RADIX_FAST_UNIQUE`.
+/// Initial partition fanout when a driver promotes from `Local` into `Partitioned`.
+/// Small and medium aggregations stay at 8–16 partitions instead of allocating
+/// `drivers * 64` per-driver tables up front; large aggregations expand smoothly to
+/// `HashAggExec::num_partitions`.
+const INITIAL_PARTITIONED_FANOUT: usize = 8;
+const MID_PARTITIONED_FANOUT: usize = 16;
+const PARTITIONED_EXPAND_TO_MID_GROUPS: usize = 16_384;
+const PARTITIONED_EXPAND_TO_FULL_GROUPS: usize = 65_536;
+
 pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 1_024;
 pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
@@ -846,6 +855,7 @@ impl HashAggExec {
                 *rows_seen += active_n;
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
+                let num_parts = partitions.len();
                 scatter_partition_rows(
                     part_rows,
                     hash_buf,
@@ -853,7 +863,7 @@ impl HashAggExec {
                     num_rows,
                     flat.nulls(),
                     false,
-                    self.num_partitions,
+                    num_parts,
                 );
                 for ((table, gids), rows) in partitions.iter_mut().zip(part_gids).zip(part_rows) {
                     if !rows.is_empty() {
@@ -1000,6 +1010,7 @@ impl HashAggExec {
                 *rows_seen += active_n;
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
+                let num_parts = partitions.len();
                 scatter_partition_rows(
                     part_rows,
                     hash_buf,
@@ -1007,9 +1018,9 @@ impl HashAggExec {
                     num_rows,
                     nulls.as_ref(),
                     false,
-                    self.num_partitions,
+                    num_parts,
                 );
-                for p in 0..self.num_partitions {
+                for p in 0..num_parts {
                     let rows = &part_rows[p];
                     if rows.is_empty() {
                         continue;
@@ -1139,6 +1150,7 @@ impl HashAggExec {
                     }
                     packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse)
                 };
+                let num_parts = partitions.len();
                 scatter_partition_rows(
                     part_rows,
                     hash_buf,
@@ -1146,9 +1158,9 @@ impl HashAggExec {
                     num_rows,
                     None,
                     false,
-                    self.num_partitions,
+                    num_parts,
                 );
-                for p in 0..self.num_partitions {
+                for p in 0..num_parts {
                     if !part_rows[p].is_empty() {
                         part_gids[p].clear();
                         partitions[p].keys.prepare_batch_readers(
@@ -1269,10 +1281,67 @@ impl HashAggExec {
             for batch in batches {
                 self.ingest_partial_batch(state, &batch, retained.as_deref_mut())?;
             }
-            state.promote_if_needed(self.num_partitions, 0);
+            state.promote_if_needed(self.initial_partition_count(), 0);
             state.mark_radix_decided();
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(super) fn initial_partition_count(&self) -> usize {
+        // DISTINCT and holistic aggregates hold per-group heap state (e.g., distinct sets):
+        // keep full fanout on promotion to avoid moving sets during repartitioning or shrinking
+        // Phase-2 merge parallelism.
+        if self
+            .agg_specs
+            .iter()
+            .any(|s| s.capabilities().needs_raw_spill)
+        {
+            return self.num_partitions;
+        }
+        self.num_partitions.min(INITIAL_PARTITIONED_FANOUT)
+    }
+
+    fn maybe_expand_partitions(&self, state: &mut DriverAggState) {
+        let stats = match state {
+            DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => Some((
+                partitions.len(),
+                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
+            )),
+            DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => Some((
+                partitions.len(),
+                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
+            )),
+            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => Some((
+                partitions.len(),
+                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
+            )),
+            _ => None,
+        };
+        let Some((cur_parts, groups)) = stats else {
+            return;
+        };
+        if cur_parts >= self.num_partitions {
+            return;
+        }
+        if self
+            .memory_pool
+            .as_ref()
+            .is_some_and(|p| p.available_bytes() < TARGET_LOCAL_L2_BYTES * 4)
+        {
+            return;
+        }
+        let target = if groups >= PARTITIONED_EXPAND_TO_FULL_GROUPS {
+            self.num_partitions
+        } else if cur_parts < MID_PARTITIONED_FANOUT
+            && self.num_partitions >= MID_PARTITIONED_FANOUT
+            && groups >= PARTITIONED_EXPAND_TO_MID_GROUPS
+        {
+            MID_PARTITIONED_FANOUT
+        } else {
+            return;
+        };
+        state.repartition_to(target);
     }
 
     #[inline]
@@ -1288,7 +1357,8 @@ impl HashAggExec {
 
     fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {
         if !self.use_radix {
-            state.promote_if_needed(self.num_partitions, self.local_spill_threshold);
+            state.promote_if_needed(self.initial_partition_count(), self.local_spill_threshold);
+            self.maybe_expand_partitions(state);
             return;
         }
         // Step 1: exit Local once L2 budget or group threshold is exceeded (or earlier
@@ -1354,11 +1424,12 @@ impl HashAggExec {
                     // Low-cardinality query under a tight pool: keep it compact in Local.
                     return;
                 }
-                state.force_promote(self.num_partitions);
+                state.force_promote(self.initial_partition_count());
                 state.mark_radix_decided();
+                self.maybe_expand_partitions(state);
                 return;
             }
-            state.force_promote(self.num_partitions);
+            state.force_promote(self.initial_partition_count());
         }
 
         // Step 2: one-shot radix decision gate inside Partitioned once enough rows
@@ -1394,6 +1465,7 @@ impl HashAggExec {
             _ => None,
         };
         let Some((groups, rows_seen)) = part_stats else {
+            self.maybe_expand_partitions(state);
             return;
         };
         if rows_seen < self.radix_min_decision_rows
@@ -1411,6 +1483,7 @@ impl HashAggExec {
             self.radix_min_unique_ratio,
         ) {
             state.mark_radix_decided();
+            self.maybe_expand_partitions(state);
             return;
         }
         let placeholder = DriverAggState::Global {
