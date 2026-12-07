@@ -200,9 +200,19 @@ enum Program {
 pub(super) struct PreparedArguments {
     source: std::sync::Weak<Vec<AggSpec>>,
     programs: Vec<Option<Program>>,
+    fused_decimal: Option<super::fused_decimal::FusedDecimalPlan>,
 }
 
 impl PreparedArguments {
+    pub(super) fn fused_decimal_plan(
+        &self,
+        specs: &Arc<Vec<AggSpec>>,
+    ) -> Option<&super::fused_decimal::FusedDecimalPlan> {
+        (self.source.as_ptr() == Arc::as_ptr(specs))
+            .then_some(self.fused_decimal.as_ref())
+            .flatten()
+    }
+
     pub(super) fn compile(specs: &Arc<Vec<AggSpec>>, global: bool) -> Option<Self> {
         let mut completed = TableMap::<&Expr, usize>::default();
         let programs: Vec<_> = specs
@@ -244,9 +254,11 @@ impl PreparedArguments {
                 IntegerProgram::compile(expr).map(Program::Integer)
             })
             .collect();
-        programs.iter().any(Option::is_some).then(|| Self {
+        let fused_decimal = super::fused_decimal::FusedDecimalPlan::compile(specs);
+        (programs.iter().any(Option::is_some) || fused_decimal.is_some()).then(|| Self {
             source: Arc::downgrade(specs),
             programs,
+            fused_decimal,
         })
     }
 }

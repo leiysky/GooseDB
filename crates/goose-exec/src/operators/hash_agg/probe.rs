@@ -279,7 +279,6 @@ impl GenericAggTable {
             return None;
         }
         let values = [left, right].map(|d| &d.values);
-        let slot = |r: usize| left.indices[r] as usize * width + right.indices[r] as usize;
         if self
             .keys
             .dictionaries
@@ -287,14 +286,26 @@ impl GenericAggTable {
             .zip(values)
             .all(|(old, new)| old.upgrade().is_some_and(|old| Arc::ptr_eq(&old, new)))
         {
-            let lookup = |r: usize| self.keys.pair_groups[slot(r)];
+            let pair_groups = &self.keys.pair_groups[..pairs];
+            let left_idx = left.indices.as_slice();
+            let right_idx = right.indices.as_slice();
             gids.clear();
+            gids.reserve(count);
+            let mut saw_missing = 0u32;
             if rows.is_empty() {
-                gids.extend((0..count).map(lookup));
+                for (&l, &r) in left_idx[..count].iter().zip(&right_idx[..count]) {
+                    let gid = pair_groups[l as usize * width + r as usize];
+                    saw_missing |= u32::from(gid == u32::MAX);
+                    gids.push(gid);
+                }
             } else {
-                gids.extend(rows.iter().copied().map(lookup));
+                for &row in rows {
+                    let gid = pair_groups[left_idx[row] as usize * width + right_idx[row] as usize];
+                    saw_missing |= u32::from(gid == u32::MAX);
+                    gids.push(gid);
+                }
             }
-            if !gids.contains(&u32::MAX) {
+            if saw_missing == 0 {
                 return Some(());
             }
         } else {
