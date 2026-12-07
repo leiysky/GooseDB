@@ -1135,7 +1135,7 @@ impl HashJoinTable {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use goose_ir::col;
     use goose_ir::DataType;
@@ -1150,7 +1150,6 @@ mod tests {
     use super::*;
     use crate::OperatorMetrics;
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection() {
         let build_rows = 100_000usize;
@@ -1371,7 +1370,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "release-mode DS78/DS97 PackedRows software prefetch microbenchmark"]
     fn packed_rows_prefetch_bench() {
