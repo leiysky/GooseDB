@@ -108,6 +108,9 @@ pub(crate) enum AdaptiveState<K: GroupKeyStore> {
         part_gids: Vec<Vec<u32>>,
         rows_seen: usize,
         radix_decided: bool,
+        preagg_prev_rows: usize,
+        preagg_prev_groups: usize,
+        preagg_next_check_rows: usize,
     },
 }
 
@@ -116,7 +119,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         self.approx_memory_bytes_dedup(&mut SharedSlabs::default())
     }
 
-    fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
+    pub(super) fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
         match self {
             Self::Local {
                 table,
@@ -180,15 +183,23 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     pub(super) fn new_local(cfg: &K::Config, specs: Arc<Vec<AggSpec>>) -> Self {
+        Self::new_local_with_cap(cfg, specs, 64)
+    }
+
+    pub(super) fn new_local_with_cap(
+        cfg: &K::Config,
+        specs: Arc<Vec<AggSpec>>,
+        init_cap: usize,
+    ) -> Self {
         Self::Local {
-            table: AggHashTable::with_config(cfg, specs, 64),
+            table: AggHashTable::with_config(cfg, specs, init_cap),
             hash_buf: Vec::new(),
             gids_buf: Vec::new(),
             rows_seen: 0,
         }
     }
 
-    fn has_groups(&self) -> bool {
+    pub(super) fn has_groups(&self) -> bool {
         match self {
             Self::Local { table, .. } => table.num_groups > 0,
             Self::Partitioned { partitions, .. } => partitions.iter().any(|p| p.num_groups > 0),
@@ -294,6 +305,9 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             part_gids: Vec::new(),
             rows_seen: 0,
             radix_decided: false,
+            preagg_prev_rows: 0,
+            preagg_prev_groups: 0,
+            preagg_next_check_rows: 0,
         };
         if let Self::Local {
             table,
@@ -309,6 +323,9 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 part_gids: vec![Vec::new(); num_partitions],
                 rows_seen,
                 radix_decided: false,
+                preagg_prev_rows: 0,
+                preagg_prev_groups: 0,
+                preagg_next_check_rows: 0,
             };
         }
     }
@@ -360,8 +377,20 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     fn mark_radix_decided(&mut self) {
-        if let Self::Partitioned { radix_decided, .. } = self {
+        if let Self::Partitioned {
+            partitions,
+            rows_seen,
+            radix_decided,
+            preagg_prev_rows,
+            preagg_prev_groups,
+            preagg_next_check_rows,
+            ..
+        } = self
+        {
             *radix_decided = true;
+            *preagg_prev_rows = *rows_seen;
+            *preagg_prev_groups = partitions.iter().map(|t| t.num_groups).sum();
+            *preagg_next_check_rows = rows_seen.saturating_add(16_384);
         }
     }
 

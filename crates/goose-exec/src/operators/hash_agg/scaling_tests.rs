@@ -1651,6 +1651,9 @@ fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
         part_gids: vec![vec![], vec![]],
         rows_seen: 0,
         radix_decided: false,
+        preagg_prev_rows: 0,
+        preagg_prev_groups: 0,
+        preagg_next_check_rows: 0,
     });
     let keys: Vec<Vec<_>> = (0..2)
         .map(|part| {
@@ -2880,4 +2883,1504 @@ fn adaptive_partitioned_fanout_keeps_full_partitions_for_distinct_agg() {
         }
     }
     assert_eq!(rows, num_groups as usize);
+}
+
+#[test]
+fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() {
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "4096")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "1024")
+        .build();
+    let _guard = host.enter();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("cust", DataType::Int32, true),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("amt", DataType::Decimal(15, 2), true),
+        Field::new("qty", DataType::Int64, true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("cust", DataType::Int32, true),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("s_amt", DataType::Decimal(38, 2), true),
+        Field::new("a_qty", DataType::Float64, true),
+        Field::new("cnt", DataType::Int64, false),
+    ]));
+
+    // Build 4 drivers of basket-clustered rows (10 consecutive rows per ticket, ~10K tickets
+    // per driver with overlap across drivers + NULL keys and NULL values).
+    let make_driver_batches = |driver: i32| -> Vec<RowVector> {
+        let mut batches = Vec::new();
+        let tickets_per_driver = 10_000i32;
+        let basket = 10usize;
+        let batch_rows = 4_096usize;
+        let total = tickets_per_driver as usize * basket;
+        let mut idx = 0usize;
+        while idx < total {
+            let len = (total - idx).min(batch_rows);
+            let mut cust = Vec::with_capacity(len);
+            let mut yr = Vec::with_capacity(len);
+            let mut amt = Vec::with_capacity(len);
+            let mut qty = Vec::with_capacity(len);
+            for off in 0..len {
+                let row = idx + off;
+                let ticket = (row / basket) as i32;
+                let c = (driver * 6_000 + ticket) % 16_000;
+                if c == 0 {
+                    cust.push(ScalarValue::Null(DataType::Int32));
+                } else {
+                    cust.push(ScalarValue::Int32(c));
+                }
+                yr.push(ScalarValue::Int32(2000 + (c & 1)));
+                if row.is_multiple_of(17) {
+                    amt.push(ScalarValue::Null(DataType::Decimal(15, 2)));
+                    qty.push(ScalarValue::Null(DataType::Int64));
+                } else {
+                    amt.push(ScalarValue::Decimal128(
+                        i128::from(c % 997 + 1) * 100,
+                        15,
+                        2,
+                    ));
+                    qty.push(ScalarValue::Int64(i64::from(c % 13 + 1)));
+                }
+            }
+            batches.push(scalar_batch(schema.clone(), &[&cust, &yr, &amt, &qty]));
+            idx += len;
+        }
+        batches
+    };
+    let all_driver_batches: Vec<Vec<RowVector>> = (0..4).map(make_driver_batches).collect();
+
+    let run_once = |disable_preagg: bool| -> (Vec<Vec<ScalarValue>>, Option<String>) {
+        let disabled_host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "0")
+            .build();
+        let _inner = disable_preagg.then(|| disabled_host.enter());
+        let mut agg = HashAggExec::new(
+            vec![col("cust"), col("yr")],
+            &[
+                goose_ir::sum(col("amt")),
+                goose_ir::avg(col("qty")),
+                count_star(),
+            ],
+            &schema,
+            HashAggMode::Single,
+            output.clone(),
+            16,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        agg.enable_shared_partitions(&schema, 4, None, false);
+        let mut states = Vec::new();
+        for batches in &all_driver_batches {
+            let mut st = agg.new_driver_state();
+            for b in batches {
+                agg.ingest_batch(&mut st, b).unwrap();
+            }
+            states.push(st);
+        }
+        if !disable_preagg {
+            assert!(
+                states
+                    .iter()
+                    .all(|s| matches!(s, DriverAggState::Radix(stage) if stage.pre_agg.is_some())),
+                "basket-clustered stream must transition every driver into PreAggRadix"
+            );
+        }
+        let out = agg.finalize_parallel(states, 4, 1024).unwrap();
+        let mut rows: Vec<Vec<ScalarValue>> = out
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |r| b.get_row(r)))
+            .collect();
+        rows.sort();
+        (rows, agg.radix_finalize_note())
+    };
+
+    let (expected_rows, ref_note) = run_once(true);
+    let (preagg_rows, preagg_note) = run_once(false);
+    assert!(ref_note.is_none(), "reference must stay in Partitioned");
+    assert!(
+        preagg_note
+            .as_deref()
+            .is_some_and(|n| n.contains("preagg_flushes=") && n.contains("preagg_groups=")),
+        "expected preagg stats in radix_finalize_note, got {preagg_note:?}"
+    );
+    assert_eq!(preagg_rows, expected_rows);
+
+    // Uniform-random medium-cardinality stream (DS47 shape: 12K uniform groups, ~100K rows):
+    // short-window distinct ratio is ~0.92 >> 0.50, so PreAggRadix must NOT trigger.
+    let mut uniform_agg = HashAggExec::new(
+        vec![col("cust"), col("yr")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(Schema::new(vec![
+            Field::new("cust", DataType::Int32, true),
+            Field::new("yr", DataType::Int32, false),
+            Field::new("cnt", DataType::Int64, false),
+        ])),
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    uniform_agg.enable_shared_partitions(&schema, 4, None, false);
+    let mut st = uniform_agg.new_driver_state();
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    for _ in 0..24 {
+        let mut cust = Vec::with_capacity(4_096);
+        let mut yr = Vec::with_capacity(4_096);
+        let mut amt = Vec::with_capacity(4_096);
+        let mut qty = Vec::with_capacity(4_096);
+        for _ in 0..4_096 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let k = ((rng >> 33) as i32) % 12_000;
+            cust.push(ScalarValue::Int32(k));
+            yr.push(ScalarValue::Int32(2000));
+            amt.push(ScalarValue::Decimal128(100, 15, 2));
+            qty.push(ScalarValue::Int64(1));
+        }
+        let batch = scalar_batch(schema.clone(), &[&cust, &yr, &amt, &qty]);
+        uniform_agg.ingest_batch(&mut st, &batch).unwrap();
+    }
+    assert!(
+        !matches!(st, DriverAggState::Radix(_)),
+        "uniform-random stream without short-window locality must remain in Partitioned"
+    );
+    let out = uniform_agg.finalize_parallel(vec![st], 4, 1024).unwrap();
+    assert!(uniform_agg.radix_finalize_note().is_none());
+    assert_eq!(
+        out.iter()
+            .flat_map(
+                |b| (0..b.num_rows).map(move |r| match b.column(2).get_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected count {other:?}"),
+                })
+            )
+            .sum::<i64>(),
+        24 * 4_096
+    );
+}
+
+#[test]
+fn preagg_radix_handles_i64_utf8_and_mixed_raw_partial_drivers() {
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2048")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "512")
+        .build();
+    let _guard = host.enter();
+
+    // 1) I64 key with NULLs + mixed drivers: driver 0 enters PreAggRadix (final_stage=true pieces),
+    //    driver 1 fast-exits straight to raw-row Radix (final_stage=false pieces), driver 2 stays
+    //    Local.
+    let i64_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let i64_out = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Int64, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let mut i64_agg = HashAggExec::new(
+        vec![col("k")],
+        &[goose_ir::sum(col("v")), count_star()],
+        &i64_schema,
+        HashAggMode::Single,
+        i64_out,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    i64_agg.enable_shared_partitions(&i64_schema, 4, None, false);
+
+    let mut expected_i64: std::collections::BTreeMap<Option<i64>, (i64, i64)> = Default::default();
+    // Driver 0: basket-clustered (10x repeats, ~13,100 groups => overflows Local -> Partitioned ->
+    // PreAggRadix)
+    let mut d0 = i64_agg.new_driver_state();
+    for b in 0..32 {
+        let mut ks = Vec::with_capacity(4_096);
+        let mut vs = Vec::with_capacity(4_096);
+        for i in 0..4_096usize {
+            let row = b * 4_096 + i;
+            let key = (row / 10) as i64;
+            let val = (key % 97) + 1;
+            let opt = (key != 0).then_some(key);
+            ks.push(opt.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+            vs.push(ScalarValue::Int64(val));
+            let e = expected_i64.entry(opt).or_default();
+            e.0 += val;
+            e.1 += 1;
+        }
+        let batch = scalar_batch(i64_schema.clone(), &[&ks, &vs]);
+        i64_agg.ingest_batch(&mut d0, &batch).unwrap();
+    }
+    assert!(
+        matches!(d0, DriverAggState::Radix(ref s) if s.pre_agg.is_some()),
+        "driver 0 should enter PreAggRadix"
+    );
+
+    // Driver 1: 100%-unique 8,192 rows overlapping driver 0's keys => fast-exits to raw Radix
+    let mut d1 = i64_agg.new_driver_state();
+    for b in 0..2 {
+        let mut ks = Vec::with_capacity(4_096);
+        let mut vs = Vec::with_capacity(4_096);
+        for i in 0..4_096i64 {
+            let key = b * 4_096 + i;
+            let val = 7;
+            let opt = (key != 0).then_some(key);
+            ks.push(opt.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+            vs.push(ScalarValue::Int64(val));
+            let e = expected_i64.entry(opt).or_default();
+            e.0 += val;
+            e.1 += 1;
+        }
+        let batch = scalar_batch(i64_schema.clone(), &[&ks, &vs]);
+        i64_agg.ingest_batch(&mut d1, &batch).unwrap();
+    }
+    assert!(
+        matches!(d1, DriverAggState::Radix(ref s) if s.pre_agg.is_none()),
+        "driver 1 should enter raw-row Radix"
+    );
+
+    // Driver 2: tiny Local table overlapping keys
+    let mut d2 = i64_agg.new_driver_state();
+    let ks: Vec<_> = (0..64i64)
+        .map(|k| {
+            let opt = (k != 0).then_some(k);
+            let e = expected_i64.entry(opt).or_default();
+            e.0 += 11;
+            e.1 += 1;
+            opt.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)
+        })
+        .collect();
+    let vs = vec![ScalarValue::Int64(11); 64];
+    i64_agg
+        .ingest_batch(&mut d2, &scalar_batch(i64_schema, &[&ks, &vs]))
+        .unwrap();
+    assert!(matches!(
+        d2,
+        DriverAggState::I64(AdaptiveState::Local { .. })
+    ));
+
+    let out = i64_agg.finalize_parallel(vec![d0, d1, d2], 4, 512).unwrap();
+    let mut got_i64: std::collections::BTreeMap<Option<i64>, (i64, i64)> = Default::default();
+    for b in &out {
+        for r in 0..b.num_rows {
+            let k = match b.column(0).get_scalar(r) {
+                ScalarValue::Null(_) => None,
+                ScalarValue::Int64(v) => Some(v),
+                other => panic!("unexpected key {other:?}"),
+            };
+            let s = match b.column(1).get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected sum {other:?}"),
+            };
+            let c = match b.column(2).get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected count {other:?}"),
+            };
+            assert!(got_i64.insert(k, (s, c)).is_none(), "duplicate key {k:?}");
+        }
+    }
+    assert_eq!(got_i64, expected_i64);
+
+    // 2) Utf8 out-of-line key with NULLs entering PreAggRadix
+    let utf8_schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let utf8_out = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("sum_v", DataType::Int64, true),
+    ]));
+    let mut utf8_agg = HashAggExec::new(
+        vec![col("s")],
+        &[goose_ir::sum(col("v"))],
+        &utf8_schema,
+        HashAggMode::Single,
+        utf8_out,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    utf8_agg.enable_shared_partitions(&utf8_schema, 4, None, false);
+    let mut expected_utf8: std::collections::BTreeMap<Option<String>, i64> = Default::default();
+    let mut u_st = utf8_agg.new_driver_state();
+    for b in 0..24 {
+        let mut ks = Vec::with_capacity(4_096);
+        let mut vs = Vec::with_capacity(4_096);
+        for i in 0..4_096usize {
+            let row = b * 4_096 + i;
+            let tid = row / 10;
+            let opt = (tid != 0).then(|| format!("out_of_line_customer_ticket_{tid:08}"));
+            let val = (tid % 53 + 1) as i64;
+            ks.push(
+                opt.clone()
+                    .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
+            );
+            vs.push(ScalarValue::Int64(val));
+            *expected_utf8.entry(opt).or_default() += val;
+        }
+        utf8_agg
+            .ingest_batch(&mut u_st, &scalar_batch(utf8_schema.clone(), &[&ks, &vs]))
+            .unwrap();
+    }
+    assert!(
+        matches!(u_st, DriverAggState::Radix(ref s) if s.pre_agg.is_some()),
+        "utf8 basket-clustered stream should enter PreAggRadix"
+    );
+    let out = utf8_agg.finalize_parallel(vec![u_st], 4, 512).unwrap();
+    let mut got_utf8: std::collections::BTreeMap<Option<String>, i64> = Default::default();
+    for b in &out {
+        for r in 0..b.num_rows {
+            let k = match b.column(0).get_scalar(r) {
+                ScalarValue::Null(_) => None,
+                ScalarValue::Utf8(s) => Some(s),
+                other => panic!("unexpected key {other:?}"),
+            };
+            let s = match b.column(1).get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected sum {other:?}"),
+            };
+            assert!(got_utf8.insert(k, s).is_none());
+        }
+    }
+    assert_eq!(got_utf8, expected_utf8);
+}
+
+#[test]
+fn preagg_radix_spills_cleanly_under_tight_memory_pool() {
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+    use crate::operators::hash_agg::spill::AggSpillCoordinator;
+
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2048")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "512")
+        .build();
+    let _guard = host.enter();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("s", DataType::Int64, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+
+    let limit = 768 * 1024;
+    let pool = MemoryPool::new(limit);
+    let mut agg = HashAggExec::new(
+        vec![col("k0"), col("k1")],
+        &[goose_ir::sum(col("v")), count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    agg.enable_shared_partitions(&schema, 2, Some(limit), true);
+    let agg = Arc::new(agg);
+    let dir = std::env::temp_dir().join(format!("goose_preagg_spill_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+    let spill = Arc::new(AggSpillCoordinator::new(
+        Arc::clone(&agg),
+        runtime,
+        1024,
+        Some(&pool),
+        2,
+    ));
+
+    let mut state = agg.new_driver_state();
+    let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "preagg-spill-driver");
+    let mut expected: std::collections::BTreeMap<(i32, i32), (i64, i64)> = Default::default();
+    let mut saw_preagg = false;
+    for b in 0..64usize {
+        let mut k0 = Vec::with_capacity(4_096);
+        let mut k1 = Vec::with_capacity(4_096);
+        let mut vs = Vec::with_capacity(4_096);
+        for i in 0..4_096usize {
+            let row = b * 4_096 + i;
+            let ticket = (row / 10) as i32;
+            let yr = 2000 + (ticket & 1);
+            let val = i64::from(ticket % 101 + 1);
+            k0.push(ScalarValue::Int32(ticket));
+            k1.push(ScalarValue::Int32(yr));
+            vs.push(ScalarValue::Int64(val));
+            let e = expected.entry((ticket, yr)).or_default();
+            e.0 += val;
+            e.1 += 1;
+        }
+        let batch = scalar_batch(schema.clone(), &[&k0, &k1, &vs]);
+        loop {
+            match agg
+                .try_ingest_batch(&mut state, &batch, false, true, true, Some(&mut res))
+                .unwrap()
+            {
+                exec::Ingest::Applied => {
+                    if let Err(err) = state.charge_to(&mut res) {
+                        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                        let prev = std::mem::replace(&mut state, agg.new_driver_state());
+                        spill.spill_driver_state(prev, &mut res, None).unwrap();
+                        res.clear();
+                    }
+                    break;
+                }
+                exec::Ingest::Denied(err) => {
+                    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                    let prev = std::mem::replace(&mut state, agg.new_driver_state());
+                    spill.spill_driver_state(prev, &mut res, None).unwrap();
+                    res.clear();
+                }
+            }
+        }
+        if matches!(state, DriverAggState::Radix(ref s) if s.pre_agg.is_some()) {
+            saw_preagg = true;
+        }
+    }
+    assert!(saw_preagg, "tight-memory test must enter PreAggRadix");
+    state.finish_ingest(&mut res).unwrap();
+    let stream = spill
+        .finalize(
+            vec![(state, res)],
+            None,
+            Some(Arc::clone(&pool)),
+            None,
+            None,
+        )
+        .unwrap();
+    let mut got: std::collections::BTreeMap<(i32, i32), (i64, i64)> = Default::default();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        for r in 0..batch.num_rows {
+            let a = match batch.column(0).get_scalar(r) {
+                ScalarValue::Int32(v) => v,
+                other => panic!("unexpected k0 {other:?}"),
+            };
+            let b = match batch.column(1).get_scalar(r) {
+                ScalarValue::Int32(v) => v,
+                other => panic!("unexpected k1 {other:?}"),
+            };
+            let s = match batch.column(2).get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected sum {other:?}"),
+            };
+            let c = match batch.column(3).get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected count {other:?}"),
+            };
+            assert!(got.insert((a, b), (s, c)).is_none(), "dup ({a}, {b})");
+        }
+    }
+    assert_eq!(got, expected);
+    assert!(spill.has_spilled(), "tight 2 MiB pool should trigger spill");
+    assert!(pool.peak_bytes() <= limit);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "release-mode 16-driver DS04-like basket vs DS47-like uniform microbenchmark"]
+fn preagg_radix_ds04_vs_ds47_release_bench() {
+    use fastant::Instant;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("cust", DataType::Int32, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("amt", DataType::Decimal(15, 2), false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("cust", DataType::Int32, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("s_amt", DataType::Decimal(38, 2), true),
+    ]));
+
+    // 16 drivers x 2M rows = 32M rows, ~10 consecutive items/ticket, 2M unique (cust, yr) groups
+    let drivers = 16usize;
+    let batches_per_driver = 488usize; // ~2.0M rows/driver
+    let batch_rows = 4_096usize;
+    let basket = 10usize;
+    let total_groups = 2_000_000i32;
+
+    let ds04_data: Vec<Vec<RowVector>> = (0..drivers)
+        .map(|d| {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ ((d as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            (0..batches_per_driver)
+                .map(|_| {
+                    let mut c = Vec::with_capacity(batch_rows);
+                    let mut y = Vec::with_capacity(batch_rows);
+                    let mut a = Vec::with_capacity(batch_rows);
+                    let mut cur_cust = 0i32;
+                    let mut cur_yr = 2001i32;
+                    for i in 0..batch_rows {
+                        if i.is_multiple_of(basket) {
+                            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            cur_cust = ((rng >> 33) as i32) % (total_groups / 2);
+                            cur_yr = 2001 + (((rng >> 32) & 1) as i32);
+                        }
+                        c.push(ScalarValue::Int32(cur_cust));
+                        y.push(ScalarValue::Int32(cur_yr));
+                        a.push(ScalarValue::Decimal128(12345, 15, 2));
+                    }
+                    scalar_batch(schema.clone(), &[&c, &y, &a])
+                })
+                .collect()
+        })
+        .collect();
+
+    for (label, trig) in [
+        ("Partitioned(trig=0)", "0"),
+        ("PreAggRadix(default)", "32768"),
+    ] {
+        let bench_host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trig)
+            .build();
+        let _g = bench_host.enter();
+        let mut agg = HashAggExec::new(
+            vec![col("cust"), col("yr")],
+            &[goose_ir::sum(col("amt"))],
+            &schema,
+            HashAggMode::Partial,
+            output.clone(),
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        agg.enable_shared_partitions(&schema, drivers, None, false);
+        let t0 = Instant::now();
+        let states: Vec<DriverAggState> = std::thread::scope(|s| {
+            let handles: Vec<_> = ds04_data
+                .iter()
+                .map(|batches| {
+                    let agg = &agg;
+                    s.spawn(move || {
+                        let mut st = agg.new_driver_state();
+                        for b in batches {
+                            agg.ingest_batch(&mut st, b).unwrap();
+                        }
+                        st
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let p1 = t0.elapsed();
+        let out = agg.finalize_parallel(states, drivers, 4096).unwrap();
+        let total = t0.elapsed();
+        let out_rows: usize = out.iter().map(|b| b.num_rows).sum();
+        eprintln!(
+            "DS04-32M {label}: total={:.1} ms (p1={:.1} ms, p2={:.1} ms), out_groups={out_rows}, note={:?}",
+            total.as_secs_f64() * 1e3,
+            p1.as_secs_f64() * 1e3,
+            (total - p1).as_secs_f64() * 1e3,
+            agg.radix_finalize_note()
+        );
+    }
+}
+
+#[test]
+fn preagg_radix_bails_back_to_partitioned_on_repeated_stages_and_bounds_memory() {
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    // 1. DS59-like medium-cardinality Row keys + 7 wide SUM(Decimal) with NULLs: repeated flushes
+    //    trigger bail-back (`preagg_bails > 0`), match Partitioned exactly, stay near Partitioned
+    //    peak pool bytes, and avoid Phase-2 over-alloc.
+    // 1. Multi-key Row store (2xInt32 + 2xSUM(Decimal)) with sparse NULLs — eligible under the L2
+    //    cache-window gate — verify cost-based bail-back exact parity and bounded memory.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("d0", DataType::Decimal(7, 2), true),
+        Field::new("d1", DataType::Decimal(7, 2), true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("s0", DataType::Decimal(38, 2), true),
+        Field::new("s1", DataType::Decimal(38, 2), true),
+    ]));
+    let aggs: Vec<Expr> = (0..2)
+        .map(|i| goose_ir::sum(col(format!("d{i}"))))
+        .collect();
+
+    let num_groups = 6_000i32;
+    let batches: Vec<Vec<RowVector>> = (0..2usize)
+        .map(|d| {
+            let mut rng =
+                0x517C_C1B7_2722_0A95u64 ^ ((d as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            (0..64usize)
+                .map(|_| {
+                    let mut wk = Vec::with_capacity(4_096);
+                    let mut st = Vec::with_capacity(4_096);
+                    let mut ds: Vec<Vec<ScalarValue>> =
+                        (0..2).map(|_| Vec::with_capacity(4_096)).collect();
+                    let mut cur_wk = 0i32;
+                    let mut cur_st = 0i32;
+                    let mut cur_day = 0usize;
+                    for i in 0..4_096usize {
+                        if i.is_multiple_of(10) {
+                            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let g = ((rng >> 33) as i32) % num_groups;
+                            cur_wk = g / 60;
+                            cur_st = g % 60;
+                            cur_day = ((rng >> 29) as usize) % 2;
+                        }
+                        wk.push(ScalarValue::Int32(cur_wk));
+                        st.push(ScalarValue::Int32(cur_st));
+                        for (day, col_vals) in ds.iter_mut().enumerate() {
+                            if day == cur_day {
+                                col_vals.push(ScalarValue::Decimal128(
+                                    100 + (i % 50) as i128,
+                                    7,
+                                    2,
+                                ));
+                            } else {
+                                col_vals.push(ScalarValue::Null(DataType::Decimal(7, 2)));
+                            }
+                        }
+                    }
+                    let cols: Vec<&[ScalarValue]> = std::iter::once(wk.as_slice())
+                        .chain(std::iter::once(st.as_slice()))
+                        .chain(ds.iter().map(Vec::as_slice))
+                        .collect();
+                    scalar_batch(schema.clone(), &cols)
+                })
+                .collect()
+        })
+        .collect();
+
+    let run_mode = |trig: &str, compact_bytes: &str| {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trig)
+            .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
+            .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact_bytes)
+            .build();
+        let _g = host.enter();
+        let pool = MemoryPool::unbounded();
+        let mut agg = HashAggExec::new(
+            vec![col("wk"), col("st")],
+            &aggs,
+            &schema,
+            HashAggMode::Partial,
+            output.clone(),
+            16,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        agg.enable_shared_partitions(&schema, 2, None, false);
+        let mut states = Vec::new();
+        let mut reservations = Vec::new();
+        for drv in &batches {
+            let mut st = agg.new_driver_state();
+            let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "row-unit");
+            for b in drv {
+                agg.ingest_driver_batch(&mut st, b, Some(&mut res)).unwrap();
+                st.charge_to(&mut res).unwrap();
+            }
+            st.finish_ingest(&mut res).unwrap();
+            states.push(st);
+            reservations.push(res);
+        }
+        let out = agg.finalize_parallel(states, 2, 4_096).unwrap();
+        drop(reservations);
+        assert_eq!(pool.reserved_bytes(), 0);
+        let mut map: std::collections::BTreeMap<(i32, i32), [Option<i128>; 2]> = Default::default();
+        for b in out {
+            for r in 0..b.num_rows {
+                let ScalarValue::Int32(a) = b.column(0).get_scalar(r) else {
+                    unreachable!()
+                };
+                let ScalarValue::Int32(c) = b.column(1).get_scalar(r) else {
+                    unreachable!()
+                };
+                let mut sums = [None; 2];
+                for (i, slot) in sums.iter_mut().enumerate() {
+                    *slot = match b.column(2 + i).get_scalar(r) {
+                        ScalarValue::Null(_) => None,
+                        ScalarValue::Decimal128(v, _, _) => Some(v),
+                        other => panic!("unexpected sum {other:?}"),
+                    };
+                }
+                assert!(map.insert((a, c), sums).is_none());
+            }
+        }
+        (map, pool.peak_bytes(), agg.radix_finalize_note())
+    };
+
+    let (expected, peak_partitioned, _) = run_mode("0", "0");
+    let (uncompacted, peak_no_compact, note_no_compact) = run_mode("1500", "0");
+    let (compacted, peak_compact, note_compact) = run_mode("1500", "262144");
+    assert_eq!(uncompacted, expected);
+    assert_eq!(compacted, expected);
+    assert!(
+        note_no_compact
+            .as_deref()
+            .is_some_and(|n| n.contains("preagg_flushes=") && !n.contains("preagg_bails=")),
+        "expected uncompacted preagg without bails, got {note_no_compact:?}"
+    );
+    assert!(
+        note_compact
+            .as_deref()
+            .is_some_and(|n| n.contains("preagg_bails=")),
+        "expected preagg_bails in note, got {note_compact:?}"
+    );
+    assert!(
+        peak_compact * 3 < peak_no_compact * 2 && peak_compact <= peak_partitioned * 12 / 10,
+        "bail-back must stay near Partitioned and well below uncompacted: bail={peak_compact}, partitioned={peak_partitioned}, no_compact={peak_no_compact}"
+    );
+
+    // 2. Utf8 keys with NULLs and long out-of-line strings: verify exact bail-back parity and clean
+    //    slab handoff.
+    let utf8_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let utf8_out = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("s", DataType::Int64, true),
+    ]));
+    let utf8_batches: Vec<RowVector> = (0..48usize)
+        .map(|b| {
+            let mut ks = Vec::with_capacity(4_096);
+            let mut vs = Vec::with_capacity(4_096);
+            for i in 0..4_096usize {
+                let grp = ((b * 4_096 + i) / 8) % 6_000;
+                if grp == 0 {
+                    ks.push(ScalarValue::Null(DataType::Utf8));
+                } else {
+                    ks.push(ScalarValue::Utf8(format!(
+                        "out-of-line-customer-key-{grp:06}"
+                    )));
+                }
+                vs.push(ScalarValue::Int64((grp % 97 + 1) as i64));
+            }
+            scalar_batch(utf8_schema.clone(), &[&ks, &vs])
+        })
+        .collect();
+    let mut expected_utf8: std::collections::BTreeMap<Option<String>, i64> = Default::default();
+    for b in 0..48usize {
+        for i in 0..4_096usize {
+            let grp = ((b * 4_096 + i) / 8) % 6_000;
+            let k = (grp != 0).then(|| format!("out-of-line-customer-key-{grp:06}"));
+            *expected_utf8.entry(k).or_default() += (grp % 97 + 1) as i64;
+        }
+    }
+    let host_u = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "2000")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
+        .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", "65536")
+        .build();
+    let _gu = host_u.enter();
+    let pool_u = MemoryPool::unbounded();
+    let mut agg_u = HashAggExec::new(
+        vec![col("k")],
+        &[goose_ir::sum(col("v"))],
+        &utf8_schema,
+        HashAggMode::Single,
+        utf8_out,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool_u));
+    agg_u.enable_shared_partitions(&utf8_schema, 2, None, false);
+    let mut st_u = agg_u.new_driver_state();
+    let mut res_u = MemoryReservation::new(Some(Arc::clone(&pool_u)), "utf8-bail");
+    for b in &utf8_batches {
+        agg_u
+            .ingest_driver_batch(&mut st_u, b, Some(&mut res_u))
+            .unwrap();
+        st_u.charge_to(&mut res_u).unwrap();
+    }
+    st_u.finish_ingest(&mut res_u).unwrap();
+    let out_u = agg_u.finalize_parallel(vec![st_u], 2, 4_096).unwrap();
+    drop(res_u);
+    assert_eq!(pool_u.reserved_bytes(), 0);
+    let mut got_utf8: std::collections::BTreeMap<Option<String>, i64> = Default::default();
+    for b in out_u {
+        for r in 0..b.num_rows {
+            let k = match b.column(0).get_scalar(r) {
+                ScalarValue::Null(_) => None,
+                ScalarValue::Utf8(s) => Some(s),
+                other => panic!("unexpected utf8 {other:?}"),
+            };
+            let ScalarValue::Int64(v) = b.column(1).get_scalar(r) else {
+                unreachable!()
+            };
+            assert!(got_utf8.insert(k, v).is_none());
+        }
+    }
+    assert_eq!(got_utf8, expected_utf8);
+    assert!(
+        agg_u
+            .radix_finalize_note()
+            .as_deref()
+            .is_some_and(|n| n.contains("preagg_bails=")),
+        "utf8 repeated stream should bail back to Partitioned: {:?}",
+        agg_u.radix_finalize_note()
+    );
+
+    // 3. I64 keys with NULLs: verify exact bail-back parity including NULL routing to part 0.
+    let i64_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let i64_out = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Int64, true),
+    ]));
+    let i64_batches: Vec<RowVector> = (0..48usize)
+        .map(|b| {
+            let mut ks = Vec::with_capacity(4_096);
+            let mut vs = Vec::with_capacity(4_096);
+            for i in 0..4_096usize {
+                let grp = ((b * 4_096 + i) / 8) % 6_000;
+                if grp == 0 {
+                    ks.push(ScalarValue::Null(DataType::Int64));
+                } else {
+                    ks.push(ScalarValue::Int64(grp as i64));
+                }
+                vs.push(ScalarValue::Int64((grp % 53 + 1) as i64));
+            }
+            scalar_batch(i64_schema.clone(), &[&ks, &vs])
+        })
+        .collect();
+    let mut expected_i64: std::collections::BTreeMap<Option<i64>, i64> = Default::default();
+    for b in 0..48usize {
+        for i in 0..4_096usize {
+            let grp = ((b * 4_096 + i) / 8) % 6_000;
+            let k = (grp != 0).then_some(grp as i64);
+            *expected_i64.entry(k).or_default() += (grp % 53 + 1) as i64;
+        }
+    }
+    let pool_i = MemoryPool::unbounded();
+    let mut agg_i = HashAggExec::new(
+        vec![col("k")],
+        &[goose_ir::sum(col("v"))],
+        &i64_schema,
+        HashAggMode::Single,
+        i64_out,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool_i));
+    agg_i.enable_shared_partitions(&i64_schema, 2, None, false);
+    let mut st_i = agg_i.new_driver_state();
+    let mut res_i = MemoryReservation::new(Some(Arc::clone(&pool_i)), "i64-bail");
+    for b in &i64_batches {
+        agg_i
+            .ingest_driver_batch(&mut st_i, b, Some(&mut res_i))
+            .unwrap();
+        st_i.charge_to(&mut res_i).unwrap();
+    }
+    st_i.finish_ingest(&mut res_i).unwrap();
+    let out_i = agg_i.finalize_parallel(vec![st_i], 2, 4_096).unwrap();
+    drop(res_i);
+    assert_eq!(pool_i.reserved_bytes(), 0);
+    let mut got_i64: std::collections::BTreeMap<Option<i64>, i64> = Default::default();
+    for b in out_i {
+        for r in 0..b.num_rows {
+            let k = match b.column(0).get_scalar(r) {
+                ScalarValue::Null(_) => None,
+                ScalarValue::Int64(v) => Some(v),
+                other => panic!("unexpected i64 {other:?}"),
+            };
+            let ScalarValue::Int64(v) = b.column(1).get_scalar(r) else {
+                unreachable!()
+            };
+            assert!(got_i64.insert(k, v).is_none());
+        }
+    }
+    assert_eq!(got_i64, expected_i64);
+    assert!(
+        agg_i
+            .radix_finalize_note()
+            .as_deref()
+            .is_some_and(|n| n.contains("preagg_bails=")),
+        "i64 repeated stream should bail back to Partitioned: {:?}",
+        agg_i.radix_finalize_note()
+    );
+
+    // 4. Bounded memory pool: `preagg_compact_bytes` clamps to `max(1 MiB, limit / (4 * D))` and an
+    //    eligible Partitioned table already consuming >= half of that budget stays in Partitioned
+    //    instead of entering PreAggRadix and spilling un-merged chunks.
+    let host_tight = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "1500")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
+        .build();
+    let _gt = host_tight.enter();
+    let tight_limit = 8 * 1024 * 1024; // 2 drivers -> per_driver_soft = 1 MiB
+    let pool_tight = MemoryPool::new(tight_limit);
+    let mut agg_tight = HashAggExec::new(
+        vec![col("wk"), col("st")],
+        &aggs,
+        &schema,
+        HashAggMode::Partial,
+        output,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool_tight));
+    agg_tight.enable_shared_partitions(&schema, 2, Some(tight_limit), true);
+    let mut st_tight = agg_tight.new_driver_state();
+    let mut res_tight = MemoryReservation::new(Some(Arc::clone(&pool_tight)), "tight-2dec");
+    for b in &batches[0] {
+        agg_tight
+            .ingest_driver_batch(&mut st_tight, b, Some(&mut res_tight))
+            .unwrap();
+        st_tight.charge_to(&mut res_tight).unwrap();
+    }
+    assert!(
+        !matches!(st_tight, DriverAggState::Radix(_)),
+        "eligible table exceeding half of per-driver soft limit must stay in Partitioned"
+    );
+    st_tight.finish_ingest(&mut res_tight).unwrap();
+    drop((st_tight, res_tight));
+    assert_eq!(pool_tight.reserved_bytes(), 0);
+
+    // 5. L2 cache-model entry gate: a wide 7-agg DS59-like table whose L2 buffer cannot hold a full
+    //    2,048-group locality window stays in Partitioned without entering PreAggRadix at all.
+    let wide_schema = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("d0", DataType::Decimal(7, 2), true),
+        Field::new("d1", DataType::Decimal(7, 2), true),
+        Field::new("d2", DataType::Decimal(7, 2), true),
+        Field::new("d3", DataType::Decimal(7, 2), true),
+        Field::new("d4", DataType::Decimal(7, 2), true),
+        Field::new("d5", DataType::Decimal(7, 2), true),
+        Field::new("d6", DataType::Decimal(7, 2), true),
+    ]));
+    let wide_out = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("s0", DataType::Decimal(38, 2), true),
+        Field::new("s1", DataType::Decimal(38, 2), true),
+        Field::new("s2", DataType::Decimal(38, 2), true),
+        Field::new("s3", DataType::Decimal(38, 2), true),
+        Field::new("s4", DataType::Decimal(38, 2), true),
+        Field::new("s5", DataType::Decimal(38, 2), true),
+        Field::new("s6", DataType::Decimal(38, 2), true),
+    ]));
+    let wide_aggs: Vec<Expr> = (0..7)
+        .map(|i| goose_ir::sum(col(format!("d{i}"))))
+        .collect();
+    let mut agg_wide = HashAggExec::new(
+        vec![col("wk"), col("st")],
+        &wide_aggs,
+        &wide_schema,
+        HashAggMode::Partial,
+        wide_out,
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg_wide.enable_shared_partitions(&wide_schema, 16, None, false);
+    assert!(
+        !agg_wide.preagg_supported,
+        "7-col Decimal SUM exceeds L2 cache-window budget and must stay in Partitioned"
+    );
+
+    // 6. Entry-time novelty cost check: when marginal new-group rate has already dropped far below
+    //    short-window uniqueness (so staging would immediately exceed 1.25x of Partitioned memory),
+    //    the driver stays in Partitioned without entering PreAggRadix or allocating StageParts.
+    let low_nov_batches: Vec<RowVector> = (0..32usize)
+        .map(|_| {
+            let mut wk = Vec::with_capacity(4_096);
+            let mut st = Vec::with_capacity(4_096);
+            let mut d0 = Vec::with_capacity(4_096);
+            let mut d1 = Vec::with_capacity(4_096);
+            for i in 0..4_096usize {
+                // 3,000 groups with basket run_len=10 -> by 1,800 groups, marginal_u / window_u
+                // is <= 0.40, below the 2k-2dec novelty floor (~0.58).
+                let g = ((i * 7 + (i / 10) * 13) / 10) % 3_000;
+                wk.push(ScalarValue::Int32((g / 60) as i32));
+                st.push(ScalarValue::Int32((g % 60) as i32));
+                d0.push(ScalarValue::Decimal128(100, 7, 2));
+                d1.push(ScalarValue::Decimal128(200, 7, 2));
+            }
+            scalar_batch(schema.clone(), &[&wk, &st, &d0, &d1])
+        })
+        .collect();
+    let host_nov = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", "1800")
+        .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
+        .build();
+    let _gn = host_nov.enter();
+    let mut agg_nov = HashAggExec::new(
+        vec![col("wk"), col("st")],
+        &aggs,
+        &schema,
+        HashAggMode::Partial,
+        Arc::new(Schema::new(vec![
+            Field::new("wk", DataType::Int32, false),
+            Field::new("st", DataType::Int32, false),
+            Field::new("s0", DataType::Decimal(38, 2), true),
+            Field::new("s1", DataType::Decimal(38, 2), true),
+        ])),
+        16,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg_nov.enable_shared_partitions(&schema, 2, None, false);
+    assert!(agg_nov.preagg_supported);
+    let mut st_nov = agg_nov.new_driver_state();
+    for b in &low_nov_batches {
+        agg_nov.ingest_batch(&mut st_nov, b).unwrap();
+    }
+    assert!(
+        !matches!(st_nov, DriverAggState::Radix(_)),
+        "low-novelty repeating stream must stay in Partitioned at entry"
+    );
+    assert!(agg_nov.radix_finalize_note().is_none());
+}
+
+#[test]
+#[ignore = "release-mode 16-driver DS59-like wide medium-cardinality microbenchmark"]
+fn preagg_radix_ds59_wide_medium_card_release_bench() {
+    use fastant::Instant;
+
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("d0", DataType::Decimal(7, 2), true),
+        Field::new("d1", DataType::Decimal(7, 2), true),
+        Field::new("d2", DataType::Decimal(7, 2), true),
+        Field::new("d3", DataType::Decimal(7, 2), true),
+        Field::new("d4", DataType::Decimal(7, 2), true),
+        Field::new("d5", DataType::Decimal(7, 2), true),
+        Field::new("d6", DataType::Decimal(7, 2), true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("s0", DataType::Decimal(38, 2), true),
+        Field::new("s1", DataType::Decimal(38, 2), true),
+        Field::new("s2", DataType::Decimal(38, 2), true),
+        Field::new("s3", DataType::Decimal(38, 2), true),
+        Field::new("s4", DataType::Decimal(38, 2), true),
+        Field::new("s5", DataType::Decimal(38, 2), true),
+        Field::new("s6", DataType::Decimal(38, 2), true),
+    ]));
+    let aggs: Vec<Expr> = (0..7)
+        .map(|i| goose_ir::sum(col(format!("d{i}"))))
+        .collect();
+
+    let drivers = 16usize;
+    let unique_batches_per_driver = 488usize;
+    let replay_loops = 4usize; // 128M total rows
+    let batch_rows = 4_096usize;
+    let total_groups = 104_000i32;
+
+    let ds59_data: Vec<Vec<RowVector>> = (0..drivers)
+        .map(|d| {
+            let mut rng =
+                0x9E37_79B9_7F4A_7C15u64 ^ ((d as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            (0..unique_batches_per_driver)
+                .map(|_| {
+                    let mut wk = Vec::with_capacity(batch_rows);
+                    let mut st = Vec::with_capacity(batch_rows);
+                    let mut ds: Vec<Vec<ScalarValue>> =
+                        (0..7).map(|_| Vec::with_capacity(batch_rows)).collect();
+                    let mut cur_wk = 0i32;
+                    let mut cur_st = 0i32;
+                    let mut cur_day = 0usize;
+                    for i in 0..batch_rows {
+                        if i.is_multiple_of(10) {
+                            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let g = ((rng >> 33) as i32) % total_groups;
+                            cur_wk = g / 400;
+                            cur_st = g % 400;
+                            cur_day = ((rng >> 29) as usize) % 7;
+                        }
+                        wk.push(ScalarValue::Int32(cur_wk));
+                        st.push(ScalarValue::Int32(cur_st));
+                        for (day, col_vals) in ds.iter_mut().enumerate() {
+                            if day == cur_day {
+                                col_vals.push(ScalarValue::Decimal128(1234, 7, 2));
+                            } else {
+                                col_vals.push(ScalarValue::Null(DataType::Decimal(7, 2)));
+                            }
+                        }
+                    }
+                    let cols: Vec<&[ScalarValue]> = std::iter::once(wk.as_slice())
+                        .chain(std::iter::once(st.as_slice()))
+                        .chain(ds.iter().map(Vec::as_slice))
+                        .collect();
+                    scalar_batch(schema.clone(), &cols)
+                })
+                .collect()
+        })
+        .collect();
+
+    for (label, trig, compact) in [
+        ("Partitioned(trig=0)", "0", "0"),
+        ("PreAggRadix(compact=0)", "32768", "0"),
+        ("PreAggRadix(compact=16M)", "32768", "16777216"),
+    ] {
+        let bench_host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trig)
+            .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact)
+            .build();
+        let _g = bench_host.enter();
+        let pool = MemoryPool::unbounded();
+        let mut agg = HashAggExec::new(
+            vec![col("wk"), col("st")],
+            &aggs,
+            &schema,
+            HashAggMode::Partial,
+            output.clone(),
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        agg.enable_shared_partitions(&schema, drivers, None, false);
+        let t0 = Instant::now();
+        let (states, reservations): (Vec<DriverAggState>, Vec<MemoryReservation>) =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = ds59_data
+                    .iter()
+                    .map(|batches| {
+                        let agg = &agg;
+                        let pool = &pool;
+                        s.spawn(move || {
+                            let mut st = agg.new_driver_state();
+                            let mut res =
+                                MemoryReservation::new(Some(Arc::clone(pool)), "ds59-drv");
+                            for _ in 0..replay_loops {
+                                for b in batches {
+                                    agg.ingest_driver_batch(&mut st, b, Some(&mut res)).unwrap();
+                                    st.charge_to(&mut res).unwrap();
+                                }
+                            }
+                            st.finish_ingest(&mut res).unwrap();
+                            (st, res)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).unzip()
+            });
+        let p1 = t0.elapsed();
+        let out = agg.finalize_parallel(states, drivers, 4096).unwrap();
+        drop(reservations);
+        let total = t0.elapsed();
+        let out_rows: usize = out.iter().map(|b| b.num_rows).sum();
+        eprintln!(
+            "DS59-128M {label}: total={:.1} ms (p1={:.1} ms, p2={:.1} ms), peak_pool={:.1} MiB, out_groups={out_rows}, note={:?}",
+            total.as_secs_f64() * 1e3,
+            p1.as_secs_f64() * 1e3,
+            (total - p1).as_secs_f64() * 1e3,
+            pool.peak_bytes() as f64 / (1024.0 * 1024.0),
+            agg.radix_finalize_note()
+        );
+    }
+}
+
+#[test]
+#[ignore = "release-mode 16-driver v4 no-cliff verification (narrow 30-95%, wide 30-95%, intermediate 1..7 cols)"]
+fn preagg_radix_width_crossover_release_bench() {
+    use fastant::Instant;
+    use goose_vector::FlatVector;
+    use goose_vector::MutableBuffer;
+
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    // Solve (1 - exp(-x)) / x = target_u for x = B / G, returning G = (B / x).round().
+    let groups_for_u = |baskets: usize, target_u: f64| -> usize {
+        let mut lo = 1e-6f64;
+        let mut hi = 20.0f64;
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            let u = (1.0 - (-mid).exp()) / mid;
+            if u > target_u {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let x = 0.5 * (lo + hi);
+        ((baskets as f64) / x).round().max(1.0) as usize
+    };
+
+    let drivers = 16usize;
+    let batch_rows = 4_096usize;
+    let run_len = 10usize;
+
+    let parse_u64 = |note: &str, key: &str| -> u64 {
+        note.split(key)
+            .nth(1)
+            .and_then(|s| s.split([',', ']']).next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let build_and_run = |label: &str,
+                         num_keys: usize,
+                         num_aggs: usize,
+                         sparse_nulls: bool,
+                         batches_per_driver: usize,
+                         probe_baskets: usize,
+                         us: &[f64]| {
+        let mut fields = Vec::with_capacity(num_keys + num_aggs);
+        let mut out_fields = Vec::with_capacity(num_keys + num_aggs);
+        let mut group_exprs = Vec::with_capacity(num_keys);
+        for k in 0..num_keys {
+            let name = format!("k{k}");
+            fields.push(Field::new(name.clone(), DataType::Int32, false));
+            out_fields.push(Field::new(name.clone(), DataType::Int32, false));
+            group_exprs.push(col(name));
+        }
+        let mut aggs = Vec::with_capacity(num_aggs);
+        for a in 0..num_aggs {
+            let name = format!("d{a}");
+            fields.push(Field::new(
+                name.clone(),
+                DataType::Decimal(7, 2),
+                sparse_nulls,
+            ));
+            out_fields.push(Field::new(format!("s{a}"), DataType::Decimal(38, 2), true));
+            aggs.push(goose_ir::sum(col(name)));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let output = Arc::new(Schema::new(out_fields));
+
+        for &target_u in us {
+            let total_groups = groups_for_u(probe_baskets, target_u);
+            let data: Vec<Vec<RowVector>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..drivers)
+                    .map(|d| {
+                        let schema = Arc::clone(&schema);
+                        s.spawn(move || {
+                            let mut rng = 0x9E37_79B9_7F4A_7C15u64
+                                ^ ((d as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                            (0..batches_per_driver)
+                                .map(|_| {
+                                    let mut k0 = MutableBuffer::<i32>::with_capacity(batch_rows);
+                                    let mut k1 = if num_keys == 2 {
+                                        Some(MutableBuffer::<i32>::with_capacity(batch_rows))
+                                    } else {
+                                        None
+                                    };
+                                    let mut val_bufs: Vec<MutableBuffer<i128>> = (0..num_aggs)
+                                        .map(|_| MutableBuffer::<i128>::with_capacity(batch_rows))
+                                        .collect();
+                                    let mut null_bools: Vec<Vec<bool>> = if sparse_nulls {
+                                        (0..num_aggs)
+                                            .map(|_| Vec::with_capacity(batch_rows))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let mut cur_g = 0usize;
+                                    let mut cur_day = 0usize;
+                                    for i in 0..batch_rows {
+                                        if i.is_multiple_of(run_len) {
+                                            rng = rng
+                                                .wrapping_mul(6364136223846793005)
+                                                .wrapping_add(1);
+                                            cur_g = ((rng >> 33) as usize) % total_groups;
+                                            cur_day = ((rng >> 29) as usize) % num_aggs;
+                                        }
+                                        if let Some(ref mut k1b) = k1 {
+                                            k0.push((cur_g / 1024) as i32);
+                                            k1b.push((cur_g % 1024) as i32);
+                                        } else {
+                                            k0.push(cur_g as i32);
+                                        }
+                                        for a in 0..num_aggs {
+                                            if sparse_nulls {
+                                                let active = a == cur_day;
+                                                null_bools[a].push(active);
+                                                val_bufs[a].push(if active { 1234 } else { 0 });
+                                            } else {
+                                                val_bufs[a].push(1234 + a as i128);
+                                            }
+                                        }
+                                    }
+                                    let mut cols: Vec<Arc<Vector>> =
+                                        Vec::with_capacity(num_keys + num_aggs);
+                                    cols.push(Arc::new(Vector::Flat(FlatVector::Int32 {
+                                        values: k0.freeze(),
+                                        nulls: None,
+                                    })));
+                                    if let Some(k1b) = k1 {
+                                        cols.push(Arc::new(Vector::Flat(FlatVector::Int32 {
+                                            values: k1b.freeze(),
+                                            nulls: None,
+                                        })));
+                                    }
+                                    for (a, vb) in val_bufs.into_iter().enumerate() {
+                                        let nulls = if sparse_nulls {
+                                            Some(Bitmap::from_bools(&null_bools[a]))
+                                        } else {
+                                            None
+                                        };
+                                        cols.push(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                                            values: vb.freeze(),
+                                            precision: 7,
+                                            scale: 2,
+                                            nulls,
+                                        })));
+                                    }
+                                    RowVector::new_with_rows(Arc::clone(&schema), cols, batch_rows)
+                                        .unwrap()
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let run_one = |trig: &str, compact: &str| {
+                let bench_host = goose_ir::GlobalContext::isolated()
+                    .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trig)
+                    .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact)
+                    .build();
+                let _g = bench_host.enter();
+                let pool = MemoryPool::unbounded();
+                let mut agg = HashAggExec::new(
+                    group_exprs.clone(),
+                    &aggs,
+                    &schema,
+                    HashAggMode::Partial,
+                    Arc::clone(&output),
+                    64,
+                    OperatorMetrics::new_arc(),
+                )
+                .unwrap()
+                .with_memory_pool(Some(&pool));
+                agg.enable_shared_partitions(&schema, drivers, None, false);
+                let supported = agg.preagg_supported;
+                let t0 = Instant::now();
+                let (states, reservations): (Vec<DriverAggState>, Vec<MemoryReservation>) =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = data
+                            .iter()
+                            .map(|batches| {
+                                let agg = &agg;
+                                let pool = &pool;
+                                s.spawn(move || {
+                                    let mut st = agg.new_driver_state();
+                                    let mut res =
+                                        MemoryReservation::new(Some(Arc::clone(pool)), "v4-drv");
+                                    for b in batches {
+                                        agg.ingest_driver_batch(&mut st, b, Some(&mut res))
+                                            .unwrap();
+                                        st.charge_to(&mut res).unwrap();
+                                    }
+                                    st.finish_ingest(&mut res).unwrap();
+                                    (st, res)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).unzip()
+                    });
+                let out = agg.finalize_parallel(states, drivers, 4096).unwrap();
+                drop(reservations);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let peak_mib = pool.peak_bytes() as f64 / (1024.0 * 1024.0);
+                let out_rows: usize = out.iter().map(|b| b.num_rows).sum();
+                let note = agg.radix_finalize_note().unwrap_or_default();
+                (elapsed_ms, peak_mib, out_rows, supported, note)
+            };
+
+            let (part_ms, part_mib, out_rows, _, _) = run_one("0", "0");
+            let (pa_ms, pa_mib, out_rows2, supported, _) = run_one("32768", "0");
+            let (v4_ms, v4_mib, out_rows3, _, v4_note) = run_one("32768", "8388608");
+            assert_eq!(out_rows, out_rows2);
+            assert_eq!(out_rows, out_rows3);
+
+            let bails = parse_u64(&v4_note, "preagg_bails=");
+            let flushes = parse_u64(&v4_note, "preagg_flushes=");
+            let faster_ms = part_ms.min(pa_ms);
+            let chosen_mib = if !supported || bails == drivers as u64 {
+                part_mib
+            } else {
+                pa_mib
+            };
+
+            eprintln!(
+                "{:<16} {:>3.0}% G={:>7} | P={:>6.1}ms/{:>6.1}M | PA={:>6.1}ms/{:>6.1}M | V4={:>6.1}ms/{:>6.1}M fl={:>4} b={:>2} | w/fast={:.2}x m/ch={:.2}x",
+                label,
+                target_u * 100.0,
+                total_groups,
+                part_ms,
+                part_mib,
+                pa_ms,
+                pa_mib,
+                v4_ms,
+                v4_mib,
+                flushes,
+                bails,
+                v4_ms / faster_ms,
+                v4_mib / chosen_mib,
+            );
+        }
+    };
+
+    let sweep_us: Vec<f64> = (30..=95).step_by(5).map(|p| p as f64 / 100.0).collect();
+
+    eprintln!("=== TABLE 0: DS59 [18] PUSHED-DOWN (2k-1dec, 16x18M=288M rows) ===");
+    for &g in &[150_000usize, 220_000, 368_448] {
+        // Compute target_u corresponding to G at 18M/10 = 1.8M baskets so build_and_run hits G.
+        let x = 1_800_000.0f64 / (g as f64);
+        let u = (1.0 - (-x).exp()) / x;
+        build_and_run("ds59-18-2k1dec", 2, 1, false, 4395, 1_800_000, &[u]);
+    }
+
+    eprintln!("=== TABLE 1: NARROW (1k-1dec, 16x8M=128M rows) 30%-95% ===");
+    build_and_run("narrow-1k-1dec", 1, 1, false, 1953, 450_000, &sweep_us);
+
+    eprintln!("=== TABLE 2: WIDE (2k-7dec 6/7-NULL, 16x3M=48M rows) 30%-95% ===");
+    build_and_run("wide-2k-7dec", 2, 7, true, 732, 80_000, &sweep_us);
+
+    eprintln!("=== TABLE 3: INTERMEDIATE WIDTHS (1..7 dec dense) 50/70/90% ===");
+    let mid_us = [0.50, 0.70, 0.90];
+    build_and_run(
+        "2k-1dec-dense",
+        2,
+        1,
+        false,
+        1465,
+        1465 * 4096 / 10,
+        &mid_us,
+    );
+    build_and_run(
+        "2k-2dec-dense",
+        2,
+        2,
+        false,
+        1024,
+        1024 * 4096 / 10,
+        &mid_us,
+    );
+    build_and_run(
+        "2k-3dec-dense",
+        2,
+        3,
+        false,
+        1024,
+        1024 * 4096 / 10,
+        &mid_us,
+    );
+    build_and_run("2k-4dec-dense", 2, 4, false, 768, 768 * 4096 / 10, &mid_us);
+    build_and_run("2k-5dec-dense", 2, 5, false, 768, 768 * 4096 / 10, &mid_us);
+    build_and_run("2k-7dec-dense", 2, 7, false, 732, 732 * 4096 / 10, &mid_us);
 }

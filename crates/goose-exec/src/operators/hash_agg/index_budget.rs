@@ -52,6 +52,12 @@ impl SlotCredit {
             DriverAggState::Row(s) => bytes(s),
             DriverAggState::I64(s) => bytes(s),
             DriverAggState::Utf8(s) => bytes(s),
+            DriverAggState::Radix(stage) => match stage.pre_agg.as_ref() {
+                Some(super::shared::PreAggBuffer::Row(s)) => bytes(s),
+                Some(super::shared::PreAggBuffer::I64(s)) => bytes(s),
+                Some(super::shared::PreAggBuffer::Utf8(s)) => bytes(s),
+                None => unreachable!("only adaptive or pre-agg tables borrow slot credit"),
+            },
             _ => unreachable!("only adaptive tables borrow slot credit"),
         };
         let growth = slots - self.old_slots;
@@ -82,6 +88,12 @@ pub(super) fn admit(
         DriverAggState::Row(s) => admit_table(s, columns, batch, charge),
         DriverAggState::I64(s) => admit_table(s, columns, batch, charge),
         DriverAggState::Utf8(s) => admit_table(s, columns, batch, charge),
+        DriverAggState::Radix(stage) => match stage.pre_agg.as_mut() {
+            Some(super::shared::PreAggBuffer::Row(s)) => admit_table(s, columns, batch, charge),
+            Some(super::shared::PreAggBuffer::I64(s)) => admit_table(s, columns, batch, charge),
+            Some(super::shared::PreAggBuffer::Utf8(s)) => admit_table(s, columns, batch, charge),
+            None => Ok(None),
+        },
         _ => Ok(None),
     }
 }
