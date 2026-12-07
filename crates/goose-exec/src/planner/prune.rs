@@ -72,7 +72,7 @@ fn prune_with<'a>(
     prune_join_outputs(input, &required, catalog);
 }
 
-pub(super) fn prune_join_outputs(
+pub(crate) fn prune_join_outputs(
     plan: &mut PhysicalPlan,
     required: &HashSet<ColumnKey>,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
