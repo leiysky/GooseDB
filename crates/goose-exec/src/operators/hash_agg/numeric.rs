@@ -22,12 +22,84 @@ use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
 use super::AggSpec;
 use super::DecimalAverage;
 use super::HashAggMode;
 use crate::error::ExecError;
+
+/// Contiguous 32-byte accumulator for wide decimal SUM/AVG, reusing the 8-byte alignment
+/// padding of `WideDecimal` (`low: u128, high: i64`) to store `count: u64` in one cache line.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DecimalLimbState {
+    low: u128,
+    high: i64,
+    count: u64,
+}
+
+impl DecimalLimbState {
+    #[cfg(test)]
+    #[inline]
+    fn from_total(total: WideDecimal, count: u64) -> Self {
+        Self {
+            low: total.low,
+            high: total.high,
+            count,
+        }
+    }
+
+    #[inline]
+    fn total(self) -> WideDecimal {
+        WideDecimal {
+            low: self.low,
+            high: self.high,
+        }
+    }
+
+    #[inline]
+    fn set_total(&mut self, total: WideDecimal) {
+        self.low = total.low;
+        self.high = total.high;
+    }
+
+    #[inline]
+    fn add_value(&mut self, value: i128) {
+        let mut total = self.total();
+        total.add(value);
+        self.set_total(total);
+        self.count += 1;
+    }
+
+    #[inline]
+    fn merge_total(&mut self, other: WideDecimal, count: u64) {
+        let mut total = self.total();
+        total.merge(other);
+        self.set_total(total);
+        self.count += count;
+    }
+
+    #[inline]
+    fn sub_value(&mut self, value: i128) {
+        let mut total = self.total();
+        total.sub(value);
+        self.set_total(total);
+    }
+}
+
+/// Contiguous 24-byte Welford state keeping `(count, mean, m2)` in a single cache line.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StddevState {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DecimalLimbState>() == 32);
+    assert!(std::mem::size_of::<StddevState>() == 24);
+};
 
 pub(super) enum NumericAcc {
     DecimalSum {
@@ -36,14 +108,11 @@ pub(super) enum NumericAcc {
     },
     DecimalLimbs {
         sum: bool,
-        totals: Vec<WideDecimal>,
-        counts: Vec<u64>,
+        states: Vec<DecimalLimbState>,
         scale: i8,
     },
     Stddev {
-        counts: Vec<u64>,
-        means: Vec<f64>,
-        m2s: Vec<f64>,
+        states: Vec<StddevState>,
     },
     DecimalExtremum {
         values: Vec<i128>,
@@ -59,15 +128,12 @@ impl NumericAcc {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<i128>())
                 .saturating_add(flags.capacity()),
-            Self::DecimalLimbs { totals, counts, .. } => totals
+            Self::DecimalLimbs { states, .. } => states
                 .capacity()
-                .saturating_mul(std::mem::size_of::<WideDecimal>())
-                .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
-            Self::Stddev { counts, means, m2s } => counts
+                .saturating_mul(std::mem::size_of::<DecimalLimbState>()),
+            Self::Stddev { states } => states
                 .capacity()
-                .saturating_mul(std::mem::size_of::<u64>())
-                .saturating_add(means.capacity().saturating_mul(std::mem::size_of::<f64>()))
-                .saturating_add(m2s.capacity().saturating_mul(std::mem::size_of::<f64>())),
+                .saturating_mul(std::mem::size_of::<StddevState>()),
             Self::DecimalExtremum { values, valid, .. } => values
                 .capacity()
                 .saturating_mul(std::mem::size_of::<i128>())
@@ -195,8 +261,7 @@ const SMALL_DECIMAL_GROUPS: usize = 16;
 pub(super) type DecimalGroupCounts = [u64; SMALL_DECIMAL_GROUPS];
 
 fn update_small_decimal_groups<T: Copy + Default>(
-    totals: &mut [WideDecimal],
-    counts: &mut [u64],
+    states: &mut [DecimalLimbState],
     values: &[i128],
     rows: impl Iterator<Item = (usize, usize)>,
     add: impl Fn(&mut T, i128),
@@ -210,12 +275,16 @@ fn update_small_decimal_groups<T: Copy + Default>(
         add(&mut sums[slot], values[row]);
         seen[slot] += 1;
     }
-    for (group, (sum, count)) in totals.iter_mut().zip(counts).enumerate() {
+    for (group, state) in states.iter_mut().enumerate() {
+        let mut total = state.total();
+        let mut count = state.count;
         for lane in 0..LANES {
             let slot = group * LANES + lane;
-            merge(sum, sums[slot]);
-            *count += seen[slot];
+            merge(&mut total, sums[slot]);
+            count += seen[slot];
         }
+        state.set_total(total);
+        state.count = count;
     }
 }
 
@@ -235,7 +304,16 @@ fn add_extreme(dst: &mut i128, valid: &mut u8, min: bool, value: i128) {
     }
 }
 
+#[inline]
 pub(super) fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
+    // For any finite first observation from zeroed state: delta = value, mean = 0.0 + value
+    // (canonicalizing -0.0 to +0.0 identically to IEEE-754 `0.0 + (-0.0) / 1.0`), and m2 stays
+    // +0.0. Non-finite inputs fall through so `Inf - Inf = NaN` still propagates into `m2`.
+    if *n == 0 && value.is_finite() {
+        *n = 1;
+        *mean = 0.0 + value;
+        return;
+    }
     *n += 1;
     let delta = value - *mean;
     *mean += delta / *n as f64;
@@ -283,8 +361,7 @@ impl NumericAcc {
             },
             (AggFunc::Sum | AggFunc::Avg, DataType::Decimal(_, scale)) => Self::DecimalLimbs {
                 sum: spec.func == AggFunc::Sum,
-                totals: vec![],
-                counts: vec![],
+                states: vec![],
                 scale: *scale,
             },
             (AggFunc::Min | AggFunc::Max, DataType::Decimal(..)) => Self::DecimalExtremum {
@@ -292,11 +369,7 @@ impl NumericAcc {
                 valid: vec![],
                 min: spec.func == AggFunc::Min,
             },
-            (AggFunc::StddevSamp, dt) if dt.is_numeric() => Self::Stddev {
-                counts: vec![],
-                means: vec![],
-                m2s: vec![],
-            },
+            (AggFunc::StddevSamp, dt) if dt.is_numeric() => Self::Stddev { states: vec![] },
             _ => return None,
         })
     }
@@ -307,14 +380,11 @@ impl NumericAcc {
                 sums.push(0);
                 flags.push(0);
             }
-            Self::DecimalLimbs { totals, counts, .. } => {
-                totals.push(WideDecimal::default());
-                counts.push(0);
+            Self::DecimalLimbs { states, .. } => {
+                states.push(DecimalLimbState::default());
             }
-            Self::Stddev { counts, means, m2s } => {
-                counts.push(0);
-                means.push(0.0);
-                m2s.push(0.0);
+            Self::Stddev { states } => {
+                states.push(StddevState::default());
             }
             Self::DecimalExtremum { values, valid, .. } => {
                 values.push(0);
@@ -329,14 +399,11 @@ impl NumericAcc {
                 sums.reserve(extra);
                 flags.reserve(extra);
             }
-            Self::DecimalLimbs { totals, counts, .. } => {
-                totals.reserve(extra);
-                counts.reserve(extra);
+            Self::DecimalLimbs { states, .. } => {
+                states.reserve(extra);
             }
-            Self::Stddev { counts, means, m2s } => {
-                counts.reserve(extra);
-                means.reserve(extra);
-                m2s.reserve(extra);
+            Self::Stddev { states } => {
+                states.reserve(extra);
             }
             Self::DecimalExtremum { values, valid, .. } => {
                 values.reserve(extra);
@@ -354,25 +421,26 @@ impl NumericAcc {
                 }
             }
             (
-                Self::DecimalLimbs { totals, counts, .. },
+                Self::DecimalLimbs { states, .. },
                 Self::DecimalLimbs {
-                    totals: b,
-                    counts: c,
+                    states: other_states,
                     ..
                 },
             ) => {
-                totals[d].merge(b[s]);
-                counts[d] += c[s];
+                let src = other_states[s];
+                states[d].merge_total(src.total(), src.count);
             }
-            (
-                Self::Stddev { counts, means, m2s },
-                Self::Stddev {
-                    counts: n,
-                    means: m,
-                    m2s: b,
-                },
-            ) => {
-                merge_variance(&mut counts[d], &mut means[d], &mut m2s[d], n[s], m[s], b[s]);
+            (Self::Stddev { states }, Self::Stddev { states: other }) => {
+                let dst = &mut states[d];
+                let src = other[s];
+                merge_variance(
+                    &mut dst.count,
+                    &mut dst.mean,
+                    &mut dst.m2,
+                    src.count,
+                    src.mean,
+                    src.m2,
+                );
             }
             (
                 Self::DecimalExtremum { values, valid, min },
@@ -395,16 +463,16 @@ impl NumericAcc {
             (Self::DecimalSum { sums, flags }, ScalarValue::Decimal128(v, ..)) => {
                 add_sum(&mut sums[gid], &mut flags[gid], *v);
             }
-            (Self::DecimalLimbs { totals, counts, .. }, ScalarValue::Decimal128(v, ..)) => {
-                totals[gid].add(*v);
-                counts[gid] += 1;
+            (Self::DecimalLimbs { states, .. }, ScalarValue::Decimal128(v, ..)) => {
+                states[gid].add_value(*v);
             }
             (Self::DecimalExtremum { values, valid, min }, ScalarValue::Decimal128(v, ..)) => {
                 add_extreme(&mut values[gid], &mut valid[gid], *min, *v)
             }
-            (Self::Stddev { counts, means, m2s }, v) => {
+            (Self::Stddev { states }, v) => {
                 if let Ok(ScalarValue::Float64(x)) = v.cast_to(&DataType::Float64) {
-                    add_variance(&mut counts[gid], &mut means[gid], &mut m2s[gid], x);
+                    let s = &mut states[gid];
+                    add_variance(&mut s.count, &mut s.mean, &mut s.m2, x);
                 }
             }
             _ => {}
@@ -432,17 +500,17 @@ impl NumericAcc {
                 sums[0] = total;
                 flags[0] = state;
             }
-            Self::DecimalLimbs { totals, counts, .. } => {
+            Self::DecimalLimbs { states, .. } => {
+                let mut total = states[0].total();
                 if let Some(partial) = input.iter().try_fold(0i128, |sum, &v| sum.checked_add(v)) {
-                    totals[0].add(partial);
+                    total.add(partial);
                 } else {
-                    let mut total = totals[0];
                     for &value in input {
                         total.add(value);
                     }
-                    totals[0] = total;
                 }
-                counts[0] += input.len() as u64;
+                states[0].set_total(total);
+                states[0].count += input.len() as u64;
             }
             _ => return false,
         }
@@ -462,10 +530,7 @@ impl NumericAcc {
         let (
             Self::DecimalSum { sums, flags, .. },
             Self::DecimalLimbs {
-                sum: false,
-                totals,
-                counts,
-                ..
+                sum: false, states, ..
             },
             FlatVector::Decimal128 { values, nulls, .. },
         ) = (self, avg, flat)
@@ -494,10 +559,12 @@ impl NumericAcc {
             return None;
         }
         for (g, sum) in sums.iter_mut().enumerate() {
-            totals[g].sub(*sum);
-            totals[g].add(next[g]);
+            states[g].sub_value(*sum);
+            let mut total = states[g].total();
+            total.add(next[g]);
+            states[g].set_total(total);
+            states[g].count += seen[g];
             *sum = next[g];
-            counts[g] += seen[g];
             flags[g] |= u8::from(seen[g] != 0);
         }
         Some(seen)
@@ -539,8 +606,8 @@ impl NumericAcc {
                     flags[group] = state;
                 }
             }
-            (Self::DecimalLimbs { totals, counts, .. }, FlatVector::Decimal128 { values, .. }) => {
-                if totals.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
+            (Self::DecimalLimbs { states, .. }, FlatVector::Decimal128 { values, .. }) => {
+                if states.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
                     // A selected row may repeat. Bound the full batch contribution
                     // using physical coefficients, regardless of declared precision.
                     let bound = max_rows.map_or(u128::MAX, |n| {
@@ -549,8 +616,7 @@ impl NumericAcc {
                     });
                     if bound <= i64::MAX as u128 {
                         update_small_decimal_groups(
-                            totals,
-                            counts,
+                            states,
                             values.as_slice(),
                             rows,
                             |s: &mut i64, v| *s += v as i64,
@@ -558,8 +624,7 @@ impl NumericAcc {
                         );
                     } else if bound <= i128::MAX as u128 {
                         update_small_decimal_groups(
-                            totals,
-                            counts,
+                            states,
                             values.as_slice(),
                             rows,
                             |s: &mut i128, v| *s += v,
@@ -567,8 +632,7 @@ impl NumericAcc {
                         );
                     } else {
                         update_small_decimal_groups(
-                            totals,
-                            counts,
+                            states,
                             values.as_slice(),
                             rows,
                             WideDecimal::add,
@@ -578,8 +642,7 @@ impl NumericAcc {
                     return;
                 }
                 for (g, r) in rows {
-                    totals[g].add(values[r]);
-                    counts[g] += 1;
+                    states[g].add_value(values[r]);
                 }
             }
             (
@@ -590,9 +653,11 @@ impl NumericAcc {
                     add_extreme(&mut values[g], &mut valid[g], *min, input[r]);
                 }
             }
-            (Self::Stddev { counts, means, m2s }, input) => {
-                let mut visit =
-                    |g: usize, x| add_variance(&mut counts[g], &mut means[g], &mut m2s[g], x);
+            (Self::Stddev { states }, input) => {
+                let mut visit = |g: usize, x| {
+                    let s = &mut states[g];
+                    add_variance(&mut s.count, &mut s.mean, &mut s.m2, x);
+                };
                 match input {
                     FlatVector::Int32 { values, .. } => {
                         rows.for_each(|(g, r)| visit(g, values[r] as f64))
@@ -631,12 +696,7 @@ impl NumericAcc {
                 self.update(flat(0)?, rows);
                 Ok(1)
             }
-            Self::DecimalLimbs {
-                totals,
-                counts,
-                sum,
-                ..
-            } => {
+            Self::DecimalLimbs { states, sum, .. } => {
                 let (l, h, c) = if *sum { (1, 2, 0) } else { (0, 1, 2) };
                 let (
                     FlatVector::Decimal128 { values: lows, .. },
@@ -658,12 +718,11 @@ impl NumericAcc {
                     }
                     let count = u64::try_from(ns[r])
                         .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
-                    totals[g].merge(WideDecimal::from_parts(lows[r], highs[r]));
-                    counts[g] += count;
+                    states[g].merge_total(WideDecimal::from_parts(lows[r], highs[r]), count);
                 }
                 Ok(3)
             }
-            Self::Stddev { counts, means, m2s } => {
+            Self::Stddev { states } => {
                 let (
                     FlatVector::Int64 { values: ns, .. },
                     FlatVector::Float64 { values: ms, .. },
@@ -684,10 +743,11 @@ impl NumericAcc {
                     }
                     let count = u64::try_from(ns[r])
                         .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
+                    let dst = &mut states[g];
                     merge_variance(
-                        &mut counts[g],
-                        &mut means[g],
-                        &mut m2s[g],
+                        &mut dst.count,
+                        &mut dst.mean,
+                        &mut dst.m2,
                         count,
                         ms[r],
                         ss[r],
@@ -719,22 +779,6 @@ impl NumericAcc {
                 precision,
                 scale,
                 nulls,
-            }))
-        };
-        let doubles = |vals: &[f64], nulls| {
-            Arc::new(Vector::Flat(FlatVector::Float64 {
-                values: AlignedBuffer::from_slice(vals),
-                nulls,
-            }))
-        };
-        let count_col = |vals: &[u64]| {
-            let mut out = goose_vector::MutableBuffer::with_capacity(vals.len());
-            for &n in vals {
-                out.push(n as i64);
-            }
-            Arc::new(Vector::Flat(FlatVector::Int64 {
-                values: out.freeze(),
-                nulls: None,
             }))
         };
         Ok(match self {
@@ -775,17 +819,33 @@ impl NumericAcc {
                     validity(range.map(|i| valid[i] != 0)),
                 )]
             }
-            Self::DecimalLimbs {
-                totals,
-                counts,
-                scale,
-                sum,
-            } if mode == HashAggMode::Partial => {
-                let (lows, highs): (Vec<_>, Vec<_>) =
-                    totals[range.clone()].iter().map(|t| t.parts()).unzip();
-                let low = dec(&lows, 38, *scale, None);
-                let high = dec(&highs, 38, 0, None);
-                let count = count_col(&counts[range]);
+            Self::DecimalLimbs { states, scale, sum } if mode == HashAggMode::Partial => {
+                let slice = &states[range];
+                let mut lows = MutableBuffer::with_capacity(slice.len());
+                let mut highs = MutableBuffer::with_capacity(slice.len());
+                let mut counts = MutableBuffer::with_capacity(slice.len());
+                for state in slice {
+                    let (lo, hi) = state.total().parts();
+                    lows.push(lo);
+                    highs.push(hi);
+                    counts.push(state.count as i64);
+                }
+                let low = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: lows.freeze(),
+                    precision: 38,
+                    scale: *scale,
+                    nulls: None,
+                }));
+                let high = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: highs.freeze(),
+                    precision: 38,
+                    scale: 0,
+                    nulls: None,
+                }));
+                let count = Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: counts.freeze(),
+                    nulls: None,
+                }));
                 if *sum {
                     vec![count, low, high]
                 } else {
@@ -793,60 +853,80 @@ impl NumericAcc {
                 }
             }
             Self::DecimalLimbs {
-                totals,
-                counts,
+                states,
                 scale,
                 sum: true,
             } => {
-                let mut coefficients = Vec::with_capacity(range.len());
-                for i in range.clone() {
-                    let coefficient = totals[i].sum()?;
-                    coefficients.push(coefficient);
+                let slice = &states[range];
+                let mut coefficients = MutableBuffer::with_capacity(slice.len());
+                for state in slice {
+                    coefficients.push(state.total().sum()?);
                 }
-                vec![dec(
-                    &coefficients,
-                    38,
-                    *scale,
-                    validity(range.map(|i| counts[i] != 0)),
-                )]
+                vec![Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: coefficients.freeze(),
+                    precision: 38,
+                    scale: *scale,
+                    nulls: validity(slice.iter().map(|s| s.count != 0)),
+                }))]
             }
-            Self::DecimalLimbs {
-                totals,
-                counts,
-                scale,
-                ..
-            } => {
-                let vals: Vec<_> = range
-                    .clone()
-                    .map(|i| {
+            Self::DecimalLimbs { states, scale, .. } => {
+                let slice = &states[range];
+                let mut vals = MutableBuffer::with_capacity(slice.len());
+                for state in slice {
+                    vals.push(
                         DecimalAverage {
-                            total: totals[i],
-                            count: counts[i],
+                            total: state.total(),
+                            count: state.count,
                             scale: *scale,
                         }
                         .value()
-                        .unwrap_or_default()
-                    })
-                    .collect();
-                vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
+                        .unwrap_or_default(),
+                    );
+                }
+                vec![Arc::new(Vector::Flat(FlatVector::Float64 {
+                    values: vals.freeze(),
+                    nulls: validity(slice.iter().map(|s| s.count != 0)),
+                }))]
             }
-            Self::Stddev { counts, means, m2s } if mode == HashAggMode::Partial => vec![
-                count_col(&counts[range.clone()]),
-                doubles(&means[range.clone()], None),
-                doubles(&m2s[range], None),
-            ],
-            Self::Stddev { counts, m2s, .. } => {
-                let vals: Vec<_> = range
-                    .clone()
-                    .map(|i| {
-                        if counts[i] < 2 {
-                            0.0
-                        } else {
-                            nonnegative_variance(m2s[i] / (counts[i] - 1) as f64).sqrt()
-                        }
-                    })
-                    .collect();
-                vec![doubles(&vals, validity(range.map(|i| counts[i] >= 2)))]
+            Self::Stddev { states } if mode == HashAggMode::Partial => {
+                let slice = &states[range];
+                let mut counts = MutableBuffer::with_capacity(slice.len());
+                let mut means = MutableBuffer::with_capacity(slice.len());
+                let mut m2s = MutableBuffer::with_capacity(slice.len());
+                for state in slice {
+                    counts.push(state.count as i64);
+                    means.push(state.mean);
+                    m2s.push(state.m2);
+                }
+                vec![
+                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: counts.freeze(),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::Flat(FlatVector::Float64 {
+                        values: means.freeze(),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::Flat(FlatVector::Float64 {
+                        values: m2s.freeze(),
+                        nulls: None,
+                    })),
+                ]
+            }
+            Self::Stddev { states } => {
+                let slice = &states[range];
+                let mut vals = MutableBuffer::with_capacity(slice.len());
+                for state in slice {
+                    vals.push(if state.count < 2 {
+                        0.0
+                    } else {
+                        nonnegative_variance(state.m2 / (state.count - 1) as f64).sqrt()
+                    });
+                }
+                vec![Arc::new(Vector::Flat(FlatVector::Float64 {
+                    values: vals.freeze(),
+                    nulls: validity(slice.iter().map(|s| s.count >= 2)),
+                }))]
             }
         })
     }
@@ -882,14 +962,11 @@ mod tests {
         let mut avg = NumericAcc::DecimalLimbs {
             sum: false,
             scale: 0,
-            totals: vec![WideDecimal::default()],
-            counts: vec![0],
+            states: vec![DecimalLimbState::default()],
         };
         avg.update(&flat, (0..512).map(|row| (0, row)));
-        assert!(
-            matches!(avg, NumericAcc::DecimalLimbs { totals, counts, .. }
-            if counts == [512] && totals[0].narrow() == Some(i128::from(i64::MAX) + 512))
-        );
+        assert!(matches!(avg, NumericAcc::DecimalLimbs { states, .. }
+            if states[0].count == 512 && states[0].total().narrow() == Some(i128::from(i64::MAX) + 512)));
     }
 
     #[test]
@@ -923,16 +1000,13 @@ mod tests {
         assert!(matches!(merged, NumericAcc::DecimalSum { sums, flags }
             if sums == [i128::MAX, 0] && flags == [SUM_VALID | SUM_OVERFLOW, 0]));
         let mut wide = NumericAcc::DecimalLimbs {
-            totals: vec![WideDecimal::default()],
-            counts: vec![0],
+            states: vec![DecimalLimbState::default()],
             sum: true,
             scale: 0,
         };
         assert!(wide.update_dense_decimal(&input, 3));
-        assert!(
-            matches!(&wide, NumericAcc::DecimalLimbs { totals, counts, .. }
-            if totals[0].narrow() == Some(i128::MAX) && counts[0] == 3)
-        );
+        assert!(matches!(&wide, NumericAcc::DecimalLimbs { states, .. }
+            if states[0].total().narrow() == Some(i128::MAX) && states[0].count == 3));
     }
 
     #[test]
@@ -946,8 +1020,7 @@ mod tests {
         let mut avg = NumericAcc::DecimalLimbs {
             sum: false,
             scale: 2,
-            totals: vec![total],
-            counts: vec![3],
+            states: vec![DecimalLimbState::from_total(total, 3)],
         };
         // SUM and AVG start from different restored states. The two additions cancel
         // mathematically, but ordinary narrow SUM records the intermediate overflow.
@@ -964,7 +1037,7 @@ mod tests {
             matches!(&sum, NumericAcc::DecimalSum { sums, flags } if sums[0] == i128::MAX - 1 && flags[0] == SUM_VALID)
         );
         assert!(
-            matches!(&avg, NumericAcc::DecimalLimbs { totals, counts, .. } if totals[0].narrow() == Some(9) && counts[0] == 3)
+            matches!(&avg, NumericAcc::DecimalLimbs { states, .. } if states[0].total().narrow() == Some(9) && states[0].count == 3)
         );
         sum.update(&flat, [(0, 0), (0, 1)].into_iter());
         avg.update(&flat, [(0, 0), (0, 1)].into_iter());
@@ -972,7 +1045,7 @@ mod tests {
             matches!(&sum, NumericAcc::DecimalSum { sums, flags } if sums[0] == i128::MAX - 1 && flags[0] == (SUM_VALID | SUM_OVERFLOW))
         );
         assert!(
-            matches!(&avg, NumericAcc::DecimalLimbs { totals, counts, .. } if totals[0].narrow() == Some(9) && counts[0] == 5)
+            matches!(&avg, NumericAcc::DecimalLimbs { states, .. } if states[0].total().narrow() == Some(9) && states[0].count == 5)
         );
         assert_eq!(
             sum.update_decimal_pair(&mut avg, &flat, &[0], &[1])
@@ -983,7 +1056,7 @@ mod tests {
             matches!(&sum, NumericAcc::DecimalSum { sums, flags } if sums[0] == i128::MAX - 3 && flags[0] == (SUM_VALID | SUM_OVERFLOW))
         );
         assert!(
-            matches!(&avg, NumericAcc::DecimalLimbs { totals, counts, .. } if totals[0].narrow() == Some(7) && counts[0] == 6)
+            matches!(&avg, NumericAcc::DecimalLimbs { states, .. } if states[0].total().narrow() == Some(7) && states[0].count == 6)
         );
     }
 
@@ -1020,17 +1093,18 @@ mod tests {
                 }
                 let mut state = NumericAcc::DecimalLimbs {
                     sum: true,
-                    totals: vec![WideDecimal::default(); groups],
-                    counts: vec![0; groups],
+                    states: vec![DecimalLimbState::default(); groups],
                     scale: 0,
                 };
                 state.update(&input, selected);
-                let NumericAcc::DecimalLimbs { totals, counts, .. } = state else {
+                let NumericAcc::DecimalLimbs { states, .. } = state else {
                     unreachable!()
                 };
-                assert_eq!(counts, seen);
-                for (observed, expected) in totals.iter().zip(expected) {
-                    assert_eq!(observed.parts(), expected.parts());
+                for ((observed, expected_total), expected_count) in
+                    states.iter().zip(expected).zip(seen)
+                {
+                    assert_eq!(observed.count, expected_count);
+                    assert_eq!(observed.total().parts(), expected_total.parts());
                 }
             }
         }
@@ -1317,8 +1391,7 @@ mod tests {
 
         let mut avg = NumericAcc::DecimalLimbs {
             sum: false,
-            totals: vec![WideDecimal::default()],
-            counts: vec![0],
+            states: vec![DecimalLimbState::default()],
             scale: 2,
         };
         let err = avg
@@ -1328,30 +1401,27 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.message.contains("Negative partial aggregate count"));
-        if let NumericAcc::DecimalLimbs { totals, counts, .. } = avg {
-            assert_eq!(totals[0].parts(), (0, 0));
-            assert_eq!(counts[0], 0);
+        if let NumericAcc::DecimalLimbs { states, .. } = avg {
+            assert_eq!(states[0].total().parts(), (0, 0));
+            assert_eq!(states[0].count, 0);
         }
 
         let mut wide_sum = NumericAcc::DecimalLimbs {
             sum: true,
-            totals: vec![WideDecimal::default()],
-            counts: vec![0],
+            states: vec![DecimalLimbState::default()],
             scale: 2,
         };
         let err = wide_sum
             .merge_partials(&[Arc::clone(&neg), low, high], std::iter::once((0, 0)))
             .unwrap_err();
         assert!(err.message.contains("Negative partial aggregate count"));
-        if let NumericAcc::DecimalLimbs { totals, counts, .. } = wide_sum {
-            assert_eq!(totals[0].parts(), (0, 0));
-            assert_eq!(counts[0], 0);
+        if let NumericAcc::DecimalLimbs { states, .. } = wide_sum {
+            assert_eq!(states[0].total().parts(), (0, 0));
+            assert_eq!(states[0].count, 0);
         }
 
         let mut stddev = NumericAcc::Stddev {
-            counts: vec![0],
-            means: vec![0.0],
-            m2s: vec![0.0],
+            states: vec![StddevState::default()],
         };
         let stddev_states = [
             Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap()),
@@ -1366,5 +1436,260 @@ mod tests {
             .merge_partials(&stddev_states, std::iter::once((0, 0)))
             .unwrap_err();
         assert!(err.message.contains("Negative partial aggregate count"));
+    }
+
+    #[test]
+    fn aos_stddev_and_decimal_limbs_match_reference_bit_for_bit() {
+        fn ref_add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
+            *n += 1;
+            let delta = value - *mean;
+            *mean += delta / *n as f64;
+            *m2 += delta * (value - *mean);
+        }
+
+        // 1. Single-observation (n=1) bit-for-bit parity across extremes, signed zeros, subnormals,
+        //    infinities, and NaN.
+        let extremes = [
+            0.0_f64,
+            -0.0_f64,
+            1.0,
+            -42.75,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &x in &extremes {
+            let (mut rn, mut rm, mut rs) = (0u64, 0.0f64, 0.0f64);
+            ref_add_variance(&mut rn, &mut rm, &mut rs, x);
+            let (mut an, mut am, mut as2) = (0u64, 0.0f64, 0.0f64);
+            add_variance(&mut an, &mut am, &mut as2, x);
+            assert_eq!(an, rn);
+            assert_eq!(am.is_nan(), rm.is_nan());
+            if !rm.is_nan() {
+                assert_eq!(am.to_bits(), rm.to_bits(), "mean bits diverged for {x:?}");
+            }
+            assert_eq!(as2.is_nan(), rs.is_nan());
+            if !rs.is_nan() {
+                assert_eq!(as2.to_bits(), rs.to_bits(), "m2 bits diverged for {x:?}");
+            }
+        }
+
+        // 2. Multi-group Stddev differential check (n=0 all-NULL, n=1, n=2..=5, extremes, partial
+        //    emit -> merge_partials -> final emit).
+        let group_inputs: Vec<Vec<Option<f64>>> = vec![
+            vec![None, None],
+            vec![None, Some(-0.0), None],
+            vec![Some(1e308)],
+            vec![Some(f64::INFINITY)],
+            vec![Some(f64::NAN), Some(5.0)],
+            vec![Some(10.0), Some(10.0), Some(10.0)],
+            vec![Some(-1e150), None, Some(1e150), Some(0.0)],
+            vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(1000.0)],
+        ];
+        let mut flat_vals = Vec::new();
+        let mut flat_valid = Vec::new();
+        let mut row_groups = Vec::new();
+        for (g, seq) in group_inputs.iter().enumerate() {
+            for &opt in seq {
+                row_groups.push(g);
+                match opt {
+                    Some(v) => {
+                        flat_vals.push(v);
+                        flat_valid.push(true);
+                    }
+                    None => {
+                        flat_vals.push(0.0);
+                        flat_valid.push(false);
+                    }
+                }
+            }
+        }
+        let flat = FlatVector::Float64 {
+            values: AlignedBuffer::from_slice(&flat_vals),
+            nulls: Some(Bitmap::from_bools(&flat_valid)),
+        };
+        let mut aos = NumericAcc::Stddev {
+            states: vec![StddevState::default(); group_inputs.len()],
+        };
+        aos.update(
+            &flat,
+            row_groups.iter().copied().enumerate().map(|(r, g)| (g, r)),
+        );
+
+        let schema = Schema::new(vec![Field::new("x", DataType::Float64, true)]);
+        let stddev_spec = AggSpec::from_expr(
+            &Expr::Aggregate {
+                func: AggFunc::StddevSamp,
+                args: vec![col("x")],
+                order_by: Vec::new(),
+                distinct: false,
+                filter: None,
+                data_type: DataType::Float64,
+            },
+            &schema,
+        )
+        .unwrap();
+        let partials = aos
+            .emit(0..group_inputs.len(), &stddev_spec, HashAggMode::Partial)
+            .unwrap();
+        let mut merged = NumericAcc::Stddev {
+            states: vec![StddevState::default(); group_inputs.len()],
+        };
+        assert_eq!(
+            merged
+                .merge_partials(&partials, (0..group_inputs.len()).map(|g| (g, g)))
+                .unwrap(),
+            3
+        );
+        let final_col = &merged
+            .emit(0..group_inputs.len(), &stddev_spec, HashAggMode::Final)
+            .unwrap()[0];
+
+        for (g, seq) in group_inputs.iter().enumerate() {
+            let (mut rn, mut rm, mut rs) = (0u64, 0.0f64, 0.0f64);
+            for v in seq.iter().flatten() {
+                ref_add_variance(&mut rn, &mut rm, &mut rs, *v);
+            }
+            let (NumericAcc::Stddev { states: aos_s }, NumericAcc::Stddev { states: m_s }) =
+                (&aos, &merged)
+            else {
+                unreachable!()
+            };
+            for st in [aos_s[g], m_s[g]] {
+                assert_eq!(st.count, rn);
+                assert_eq!(st.mean.is_nan(), rm.is_nan());
+                if !rm.is_nan() {
+                    assert_eq!(st.mean.to_bits(), rm.to_bits(), "group {g} mean mismatch");
+                }
+                assert_eq!(st.m2.is_nan(), rs.is_nan());
+                if !rs.is_nan() {
+                    assert_eq!(st.m2.to_bits(), rs.to_bits(), "group {g} m2 mismatch");
+                }
+            }
+            if rn < 2 {
+                assert!(final_col.get_scalar(g).is_null());
+            } else {
+                let expected = nonnegative_variance(rs / (rn - 1) as f64).sqrt();
+                let ScalarValue::Float64(actual) = final_col.get_scalar(g) else {
+                    panic!("expected Float64 at group {g}");
+                };
+                assert_eq!(actual.is_nan(), expected.is_nan());
+                if !expected.is_nan() {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+
+        // 3. Multi-group DecimalLimbs (>16 groups, bypassing SMALL_DECIMAL_GROUPS) differential
+        //    check across n=0 (NULL), n=1, wide carry/cancellation, partial -> merge -> final AVG.
+        let groups = 20usize;
+        let limit = 10i128.pow(37);
+        let mut dec_vals = Vec::new();
+        let mut dec_valid = Vec::new();
+        let mut dec_groups = Vec::new();
+        let mut ref_totals = vec![WideDecimal::default(); groups];
+        let mut ref_counts = vec![0u64; groups];
+        for g in 0..groups {
+            match g {
+                0 => {
+                    dec_vals.push(0);
+                    dec_valid.push(false);
+                    dec_groups.push(g);
+                }
+                1 => {
+                    let v = i128::MAX;
+                    dec_vals.push(v);
+                    dec_valid.push(true);
+                    dec_groups.push(g);
+                    ref_totals[g].add(v);
+                    ref_counts[g] += 1;
+                }
+                2 => {
+                    for v in [i128::MAX, i128::MAX, -i128::MAX, i128::MIN] {
+                        dec_vals.push(v);
+                        dec_valid.push(true);
+                        dec_groups.push(g);
+                        ref_totals[g].add(v);
+                        ref_counts[g] += 1;
+                    }
+                }
+                _ => {
+                    for k in 0..4i128 {
+                        let is_null = k == 2 && g % 3 == 0;
+                        let v = if k % 2 == 0 {
+                            limit + g as i128 * 17 + k
+                        } else {
+                            -(limit / 2) - g as i128
+                        };
+                        dec_vals.push(v);
+                        dec_valid.push(!is_null);
+                        dec_groups.push(g);
+                        if !is_null {
+                            ref_totals[g].add(v);
+                            ref_counts[g] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let dec_flat = FlatVector::Decimal128 {
+            values: AlignedBuffer::from_slice(&dec_vals),
+            precision: 38,
+            scale: 2,
+            nulls: Some(Bitmap::from_bools(&dec_valid)),
+        };
+        let dec_schema = Schema::new(vec![Field::new("d", DataType::Decimal(38, 2), true)]);
+        let avg_spec = AggSpec::from_expr(&avg(col("d")), &dec_schema).unwrap();
+        let mut dec_aos = NumericAcc::DecimalLimbs {
+            sum: false,
+            states: vec![DecimalLimbState::default(); groups],
+            scale: 2,
+        };
+        dec_aos.update(
+            &dec_flat,
+            dec_groups.iter().copied().enumerate().map(|(r, g)| (g, r)),
+        );
+        let dec_partials = dec_aos
+            .emit(0..groups, &avg_spec, HashAggMode::Partial)
+            .unwrap();
+        let mut dec_merged = NumericAcc::DecimalLimbs {
+            sum: false,
+            states: vec![DecimalLimbState::default(); groups],
+            scale: 2,
+        };
+        assert_eq!(
+            dec_merged
+                .merge_partials(&dec_partials, (0..groups).map(|g| (g, g)))
+                .unwrap(),
+            3
+        );
+        let dec_final = &dec_merged
+            .emit(0..groups, &avg_spec, HashAggMode::Final)
+            .unwrap()[0];
+        for g in 0..groups {
+            let expected = DecimalAverage {
+                total: ref_totals[g],
+                count: ref_counts[g],
+                scale: 2,
+            }
+            .value();
+            match expected {
+                None => assert!(dec_final.get_scalar(g).is_null()),
+                Some(exp) => {
+                    let ScalarValue::Float64(act) = dec_final.get_scalar(g) else {
+                        panic!("expected Float64 at group {g}");
+                    };
+                    assert_eq!(
+                        act.to_bits(),
+                        exp.to_bits(),
+                        "decimal avg mismatch at group {g}"
+                    );
+                }
+            }
+        }
     }
 }
