@@ -978,6 +978,7 @@ pub(crate) struct AggHashTable<K: GroupKeyStore> {
     pub(super) slots: Vec<u32>,
     pub(super) hashes: Vec<u64>,
     pub(crate) num_groups: usize,
+    pub(super) rehash_count: u64,
     pub(super) keys: K,
     pub(super) accs: ColumnarAccs,
 }
@@ -1011,6 +1012,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             slots: vec![u32::MAX; cap],
             hashes: Vec::new(),
             num_groups: 0,
+            rehash_count: 0,
             keys: K::new_store(cfg),
             accs: ColumnarAccs::grouped(specs),
         }
@@ -1083,6 +1085,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     fn rehash_to(&mut self, new_cap: usize) {
+        self.rehash_count = self.rehash_count.saturating_add(1);
         let mask = new_cap - 1;
         let mut slots = vec![u32::MAX; new_cap];
         for group in 0..self.num_groups {

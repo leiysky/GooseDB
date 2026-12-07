@@ -121,9 +121,16 @@ pub(super) const DEFAULT_MIN_RADIX_DECISION_ROWS: usize = 16_384;
 /// `GOOSE_HASH_AGG_RADIX_MIN_UNIQUE` for threshold sweeps.
 pub(super) const DEFAULT_RADIX_MIN_UNIQUE_RATIO: f64 = 0.75;
 
+/// Minimum rows and uniqueness for immediate Radix fast-exit on near-unique streams
+/// (`rows_seen >= 4_096 && u >= 0.95`), avoiding unnecessary `Partitioned` / `SavedLocal`
+/// build-and-split work on high-cardinality inputs while keeping medium-NDV streams in the
+/// full observation window. Overridable via `GOOSE_HASH_AGG_RADIX_FAST_UNIQUE`.
+pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 4_096;
+pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
+
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
-fn resolve_radix_decision_thresholds() -> (usize, f64) {
+fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
     let ctx = goose_ir::GlobalContext::current();
     let min_rows = ctx
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_ROWS")
@@ -136,7 +143,13 @@ fn resolve_radix_decision_thresholds() -> (usize, f64) {
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_RADIX_MIN_UNIQUE_RATIO)
         .clamp(0.0, 1.0);
-    (min_rows, min_unique)
+    let fast_unique = ctx
+        .env_var("GOOSE_HASH_AGG_RADIX_FAST_UNIQUE")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_RADIX_FAST_UNIQUE_RATIO)
+        .clamp(0.0, 1.01);
+    (min_rows, min_unique, fast_unique)
 }
 
 /// Decides between lock-free radix staging (`true`) and per-driver partitioned pre-aggregation
@@ -224,7 +237,9 @@ pub struct HashAggExec {
     radix_stage_row_bytes: usize,
     radix_min_decision_rows: usize,
     radix_min_unique_ratio: f64,
+    radix_fast_unique_ratio: f64,
     radix_probe_budget: usize,
+    radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
     radix_arg_types: Vec<Option<DataType>>,
     local_spill_threshold: usize,
     pub(super) est_entry_bytes: usize,
@@ -474,7 +489,9 @@ impl HashAggExec {
             radix_stage_row_bytes: 0,
             radix_min_decision_rows: DEFAULT_MIN_RADIX_DECISION_ROWS,
             radix_min_unique_ratio: DEFAULT_RADIX_MIN_UNIQUE_RATIO,
+            radix_fast_unique_ratio: DEFAULT_RADIX_FAST_UNIQUE_RATIO,
             radix_probe_budget: usize::MAX,
+            radix_finalize_stats: Arc::new(shared::RadixFinalizeStats::default()),
             radix_arg_types: Vec::new(),
             local_spill_threshold,
             est_entry_bytes,
@@ -615,8 +632,11 @@ impl HashAggExec {
             self.radix_stage_row_bytes,
             memory_limit_bytes,
         );
-        (self.radix_min_decision_rows, self.radix_min_unique_ratio) =
-            resolve_radix_decision_thresholds();
+        (
+            self.radix_min_decision_rows,
+            self.radix_min_unique_ratio,
+            self.radix_fast_unique_ratio,
+        ) = resolve_radix_decision_thresholds();
         self.radix_probe_budget = memory_limit_bytes
             .filter(|&l| l < usize::MAX)
             .map_or(usize::MAX, |l| (l / (num_drivers.max(1) * 8)).max(1));
@@ -1231,6 +1251,7 @@ impl HashAggExec {
             let params = shared::RadixFinalizeParams {
                 pool: None,
                 spill: None,
+                stats: None,
                 key_types: &self.key_types,
                 specs: &self.agg_specs,
                 radix_partitions: self.radix_partitions,
@@ -1248,6 +1269,17 @@ impl HashAggExec {
             state.mark_radix_decided();
         }
         Ok(())
+    }
+
+    #[inline]
+    fn is_fast_radix_candidate(&self, groups: usize, rows_seen: usize) -> bool {
+        rows_seen >= DEFAULT_RADIX_FAST_ROWS
+            && self.radix_min_decision_rows > 0
+            && (groups as f64) / (rows_seen as f64) >= self.radix_fast_unique_ratio
+    }
+
+    pub(crate) fn radix_finalize_note(&self) -> Option<String> {
+        self.radix_finalize_stats.note()
     }
 
     fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {
@@ -1276,7 +1308,10 @@ impl HashAggExec {
             if !exceeds_local && !hit_budget {
                 return;
             }
-            if rows_seen >= self.radix_min_decision_rows || hit_budget {
+            if rows_seen >= self.radix_min_decision_rows
+                || hit_budget
+                || self.is_fast_radix_candidate(groups, rows_seen)
+            {
                 if should_use_radix_scatter_with_threshold(
                     groups,
                     rows_seen,
@@ -1359,6 +1394,7 @@ impl HashAggExec {
         };
         if rows_seen < self.radix_min_decision_rows
             && state.approx_memory_bytes() < self.radix_probe_budget
+            && !self.is_fast_radix_candidate(groups, rows_seen)
         {
             return;
         }
@@ -1667,6 +1703,7 @@ impl HashAggExec {
         let params = shared::RadixFinalizeParams {
             pool,
             spill,
+            stats: Some(&self.radix_finalize_stats),
             key_types: &self.key_types,
             specs: &self.agg_specs,
             radix_partitions: self.radix_partitions,

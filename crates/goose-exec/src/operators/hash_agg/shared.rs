@@ -25,6 +25,8 @@
 //! core (zero mutexes, zero cross-core cache-line migration, zero D-way hash table merge),
 //! emitted immediately, and dropped to keep peak memory low.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -843,10 +845,39 @@ fn pre_adopt_partition_utf8_slabs(
     }
 }
 
+#[derive(Default)]
+pub(super) struct RadixFinalizeStats {
+    parts: AtomicU64,
+    rehashes: AtomicU64,
+    alloc_bytes: AtomicU64,
+}
+
+impl RadixFinalizeStats {
+    fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
+        self.parts.fetch_add(1, Ordering::Relaxed);
+        self.rehashes.fetch_add(rehashes, Ordering::Relaxed);
+        self.alloc_bytes
+            .fetch_add(alloc_bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn note(&self) -> Option<String> {
+        let parts = self.parts.load(Ordering::Relaxed);
+        if parts == 0 {
+            return None;
+        }
+        let rehashes = self.rehashes.load(Ordering::Relaxed);
+        let alloc_bytes = self.alloc_bytes.load(Ordering::Relaxed);
+        Some(format!(
+            "radix_finalize: parts={parts}, rehashes={rehashes}, alloc_bytes={alloc_bytes}"
+        ))
+    }
+}
+
 pub(super) struct RadixFinalizeParams<'a> {
     pub(super) pool: Option<&'a Arc<MemoryPool>>,
     pub(super) spill: Option<&'a super::spill::AggSpillCoordinator>,
     pub(super) sink: Option<super::FinalGroupSink<'a>>,
+    pub(super) stats: Option<&'a RadixFinalizeStats>,
     pub(super) key_types: &'a [DataType],
     pub(super) specs: &'a Arc<Vec<AggSpec>>,
     pub(super) radix_partitions: usize,
@@ -947,12 +978,12 @@ where
                 return Ok(Vec::new());
             }
         }
+        let rehashes_before = tbl.rehash_count;
         prepare_part(&mut tbl, &stages);
         let mut gids = Vec::new();
         let mut pieces = stages.into_iter();
         let entry_bytes = super::exec::est_agg_entry_bytes(params.key_types, params.specs);
-        let mut piece_idx = 0usize;
-        let mut consumed_rows = 0usize;
+        let mut first = true;
         loop {
             if params.pool.is_some() {
                 let mut slabs = SharedSlabs::default();
@@ -981,14 +1012,9 @@ where
             };
             let groups_before = tbl.num_groups;
             let n = piece.part.num_rows;
-            if piece_idx == 0 {
-                // Size upfront for piece 0 plus piece 1 (if present) so piece 1 can
-                // measure the cross-driver marginal rate without triggering a rehash.
-                let next_n = pieces.as_slice().first().map_or(0, |p| p.part.num_rows);
-                let init_rows = n.saturating_add(next_n);
-                let hint = ((init_rows as f64) * p1_unique_ratio * 1.1)
-                    .ceil()
-                    .min(init_rows as f64) as usize;
+            if first {
+                // Admit the piece before growing the hash slots, keys and accumulators.
+                let hint = ((n as f64) * p1_unique_ratio * 1.1).ceil().min(n as f64) as usize;
                 tbl.reserve_for_additional(hint);
             }
             let arg_utf8_bufs = Arc::clone(&piece.arg_utf8_bufs);
@@ -1000,15 +1026,12 @@ where
                 &arg_utf8_bufs,
                 final_stage,
             )?;
-            consumed_rows = consumed_rows.saturating_add(n);
-            if piece_idx == 1 {
-                // Estimate remaining growth from piece 1's cross-driver marginal rate
-                // so ordered/overlapping inputs avoid 4x+ over-reservation while true
-                // high-cardinality inputs reserve once without extra rehashes.
+            if first {
+                first = false;
                 let extra = super::adaptive::estimate_remaining_groups(
                     tbl.num_groups - groups_before,
                     n,
-                    total_staged.saturating_sub(consumed_rows),
+                    total_staged - n,
                 );
                 // This is only a speculative capacity hint. Budget pressure can skip
                 // the hint and admit real pieces one at a time.
@@ -1019,7 +1042,12 @@ where
                     tbl.reserve_for_additional(extra);
                 }
             }
-            piece_idx += 1;
+        }
+        if let Some(stats) = params.stats {
+            stats.record_partition(
+                tbl.rehash_count.saturating_sub(rehashes_before),
+                tbl.approx_memory_bytes(),
+            );
         }
         tbl.emit_final_batches(
             params.output_schema,

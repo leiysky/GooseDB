@@ -1336,6 +1336,9 @@ pub(super) fn execute_grouping_filtered<'plan>(
     if let Some(note) = unique_bypass_fallback {
         operator_label.push_str(&format!(" [{note}]"));
     }
+    if let Some(note) = agg_exec.radix_finalize_note() {
+        operator_label.push_str(&format!(" [{note}]"));
+    }
     let node_prof = ExecutionProfileNode {
         kind: agg_kind,
         rf_meta: Default::default(),

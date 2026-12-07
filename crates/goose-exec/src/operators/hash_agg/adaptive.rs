@@ -596,6 +596,7 @@ impl DriverAggState {
                 let params = shared::RadixFinalizeParams {
                     pool: None,
                     spill: None,
+                    stats: None,
                     key_types: &exec.key_types,
                     specs: &exec.agg_specs,
                     radix_partitions: stage.num_partitions(),

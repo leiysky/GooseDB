@@ -2074,9 +2074,9 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
         scalar_batch(schema.clone(), &[&k0, &k1, &k2])
     };
 
-    // 1) Medium-cardinality stream (~10K repeating groups): early 4K window looks ~100% unique, but
-    //    observation window waits until 16,384 rows where u = 10K / 16.384K = 0.610 < 0.75 and
-    //    locks the driver into Partitioned without staging raw rows.
+    // 1) Medium-cardinality stream (~10K repeating groups): early 4K window has ~85% uniqueness
+    //    (below the 95% fast-exit gate), so it enters Partitioned and waits until 16,384 rows where
+    //    u = 10K / 16.384K = 0.610 < 0.75 and locks into Partitioned without staging raw rows.
     let mut agg = HashAggExec::new(
         vec![col("k0"), col("k1"), col("k2")],
         &[count_star()],
@@ -2090,14 +2090,24 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
     agg.enable_shared_partitions(&schema, 8, None, false);
     let mut state = agg.new_driver_state();
     for b in 0..6 {
-        let keys: Vec<i32> = (0..4_096).map(|i| (b * 4_096 + i) % 10_000).collect();
+        // Introduce ~12% repeats in the first 4K batch (u ≈ 0.88 < 0.95) and cap at 10K groups.
+        let keys: Vec<i32> = (0..4_096)
+            .map(|i| {
+                let raw = b * 4_096 + i;
+                if raw % 8 == 0 {
+                    (raw / 8) % 500
+                } else {
+                    raw % 10_000
+                }
+            })
+            .collect();
         agg.ingest_batch(&mut state, &make_batch(&keys)).unwrap();
         assert!(
             !matches!(state, DriverAggState::Radix(_)),
             "medium-NDV stream should stay out of Radix at batch {b}"
         );
         if b == 1 {
-            // After 8,192 unique rows: promoted to Partitioned, decision still pending.
+            // After 8,192 rows: promoted to Partitioned, decision still pending.
             assert!(matches!(
                 state,
                 DriverAggState::Row(AdaptiveState::Partitioned {
@@ -2115,7 +2125,7 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
         })
     ));
     let out = agg.finalize_parallel(vec![state], 8, 1024).unwrap();
-    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 10_000);
+    assert!(agg.radix_finalize_note().is_none());
     let total_count: i64 = out
         .iter()
         .flat_map(|b| (0..b.num_rows).map(move |r| b.column(3).get_scalar(r)))
@@ -2126,31 +2136,64 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
         .sum();
     assert_eq!(total_count, 24_576);
 
-    // 2) High-cardinality stream: promotes Local -> Partitioned, then switches Partitioned -> Radix
-    //    at 16,384 rows while preserving every Partitioned group in SavedLocal.
+    // 2a) Near-unique high-cardinality stream (u = 1.0 >= 0.95): fast-exits straight into Radix
+    //     at >= 4,096 rows without building large Partitioned/SavedLocal tables.
+    let mut fast_states = Vec::new();
+    for d in 0..2 {
+        let mut st = agg.new_driver_state();
+        for b in 0..3 {
+            let base = d * 100_000 + b * 4_096;
+            let keys: Vec<i32> = (0..4_096).map(|i| base + i).collect();
+            agg.ingest_batch(&mut st, &make_batch(&keys)).unwrap();
+            if b >= 1 {
+                assert!(
+                    matches!(st, DriverAggState::Radix(_)),
+                    "100%-unique stream should fast-exit into Radix once past Local (batch {b})"
+                );
+            }
+        }
+        fast_states.push(st);
+    }
+    let out = agg.finalize_parallel(fast_states, 2, 1024).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 24_576);
+    assert!(agg
+        .radix_finalize_note()
+        .is_some_and(|n| n.contains("rehashes=") && n.contains("alloc_bytes=")));
+
+    // 2b) Moderately-high NDV stream (u ≈ 0.857: below 0.95 fast-exit, above 0.75 radix threshold):
+    //     promotes Local -> Partitioned, waits until 16,384 rows, then switches Partitioned ->
+    //     Radix while preserving every Partitioned group in SavedLocal.
     let mut states = Vec::new();
+    let mut expected_keys = std::collections::HashSet::new();
     for d in 0..2 {
         let mut st = agg.new_driver_state();
         for b in 0..6 {
             let base = d * 100_000 + b * 4_096;
-            let keys: Vec<i32> = (0..4_096).map(|i| base + i).collect();
+            // Every 7th row (coprime to duplicate_tail stride 16) repeats key 0 => u ≈ 6/7 = 0.857.
+            let keys: Vec<i32> = (0..4_096)
+                .map(|i| if i % 7 == 0 { d * 100_000 } else { base + i })
+                .collect();
+            expected_keys.extend(keys.iter().copied());
             agg.ingest_batch(&mut st, &make_batch(&keys)).unwrap();
             if b < 3 {
                 assert!(
                     !matches!(st, DriverAggState::Radix(_)),
-                    "should not enter Radix before 16,384 rows (batch {b})"
+                    "0.857-unique stream should stay in Partitioned before 16,384 rows (batch {b})"
                 );
             } else {
                 assert!(
                     matches!(st, DriverAggState::Radix(_)),
-                    "high-NDV stream should enter Radix at >= 16,384 rows (batch {b})"
+                    "0.857-unique stream should enter Radix at >= 16,384 rows (batch {b})"
                 );
             }
         }
         states.push(st);
     }
     let out = agg.finalize_parallel(states, 2, 1024).unwrap();
-    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 49_152);
+    assert_eq!(
+        out.iter().map(|b| b.num_rows).sum::<usize>(),
+        expected_keys.len()
+    );
 
     // 3) Sweep overrides via GlobalContext env vars: lower window (8,192 rows) and lower uniqueness
     //    threshold (0.50) switch a 73%-unique stream at 8,192 rows (which stays Partitioned under
@@ -2202,8 +2245,9 @@ fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_o
     ]));
 
     // Tight 8 MiB pool across 4 drivers => radix_probe_budget = 8 MiB / 32 = 256 KiB.
-    // Partitioned hits 256 KiB well before the 32,768-row window and switches cleanly
-    // into Radix without hitting OOM or triggering premature disk spill.
+    // Use u = 7/8 = 0.875 (below the 0.95 fast-exit gate, above the 0.75 radix threshold) so
+    // ONLY radix_probe_budget can trigger the early transition before 16,384 rows, without OOM
+    // or premature disk spill.
     let pool = MemoryPool::new(8 << 20);
     let mut agg = HashAggExec::new(
         vec![col("k0"), col("k1"), col("k2")],
@@ -2232,14 +2276,15 @@ fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_o
     let total_rows = 16_384i32;
     let batch_rows = 2_048i32;
     for start in (0..total_rows).step_by(batch_rows as usize) {
+        let key_at = |k: i32| if k % 8 == 0 { 0 } else { k };
         let k0: Vec<_> = (start..start + batch_rows)
-            .map(ScalarValue::Int32)
+            .map(|k| ScalarValue::Int32(key_at(k)))
             .collect();
         let k1: Vec<_> = (start..start + batch_rows)
-            .map(|k| ScalarValue::Int32(k * 5))
+            .map(|k| ScalarValue::Int32(key_at(k) * 5))
             .collect();
         let k2: Vec<_> = (start..start + batch_rows)
-            .map(|k| ScalarValue::Int32(k * 11))
+            .map(|k| ScalarValue::Int32(key_at(k) * 11))
             .collect();
         let vals: Vec<_> = (start..start + batch_rows)
             .map(|k| ScalarValue::Int64(i64::from(k)))
@@ -2258,7 +2303,7 @@ fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_o
     }
     assert!(
         transitioned_at_rows.is_some_and(|rows| rows < exec::DEFAULT_MIN_RADIX_DECISION_ROWS),
-        "expected early Radix transition before 32,768 rows under tight memory, got {transitioned_at_rows:?}"
+        "expected early Radix transition before 16,384 rows under tight memory, got {transitioned_at_rows:?}"
     );
     state.finish_ingest(&mut retained).unwrap();
     assert!(!spill.has_spilled(), "should not spill during observation");
@@ -2270,9 +2315,10 @@ fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_o
         !spill.has_spilled(),
         "should finalize cleanly without spill"
     );
+    let expected_groups = (total_rows as usize - total_rows as usize / 8) + 1;
     assert_eq!(
         out.iter().map(|b| b.num_rows).sum::<usize>(),
-        total_rows as usize
+        expected_groups
     );
     let sum_total: i64 = out
         .iter()
