@@ -311,6 +311,39 @@ pub fn cast_vector_with_active(
         (FlatVector::Float32 { values, nulls }, DataType::Float64) => {
             widen!(values, nulls, Float64, f64)
         }
+        (
+            FlatVector::Decimal128 {
+                values,
+                scale,
+                nulls,
+                ..
+            },
+            DataType::Float64,
+        ) => {
+            let slice = values.as_slice();
+            let decimal_divisor = 10f64.powi(i32::from(*scale));
+            let narrow = super::arith::decimal_magnitude_bound(slice) <= i64::MAX as u128;
+            let out = match (narrow, *scale == 0) {
+                (true, true) => {
+                    let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
+                    crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64)
+                }
+                (true, false) => {
+                    let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
+                    crate::AlignedBuffer::from_fn(len, |i| {
+                        (slice[i] as i64) as f64 / decimal_divisor
+                    })
+                }
+                (false, true) => crate::AlignedBuffer::from_fn(len, |i| slice[i] as f64),
+                (false, false) => {
+                    crate::AlignedBuffer::from_fn(len, |i| slice[i] as f64 / decimal_divisor)
+                }
+            };
+            return Ok(Vector::Flat(FlatVector::Float64 {
+                values: out,
+                nulls: nulls.clone(),
+            }));
+        }
         _ => {}
     }
 

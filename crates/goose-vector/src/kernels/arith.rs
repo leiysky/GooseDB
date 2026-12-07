@@ -294,13 +294,51 @@ fn unscaled_arithmetic(
     let (left, sx) = align(*left, scales.0);
     let (right, sy) = align(*right, scales.1);
     let limit = 10u128.pow(precision.into());
+    let fast_add_sub = |is_add: bool| -> Option<crate::AlignedBuffer<i128>> {
+        // `decimal_magnitude_bound(s)` satisfies `|s[i]| <= bound` (equality holds for negative
+        // values like `-(10^38 - 1)` whose complement + 1 equals `|x|`). Strict `< limit`
+        // guarantees `|a[i] ± b[i]| <= bound(a) + bound(b) < limit` on every lane.
+        let can_wrap = match (left, right) {
+            (Coefficients::Decimal(a), Coefficients::Decimal(b)) => {
+                decimal_magnitude_bound(a).saturating_add(decimal_magnitude_bound(b)) < limit
+            }
+            (Coefficients::Decimal(a), Coefficients::Constant(b))
+            | (Coefficients::Constant(b), Coefficients::Decimal(a)) => {
+                decimal_magnitude_bound(a).saturating_add(b.unsigned_abs()) < limit
+            }
+            _ => false,
+        };
+        if !can_wrap {
+            return None;
+        }
+        let _phase = goose_ir::timeline::phase("decimal fast add/sub");
+        Some(match (left, right, is_add) {
+            (Coefficients::Decimal(a), Coefficients::Decimal(b), true) => {
+                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b[i]))
+            }
+            (Coefficients::Decimal(a), Coefficients::Decimal(b), false) => {
+                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b[i]))
+            }
+            (Coefficients::Decimal(a), Coefficients::Constant(b), true) => {
+                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b))
+            }
+            (Coefficients::Decimal(a), Coefficients::Constant(b), false) => {
+                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b))
+            }
+            (Coefficients::Constant(a), Coefficients::Decimal(b), true) => {
+                crate::AlignedBuffer::from_fn(len, |i| a.wrapping_add(b[i]))
+            }
+            (Coefficients::Constant(a), Coefficients::Decimal(b), false) => {
+                crate::AlignedBuffer::from_fn(len, |i| a.wrapping_sub(b[i]))
+            }
+            _ => unreachable!(),
+        })
+    };
     let values = match op {
-        BinaryOp::Add if sx == scale && sy == scale => {
-            decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_add)
-        }
-        BinaryOp::Sub if sx == scale && sy == scale => {
-            decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_sub)
-        }
+        BinaryOp::Add if sx == scale && sy == scale => fast_add_sub(true)
+            .or_else(|| decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_add)),
+        BinaryOp::Sub if sx == scale && sy == scale => fast_add_sub(false)
+            .or_else(|| decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_sub)),
         BinaryOp::Mul if i16::from(sx) + i16::from(sy) == i16::from(scale) => {
             // Two signed machine words always have an exact i128 product. The
             // first pair selects a loop; every later pair still checks its width.
@@ -461,6 +499,65 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }
         let nulls = combine_nulls(lhs.null_bitmap().as_ref(), rhs.null_bitmap().as_ref());
         if dt == DataType::Float64 {
+            if let Vector::Constant(rhs_const) = rhs {
+                let ScalarValue::Float64(y) = rhs_const
+                    .value
+                    .cast_to(&DataType::Float64)
+                    .map_err(VectorError::from)?
+                else {
+                    return Ok(Vector::new_null(dt, len));
+                };
+                if op == BinaryOp::Div && !lt.is_float() && !rt.is_float() && y == 0.0 {
+                    if nulls.as_ref().is_none_or(Bitmap::any_set) {
+                        exn::bail!(VectorError::division_by_zero("Division by zero"));
+                    }
+                    return Ok(Vector::new_null(dt, len));
+                }
+                // Fused single-pass Decimal128 / constant -> Float64 (avoids intermediate
+                // Float64 cast buffer, Constant expansion, and software i128->f64).
+                if op == BinaryOp::Div {
+                    if let Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) = lhs {
+                        let slice = values.as_slice();
+                        if decimal_magnitude_bound(slice) <= i64::MAX as u128 {
+                            let _phase = goose_ir::timeline::phase("decimal fused div const");
+                            let d = 10f64.powi(i32::from(*scale));
+                            let exact_pow2 = y.is_finite()
+                                && y != 0.0
+                                && (y.to_bits() & ((1u64 << 52) - 1)) == 0
+                                && (-18..=18).contains(scale)
+                                && y.abs() >= f64::from_bits(0x39B0_0000_0000_0000) // 2^-100
+                                && y.abs() <= f64::from_bits(0x4630_0000_0000_0000); // 2^100
+                            let out = if exact_pow2 {
+                                let denom = d * y;
+                                crate::AlignedBuffer::from_fn(len, |i| {
+                                    (slice[i] as i64) as f64 / denom
+                                })
+                            } else if *scale == 0 {
+                                crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / y)
+                            } else {
+                                crate::AlignedBuffer::from_fn(len, |i| {
+                                    ((slice[i] as i64) as f64 / d) / y
+                                })
+                            };
+                            return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
+                        }
+                    }
+                }
+                let left = cast_vector(lhs, &dt)?.to_flat();
+                let FlatVector::Float64 { values: a, .. } = &left else {
+                    unreachable!()
+                };
+                let slice = a.as_slice();
+                let out = match op {
+                    BinaryOp::Add => crate::AlignedBuffer::from_fn(len, |i| slice[i] + y),
+                    BinaryOp::Sub => crate::AlignedBuffer::from_fn(len, |i| slice[i] - y),
+                    BinaryOp::Mul => crate::AlignedBuffer::from_fn(len, |i| slice[i] * y),
+                    BinaryOp::Div => crate::AlignedBuffer::from_fn(len, |i| slice[i] / y),
+                    BinaryOp::Mod => crate::AlignedBuffer::from_fn(len, |i| slice[i] % y),
+                    _ => unreachable!(),
+                };
+                return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
+            }
             let left = cast_vector(lhs, &dt)?.to_flat();
             let right = cast_vector(rhs, &dt)?.to_flat();
             let (FlatVector::Float64 { values: a, .. }, FlatVector::Float64 { values: b, .. }) =
@@ -1098,6 +1195,342 @@ mod overflow_tests {
             assert_eq!(computed.get_scalar(1), ScalarValue::Int64(3));
             let err = eval_binary(&left(None), BinaryOp::Add, right).unwrap_err();
             assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+        }
+    }
+
+    #[test]
+    fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
+        let raw_a = vec![0i128, 12345, -987654, 9_999_999, -9_999_999, 777];
+        let raw_b = vec![500i128, -45, 987654, 1_234_567, -1_234_567, 1];
+        let nulls = Some(Bitmap::from_bools(&[true, true, true, true, true, false]));
+        let lhs = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&raw_a),
+            precision: 7,
+            scale: 2,
+            nulls: nulls.clone(),
+        });
+        let rhs = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&raw_b),
+            precision: 7,
+            scale: 2,
+            nulls: None,
+        });
+
+        // 1. Fast branchless Decimal128 Add / Sub (precision 7 + 7 -> 8, cannot overflow).
+        for op in [BinaryOp::Add, BinaryOp::Sub] {
+            let out = eval_binary(&lhs, op, &rhs).unwrap();
+            assert!(out.is_null(5));
+            for i in 0..5 {
+                let expected = if op == BinaryOp::Add {
+                    raw_a[i] + raw_b[i]
+                } else {
+                    raw_a[i] - raw_b[i]
+                };
+                assert_eq!(out.get_scalar(i), ScalarValue::Decimal128(expected, 8, 2));
+            }
+        }
+
+        // 2. NULL lane holding huge i128::MAX falls back to checked path without false overflow.
+        let huge_masked = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[i128::MAX, 100]),
+            precision: 38,
+            scale: 2,
+            nulls: Some(Bitmap::from_bools(&[false, true])),
+        });
+        let one = Vector::new_constant(ScalarValue::Decimal128(1, 38, 2), 2);
+        let added = eval_binary(&huge_masked, BinaryOp::Add, &one).unwrap();
+        assert!(added.is_null(0));
+        assert_eq!(added.get_scalar(1), ScalarValue::Decimal128(101, 38, 2));
+
+        // 3. Fused Decimal128 / constant -> Float64 (power-of-2 and non-power-of-2) bit-identical
+        //    to scalar ((v as f64) / 10^scale) / y, plus wide (> i64::MAX) fallback and
+        //    div-by-zero.
+        for divisor in [2i32, -4, 3, 100] {
+            let c = Vector::new_constant(ScalarValue::Int32(divisor), raw_a.len());
+            let out = eval_binary(&lhs, BinaryOp::Div, &c).unwrap();
+            assert!(out.is_null(5));
+            for (i, &v) in raw_a.iter().enumerate().take(5) {
+                let expected = ((v as f64) / 100.0) / f64::from(divisor);
+                let ScalarValue::Float64(actual) = out.get_scalar(i) else {
+                    panic!("expected Float64");
+                };
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "bit mismatch for v={v} / {divisor}"
+                );
+            }
+        }
+
+        // Wide Decimal128 (> i64::MAX) falls back cleanly.
+        let wide_val: i128 = 10i128.pow(25) + 12345;
+        let wide = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[wide_val, -wide_val]),
+            precision: 30,
+            scale: 2,
+            nulls: None,
+        });
+        let two = Vector::new_constant(ScalarValue::Int32(2), 2);
+        let out = eval_binary(&wide, BinaryOp::Div, &two).unwrap();
+        assert_eq!(
+            out.get_scalar(0),
+            ScalarValue::Float64((wide_val as f64 / 100.0) / 2.0)
+        );
+        assert_eq!(
+            out.get_scalar(1),
+            ScalarValue::Float64((-wide_val as f64 / 100.0) / 2.0)
+        );
+
+        // Division by zero on active rows errors; all-NULL input stays NULL.
+        let zero = Vector::new_constant(ScalarValue::Int32(0), raw_a.len());
+        let err = eval_binary(&lhs, BinaryOp::Div, &zero).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        let all_null = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[100, 200]),
+            precision: 7,
+            scale: 2,
+            nulls: Some(Bitmap::from_bools(&[false, false])),
+        });
+        let zero2 = Vector::new_constant(ScalarValue::Int32(0), 2);
+        let null_out = eval_binary(&all_null, BinaryOp::Div, &zero2).unwrap();
+        assert!(null_out.is_null(0) && null_out.is_null(1));
+
+        // Near-subnormal and out-of-range power-of-2 boundary cases must fall back from `d * y`
+        // fusion and stay bit-identical to `((v as f64) / 10^scale) / y`.
+        let tiny_dec = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[1, -7, 123_456_789]),
+            precision: 20,
+            scale: 18,
+            nulls: None,
+        });
+        for y in [
+            f64::from_bits(0x4640_0000_0000_0000), // 2^101 (just outside 2^100 guard)
+            f64::from_bits(0x39A0_0000_0000_0000), // 2^-101 (just outside 2^-100 guard)
+            2f64.powi(970),                        // produces subnormal result for 1e-18 / 2^970
+        ] {
+            let rhs_c = Vector::new_constant(ScalarValue::Float64(y), 3);
+            let out = eval_binary(&tiny_dec, BinaryOp::Div, &rhs_c).unwrap();
+            let d = 10f64.powi(18);
+            for (i, &v) in [1i128, -7, 123_456_789].iter().enumerate() {
+                let expected = ((v as f64) / d) / y;
+                let ScalarValue::Float64(actual) = out.get_scalar(i) else {
+                    panic!("expected Float64");
+                };
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "near-subnormal bit mismatch for v={v} / {y:e}"
+                );
+            }
+        }
+        // Scale > 18 also falls back from `d * y` fusion and stays bit-identical.
+        let high_scale = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[1, -5]),
+            precision: 22,
+            scale: 20,
+            nulls: None,
+        });
+        let two_hs = Vector::new_constant(ScalarValue::Int32(2), 2);
+        let out_hs = eval_binary(&high_scale, BinaryOp::Div, &two_hs).unwrap();
+        for (i, &v) in [1i128, -5].iter().enumerate() {
+            let expected = ((v as f64) / 10f64.powi(20)) / 2.0;
+            let ScalarValue::Float64(actual) = out_hs.get_scalar(i) else {
+                panic!("expected Float64");
+            };
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+
+        // 4. Cast Decimal128 -> Float64 fast path matches scalar across narrow, wide, and scale=0.
+        let cast_narrow = super::cast_vector(&lhs, &DataType::Float64).unwrap();
+        assert!(cast_narrow.is_null(5));
+        for (i, &v) in raw_a.iter().enumerate().take(5) {
+            let ScalarValue::Float64(actual) = cast_narrow.get_scalar(i) else {
+                panic!("expected Float64");
+            };
+            assert_eq!(actual.to_bits(), ((v as f64) / 100.0).to_bits());
+        }
+        let cast_wide = super::cast_vector(&wide, &DataType::Float64).unwrap();
+        assert_eq!(
+            cast_wide.get_scalar(0),
+            ScalarValue::Float64(wide_val as f64 / 100.0)
+        );
+    }
+
+    #[test]
+    fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_zero() {
+        // 1. Add/Sub overflow & boundary agreement with `fixed_arithmetic` slow path. Precision 38
+        //    (limit 10^38) keeps output precision=38 so addition/subtraction can genuinely overflow
+        //    or land at exact 10^38 - 1.
+        let max_p38 = 10i128.pow(38) - 1;
+        let boundary_cases = [
+            (max_p38, 0i128, BinaryOp::Add, Ok(max_p38)),
+            (
+                max_p38,
+                1i128,
+                BinaryOp::Add,
+                Err(goose_ir::ErrorCode::Overflow),
+            ),
+            (
+                -max_p38,
+                -1i128,
+                BinaryOp::Add,
+                Err(goose_ir::ErrorCode::Overflow),
+            ),
+            (
+                -max_p38,
+                1i128,
+                BinaryOp::Sub,
+                Err(goose_ir::ErrorCode::Overflow),
+            ),
+            (
+                max_p38,
+                -1i128,
+                BinaryOp::Sub,
+                Err(goose_ir::ErrorCode::Overflow),
+            ),
+            (max_p38 - 5, 5i128, BinaryOp::Add, Ok(max_p38)),
+        ];
+        for (a, b, op, expected) in boundary_cases {
+            let lhs = Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&[a]),
+                precision: 38,
+                scale: 2,
+                nulls: None,
+            });
+            let rhs_col = Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&[b]),
+                precision: 38,
+                scale: 2,
+                nulls: None,
+            });
+            let rhs_const = Vector::new_constant(ScalarValue::Decimal128(b, 38, 2), 1);
+            let slow = goose_ir::decimal::fixed_arithmetic((a, 2), op, (b, 2), 38, 2);
+            for rhs in [&rhs_col, &rhs_const] {
+                let fast = eval_binary(&lhs, op, rhs);
+                match (expected, &slow, &fast) {
+                    (Ok(exp), Ok(sv), Ok(fv)) => {
+                        assert_eq!(*sv, exp);
+                        assert_eq!(fv.get_scalar(0), ScalarValue::Decimal128(exp, 38, 2));
+                    }
+                    (Err(code), Err(se), Err(fe)) => {
+                        assert_eq!(se.code(), code);
+                        assert_eq!(fe.code, code);
+                    }
+                    other => panic!("mismatch for ({a}, {b}, {op:?}): {other:?}"),
+                }
+            }
+        }
+
+        // 2. Divide by constant vs flat-RHS slow path on negative values, exact .5 midpoints, and
+        //    values with |v| > 2^53 (ties-to-even IEEE-754 rounding boundary).
+        let p53 = 1i128 << 53;
+        let test_vals: Vec<i128> = vec![
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            3,
+            -3,
+            5,
+            -5,
+            7,
+            -7,
+            15,
+            -15,
+            25,
+            -25,
+            50,
+            -50,
+            100,
+            -100,
+            105,
+            -105,
+            p53 - 1,
+            p53,
+            p53 + 1,
+            p53 + 2,
+            p53 + 3,
+            -(p53 - 1),
+            -p53,
+            -(p53 + 1),
+            -(p53 + 2),
+            -(p53 + 3),
+            i128::from(i64::MAX - 1),
+            -i128::from(i64::MAX - 1),
+            12345, // masked NULL slot
+        ];
+        let mut valid = vec![true; test_vals.len()];
+        *valid.last_mut().unwrap() = false;
+        let nulls = Some(Bitmap::from_bools(&valid));
+        for scale in [0i8, 2, 6] {
+            let lhs = Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&test_vals),
+                precision: 19,
+                scale,
+                nulls: nulls.clone(),
+            });
+            // 3. Cast Decimal128 -> Float64 (including |v| > 2^53) vs i128->f64 reference.
+            let cast_out = super::cast_vector(&lhs, &DataType::Float64).unwrap();
+            assert!(cast_out.is_null(test_vals.len() - 1));
+            let d = 10f64.powi(i32::from(scale));
+            for (i, &v) in test_vals.iter().enumerate().take(test_vals.len() - 1) {
+                let slow_f = (v as f64) / d;
+                let ScalarValue::Float64(fast_f) = cast_out.get_scalar(i) else {
+                    panic!("expected Float64");
+                };
+                assert_eq!(
+                    fast_f.to_bits(),
+                    slow_f.to_bits(),
+                    "cast mismatch for v={v} scale={scale}"
+                );
+            }
+            // Fused Decimal128 / Constant vs flat-RHS slow path (all divisors: pow2, neg, odd).
+            for divisor in [2i32, -2, 4, -4, 3, -3, 5, -5] {
+                let rhs_const = Vector::new_constant(ScalarValue::Int32(divisor), test_vals.len());
+                let rhs_flat = Vector::Flat(rhs_const.to_flat());
+                let fast = eval_binary(&lhs, BinaryOp::Div, &rhs_const).unwrap();
+                let slow = eval_binary(&lhs, BinaryOp::Div, &rhs_flat).unwrap();
+                assert!(fast.is_null(test_vals.len() - 1) && slow.is_null(test_vals.len() - 1));
+                for (i, &v) in test_vals.iter().enumerate().take(test_vals.len() - 1) {
+                    let (ScalarValue::Float64(f), ScalarValue::Float64(s)) =
+                        (fast.get_scalar(i), slow.get_scalar(i))
+                    else {
+                        panic!("expected Float64");
+                    };
+                    assert_eq!(
+                        f.to_bits(),
+                        s.to_bits(),
+                        "div mismatch for v={v} scale={scale} / {divisor}",
+                    );
+                }
+            }
+            // 4. NULL divisor and Float64 0.0 divisor match slow path bit-for-bit.
+            let rhs_null =
+                Vector::new_constant(ScalarValue::Null(DataType::Int32), test_vals.len());
+            let fast_null = eval_binary(&lhs, BinaryOp::Div, &rhs_null).unwrap();
+            let slow_null =
+                eval_binary(&lhs, BinaryOp::Div, &Vector::Flat(rhs_null.to_flat())).unwrap();
+            for i in 0..test_vals.len() {
+                assert!(fast_null.is_null(i) && slow_null.is_null(i));
+            }
+            let rhs_fzero = Vector::new_constant(ScalarValue::Float64(0.0), test_vals.len());
+            let fast_fz = eval_binary(&lhs, BinaryOp::Div, &rhs_fzero).unwrap();
+            let slow_fz =
+                eval_binary(&lhs, BinaryOp::Div, &Vector::Flat(rhs_fzero.to_flat())).unwrap();
+            assert!(fast_fz.is_null(test_vals.len() - 1) && slow_fz.is_null(test_vals.len() - 1));
+            for (i, &v) in test_vals.iter().enumerate().take(test_vals.len() - 1) {
+                let (ScalarValue::Float64(f), ScalarValue::Float64(s)) =
+                    (fast_fz.get_scalar(i), slow_fz.get_scalar(i))
+                else {
+                    panic!("expected Float64");
+                };
+                if s.is_nan() {
+                    assert!(f.is_nan(), "expected NaN for v={v}");
+                } else {
+                    assert_eq!(f.to_bits(), s.to_bits());
+                }
+            }
         }
     }
 }
