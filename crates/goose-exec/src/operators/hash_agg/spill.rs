@@ -266,6 +266,7 @@ impl AggSpillCoordinator {
                         pool.clone(),
                         "HashAggOutput",
                         true,
+                        None,
                     )?
                 } else {
                     None

@@ -377,13 +377,19 @@ pub(crate) fn execute(
         let out_pool = output.pool();
         let out_label = output.label();
         let out_allow_spill = output.has_spill_runtime();
-        let emit_window = if !output.is_spilling() && count > 1 {
-            count.saturating_mul(16).max(64)
-        } else {
-            count
-        };
-        for window in batches.chunks(emit_window) {
+        let mut offset = 0usize;
+        while offset < batches.len() {
             let precharge = !output.is_spilling();
+            let emit_window = if precharge && count > 1 {
+                count.saturating_mul(16).max(64)
+            } else {
+                count
+            };
+            let end = (offset + emit_window).min(batches.len());
+            let window = &batches[offset..end];
+            let headroom = output.soft_limit_headroom();
+            let wave_budget = (precharge && headroom < usize::MAX)
+                .then(|| std::sync::atomic::AtomicUsize::new(headroom));
             let emitted =
                 run_partition_merge_tasks(window.iter().collect(), count, |(batch, _)| {
                     let row_batch = emit(batch)?;
@@ -393,6 +399,7 @@ pub(crate) fn execute(
                             out_pool.clone(),
                             out_label,
                             out_allow_spill,
+                            wave_budget.as_ref(),
                         )?
                     } else {
                         None
@@ -402,6 +409,7 @@ pub(crate) fn execute(
             for (row_batch, precharged) in emitted {
                 output.push_precharged(row_batch, precharged)?;
             }
+            offset = end;
         }
         input = (*partial_schema).clone();
     }

@@ -858,22 +858,38 @@ fn execute_standard_grouping(
             let out_pool = buffer.pool();
             let out_label = buffer.label();
             let allow_spill = buffer.has_spill_runtime();
-            let charged =
-                crate::operators::hash_agg::run_partition_merge_tasks(out, num_drivers, |batch| {
-                    let precharged = if batch.active_rows() > 0 {
-                        crate::spill_buffer::try_precharge_batch(
-                            &batch,
-                            out_pool.clone(),
-                            out_label,
-                            allow_spill,
-                        )?
-                    } else {
-                        None
-                    };
-                    Ok(vec![(batch, precharged)])
-                })?;
-            for (batch, precharged) in charged {
-                buffer.push_precharged(batch, precharged)?;
+            let mut remaining = out.into_iter();
+            while remaining.len() > 0 {
+                if buffer.is_spilling() {
+                    buffer.extend(remaining)?;
+                    break;
+                }
+                let wave_size = num_drivers.saturating_mul(16).max(64);
+                let chunk: Vec<RowVector> = remaining.by_ref().take(wave_size).collect();
+                let headroom = buffer.soft_limit_headroom();
+                let wave_budget =
+                    (headroom < usize::MAX).then(|| std::sync::atomic::AtomicUsize::new(headroom));
+                let charged = crate::operators::hash_agg::run_partition_merge_tasks(
+                    chunk,
+                    num_drivers,
+                    |batch| {
+                        let precharged = if batch.active_rows() > 0 {
+                            crate::spill_buffer::try_precharge_batch(
+                                &batch,
+                                out_pool.clone(),
+                                out_label,
+                                allow_spill,
+                                wave_budget.as_ref(),
+                            )?
+                        } else {
+                            None
+                        };
+                        Ok(vec![(batch, precharged)])
+                    },
+                )?;
+                for (batch, precharged) in charged {
+                    buffer.push_precharged(batch, precharged)?;
+                }
             }
         } else {
             buffer.extend(out)?;
