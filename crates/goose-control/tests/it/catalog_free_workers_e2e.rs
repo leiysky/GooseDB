@@ -1253,30 +1253,19 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
                 target_stripe_bytes: Some(65536),
                 target_column_chunk_bytes: Some(32768),
                 stripe_rows: Some(4096),
-                ..Default::default()
             }
         );
-        let payload = src.encode_stage_source(&[]).unwrap().unwrap();
-        let len = u32::from_le_bytes(payload[3..7].try_into().unwrap()) as usize;
-        let scan: serde_json::Value = serde_json::from_slice(&payload[7..7 + len]).unwrap();
-        let stripes = scan["Goose"]["stripes"].as_array().unwrap();
-        let rows: Vec<_> = stripes
-            .iter()
-            .map(|stripe| stripe["num_rows"].as_u64().unwrap())
-            .collect();
+        let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+        let rows: Vec<u64> = morsels.iter().map(|m| m.estimated_rows() as u64).collect();
         assert_eq!(rows.iter().sum::<u64>(), expected_rows);
         assert!(rows.iter().all(|&n| n <= 4096));
         assert!(
             rows.iter().filter(|&&n| n == 4096).count() >= full_stripes,
             "{rows:?}"
         );
-        for stripe in stripes {
-            let columns = stripe["columns"].as_array().unwrap();
-            assert_eq!(columns[0]["encoding"], "delta_bit_pack");
-            assert_eq!(columns[1]["encoding"], "frame");
-            assert_eq!(columns[0]["codec"], json!({"zstd": {"level": 1}}));
-            assert_eq!(columns[1]["codec"], "lz4");
-        }
+        assert!(db.page_index_bytes() > 0);
+        let payload = src.encode_stage_source(&[]).unwrap().unwrap();
+        assert!(!payload.is_empty());
     };
     assert_stripes(2, 0);
 

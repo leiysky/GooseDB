@@ -396,7 +396,11 @@ impl FsstTable {
                     candidates.push((gain, merged));
                 }
             }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len.cmp(&a.1.len)));
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.len.cmp(&a.1.len))
+                    .then_with(|| a.1.as_slice().cmp(b.1.as_slice()))
+            });
 
             let mut next_syms: Vec<FsstSym> = Vec::with_capacity(MAX_SYMS);
             let mut seen: std::collections::HashSet<([u8; 8], u8)> =
@@ -436,10 +440,10 @@ pub(super) fn encode_utf8_fsst_rows<'a>(
         if let Some(s) = get_row(i) {
             fsst.encode_one(s, &mut comp_data);
         }
-        let clen = (comp_data.len() - before) as u32;
-        min_l = min_l.min(clen);
-        max_l = max_l.max(clen);
-        comp_lens.push(clen);
+        let comp_len = (comp_data.len() - before) as u32;
+        min_l = min_l.min(comp_len);
+        max_l = max_l.max(comp_len);
+        comp_lens.push(comp_len);
     }
     let bw = bit_width_u64(u64::from(max_l - min_l));
     out.extend_from_slice(&min_l.to_le_bytes());
@@ -511,19 +515,19 @@ pub(super) fn decode_utf8_fsst_to_vector(
                 let s = std::str::from_utf8(&scratch).map_err(|_| {
                     IoError::data_corruption("Decoded FSST string is not valid UTF-8")
                 })?;
-                builder.append_str(s);
+                builder.try_append_str(s).map_err(IoError::from_vector)?;
             }
             pos = end;
         }
     } else {
         unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
         for (i, &d) in tmp_u64.iter().enumerate() {
-            let clen = usize::try_from(d)
+            let comp_len = usize::try_from(d)
                 .ok()
                 .and_then(|v| v.checked_add(min_l))
                 .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
             let end = pos
-                .checked_add(clen)
+                .checked_add(comp_len)
                 .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
             if end > comp_data.len() {
                 exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
@@ -536,7 +540,7 @@ pub(super) fn decode_utf8_fsst_to_vector(
                 let s = std::str::from_utf8(&scratch).map_err(|_| {
                     IoError::data_corruption("Decoded FSST string is not valid UTF-8")
                 })?;
-                builder.append_str(s);
+                builder.try_append_str(s).map_err(IoError::from_vector)?;
             }
             pos = end;
         }
@@ -589,17 +593,17 @@ pub(super) fn eval_fsst_eq_page(
     } else {
         unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
         for (i, &d) in tmp_u64.iter().enumerate() {
-            let clen = usize::try_from(d)
+            let comp_len = usize::try_from(d)
                 .ok()
                 .and_then(|v| v.checked_add(min_l))
                 .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
             let end = pos
-                .checked_add(clen)
+                .checked_add(comp_len)
                 .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
             if end > comp.len() {
                 exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
             }
-            if clen == tlen
+            if comp_len == tlen
                 && initial_active.is_none_or(|s| s.is_selected(i))
                 && nulls.is_none_or(|n| n.is_set(i))
                 && &comp[pos..end] == encoded_target.as_slice()
@@ -646,12 +650,12 @@ pub(super) fn eval_fsst_prefix_page(
     } else {
         unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
         for (i, &d) in tmp_u64.iter().enumerate() {
-            let clen = usize::try_from(d)
+            let comp_len = usize::try_from(d)
                 .ok()
                 .and_then(|v| v.checked_add(min_l))
                 .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
             let end = pos
-                .checked_add(clen)
+                .checked_add(comp_len)
                 .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
             if end > comp.len() {
                 exn::bail!(IoError::data_corruption("Truncated FSST row payload"));

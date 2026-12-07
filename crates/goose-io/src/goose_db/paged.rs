@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Version-2 paged column layout for `.goose` files: 4,096-row pages, compact binary per-page
+//! Paged column layout for `.goose` v1 files: 4,096-row pages, extensible `PGI1` binary per-page
 //! zone-map directory, adaptive Pareto-3page encoding selection, pure-Rust FSST string pushdown,
 //! dictionary-level predicate pruning, and direct vectorized decode into `goose_vector::Vector`.
 
@@ -43,9 +43,8 @@ use goose_vector::RuntimeFilterKind;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
-use serde::Deserialize;
-use serde::Serialize;
 
+use super::catalog_generated::goose::format as fb;
 use super::codec::CodecChoice;
 use super::codec::ColumnCodec;
 use super::encoding::fixed_bytes;
@@ -59,7 +58,12 @@ use super::fsst::eval_fsst_prefix_page;
 use super::fsst::literal_like_prefix;
 use super::fsst::FsstTable;
 use super::io_error;
+use super::schema::micros_to_nanos;
+use super::schema::nanos_to_micros;
+use super::schema::physical_type_for_ir;
+use super::schema::TableHll;
 use super::stripe::BlockSpan;
+use super::stripe::DistinctCount;
 use super::DATA_START;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::parquet_decoder::eval_early_predicates;
@@ -68,28 +72,37 @@ use crate::IoError;
 
 pub(super) const V2_PAGE_ROWS: usize = 4_096;
 const MAX_DICT_CARD: usize = 4_096;
-const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI2";
+pub(super) const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
+pub(super) const PAGE_INDEX_VERSION: u16 = 1;
+const PAGE_INDEX_HEADER_BYTES: usize = 16;
+const PAGE_INDEX_FIXED_ENTRY_BYTES: u16 = 26;
+const STAT_KIND_MINMAX: u8 = 1;
+/// Byte-string min/max bounds longer than `MAX_MINMAX_BYTES` are truncated to a 64-byte prefix
+/// and marked with `MINMAX_BYTES_TRUNC_LO` / `MINMAX_BYTES_TRUNC_HI` in the page index.
+/// Readers must decline exact/upper-bound pruning whenever truncation bits are set.
 const MAX_MINMAX_BYTES: usize = 64;
+const MINMAX_BYTES_TRUNC_LO: u8 = 1 << 0;
+const MINMAX_BYTES_TRUNC_HI: u8 = 1 << 1;
 const ZSTD_LEVEL: i32 = 3;
 const MAX_ZSTD_WINDOW_LOG: u32 = 22;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub(super) struct PagedColumnMeta {
     pub(super) data_offset: u64,
     pub(super) data_len: u64,
     pub(super) page_index: BlockSpan,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) dict: Option<BlockSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) fsst: Option<BlockSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) zstd_dict: Option<BlockSpan>,
     pub(super) page_count: u32,
-    #[serde(default)]
-    pub(super) narrow_decimal_i64: bool,
+    pub(super) physical_type: fb::PhysicalType,
 }
 
 impl PagedColumnMeta {
+    #[inline]
+    pub(super) fn is_narrow_decimal(&self, dt: &DataType) -> bool {
+        matches!(dt, DataType::Decimal(..)) && self.physical_type == fb::PhysicalType::Int64
+    }
     pub(super) fn validate(&self, end: u64) -> Result<(), IoError> {
         if self.page_count == 0
             || self.data_offset < DATA_START
@@ -201,6 +214,14 @@ impl PageCodec {
     }
 }
 
+/// Per-page min/max zone-map statistics stored inside `PGI1` TLV stats blocks.
+///
+/// Byte-string truncation rule for [`PageMinMax::Bytes`]:
+/// - Values `<= MAX_MINMAX_BYTES` (64 bytes) are stored verbatim with `truncated_flags = 0`.
+/// - Values `> MAX_MINMAX_BYTES` are truncated to a 64-byte prefix and set `MINMAX_BYTES_TRUNC_LO`
+///   (bit 0) and/or `MINMAX_BYTES_TRUNC_HI` (bit 1).
+/// - Readers only prune with `Bytes` when `truncated_flags == 0`, so future writers may adjust
+///   truncation limits without breaking older readers.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PageMinMax {
     None,
@@ -209,7 +230,11 @@ pub(super) enum PageMinMax {
     I128(i128, i128),
     F64(f64, f64),
     Bool(bool, bool),
-    Bytes(Vec<u8>, Vec<u8>),
+    Bytes {
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+        truncated_flags: u8,
+    },
 }
 
 impl PageMinMax {
@@ -221,11 +246,11 @@ impl PageMinMax {
             Self::I128(..) => 3,
             Self::F64(..) => 4,
             Self::Bool(..) => 5,
-            Self::Bytes(..) => 6,
+            Self::Bytes { .. } => 6,
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    fn encode_payload(&self, out: &mut Vec<u8>) {
         out.push(self.kind_tag());
         match self {
             Self::None => {}
@@ -249,7 +274,12 @@ impl PageMinMax {
                 out.push(u8::from(*lo));
                 out.push(u8::from(*hi));
             }
-            Self::Bytes(lo, hi) => {
+            Self::Bytes {
+                lo,
+                hi,
+                truncated_flags,
+            } => {
+                out.push(*truncated_flags);
                 out.extend_from_slice(&(lo.len() as u16).to_le_bytes());
                 out.extend_from_slice(lo);
                 out.extend_from_slice(&(hi.len() as u16).to_le_bytes());
@@ -258,63 +288,79 @@ impl PageMinMax {
         }
     }
 
-    fn decode(src: &[u8], pos: &mut usize) -> Result<Self, IoError> {
-        if *pos >= src.len() {
+    /// Decode a min/max TLV payload slice. Unknown future tags return `PageMinMax::None`
+    /// so older readers skip unrecognized bound encodings conservatively without failing.
+    fn decode_payload(src: &[u8]) -> Result<Self, IoError> {
+        let Some((&tag, rest)) = src.split_first() else {
             exn::bail!(IoError::data_corruption("Truncated page min/max tag"));
-        }
-        let tag = src[*pos];
-        *pos += 1;
+        };
+        let mut pos = 0usize;
         let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], IoError> {
             let end = pos
                 .checked_add(n)
-                .filter(|&e| e <= src.len())
+                .filter(|&e| e <= rest.len())
                 .ok_or_else(|| IoError::data_corruption("Truncated page min/max payload"))?;
-            let slice = &src[*pos..end];
+            let slice = &rest[*pos..end];
             *pos = end;
             Ok(slice)
         };
-        Ok(match tag {
+        let parsed = match tag {
             0 => Self::None,
             1 => {
-                let lo = i64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap());
-                let hi = i64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap());
+                let lo = i64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
+                let hi = i64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
                 Self::I64(lo, hi)
             }
             2 => {
-                let lo = u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap());
-                let hi = u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap());
+                let lo = u64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
+                let hi = u64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
                 Self::U64(lo, hi)
             }
             3 => {
-                let lo = i128::from_le_bytes(read_exact(pos, 16)?.try_into().unwrap());
-                let hi = i128::from_le_bytes(read_exact(pos, 16)?.try_into().unwrap());
+                let lo = i128::from_le_bytes(read_exact(&mut pos, 16)?.try_into().unwrap());
+                let hi = i128::from_le_bytes(read_exact(&mut pos, 16)?.try_into().unwrap());
                 Self::I128(lo, hi)
             }
             4 => {
-                let lo =
-                    f64::from_bits(u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()));
-                let hi =
-                    f64::from_bits(u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()));
+                let lo = f64::from_bits(u64::from_le_bytes(
+                    read_exact(&mut pos, 8)?.try_into().unwrap(),
+                ));
+                let hi = f64::from_bits(u64::from_le_bytes(
+                    read_exact(&mut pos, 8)?.try_into().unwrap(),
+                ));
                 if lo.is_nan() || hi.is_nan() {
                     exn::bail!(IoError::data_corruption("NaN in page min/max bounds"));
                 }
                 Self::F64(lo, hi)
             }
             5 => {
-                let b = read_exact(pos, 2)?;
+                let b = read_exact(&mut pos, 2)?;
                 Self::Bool(b[0] != 0, b[1] != 0)
             }
             6 => {
-                let lo_len =
-                    usize::from(u16::from_le_bytes(read_exact(pos, 2)?.try_into().unwrap()));
-                let lo = read_exact(pos, lo_len)?.to_vec();
-                let hi_len =
-                    usize::from(u16::from_le_bytes(read_exact(pos, 2)?.try_into().unwrap()));
-                let hi = read_exact(pos, hi_len)?.to_vec();
-                Self::Bytes(lo, hi)
+                let truncated_flags = read_exact(&mut pos, 1)?[0];
+                let lo_len = usize::from(u16::from_le_bytes(
+                    read_exact(&mut pos, 2)?.try_into().unwrap(),
+                ));
+                let lo = read_exact(&mut pos, lo_len)?.to_vec();
+                let hi_len = usize::from(u16::from_le_bytes(
+                    read_exact(&mut pos, 2)?.try_into().unwrap(),
+                ));
+                let hi = read_exact(&mut pos, hi_len)?.to_vec();
+                Self::Bytes {
+                    lo,
+                    hi,
+                    truncated_flags,
+                }
             }
-            _ => exn::bail!(IoError::data_corruption("Unknown page min/max tag")),
-        })
+            _ => return Ok(Self::None),
+        };
+        if pos != rest.len() {
+            exn::bail!(IoError::data_corruption(
+                "Trailing bytes in page min/max TLV payload"
+            ));
+        }
+        Ok(parsed)
     }
 }
 
@@ -338,9 +384,14 @@ pub(super) struct PageIndex {
 
 impl PageIndex {
     pub(super) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.pages.len() * 44);
+        let mut out = Vec::with_capacity(PAGE_INDEX_HEADER_BYTES + self.pages.len() * 48);
         out.extend_from_slice(PAGE_INDEX_MAGIC);
+        out.extend_from_slice(&PAGE_INDEX_VERSION.to_le_bytes());
+        out.extend_from_slice(&PAGE_INDEX_FIXED_ENTRY_BYTES.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // incompat_flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compat_flags
         out.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
+        let mut tlv_buf = Vec::with_capacity(140);
         for p in &self.pages {
             out.extend_from_slice(&p.rel_offset.to_le_bytes());
             out.extend_from_slice(&p.compressed_len.to_le_bytes());
@@ -350,30 +401,67 @@ impl PageIndex {
             out.extend_from_slice(&p.null_count.to_le_bytes());
             out.push(p.encoding as u8);
             out.push(p.codec as u8);
-            p.min_max.encode(&mut out);
+            if matches!(p.min_max, PageMinMax::None) {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                tlv_buf.clear();
+                p.min_max.encode_payload(&mut tlv_buf);
+                let stat_len = u16::try_from(tlv_buf.len()).unwrap_or(0);
+                if stat_len == 0 {
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                } else {
+                    let stats_block_len = 3u16 + stat_len;
+                    out.extend_from_slice(&stats_block_len.to_le_bytes());
+                    out.push(STAT_KIND_MINMAX);
+                    out.extend_from_slice(&stat_len.to_le_bytes());
+                    out.extend_from_slice(&tlv_buf);
+                }
+            }
         }
         out
     }
 
     pub(super) fn decode(src: &[u8], expected_pages: u32, data_len: u64) -> Result<Self, IoError> {
-        if src.len() < 8 || &src[0..4] != PAGE_INDEX_MAGIC {
+        const MAX_PAGE_UNCOMPRESSED_BYTES: u32 = 64 << 20;
+        if src.len() < PAGE_INDEX_HEADER_BYTES || &src[0..4] != PAGE_INDEX_MAGIC {
+            exn::bail!(IoError::data_corruption("Invalid Goose page index magic"));
+        }
+        let version = u16::from_le_bytes(src[4..6].try_into().unwrap());
+        if version != PAGE_INDEX_VERSION {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Goose page index version {version} (supported: {PAGE_INDEX_VERSION})"
+            )));
+        }
+        let fixed_entry_bytes = usize::from(u16::from_le_bytes(src[6..8].try_into().unwrap()));
+        if fixed_entry_bytes < usize::from(PAGE_INDEX_FIXED_ENTRY_BYTES) {
             exn::bail!(IoError::data_corruption(
-                "Invalid Goose v2 page index magic"
+                "Invalid Goose page index fixed entry size"
             ));
         }
-        let count = u32::from_le_bytes(src[4..8].try_into().unwrap());
+        let incompat_flags = u16::from_le_bytes(src[8..10].try_into().unwrap());
+        if incompat_flags != 0 {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Goose page index incompatible flags 0x{incompat_flags:04x}"
+            )));
+        }
+        // Bytes 10..12 are compat_flags, safely ignored by older readers.
+        let count = u32::from_le_bytes(src[12..16].try_into().unwrap());
         if count != expected_pages {
+            exn::bail!(IoError::data_corruption("Goose page index count mismatch"));
+        }
+        let min_entry_bytes = fixed_entry_bytes + 2;
+        if (src.len() - PAGE_INDEX_HEADER_BYTES) / min_entry_bytes < count as usize {
             exn::bail!(IoError::data_corruption(
-                "Goose v2 page index count mismatch"
+                "Truncated Goose page index payload"
             ));
         }
-        let mut pos = 8usize;
+        let mut pos = PAGE_INDEX_HEADER_BYTES;
         let mut pages = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let end = pos
-                .checked_add(26)
+            let fixed_end = pos
+                .checked_add(fixed_entry_bytes)
                 .filter(|&e| e <= src.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose v2 page entry"))?;
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose page entry"))?;
             let rel_offset = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
             let compressed_len = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap());
             let uncompressed_len = u32::from_le_bytes(src[pos + 8..pos + 12].try_into().unwrap());
@@ -382,16 +470,55 @@ impl PageIndex {
             let null_count = u32::from_le_bytes(src[pos + 20..pos + 24].try_into().unwrap());
             let encoding = PageEncoding::from_u8(src[pos + 24])?;
             let codec = PageCodec::from_u8(src[pos + 25])?;
-            pos = end;
-            let min_max = PageMinMax::decode(src, &mut pos)?;
+            // Skip any extra future trailing fixed fields (`fixed_entry_bytes - 26`).
+            pos = fixed_end;
+            let stats_len_end = pos
+                .checked_add(2)
+                .filter(|&e| e <= src.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose page stats length"))?;
+            let stats_len = usize::from(u16::from_le_bytes(
+                src[pos..stats_len_end].try_into().unwrap(),
+            ));
+            pos = stats_len_end;
+            let stats_end = pos
+                .checked_add(stats_len)
+                .filter(|&e| e <= src.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose page stats block"))?;
+            let mut min_max = PageMinMax::None;
+            let mut spos = pos;
+            while spos < stats_end {
+                let hdr_end = spos
+                    .checked_add(3)
+                    .filter(|&e| e <= stats_end)
+                    .ok_or_else(|| {
+                        IoError::data_corruption("Truncated Goose page stat TLV header")
+                    })?;
+                let stat_kind = src[spos];
+                let payload_len = usize::from(u16::from_le_bytes(
+                    src[spos + 1..hdr_end].try_into().unwrap(),
+                ));
+                let payload_end = hdr_end
+                    .checked_add(payload_len)
+                    .filter(|&e| e <= stats_end)
+                    .ok_or_else(|| {
+                        IoError::data_corruption("Truncated Goose page stat TLV payload")
+                    })?;
+                if stat_kind == STAT_KIND_MINMAX {
+                    min_max = PageMinMax::decode_payload(&src[hdr_end..payload_end])?;
+                }
+                // Unknown stat_kind records are skipped cleanly for forward compatibility.
+                spos = payload_end;
+            }
+            pos = stats_end;
             if u64::from(rel_offset)
                 .checked_add(u64::from(compressed_len))
                 .is_none_or(|e| e > data_len)
+                || num_rows == 0
+                || num_rows as usize > super::stripe::MAX_STRIPE_ROWS
+                || uncompressed_len > MAX_PAGE_UNCOMPRESSED_BYTES
                 || null_count > num_rows
             {
-                exn::bail!(IoError::data_corruption(
-                    "Invalid Goose v2 page entry bounds"
-                ));
+                exn::bail!(IoError::data_corruption("Invalid Goose page entry bounds"));
             }
             pages.push(PageEntry {
                 rel_offset,
@@ -407,7 +534,7 @@ impl PageIndex {
         }
         if pos != src.len() {
             exn::bail!(IoError::data_corruption(
-                "Trailing bytes in Goose v2 page index"
+                "Trailing bytes in Goose page index"
             ));
         }
         Ok(Self { pages })
@@ -779,15 +906,17 @@ impl V2PageDecompressor {
 // =============================================================================
 
 #[inline]
-fn scalar_as_i64(s: &ScalarValue) -> Option<i64> {
-    match *s {
-        ScalarValue::Int8(v) => Some(i64::from(v)),
-        ScalarValue::Int16(v) => Some(i64::from(v)),
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i64::from(v)),
-        ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(v),
-        ScalarValue::UInt8(v) => Some(i64::from(v)),
-        ScalarValue::UInt16(v) => Some(i64::from(v)),
-        ScalarValue::UInt32(v) => Some(i64::from(v)),
+fn scalar_as_i64(s: &ScalarValue, data_type: &DataType) -> Option<i64> {
+    match (s, data_type) {
+        (ScalarValue::TimestampMicros(v), DataType::TimestampMicros) => micros_to_nanos(*v).ok(),
+        (ScalarValue::TimestampMicros(_), _) | (_, DataType::TimestampMicros) => None,
+        (ScalarValue::Int8(v), _) => Some(i64::from(*v)),
+        (ScalarValue::Int16(v), _) => Some(i64::from(*v)),
+        (ScalarValue::Int32(v) | ScalarValue::Date32(v), _) => Some(i64::from(*v)),
+        (ScalarValue::Int64(v), _) => Some(*v),
+        (ScalarValue::UInt8(v), _) => Some(i64::from(*v)),
+        (ScalarValue::UInt16(v), _) => Some(i64::from(*v)),
+        (ScalarValue::UInt32(v), _) => Some(i64::from(*v)),
         _ => None,
     }
 }
@@ -805,8 +934,12 @@ fn cmp_range_pruned<T: PartialOrd>(lo: T, hi: T, op: BinaryOp, lit: T) -> bool {
     }
 }
 
-fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
+fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &EarlyPredicate) -> bool {
     let all_null = entry.null_count == entry.num_rows;
+    let col_dec_scale = match data_type {
+        DataType::Decimal(_, s) => Some(*s),
+        _ => None,
+    };
     match pred {
         EarlyPredicate::IsNull => entry.null_count == 0,
         EarlyPredicate::IsNotNull => all_null,
@@ -815,13 +948,15 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
                 return true;
             }
             match (&entry.min_max, lit) {
-                (PageMinMax::I64(lo, hi), s) => {
-                    scalar_as_i64(s).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
+                (PageMinMax::I64(lo, hi), s) if col_dec_scale.is_none() => {
+                    scalar_as_i64(s, data_type).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
                 }
                 (PageMinMax::U64(lo, hi), ScalarValue::UInt64(v)) => {
                     cmp_range_pruned(*lo, *hi, *op, *v)
                 }
-                (PageMinMax::I128(lo, hi), ScalarValue::Decimal128(v, _, _)) => {
+                (PageMinMax::I128(lo, hi), ScalarValue::Decimal128(v, _, s))
+                    if col_dec_scale == Some(*s) =>
+                {
                     cmp_range_pruned(*lo, *hi, *op, *v)
                 }
                 (PageMinMax::F64(lo, hi), ScalarValue::Float32(v)) if !v.is_nan() => {
@@ -833,9 +968,14 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
                 (PageMinMax::Bool(lo, hi), ScalarValue::Boolean(v)) => {
                     cmp_range_pruned(*lo, *hi, *op, *v)
                 }
-                (PageMinMax::Bytes(lo, hi), ScalarValue::Utf8(s))
-                    if lo.len() < MAX_MINMAX_BYTES && hi.len() < MAX_MINMAX_BYTES =>
-                {
+                (
+                    PageMinMax::Bytes {
+                        lo,
+                        hi,
+                        truncated_flags,
+                    },
+                    ScalarValue::Utf8(s),
+                ) if *truncated_flags == 0 => {
                     cmp_range_pruned(lo.as_slice(), hi.as_slice(), *op, s.as_bytes())
                 }
                 _ => false,
@@ -846,26 +986,36 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
                 return true;
             }
             match (&entry.min_max, low, high) {
-                (PageMinMax::I64(lo, hi), a, b) => match (scalar_as_i64(a), scalar_as_i64(b)) {
-                    (Some(al), Some(bh)) => *hi < al || *lo > bh,
-                    _ => false,
-                },
+                (PageMinMax::I64(lo, hi), a, b) if col_dec_scale.is_none() => {
+                    match (scalar_as_i64(a, data_type), scalar_as_i64(b, data_type)) {
+                        (Some(al), Some(bh)) => *hi < al || *lo > bh,
+                        _ => false,
+                    }
+                }
                 (PageMinMax::U64(lo, hi), ScalarValue::UInt64(al), ScalarValue::UInt64(bh)) => {
                     *hi < *al || *lo > *bh
                 }
                 (
                     PageMinMax::I128(lo, hi),
-                    ScalarValue::Decimal128(al, _, _),
-                    ScalarValue::Decimal128(bh, _, _),
-                ) => *hi < *al || *lo > *bh,
+                    ScalarValue::Decimal128(al, _, sl),
+                    ScalarValue::Decimal128(bh, _, sh),
+                ) if col_dec_scale == Some(*sl) && col_dec_scale == Some(*sh) => {
+                    *hi < *al || *lo > *bh
+                }
                 (PageMinMax::F64(lo, hi), ScalarValue::Float64(al), ScalarValue::Float64(bh))
                     if !al.is_nan() && !bh.is_nan() =>
                 {
                     *hi < *al || *lo > *bh
                 }
-                (PageMinMax::Bytes(lo, hi), ScalarValue::Utf8(al), ScalarValue::Utf8(bh))
-                    if lo.len() < MAX_MINMAX_BYTES && hi.len() < MAX_MINMAX_BYTES =>
-                {
+                (
+                    PageMinMax::Bytes {
+                        lo,
+                        hi,
+                        truncated_flags,
+                    },
+                    ScalarValue::Utf8(al),
+                    ScalarValue::Utf8(bh),
+                ) if *truncated_flags == 0 => {
                     hi.as_slice() < al.as_bytes() || lo.as_slice() > bh.as_bytes()
                 }
                 _ => false,
@@ -881,6 +1031,7 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
             values.iter().all(|v| {
                 single_pred_prunes_page(
                     entry,
+                    data_type,
                     &EarlyPredicate::Cmp {
                         op: BinaryOp::Eq,
                         lit: v.clone(),
@@ -892,11 +1043,16 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
             if all_null {
                 return true;
             }
-            if let (PageMinMax::Bytes(lo, hi), Some(prefix)) =
-                (&entry.min_max, literal_like_prefix(pattern))
+            if let (
+                PageMinMax::Bytes {
+                    lo,
+                    hi,
+                    truncated_flags,
+                },
+                Some(prefix),
+            ) = (&entry.min_max, literal_like_prefix(pattern))
             {
-                if !prefix.is_empty() && lo.len() < MAX_MINMAX_BYTES && hi.len() < MAX_MINMAX_BYTES
-                {
+                if !prefix.is_empty() && *truncated_flags == 0 {
                     if hi.as_slice() < prefix {
                         return true;
                     }
@@ -914,35 +1070,66 @@ fn single_pred_prunes_page(entry: &PageEntry, pred: &EarlyPredicate) -> bool {
             false
         }
         EarlyPredicate::NotLike(_) => all_null,
-        EarlyPredicate::Runtime(rf) => runtime_filter_prunes_page(entry, rf),
+        EarlyPredicate::Runtime(rf) => runtime_filter_prunes_page(entry, data_type, rf),
     }
 }
 
-fn runtime_filter_prunes_page(entry: &PageEntry, rf: &RuntimeFilter) -> bool {
+fn runtime_filter_prunes_page(entry: &PageEntry, data_type: &DataType, rf: &RuntimeFilter) -> bool {
     if entry.null_count == entry.num_rows {
         return true;
     }
+    let rf_type_matches = |expected_dec: bool| -> bool {
+        if expected_dec {
+            matches!(
+                (data_type, rf.logical_type()),
+                (DataType::Decimal(_, s1), Some(DataType::Decimal(_, s2))) if s1 == s2
+            )
+        } else {
+            !matches!(data_type, DataType::Decimal(..) | DataType::TimestampMicros)
+                && rf.logical_type().is_none_or(|lt| {
+                    !matches!(lt, DataType::Decimal(..) | DataType::TimestampMicros)
+                })
+        }
+    };
     match (&entry.min_max, &rf.kind) {
         (_, RuntimeFilterKind::Empty) => true,
-        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int32 { min, max, .. }) => {
+        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int32 { min, max, .. })
+            if rf_type_matches(false) =>
+        {
             *hi < i64::from(*min) || *lo > i64::from(*max)
         }
-        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int64 { min, max, .. }) => {
+        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
+            if *data_type == DataType::TimestampMicros
+                && rf.logical_type() == Some(&DataType::TimestampMicros) =>
+        {
+            match (micros_to_nanos(*min).ok(), micros_to_nanos(*max).ok()) {
+                (Some(min_ns), Some(max_ns)) => *hi < min_ns || *lo > max_ns,
+                _ => false,
+            }
+        }
+        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
+            if rf_type_matches(false) =>
+        {
             *hi < *min || *lo > *max
         }
-        (PageMinMax::I128(lo, hi), RuntimeFilterKind::Int64 { min, max, .. }) => {
-            *hi < i128::from(*min) || *lo > i128::from(*max)
-        }
-        (PageMinMax::I128(lo, hi), RuntimeFilterKind::Int32 { min, max, .. }) => {
-            *hi < i128::from(*min) || *lo > i128::from(*max)
-        }
-        (PageMinMax::Bytes(lo, hi), RuntimeFilterKind::Utf8 { min, max, .. })
-            if lo.len() < MAX_MINMAX_BYTES && hi.len() < MAX_MINMAX_BYTES =>
+        (PageMinMax::I128(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
+            if rf_type_matches(true) =>
         {
+            *hi < i128::from(*min) || *lo > i128::from(*max)
+        }
+        (
+            PageMinMax::Bytes {
+                lo,
+                hi,
+                truncated_flags,
+            },
+            RuntimeFilterKind::Utf8 { min, max, .. },
+        ) if *truncated_flags == 0 => {
             hi.as_slice() < min.as_bytes() || lo.as_slice() > max.as_bytes()
         }
         (_, RuntimeFilterKind::Range { min, max }) => single_pred_prunes_page(
             entry,
+            data_type,
             &EarlyPredicate::Between {
                 low: min.clone(),
                 high: max.clone(),
@@ -952,12 +1139,18 @@ fn runtime_filter_prunes_page(entry: &PageEntry, rf: &RuntimeFilter) -> bool {
     }
 }
 
-pub(super) fn page_pruned_by_predicates(entry: &PageEntry, preds: &[EarlyPredicate]) -> bool {
-    preds.iter().any(|p| single_pred_prunes_page(entry, p))
+pub(super) fn page_pruned_by_predicates(
+    entry: &PageEntry,
+    data_type: &DataType,
+    preds: &[EarlyPredicate],
+) -> bool {
+    preds
+        .iter()
+        .any(|p| single_pred_prunes_page(entry, data_type, p))
 }
 
 // =============================================================================
-// Encoding helpers (FoR / Delta / RLE / Dict / Plain / FSST / Frame)
+// Encoding helpers (FOR / Delta / RLE / Dict / Plain / FSST / Frame)
 // =============================================================================
 
 fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
@@ -1147,6 +1340,20 @@ impl IntLikeKind {
         }
     }
 
+    fn physical_type(&self) -> fb::PhysicalType {
+        match *self {
+            Self::Int8 => fb::PhysicalType::Int8,
+            Self::Int16 => fb::PhysicalType::Int16,
+            Self::Int32 | Self::Date32 => fb::PhysicalType::Int32,
+            Self::Int64 | Self::TimestampMicros | Self::NarrowDecimal(..) => {
+                fb::PhysicalType::Int64
+            }
+            Self::UInt8 => fb::PhysicalType::UInt8,
+            Self::UInt16 => fb::PhysicalType::UInt16,
+            Self::UInt32 => fb::PhysicalType::UInt32,
+        }
+    }
+
     fn to_scalar(&self, v: i64) -> ScalarValue {
         match *self {
             Self::Int8 => ScalarValue::Int8(v as i8),
@@ -1157,7 +1364,7 @@ impl IntLikeKind {
             Self::UInt16 => ScalarValue::UInt16(v as u16),
             Self::UInt32 => ScalarValue::UInt32(v as u32),
             Self::Date32 => ScalarValue::Date32(v as i32),
-            Self::TimestampMicros => ScalarValue::TimestampMicros(v),
+            Self::TimestampMicros => ScalarValue::TimestampMicros(nanos_to_micros(v)),
             Self::NarrowDecimal(p, s) => ScalarValue::Decimal128(i128::from(v), p, s),
         }
     }
@@ -1212,10 +1419,17 @@ impl IntLikeKind {
                 values: AlignedBuffer::from_slice(vals),
                 nulls,
             }),
-            Self::TimestampMicros => Vector::Flat(FlatVector::TimestampMicros {
-                values: AlignedBuffer::from_slice(vals),
-                nulls,
-            }),
+            Self::TimestampMicros => {
+                let mut b = MutableBuffer::<i64>::with_capacity(vals.len());
+                b.resize(vals.len(), 0);
+                for (d, &v) in b.iter_mut().zip(vals.iter()) {
+                    *d = nanos_to_micros(v);
+                }
+                Vector::Flat(FlatVector::TimestampMicros {
+                    values: b.freeze(),
+                    nulls,
+                })
+            }
             Self::UInt8 => {
                 let mut b = MutableBuffer::<u8>::with_capacity(vals.len());
                 b.resize(vals.len(), 0);
@@ -1311,14 +1525,13 @@ fn codec_choice_to_page_codec(choice: CodecChoice, default_codec: PageCodec) -> 
 
 pub(super) struct PagedColumnWriteResult {
     pub(super) meta: PagedColumnMeta,
-    pub(super) primary_encoding: ColumnEncoding,
-    pub(super) primary_codec: ColumnCodec,
     pub(super) uncompressed_len: u64,
     pub(super) logical_bytes: u64,
     pub(super) null_count: u64,
-    pub(super) distinct_count: Option<u64>,
+    pub(super) distinct_count: Option<DistinctCount>,
     pub(super) min: Option<ScalarValue>,
     pub(super) max: Option<ScalarValue>,
+    pub(super) hll: Option<TableHll>,
 }
 
 #[derive(Clone, Copy)]
@@ -1329,114 +1542,8 @@ struct WriteColOpts {
     profile: EncoderProfile,
 }
 
-/// Fast zero-allocation 256-register HyperLogLog (precision p = 8, m = 256, ~6.5% std error)
-/// for per-stripe `distinct_count` statistics matching Parquet row-group NDV metadata.
-struct StripeHll {
-    regs: [u8; 256],
-}
-
-impl StripeHll {
-    #[inline]
-    fn new() -> Self {
-        Self { regs: [0u8; 256] }
-    }
-
-    #[inline]
-    fn add_hash(&mut self, h: u64) {
-        let idx = (h >> 56) as usize;
-        let rem = (h << 8) | (1u64 << 7);
-        let lz = (rem.leading_zeros() as u8) + 1;
-        if lz > self.regs[idx] {
-            self.regs[idx] = lz;
-        }
-    }
-
-    #[inline]
-    fn add_i64(&mut self, v: i64) {
-        // SplitMix64 finalizer: fast, high-avalanche 64-bit hash.
-        let mut x = (v as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^= x >> 31;
-        self.add_hash(x);
-    }
-
-    #[inline]
-    fn add_bytes(&mut self, bytes: &[u8]) {
-        // FNV-1a 64-bit + SplitMix finalizer.
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        self.add_hash(h);
-    }
-
-    fn estimate(&self, max_rows: u64) -> u64 {
-        if max_rows == 0 {
-            return 0;
-        }
-        const M: f64 = 256.0;
-        const ALPHA_M2: f64 = 0.7213 / (1.0 + 1.079 / M) * M * M;
-        let mut sum = 0.0f64;
-        let mut zeros = 0u32;
-        for &r in &self.regs {
-            if r == 0 {
-                zeros += 1;
-            }
-            sum += 1.0 / (1u64 << r.min(63)) as f64;
-        }
-        let mut est = ALPHA_M2 / sum;
-        if est <= 2.5 * M && zeros > 0 {
-            est = M * (M / f64::from(zeros)).ln();
-        }
-        (est.round() as u64).clamp(1, max_rows)
-    }
-}
-
-fn summarize_primary_meta(
-    pages: &[PageEntry],
-    encoding_choice: EncodingChoice,
-    codec_choice: CodecChoice,
-) -> (ColumnEncoding, ColumnCodec) {
-    let enc = match encoding_choice {
-        EncodingChoice::Physical(e) => e,
-        EncodingChoice::Plain | EncodingChoice::Dictionary | EncodingChoice::Frame => {
-            ColumnEncoding::Frame
-        }
-        EncodingChoice::Auto => pages
-            .iter()
-            .find(|p| p.encoding != PageEncoding::Constant)
-            .or_else(|| pages.first())
-            .map_or(ColumnEncoding::Frame, |p| match p.encoding {
-                PageEncoding::ForBitPack => ColumnEncoding::ForBitPack,
-                PageEncoding::DeltaBitPack => ColumnEncoding::DeltaBitPack,
-                PageEncoding::Rle | PageEncoding::Constant => ColumnEncoding::Rle,
-                PageEncoding::Plain
-                | PageEncoding::DictBitPack
-                | PageEncoding::Fsst
-                | PageEncoding::Frame => ColumnEncoding::Frame,
-            }),
-    };
-    let codec = match codec_choice {
-        CodecChoice::Explicit(c) => c,
-        CodecChoice::Auto(_) => pages.iter().find(|p| p.codec != PageCodec::None).map_or(
-            ColumnCodec::Uncompressed,
-            |p| match p.codec {
-                PageCodec::None => ColumnCodec::Uncompressed,
-                PageCodec::Lz4 => ColumnCodec::Lz4,
-                PageCodec::Zstd | PageCodec::ZstdDict => ColumnCodec::Zstd { level: 3 },
-            },
-        ),
-    };
-    (enc, codec)
-}
-
-/// Writes a single column of a stripe using the Goose v2 paged format (`4,096`-row pages with
-/// binary per-page zone maps, Pareto-3page adaptive encoding, and optional Dict/FSST/ZstdDict).
+/// Writes a single column of a stripe using the `.goose` v1 paged format (`4,096`-row pages with
+/// extensible `PGI1` per-page zone maps, Pareto-3page adaptive encoding, and optional Dict/FSST).
 pub(super) fn write_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
@@ -1469,6 +1576,17 @@ pub(super) fn write_paged_column(
         profile,
     };
 
+    if field.data_type == DataType::Null {
+        return write_frame_paged_column(
+            out,
+            field,
+            vector,
+            nulls.as_ref(),
+            logical_bytes,
+            codec_choice,
+        );
+    }
+
     // Dispatch by flat storage family.
     match &flat {
         FlatVector::Int8 { values, .. } => {
@@ -1494,13 +1612,30 @@ pub(super) fn write_paged_column(
             nulls.as_ref(),
             opts,
         ),
-        FlatVector::TimestampMicros { values, .. } => write_int_like_column(
-            out,
-            IntLikeKind::TimestampMicros,
-            values.as_slice(),
-            nulls.as_ref(),
-            opts,
-        ),
+        FlatVector::TimestampMicros { values, .. } => {
+            let slice = values.as_slice();
+            let mut nanos = Vec::with_capacity(slice.len());
+            if let Some(bm) = nulls.as_ref() {
+                for (i, &v) in slice.iter().enumerate() {
+                    if bm.is_set(i) {
+                        nanos.push(micros_to_nanos(v)?);
+                    } else {
+                        nanos.push(0);
+                    }
+                }
+            } else {
+                for &v in slice {
+                    nanos.push(micros_to_nanos(v)?);
+                }
+            }
+            write_int_like_column(
+                out,
+                IntLikeKind::TimestampMicros,
+                &nanos,
+                nulls.as_ref(),
+                opts,
+            )
+        }
         FlatVector::UInt8 { values, .. } => {
             let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
             write_int_like_column(out, IntLikeKind::UInt8, &vals, nulls.as_ref(), opts)
@@ -1524,7 +1659,7 @@ pub(super) fn write_paged_column(
                 nulls.as_ref().is_some_and(|b| !b.is_set(i))
                     || (v >= i128::from(i64::MIN) && v <= i128::from(i64::MAX))
             });
-            if fits_i64 {
+            if *precision <= 18 && fits_i64 {
                 let vals: Vec<i64> = slice.iter().map(|&v| v as i64).collect();
                 write_int_like_column(
                     out,
@@ -1882,12 +2017,12 @@ fn write_int_like_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -1897,43 +2032,42 @@ fn write_int_like_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
 
     let data_len = u64::from(rel_offset);
-    let distinct_count = dict_vals.as_ref().map(|dv| dv.len() as u64).or_else(|| {
-        let non_null = num_rows as u64 - total_nulls;
-        if non_null == 0 {
-            Some(0)
-        } else if stripe_min.is_some() && stripe_min == stripe_max {
-            Some(1)
-        } else {
-            // Match Parquet's dictionary-group statistics: report per-stripe distinct_count
-            // when values are repeated (low-to-medium NDV) or on small tail stripes, while
-            // leaving unique primary-key stripes as range-bounded upper estimates.
-            let mut hll = StripeHll::new();
-            if let Some(bm) = nulls {
-                for (i, &v) in vals.iter().enumerate() {
-                    if bm.is_set(i) {
-                        hll.add_i64(v);
-                    }
-                }
-            } else {
-                for &v in vals {
-                    hll.add_i64(v);
+    let non_null = num_rows as u64 - total_nulls;
+    let distinct_count = if let Some(dv) = dict_vals.as_ref() {
+        Some(DistinctCount::Exact(dv.len() as u64))
+    } else if non_null == 0 {
+        Some(DistinctCount::Exact(0))
+    } else if stripe_min.is_some() && stripe_min == stripe_max {
+        Some(DistinctCount::Exact(1))
+    } else {
+        None
+    };
+    let hll = if non_null > 0 {
+        let mut h = TableHll::new();
+        if let Some(dv) = dict_vals.as_ref() {
+            for &v in dv {
+                h.add_u64(v as u64);
+            }
+        } else if let Some(bm) = nulls {
+            for (i, &v) in vals.iter().enumerate() {
+                if bm.is_set(i) {
+                    h.add_u64(v as u64);
                 }
             }
-            let span_cap = stripe_min
-                .zip(stripe_max)
-                .and_then(|(lo, hi)| {
-                    crate::stats::integer_domain_span(i128::from(lo), i128::from(hi))
-                })
-                .unwrap_or(non_null);
-            let est = hll.estimate(non_null.min(span_cap));
-            (est.saturating_mul(2) <= non_null || num_rows < V2_PAGE_ROWS * 4).then_some(est)
+        } else {
+            for &v in vals {
+                h.add_u64(v as u64);
+            }
         }
-    });
+        Some(h)
+    } else {
+        None
+    };
     let dict_span = if let Some(dv) = dict_vals {
         let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 8);
         dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
@@ -1945,8 +2079,6 @@ fn write_int_like_column(
         None
     };
 
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, encoding_choice, codec_choice);
     let page_count = pages.len() as u32;
     let index_bytes = PageIndex { pages }.encode();
     let page_index = write_block_span(out, &index_bytes)?;
@@ -1960,16 +2092,15 @@ fn write_int_like_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: matches!(kind, IntLikeKind::NarrowDecimal(..)),
+            physical_type: kind.physical_type(),
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
         distinct_count,
         min: stripe_min.map(|v| kind.to_scalar(v)),
         max: stripe_max.map(|v| kind.to_scalar(v)),
+        hll,
     })
 }
 
@@ -2036,12 +2167,12 @@ fn write_wide_decimal_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2051,13 +2182,32 @@ fn write_wide_decimal_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Auto, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let non_null = vals.len() as u64 - total_nulls;
+    let hll = if non_null > 0 {
+        let mut h = TableHll::new();
+        for (i, &v) in vals.iter().enumerate() {
+            if nulls.is_none_or(|b| b.is_set(i)) {
+                let lo = v as u64;
+                let hi = (v >> 64) as u64;
+                h.add_u64(lo ^ hi.rotate_left(29));
+            }
+        }
+        Some(h)
+    } else {
+        None
+    };
+    let distinct_count = if non_null == 0 {
+        Some(DistinctCount::Exact(0))
+    } else if stripe_min.is_some() && stripe_min == stripe_max {
+        Some(DistinctCount::Exact(1))
+    } else {
+        None
+    };
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             data_offset,
@@ -2067,16 +2217,15 @@ fn write_wide_decimal_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: fb::PhysicalType::Int128,
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
-        distinct_count: (stripe_min.is_some() && stripe_min == stripe_max).then_some(1),
+        distinct_count,
         min: stripe_min.map(|v| ScalarValue::Decimal128(v, precision, scale)),
         max: stripe_max.map(|v| ScalarValue::Decimal128(v, precision, scale)),
+        hll,
     })
 }
 
@@ -2127,7 +2276,7 @@ fn write_u64_column(
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
         } else {
-            // FoR bitpack in unsigned domain.
+            // FOR bitpack in unsigned domain.
             let bw = bit_width_u64(pmax - pmin);
             raw.extend_from_slice(&pmin.to_le_bytes());
             raw.push(bw);
@@ -2154,12 +2303,12 @@ fn write_u64_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2169,13 +2318,30 @@ fn write_u64_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Auto, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let non_null = vals.len() as u64 - total_nulls;
+    let hll = if non_null > 0 {
+        let mut h = TableHll::new();
+        for (i, &v) in vals.iter().enumerate() {
+            if nulls.is_none_or(|b| b.is_set(i)) {
+                h.add_u64(v);
+            }
+        }
+        Some(h)
+    } else {
+        None
+    };
+    let distinct_count = if non_null == 0 {
+        Some(DistinctCount::Exact(0))
+    } else if stripe_min.is_some() && stripe_min == stripe_max {
+        Some(DistinctCount::Exact(1))
+    } else {
+        None
+    };
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             data_offset,
@@ -2185,16 +2351,15 @@ fn write_u64_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: fb::PhysicalType::UInt64,
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
-        distinct_count: (stripe_min.is_some() && stripe_min == stripe_max).then_some(1),
+        distinct_count,
         min: stripe_min.map(ScalarValue::UInt64),
         max: stripe_max.map(ScalarValue::UInt64),
+        hll,
     })
 }
 
@@ -2280,12 +2445,12 @@ fn write_f32_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2295,11 +2460,9 @@ fn write_f32_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Auto, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
     Ok(PagedColumnWriteResult {
@@ -2311,10 +2474,8 @@ fn write_f32_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: fb::PhysicalType::Float32,
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
@@ -2327,6 +2488,7 @@ fn write_f32_column(
             .then_some(stripe_max)
             .flatten()
             .map(ScalarValue::Float32),
+        hll: None,
     })
 }
 
@@ -2412,12 +2574,12 @@ fn write_f64_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2427,11 +2589,9 @@ fn write_f64_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Auto, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
     Ok(PagedColumnWriteResult {
@@ -2443,10 +2603,8 @@ fn write_f64_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: fb::PhysicalType::Float64,
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
@@ -2459,6 +2617,7 @@ fn write_f64_column(
             .then_some(stripe_max)
             .flatten()
             .map(ScalarValue::Float64),
+        hll: None,
     })
 }
 
@@ -2529,12 +2688,12 @@ fn write_bool_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2544,11 +2703,9 @@ fn write_bool_column(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Auto, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
     Ok(PagedColumnWriteResult {
@@ -2560,19 +2717,18 @@ fn write_bool_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: fb::PhysicalType::Boolean,
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
         distinct_count: match (stripe_min, stripe_max) {
-            (Some(a), Some(b)) => Some(if a == b { 1 } else { 2 }),
-            _ => Some(0),
+            (Some(a), Some(b)) => Some(DistinctCount::Exact(if a == b { 1 } else { 2 })),
+            _ => Some(DistinctCount::Exact(0)),
         },
         min: stripe_min.map(ScalarValue::Boolean),
         max: stripe_max.map(ScalarValue::Boolean),
+        hll: None,
     })
 }
 
@@ -2776,17 +2932,24 @@ fn write_bytes_column<'a>(
                 if stripe_max.is_none_or(|m| hi > m) {
                     stripe_max = Some(hi);
                 }
-                let lo_b = if lo.len() < MAX_MINMAX_BYTES {
+                let mut truncated_flags = 0u8;
+                let lo_b = if lo.len() <= MAX_MINMAX_BYTES {
                     lo.to_vec()
                 } else {
+                    truncated_flags |= MINMAX_BYTES_TRUNC_LO;
                     lo[..MAX_MINMAX_BYTES].to_vec()
                 };
-                let hi_b = if hi.len() < MAX_MINMAX_BYTES {
+                let hi_b = if hi.len() <= MAX_MINMAX_BYTES {
                     hi.to_vec()
                 } else {
+                    truncated_flags |= MINMAX_BYTES_TRUNC_HI;
                     hi[..MAX_MINMAX_BYTES].to_vec()
                 };
-                PageMinMax::Bytes(lo_b, hi_b)
+                PageMinMax::Bytes {
+                    lo: lo_b,
+                    hi: hi_b,
+                    truncated_flags,
+                }
             }
             _ => PageMinMax::None,
         };
@@ -2837,12 +3000,12 @@ fn write_bytes_column<'a>(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2852,34 +3015,42 @@ fn write_bytes_column<'a>(
             min_max,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
 
     let data_len = u64::from(rel_offset);
-    let distinct_count = dict_entries.as_ref().map(|dv| dv.len() as u64).or_else(|| {
-        let non_null = num_rows as u64 - total_nulls;
-        if non_null == 0 {
-            Some(0)
-        } else if stripe_min.is_some() && stripe_min == stripe_max {
-            Some(1)
-        } else {
-            let mut hll = StripeHll::new();
-            if let Some(bm) = nulls {
-                for i in 0..num_rows {
-                    if bm.is_set(i) {
-                        hll.add_bytes(get_row(i));
-                    }
-                }
-            } else {
-                for i in 0..num_rows {
-                    hll.add_bytes(get_row(i));
+    let non_null = num_rows as u64 - total_nulls;
+    let distinct_count = if let Some(dv) = dict_entries.as_ref() {
+        Some(DistinctCount::Exact(dv.len() as u64))
+    } else if non_null == 0 {
+        Some(DistinctCount::Exact(0))
+    } else if stripe_min.is_some() && stripe_min == stripe_max {
+        Some(DistinctCount::Exact(1))
+    } else {
+        None
+    };
+    let hll = if non_null > 0 {
+        let mut h = TableHll::new();
+        if let Some(dv) = dict_entries.as_ref() {
+            for s in dv {
+                h.add_bytes(s);
+            }
+        } else if let Some(bm) = nulls {
+            for i in 0..num_rows {
+                if bm.is_set(i) {
+                    h.add_bytes(get_row(i));
                 }
             }
-            let est = hll.estimate(non_null);
-            (est.saturating_mul(2) <= non_null || num_rows < V2_PAGE_ROWS * 4).then_some(est)
+        } else {
+            for i in 0..num_rows {
+                h.add_bytes(get_row(i));
+            }
         }
-    });
+        Some(h)
+    } else {
+        None
+    };
     let dict_span = if let Some(dv) = dict_entries {
         let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 12);
         dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
@@ -2897,8 +3068,6 @@ fn write_bytes_column<'a>(
         None
     };
 
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, encoding_choice, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
@@ -2918,16 +3087,19 @@ fn write_bytes_column<'a>(
             fsst: fsst_span,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: if is_utf8 {
+                fb::PhysicalType::Utf8
+            } else {
+                fb::PhysicalType::Binary
+            },
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
         distinct_count,
         min: stripe_min.map(to_scalar),
         max: stripe_max.map(to_scalar),
+        hll,
     })
 }
 
@@ -2969,12 +3141,12 @@ fn write_frame_paged_column(
             };
         let crc32 = crc32fast::hash(final_bytes);
         out.write_all(final_bytes).map_err(io_error)?;
-        let clen = final_bytes.len() as u32;
+        let comp_len = final_bytes.len() as u32;
         let ulen = raw.len() as u32;
         total_uncompressed += u64::from(ulen);
         pages.push(PageEntry {
             rel_offset,
-            compressed_len: clen,
+            compressed_len: comp_len,
             uncompressed_len: ulen,
             crc32,
             num_rows: len as u32,
@@ -2984,11 +3156,9 @@ fn write_frame_paged_column(
             min_max: PageMinMax::None,
         });
         rel_offset = rel_offset
-            .checked_add(clen)
+            .checked_add(comp_len)
             .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
     }
-    let (primary_encoding, primary_codec) =
-        summarize_primary_meta(&pages, EncodingChoice::Frame, codec_choice);
     let page_count = pages.len() as u32;
     let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
     Ok(PagedColumnWriteResult {
@@ -3000,16 +3170,15 @@ fn write_frame_paged_column(
             fsst: None,
             zstd_dict: None,
             page_count,
-            narrow_decimal_i64: false,
+            physical_type: physical_type_for_ir(&field.data_type),
         },
-        primary_encoding,
-        primary_codec,
         uncompressed_len: total_uncompressed.max(1),
         logical_bytes,
         null_count: total_nulls,
         distinct_count: None,
         min: None,
         max: None,
+        hll: None,
     })
 }
 
@@ -3049,7 +3218,7 @@ pub(super) fn decode_dict_vector(
                     .ok_or_else(|| IoError::data_corruption("Truncated Utf8 dict entry"))?;
                 let s = std::str::from_utf8(&body[pos..end])
                     .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 dict"))?;
-                b.append_str(s);
+                b.try_append_str(s).map_err(IoError::from_vector)?;
                 pos = end;
             }
             if pos != body.len() {
@@ -3118,6 +3287,27 @@ pub(super) fn decode_dict_vector(
 // Direct vectorized page decoding into `goose_vector::Vector`
 // =============================================================================
 
+fn check_packed_bytes(
+    body_len: usize,
+    header_len: usize,
+    count: usize,
+    bw: u8,
+) -> Result<(), IoError> {
+    let packed_bytes = count
+        .checked_mul(usize::from(bw))
+        .ok_or_else(|| IoError::data_corruption("Bit-packed bit count overflow"))?
+        .div_ceil(8);
+    let required = header_len
+        .checked_add(packed_bytes)
+        .ok_or_else(|| IoError::data_corruption("Bit-packed byte length overflow"))?;
+    if body_len < required {
+        exn::bail!(IoError::data_corruption(
+            "Truncated bit-packed page payload"
+        ));
+    }
+    Ok(())
+}
+
 fn decode_i64_for_to_vec(
     body: &[u8],
     num_rows: usize,
@@ -3125,13 +3315,14 @@ fn decode_i64_for_to_vec(
     out: &mut Vec<i64>,
 ) -> Result<(), IoError> {
     if body.len() < 9 {
-        exn::bail!(IoError::data_corruption("Truncated FoR page header"));
+        exn::bail!(IoError::data_corruption("Truncated FOR page header"));
     }
     let min_v = i64::from_le_bytes(body[0..8].try_into().unwrap());
     let bw = body[8];
     if bw > 64 {
-        exn::bail!(IoError::data_corruption("Invalid FoR bit width"));
+        exn::bail!(IoError::data_corruption("Invalid FOR bit width"));
     }
+    check_packed_bytes(body.len(), 9, num_rows, bw)?;
     unpack_u64_lanes(&body[9..], num_rows, bw, tmp);
     out.clear();
     out.extend(tmp.iter().map(|&d| (min_v as u64).wrapping_add(d) as i64));
@@ -3156,6 +3347,7 @@ fn decode_i64_delta_to_vec(
     if bw > 64 {
         exn::bail!(IoError::data_corruption("Invalid Delta bit width"));
     }
+    check_packed_bytes(body.len(), 9, num_rows - 1, bw)?;
     unpack_u64_lanes(&body[9..], num_rows - 1, bw, tmp);
     out.reserve(num_rows);
     out.push(first);
@@ -3179,7 +3371,15 @@ fn decode_i64_rle_to_vec(
     }
     let nruns = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
     if nruns == 0 {
+        if num_rows != 0 {
+            exn::bail!(IoError::data_corruption("Zero RLE runs for non-empty page"));
+        }
         return Ok(());
+    }
+    if nruns > num_rows {
+        exn::bail!(IoError::data_corruption(
+            "RLE run count exceeds page row count"
+        ));
     }
     if body.len() < 8 {
         exn::bail!(IoError::data_corruption("Truncated RLE value length"));
@@ -3683,13 +3883,14 @@ pub(super) fn decode_v2_page(
         PageEncoding::ForBitPack => {
             if field.data_type == DataType::UInt64 {
                 if body.len() < 9 {
-                    exn::bail!(IoError::data_corruption("Truncated UInt64 FoR page"));
+                    exn::bail!(IoError::data_corruption("Truncated UInt64 FOR page"));
                 }
                 let min_v = u64::from_le_bytes(body[0..8].try_into().unwrap());
                 let bw = body[8];
                 if bw > 64 {
-                    exn::bail!(IoError::data_corruption("Invalid UInt64 FoR bit width"));
+                    exn::bail!(IoError::data_corruption("Invalid UInt64 FOR bit width"));
                 }
+                check_packed_bytes(body.len(), 9, num_rows, bw)?;
                 unpack_u64_lanes(&body[9..], num_rows, bw, &mut scratch.tmp_u64);
                 let mut b = MutableBuffer::<u64>::with_capacity(num_rows);
                 b.resize(num_rows, 0);
@@ -3719,6 +3920,9 @@ pub(super) fn decode_v2_page(
             Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls))
         }
         PageEncoding::Fsst => {
+            if field.data_type != DataType::Utf8 {
+                exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
+            }
             let tbl =
                 fsst.ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
             decode_utf8_fsst_to_vector(body, num_rows, nulls, tbl, &mut scratch.tmp_u64)
@@ -3943,7 +4147,7 @@ pub(super) fn precompute_dict_pred_mask(
     dict_vec: &Vector,
     preds: &[EarlyPredicate],
 ) -> Result<Option<Vec<bool>>, IoError> {
-    if preds.iter().any(|p| matches!(p, EarlyPredicate::IsNull)) {
+    if preds.is_empty() || preds.iter().any(|p| matches!(p, EarlyPredicate::IsNull)) {
         return Ok(None);
     }
     let non_null_preds: Vec<EarlyPredicate> = preds

@@ -91,8 +91,13 @@ struct InspectReport {
     path: String,
     file_bytes: u64,
     format_version: u16,
+    stripes: usize,
+    catalog_compressed_bytes: u64,
+    catalog_uncompressed_bytes: u64,
     page_index_bytes: u64,
+    catalog_plus_page_index_bytes: u64,
     page_index_pct: f64,
+    open_to_scan_ms: f64,
     tables: Vec<TableInspect>,
 }
 
@@ -260,14 +265,14 @@ fn checksum_vector(vec: &Vector) -> u64 {
         FlatVector::Float32 { values, .. } => {
             for (i, &v) in values.as_slice().iter().enumerate() {
                 if nulls.is_none_or(|b| b.is_set(i)) {
-                    acc = acc.wrapping_add(v as i64 as u64);
+                    acc = acc.wrapping_add(u64::from(v.to_bits()));
                 }
             }
         }
         FlatVector::Float64 { values, .. } => {
             for (i, &v) in values.as_slice().iter().enumerate() {
                 if nulls.is_none_or(|b| b.is_set(i)) {
-                    acc = acc.wrapping_add(v as i64 as u64);
+                    acc = acc.wrapping_add(v.to_bits());
                 }
             }
         }
@@ -342,14 +347,25 @@ fn scan_all_checksum(
 
 fn cmd_inspect(goose: &Path) -> EvalResult<()> {
     let file_bytes = std::fs::metadata(goose)?.len();
+    let t_open = Instant::now();
     let db = GooseDb::inspect_location(&goose.to_string_lossy(), StorageCredentials::default())
         .map_err(|e| format!("{e}"))?;
-    let page_index_bytes = db.page_index_bytes();
-    let mut tables = Vec::new();
-    for (name, _) in db.tables().map_err(|e| format!("{e}"))? {
+    let table_list = db.tables().map_err(|e| format!("{e}"))?;
+    let mut opened = Vec::with_capacity(table_list.len());
+    for (name, _) in table_list {
         let src = db
             .open_table(&name, Some(&name))
             .map_err(|e| format!("{e}"))?;
+        let _ = src.plan_morsels(Some(&[0]), &[], 65_536);
+        opened.push((name, src));
+    }
+    let open_to_scan_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let catalog_compressed_bytes = db.catalog_compressed_bytes();
+    let catalog_uncompressed_bytes = db.catalog_uncompressed_bytes();
+    let page_index_bytes = db.page_index_bytes();
+    let stats = db.storage_stats();
+    let mut tables = Vec::new();
+    for (name, src) in opened {
         let rows = src.estimated_row_count().map_or(0, |e| e.costing_value());
         tables.push(TableInspect {
             name,
@@ -362,12 +378,17 @@ fn cmd_inspect(goose: &Path) -> EvalResult<()> {
         path: goose.display().to_string(),
         file_bytes,
         format_version: db.format_version(),
+        stripes: stats.stripes,
+        catalog_compressed_bytes,
+        catalog_uncompressed_bytes,
         page_index_bytes,
+        catalog_plus_page_index_bytes: catalog_compressed_bytes.saturating_add(page_index_bytes),
         page_index_pct: if file_bytes > 0 {
             100.0 * page_index_bytes as f64 / file_bytes as f64
         } else {
             0.0
         },
+        open_to_scan_ms,
         tables,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);

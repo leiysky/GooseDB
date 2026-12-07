@@ -45,6 +45,7 @@ crc32fast = "1.5"
 datasketches = { workspace = true, features = ["theta"] }
 exn = { workspace = true }
 fastant = { workspace = true }
+flatbuffers = "25.12.19"
 flate2 = { workspace = true }
 futures-core = "0.3"
 goose-function = { workspace = true }

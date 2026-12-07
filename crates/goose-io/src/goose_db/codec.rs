@@ -44,6 +44,27 @@ fn default_zstd_level() -> i32 {
 }
 
 impl ColumnCodec {
+    pub(super) fn as_u8(self) -> u8 {
+        match self {
+            Self::Uncompressed => 0,
+            Self::Lz4 => 1,
+            Self::Snappy => 2,
+            Self::Zstd { .. } => 3,
+        }
+    }
+
+    pub(super) fn from_u8(v: u8) -> Result<Self, IoError> {
+        Ok(match v {
+            0 => Self::Uncompressed,
+            1 => Self::Lz4,
+            2 => Self::Snappy,
+            3 => Self::Zstd { level: ZSTD_LEVEL },
+            _ => exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Goose block codec tag {v}"
+            ))),
+        })
+    }
+
     pub(super) fn accepts_block(self, compressed: usize, decoded: usize) -> bool {
         let max = match self {
             Self::Uncompressed => return compressed == decoded,

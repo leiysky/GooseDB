@@ -1430,6 +1430,7 @@ dependencies = [
  "datasketches",
  "exn",
  "fastant",
+ "flatbuffers",
  "flate2",
  "futures-core",
  "goose-function",

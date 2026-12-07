@@ -1,0 +1,260 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+/// Canonical on-disk FlatBuffers metadata schema for `.goose` v1 container files.
+///
+/// Regenerate Rust bindings with:
+/// `flatc --rust -o crates/goose-io/src/goose_db crates/goose-io/src/goose_db/catalog.fbs`
+///
+/// Evolution rules:
+/// - Append new optional fields only; never reuse or reorder field IDs.
+/// - Any new field or variant that changes how existing page bytes are interpreted MUST
+///   also set an `incompat_features` bit in the 80-byte file root so older readers reject
+///   the file explicitly rather than misreading data.
+/// - Purely additive / advisory metadata (KV tags, optional stats, new write hints) needs
+///   no `incompat_features` bit; older readers skip unknown vtable fields automatically.
+
+namespace goose.format;
+
+/// Minimal physical storage types on disk.
+/// Semantic types (Date, Timestamp, Decimal, Variant, Extension) layer on top via `LogicalType`.
+enum PhysicalType : ubyte {
+  Null = 0,
+  Boolean = 1,
+  Int8 = 2,
+  Int16 = 3,
+  Int32 = 4,
+  Int64 = 5,
+  UInt8 = 6,
+  UInt16 = 7,
+  UInt32 = 8,
+  UInt64 = 9,
+  Float32 = 10,
+  Float64 = 11,
+  Int128 = 12,
+  Binary = 13,
+  Utf8 = 14,
+}
+
+/// Logical date: days since Unix epoch (physical: Int32).
+table LogicalDate {}
+
+/// Logical timestamp: always Int64 Unix nanoseconds (no unit field).
+/// Optional IANA/offset timezone string is purely logical metadata.
+table LogicalTimestamp {
+  timezone: string;
+}
+
+/// Logical decimal: fixed precision and scale.
+/// Physical storage is Int64 for precision <= 18 and Int128 for precision > 18.
+table LogicalDecimal {
+  precision: ubyte;
+  scale: byte;
+}
+
+/// Logical semi-structured Variant value (physical: Binary).
+table LogicalVariant {}
+
+/// Logical extension type backed by `Field.physical_type`.
+/// Readers that do not recognize `name` read the column as its underlying physical type.
+table LogicalExtension {
+  name: string (required);
+  metadata: string;
+}
+
+/// Reserved nested List type (schema placeholder).
+table LogicalList {
+  element: Field (required);
+}
+
+/// Reserved nested Struct type (schema placeholder).
+table LogicalStruct {
+  fields: [Field] (required);
+}
+
+/// Reserved nested Map type (schema placeholder).
+table LogicalMap {
+  key: Field (required);
+  value: Field (required);
+}
+
+union LogicalType {
+  LogicalDate,
+  LogicalTimestamp,
+  LogicalDecimal,
+  LogicalVariant,
+  LogicalExtension,
+  LogicalList,
+  LogicalStruct,
+  LogicalMap,
+}
+
+table KeyValue {
+  key: string (required);
+  value: string (required);
+}
+
+table Field {
+  id: uint32;
+  name: string (required);
+  physical_type: PhysicalType = Null;
+  logical_type: LogicalType;
+  nullable: bool = true;
+  metadata: [KeyValue];
+}
+
+table Schema {
+  fields: [Field] (required);
+  metadata: [KeyValue];
+}
+
+/// Byte span of a checksummed on-disk block (8-byte aligned fixed struct).
+struct BlockSpan {
+  offset: uint64;
+  compressed_len: uint32;
+  uncompressed_len: uint32;
+  crc32: uint32;
+  reserved: uint32;
+}
+
+/// Reference to a previous catalog segment in an append-only delta chain.
+struct CatalogSegmentRef {
+  offset: uint64;
+  compressed_len: uint64;
+  uncompressed_len: uint64;
+  crc32: uint32;
+  codec: ubyte;
+  reserved0: ubyte;
+  reserved1: uint16;
+}
+
+/// Paged column layout (v1 default): 4,096-row pages + PGI1 page index + optional stripe dictionaries.
+table PagedColumnMeta {
+  data_offset: uint64;
+  data_len: uint64;
+  page_index: BlockSpan;
+  dict: BlockSpan;
+  fsst: BlockSpan;
+  zstd_dict: BlockSpan;
+  page_count: uint32;
+  physical_type: PhysicalType = Null;
+}
+
+/// Legacy block-stream column layout (used only when explicit Frame/ByteStreamSplit/Snappy is requested).
+table BlocksColumnMeta {
+  codec: ubyte;
+  encoding: ubyte;
+  blocks: [BlockSpan];
+}
+
+union ColumnLayout {
+  PagedColumnMeta,
+  BlocksColumnMeta,
+}
+
+enum DistinctKind : ubyte {
+  Unknown = 0,
+  Exact = 1,
+  Approximate = 2,
+}
+
+table ColumnChunkMeta {
+  uncompressed_len: uint64;
+  logical_bytes: uint64;
+  null_count: uint64;
+  distinct_kind: DistinctKind = Unknown;
+  distinct_value: uint64;
+  min_scalar: [ubyte];
+  max_scalar: [ubyte];
+  layout: ColumnLayout;
+  metadata: [KeyValue];
+}
+
+table StripeMeta {
+  stripe_id: uint64;
+  num_rows: uint64;
+  columns: [ColumnChunkMeta];
+}
+
+/// Pre-aggregated table-level column summary for O(1) planning and merged 1024-register HLL NDV.
+table TableColumnSummary {
+  null_count: uint64;
+  storage_bytes: uint64;
+  logical_bytes: uint64;
+  min_scalar: [ubyte];
+  max_scalar: [ubyte];
+  /// Merged 1024-register HyperLogLog (p = 10, 1 KiB) merged across stripes via element-wise max.
+  hll_registers: [ubyte];
+  exact_distinct_kind: DistinctKind = Unknown;
+  exact_distinct_value: uint64;
+}
+
+table ColumnWriteOption {
+  column: string (required);
+  encoding: string;
+  compression: string;
+}
+
+/// Advisory table write hints. Readers warn and ignore unknown values.
+table TableWriteOptions {
+  profile: string;
+  compression: string;
+  target_stripe_bytes: uint64;
+  has_target_stripe_bytes: bool = false;
+  target_column_chunk_bytes: uint64;
+  has_target_column_chunk_bytes: bool = false;
+  stripe_rows: uint64;
+  has_stripe_rows: bool = false;
+  column_options: [ColumnWriteOption];
+}
+
+table TableEntry {
+  name: string (required);
+  schema: Schema (required);
+  next_stripe_id: uint64;
+  total_rows: uint64;
+  total_storage_bytes: uint64;
+  stripes: [StripeMeta];
+  column_summaries: [TableColumnSummary];
+  options: TableWriteOptions;
+  metadata: [KeyValue];
+}
+
+enum DeltaOpKind : ubyte {
+  Unknown = 0,
+  PutTable = 1,
+  DropTable = 2,
+  AppendStripes = 3,
+}
+
+table CatalogDeltaOp {
+  kind: DeltaOpKind = Unknown;
+  table_name: string (required);
+  table: TableEntry;
+  stripes: [StripeMeta];
+  column_summaries: [TableColumnSummary];
+  added_rows: uint64;
+  added_storage_bytes: uint64;
+}
+
+table CatalogSegment {
+  version: uint16;
+  metadata: [KeyValue];
+  tables: [TableEntry];
+  base: CatalogSegmentRef;
+  ops: [CatalogDeltaOp];
+}
+
+file_identifier "GSDB";
+root_type CatalogSegment;

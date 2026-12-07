@@ -57,6 +57,31 @@ pub(super) enum ColumnEncoding {
     ByteStreamSplit,
 }
 
+impl ColumnEncoding {
+    pub(super) fn as_u8(self) -> u8 {
+        match self {
+            Self::Frame => 0,
+            Self::ForBitPack => 1,
+            Self::DeltaBitPack => 2,
+            Self::Rle => 3,
+            Self::ByteStreamSplit => 4,
+        }
+    }
+
+    pub(super) fn from_u8(v: u8) -> Result<Self, IoError> {
+        Ok(match v {
+            0 => Self::Frame,
+            1 => Self::ForBitPack,
+            2 => Self::DeltaBitPack,
+            3 => Self::Rle,
+            4 => Self::ByteStreamSplit,
+            _ => exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Goose block encoding tag {v}"
+            ))),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum EncodingChoice {
     #[default]
