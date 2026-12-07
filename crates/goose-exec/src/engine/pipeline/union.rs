@@ -186,6 +186,14 @@ pub(super) fn plan_union_schedule(
 struct SchedulerState {
     pending: VecDeque<BranchEstimate>,
     active_bytes: Vec<Option<u64>>,
+    wave_completed: usize,
+    worker_exited_blocked: bool,
+}
+
+fn pool_over_half(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.memory_pool
+        .as_ref()
+        .is_some_and(|pool| pool.is_bounded() && pool.reserved_bytes() > pool.limit_bytes() / 2)
 }
 
 fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
@@ -200,6 +208,7 @@ fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
 fn claim_next_branch(
     sched: &Mutex<SchedulerState>,
     extra_budget: u64,
+    flush_between_waves: bool,
     ctx: &ExecutionContext<'_>,
     done: &(dyn Fn() -> bool + Sync),
     failed: &AtomicBool,
@@ -208,15 +217,30 @@ fn claim_next_branch(
         return None;
     }
     let mut state = sched.lock();
+    if state.pending.is_empty() {
+        return None;
+    }
+    if state.active_bytes.is_empty()
+        && state.wave_completed > 0
+        && (state.worker_exited_blocked || (flush_between_waves && pool_over_half(ctx)))
+    {
+        // End the current wave so the outer loop can flush memory if needed and
+        // respawn full `wave_workers` concurrency for the remaining branches.
+        return None;
+    }
     let pos = state.pending.iter().position(|b| {
         if state.active_bytes.is_empty() {
-            // Always admit the first branch so forward progress is guaranteed.
+            // Always admit the first branch of a wave so forward progress is guaranteed.
             return true;
         }
         incremental_extra_bytes(&state.active_bytes, b.working_bytes)
             .is_some_and(|delta| delta <= extra_budget)
             && pool_allows_concurrent(b.working_bytes.unwrap_or(extra_budget), ctx)
-    })?;
+    });
+    let Some(pos) = pos else {
+        state.worker_exited_blocked = true;
+        return None;
+    };
     let branch = state.pending.remove(pos)?;
     state.active_bytes.push(branch.working_bytes);
     Some(branch)
@@ -231,6 +255,7 @@ fn release_branch(sched: &Mutex<SchedulerState>, branch: BranchEstimate) {
     {
         state.active_bytes.swap_remove(pos);
     }
+    state.wave_completed += 1;
 }
 
 /// Runs `inputs` according to `schedule` on the shared `MorselThreadPool`, returning
@@ -250,22 +275,31 @@ pub(super) fn run_parallel_union_branches(
     let sched = Mutex::new(SchedulerState {
         pending: VecDeque::from(schedule.ordered),
         active_bytes: Vec::with_capacity(schedule.max_concurrency),
+        wave_completed: 0,
+        worker_exited_blocked: false,
     });
     let failed = AtomicBool::new(false);
 
     while !failed.load(Ordering::Acquire) && !done() {
         let wave_workers = {
-            let state = sched.lock();
+            let mut state = sched.lock();
             if state.pending.is_empty() {
                 break;
             }
+            state.wave_completed = 0;
+            state.worker_exited_blocked = false;
             schedule.max_concurrency.min(state.pending.len())
         };
 
         MorselThreadPool::global().scope(wave_workers, &|_| {
-            while let Some(branch) =
-                claim_next_branch(&sched, schedule.extra_budget, ctx, done, &failed)
-            {
+            while let Some(branch) = claim_next_branch(
+                &sched,
+                schedule.extra_budget,
+                flush_between_waves,
+                ctx,
+                done,
+                &failed,
+            ) {
                 let result = ctx
                     .check_cancelled()
                     .and_then(|()| run_branch(branch.idx, &failed));
@@ -281,12 +315,7 @@ pub(super) fn run_parallel_union_branches(
 
         if flush_between_waves && !failed.load(Ordering::Acquire) {
             let has_more = !sched.lock().pending.is_empty();
-            if has_more
-                && ctx
-                    .memory_pool
-                    .as_ref()
-                    .is_some_and(|pool| pool.reserved_bytes() > pool.limit_bytes() / 2)
-            {
+            if has_more && pool_over_half(ctx) {
                 flush()?;
             }
         }
@@ -391,14 +420,8 @@ fn estimate_branch(
                 BuildSide::Right => (left.as_ref(), l_rows, right.as_ref(), r_rows),
                 BuildSide::Left(_) => (right.as_ref(), r_rows, left.as_ref(), l_rows),
             };
-            // For Inner joins, the planner places the smaller side on build_side.
-            let eff_build_rows = if *join_type == JoinType::Inner {
-                build_rows.min(probe_rows)
-            } else {
-                build_rows
-            };
             let build_row_w = estimated_row_bytes(&build_plan.schema_ref());
-            let ht_bytes = sat_rows_to_u64(eff_build_rows)
+            let ht_bytes = sat_rows_to_u64(build_rows)
                 .saturating_mul(build_row_w.saturating_add(16))
                 .saturating_mul(2);
 
@@ -419,7 +442,7 @@ fn estimate_branch(
                         let b_col = cardinality::bare(b_expr)?;
                         let p_ndv = cardinality::key_ndv(probe_plan, p_col, ctx.catalog)?;
                         let b_ndv = cardinality::key_ndv(build_plan, b_col, ctx.catalog)
-                            .map_or(eff_build_rows, |n| (n as f64).min(eff_build_rows));
+                            .map_or(build_rows, |n| (n as f64).min(build_rows));
                         Some((b_ndv / p_ndv.max(1) as f64).clamp(0.0, 1.0))
                     })
                     .reduce(f64::min);
@@ -651,10 +674,14 @@ mod tests {
 
         let in_flight = AtomicUsize::new(0);
         let max_in_flight = AtomicUsize::new(0);
+        let flush_calls = AtomicUsize::new(0);
         let done = || false;
-        let flush = || Ok(());
+        let flush = || {
+            flush_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        };
         let profiles =
-            run_parallel_union_branches(schedule, false, &ctx, &done, &flush, &|idx, _| {
+            run_parallel_union_branches(schedule, true, &ctx, &done, &flush, &|idx, _| {
                 let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                 max_in_flight.fetch_max(cur, Ordering::AcqRel);
                 std::thread::sleep(Duration::from_millis(10));
@@ -663,7 +690,58 @@ mod tests {
             })
             .expect("branches finish sequentially under pressure");
         assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
+        assert_eq!(
+            flush_calls.load(Ordering::Acquire),
+            1,
+            "flush must run between waves when pool stays above half capacity"
+        );
         assert_eq!(profiles.len(), 2);
+
+        // After flush relieves memory pressure, the next wave must respawn parallel workers.
+        let pool2 = MemoryPool::new(100 * MIB as usize);
+        pool2
+            .try_reserve(55 * MIB as usize, "initial-pressure")
+            .expect("reserve");
+        let ctx2 = ExecutionContext {
+            memory_pool: Some(pool2.clone()),
+            ..ExecutionContext::local(&cfg, &catalog)
+        };
+        let schedule_reentry = schedule_from_estimates(
+            vec![
+                branch(0, Some(4 * MIB)),
+                branch(1, Some(4 * MIB)),
+                branch(2, Some(4 * MIB)),
+            ],
+            4,
+            union_extra_budget(&ctx2),
+        )
+        .expect("3 light branches admit up to 3-way concurrency");
+        let wave2_in_flight = AtomicUsize::new(0);
+        let wave2_max_in_flight = AtomicUsize::new(0);
+        let flush2 = || {
+            pool2.release(55 * MIB as usize);
+            Ok(())
+        };
+        let profiles2 = run_parallel_union_branches(
+            schedule_reentry,
+            true,
+            &ctx2,
+            &done,
+            &flush2,
+            &|idx, _| {
+                let cur = wave2_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                wave2_max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(20));
+                wave2_in_flight.fetch_sub(1, Ordering::AcqRel);
+                Ok(dummy_profile(&format!("r-{idx}")))
+            },
+        )
+        .expect("post-flush wave finishes");
+        assert_eq!(profiles2.len(), 3);
+        assert!(
+            wave2_max_in_flight.load(Ordering::Acquire) >= 2,
+            "remaining branches must run in parallel after flush relieves pressure"
+        );
 
         // Error propagation stops cleanly and surfaces the error.
         let schedule_err = schedule_from_estimates(
