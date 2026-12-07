@@ -16,7 +16,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { createContentLoader, type SiteConfig } from 'vitepress'
 import { AUTHORS } from '../blog/authors'
-import { normalizeDate, normalizeList } from './blog'
+import { normalizeDate, normalizeList, type Post } from './blog'
 
 function escapeXml(value: string): string {
   return value
@@ -38,6 +38,7 @@ export async function writeRssFeed(
   glob: string,
   outFile: string,
   lang: 'en-US' | 'zh-CN',
+  extraPosts: Post[] = [],
 ): Promise<void> {
   const isZh = lang === 'zh-CN'
   const blogUrl = `${site}${isZh ? '/zh/blog/' : '/blog/'}`
@@ -48,7 +49,7 @@ export async function writeRssFeed(
     : 'GooseDB release announcements, engineering deep dives, and reproducible benchmarks.'
 
   const raw = await createContentLoader(glob, { excerpt: false }).load()
-  const posts = raw
+  const mdPosts = raw
     .filter((p) => !p.frontmatter.draft)
     .map((p) => ({
       title: String(p.frontmatter.title ?? ''),
@@ -59,6 +60,8 @@ export async function writeRssFeed(
       summary: String(p.frontmatter.summary ?? '').trim(),
     }))
     .sort((a, b) => b.date.localeCompare(a.date) || a.url.localeCompare(b.url))
+  const posts = [...mdPosts, ...extraPosts]
+    .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, 30)
 
   const itemsXml = posts

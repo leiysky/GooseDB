@@ -41,10 +41,10 @@ export function normalizeList(raw: unknown): string[] {
   return []
 }
 
-export function makePostsLoader(glob: string) {
+export function makePostsLoader(glob: string, extraPosts: Post[] = []) {
   return createContentLoader(glob, {
     transform(raw): Post[] {
-      return raw
+      const mdPosts = raw
         .filter((p) => !p.frontmatter.draft)
         .map((p) => ({
           title: String(p.frontmatter.title ?? ''),
@@ -56,6 +56,7 @@ export function makePostsLoader(glob: string) {
           translation: p.frontmatter.translation ? String(p.frontmatter.translation) : undefined,
         }))
         .sort((a, b) => b.date.localeCompare(a.date) || a.url.localeCompare(b.url))
+      return [...mdPosts, ...extraPosts].sort((a, b) => b.date.localeCompare(a.date))
     },
   })
 }

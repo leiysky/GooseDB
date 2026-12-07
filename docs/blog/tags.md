@@ -40,7 +40,7 @@ const grouped = computed(() => {
   <ul>
     <li v-for="post in group.items" :key="post.url">
       <span class="blog-date">{{ post.date }}</span> —
-      <a :href="withBase(post.url)">{{ post.title }}</a>
+      <a :href="withBase(post.url)" :target="post.url.endsWith('.html') ? '_self' : undefined">{{ post.title }}</a>
     </li>
   </ul>
 </div>

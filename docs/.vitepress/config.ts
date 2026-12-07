@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { defineConfig } from 'vitepress'
+import { STATIC_POSTS_EN, STATIC_POSTS_ZH } from '../blog/static-posts'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
@@ -142,7 +143,7 @@ export default defineConfig({
     }
   },
   async buildEnd(config) {
-    await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
-    await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')
+    await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US', STATIC_POSTS_EN)
+    await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN', STATIC_POSTS_ZH)
   },
 })

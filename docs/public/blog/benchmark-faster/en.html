@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>How do we know it actually got faster? · GooseDB</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#1d1d1f;--muted:#666;--rule:#e3e3e3;--panel:#f7f7f7;--code-bg:#f1f1f1;
+--blue:#257de0;--orange:#f47230;--neutral:rgba(0,0,0,.10);}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--fg:#ececec;--muted:#9c9c9c;--rule:#333;--panel:#202020;--code-bg:#262626;
+--blue:#338ced;--orange:#e76624;--neutral:rgba(255,255,255,.14);}}
+html{background:var(--bg);color:var(--fg)}
+body{margin:0 auto;max-width:720px;padding:48px 20px 80px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Segoe UI",Roboto,sans-serif;font-size:17px;line-height:1.85;letter-spacing:.01em}
+h1{font-size:30px;line-height:1.3;margin:0 0 8px}
+.byline{color:var(--muted);font-size:14px;margin:0 0 36px}
+h2{font-size:21px;margin:44px 0 12px}
+p{margin:0 0 16px} ul{margin:0 0 16px;padding-left:1.3em} li{margin:4px 0}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font-size:.88em;background:var(--code-bg);padding:1px 5px;border-radius:4px}
+strong{font-weight:650}
+.formula{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px;text-align:center;margin:20px 0;padding:10px;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+figure{margin:28px 0 32px}
+.widget{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:14px 16px 12px}
+.widget svg{display:block;width:100%;height:auto;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+figcaption{color:var(--muted);font-size:14px;line-height:1.6;margin-top:8px}
+.ctrl{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);margin-bottom:8px}
+.ctrl label{display:flex;align-items:center;gap:8px}
+.ctrl input[type=range]{width:150px;accent-color:var(--blue)}
+.ctrl b{color:var(--fg);font-weight:600;min-width:3.5em;display:inline-block}
+.seg button{font:inherit;color:var(--muted);background:transparent;border:1px solid var(--rule);padding:2px 10px;cursor:pointer}
+.seg button:first-child{border-radius:6px 0 0 6px} .seg button:last-child{border-radius:0 6px 6px 0}
+.seg button+button{border-left:0}
+.seg button[aria-pressed=true]{color:var(--bg);background:var(--fg);border-color:var(--fg)}
+.readout{font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--fg);margin-top:8px;min-height:3.4em}
+.readout .m{color:var(--muted)}
+svg text{font-size:11px;fill:var(--muted)}
+svg .t-fg{fill:var(--fg)} svg .t-w{fill:#fff}
+.grid{stroke:var(--rule);stroke-width:1} .axis{stroke:var(--muted);stroke-width:1}
+hr{border:0;border-top:1px solid var(--rule);margin:40px 0 20px}
+.foot{color:var(--muted);font-size:13px;line-height:1.7}
+.lang{margin:0 0 10px;font-size:13px;display:flex;justify-content:space-between;align-items:center}.lang a{color:var(--muted)}
+.cell{transition:fill-opacity .25s}
+.ring{fill:none;stroke:transparent;stroke-width:2.5}.ring.on{stroke:var(--fg)}
+svg g[role=button]{cursor:pointer;outline:none}svg g[role=button]:focus .ring{stroke:var(--blue)}
+sup{font-size:.7em;line-height:0}
+@media (prefers-reduced-motion:reduce){.cell{transition:none}}
+
+.refs{font-size:13px;line-height:1.65;color:var(--muted);padding-left:22px}.refs li{margin:4px 0}.refs a{color:inherit}sup.cite{font-size:11px;margin-left:1px}sup.cite a{text-decoration:none}
+</style>
+</head>
+<body>
+<article>
+<p class="lang"><a href="/blog/">← Blog</a><a href="/blog/benchmark-faster/zh.html" hreflang="zh-CN" lang="zh-CN">中文</a></p>
+<h1>How do we know it actually got faster?</h1>
+<p class="byline">GooseDB optimization notes · on method</p>
+
+<p>Remember the prefetch change from last time. Version 3 had a lovely T1 report card: none of its 5 queries got slower, DS78 was 3.2% faster and Q01 3.6% faster. Then it went to T2. Out of all 121 queries, 17 were slower in every one of 3 pairs. Q12 was 15.01% slower while its CPU went up by 0.2%.</p>
+<p>So “faster” is a statistical claim. Textbooks have a tidy answer for this kind of question: means, variances, σ/√n, a t-test, all on one page. Unfortunately, almost every line on that page needs an asterisk on our test machine. In this post we'll take our regression gate apart in the same order each time: what the textbook says, what we actually measured, and why the two disagree. Spoiler: <strong>every rule in the gate is there because something got past us once.</strong></p>
+
+<h2>The rules, up front</h2>
+<ul>
+  <li>Cold reads: drop the page cache before every timed run, and check that the input files really have 0 resident bytes</li>
+  <li>Alternate base and cand for 3 pairs and use the median of the paired Δ</li>
+  <li>Wall time: a regression means more than 3% slower and more than 20 ms slower</li>
+  <li>RSS: blocks a merge only above 1.10× and more than 64 MiB extra</li>
+  <li>T1 runs a small set of relevant queries; T2 runs all 121, against a pinned baseline, plus 5 anchor queries to check whether the machine has drifted</li>
+</ul>
+
+<h2>What does the textbook say?</h2>
+<p>Write the time of one run as t = μ + ε, where ε is noise with mean 0 and standard deviation σ. Comparing base and cand means comparing two μ's. The textbook tells you three things.</p>
+<p>First, pair your runs. Within a pair, Δ = cand / base − 1. If the two runs are independent, Δ has a standard deviation of about √2·σ. The reason to alternate is in this line:</p>
+<p class="formula">Var(C − B) = Var(C) + Var(B) − 2·Cov(C, B)</p>
+<p>Slow changes in the machine (temperature, background jobs and the like) land on both runs in a pair. That raises the covariance, and the subtraction cancels them.</p>
+<p>Second, repeat. Averaging n runs shrinks the standard deviation to σ/√n. We take the median instead, which costs a little: the median of 3 normal samples has a standard deviation of about 0.67σ, against 0.58σ for the mean. In exchange, outliers stop mattering.</p>
+<p>Third, draw a line. Say a single run has σ = 1%. One pair's Δ then has a standard deviation of about 1.41%, and a query that didn't change at all lands above 3% about 1.7% of the time. Take the median of 3 pairs and the standard deviation drops to about 0.95%, and under a normal approximation that probability falls to roughly 0.08% (Figure 1 simulates the cand / base ratio, which comes out slightly higher).</p>
+<p>Easy enough so far? Now for reality.</p>
+
+<h2>Reality 1: the noise has a tail</h2>
+<p>A normal distribution has thin tails: only 0.3% of it lies beyond 3σ on either side. Our timings weren't told. In the T2 run for v2 of an aggregation change, DS93's first pair had cand at 1,028.9 ms and base at 861.5 ms, a Δ of +19.43%. The next two pairs were +0.20% and +0.26%. The median of the three is +0.26%, perfectly clean. The mean is +6.6%, which is a regression.</p>
+<p>The median's breakdown point is 50%. Any one of 3 pairs can go bad without moving the result, which is why we only ever report medians. Queries don't all have the same noise, either. We estimated σ for each query from every cold run we had and set its noise line at max(2%, 20 ms, 3σ). That widened the line for 48 of the 121 queries, with DS26 the widest at 13.2%. DS02 is bimodal, so it gets judged by the σ within a single mode (6.1 ms).</p>
+
+<figure>
+<div class="widget" id="w-noise">
+  <div class="ctrl">
+    <label>σ / run <input type="range" id="ns-sig" min="0.2" max="4" step="0.1" value="1" aria-label="per-run noise"><b id="ns-sig-v">1.0%</b></label>
+    <label>true Δ <input type="range" id="ns-eff" min="-4" max="12" step="0.5" value="0" aria-label="true effect"><b id="ns-eff-v">0%</b></label>
+    <span class="seg" role="group" aria-label="noise shape"><button aria-pressed="true">normal</button><button aria-pressed="false">occasional spikes</button></span>
+  </div>
+  <svg id="ns-svg" viewBox="0 0 680 236" role="img" aria-label="Simulation: distribution of the measured Δ. Dashed line is a single pair, blue line is the median of 3 pairs, the orange dashed line is the +3% gate."></svg>
+  <div class="readout" id="ns-out" aria-live="polite"></div>
+</div>
+<figcaption>Figure 1. A simulation, not a measurement; the parameters are illustrative. Each run's time = true value × (1 + σ·normal noise), with base and cand alternated. “Occasional spikes” gives every run a 3% chance of being 20% slower, loosely modeled on DS93 above. “False alarms per 121-query run” assumes the queries are independent and only applies the 3% line, not the 20 ms floor.</figcaption>
+</figure>
+
+<p>Switch the noise to “occasional spikes” and watch: the single-pair false alarm rate jumps, while the median of 3 barely moves.</p>
+
+<h2>Reality 2: below 20 ms, percentages don't mean much</h2>
+<p>The textbook assumes noise scales with the signal, so σ is a fixed percentage. Real noise looks more like a + b·t, with a chunk of absolute jitter that has nothing to do with how long the query runs. Take that same run, where total time moved by only +0.19% across 121 queries, close enough to a dry run. For the 13 queries under 0.2 seconds, a single run's Δ had a standard deviation of 4.24%. For the 56 queries over 1 second it was 0.66%. <strong>For short queries, the percentage is mostly noise talking.</strong></p>
+<p>Examples aren't hard to find. In that run DS84 was 11.78% slower, which comes to 11.4 ms. In an earlier aggregation change, DS21 was 6.9% slower (4.3 ms) and DS30 3.0% slower (5.1 ms). So the wall-time gate is an AND of two conditions: more than 3%, and more than 20 ms.</p>
+<p>Memory works the same way. In that same change, DS20's peak RSS was 1.128×. That's over the 1.1× line, but it's only 46.1 MiB. A 3-pair re-check held steady at 1.130×, and we tracked it down to an aggregation operator opening too many partition tables on a small input. So the rule became “above 1.10× and more than 64 MiB extra.” That line has since caught a real one. In a later pre-aggregation change, DS59 got 10.77% faster while its RSS went from 833.4 MiB to 2,629.1 MiB (3.142×, +1,795.7 MiB). Faster, and not allowed in.</p>
+
+<h2>Reality 3: 121 coin flips</h2>
+<p>That 0.08% from earlier looks safe enough. The trouble is that we compare 121 queries at once. This is the textbook's multiple comparisons problem: even at a 1% false alarm rate per query, the chance that at least one of 121 goes off is 1 − 0.99<sup>121</sup> ≈ 70%. Bonferroni's fix<sup class="cite"><a href="#ref-1">[1]</a></sup> is to divide each query's significance level by 121, at which point a query that really is 3% slower becomes very hard to catch.</p>
+<p>Our compromise is a two-stage test. T2's first pass runs cand once per query: cheap, and loose. Any query over its own noise line is automatically promoted to 3 alternating pairs: expensive, and accurate. In the aggregation change's v2 run, only DS74 and DS93 were promoted, and they came back at +0.99% and +0.26%, both fine. Its first version was less lucky. Q16 was promoted and came back slower in all 3 pairs, base at 439.6 / 436.7 / 438.0 ms and cand at 466.5 / 481.5 / 488.6 ms. That's a median of +10.26%, with 9.51% more CPU. Not noise. The cause turned out to be aggregations with <code>COUNT(DISTINCT)</code> ending up with fewer partitions in the finalize phase. After the fix, v2 had Q16 at +0.22%.</p>
+<p>There's a subtler trap: drawing the line after you've seen the data. One report said anything within “+3.3% or +42 ms” passed, but those two numbers happened to be the largest values in that very run, not a threshold anyone had agreed on. By the line we had actually agreed on (2% and 20 ms back then), Q13 was at +2.10% / +41.4 ms, with pairs of +2.10%, +2.33% and −0.27%. Right on the line. So we wrote the rule down first and then reran: 5 more pairs on the same machine, median of all 8. It came out at +1.05% and passed. Statisticians call this guarding against optional stopping. In plain terms, <strong>you don't get to keep running until you like the answer.</strong></p>
+
+<h2>Reality 4: T1 isn't a random sample</h2>
+<p>Testing a subset only works if the subset represents the whole: either you sample at random, or the effect is about the same everywhere. A code change's effect is never spread evenly over 121 queries. It piles up in one kind of query.</p>
+<p>The prefetch change's v3 T1 was Q01, Q09, DS23, DS75 and DS78. They were picked because they should benefit, and all of them are fairly compute-heavy. None of the 17 regressions T2 found were among them. Most were pure I/O queries (Q12 used about 6.5 cores, its CPU barely moved, and it was 15.01% slower) or highly selective scans (Q06 keeps only 1.9% of its rows). Last time we covered why: the throttle had capped demand reads at 8 in flight. So the T1 set gained both kinds of query and v4's T1 grew to 12. This time it was stopped at T1: 6 queries more than 3% slower, Q09 by 13.75%.</p>
+
+<figure>
+<div class="widget" id="w-grid">
+  <div class="ctrl"><span>T1 set</span>
+    <span class="seg" role="group" aria-label="query set"><button aria-pressed="true">v3's T1 · 5</button><button aria-pressed="false">extended · 12</button><button aria-pressed="false">anchors · 5</button></span>
+  </div>
+  <svg id="grid-svg" viewBox="0 0 680 338" role="img" aria-label="Grid of all 121 queries, colored by the prefetch change's v3 measured Δ in T2: orange is slower, blue is faster, a triangle marks the 17 regressions. Outlined cells are the selected query set."></svg>
+  <div class="readout" id="grid-out" aria-live="polite"></div>
+</div>
+<figcaption>Figure 2. Measured data: the prefetch change's v3 T2 run over 121 queries. The first two rows are TPC-H Q01–Q22, the rest TPC-DS DS01–DS99. Color depth is the median Δ (capped at 10%), orange slower and blue faster; ▲ marks the 17 regressions. 49 queries were promoted to a 3-pair re-check in this run. The gate at the time was each query's own noise line (starting at 2%): 11 of the 17 were over 3%, the other 6 between 2.1% and 2.8%.</figcaption>
+</figure>
+
+<h2>Reality 5: the machine changes on its own</h2>
+<p>Back to the textbook's first point: alternating pairs cancel slow drift in the machine. But running all 121 queries cold in 3 alternating pairs takes 15–20 minutes per PR. To speed things up, T2 now runs cand once against a baseline pinned earlier (the script calls this <code>single_vs_pinned</code>), which takes about 3.5 minutes.</p>
+<p>The price is that the pairing is gone. The baseline was measured at some earlier point. If the machine has become 2% slower since then, that 2% lands, untouched, on every query's Δ, and running more times won't average it away. It isn't noise. It's bias. So every T2 run carries 5 anchor queries, Q09, DS04, DS23, DS75 and DS78, with base re-run on the spot and compared with the pinned value. If one drifts by more than 3%, the run is thrown out and redone, and cand doesn't get judged at all.</p>
+<p>So far the anchors haven't fired. In one batched run all 5 were within ±0.7%. The closest call was the aggregation change's v2 run, with DS75 at +2.30%, which is not all that far from the line.</p>
+
+<figure>
+<div class="widget" id="w-drift">
+  <div class="ctrl">
+    <label>machine drift <input type="range" id="dr-d" min="-5" max="5" step="0.25" value="0" aria-label="machine drift"><b id="dr-d-v">0%</b></label>
+    <span class="seg" role="group" aria-label="comparison"><button aria-pressed="true">pinned baseline</button><button aria-pressed="false">alternating pairs</button></span>
+  </div>
+  <svg id="drift-svg" viewBox="0 0 680 224" role="img" aria-label="Top row: drift of the 5 anchor queries' live base against the pinned baseline, with a gray ±3% band. Bottom row: Δ of all 121 queries against the baseline, orange where flagged as regressions."></svg>
+  <div class="readout" id="drift-out" aria-live="polite"></div>
+</div>
+<figcaption>Figure 3. Measured starting point, simulated drift. The dots come from the aggregation change's v2 T2 run: each query's single cand run against the pinned baseline, and the anchors' measured drift in that run. The slider pretends the whole machine got this much slower (or faster) and applies it to every dot. Hollow dots are under 20 ms in absolute terms and don't count.</figcaption>
+</figure>
+
+<p>Give it a drag. With +3% of drift, 50 of the 121 queries would be flagged as regressions, while the anchors had already gone off at +1%.</p>
+<p>The baseline needs care of its own. Every merged PR means pinning a new baseline from the new main, but we don't recompile. First we check that the merged main is byte-identical to the build we just tested in the execution engine and I/O code, then we pin that exact tested <code>.so</code> as the new baseline. A rebuild would add another variable, code layout for one, and we'd rather not give it the chance. By the same logic, if T1 skips LTO to save time, base and cand both have to be built that way.</p>
+
+<h2>Afterword: the gate is a list of past mistakes</h2>
+<p>The gate wasn't designed in a day. The first regression line was “10% and 0.1 seconds.” It tightened to “2% and 20 ms,” then to a noise line per query, and the merge gate is now 3% and 20 ms. RSS started at 1.1×, and the 64 MiB only arrived after DS20. Each change came from a query that had caught us out.</p>
+<p>Of course, 3% is still just a line, and something will always land near it. Once, a change measured 2.92% faster, where we'd agreed that 3% faster was worth a full 121-query run. That gap is invisible inside the noise of three pairs. All we could do was write the rule down first, run 3 more pairs so each order had 3, and decide on the median of all 6. It came out 2.53% faster, so no full run. Statistics doesn't give you certainty. It tells you how often you'll be wrong, and lets you choose in advance which way you'd rather be wrong. <strong>Faster isn't a number. It's a distribution.</strong> We're happy to argue about which of our rules are too loose and which are too strict.</p>
+<p>Next time we'll look at a different kind of line: a hard-coded 65% threshold in our aggregation. We swept it with synthetic data, and for narrow tables at 55–65% uniqueness the fixed threshold picked the wrong path, one 1.7–2.0× slower than the alternative. Why a fixed threshold builds a performance cliff is the subject of the next post.</p>
+
+<hr>
+<h2>References</h2>
+<ol class="refs">
+<li id="ref-1">O. J. Dunn. <i>Multiple Comparisons Among Means</i>. Journal of the American Statistical Association 56(293):52–64, 1961.</li>
+<li id="ref-2">T. Kalibera, R. Jones. <i>Rigorous Benchmarking in Reasonable Time</i>. ISMM 2013.</li>
+<li id="ref-3">T. Mytkowicz, A. Diwan, M. Hauswirth, P. F. Sweeney. <i>Producing Wrong Data Without Doing Anything Obviously Wrong!</i> ASPLOS 2009.</li>
+</ol>
+<p class="foot">Test setup: Alibaba Cloud ecs.i4g.8xlarge (16 physical cores / 32 threads, local NVMe SSD, fio read ceiling ≈ 3.1 GB/s); 121 TPC-H + TPC-DS SF100 queries; cold reads, base/cand alternated in 3 pairs, median.</p>
+</article>
+
+<script>
+(function(){
+"use strict";
+var NS="http://www.w3.org/2000/svg";
+var ZH=(document.documentElement.lang||"").indexOf("zh")===0;
+function el(tag,attrs,parent,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
+var COL=ZH?"：":": ";
+function $(id){return document.getElementById(id);}
+function clear(g){while(g.firstChild)g.removeChild(g.firstChild);}
+function sgn(x,d){return (x>0?"+":x<0?"−":"")+Math.abs(x).toFixed(d==null?2:d);}
+function pct(p){return p<0.0005?"<0.05%":p>=0.995?">99.5%":(p*100).toFixed(p<0.01?2:1)+"%";}
+var T=ZH?{
+  pair1:"1 对",med3:"3 对中位",gate:"gate +3%",truth:"真实 Δ",axisD:"测出来的 Δ",
+  flag:"判回退",nullHead:"如果这题其实没变（Δ = 0）",perT2:"121 题平均误报",atLeast:"至少误报一题",
+  miss:"漏报",fa:"这时判回退也算误报",q:"题",
+  faster:"快",slower:"慢",single:"单次 vs 固化基线",paired:"升级为 3 对交替复核",reg:"判为回退",cpu:"CPU",
+  t1a:"v3 的 T1 覆盖了 17 道回退中的",t1b:"道",t1c:"扩充后的 T1 覆盖了",anc:"锚点题：每轮 T2 都要重测 base，和固化基线比漂移",
+  hover:"悬停或点一个格子看详情",
+  ancRow:"5 道锚点：live base 相对固化基线",allRow:"121 题：cand 相对基线的 Δ",
+  flagged:"被判回退",small:"其中 Δ < 20 ms 的不算",maxA:"锚点最大偏移",ok:"本轮有效",void:"本轮作废，重跑",
+  pairedNote:"交替配对：漂移同时作用在一对里的 base 和 cand 上，相除就消掉了"
+}:{
+  pair1:"1 pair",med3:"median of 3",gate:"gate +3%",truth:"true Δ",axisD:"measured Δ",
+  flag:"flagged",nullHead:"If the query didn't actually change (Δ = 0)",perT2:"false alarms per 121-query run",atLeast:"at least one false alarm",
+  miss:"missed",fa:"any flag here is a false alarm",q:"",
+  faster:"faster",slower:"slower",single:"single run vs pinned baseline",paired:"promoted to 3 alternating pairs",reg:"regression",cpu:"CPU",
+  t1a:"v3's T1 covered",t1b:"of the 17 regressions",t1c:"The extended T1 covers",anc:"Anchors: base is re-measured every T2 run and compared with the pinned baseline",
+  hover:"Hover or tap a cell for details",
+  ancRow:"5 anchors: live base vs pinned",allRow:"121 queries: cand Δ vs baseline",
+  flagged:"flagged",small:"those under 20 ms don't count",maxA:"largest anchor drift",ok:"run is valid",void:"run is void, rerun",
+  pairedNote:"Alternating pairs: drift hits base and cand in the same pair, so it divides out"
+};
+
+/* deterministic PRNG so the figure doesn't flicker between redraws */
+function rng(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;var t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function gauss(r){var u=r()||1e-12,v=r();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+
+/* ---------- Widget 1: noise simulator (simulation, illustrative parameters) ---------- */
+(function(){
+  var svg=$("ns-svg");if(!svg)return;
+  var sIn=$("ns-sig"),eIn=$("ns-eff"),out=$("ns-out"),btns=document.querySelectorAll("#w-noise button");
+  var tail=0,N=20000,GATE=0.03,LO=-0.10,HI=0.16,BW=0.005,NB=Math.round((HI-LO)/BW);
+  var X0=40,X1=660,Y0=200,Y1=24;
+  function x(v){return X0+(v-LO)/(HI-LO)*(X1-X0);}
+  [-0.10,-0.05,0,0.05,0.10,0.15].forEach(function(v){el("line",{"class":"grid",x1:x(v),x2:x(v),y1:Y1,y2:Y0},svg);el("text",{x:x(v),y:Y0+16,"text-anchor":"middle"},svg,(v>0?"+":v<0?"−":"")+Math.abs(Math.round(v*100))+"%");});
+  el("line",{"class":"axis",x1:X0,x2:X1,y1:Y0,y2:Y0},svg);
+  el("text",{x:X1,y:Y0+32,"text-anchor":"end"},svg,T.axisD);
+  el("rect",{x:x(GATE),y:Y1,width:X1-x(GATE),height:Y0-Y1,fill:"var(--orange)","fill-opacity":0.08},svg);
+  el("line",{x1:x(GATE),x2:x(GATE),y1:Y1-6,y2:Y0,stroke:"var(--orange)","stroke-width":1.5,"stroke-dasharray":"5 4"},svg);
+  el("text",{x:x(GATE)+4,y:Y1-8},svg,T.gate);
+  var p1=el("polyline",{fill:"none",stroke:"var(--muted)","stroke-width":1.5,"stroke-dasharray":"3 3"},svg);
+  var p3=el("polyline",{fill:"none",stroke:"var(--blue)","stroke-width":2},svg);
+  var tl=el("line",{stroke:"currentColor","stroke-width":1,y1:Y1,y2:Y0,opacity:0.6},svg);
+  var tt=el("text",{"class":"t-fg",y:Y1+10},svg,T.truth);
+  el("line",{x1:X0+4,x2:X0+24,y1:14,y2:14,stroke:"var(--muted)","stroke-width":1.5,"stroke-dasharray":"3 3"},svg);el("text",{x:X0+28,y:18},svg,T.pair1);
+  el("line",{x1:X0+84,x2:X0+104,y1:14,y2:14,stroke:"var(--blue)","stroke-width":2},svg);el("text",{x:X0+108,y:18},svg,T.med3);
+  function run(r,mu,sig){var v=mu*(1+sig*gauss(r));if(tail&&r()<0.03)v*=1.2;return v;}
+  function sim(sig,eff){
+    var r=rng(20261207),one=[],med=[];
+    for(var i=0;i<N;i++){var d=[];for(var k=0;k<3;k++){var b,c;if(k&1){c=run(r,1+eff,sig);b=run(r,1,sig);}else{b=run(r,1,sig);c=run(r,1+eff,sig);}d.push(c/b-1);}
+      one.push(d[0]);d.sort(function(a,b){return a-b;});med.push(d[1]);}
+    return {one:one,med:med};}
+  function rate(a){var n=0;for(var i=0;i<a.length;i++)if(a[i]>GATE)n++;return n/a.length;}
+  function hist(a){var h=new Array(NB).fill(0);a.forEach(function(v){var i=Math.floor((v-LO)/BW);if(i>=0&&i<NB)h[i]++;});return h;}
+  function line(h,mx){var pts=[];for(var i=0;i<NB;i++){var y=Y0-h[i]/mx*(Y0-Y1-14);pts.push(x(LO+i*BW)+","+y,x(LO+(i+1)*BW)+","+y);}return pts.join(" ");}
+  function update(){
+    var sig=+sIn.value/100,eff=+eIn.value/100;
+    $("ns-sig-v").textContent=(sig*100).toFixed(1)+"%";$("ns-eff-v").textContent=sgn(eff*100,1)+"%";
+    var s=sim(sig,eff),z=eff===0?s:sim(sig,0),h1=hist(s.one),h3=hist(s.med),mx=Math.max.apply(null,h1.concat(h3))||1;
+    p1.setAttribute("points",line(h1,mx));p3.setAttribute("points",line(h3,mx));
+    var tx=x(Math.max(LO,Math.min(HI,eff)));tl.setAttribute("x1",tx);tl.setAttribute("x2",tx);
+    tt.setAttribute("x",tx+(eff>0.1?-4:4));tt.setAttribute("text-anchor",eff>0.1?"end":"start");
+    var r1=rate(s.one),r3=rate(s.med),n1=rate(z.one),n3=rate(z.med);
+    var head=eff>GATE?(T.miss+COL+T.pair1+" "+pct(1-r1)+" · "+T.med3+" "+pct(1-r3)):(T.flag+COL+T.pair1+" "+pct(r1)+" · "+T.med3+" "+pct(r3)+(eff!==0?" <span class='m'>("+T.fa+")</span>":""));
+    out.innerHTML=(ZH?"<span class='m'>真实 Δ "+sgn(eff*100,1)+"% →</span> ":"<span class='m'>true Δ "+sgn(eff*100,1)+"% →</span> ")+head+"<br>"+
+      "<span class='m'>"+T.nullHead+" · "+T.perT2+COL+"</span>"+T.pair1+" "+(121*n1).toFixed(2)+" · "+T.med3+" "+(121*n3).toFixed(2)+
+      " <span class='m'>· "+T.atLeast+COL+"</span>"+pct(1-Math.pow(1-n1,121))+" / "+pct(1-Math.pow(1-n3,121));}
+  sIn.addEventListener("input",update);eIn.addEventListener("input",update);
+  btns.forEach(function(b,i){b.addEventListener("click",function(){tail=i;btns.forEach(function(o,j){o.setAttribute("aria-pressed",j===i?"true":"false");});update();});});
+  update();
+})();
+
+/* ---------- Widget 2: 121-query grid, prefetch change v3 T2 (real data, msg 0adf07ba JSON) ---------- */
+(function(){
+  var svg=$("grid-svg");if(!svg)return;
+  /* [median wall Δ%, median Δ ms, median CPU Δ%, flags: 1 = promoted to 3 pairs, 2 = regression] in Q01..Q22, DS01..DS99 order */
+  var V3=[[-3.67,-86.6,2.4,1],[-0.93,-3.1,1.1,0],[-3.28,-76.7,1.8,0],[9.97,125.5,5.5,3],[-3.17,-85.9,1.9,0],[8.53,119.0,0.6,3],[1.98,55.6,2.3,0],[1.57,52.5,2.9,0],[-0.69,-29.2,2.4,0],[-0.31,-8.8,1.6,0],[-3.51,-11.7,0.5,0],[15.01,276.3,0.2,3],[-0.91,-18.5,0.2,0],[2.57,65.6,3.0,3],[2.81,60.8,3.4,3],[-1.33,-5.8,0.2,0],[-1.69,-46.3,1.8,1],[1.44,34.0,1.0,0],[3.43,88.4,3.5,3],[1.74,40.6,2.3,0],[5.36,256.6,0.8,3],[-2.25,-15.1,1.7,0],[-5.59,-13.9,1.5,0],[-0.54,-4.8,2.5,1],[-1.14,-10.5,2.2,0],[-5.46,-181.0,1.0,0],[-0.31,-5.5,1.9,0],[0.94,6.3,1.8,0],[11.41,147.3,2.8,3],[0.49,2.7,1.9,0],[0.78,32.7,1.0,0],[-1.44,-6.8,2.0,0],[-3.77,-74.6,1.6,0],[-0.52,-1.6,3.4,1],[0.62,10.4,2.4,1],[-1.27,-40.1,2.0,0],[-0.52,-0.7,-2.4,0],[-0.46,-0.5,2.4,1],[-7.43,-79.2,2.2,0],[2.83,11.3,1.2,1],[-0.52,-5.2,2.4,1],[-0.23,-0.3,0.9,1],[4.57,3.0,3.3,0],[0.82,4.0,1.8,0],[-0.09,-4.5,1.2,0],[2.47,29.8,1.8,3],[-1.72,-20.0,2.7,0],[3.8,7.7,2.8,1],[10.97,131.0,2.8,3],[-7.08,-114.4,0.6,1],[-5.38,-63.5,2.7,1],[4.63,8.4,-0.4,0],[-7.3,-62.8,1.7,0],[4.99,2.8,3.1,0],[3.01,37.7,3.4,3],[-4.75,-27.7,2.8,1],[-1.86,-13.8,0.7,0],[0.42,5.3,2.9,1],[-0.38,-1.1,1.7,0],[-0.66,-8.5,0.1,0],[-0.78,-2.9,0.1,0],[-2.65,-4.7,0.4,0],[-0.2,-0.1,0.1,0],[-0.29,-2.6,2.6,0],[-2.17,-11.8,2.5,0],[1.12,14.3,2.7,0],[3.37,10.0,2.2,0],[-11.07,-119.2,2.2,1],[-2.79,-57.1,1.6,0],[-7.56,-80.9,3.7,1],[7.45,136.2,2.8,3],[-4.06,-33.6,3.1,0],[-0.94,-32.8,1.5,0],[-0.74,-6.9,2.2,0],[-4.41,-32.5,3.2,1],[-2.14,-17.7,2.3,0],[-0.09,-0.8,2.7,1],[2.78,35.7,3.5,3],[-2.36,-11.6,1.3,0],[-0.62,-7.8,3.0,0],[-2.28,-33.8,0.6,0],[2.13,28.1,3.3,3],[-0.24,-2.7,1.9,0],[-5.54,-15.1,1.3,1],[-3.78,-27.8,3.4,1],[-0.97,-21.6,1.6,0],[-2.59,-36.5,2.7,0],[-5.51,-26.6,3.4,1],[-0.69,-50.7,0.3,0],[4.53,59.6,2.9,3],[1.11,4.6,2.5,0],[-0.94,-9.1,1.1,1],[-3.63,-49.0,2.6,1],[-1.9,-10.1,1.0,0],[-4.18,-23.5,3.0,1],[-4.89,-76.7,0.5,0],[-0.53,-14.3,1.0,0],[-1.51,-26.3,2.0,1],[0.27,3.9,2.0,1],[-2.88,-126.2,1.8,0],[-12.77,-140.3,1.4,0],[-3.07,-69.9,1.5,0],[-0.57,-1.4,-1.7,1],[-0.62,-3.2,1.9,1],[-3.4,-6.6,3.2,0],[0.7,0.7,1.7,0],[6.04,30.6,3.4,3],[-0.58,-1.6,3.0,0],[-1.15,-14.8,0.1,0],[-2.58,-16.8,0.0,0],[-2.44,-17.7,3.0,1],[-3.14,-3.3,4.1,1],[0.91,0.5,0.9,0],[0.29,1.0,2.5,0],[2.73,23.7,1.6,3],[0.69,2.4,4.3,0],[-0.3,-2.0,2.4,0],[-1.14,-4.6,4.1,1],[-0.26,-4.1,2.3,0],[-0.88,-9.7,2.7,0],[-1.94,-7.7,0.4,1]];
+  var names=[];for(var i=1;i<=22;i++)names.push("Q"+(i<10?"0":"")+i);for(i=1;i<=99;i++)names.push("DS"+(i<10?"0":"")+i);
+  var SETS=[["DS75","DS78","DS23","Q09","Q01"],["Q12","Q06","Q21","DS07","DS27","DS49","DS04","DS78","Q01","DS75","Q09","DS23"],["Q09","DS04","DS23","DS75","DS78"]];
+  var out=$("grid-out"),btns=document.querySelectorAll("#w-grid button"),C=11,W=58,H=26,OX=21,OY=8,cells=[],cur=0,sel=-1;
+  names.forEach(function(n,i){
+    var cx=OX+(i%C)*W,cy=OY+Math.floor(i/C)*(H+4),d=V3[i],a=Math.min(Math.abs(d[0])/10,1)*0.85+0.08;
+    var g=el("g",{tabindex:0,role:"button","aria-label":n},svg);
+    var r=el("rect",{"class":"cell",x:cx,y:cy,width:W-4,height:H,rx:3,fill:d[0]>0?"var(--orange)":"var(--blue)","fill-opacity":Math.abs(d[0])<0.5?0.06:a},g);
+    var t=el("text",{"class":(Math.abs(d[0])>6?"t-w":"t-fg"),x:cx+(W-4)/2,y:cy+17,"text-anchor":"middle","font-weight":d[3]&2?700:400},g,n+(d[3]&2?"▲":""));
+    var o=el("rect",{"class":"ring",x:cx-1.5,y:cy-1.5,width:W-1,height:H+3,rx:4},g);
+    g.addEventListener("mouseenter",function(){show(i);});g.addEventListener("focus",function(){show(i);});g.addEventListener("click",function(){show(i);});
+    cells.push({o:o,n:n});});
+  function summary(){
+    var s=SETS[cur],reg=s.filter(function(n){return V3[names.indexOf(n)][3]&2;});
+    if(cur===0)return T.t1a+" <b>"+reg.length+"</b> "+T.t1b+(ZH?"。":".");
+    if(cur===1)return T.t1c+" "+reg.length+" "+(ZH?"道：":"of them: ")+reg.join(", ");
+    return T.anc;}
+  function show(i){
+    sel=i;var d=V3[i];
+    out.innerHTML=summary()+"<br><b>"+names[i]+"</b> "+sgn(d[0])+"% ("+sgn(d[1],1)+" ms) <span class='m'>· "+T.cpu+"</span> "+sgn(d[2],1)+"% <span class='m'>· "+(d[3]&1?T.paired:T.single)+"</span>"+(d[3]&2?" · <b>"+T.reg+"</b>":"");}
+  function setMode(k){cur=k;btns.forEach(function(b,j){b.setAttribute("aria-pressed",j===k?"true":"false");});
+    cells.forEach(function(c){c.o.setAttribute("class","ring"+(SETS[k].indexOf(c.n)>=0?" on":""));});
+    if(sel>=0)show(sel);else out.innerHTML=summary()+"<br><span class='m'>"+T.hover+"</span>";}
+  btns.forEach(function(b,i){b.addEventListener("click",function(){setMode(i);});});
+  setMode(0);
+})();
+
+/* ---------- Widget 3: anchor drift (real aggregation-change v2 per-query Δ + simulated machine drift) ---------- */
+(function(){
+  var svg=$("drift-svg");if(!svg)return;
+  /* [single-run Δ% vs pinned baseline, pinned base median ms] for aggregation-change v2 T2 (msg 53dd6ac7 JSON) */
+  var NAGG=[[0.13,2345],[-2.01,341],[2.24,2362],[-0.83,1265],[0.53,2667],[0.04,1394],[0.18,2806],[-0.37,3314],[-0.59,4196],[0.03,2823],[-0.64,336],[-0.04,1837],[1.98,1947],[-0.08,2556],[0.09,2139],[0.22,440],[0.22,2737],[0.01,2370],[0.18,2576],[0.29,2333],[-0.41,4789],[0.19,656],[6.32,225],[-0.05,389],[-0.21,924],[0.45,3063],[0.15,1711],[-0.62,645],[-1.2,1293],[0.18,551],[0.0,2877],[-0.97,398],[-0.21,1831],[-0.69,315],[0.06,1674],[1.82,2583],[1.95,125],[-0.32,102],[1.48,930],[-0.64,369],[-0.02,993],[1.72,106],[-5.66,63],[1.68,474],[0.45,4487],[-0.46,1201],[0.54,1102],[-0.78,194],[-0.12,1151],[0.24,1417],[0.15,1042],[4.39,169],[-0.62,790],[-1.34,53],[0.05,1241],[0.31,428],[-0.11,653],[0.82,1243],[0.03,292],[1.64,1172],[0.11,356],[-1.34,173],[-3.29,28],[0.23,919],[1.34,417],[-0.24,1159],[0.97,296],[0.52,920],[1.32,1332],[-0.03,965],[0.04,1824],[0.03,708],[0.28,3401],[-0.21,926],[0.12,703],[-0.13,801],[-0.59,927],[-0.31,1270],[1.3,456],[-0.12,1253],[0.76,1281],[-0.1,1299],[-0.05,1130],[-2.93,237],[-0.03,700],[0.12,2133],[-0.67,1279],[-0.16,473],[0.18,6251],[0.0,1285],[0.55,331],[0.61,857],[0.26,1336],[-1.83,498],[1.03,406],[0.99,1415],[-0.44,2532],[0.3,1697],[-0.18,1417],[1.07,4033],[0.21,953],[0.15,2282],[-5.65,234],[0.02,512],[-0.63,183],[11.78,97],[-0.54,505],[0.96,271],[1.43,1188],[1.03,555],[-0.34,708],[-2.25,87],[-4.03,56],[0.18,323],[0.26,861],[0.0,346],[0.54,636],[1.23,275],[-0.25,1496],[-0.04,1092],[-2.35,366]];
+  var ANC=[["Q09",-0.36],["DS04",-0.06],["DS23",0.45],["DS75",2.30],["DS78",1.30]];
+  var dIn=$("dr-d"),out=$("drift-out"),btns=document.querySelectorAll("#w-drift button"),paired=0;
+  var LO=-8,HI=20,X0=40,X1=660;
+  function x(v){return X0+(Math.max(LO,Math.min(HI,v))-LO)/(HI-LO)*(X1-X0);}
+  [-5,0,5,10,15,20].forEach(function(v){el("line",{"class":"grid",x1:x(v),x2:x(v),y1:20,y2:200},svg);el("text",{x:x(v),y:216,"text-anchor":"middle"},svg,(v>0?"+":v<0?"−":"")+Math.abs(v)+"%");});
+  el("text",{"class":"t-fg",x:X0,y:14},svg,T.ancRow);
+  el("rect",{x:x(-3),y:22,width:x(3)-x(-3),height:44,fill:"var(--neutral)"},svg);
+  el("text",{"class":"t-fg",x:X0,y:92},svg,T.allRow);
+  el("line",{x1:x(3),x2:x(3),y1:98,y2:200,stroke:"var(--orange)","stroke-width":1.5,"stroke-dasharray":"5 4"},svg);
+  el("text",{x:x(3)+4,y:108},svg,T.gate+" & > 20 ms");
+  el("line",{"class":"axis",x1:X0,x2:X1,y1:200,y2:200},svg);
+  var layer=el("g",{},svg),r=rng(7);
+  var jit=NAGG.map(function(){return 116+r()*76;});
+  function update(){
+    var d=+dIn.value;$("dr-d-v").textContent=sgn(d,2)+"%";clear(layer);
+    var eff=paired?0:d,n=0,nsmall=0,mx=0;
+    ANC.forEach(function(a,i){var v=((1+a[1]/100)*(1+eff/100)-1)*100;mx=Math.max(mx,Math.abs(v));
+      var bad=Math.abs(v)>3,cx=x(v),cy=30+i*8;
+      el("circle",{cx:cx,cy:cy,r:4,fill:bad?"var(--orange)":"var(--blue)"},layer);
+      el("text",{x:cx+(v>14?-7:7),y:cy+4,"text-anchor":v>14?"end":"start","font-size":"9.5"},layer,a[0]);});
+    NAGG.forEach(function(q,i){var v=((1+q[0]/100)*(1+eff/100)-1)*100,ms=q[1]*v/100,big=ms>20,f=v>3&&big;
+      if(f)n++;else if(v>3)nsmall++;
+      el("circle",{cx:x(v),cy:jit[i],r:3,fill:f?"var(--orange)":big?"var(--blue)":"none",stroke:f?"var(--orange)":"var(--blue)","stroke-width":1,"fill-opacity":f?0.95:0.55},layer);});
+    var valid=mx<=3;
+    out.innerHTML=(paired?"<span class='m'>"+T.pairedNote+"</span><br>":"")+
+      "<span class='m'>"+T.flagged+COL+"</span><b>"+n+"</b>/121"+(nsmall?" <span class='m'>"+(ZH?"（另有 "+nsmall+" 题 Δ > 3% 但不到 20 ms，不算）":"(plus "+nsmall+" over 3% but under 20 ms, which don't count)")+"</span>":"")+
+      (paired?"":"<br><span class='m'>"+T.maxA+COL+"</span>"+mx.toFixed(2)+"% → "+(valid?T.ok:"<b>"+T.void+"</b>"));}
+  dIn.addEventListener("input",update);
+  btns.forEach(function(b,i){b.addEventListener("click",function(){paired=i;btns.forEach(function(o,j){o.setAttribute("aria-pressed",j===i?"true":"false");});update();});});
+  update();
+})();
+})();
+</script>
+</body>
+</html>

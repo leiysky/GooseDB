@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>Giving a query a heart monitor · GooseDB</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#1d1d1f;--muted:#666;--rule:#e3e3e3;--panel:#f7f7f7;--code-bg:#f1f1f1;--card:#fff;--dotc:rgba(0,0,0,.13);
+--blue:#257de0;--orange:#f47230;--neutral:rgba(0,0,0,.10);}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--fg:#ececec;--muted:#9c9c9c;--rule:#333;--panel:#202020;--code-bg:#262626;--card:#2a2a2a;--dotc:rgba(255,255,255,.10);
+--blue:#338ced;--orange:#e76624;--neutral:rgba(255,255,255,.14);}}
+html{background:var(--bg);color:var(--fg)}
+body{margin:0 auto;max-width:720px;padding:48px 20px 80px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Segoe UI",Roboto,sans-serif;font-size:17px;line-height:1.85;letter-spacing:.01em}
+h1{font-size:30px;line-height:1.3;margin:0 0 8px}
+.byline{color:var(--muted);font-size:14px;margin:0 0 36px}
+h2{font-size:21px;margin:44px 0 12px}
+p{margin:0 0 16px} ul{margin:0 0 16px;padding-left:1.3em} li{margin:4px 0}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font-size:.88em;background:var(--code-bg);padding:1px 5px;border-radius:4px}
+strong{font-weight:650}
+pre{font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--code-bg);border-radius:8px;padding:12px 14px;overflow-x:auto;margin:0 0 18px}
+.formula{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px;text-align:center;margin:20px 0;padding:10px;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+figure{margin:28px 0 32px}
+.widget{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:14px 16px 12px}
+.widget svg{display:block;width:100%;height:auto;color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC","Segoe UI",Roboto,sans-serif;touch-action:none}
+figcaption{color:var(--muted);font-size:14px;line-height:1.6;margin-top:8px}
+.ctrl{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);margin-bottom:8px}
+.ctrl label{display:flex;align-items:center;gap:8px}
+.ctrl input[type=range]{width:150px;accent-color:var(--blue)}
+.ctrl input.wide{width:100%;flex:1;min-width:200px}
+.ctrl b{color:var(--fg);font-weight:600;min-width:3.5em;display:inline-block}
+.btn{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--rule);border-radius:6px;padding:2px 10px;cursor:pointer}
+.btn[aria-pressed=true]{color:var(--bg);background:var(--fg);border-color:var(--fg)}
+.readout{font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--fg);margin-top:8px;min-height:3.4em}
+.readout .m{color:var(--muted)}
+.tag{display:inline-block;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);border:1px solid var(--rule);border-radius:4px;padding:0 6px;margin-left:auto}
+svg text{font-size:11px;fill:var(--muted)}
+svg .t-fg{fill:var(--fg)}
+.grid{stroke:var(--rule);stroke-width:1} .axis{stroke:var(--muted);stroke-width:1}
+.playhead{stroke:var(--fg);stroke-width:1.2;opacity:.7}
+.dot{fill:var(--dotc)}
+.card{fill:var(--card);stroke:var(--rule);stroke-width:1;filter:drop-shadow(0 1px 2px rgba(0,0,0,.08))}
+.node .ck{fill:var(--fg);font-size:11px;font-weight:600}
+.node .cs{fill:var(--muted);font-size:10.5px}
+.node.wait{opacity:.38}
+.node.run .card{stroke:var(--blue);stroke-width:1.6}
+.edge{fill:none;stroke:var(--rule);stroke-width:1.2;stroke-linecap:butt;transition:stroke-width .15s}
+.edge.done{stroke:var(--muted);opacity:.45}
+.edge.on{stroke:var(--blue);opacity:.9}
+.edge.gap{stroke-dasharray:3 3}
+.elab{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;fill:var(--fg)}
+.hl{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px;font-weight:650;fill:var(--fg)}
+.hl2{font-size:12px;fill:var(--fg)}
+.hl3{font-size:11.5px;fill:var(--muted)}
+.memA{fill:var(--blue);opacity:.22;stroke:var(--blue);stroke-width:1}
+.cpuL{fill:none;stroke:var(--orange);stroke-width:1.2;opacity:.9}
+.truth{fill:var(--neutral)}
+.avgL{stroke:var(--muted);stroke-width:1;stroke-dasharray:4 3}
+.ctrS{fill:var(--blue);fill-opacity:.15;stroke:var(--blue);stroke-width:1.6}
+.gaugeL{fill:none;stroke:var(--orange);stroke-width:1.4}
+.gaugeD{fill:var(--orange);stroke:var(--panel);stroke-width:1.5}
+.hatch{stroke:var(--muted);stroke-width:1.2;opacity:.6}
+@media (prefers-reduced-motion:reduce){.edge{transition:none}}
+hr{border:0;border-top:1px solid var(--rule);margin:40px 0 20px}
+.foot{color:var(--muted);font-size:13px;line-height:1.7}
+.lang{margin:0 0 10px;font-size:13px;display:flex;justify-content:space-between;align-items:center}.lang a{color:var(--muted)}
+
+.refs{font-size:13px;line-height:1.65;color:var(--muted);padding-left:22px}.refs li{margin:4px 0}.refs a{color:inherit}sup.cite{font-size:11px;margin-left:1px}sup.cite a{text-decoration:none}
+</style>
+</head>
+<body>
+<article>
+<p class="lang"><a href="/blog/">← Blog</a><a href="/blog/query-heart-monitor/zh.html" hreflang="zh-CN" lang="zh-CN">中文</a></p>
+<h1>Giving a query a heart monitor</h1>
+<p class="byline">GooseDB optimization log · Tooling</p>
+
+<p>One day we had a small thought: could we draw how data actually flows while a query runs? Which operator moves how many bytes at what moment, and how much is piling up in memory.</p>
+<p>Our first reaction was that we already have that. It's called <code>EXPLAIN ANALYZE</code>. Q9 has 15 operators, and we can account for every row and every byte on every edge, exactly. Then we actually drew the trace, and it turned out <code>EXPLAIN ANALYZE</code> gives you the area under the curve, not the heartbeat. This post covers how we designed the sampling format, why it only stores cumulative counters, what the sampling itself cost, and the places where real TPC-H Q1 and Q9 traces disagree with the textbook.</p>
+
+<h2>EXPLAIN ANALYZE gives you the area</h2>
+<p>Theory first. The textbook gives you two tools for watching a query: a cost model before it runs, and <code>EXPLAIN ANALYZE</code> after. Both deal in totals: rows out, bytes out, time spent, per operator.</p>
+<p>Put mathematically, if r(t) is the flow on an edge, <code>EXPLAIN ANALYZE</code> reports ∫r(t)dt over the whole query. Integrals are lovely. Every conservation check depends on one. But an integral throws away the shape. A 14.6-second query whose heart stops for 3 seconds in the middle can have exactly the same integral as one that runs at an even pace. (Spoiler: Q9 is the first kind.)</p>
+<p>So we want r(t) itself, which means sampling over time.</p>
+
+<h2>What does goose-flow-v0 look like?</h2>
+<p>It's deliberately boring: JSONL, one frame every 100 ms.</p>
+<ul>
+  <li>A header line: <code>format</code>, <code>synthetic</code>, <code>query_hash</code> (an FNV-1a digest, so the SQL text is never stored), <code>commit</code>, <code>sample_ms</code>, <code>workers</code>, and the whole plan (nodes, children, pipeline ids)</li>
+  <li>Operator rows: one per operator × worker, with cumulative <code>rows_in / rows_out / bytes_in / bytes_out</code></li>
+  <li>Worker rows (<code>op: null</code>): <code>mem_bytes</code>, <code>disk_bytes</code>, <code>s3_bytes_read</code>, <code>cpu_busy</code>, plus an optional <code>prefetch_bytes</code></li>
+</ul>
+<pre>{"t_ms":13423,"worker":"w0","op":"n9","kind":"HashJoin(lineitem)",
+ "rows_in":35038795,"rows_out":17798504,"bytes_in":2467740255,"bytes_out":1585561856}</pre>
+<p>It's off by default. You need both <code>GOOSE_FLOW_SAMPLE_MS</code> and <code>GOOSE_FLOW_SAMPLE_OUT</code>. Set only the first and you get a warning and no sampling, rather than a surprise file in whatever directory you happened to be in.</p>
+<p>One definition matters up front. <code>mem_bytes</code> is what the query's MemoryPool has reserved, which we label "pool reserved": hash tables, aggregation state, sort, exchange and spill buffers. It does not include streaming scan decode buffers, and it is not process RSS. That's how Q1 can decode 56.8 GB with a pool reserved peak of 4.23 MB.</p>
+<p>Two design choices deserve their own section. Counters are only ever stored as cumulative values, and the viewer derives rates by subtracting adjacent frames. And if two frames are more than 1.5 × <code>sample_ms</code> apart, that's a gap. It gets drawn hatched and is never interpolated.</p>
+
+<h2>Why only cumulative counters?</h2>
+<p>Recall Nyquist–Shannon<sup class="cite"><a href="#ref-1">[1]</a></sup>. Sampling every 100 ms is 10 Hz, so the highest frequency you can reconstruct is 5 Hz. Operators emit data in batches, though, so at millisecond scale r(t) is a square wave, far above 5 Hz. If each frame reads "the rate right now" (a gauge), you're sampling a high-frequency signal at 10 Hz and you get aliasing. You might read 0 every single time, or you might read ten times the average.</p>
+<p>Differencing a cumulative counter is a different animal. (C(t₂) − C(t₁)) / (t₂ − t₁) is the exact mean of r(t) over the window. Signal-processing people call that a boxcar filter: low-pass first, then sample, which is precisely what anti-aliasing is supposed to do. You lose detail below 100 ms. <strong>The window average is exact, and no byte goes missing.</strong></p>
+<p>The difference gets starker when a sample is dropped. A gauge with a missing point can only interpolate and hope. A counter just subtracts at the next frame and knows exactly how much passed in those 200 ms. We still don't interpolate. The gap is hatched, which tells the reader honestly how far apart the frames were and admits we don't know what happened in between.</p>
+
+<figure>
+<div class="widget" id="w-cc">
+  <div class="ctrl">
+    <label>batch period <input type="range" id="cc-p" min="30" max="250" step="10" value="100" aria-label="batch period"><b id="cc-p-v">100 ms</b></label>
+    <button class="btn" id="cc-miss" aria-pressed="false">drop the 1.0 s sample</button>
+    <span class="tag">illustrative · synthetic data</span>
+  </div>
+  <svg id="cc-svg" viewBox="0 0 680 220" role="img" aria-label="Illustration: an operator emits a batch at a fixed period; grey bars are the true rate. Orange dots read the instantaneous rate every 100 ms; blue steps are window averages from differencing a cumulative counter."></svg>
+  <div class="readout" id="cc-out" aria-live="polite"></div>
+</div>
+<figcaption>Figure 1. Illustrative, synthetic data: an operator emits one batch per period, each lasting 20 ms, averaging 1 GB/s (dashed line). Grey is the true rate, orange reads the instantaneous rate every 100 ms, blue steps come from differencing a cumulative counter. The default period is exactly 100 ms, so every gauge sample lands between batches and reads 0. Drag the period, then try dropping a sample.</figcaption>
+</figure>
+
+<h2>The monitor isn't free either</h2>
+<p>Physicists have long warned that measuring a thing disturbs it, and databases are no exception. The design doc set a hard bar: with 100 ms sampling on, Q1 and Q9 wall time may grow by no more than 1%.</p>
+<p>The second revision, run cold on ECS in 3 alternating pairs, was genuinely free when off (Q1 +0.26%, Q9 −0.51%). With sampling on, Q1 came in at −0.25%, but Q9 was 1.25% slower (+52.3 ms, CPU +1.65%), and slower in all 3 pairs. Our rule was short: find where the overhead comes from, and if it's easy, fix it before merging.</p>
+<p>There were two culprits:</p>
+<ul>
+  <li>Every batch had <code>decoded_bytes()</code> computed twice per edge, once upstream for <code>bytes_out</code> and again downstream for <code>bytes_in</code>. Q9 has 15 operators, so that's twice the work for nothing</li>
+  <li>Byte counting on string columns did two enum dispatches and an <code>is_null</code> check per row</li>
+</ul>
+<p>The fixes were plain. ParquetScan already computes <code>decoded_bytes()</code> for the memory budget, so that number now gets passed downstream instead of recomputed, and the <code>match</code> moved out of the loop. In the third revision Q9's sampling overhead dropped to +0.01% (+0.34 ms, CPU −0.02%), Q1 to −0.18%, and the off state matched the baseline. <strong>The cheapest measurement is a number you already computed.</strong></p>
+
+<h2>Q1: one fat pipe</h2>
+<p>Start simple. Q1 has 4 operators, ParquetScan(lineitem) → HashAggregate → Project → Sort, and the trace runs 3.24 seconds.</p>
+<p>The scan reads 591,599,349 rows, and 4.13 GB of compressed parquet decodes into 56.79 GB of columns, a 13.7× expansion. That's 17.5 GB/s of decoding on average, with the fastest 100 ms window hitting 19.5 GB/s. All 56.8 GB flows into HashAggregate, and 4 rows come out. 512 bytes.</p>
+<p>Pool reserved peaks at 4.23 MB. The textbook says hash aggregation memory scales with the number of groups, not the input, and Q1 has 4 groups, so a few MB is right. (Theory and reality, briefly on speaking terms.) For contrast, the same query's process RSS peaked at about 337 MB in the ECS overhead test. Different run, but enough to show that pool reserved and RSS are not the same thing.</p>
+<p>Q1 did set us one small puzzle. In 6 frames of this trace, HashAgg's <code>rows_in</code> exceeds the scan's <code>rows_out</code>. At first glance, rows appearing out of thin air. We counted: every one of those frames is ahead by exactly 4,096 rows. One batch.</p>
+<p>The sampler reads counters one after another, so a frame is not a single instant. Downstream gets read a little later than upstream, and a batch slips through in between. Distributed-systems people will be thinking Chandy–Lamport and consistent snapshots. Our counters are monotonic, which makes life much easier: read downstream first, then upstream, and downstream can never exceed upstream. For now the viewer caps single-input rates at the upstream rate, and the final frame is still exactly conserved. <strong>Counts in one frame are not counts from one instant.</strong></p>
+
+<h2>Q9: expansion, contraction, and a flatline</h2>
+<p>Q9 is livelier: 15 operators, 7 pipelines, 5 hash joins, and a 14.6-second trace. The figure below uses the real JSONL. All 146 frames are embedded in this page, with no interpolation or smoothing.</p>
+
+<figure>
+<div class="widget" id="w-q9">
+  <div class="ctrl">
+    <button class="btn" id="q9-play" aria-pressed="false">▶ Play</button>
+    <input class="wide" type="range" id="q9-t" min="1" max="145" value="100" aria-label="time">
+    <span class="tag">real trace · commit 9045d839</span>
+  </div>
+  <svg id="q9-svg" viewBox="0 0 680 396" role="img" aria-label="Replay of the TPC-H Q9 operator DAG. The bottom row is the probe pipeline from partsupp through four HashJoins and a Project into HashAgg; the scans above feed the hash table builds. Edge width shows byte rate on a log scale. At the bottom, pool reserved memory and CPU over time, which you can drag."></svg>
+  <div class="readout" id="q9-out" aria-live="polite"></div>
+</div>
+<figcaption>Figure 2. Real Q9 trace (SF100, single worker). Edge width shows byte rate on a log scale (10 MB/s to 10 GB/s, with a floor), and every edge rate is the upstream operator's <code>bytes_out</code> differenced between adjacent frames. The blue area at the bottom is pool reserved, the orange line is CPU busy; click or drag it to jump in time. Hover a node for its id and cumulative output.</figcaption>
+</figure>
+
+<p>First, a place where theory is exactly right. The textbook talks about pipeline breakers: a hash join's build side has to be fully materialized before probing can start, so the plan is cut at each breaker into pipelines that run in dependency order. Q9's probe pipeline goes from partsupp through joins on part, supplier, lineitem and orders, then a Project, into HashAgg, and it has to wait until all 5 hash tables exist. The trace shows it plainly. part builds at 0.1–0.2 s, nation and supplier share a single frame, lineitem scans from 0.31 to 4.25 s, orders from 5.36 to 5.67 s, and the probe doesn't start until 11.91 s, finishing at 14.60 s. Of 14.6 seconds, only the last 2.7 actually flow.</p>
+<p>Incidentally, the small builds (part, nation, supplier) finish within a frame or two. Nyquist again: anything shorter than 200 ms has no visible shape at 10 Hz. It shows up as a dot.</p>
+<p>Now expansion. A cost model estimates join output as probe rows × average matches. In TPC-H, partsupp has SF × 800,000 rows and lineitem roughly SF × 6,000,000, so each (partkey, suppkey) matches 7.5 lineitem rows on average. In the trace, 4,351,914 probe rows go into the lineitem join and 32,636,547 come out. That's ×7.50. On rows, the theory is spot on.</p>
+<p>Bytes are another matter. The same join turns 213.6 MB into 2.91 GB, ×13.6: 7.5 times the rows, and every row now carries lineitem's columns too. The frame at 13.4 s makes it concrete. partsupp emits 52.3 MB/s, the probe into the lineitem join is 80.2 MB/s, and out comes 1.11 GB/s. After the orders join it's 1.06 GB/s, Project drops the columns nobody needs and leaves 464 MB/s, and HashAgg finally folds all of it into 175 rows, 6.5 KB. Cost models count rows. Memory bandwidth bills by the byte. <strong>The gap between theory and reality lives in how wide each row is.</strong></p>
+<p>Then memory. While lineitem is being scanned, pool reserved tracks lineitem's output almost one to one: 2.43 GB reserved against 2.30 GB emitted at 4.15 s. After the orders scan it climbs in steps, 4.49 → 4.91 → 8.85 → 10.65 GB, peaking at 6.68 s. It then sits around 8.85 GB until the probe finishes and drops to zero in one go. Scans done, counters idle, memory still climbing: that looks like the hash tables themselves being built.</p>
+<p>This is just Little's law<sup class="cite"><a href="#ref-2">[2]</a></sup>, L = λW, with bytes in place of requests: resident memory = inflow rate × residence time. Build-side data arrives early and has to stay until the last probe row is through, so W is essentially the rest of the query. The curve only goes up the stairs, never down. A hash join's memory bill is charged by how long you hold it.</p>
+<p>And finally, the flatline. From 8.80 to 11.81 s, a full 3 seconds, CPU busy sits at 6%, not a single counter moves, and pool reserved doesn't budge. In <code>EXPLAIN ANALYZE</code>'s integral those 3 seconds get smeared into some operator's time and vanish. On the monitor they stand out, and 6% is exactly 1/16: one of 16 cores busy, the other 15 waiting.</p>
+<p>That was enough to chase it. Between the orders hash table finishing its build and the main pipeline starting its 16 drivers, aggregation setup asks the orders table, twice and on a single thread, whether its join key is unique. Each pass walks all 150 million entries plus about 21 million collision links, roughly 1.5 s each. Both answers are then thrown away: Q9 doesn't group by that key, and orders contributes no string columns. The fix is to run the cheap structural checks first. The monitor's first real outing caught a real bug.</p>
+<p>A caveat. Both traces come from a development machine with a single worker, not our benchmark box. The same Q9 runs cold on ECS in about 4.17 s. Read shapes and ratios, not absolute seconds. Whether the flatline appears at all depends on memory configuration: when the hash table can use a direct array instead of a hashed index, the scan is much cheaper.</p>
+
+<h2>What review taught us</h2>
+<p>The replay page went through several rounds of review. A few of the lessons are worth more than the code:</p>
+<ul>
+  <li>A peak-flow KPI has to be a directed edge. The first version said "PEAK FLOW 3.98 GB/s", which was n12's input, larger than its upstream n11's 2.87 GB/s output, because the build side had been folded in. Multi-input joins need probe in and build in shown separately, and probe in must equal upstream output</li>
+  <li>Bytes must be conserved. In the first sample, n10's <code>bytes_in</code> was 1,200 MB short of its two children combined, exactly 150M rows × 8 B, because build bytes were counted after the key columns had been pruned. Counting before pruning made every edge on all 15 operators exact to the byte</li>
+  <li>Edge widths need a log scale. 2.87 GB/s and 161 MB/s drawn linearly on a short edge look identical; go logarithmic and give the thinnest edge a floor</li>
+  <li>Mock data stays out of public navigation, even with a "simulated" banner. Readers remember the numbers, not the label</li>
+  <li>In the end we concluded there was too much descriptive text and no visual focus. So the chart got a single headline, rates moved onto the edges, the KPIs went from four to two, and the explanations went into tooltips. The big text in the top right of Figure 2 is the result</li>
+</ul>
+
+<h2>Afterword</h2>
+<p>Looking back, the three things most worth optimizing in Q9, one join inflating bytes 13.6×, a memory staircase up to 10.6 GB, and a 3-second single-threaded flatline, are all invisible in the totals. The textbook didn't lie. It just didn't tell you everything. <strong>You can't optimize what you can't see.</strong></p>
+<p>Sampling is merged to main. The <code>EXPLAIN (ANALYZE, FORMAT FLOW)</code> syntax is coming in the next PR, and multi-worker swimlanes will wait for a distributed-mode sample. Once the flatline fix lands we'll add a before/after Q9 curve here. Next time we'll dig into Q1's fattest pipe: how HashAgg swallows 56.8 GB with 4.23 MB, which means talking about aggregation.</p>
+
+<hr>
+<h2>References</h2>
+<ol class="refs">
+<li id="ref-1">C. E. Shannon. <i>Communication in the Presence of Noise</i>. Proceedings of the IRE 37(1):10–21, 1949.</li>
+<li id="ref-2">J. D. C. Little. <i>A Proof for the Queuing Formula: L = λW</i>. Operations Research 9(3):383–387, 1961.</li>
+<li id="ref-3">TPC. <i>TPC Benchmark H Standard Specification</i>. <a href="https://www.tpc.org/tpch/">tpc.org/tpch</a></li>
+</ol>
+<p class="foot">Trace data: <code>goose-flow-v0</code>, commit 9045d839, TPC-H SF100 Q1 / Q9, single worker on a development machine, one frame per 100 ms. Overhead tests: ECS test machine, sampling change revision 3 (10ccb91c) against base 757eb321, cold reads, 3 alternating pairs, median.</p>
+</article>
+
+<script>
+(function(){
+"use strict";
+var NS="http://www.w3.org/2000/svg";
+var RM=window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var ZH=(document.documentElement.lang||"").indexOf("zh")===0;
+function T(zh,en){return ZH?zh:en;}
+function el(tag,attrs,parent,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
+function $(id){return document.getElementById(id);}
+function fmtRate(bps){if(bps>=1e9)return (bps/1e9).toFixed(2)+" GB/s";if(bps>=1e6)return (bps/1e6).toFixed(bps>=1e8?0:1)+" MB/s";if(bps>=1e3)return (bps/1e3).toFixed(0)+" KB/s";return Math.round(bps)+" B/s";}
+function fmtB(b){if(b>=1e9)return (b/1e9).toFixed(2)+" GB";if(b>=1e6)return (b/1e6).toFixed(1)+" MB";if(b>=1e3)return (b/1e3).toFixed(1)+" KB";return b+" B";}
+
+/* ---------- Widget 2 (Figure 2): real Q9 replay ----------
+   Data: q9.real.v2.jsonl (goose-flow-v0, commit 9045d839), every frame.
+   t = frame t_ms; b = cumulative bytes_out per operator in KB (rounded); mem = pool reserved in MB;
+   cpu = cpu_busy in %; st = per-frame status (0 waiting, 1 running, 2 done) derived from counter changes. */
+var Q9={"t":[0,104,205,306,407,507,607,708,808,910,1011,1111,1211,1312,1412,1512,1613,1713,1813,1917,2017,2119,2223,2325,2426,2531,2632,2735,2836,2938,3040,3143,3243,3344,3444,3546,3648,3750,3852,3953,4053,4153,4253,4357,4458,4558,4658,4759,4859,4960,5061,5162,5262,5364,5464,5565,5665,5765,5866,5972,6072,6173,6273,6373,6474,6574,6677,6778,6878,6979,7080,7181,7282,7384,7485,7588,7690,7790,7891,7992,8092,8193,8293,8394,8494,8595,8696,8796,8897,8997,9097,9198,9298,9399,9499,9599,9700,9800,9901,10001,10101,10201,10302,10402,10503,10606,10706,10806,10907,11007,11107,11208,11308,11409,11509,11609,11710,11810,11912,12012,12113,12218,12319,12419,12519,12620,12720,12821,12921,13022,13122,13222,13323,13423,13524,13624,13725,13825,13926,14026,14127,14227,14328,14428,14529,14597],"b":{"n0":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,271332,863369,1378828,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000,1800000],"n1":[0,0,0,81621,175956,268368,362668,454117,542147,620034,687557,761590,833301,909604,983495,1053984,1112292,1163307,1206988,1249479,1291151,1332322,1377077,1420879,1461584,1506088,1553226,1602363,1654249,1703777,1753325,1801514,1847270,1895798,1943963,1993078,2040689,2094669,2143096,2195816,2247284,2301253,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831,2349831],"n2":[0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"n3":[0,0,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000,12000],"n4":[0,0,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084,25084],"n5":[0,5354,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704,8704],"n6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2421,6818,11518,16359,20996,25844,30810,35601,40716,45530,50649,55485,60786,66096,71642,76872,82090,87396,92570,98127,103486,108898,114547,120139,125184,130882,136394,139261],"n7":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2349,6818,11518,16359,20996,25844,30810,35470,40716,45530,50558,55485,60786,66096,71642,76872,82090,87396,92570,98127,103486,108898,114547,120008,125184,130882,136394,139261],"n8":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3602,10455,17666,25092,32204,39639,47256,54405,62453,69838,77548,85105,93235,101380,109887,117909,125915,134054,141989,150312,158731,167032,175698,184074,192014,200754,209206,213603],"n9":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31712,129669,226963,323121,421005,524622,625660,727246,833150,936893,1036898,1144733,1254424,1366558,1474308,1585562,1695163,1804330,1914581,2027318,2143119,2259151,2370553,2487054,2598985,2712674,2834757,2907365],"n10":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,28386,123148,215507,306072,398964,498975,594261,692738,792603,890993,989295,1091337,1197053,1303106,1405673,1511619,1616607,1721087,1827748,1933847,2044798,2155622,2262028,2374684,2480862,2589130,2704739,2776819],"n11":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,12066,53579,93924,133258,173892,217479,259006,301938,345317,388227,430734,475668,521738,567663,612364,658722,704602,750150,796635,842875,891231,939378,985908,1034742,1081291,1128472,1178860,1210264],"n12":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6],"n13":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6],"n14":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6]},"st":{"n0":"00000000000000000000000000000000000000000000000000000111122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n1":"00011111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n2":"00122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n3":"00122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n4":"00122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n5":"01122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222","n6":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n7":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n8":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n9":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n10":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n11":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n12":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111","n13":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001","n14":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"},"mem":[0,5,86,169,265,360,456,549,639,718,787,863,936,1014,1089,1161,1221,1273,1317,1361,1403,1445,1491,1536,1577,1622,1671,1721,1774,1824,1875,1924,1971,2020,2069,2119,2168,2223,2273,2326,2379,2434,1446,2483,2483,2483,3096,3487,3487,3487,3487,3098,3098,3372,3970,4488,4485,4911,4911,4911,4911,4911,8846,8846,8846,8846,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,10646,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8846,8849,8848,8848,8849,8848,8848,8849,8848,8849,8849,8849,8848,8848,8849,8849,8849,8849,8849,8849,8849,8848,8848,8849,8849,8848,8849,8848,0],"cpu":[5,82,48,80,94,94,95,93,93,94,90,90,89,92,90,86,76,74,66,64,62,60,58,65,59,66,65,68,72,72,72,69,68,69,70,71,68,72,74,73,72,74,62,45,61,68,57,66,48,79,62,43,63,62,79,75,67,49,57,80,82,62,59,79,78,42,67,71,55,42,55,68,86,84,85,82,82,85,82,83,81,66,58,56,48,32,16,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,30,84,80,79,84,85,84,86,86,85,86,86,87,88,86,87,85,88,88,90,93,93,91,93,93,93,93,76]};
+(function(){
+  var svg=$("q9-svg"),rng=$("q9-t"),out=$("q9-out"),btn=$("q9-play");
+  if(!svg)return;
+  var N=Q9.t.length,SPINE_Y=176,B_Y=96,A_Y=22,D_Y=262,W=72,H=34;
+  function X(c){return 44+c*98;}
+  var NODES={
+    n6:{c:0,y:SPINE_Y,k:"scan",s:"partsupp"},n7:{c:1,y:SPINE_Y,k:"HashJoin",s:"part"},n8:{c:2,y:SPINE_Y,k:"HashJoin",s:"supplier"},
+    n9:{c:3,y:SPINE_Y,k:"HashJoin",s:"lineitem"},n10:{c:4,y:SPINE_Y,k:"HashJoin",s:"orders"},n11:{c:5,y:SPINE_Y,k:"Project",s:""},
+    n12:{c:6,y:SPINE_Y,k:"HashAgg",s:""},
+    n5:{c:1,y:B_Y,k:"scan",s:"part"},n4:{c:2,y:B_Y,k:"HashJoin",s:"nation"},n1:{c:3,y:B_Y,k:"scan",s:"lineitem"},n0:{c:4,y:B_Y,k:"scan",s:"orders"},
+    n2:{c:1,y:A_Y,k:"scan",s:"nation"},n3:{c:2,y:A_Y,k:"scan",s:"supplier"},
+    n13:{c:6,y:D_Y,k:"Project",s:""},n14:{c:5,y:D_Y,k:"Sort",s:""}};
+  /* directed edges child -> parent; edge rate = child's bytes_out delta (so probe and build inputs are separate edges) */
+  var EDGES=[["n6","n7","s"],["n7","n8","s"],["n8","n9","s"],["n9","n10","s"],["n10","n11","s"],["n11","n12","s"],
+    ["n5","n7","v"],["n4","n8","v"],["n1","n9","v"],["n0","n10","v"],["n3","n4","v"],["n2","n4","d"],["n12","n13","v"],["n13","n14","h"]];
+  var defs=el("defs",{},svg),pat=el("pattern",{id:"q9dots",width:16,height:16,patternUnits:"userSpaceOnUse"},defs);
+  el("circle",{cx:1,cy:1,r:0.9,"class":"dot"},pat);
+  el("rect",{x:0,y:0,width:680,height:300,fill:"url(#q9dots)"},svg);
+  function cx(n){return X(NODES[n].c);} function cy(n){return NODES[n].y+H/2;}
+  var eG=el("g",{},svg),lG=el("g",{},svg),nG=el("g",{},svg);
+  EDGES.forEach(function(e){
+    var a=NODES[e[0]],b=NODES[e[1]],d;
+    if(e[2]==="s")d="M"+(X(a.c)+W/2)+" "+cy(e[0])+" H"+(X(b.c)-W/2);
+    else if(e[2]==="v")d="M"+cx(e[0])+" "+(a.y+H)+" V"+b.y;
+    else if(e[2]==="h")d="M"+(X(a.c)-W/2)+" "+cy(e[0])+" H"+(X(b.c)+W/2);
+    else d="M"+(X(a.c)+W/2)+" "+cy(e[0])+" L"+(X(b.c)-W/2)+" "+cy(e[1]);
+    e.p=el("path",{d:d,"class":"edge"},eG);
+    var lx,ly,anc="middle";
+    if(e[2]==="s"){lx=(X(a.c)+X(b.c))/2;ly=SPINE_Y+H+16;}
+    else if(e[2]==="v"&&e[1]==="n13"){lx=cx(e[0])-8;ly=(a.y+H+b.y)/2+4;anc="end";}
+    else if(e[2]==="v"){lx=cx(e[0])+8;ly=(a.y+H+b.y)/2+4;anc="start";}
+    else{lx=(X(a.c)+X(b.c))/2;ly=a.y-6;}
+    e.l=el("text",{x:lx,y:ly,"text-anchor":anc,"class":"elab"},lG,"");
+  });
+  Object.keys(NODES).forEach(function(id){
+    var n=NODES[id],g=el("g",{"class":"node"},nG);
+    n.r=el("rect",{x:X(n.c)-W/2,y:n.y,width:W,height:H,rx:7,"class":"card"},g);
+    el("text",{x:X(n.c),y:n.y+(n.s?14:21),"text-anchor":"middle","class":"ck"},g,n.k);
+    if(n.s)el("text",{x:X(n.c),y:n.y+27,"text-anchor":"middle","class":"cs"},g,n.s);
+    n.tt=el("title",{},g);n.g=g;
+  });
+  /* headline = the visual focus, in the empty top-right area */
+  var HX=296,hl1=el("text",{x:HX,y:24,"class":"hl"},svg,""),hl2=el("text",{x:HX,y:42,"class":"hl2"},svg,""),
+      hl3=el("text",{x:HX,y:60,"class":"hl3"},svg,""),hl4=el("text",{x:HX,y:76,"class":"hl3"},svg,"");
+  /* memory + cpu strip doubles as the scrubber background */
+  var MX0=44,MX1=640,MY0=372,MY1=318,TMAX=Q9.t[N-1],MMAX=11000;
+  function mx(t){return MX0+t/TMAX*(MX1-MX0);} function my(mb){return MY0-mb/MMAX*(MY0-MY1);}
+  el("text",{x:MX0,y:308},svg,T("pool reserved（蓝色面积）· CPU busy（橙线）","pool reserved (blue area) · CPU busy (orange line)"));
+  el("line",{"class":"axis",x1:MX0,x2:MX1,y1:MY0,y2:MY0},svg);
+  [0,2,4,6,8,10,12,14].forEach(function(s){el("text",{x:mx(s*1000),y:MY0+14,"text-anchor":"middle"},svg,s+"s");});
+  el("text",{x:MX1+4,y:my(10646)+4},svg,"10.6G");
+  var dA="M"+mx(0)+" "+MY0;Q9.t.forEach(function(t,i){if(i)dA+=" H"+mx(t);dA+=" V"+my(Q9.mem[i]);});dA+=" H"+mx(TMAX)+" V"+MY0+" Z";
+  el("path",{d:dA,"class":"memA"},svg);
+  el("polyline",{points:Q9.t.map(function(t,i){return mx(t)+","+(MY0-Q9.cpu[i]/100*(MY0-MY1));}).join(" "),"class":"cpuL"},svg);
+  var ph=el("line",{"class":"playhead",y1:MY1-6,y2:MY0},svg);
+  var hit=el("rect",{x:MX0,y:MY1-8,width:MX1-MX0,height:MY0-MY1+8,fill:"transparent",style:"cursor:pointer"},svg);
+  function frameAt(evt){var r=svg.getBoundingClientRect(),vx=(evt.clientX-r.left)/r.width*680,t=(vx-MX0)/(MX1-MX0)*TMAX,best=1;
+    for(var i=1;i<N;i++)if(Math.abs(Q9.t[i]-t)<Math.abs(Q9.t[best]-t))best=i;return best;}
+  var drag=false;
+  hit.addEventListener("pointerdown",function(e){drag=true;stop();set(frameAt(e));});
+  window.addEventListener("pointermove",function(e){if(drag)set(frameAt(e));});
+  window.addEventListener("pointerup",function(){drag=false;});
+  var LOG0=7,LOG1=10; /* log10 scale: 10 MB/s .. 10 GB/s */
+  function width(bps){var v=(Math.log(bps)/Math.LN10-LOG0)/(LOG1-LOG0);v=Math.max(0,Math.min(1,v));return 1.4+v*8.6;}
+  function rate(id,i){var dt=(Q9.t[i]-Q9.t[i-1])/1000;return (Q9.b[id][i]-Q9.b[id][i-1])*1e3/dt;}
+  function phase(t){
+    if(t<=305)return T("建小表：part、nation、supplier（各只占一两帧）","Small builds: part, nation, supplier (a frame or two each)");
+    if(t<=4253)return T("扫 lineitem，喂给 hash table","Scanning lineitem into a hash table");
+    if(t<5364)return T("计数器都不动，pool reserved 在涨","No counter moves; pool reserved climbs");
+    if(t<=5665)return T("扫 orders：1.5 亿行","Scanning orders: 150M rows");
+    if(t<=8696)return T("计数器都不动，pool reserved 涨到 10.6 GB","No counter moves; pool reserved climbs to 10.6 GB");
+    if(t<=11810)return T("一段平线：只有 1/16 的 CPU 在忙","A flatline: 1 of 16 cores busy");
+    if(t<14597)return T("probe pipeline：partsupp 一路 join 到 HashAgg","Probe pipeline: partsupp joined all the way into HashAgg");
+    return T("结束：HashAgg 吐出 175 行，pool 释放","Done: HashAgg emits 175 rows, pool released");}
+  var cur=1;
+  function set(i){
+    cur=Math.max(1,Math.min(N-1,i));rng.value=cur;
+    var t=Q9.t[cur],dt=t-Q9.t[cur-1];
+    EDGES.forEach(function(e){
+      var r=rate(e[0],cur),cls="edge";
+      if(r>0){e.p.style.strokeWidth=width(r);cls+=" on";e.l.textContent=fmtRate(r);}
+      else{e.p.style.strokeWidth="";e.l.textContent="";if(Q9.st[e[0]][cur]==="2")cls+=" done";}
+      if(dt>150)cls+=" gap"; /* goose-flow-v0 gap rule: > 1.5 x sample_ms (none occur in this trace) */
+      e.p.setAttribute("class",cls);});
+    Object.keys(NODES).forEach(function(id){var s=Q9.st[id][cur];
+      NODES[id].g.setAttribute("class","node "+(s==="0"?"wait":s==="1"?"run":"done"));
+      NODES[id].tt.textContent=id+" · "+NODES[id].k+(NODES[id].s?" "+NODES[id].s:"")+" · bytes_out "+fmtB(Q9.b[id][cur]*1e3);});
+    var p=rate("n6",cur),pr=rate("n8",cur),j=rate("n9",cur),o=rate("n10",cur),pj=rate("n11",cur);
+    if(j>0&&pr>0&&o>0){
+      hl1.textContent=fmtRate(p)+" → "+fmtRate(j)+" → "+fmtRate(pj);
+      hl2.textContent=T("partsupp 输出 → lineitem join 输出 → Project 输出","partsupp out → lineitem join out → Project out");
+      hl3.textContent=T("lineitem join 把字节放大 ×"+(j/pr).toFixed(1)+"（probe 进来 "+fmtRate(pr)+"）","lineitem join expands bytes ×"+(j/pr).toFixed(1)+" (probe in: "+fmtRate(pr)+")");
+      hl4.textContent=T("Project 再把它收缩到 ×"+(pj/o).toFixed(2),"Project then shrinks them to ×"+(pj/o).toFixed(2));
+    }else{hl1.textContent="";hl2.textContent=phase(t);hl3.textContent="";hl4.textContent="";}
+    ph.setAttribute("x1",mx(t));ph.setAttribute("x2",mx(t));
+    out.innerHTML="t = "+(t/1000).toFixed(2)+" s <span class='m'>· "+phase(t)+"</span><br>"+
+      "<span class='m'>pool reserved</span> "+(Q9.mem[cur]/1000).toFixed(2)+" GB <span class='m'>· CPU busy</span> "+Q9.cpu[cur]+"%"+
+      " <span class='m'>· "+T("这一帧间隔","frame interval")+"</span> "+dt+" ms";
+  }
+  var timer=null;
+  function stop(){if(timer){clearInterval(timer);timer=null;}btn.textContent=T("▶ 回放","▶ Play");btn.setAttribute("aria-pressed","false");}
+  btn.addEventListener("click",function(){
+    if(timer){stop();return;}
+    if(cur>=N-1)set(1);
+    btn.textContent=T("❚❚ 暂停","❚❚ Pause");btn.setAttribute("aria-pressed","true");
+    timer=setInterval(function(){if(cur>=N-1){stop();return;}set(cur+1);},RM?200:70);});
+  rng.max=N-1;rng.addEventListener("input",function(){stop();set(+rng.value);});
+  var start=Q9.t.indexOf(13423);set(start>0?start:N-2);
+})();
+
+/* ---------- Widget 1 (Figure 1): gauge vs cumulative counter — ILLUSTRATIVE, synthetic signal ---------- */
+(function(){
+  var svg=$("cc-svg"),pIn=$("cc-p"),miss=$("cc-miss"),out=$("cc-out");
+  if(!svg)return;
+  var TEND=2000,STEP=100,BURST=20,PH=7,AVG=1; /* synthetic: one 20 ms batch per period, 1 GB/s average */
+  var X0=56,X1=660,Y0=200,Y1=24;
+  function x(t){return X0+t/TEND*(X1-X0);}
+  var defs=el("defs",{},svg),pat=el("pattern",{id:"cchatch",width:6,height:6,patternUnits:"userSpaceOnUse",patternTransform:"rotate(45)"},defs);
+  el("line",{x1:0,y1:0,x2:0,y2:6,"class":"hatch"},pat);
+  var layer=el("g",{},svg);
+  el("line",{"class":"axis",x1:X0,x2:X1,y1:Y0,y2:Y0},svg);
+  for(var s=0;s<=TEND;s+=500)el("text",{x:x(s),y:Y0+16,"text-anchor":"middle"},svg,(s/1000).toFixed(1)+"s");
+  function draw(){
+    while(layer.firstChild)layer.removeChild(layer.firstChild);
+    var P=+pIn.value,Hh=AVG*P/BURST,ymax=Hh*1.08;$("cc-p-v").textContent=P+" ms";
+    function y(v){return Y0-v/ymax*(Y0-Y1);}
+    var bursts=[];for(var b=PH;b<TEND;b+=P)bursts.push(b);
+    function r(t){for(var i=0;i<bursts.length;i++)if(t>=bursts[i]&&t<bursts[i]+BURST)return Hh;return 0;}
+    function C(t){var c=0;bursts.forEach(function(b){var o=Math.max(0,Math.min(t,b+BURST)-b);c+=o*Hh/1000;});return c;} /* GB */
+    var tk=[1,Math.round(Hh)].filter(function(v,i,a){return v>0&&a.indexOf(v)===i;});
+    tk.forEach(function(v){el("line",{"class":"grid",x1:X0,x2:X1,y1:y(v),y2:y(v)},layer);el("text",{x:X0-6,y:y(v)+4,"text-anchor":"end"},layer,v+"");});
+    el("text",{x:4,y:Y1-8},layer,"GB/s");
+    bursts.forEach(function(b){el("rect",{x:x(b),y:y(Hh),width:Math.max(1,x(Math.min(TEND,b+BURST))-x(b)),height:Y0-y(Hh),"class":"truth"},layer);});
+    el("line",{x1:X0,x2:X1,y1:y(AVG),y2:y(AVG),"class":"avgL"},layer);
+    var drop=miss.getAttribute("aria-pressed")==="true",ks=[];
+    for(var k=0;k*STEP<=TEND;k++)if(!(drop&&k===10))ks.push(k*STEP);
+    var gaugeTot=0,ctrTot=0,gpts=[];
+    ks.forEach(function(t,i){
+      var g=r(t);gpts.push(x(t)+","+y(g));
+      if(i){var a=ks[i-1],dt=t-a,d=(C(t)-C(a))/(dt/1000);ctrTot+=C(t)-C(a);gaugeTot+=g*dt/1000;
+        if(dt>1.5*STEP){el("rect",{x:x(a),y:Y1,width:x(t)-x(a),height:Y0-Y1,fill:"url(#cchatch)"},layer);
+          el("text",{x:(x(a)+x(t))/2,y:Y1-8,"text-anchor":"middle","class":"t-fg"},layer,T("断档 "+dt+" ms","gap "+dt+" ms"));}
+        else el("path",{d:"M"+x(a)+" "+Y0+" V"+y(d)+" H"+x(t)+" V"+Y0,"class":"ctrS"},layer);}});
+    el("polyline",{points:gpts.join(" "),"class":"gaugeL"},layer);
+    ks.forEach(function(t){el("circle",{cx:x(t),cy:y(r(t)),r:3.2,"class":"gaugeD"},layer);});
+    var truth=C(TEND)-C(0),gerr=(gaugeTot-truth)/truth*100;
+    out.innerHTML="<span class='m'>"+T("真实总量","true total")+"</span> "+truth.toFixed(2)+" GB"+
+      " <span class='m'>· "+T("瞬时速率采样估出","gauge sampling estimates")+"</span> "+gaugeTot.toFixed(2)+" GB <span class='m'>("+(gerr>=0?"+":"")+gerr.toFixed(0)+"%)</span>"+
+      " <span class='m'>· "+T("累计计数器相减","counter differencing")+"</span> "+ctrTot.toFixed(2)+" GB <span class='m'>("+T("误差 0","0 error")+")</span>"+
+      (drop?"<br><span class='m'>"+T("丢了 1.0 s 那一帧：计数器照样知道 0.9–1.1 s 一共流过 ","Sample at 1.0 s missing: the counter still knows exactly ")+(C(1100)-C(900)).toFixed(2)+" GB"+T("，只是不知道这 200 ms 里怎么分布，所以画成斜线，不插值"," passed in 0.9–1.1 s, just not how it was spread, so the gap is hatched, not interpolated")+"</span>":"");
+  }
+  pIn.addEventListener("input",draw);
+  miss.addEventListener("click",function(){miss.setAttribute("aria-pressed",miss.getAttribute("aria-pressed")==="true"?"false":"true");draw();});
+  draw();
+})();
+})();
+</script>
+</body>
+</html>

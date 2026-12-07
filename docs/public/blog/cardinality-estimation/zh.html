@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>join order 里烦人的基数估算 · GooseDB</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#1d1d1f;--muted:#666;--rule:#e3e3e3;--panel:#f7f7f7;--code-bg:#f1f1f1;
+--blue:#257de0;--orange:#f47230;--neutral:rgba(0,0,0,.10);--band:rgba(37,125,224,.16);}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--fg:#ececec;--muted:#9c9c9c;--rule:#333;--panel:#202020;--code-bg:#262626;
+--blue:#338ced;--orange:#e76624;--neutral:rgba(255,255,255,.14);--band:rgba(51,140,237,.22);}}
+html{background:var(--bg);color:var(--fg)}
+body{margin:0 auto;max-width:720px;padding:48px 20px 80px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Segoe UI",Roboto,sans-serif;font-size:17px;line-height:1.85;letter-spacing:.01em}
+h1{font-size:30px;line-height:1.3;margin:0 0 8px}
+.byline{color:var(--muted);font-size:14px;margin:0 0 36px}
+h2{font-size:21px;margin:44px 0 12px}
+p{margin:0 0 16px} ul{margin:0 0 16px;padding-left:1.3em} li{margin:4px 0}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font-size:.88em;background:var(--code-bg);padding:1px 5px;border-radius:4px}
+strong{font-weight:650}
+.formula{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px;text-align:center;margin:20px 0;padding:10px;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+figure{margin:28px 0 32px}
+.widget{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:14px 16px 12px}
+.widget svg{display:block;width:100%;height:auto;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+figcaption{color:var(--muted);font-size:14px;line-height:1.6;margin-top:8px}
+.ctrl{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);margin-bottom:8px}
+.ctrl label{display:flex;align-items:center;gap:8px}
+.ctrl input[type=range]{width:130px;accent-color:var(--blue)}
+.ctrl input[type=checkbox]{accent-color:var(--blue)}
+.ctrl b{color:var(--fg);font-weight:600;min-width:2.6em;display:inline-block}
+.seg button{font:inherit;color:var(--muted);background:transparent;border:1px solid var(--rule);padding:2px 10px;cursor:pointer}
+.seg button:first-child{border-radius:6px 0 0 6px} .seg button:last-child{border-radius:0 6px 6px 0}
+.seg button+button{border-left:0}
+.seg button[aria-pressed=true]{color:var(--bg);background:var(--fg);border-color:var(--fg)}
+.readout{font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--fg);margin-top:8px;min-height:3.4em}
+.readout .m{color:var(--muted)}
+svg text{font-size:11px;fill:var(--muted)}
+svg .t-fg{fill:var(--fg)} svg .t-warn{fill:var(--orange)}
+svg .halo{paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round}
+.grid{stroke:var(--rule);stroke-width:1} .axis{stroke:var(--muted);stroke-width:1}
+.edge{stroke:var(--muted);stroke-width:1.5} .edge.mn{stroke:var(--orange);stroke-dasharray:5 4}
+.node{fill:var(--panel);stroke:var(--fg);stroke-width:1.2}
+.b-est{fill:none;stroke:var(--orange);stroke-width:1.5}
+.b-true{fill:var(--blue)}
+.l-true{stroke:var(--blue);stroke-width:2}
+.l-ub{stroke:var(--muted);stroke-width:1.2;stroke-dasharray:4 3}
+.l-sys{fill:none;stroke:var(--orange);stroke-width:2;stroke-dasharray:6 4}
+.l-med{fill:none;stroke:var(--blue);stroke-width:2}
+.l-p90{fill:none;stroke:var(--blue);stroke-width:1;opacity:.6}
+.band{fill:var(--band);stroke:none}
+.d-sys{fill:var(--orange);stroke:var(--panel);stroke-width:2} .d-med{fill:var(--blue);stroke:var(--panel);stroke-width:2}
+.b-est,.b-true{transition:width .25s}
+@media (prefers-reduced-motion:reduce){.b-est,.b-true{transition:none}}
+hr{border:0;border-top:1px solid var(--rule);margin:40px 0 20px}
+.foot{color:var(--muted);font-size:13px;line-height:1.7}
+.lang{margin:0 0 10px;font-size:13px;display:flex;justify-content:space-between;align-items:center}.lang a{color:var(--muted)}
+
+.refs{font-size:13px;line-height:1.65;color:var(--muted);padding-left:22px}.refs li{margin:4px 0}.refs a{color:inherit}sup.cite{font-size:11px;margin-left:1px}sup.cite a{text-decoration:none}
+</style>
+</head>
+<body>
+<article>
+<p class="lang"><a href="/zh/blog/">← 返回博客</a><a href="/blog/cardinality-estimation/en.html" hreflang="en" lang="en">English</a></p>
+<h1>join order 里烦人的基数估算</h1>
+<p class="byline">GooseDB 优化日志 · 基数篇</p>
+
+<p>同一批 TPC-H SF10 的 Parquet 文件，我们从三个入口跑 Q05：目录挂载、直接读 Parquet、外面再套一层 Iceberg。前两个入口先连 orders，规规矩矩出了结果；Iceberg 入口先把 customer 和 supplier 按国家连在一起，一直跑到磁盘保护线都没交出一行。单独复测时，取消前 8 个 Grace 分区已经写了 6.4 GB。</p>
+<p>差别只在一个数：customer ⋈ supplier 到底有多少行？Iceberg 入口估的是 150 万，Parquet 入口估的是 15 亿，真实答案是 5,999,974,575，大约 60 亿。同一张表、同一个问题，三个答案差了 4,000 倍。</p>
+<p>做 optimizer 的人对这个场景应该不陌生。公式没错，DP 也没错，那错在哪？今天先聊一聊基数估算的经典假设、误差怎么在 join tree 里一层层乘上去、Q05 踩了哪几个坑，以及湖格式上到底能拿到什么统计。</p>
+
+<h2>教科书是怎么说的</h2>
+<p>join order 大概是 optimizer 里理论最漂亮的一块。System R（Selinger 1979<sup class="cite"><a href="#ref-1">[1]</a></sup>）用 DP 枚举 left-deep 树；DPccp（Moerkotte &amp; Neumann 2006<sup class="cite"><a href="#ref-2">[2]</a></sup>）只枚举连通子图和它的连通补，在不含笛卡尔积的 bushy 空间里也能精确找到最优解。但这个“最优”有个前提：它是相对 cost model 最优的，而 cost model 的输入几乎只有一样东西，就是每个子集的基数。<strong>DP 自己从来不出错，它只会非常忠实地把错的输入优化到底。</strong></p>
+<p>那基数从哪来？最经典的就是这个公式，V 表示 NDV（distinct value 的个数）：</p>
+<p class="formula">|R ⋈<sub>a=b</sub> S| = |R| · |S| / max(V(R,a), V(S,b))</p>
+<p>它背后站着三条假设：</p>
+<ul>
+  <li>均匀 (uniformity)：每个值出现的次数一样多，所以每个值的频数是 |R| / V</li>
+  <li>独立 (independence)：不同列、不同谓词之间互不相关，合取的选择率 (selectivity) 直接相乘</li>
+  <li>包含 (containment)：NDV 小的一侧，所有值都能在另一侧找到，所以每行的匹配概率是 1 / max(V)</li>
+</ul>
+<p>PK-FK join 时，这个公式退化成 FK 那一侧的行数，基本不会错。麻烦的是 M:N：两边都不是键，真实行数是 Σ<sub>k</sub> c<sub>k</sub>·s<sub>k</sub>（每个键值两侧的频数相乘再求和），均匀假设把它压成 |R||S|/V，也就是每一行平均能在对面配上 |S|/V 行，这个比值我们叫 fanout。</p>
+<p>Q05 里的 <code>c_nationkey = s_nationkey</code> 就是这种 join。SF10 有 150 万个 customer、10 万个 supplier、25 个国家，fanout 是 100,000 / 25 = 4,000，于是 150 万 × 4,000 = 60 亿。TPC-H 的数据按国家生成得很均匀，这个估计和真实的 5,999,974,575 只差了十万分之一都不到。是不是很简单？简单的前提是，你得知道 V。</p>
+<p>来试试。下面是 Q05 的骨架：四张表，三条 PK-FK 边，加一条按国家的 M:N 边。优化器在不含笛卡尔积的 left-deep 顺序里挑 C<sub>out</sub>（中间结果行数之和）最小的那个。</p>
+
+<figure>
+<div class="widget" id="w-join">
+  <div class="ctrl"><span>C⋈S 的 NDV</span>
+    <span class="seg" role="group" aria-label="优化器怎么估 customer⋈supplier"><button aria-pressed="true">无 NDV（默认）</button><button aria-pressed="false">NDV + 封顶</button><button aria-pressed="false">sketch，不封顶</button></span>
+  </div>
+  <div class="ctrl">
+    <label>真实 NDV <input type="range" id="j-ndv" min="0" max="8" value="3" aria-label="nationkey 的真实 NDV"><b id="j-ndv-v">25</b></label>
+    <label>相关性 ρ <input type="range" id="j-rho" min="0" max="100" value="0" step="5" aria-label="两个等值条件的相关性"><b id="j-rho-v">0.00</b></label>
+    <label>日期过滤 <input type="range" id="j-sel" min="1" max="100" value="15" aria-label="orders 日期过滤的真实选择率"><b id="j-sel-v">15%</b></label>
+    <label><input type="checkbox" id="j-stats"> 日期列有 min/max</label>
+  </div>
+  <svg id="j-svg" viewBox="0 0 680 260" role="img" aria-label="左边是四张表的 join 图：customer、orders、lineitem、supplier，customer 与 supplier 之间是按国家的多对多边。右边是按估计选中的 join 顺序和真实最优顺序，每一步 join 的估计行数（橙色空心）和真实行数（蓝色实心），对数坐标。"></svg>
+  <div class="readout" id="j-out" aria-live="polite"></div>
+</div>
+<figcaption>图 1　示意模型，不是实测。表大小是 SF10 的行数，数据按均匀分布生成；估计规则照搬 GooseDB 的：没有 NDV 时按 max(|C|,|S|) 估，有 NDV 时按 M:N fanout 估，“封顶”指 fanout 最多 1000。没有日期统计时用默认选择率 0.33。ρ 是两个 join 条件之间的相关性：ρ=0 时同一行的 customer 和 supplier 恰好同国的概率是 1/NDV，ρ=1 时总是同国。只枚举 left-deep。橙色空心是估计，蓝色实心是真实值，q 是两者的倍数差。</figcaption>
+</figure>
+
+<p>可以看到几件事：</p>
+<ul>
+  <li>没有 NDV 时，默认规则相当于假设 supplier 一侧的键唯一，这是 M:N 能有的最乐观的估计。C⋈S 看起来只有 150 万行，DP 很合理地先连它，真实代价却贵了上千倍</li>
+  <li>有 NDV 但 fanout 封顶 1000 时，估计是 15 亿，少了 4 倍，但已经足够把这一步推到后面</li>
+  <li>把 ρ 拉高，最后一步的低估跟着变大：两个相关的等值条件被当成独立的直接相乘</li>
+</ul>
+
+<h2>误差是乘出来的</h2>
+<p>先把尺子定下来。我们用 q-error<sup class="cite"><a href="#ref-5">[5]</a></sup> 衡量一个估计：q = max(估计/实际, 实际/估计)，它是对称的，最小是 1，只管差了多少倍，不管往哪边差。</p>
+<p>一个 k 路 join 的估计，就是基表行数之积乘上每条边的选择率。取个对数，就变成一堆误差相加。每层误差方向随机时，对数误差是个随机游走，大概按 √k 增长；方向一致时，总误差是 q<sup>k</sup>，指数增长。不巧的是，方向一致才是常态：独立假设遇上正相关的谓词，几乎总是低估。Ioannidis 和 Christodoulakis 1991 年<sup class="cite"><a href="#ref-3">[3]</a></sup>就证明了 join 结果大小的误差随 join 数指数传播，Leis 等人<sup class="cite"><a href="#ref-4">[4]</a></sup>在 VLDB 2015 的 “How Good Are Query Optimizers, Really?” 里也在真实数据上量到了：join 越多，估计越系统性地偏低。</p>
+
+<figure>
+<div class="widget" id="w-qerr">
+  <div class="ctrl">
+    <label>每层 q-error <input type="range" id="q-q" min="0" max="5" value="2" aria-label="每层 join 的最大 q-error"><b id="q-q-v">2×</b></label>
+    <label>join 层数 <input type="range" id="q-k" min="1" max="10" value="5" aria-label="join 层数"><b id="q-k-v">5</b></label>
+  </div>
+  <svg id="q-svg" viewBox="0 0 680 250" role="img" aria-label="横轴 join 层数 1 到 10，纵轴总 q-error 对数坐标。橙色虚线是每层误差同向时的 q 的 k 次方；蓝线和阴影是误差方向随机时模拟出的中位数和 50 到 90 分位。"></svg>
+  <div class="readout" id="q-out" aria-live="polite"></div>
+</div>
+<figcaption>图 2　模拟，不是实测。橙色虚线：每层都往同一个方向错满 q 倍，总误差 q<sup>k</sup>。蓝线和阴影：每层的对数误差在 [−ln q, ln q] 上均匀随机、互相独立，4,000 条路径的中位数和 p50–p90。</figcaption>
+</figure>
+
+<p>我们自己的数也很配合。SF100 上 Q19 的 lineitem 过滤估了 1.06 行，实际 12,858,436 行，低估约 1,200 万倍：三个谓词按独立性相乘，偏偏其中两列的 NDV 还是错的。<code>l_shipmode</code> 只有 7 个值，却因为 4,884 个 row group 的 NDV 被直接相加，算成了 7 × 4,884，等值选择率从 1/7 变成了三万多分之一。<strong>NDV 不能相加</strong>，这件事后面还会回来。</p>
+<p>还有一个反直觉的。Q05 最后只有 5 行，但 Sort 被估成了 19.1 亿，因为聚合直接沿用了 join 的行数，没有上界。在统计更全的 Iceberg 入口上，最终 q-error 是 3.82 亿倍，比 Parquet 入口的 23,893 倍还差了约 16,000 倍：子集估得越准，没有上界兜底时最后错得越离谱。修法很朴素，分组数不超过各分组键 NDV 的乘积，<code>n_name</code> 又不会超过 nation 的 25 行，加上这个可证明的上界，最终 q-error 不超过 5。</p>
+
+<h2>Q05 到底发生了什么</h2>
+<p>Iceberg 入口的 6 条 join 边全都没有 NDV（manifest 里压根没有这一项），只能走默认规则 max(|C|,|S|)：150 万，q-error 约 4,000。orders 的日期过滤也用了默认选择率 0.33：1,500 万 × 0.33 = 495 万，实际是 2,275,919。</p>
+<p>Parquet 入口其实拿到了 NDV = 25，可是 fanout 被封在了 1000：150 万 × min(4,000, 1000) = 15 亿，q-error 刚好 4.00。这个封顶不是拍脑袋加的：两个不靠谱的 NDV 一相乘，估计可以飞到很离谱的地方，1000 是给“没有证据的 fanout”的护栏。</p>
+<p>所以修法分两步走：</p>
+<ul>
+  <li>先拿到统计：Iceberg 表如果带了 Puffin 统计文件，就把里面的 theta sketch 读出来当 NDV。同一个快照上，表属性和 Puffin blob 解出来的 NDV 都是 25；日期过滤改用 manifest 里的 lower/upper bound，估出 2,275,561，实际 2,275,919</li>
+  <li>再只对“有证据”的输入放开封顶：两侧的 NDV 都得是 Exact 或 Sketch、大于 0，值域还得重叠。输入被过滤过、经过 NULL 填充，或者值域是推出来的，一律照旧封顶</li>
+</ul>
+
+<figure>
+<div class="widget" id="w-q05">
+  <div class="ctrl"><span>subset</span>
+    <span class="seg" role="group" aria-label="Q05 的子集"><button aria-pressed="true">C⋈S</button><button aria-pressed="false">orders 日期</button><button aria-pressed="false">+ASIA</button></span>
+  </div>
+  <svg id="c-svg" viewBox="0 0 680 196" role="img" aria-label="Q05 在 SF10 上的真实估计值与实际行数，对数坐标。customer⋈supplier：无 NDV 估 150 万，Parquet 封顶估 15 亿，Puffin theta 不封顶估 60 亿，实际 5,999,974,575。"></svg>
+  <div class="readout" id="c-out" aria-live="polite"></div>
+</div>
+<figcaption>图 3　实测，TPC-H SF10。蓝色竖线是实际行数，虚线是两侧输入行数之积给出的可证明上界（1,500 亿）。mask 是 Q05 六张表的子集编号：customer、orders、lineitem、supplier、nation、region 依次占第 0 到 5 位，所以 mask=9 就是 customer + supplier，mask=57 是再加上 nation、region 和 ASIA 过滤。mask=57 那两根是风险价（下一节），只用来排序，不当行数用。</figcaption>
+</figure>
+
+<p>这个改动合进去以后，C⋈S 的估计从 15 亿变成了 60 亿，q-error 1.000004。然后我们比了 SF10 上三个入口 × 22 题的物理计划，<strong>66 棵树逐字节没变。</strong>估计准了 4 倍，计划一棵都没动。</p>
+<p>原因是 Q05 的计划在这之前就已经被另一个改动修好了，那个改动一个新统计都没读。</p>
+
+<h2>不知道的时候，往贵了估</h2>
+<p>在 Iceberg 上，缺 NDV 才是常态，所以光靠“把 NDV 补上”是不够的。我们给自己定了一条原则：<strong>缺统计不能让估计变得乐观。</strong></p>
+<p>第一版修法是照着 Q05 的形状写的，被 review 以“特例不是原则”打回，最后风险估计成了 goose_ir 统计层里 key_domain 缺值时的统一回退，join 搜索只读结果。</p>
+<p>模型是这样的：不知道 NDV 时，把共享值域的规模 S 假设成等值类 (equivalence class) 里最小输入的行数（Q05 里就是 nation 的 25 行），然后假设 NDV 在 1..S 上等可能。给定 NDV = D 时，均匀假设下匹配率是 1/D，所以期望匹配率是：</p>
+<p class="formula">E[1/D] = (1/S) · Σ<sub>D=1..S</sub> 1/D = H(S) / S ≈ (ln S + γ) / S</p>
+<p>H(S) 是调和数。值得多看一眼的是：由 Jensen 不等式，E[1/D] ≥ 1/E[D]，先对选择率取平均，天然比“猜一个平均 NDV 再代进公式”保守，方向正好是我们要的。一侧量到了 NDV = K 时，匹配率变成 (1 + H(S) − H(K)) / S；有好几个未知域时，分别算完取最大，不连乘，因为连乘又是一次独立假设。</p>
+<p>这样每个子集手里就有了三个数，各有各的用法：</p>
+<ul>
+  <li>点估计：默认规则给的数，只用来算代价</li>
+  <li>风险价：<code>risk:unknown-key-multiplicity</code>，只用来排序，不冒充行数</li>
+  <li>上界：能证明的才算，比如两侧输入行数之积，C⋈S 是 1,500 亿。只有 exact 和上界能拿来做裁剪</li>
+</ul>
+<p>在没有任何 NDV 的原始 Iceberg 快照上，Q05 选出了 customer → orders → lineitem → supplier，supplier 放在最后，同时核对供应商键和国家键。溢写从 6.4 GB 变成了 0，EXPLAIN ANALYZE 记的是 398 ms，五行答案和参考结果逐值一致。</p>
+<p>后来放开封顶、修完点估计，带 ASIA 的子集（mask=57）因为仍然缺键的重复度，风险价从 6.85 亿涨到了 27.4 亿，对比实际的 12.03 亿，从低估 1.76 倍变成高估 2.28 倍。我们接受了，风险价本来就该往贵了偏。这和 robust query optimization（比如 Babcock &amp; Chaudhuri 2005）是一个思路：不挑期望最便宜的计划，挑在不确定性下不会炸的那个。</p>
+
+<h2>湖上到底能拿到什么统计</h2>
+<p>理论讲完了，来看看现实。三种来源，每种都差一点：</p>
+<ul>
+  <li>Parquet footer<sup class="cite"><a href="#ref-7">[7]</a></sup>：每个 row group 每一列的 min/max、null count，和可选的 distinct count。NDV 不能相加，所以点估计取最大的那个 row group 的 NDV（值域互不相交时才求和），上界取 min(Σ, 行数)，只有一个 row group 时才是精确值。改完以后，SF100 上 210 个算子的 q-error 中位数从 7.00 降到 2.67，Q21 第一个 join 从低估约 540 倍降到 8.86 倍</li>
+  <li>Iceberg manifest：每个文件每一列的 lower/upper bound 和计数，没有 NDV。能估范围谓词，估不了 join</li>
+  <li>Puffin<sup class="cite"><a href="#ref-6">[6]</a></sup>：Iceberg 的统计文件，标准 blob 类型是 <code>apache-datasketches-theta-v1</code>。theta sketch 和 HLL<sup class="cite"><a href="#ref-8">[8]</a></sup><sup class="cite"><a href="#ref-9">[9]</a></sup> 一样可以合并（HLL 按寄存器取 max，theta 取 union），按文件写、合并着读，正好绕开“NDV 不能相加”。theta 还支持交集，将来甚至能直接检验 containment 成不成立</li>
+</ul>
+<p>还有两条工程上的规矩，都是 review 打回来以后才立下的：</p>
+<ul>
+  <li>规划期间不做 IO。第一版一打开表就读 Puffin（每个 blob 最多 8 MiB），cost function 调 <code>column_stats</code> 时还会按需读 manifest，DP 搜到一半就可能发 IO。现在是在 join 枚举之前每个快照准备一次，<code>OnceLock</code> 缓存，只准备真正引用到的表；之后再估价 64 次，新增读取是 0。本地首次准备 36–41 ms，对象存储上的耗时当时还没测</li>
+  <li>trace 只抄录，不重推。第一版的 trace 在打印时把来源重新算了一遍，于是出现过 trace 显示真实 NDV、计划却按默认值定价的情况。现在估计器连同它实际用过的 <code>Estimate</code> 和来源（exact / stats / bound / sketch / default）一起返回，EXPLAIN 只负责打印</li>
+</ul>
+
+<h2>我们学到了什么？</h2>
+<p>DP 是精确的，它的输入不是。回头看 Q05，真正决定计划的不是“知道的时候算得多准”，而是“不知道的时候怎么办”：放开封顶让估计准了 4 倍，66 棵计划一棵没变；风险定价一个新统计都没读，就让 Q05 从 6.4 GB 的溢写变成了 0。</p>
+<p>估计准了也不一定就是好事：Iceberg 第一次读到统计时，Q08 换了计划，反而慢了 4.9%，cost model 还没跟上。所以我们现在更愿意把基数看成一个带出处的东西：它是点、是界，还是风险？来自 footer、sketch，还是一句默认规则？这些比数字本身更值钱。</p>
+
+<h2>后记：下一个数</h2>
+<p>到目前为止，这些都是单机上的事，估错的代价是几个 GB 的溢写。等分布式的数出来，同一个估错的基数还要决定另一件事：这一步要不要 shuffle，是 broadcast 小的一侧，还是干脆不动数据。那时候估错的代价就不只是本地盘了。下一篇聊这个，敬请期待。</p>
+
+<hr>
+<h2>参考文献</h2>
+<ol class="refs">
+<li id="ref-1">P. G. Selinger, M. M. Astrahan, D. D. Chamberlin, R. A. Lorie, T. G. Price. <i>Access Path Selection in a Relational Database Management System</i>. SIGMOD 1979.</li>
+<li id="ref-2">G. Moerkotte, T. Neumann. <i>Analysis of Two Existing and One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products</i>. VLDB 2006.</li>
+<li id="ref-3">Y. E. Ioannidis, S. Christodoulakis. <i>On the Propagation of Errors in the Size of Join Results</i>. SIGMOD 1991.</li>
+<li id="ref-4">V. Leis, A. Gubichev, A. Mirchev, P. Boncz, A. Kemper, T. Neumann. <i>How Good Are Query Optimizers, Really?</i> PVLDB 9(3):204–215, 2015.</li>
+<li id="ref-5">G. Moerkotte, T. Neumann, G. Steidl. <i>Preventing Bad Plans by Bounding the Impact of Cardinality Estimation Errors</i>. PVLDB 2(1):982–993, 2009.</li>
+<li id="ref-6">Apache Iceberg. <i>Puffin file format</i>. <a href="https://iceberg.apache.org/puffin-spec/">iceberg.apache.org/puffin-spec</a></li>
+<li id="ref-7">Apache Parquet. <i>File format and statistics</i>. <a href="https://parquet.apache.org/docs/file-format/">parquet.apache.org/docs/file-format</a></li>
+<li id="ref-8">P. Flajolet, É. Fusy, O. Gandouet, F. Meunier. <i>HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm</i>. AofA 2007.</li>
+<li id="ref-9">A. Dasgupta, K. J. Lang, L. Rhodes, J. Thaler. <i>A Framework for Estimating Stream Expression Cardinalities</i>. ICDT 2016.</li>
+</ol>
+<p class="foot">数据：TPC-H SF10（Q05），同一批 Parquet 文件分别经目录挂载、直接读 Parquet 和 Iceberg（每表一个快照）三个入口读取；8 线程、1,536 MiB 查询内存。Q19、Q21 和 row group NDV 的数字来自 SF100。图 1、图 2 是示意模型和模拟，图 3 是实测。</p>
+</article>
+
+<script>
+(function(){
+"use strict";
+var NS="http://www.w3.org/2000/svg";
+var ZH=(document.documentElement.lang||"").indexOf("zh")===0;
+function el(tag,attrs,parent,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
+function $(id){return document.getElementById(id);}
+function clear(g){while(g.firstChild)g.removeChild(g.firstChild);}
+function trim(x){var s=x>=100?String(Math.round(x)):x>=10?x.toFixed(1):x.toFixed(2);return s.indexOf(".")>=0?s.replace(/0+$/,"").replace(/\.$/,""):s;}
+function fmtN(n){
+  if(ZH){if(n>=1e8)return trim(n/1e8)+" 亿";if(n>=1e4)return trim(n/1e4)+" 万";return n>=10?String(Math.round(n)):trim(n);}
+  if(n>=1e9)return trim(n/1e9)+"B";if(n>=1e6)return trim(n/1e6)+"M";if(n>=1e3)return trim(n/1e3)+"K";return n>=10?String(Math.round(n)):trim(n);}
+function fmtInt(n){return Math.round(n).toLocaleString("en-US");}
+function qerr(e,a){e=Math.max(e,1);a=Math.max(a,1);return Math.max(e/a,a/e);}
+function fmtQ(q){if(q<1.0000005)return "1";if(q<1.01)return q.toFixed(6).replace(/0+$/,"");if(q<10)return q.toFixed(2);if(q<1e6)return fmtInt(q);return q.toExponential(1).replace("e+","e");}
+var T=ZH?{
+  modes:["默认：较小一侧当唯一键","NDV，fanout 封顶 1000","NDV（sketch），不封顶"],
+  chosen:"按估计选中",best:"真实最优",est:"估计",tru:"真实",
+  cs:"C⋈S 的估计",csNote:["（默认规则：max(|C|,|S|)，即假设 supplier 一侧的键唯一）","（fanout 被封在 1000）","（|C|·|S| / NDV）"],
+  cost:"C_out（中间结果行数之和）",regret:"选中的计划按真实行数比最优计划贵",same:"选中的就是真实最优",
+  last:"最后一步（两个等值条件）",indep:"独立假设估",real:"真实",
+  times:" 倍",qe:"q-error",
+  sys:"同向（系统性）",rnd:"方向随机",depth:"join 层数",
+  bOut:function(k,q,s,m,p){return "<span class='m'>"+k+" 层 join，每层 q-error 最多 "+q+" 倍 ·</span> 同向："+fmtQ(s)+"<span class='m'> · 方向随机：中位数 </span>"+fmtQ(m)+"<span class='m'>，p90 </span>"+fmtQ(p);},
+  cases:["customer ⋈ supplier（mask=9）","orders 日期过滤（mask=2）","+ ASIA 的子集（mask=57）"],
+  ub:"可证明上界 |C|×|S|",actual:"实际",fin:"最终"
+}:{
+  modes:["default: smaller side is a key","NDV, fanout capped at 1000","NDV (sketch), uncapped"],
+  chosen:"chosen by estimate",best:"actually best",est:"est",tru:"true",
+  cs:"C⋈S estimate",csNote:[" (default rule: max(|C|,|S|), i.e. assume supplier's key is unique)"," (fanout capped at 1000)"," (|C|·|S| / NDV)"],
+  cost:"C_out (sum of intermediate rows)",regret:"by true rows, the chosen plan costs more than the best plan by",same:"the chosen plan is the true optimum",
+  last:"last step (two equality predicates)",indep:"independence says",real:"true",
+  times:"×",qe:"q-error",
+  sys:"same direction (systematic)",rnd:"random direction",depth:"join depth",
+  bOut:function(k,q,s,m,p){return "<span class='m'>"+k+" joins, each off by up to "+q+"× ·</span> same direction: "+fmtQ(s)+"<span class='m'> · random direction: median </span>"+fmtQ(m)+"<span class='m'>, p90 </span>"+fmtQ(p);},
+  cases:["customer ⋈ supplier (mask=9)","orders date filter (mask=2)","+ ASIA subset (mask=57)"],
+  ub:"provable bound |C|×|S|",actual:"actual",fin:"final"
+};
+
+/* ---------- Widget 1: 4-table join, illustrative model (SF10 table sizes, uniform data) ---------- */
+(function(){
+  var svg=$("j-svg"),out=$("j-out");if(!svg)return;
+  var dIn=$("j-ndv"),rIn=$("j-rho"),fIn=$("j-sel"),stIn=$("j-stats"),btns=document.querySelectorAll("#w-join .seg button");
+  var NDVS=[2,5,10,25,50,100,250,1000,5000];
+  var N={C:1.5e6,O:1.5e7,L:6e7,S:1e5},CAP=1000,mode=0,ORDER=["C","O","L","S"];
+  var EDGES=[["C","O"],["O","L"],["L","S"],["C","S"]];
+  function adj(a,b){return EDGES.some(function(e){return (e[0]===a&&e[1]===b)||(e[0]===b&&e[1]===a);});}
+  function selCS(d){ /* mirrors join_reorder single_key_factor: uniform × M:N factor */
+    var mn=Math.min(N.C,N.S);
+    if(mode===0||!(d*2<N.S&&d*2<N.C))return 1/mn;
+    var fan=mn/d;if(fan<=1.05)return 1/mn;
+    if(mode===1)fan=Math.min(fan,CAP);
+    return fan/mn;}
+  function sel(a,b,d){var k=[a,b].sort().join("");return {CO:1/N.C,LO:1/N.O,LS:1/N.S,CS:selCS(d)}[k];}
+  function key(set){return ORDER.filter(function(t){return set.indexOf(t)>=0;}).join("");}
+  function estRows(set,d,fh){var r=1;set.forEach(function(t){r*=t==="O"?fh*N.O:N[t];});
+    for(var i=0;i<set.length;i++)for(var j=i+1;j<set.length;j++)if(adj(set[i],set[j]))r*=sel(set[i],set[j],d);return r;}
+  function trueRows(set,d,f,p){return {C:N.C,O:f*N.O,L:N.L,S:N.S,CO:f*N.O,OL:f*N.L,LS:N.L,CS:N.C*N.S/d,
+    COL:f*N.L,OLS:f*N.L,COS:f*N.O*N.S/d,CLS:N.L*N.C/d,COLS:f*N.L*p}[key(set)];}
+  var PLANS=[];
+  (function perm(pre,rest){
+    if(!rest.length){if(ORDER.indexOf(pre[0])<ORDER.indexOf(pre[1]))PLANS.push(pre);return;}
+    rest.forEach(function(t,i){
+      if(pre.length&&!pre.some(function(u){return adj(u,t);}))return;
+      perm(pre.concat([t]),rest.slice(0,i).concat(rest.slice(i+1)));});
+  })([],ORDER);
+  function name(pl,n){var s=pl[0]+"⋈"+pl[1];for(var i=2;i<n;i++)s="("+s+")⋈"+pl[i];return s;}
+  /* static query graph */
+  var P={C:[72,45],O:[178,45],L:[178,150],S:[72,150]};
+  EDGES.forEach(function(e){var a=P[e[0]],b=P[e[1]];el("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],"class":e[0]+e[1]==="CS"?"edge mn":"edge"},svg);});
+  el("text",{x:125,y:39,"text-anchor":"middle"},svg,"custkey");
+  el("text",{x:172,y:101,"text-anchor":"end"},svg,"orderkey");
+  el("text",{x:125,y:166,"text-anchor":"middle"},svg,"suppkey");
+  el("text",{x:64,y:96,"text-anchor":"end"},svg,"nation");
+  el("text",{x:64,y:110,"text-anchor":"end"},svg,"M:N");
+  var NM={C:"customer",O:"orders",L:"lineitem",S:"supplier"};
+  ["C","O","L","S"].forEach(function(t){el("circle",{cx:P[t][0],cy:P[t][1],r:15,"class":"node"},svg);
+    el("text",{"class":"t-fg",x:P[t][0],y:P[t][1]+4,"text-anchor":"middle"},svg,t);
+    el("text",{x:P[t][0],y:P[t][1]+(P[t][1]<100?-20:30),"text-anchor":"middle"},svg,NM[t]+" "+fmtN(N[t]));});
+  var X0=320,X1=612,LMAX=11;
+  function x(v){return X0+Math.max(0,Math.min(LMAX,Math.log10(Math.max(v,1))))/LMAX*(X1-X0);}
+  for(var e=0;e<=LMAX;e+=2){el("line",{"class":"grid",x1:x(Math.pow(10,e)),x2:x(Math.pow(10,e)),y1:16,y2:236},svg);
+    el("text",{x:x(Math.pow(10,e)),y:250,"text-anchor":"middle"},svg,e===0?"1":"1e"+e);}
+  var layer=el("g",{},svg);
+  function drawPlan(pl,oy,label,d,f,fh,p){
+    el("text",{"class":"t-fg",x:X0-70,y:oy},layer,label+(ZH?"：":": ")+name(pl,4));
+    for(var n=2;n<=4;n++){var set=pl.slice(0,n),y=oy+8+(n-2)*32,es=estRows(set,d,fh),tr=trueRows(set,d,f,p);
+      el("text",{x:X0-6,y:y+13,"text-anchor":"end"},layer,n===4?"⋈ "+pl[3]+"（"+T.fin+"）":name(pl,n));
+      el("rect",{"class":"b-est",x:X0,y:y,width:Math.max(1,x(es)-X0),height:11,rx:2},layer);
+      el("rect",{"class":"b-true",x:X0,y:y+13,width:Math.max(1,x(tr)-X0),height:11,rx:2},layer);
+      var q=qerr(es,tr);
+      el("text",{x:X1+6,y:y+16,"class":q>=10?"t-warn":"t-fg"},layer,q>=1.05?"q "+fmtQ(q):"q≈1");}}
+  function update(){
+    var d=NDVS[+dIn.value],rho=+rIn.value/100,f=+fIn.value/100,fh=stIn.checked?f:0.33,p=1/d+rho*(1-1/d);
+    $("j-ndv-v").textContent=d;$("j-rho-v").textContent=rho.toFixed(2);$("j-sel-v").textContent=Math.round(f*100)+"%";
+    btns.forEach(function(b,i){b.setAttribute("aria-pressed",i===mode?"true":"false");});
+    var rows=PLANS.map(function(pl){var ec=0,tc=0;for(var n=2;n<=4;n++){ec+=estRows(pl.slice(0,n),d,fh);tc+=trueRows(pl.slice(0,n),d,f,p);}return {pl:pl,ec:ec,tc:tc};});
+    var ch=rows.reduce(function(a,b){return b.ec<a.ec?b:a;}),bs=rows.reduce(function(a,b){return b.tc<a.tc?b:a;});
+    clear(layer);
+    drawPlan(ch.pl,22,T.chosen,d,f,fh,p);
+    drawPlan(bs.pl,138,T.best,d,f,fh,p);
+    var csE=N.C*N.S*selCS(d),csT=N.C*N.S/d,full=["C","O","L","S"];
+    var lastE=estRows(full,d,fh),lastT=trueRows(full,d,f,p);
+    out.innerHTML="<span class='m'>"+T.cs+"</span> "+fmtN(csE)+"<span class='m'>"+T.csNote[mode]+" · "+T.real+"</span> "+fmtN(csT)+" <span class='m'>· "+T.qe+"</span> "+fmtQ(qerr(csE,csT))+"<br>"+
+      "<span class='m'>"+T.last+"："+T.indep+"</span> "+fmtN(lastE)+" <span class='m'>· "+T.real+"</span> "+fmtN(lastT)+"<br>"+
+      (ch===bs?"<span class='m'>"+T.same+"</span>":"<span class='m'>"+T.regret+"</span> "+fmtQ(ch.tc/bs.tc)+T.times);}
+  btns.forEach(function(b,i){b.addEventListener("click",function(){mode=i;update();});});
+  [dIn,rIn,fIn].forEach(function(i){i.addEventListener("input",update);});stIn.addEventListener("change",update);
+  update();
+})();
+
+/* ---------- Widget 2: q-error compounding (simulation) ---------- */
+(function(){
+  var svg=$("q-svg"),out=$("q-out");if(!svg)return;
+  var qIn=$("q-q"),kIn=$("q-k"),QS=[1.2,1.5,2,3,5,10],KMAX=10,NSIM=4000;
+  var X0=60,X1=650,Y0=210,Y1=14,YMAX=10;
+  function x(k){return X0+(k-1)/(KMAX-1)*(X1-X0);}
+  function y(q){return Y0-Math.min(YMAX,Math.log10(q))/YMAX*(Y0-Y1);}
+  for(var e=0;e<=YMAX;e+=2){el("line",{"class":"grid",x1:X0,x2:X1,y1:y(Math.pow(10,e)),y2:y(Math.pow(10,e))},svg);
+    el("text",{x:X0-8,y:y(Math.pow(10,e))+4,"text-anchor":"end"},svg,e===0?"1":"1e"+e);}
+  el("line",{"class":"axis",x1:X0,x2:X1,y1:Y0,y2:Y0},svg);
+  for(var k=1;k<=KMAX;k++)el("text",{x:x(k),y:Y0+16,"text-anchor":"middle"},svg,k);
+  el("text",{x:X1,y:Y0+32,"text-anchor":"end"},svg,T.depth);
+  el("text",{x:X0,y:10},svg,"total q-error (log)");
+  var band=el("path",{"class":"band"},svg),lSys=el("polyline",{"class":"l-sys"},svg),lMed=el("polyline",{"class":"l-med"},svg),lP90=el("polyline",{"class":"l-p90"},svg);
+  var guide=el("line",{"class":"grid","stroke-dasharray":"2 3",y1:Y1,y2:Y0},svg),dS=el("circle",{r:5,"class":"d-sys"},svg),dM=el("circle",{r:5,"class":"d-med"},svg);
+  el("line",{"class":"l-sys",x1:X0+10,x2:X0+34,y1:Y1+6,y2:Y1+6},svg);el("text",{"class":"t-fg",x:X0+40,y:Y1+10},svg,T.sys+": q^k");
+  el("rect",{"class":"band",x:X0+10,y:Y1+18,width:24,height:10},svg);el("line",{"class":"l-med",x1:X0+10,x2:X0+34,y1:Y1+28,y2:Y1+28},svg);el("text",{"class":"t-fg",x:X0+40,y:Y1+28},svg,T.rnd+": median, p50–p90");
+  function rng(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;var t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return ((t^t>>>14)>>>0)/4294967296;};}
+  function sim(q){ /* per-join log error ~ U[-ln q, ln q], independent */
+    var r=rng(42),lq=Math.log(q),acc=new Float64Array(NSIM),res=[];
+    for(var k=1;k<=KMAX;k++){var a=[];for(var i=0;i<NSIM;i++){acc[i]+=(2*r()-1)*lq;a.push(Math.abs(acc[i]));}
+      a.sort(function(u,v){return u-v;});res.push({med:Math.exp(a[Math.floor(NSIM*0.5)]),p90:Math.exp(a[Math.floor(NSIM*0.9)])});}
+    return res;}
+  var cache={};
+  function update(){
+    var q=QS[+qIn.value],kk=+kIn.value;$("q-q-v").textContent=q+"×";$("q-k-v").textContent=kk;
+    var s=cache[q]||(cache[q]=sim(q)),pts=function(f){var r=[];for(var k=1;k<=KMAX;k++)r.push(x(k)+","+y(f(k)));return r.join(" ");};
+    lSys.setAttribute("points",pts(function(k){return Math.pow(q,k);}));
+    lMed.setAttribute("points",pts(function(k){return s[k-1].med;}));
+    lP90.setAttribute("points",pts(function(k){return s[k-1].p90;}));
+    var up=[],dn=[];for(var k=1;k<=KMAX;k++){up.push(x(k)+","+y(s[k-1].p90));dn.unshift(x(k)+","+y(s[k-1].med));}
+    band.setAttribute("d","M"+up.join("L")+"L"+dn.join("L")+"Z");
+    var sv=Math.pow(q,kk);
+    guide.setAttribute("x1",x(kk));guide.setAttribute("x2",x(kk));
+    dS.setAttribute("cx",x(kk));dS.setAttribute("cy",y(sv));dM.setAttribute("cx",x(kk));dM.setAttribute("cy",y(s[kk-1].med));
+    out.innerHTML=T.bOut(kk,q,sv,s[kk-1].med,s[kk-1].p90);}
+  qIn.addEventListener("input",update);kIn.addEventListener("input",update);update();
+})();
+
+/* ---------- Widget 3: Q05 real numbers (SF10) ---------- */
+(function(){
+  var svg=$("c-svg"),out=$("c-out"),btns=document.querySelectorAll("#w-q05 .seg button");if(!svg)return;
+  var CASES=[
+    {actual:5999974575,ub:1.5e11,bars:ZH?[
+      {l:"Iceberg，无 NDV（默认规则）",v:1500000,n:"default：max(|C|,|S|) = 150 万"},
+      {l:"Parquet footer NDV=25，封顶",v:1500000000,n:"150 万 × min(100,000/25, 1000)"},
+      {l:"Puffin theta NDV=25，不封顶",v:6000000000,n:"150 万 × 10 万 / 25（放开封顶后）"}]:[
+      {l:"Iceberg, no NDV (default rule)",v:1500000,n:"default: max(|C|,|S|) = 1.5M"},
+      {l:"Parquet footer NDV=25, capped",v:1500000000,n:"1.5M × min(100,000/25, 1000)"},
+      {l:"Puffin theta NDV=25, uncapped",v:6000000000,n:"1.5M × 100K / 25 (cap lifted)"}]},
+    {actual:2275919,bars:ZH?[
+      {l:"Iceberg，默认选择率 0.33",v:4950000,n:"1,500 万 × 0.33"},
+      {l:"manifest 的 lower/upper bound",v:2275561,n:"按列值域估"}]:[
+      {l:"Iceberg, default selectivity 0.33",v:4950000,n:"15M × 0.33"},
+      {l:"manifest lower/upper bounds",v:2275561,n:"range estimate"}]},
+    {actual:1203307921,bars:ZH?[
+      {l:"风险价，放开封顶前",v:685000000,n:"风险价（排序用，不是点估计）"},
+      {l:"风险价，放开封顶后",v:2740000000,n:"风险价（排序用，不是点估计）"}]:[
+      {l:"risk price, before cap lift",v:685000000,n:"risk price (for ranking, not a point estimate)"},
+      {l:"risk price, after cap lift",v:2740000000,n:"risk price (for ranking, not a point estimate)"}]}];
+  var X0=224,X1=660,LMIN=5,LMAX=12;
+  function x(v){return X0+(Math.log10(v)-LMIN)/(LMAX-LMIN)*(X1-X0);}
+  for(var e=LMIN;e<=LMAX;e++){el("line",{"class":"grid",x1:x(Math.pow(10,e)),x2:x(Math.pow(10,e)),y1:10,y2:170},svg);
+    el("text",{x:x(Math.pow(10,e)),y:186,"text-anchor":"middle"},svg,"1e"+e);}
+  var layer=el("g",{},svg);
+  function draw(i){
+    btns.forEach(function(b,j){b.setAttribute("aria-pressed",j===i?"true":"false");});
+    clear(layer);var c=CASES[i],lines=[];
+    c.bars.forEach(function(b,j){var y=20+j*44,q=qerr(b.v,c.actual);
+      el("text",{"class":"t-fg",x:X0-8,y:y+13,"text-anchor":"end"},layer,b.l);
+      el("rect",{"class":"b-est",x:X0,y:y,width:x(b.v)-X0,height:18,rx:3},layer);
+      el("text",{x:X0-8,y:y+28,"text-anchor":"end"},layer,b.n);
+      el("text",{"class":(q>=10?"t-warn":"t-fg")+" halo",x:x(b.v)+6,y:y+13},layer,fmtN(b.v)+" · q "+fmtQ(q)+(b.v<c.actual?" ↓":" ↑"));
+      lines.push(b.l+": "+fmtInt(b.v)+" (q-error "+fmtQ(q)+", "+(b.v<c.actual?(ZH?"低估":"under"):(ZH?"高估":"over"))+")");});
+    var ax=x(c.actual);
+    el("line",{"class":"l-true",x1:ax,x2:ax,y1:10,y2:162},layer);
+    el("text",{"class":"t-fg halo",x:ax+4,y:160},layer,T.actual+" "+fmtInt(c.actual));
+    if(c.ub){var ux=x(c.ub);el("line",{"class":"l-ub",x1:ux,x2:ux,y1:16,y2:162},layer);el("text",{"class":"halo",x:ux-4,y:12,"text-anchor":"end"},layer,T.ub);}
+    out.innerHTML=lines.map(function(s){return "<span class='m'>"+s.replace(/^([^:]+):/,"$1:</span>");}).join("<br>");}
+  btns.forEach(function(b,i){b.addEventListener("click",function(){draw(i);});});
+  draw(0);
+})();
+})();
+</script>
+</body>
+</html>

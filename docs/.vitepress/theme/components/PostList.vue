@@ -57,6 +57,10 @@ function tagHref(id: string): string {
   return withBase(`${isZh.value ? '/zh/blog/tags' : '/blog/tags'}#${id}`)
 }
 
+function isStaticHtml(url: string): boolean {
+  return url.endsWith('.html')
+}
+
 const feedHref = computed(() => withBase(isZh.value ? '/zh/feed.xml' : '/feed.xml'))
 const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/blog/tags'))
 </script>
@@ -115,13 +119,14 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
           <a
             v-if="post.translation"
             :href="withBase(post.translation)"
+            :target="isStaticHtml(post.translation) ? '_self' : undefined"
             class="blog-card-translation"
           >
             {{ isZh ? 'EN' : '中文' }}
           </a>
         </div>
         <h2 class="blog-card-title">
-          <a :href="withBase(post.url)">{{ post.title }}</a>
+          <a :href="withBase(post.url)" :target="isStaticHtml(post.url) ? '_self' : undefined">{{ post.title }}</a>
         </h2>
         <p class="blog-card-summary">{{ post.summary }}</p>
         <div v-if="post.tags.length" class="blog-tags">

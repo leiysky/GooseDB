@@ -21,6 +21,8 @@ extend-exclude = [
   "/docs/.vitepress/dist",
   "/docs/node_modules",
   "/docs/package-lock.json",
+  # Self-contained static HTML blog previews with inline JS diagrams.
+  "/docs/public/blog",
   "/console/node_modules",
   "/console/package-lock.json",
   "/crates/goose-control/assets/console.html",
