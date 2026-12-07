@@ -903,6 +903,8 @@ body .VPLocalSearchBox .shell {
 /* Panel B: Per-query ratio SVG */
 .ratio-chart-wrap {
   width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius);
   background: var(--bg);
@@ -912,6 +914,7 @@ body .VPLocalSearchBox .shell {
 .ratio-svg {
   display: block;
   width: 100%;
+  min-width: 620px;
   height: auto;
 }
 

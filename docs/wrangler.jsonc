@@ -1,11 +1,25 @@
 {
+  // Cloudflare Workers Static Assets configuration for goosedb.org
   "name": "goosedb",
+  "main": "./worker.mjs",
   "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": true,
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    { "pattern": "goosedb.org", "custom_domain": true },
+    { "pattern": "www.goosedb.org", "custom_domain": true }
+  ],
   "build": {
     "command": "npm run build"
   },
   "assets": {
     "directory": ".vitepress/dist",
-    "not_found_handling": "404-page"
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
   }
 }
