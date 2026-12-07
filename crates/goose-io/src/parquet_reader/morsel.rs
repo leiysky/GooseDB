@@ -783,12 +783,19 @@ impl NativeColumns<'_> {
         &mut self,
         projection: &[usize],
         cached: &[Option<CachedFilterCol>],
+        morsel_selectivity: f64,
     ) -> exn::Result<(), IoError> {
         if self.pages.is_some() {
             return Ok(());
         }
         match self.input {
             ColumnInput::Local(file, _, prefetched) => {
+                // Mirror background local prefetch's selectivity threshold: below 10% surviving
+                // rows, fall back to sparse per-page lazy reads instead of fetching full adjacent
+                // column chunks into `self.fetched`.
+                if morsel_selectivity < super::filter::LOCAL_PREFETCH_PAYLOAD_MIN_SELECTIVITY {
+                    return Ok(());
+                }
                 let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
                 for (pos, &col_idx) in projection.iter().enumerate() {
                     if cached[pos].is_some()
@@ -937,7 +944,8 @@ fn read_native_columns(
     if rows == 0 {
         return Ok(Some(()));
     }
-    columns.prefetch_payload(projection, &cached)?;
+    let morsel_selectivity = rows as f64 / morsel.num_rows.max(1) as f64;
+    columns.prefetch_payload(projection, &cached, morsel_selectivity)?;
     if rows > output.window_rows(group, projection, schema) {
         emit_payload_windows(
             &mut columns,
@@ -2136,4 +2144,93 @@ fn read_and_build_bytes<T: parquet::data_type::DataType>(
     }
     values.clear();
     Ok(Vector::Flat(builder.finish()))
+}
+
+#[cfg(test)]
+mod local_payload_selectivity_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    use super::*;
+    use crate::parquet_writer::write_parquet_file;
+
+    #[test]
+    fn local_payload_coalescing_gates_on_selectivity_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sel_gate.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let n = 1024usize;
+        let vals: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+        let col = Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap());
+        let batch = RowVector::new(schema.clone(), vec![col.clone(), col.clone(), col]).unwrap();
+        write_parquet_file(&path, &schema, &[batch], n).unwrap();
+
+        let pread = PreadFile::open(&path).unwrap();
+        let reader = SerializedFileReader::new(pread.clone()).unwrap();
+        let group = reader.metadata().row_group(0);
+        let morsel = ParquetMorsel {
+            file_key: "sel_gate.parquet".to_string(),
+            row_group_idx: 0,
+            start_row_in_rg: 0,
+            num_rows: n,
+            rg_file_row_offset: 0,
+            rg_planned_bytes: 0,
+            rg_rows: n,
+            projection: None,
+            struct_leaf_paths: None,
+            full_schema: (*schema).clone(),
+            delete_positions: None,
+            cached_reader: None,
+            pread_file: Some(pread.clone()),
+            runtime_filters: Arc::new(Vec::new()),
+            scan_filters: Arc::new(Vec::new()),
+            filter_feedback: None,
+            object_store: None,
+            local_prefetch: None,
+        };
+        let mut unused_reader = |_idx: usize| -> exn::Result<ColumnReader, IoError> {
+            unreachable!("prefetch_payload does not invoke reader")
+        };
+
+        let cached = vec![None, None];
+        // Below 0.10 selectivity -> skip full-chunk local coalescing (stay on sparse per-page
+        // reads).
+        let mut selective = NativeColumns {
+            input: ColumnInput::Local(&pread, &mut unused_reader, None),
+            group,
+            pages: None,
+            morsel: &morsel,
+            fetched: HashMap::new(),
+        };
+        selective.prefetch_payload(&[1, 2], &cached, 0.05).unwrap();
+        assert!(
+            selective.fetched.is_empty(),
+            "selective local scan (< 0.10) must not coalesce full payload chunks"
+        );
+
+        // At/above 0.10 selectivity -> coalesce adjacent payload columns into `self.fetched`.
+        let mut broad = NativeColumns {
+            input: ColumnInput::Local(&pread, &mut unused_reader, None),
+            group,
+            pages: None,
+            morsel: &morsel,
+            fetched: HashMap::new(),
+        };
+        broad.prefetch_payload(&[1, 2], &cached, 0.25).unwrap();
+        assert!(broad.fetched.contains_key(&1));
+        assert!(broad.fetched.contains_key(&2));
+    }
 }

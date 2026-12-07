@@ -43,8 +43,12 @@ use crate::pread::PreadFile;
 /// background lookahead while keeping adjacent range coalescing).
 pub const LOCAL_PREFETCH_DEPTH_ENV: &str = "GOOSE_LOCAL_PREFETCH_DEPTH";
 
+/// Optional diagnostic env var (`=1` to log via `log::warn!`, or `<path>` to append one line per
+/// hub drop) reporting `slots`, `bg`, `demand`, `fallback`, and `warm_exit` counts.
+pub const LOCAL_PREFETCH_STATS_ENV: &str = "GOOSE_LOCAL_PREFETCH_STATS";
+
 /// Default bounded lookahead / concurrent background read depth for local Parquet scans.
-pub const DEFAULT_LOCAL_PREFETCH_DEPTH: usize = 8;
+pub const DEFAULT_LOCAL_PREFETCH_DEPTH: usize = 4;
 
 /// Maximum configurable local prefetch depth.
 const MAX_LOCAL_PREFETCH_DEPTH: usize = 64;
@@ -512,6 +516,11 @@ struct LocalPrefetchHubInner {
     io_wall_ns: AtomicU64,
     io_wait_ns: AtomicU64,
     io_samples: AtomicUsize,
+    bg_slots: AtomicUsize,
+    demand_slots: AtomicUsize,
+    fallback_slots: AtomicUsize,
+    warm_gate_exited: AtomicBool,
+    stats_out: Option<String>,
     buf_pool: Arc<HubBufPool>,
     driver_handle: OnceLock<JoinHandle<()>>,
 }
@@ -586,6 +595,7 @@ impl LocalPrefetchHubInner {
         }
 
         self.slots[slot_id].claimed.store(true, Ordering::Release);
+        self.bg_slots.fetch_add(1, Ordering::Relaxed);
         *state = SlotState::InFlight {
             permits: Some(permits),
         };
@@ -696,23 +706,16 @@ impl LocalPrefetchHubInner {
                         // immediately so the worker streams directly through `PreadFile` with
                         // zero buffer-pool/map overhead and full stage-by-stage early exit.
                         if plan.morsel_count <= 1 && !plan.has_adjacent_spans {
+                            self.fallback_slots.fetch_add(1, Ordering::Relaxed);
                             *state = SlotState::Released;
                             break Some(Ok(None));
                         }
+                        self.demand_slots.fetch_add(1, Ordering::Relaxed);
                         *state = SlotState::InFlight { permits: None };
                         run_demand = true;
                         break None;
                     }
-                    SlotState::InFlight { permits } => {
-                        // A worker is now actively waiting on this slot; immediately release
-                        // its unclaimed lookahead/byte permits outside the slot lock so the
-                        // driver keeps pipelining ahead without stalling.
-                        if let Some(p) = permits.take() {
-                            drop(state);
-                            drop(p);
-                            state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                            continue;
-                        }
+                    SlotState::InFlight { .. } => {
                         state = match self.deadline.remaining_ms() {
                             Some(0) => exn::bail!(IoError::new(
                                 goose_ir::ErrorCode::Cancelled,
@@ -864,6 +867,10 @@ impl LocalPrefetchHub {
             .saturating_add(host.available_parallelism())
             .clamp(8, 32);
         let buf_pool = HubBufPool::new(pool_cap, memory.clone());
+        let stats_out = host
+            .env_var(LOCAL_PREFETCH_STATS_ENV)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v != "0");
         let inner = Arc::new(LocalPrefetchHubInner {
             host,
             tenant: goose_ir::TenantTag::current(),
@@ -884,6 +891,11 @@ impl LocalPrefetchHub {
             io_wall_ns: AtomicU64::new(0),
             io_wait_ns: AtomicU64::new(0),
             io_samples: AtomicUsize::new(0),
+            bg_slots: AtomicUsize::new(0),
+            demand_slots: AtomicUsize::new(0),
+            fallback_slots: AtomicUsize::new(0),
+            warm_gate_exited: AtomicBool::new(false),
+            stats_out,
             buf_pool,
             driver_handle: OnceLock::new(),
         });
@@ -897,13 +909,22 @@ impl LocalPrefetchHub {
                 let mut next_slot = 0usize;
                 let total = driver_inner.slots.len();
                 while next_slot < total {
-                    if driver_inner.is_cancelled() || driver_inner.is_warm_page_cache() {
+                    if driver_inner.is_cancelled() {
+                        break;
+                    }
+                    if driver_inner.is_warm_page_cache() {
+                        driver_inner.warm_gate_exited.store(true, Ordering::Relaxed);
                         break;
                     }
                     let lookahead = Arc::clone(&driver_inner.lookahead_sem)
                         .acquire_owned(1)
                         .await;
-                    if driver_inner.is_cancelled() || driver_inner.is_warm_page_cache() {
+                    if driver_inner.is_cancelled() {
+                        drop(lookahead);
+                        break;
+                    }
+                    if driver_inner.is_warm_page_cache() {
+                        driver_inner.warm_gate_exited.store(true, Ordering::Relaxed);
                         drop(lookahead);
                         break;
                     }
@@ -998,6 +1019,26 @@ impl Drop for LocalPrefetchHub {
         }
         for slot in &self.inner.slots {
             slot.retire();
+        }
+        if let Some(target) = &self.inner.stats_out {
+            let line = format!(
+                "local_prefetch_stats depth={} slots={} bg={} demand={} fallback={} warm_exit={}\n",
+                self.inner.depth,
+                self.inner.slots.len(),
+                self.inner.bg_slots.load(Ordering::Relaxed),
+                self.inner.demand_slots.load(Ordering::Relaxed),
+                self.inner.fallback_slots.load(Ordering::Relaxed),
+                self.inner.warm_gate_exited.load(Ordering::Relaxed),
+            );
+            if target == "1" {
+                log::warn!("{}", line.trim_end());
+            } else if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target)
+            {
+                let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+            }
         }
     }
 }

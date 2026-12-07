@@ -129,7 +129,7 @@ impl IoGlobalContext {
         scheduler: &goose_vector::io_scheduler::HostIoScheduler,
         parallelism: usize,
     ) -> Self {
-        let local_prefetch_cap = parallelism.clamp(4, 16);
+        let local_prefetch_cap = (parallelism / 4).clamp(2, 4);
         Self {
             io_runtime: OnceLock::new(),
             shuffle_metrics: Default::default(),
