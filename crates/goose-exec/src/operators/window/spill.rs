@@ -342,8 +342,11 @@ impl WindowStage<'_> {
             let dense = if source.len() == 1 {
                 source[0].clone()
             } else {
-                RowVector::concat(self.input_schema.clone(), source)
-                    .map_err(ExecError::from_vector)?
+                concat_batches(
+                    self.input_schema.clone(),
+                    source,
+                    self.config.num_drivers.max(1),
+                )?
             };
             let compact = streaming_bounded_rank_prefilter(
                 std::slice::from_ref(&dense),

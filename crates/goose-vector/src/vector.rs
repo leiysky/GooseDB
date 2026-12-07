@@ -685,13 +685,21 @@ impl Vector {
                 | FlatVector::Binary { .. }
                 | FlatVector::Variant { .. }),
             ) => f.repack_sparse_slabs_opt().map(Vector::Flat),
-            Vector::Dictionary(d) => d.values.repack_sparse_slabs_opt().map(|values| {
-                Vector::Dictionary(DictionaryVector {
-                    indices: d.indices.clone(),
-                    values: Arc::new(values),
-                    nulls: d.nulls.clone(),
+            Vector::Dictionary(d) => {
+                // Repacking a shared dictionary values slab cannot free the original slab
+                // (other batches still hold an Arc to it) and would re-scan the entire
+                // dictionary per batch while breaking Arc sharing.
+                if Arc::strong_count(&d.values) > 1 {
+                    return None;
+                }
+                d.values.repack_sparse_slabs_opt().map(|values| {
+                    Vector::Dictionary(DictionaryVector {
+                        indices: d.indices.clone(),
+                        values: Arc::new(values),
+                        nulls: d.nulls.clone(),
+                    })
                 })
-            }),
+            }
             _ => None,
         }
     }
@@ -1036,20 +1044,12 @@ impl Vector {
                 let mut out = MutableBuffer::with_capacity(total_len);
                 let mut backing = Vec::new();
                 let mut known = TableMap::default();
-                for v in vectors {
-                    let FlatVector::Utf8 {
-                        views,
-                        buffers,
-                        nulls,
-                    } = v.to_flat()
-                    else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    };
-                    if let Some(nmb) = &mut nulls_mb {
-                        nmb.append_range(nulls.as_ref(), views.len());
-                    }
+                let map_buffers = |buffers: &[StringBuffer],
+                                   backing: &mut Vec<StringBuffer>,
+                                   known: &mut TableMap<(usize, usize), u32>|
+                 -> exn::Result<Vec<u32>, VectorError> {
                     let mut mapping = Vec::with_capacity(buffers.len());
-                    for buf in buffers.iter() {
+                    for buf in buffers {
                         let id = match known.entry(buf.identity_key()) {
                             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                             std::collections::hash_map::Entry::Vacant(e) => {
@@ -1062,6 +1062,68 @@ impl Vector {
                         };
                         mapping.push(id);
                     }
+                    Ok(mapping)
+                };
+                for v in vectors {
+                    if let Vector::Dictionary(d) = *v {
+                        if let Vector::Flat(FlatVector::Utf8 {
+                            views: dict_views,
+                            buffers,
+                            nulls: val_nulls,
+                        }) = d.values.as_ref()
+                        {
+                            let mapping = map_buffers(buffers, &mut backing, &mut known)?;
+                            let identity =
+                                mapping.iter().enumerate().all(|(i, &j)| i == j as usize);
+                            let dict_slice = dict_views.as_slice();
+                            let indices = d.indices.as_slice();
+                            let outer_nulls = d.nulls.as_ref();
+                            let inner_nulls = val_nulls.as_ref();
+                            for (row, &idx) in indices.iter().enumerate() {
+                                let outer_valid = outer_nulls.is_none_or(|bm| bm.is_set(row));
+                                let i = idx as usize;
+                                if !outer_valid {
+                                    if let Some(nmb) = &mut nulls_mb {
+                                        nmb.push(false);
+                                    }
+                                    out.push(StringView::default());
+                                    continue;
+                                }
+                                if i >= dict_slice.len() {
+                                    exn::bail!(VectorError::data_corruption(
+                                        "Dictionary index out of bounds during concat"
+                                    ));
+                                }
+                                let inner_valid = inner_nulls.is_none_or(|bm| bm.is_set(i));
+                                if let Some(nmb) = &mut nulls_mb {
+                                    nmb.push(inner_valid);
+                                }
+                                if !inner_valid {
+                                    out.push(StringView::default());
+                                    continue;
+                                }
+                                let mut view = dict_slice[i];
+                                if !identity && !view.is_inline() {
+                                    let (id, _) = view.out_of_line_loc();
+                                    view.set_buf_idx(mapping[id as usize]);
+                                }
+                                out.push(view);
+                            }
+                            continue;
+                        }
+                    }
+                    let FlatVector::Utf8 {
+                        views,
+                        buffers,
+                        nulls,
+                    } = v.to_flat()
+                    else {
+                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
+                    };
+                    if let Some(nmb) = &mut nulls_mb {
+                        nmb.append_range(nulls.as_ref(), views.len());
+                    }
+                    let mapping = map_buffers(&buffers, &mut backing, &mut known)?;
                     if mapping.iter().enumerate().all(|(i, &j)| i == j as usize) {
                         out.extend_from_slice(views.as_slice());
                     } else {
@@ -1222,5 +1284,74 @@ mod concat_tests {
         let i = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap();
         let err = Vector::concat(&DataType::Boolean, &[&b, &i]).unwrap_err();
         assert!(err.message.contains("Type mismatch"));
+    }
+
+    #[test]
+    fn concat_utf8_dictionary_preserves_nulls_and_dedups_shared_buffers() {
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("inline".into()),
+                    ScalarValue::Utf8("out_of_line_shared_dictionary_payload_alpha".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let d1 = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[1u32, 999, 2, 0]),
+            values: Arc::clone(&labels),
+            nulls: Some(Bitmap::from_bools(&[true, false, true, true])),
+        });
+        let d2 = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[3u32, 1]),
+            values: Arc::clone(&labels),
+            nulls: None,
+        });
+        let flat = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("separate_flat_out_of_line_payload_gamma".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+        )
+        .unwrap();
+        let c_null = Vector::new_constant(ScalarValue::Null(DataType::Utf8), 2);
+
+        // Shared dictionary skips per-batch sparse-slab repacking.
+        assert!(d1.repack_sparse_slabs_opt().is_none());
+
+        let out = Vector::concat(&DataType::Utf8, &[&d1, &flat, &d2, &c_null]).unwrap();
+        let expected = [
+            ScalarValue::Utf8("out_of_line_shared_dictionary_payload_alpha".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8("inline".into()),
+            ScalarValue::Utf8("separate_flat_out_of_line_payload_gamma".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
+            ScalarValue::Utf8("out_of_line_shared_dictionary_payload_alpha".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Null(DataType::Utf8),
+        ];
+        assert_eq!(out.len(), expected.len());
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(out.get_scalar(i), *exp, "mismatch at row {i}");
+        }
+        // `d1` and `d2` must share a single backing buffer entry (plus 1 for `flat` = 2 total).
+        let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = &out else {
+            panic!("expected flat Utf8 concat result");
+        };
+        assert_eq!(buffers.len(), 2);
+
+        // An OOB index on a valid (non-null) row must fail with DataCorruption.
+        let bad = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[999u32]),
+            values: Arc::clone(&labels),
+            nulls: None,
+        });
+        assert!(Vector::concat(&DataType::Utf8, &[&bad]).is_err());
     }
 }
