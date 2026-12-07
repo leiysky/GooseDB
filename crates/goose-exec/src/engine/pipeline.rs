@@ -3226,13 +3226,12 @@ pub(super) fn run_decomposed_pipeline_in_stage(
                     }
                     apply_steps_and_feed(batch, &steps, scratches, sink, ctx)
                 };
-            let tight_flush_budget = bounded
-                && sink_kind.can_flush_memory()
+            let tight_memory_budget = bounded
                 && ctx.memory_pool.as_ref().is_some_and(|pool| {
                     (pool.limit_bytes() as u64) < union::UNION_PARALLEL_EXTRA_BUDGET_BYTES * 4
                 });
             let parallel_sink_ok = !has_limit
-                && !tight_flush_budget
+                && !tight_memory_budget
                 && !matches!(
                     sink_kind.target(),
                     PipelineSinkKind::Pull(_)
