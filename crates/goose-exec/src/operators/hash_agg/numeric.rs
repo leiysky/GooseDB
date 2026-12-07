@@ -1852,6 +1852,46 @@ mod tests {
         assert!(dense.update_dense_decimal(&dv, 3));
         let dense_out = dense.emit(0..1, &spec, HashAggMode::Single).unwrap();
         assert_eq!(dense_out[0].get_scalar(0), ScalarValue::Float64(4.0));
+
+        // Exact IEEE-754 round-to-nearest-even boundary parity against DecimalAverage(scale=0):
+        // covers 0.5 ties, 53-bit mantissa ties ((2^53+1)/1 -> 2^53, (2^53+3)/1 -> 2^53+4),
+        // negative ties, and non-power-of-two divisors.
+        let boundary_cases: &[(&[i64], u64)] = &[
+            (&[1, 2], 2),
+            (&[3, 0], 2),
+            (&[-1, -2], 2),
+            (&[(1i64 << 53) + 1], 1),
+            (&[(1i64 << 53) + 3], 1),
+            (&[(1i64 << 53) + 1, (1i64 << 53) + 2], 2),
+            (&[(1i64 << 53) + 1, 2, 0], 3),
+        ];
+        for &(vals, expected_cnt) in boundary_cases {
+            let mut int_acc = NumericAcc::new(&spec).unwrap();
+            int_acc.push();
+            let mut dec_avg = DecimalAverage {
+                total: WideDecimal::default(),
+                count: 0,
+                scale: 0,
+            };
+            let scalars: Vec<_> = vals.iter().map(|&v| ScalarValue::Int64(v)).collect();
+            let flat = Vector::from_scalars(&DataType::Int64, &scalars)
+                .unwrap()
+                .to_flat();
+            int_acc.update(&flat, (0..scalars.len()).map(|r| (0, r)));
+            for &v in vals {
+                dec_avg.total.add(i128::from(v));
+                dec_avg.count += 1;
+            }
+            assert_eq!(dec_avg.count, expected_cnt);
+            let got = int_acc.emit(0..1, &spec, HashAggMode::Single).unwrap()[0].get_scalar(0);
+            let want = ScalarValue::Float64(dec_avg.value().unwrap());
+            match (got, want) {
+                (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+                    assert_eq!(a.to_bits(), b.to_bits(), "rounding mismatch on {vals:?}");
+                }
+                (g, w) => panic!("expected Float64, got {g:?} vs {w:?}"),
+            }
+        }
     }
 
     #[test]
