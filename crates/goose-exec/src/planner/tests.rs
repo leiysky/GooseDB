@@ -2041,3 +2041,240 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn smaller_subtree_vs_full_scan_guards_scale_ratio_projected_agg_and_enclosing_rf() {
+    use goose_ir::BinaryOp;
+
+    struct SizedTable {
+        name: &'static str,
+        schema: Schema,
+        rows: u64,
+        ndv: HashMap<&'static str, u64>,
+    }
+    impl TableSource for SizedTable {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            Some(goose_ir::stats::Estimate::Exact {
+                value: self.rows,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
+        }
+        fn estimated_distinct_count(&self, col: &str) -> Option<u64> {
+            self.ndv.get(col).copied()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            Some(
+                self.rows
+                    .saturating_mul(self.schema.nominal_row_bytes() as u64),
+            )
+        }
+        fn plan_morsels(
+            &self,
+            _: Option<&[usize]>,
+            _: &[Expr],
+            _: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+            unreachable!()
+        }
+        fn read_morsel(
+            &self,
+            _: &IoMorsel,
+            _: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+            unreachable!()
+        }
+    }
+
+    let fact_schema = fields(&["l_orderkey", "l_flag", "l_val"]);
+    let orders_schema = fields(&["o_orderkey", "o_custkey", "o_year"]);
+    let cust_schema = fields(&["c_custkey", "c_flag"]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "fact".into(),
+            Arc::new(SizedTable {
+                name: "fact",
+                schema: fact_schema.clone(),
+                rows: 600_000_000,
+                ndv: HashMap::from([("l_orderkey", 150_000_000), ("l_flag", 20)]),
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "orders".into(),
+            Arc::new(SizedTable {
+                name: "orders",
+                schema: orders_schema.clone(),
+                rows: 150_000_000,
+                ndv: HashMap::from([("o_orderkey", 150_000_000), ("o_custkey", 15_000_000)]),
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "customer".into(),
+            Arc::new(SizedTable {
+                name: "customer",
+                schema: cust_schema.clone(),
+                rows: 2_000_000,
+                ndv: HashMap::from([("c_custkey", 2_000_000), ("c_flag", 20)]),
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let cfg = ExecutionConfig::default();
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    let filtered_fact = L::Filter {
+        input: Box::new(L::TableScan(TableScanSpec::new(
+            "fact",
+            fact_schema.clone(),
+        ))),
+        predicate: goose_ir::binary(col("l_flag"), BinaryOp::Eq, lit(1i64)),
+    };
+    let orders_scan = L::TableScan(TableScanSpec::new("orders", orders_schema.clone()));
+    let cust_scan = L::TableScan(TableScanSpec::new("customer", cust_schema.clone()));
+
+    let probe_table_name = |plan: &PhysicalPlan| -> Option<String> {
+        let mut cur = plan;
+        while let PhysicalPlan::Project { input, .. } = cur {
+            cur = input;
+        }
+        let PhysicalPlan::HashJoin { left, .. } = cur else {
+            return None;
+        };
+        let mut l = left.as_ref();
+        while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = l {
+            l = input;
+        }
+        match l {
+            PhysicalPlan::Scan { spec } => Some(spec.table_name.clone()),
+            _ => None,
+        }
+    };
+
+    // 1. Q09-shaped: filtered fact (base 600M, est 30M) ⋈ unfiltered orders (150M, 0.25× base) with
+    //    no enclosing join -> flips so orders is on the probe (left) side.
+    let q09_join = L::Join {
+        left: Box::new(filtered_fact.clone()),
+        right: Box::new(orders_scan.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(col("l_orderkey"), col("o_orderkey"))],
+        filter: None,
+        schema: fact_schema.merge(&orders_schema),
+    };
+    let p_q09 = planner.plan(&q09_join).unwrap();
+    assert_eq!(
+        probe_table_name(&p_q09).as_deref(),
+        Some("orders"),
+        "expected Q09-shaped join to flip orders onto probe side: {}",
+        p_q09.display_tree()
+    );
+
+    // 2. DS38/87-shaped: filtered fact (base 600M, est 1M via two filters) ⋈ unfiltered customer
+    //    (2M, 0.003× base < 0.10) -> must NOT flip customer onto probe side.
+    let very_filtered_fact = L::Filter {
+        input: Box::new(filtered_fact.clone()),
+        predicate: goose_ir::binary(col("l_val"), BinaryOp::Eq, lit(7i64)),
+    };
+    let dim_join = L::Join {
+        left: Box::new(very_filtered_fact),
+        right: Box::new(cust_scan.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(col("l_orderkey"), col("c_custkey"))],
+        filter: None,
+        schema: fact_schema.merge(&cust_schema),
+    };
+    let p_dim = planner.plan(&dim_join).unwrap();
+    assert_eq!(
+        probe_table_name(&p_dim).as_deref(),
+        Some("fact"),
+        "expected small dimension ratio (customer/fact < 0.10) to keep fact on probe side: {}",
+        p_dim.display_tree()
+    );
+
+    // 3. DS04/11/74-shaped: Project-wrapped Aggregate on left joined with unfiltered orders (150M)
+    //    -> must look through Project and NOT flip an Aggregate/HashAgg onto the build side.
+    let agg_schema = Schema::new(vec![
+        Field::new("l_orderkey", DataType::Int64, false),
+        Field::new("sum_val", DataType::Int64, true),
+    ]);
+    let proj_agg_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+    ]);
+    let proj_agg = L::Project {
+        input: Box::new(L::Aggregate {
+            input: Box::new(filtered_fact),
+            group_exprs: vec![col("l_orderkey")],
+            aggr_exprs: vec![goose_ir::sum(col("l_val")).alias("sum_val")],
+            schema: agg_schema,
+            default_groups: vec![],
+        }),
+        exprs: vec![col("l_orderkey").alias("k"), col("sum_val").alias("total")],
+        schema: proj_agg_schema.clone(),
+    };
+    let agg_join = L::Join {
+        left: Box::new(proj_agg),
+        right: Box::new(orders_scan),
+        join_type: JoinType::Inner,
+        on: vec![(col("k"), col("o_orderkey"))],
+        filter: None,
+        schema: proj_agg_schema.merge(&orders_schema),
+    };
+    let p_agg = planner.plan(&agg_join).unwrap();
+    let PhysicalPlan::HashJoin {
+        left: agg_left,
+        right: agg_right,
+        ..
+    } = &p_agg
+    else {
+        panic!("expected HashJoin, got {}", p_agg.display_tree());
+    };
+    assert!(
+        matches!(
+            agg_left.as_ref(),
+            PhysicalPlan::Project { input, .. } if matches!(input.as_ref(), PhysicalPlan::HashAgg { .. })
+        ),
+        "expected Project(HashAgg) to remain on probe (left) side: {}",
+        p_agg.display_tree()
+    );
+    assert!(
+        matches!(agg_right.as_ref(), PhysicalPlan::Scan { spec } if spec.table_name == "orders"),
+        "expected orders to remain on build (right) side: {}",
+        p_agg.display_tree()
+    );
+
+    // 4. Q07-shaped: same Q09 inner join wrapped in an enclosing Inner join on o_custkey =
+    //    c_custkey -> enclosing RF constrains orders, so inner join must NOT flip orders onto probe
+    //    side.
+    let filtered_cust = L::Filter {
+        input: Box::new(cust_scan),
+        predicate: goose_ir::binary(col("c_flag"), BinaryOp::Eq, lit(1i64)),
+    };
+    let q07_outer = L::Join {
+        left: Box::new(q09_join),
+        right: Box::new(filtered_cust),
+        join_type: JoinType::Inner,
+        on: vec![(col("o_custkey"), col("c_custkey"))],
+        filter: None,
+        schema: fact_schema.merge(&orders_schema).merge(&cust_schema),
+    };
+    let p_q07 = planner.plan(&q07_outer).unwrap();
+    let PhysicalPlan::HashJoin {
+        left: outer_left, ..
+    } = &p_q07
+    else {
+        panic!("expected outer HashJoin, got {}", p_q07.display_tree());
+    };
+    assert_eq!(
+        probe_table_name(outer_left).as_deref(),
+        Some("fact"),
+        "expected enclosing o_custkey RF to prevent flipping orders in inner join: {}",
+        p_q07.display_tree()
+    );
+}
