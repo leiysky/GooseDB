@@ -86,8 +86,8 @@ export function computeEdgeStrokeWidth(
   maxRowsPerS: number,
 ): number {
   const MIN_IDLE = 1.5
-  const MIN_ACTIVE = 1.6
-  const MAX_ACTIVE = 7.8
+  const MIN_ACTIVE = 1.5
+  const MAX_ACTIVE = 8.8
 
   let ratio = 0
   if (bytesPerS !== null && bytesPerS > 0 && maxBytesPerS > 0) {
@@ -315,11 +315,11 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
   const colCount = maxCol - minCol + 1
   const rowCount = maxRow - minRow + 1
 
-  // Adaptive sizing: wider cards for compact plans (like Q1), crisp compact cards for wide plans (like Q9).
-  const nodeWidth = colCount <= 6 ? 142 : 114
+  // Adaptive sizing: generous horizontal gap so edge stroke width differences remain unmistakable.
+  const nodeWidth = colCount <= 6 ? 142 : 112
   const nodeHeight = 64
-  const gapX = colCount <= 6 ? 30 : 20
-  const gapY = 32
+  const gapX = colCount <= 6 ? 44 : 44
+  const gapY = 34
   const padX = 24
   const padTop = 30
   const padBottom = 22

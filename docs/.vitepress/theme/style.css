@@ -2564,8 +2564,8 @@ html.dark .flow-widget {
 .dag-edge-flow {
   fill: none;
   stroke: var(--brand-text);
-  stroke-opacity: 0.85;
-  stroke-linecap: round;
+  stroke-opacity: 0.88;
+  stroke-linecap: butt;
 }
 
 .dag-edge-pulse {

@@ -339,6 +339,30 @@ const inspectedOp = computed<{ op: OperatorAggregateAtTime; mode: 'pinned' | 'ho
   return best ? { op: best, mode: 'auto' } : null
 })
 
+const inspectedSplitInputs = computed<{
+  probe: OperatorAggregateAtTime | null
+  builds: OperatorAggregateAtTime[]
+} | null>(() => {
+  if (!inspectedOp.value || !trace.value || !currentFrame.value) return null
+  const op = inspectedOp.value.op
+  const planNode = trace.value.header.plan.find((n) => n.id === op.op)
+  if (!planNode || planNode.children.length < 2) return null
+
+  const childOps = planNode.children
+    .map((id) => currentFrame.value!.operators[id])
+    .filter((c): c is OperatorAggregateAtTime => Boolean(c))
+  if (childOps.length < 2) return null
+
+  // Probe input shares the join's pipeline (or first non-build child); build inputs come from HashBuild / other pipelines.
+  let probe: OperatorAggregateAtTime | null =
+    childOps.find((c) => c.pipeline === op.pipeline && !c.kind.toLowerCase().includes('build')) ??
+    childOps.find((c) => !c.kind.toLowerCase().includes('build')) ??
+    childOps[0]
+  const builds = childOps.filter((c) => c.op !== probe?.op)
+  if (builds.length === 0) return null
+  return { probe, builds }
+})
+
 function toggleSelectOp(node: PositionedNode) {
   selectedOpId.value = selectedOpId.value === node.id ? null : node.id
 }
@@ -963,7 +987,7 @@ const perWorkerPeakMem = computed(() => {
                     :marker-end="`url(#${arrowActiveId})`"
                   />
                   <path
-                    v-if="edgeMetrics(edge).active"
+                    v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 3.8"
                     class="dag-edge-pulse"
                     :d="edge.path"
                   />
@@ -1086,28 +1110,61 @@ const perWorkerPeakMem = computed(() => {
             </div>
 
             <div class="flow-readout-metrics">
-              <span class="readout-metric">
-                {{ isZh ? '累计输入' : 'Cumul. in' }}
-                <strong>{{ formatExactInt(inspectedOp.op.rows_in) }}</strong>
-                {{ isZh ? '行' : 'rows' }}
-                ({{ formatBytes(inspectedOp.op.bytes_in) }})
-              </span>
-              <span class="readout-metric">
-                {{ isZh ? '累计输出' : 'Cumul. out' }}
-                <strong>{{ formatExactInt(inspectedOp.op.rows_out) }}</strong>
-                {{ isZh ? '行' : 'rows' }}
-                ({{ formatBytes(inspectedOp.op.bytes_out) }})
-              </span>
-              <span class="readout-metric">
-                {{ isZh ? '瞬时入速' : 'In rate' }}
-                <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_in_per_s) }}</strong>
-                ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_in_per_s) }})
-              </span>
-              <span class="readout-metric">
-                {{ isZh ? '瞬时出速' : 'Out rate' }}
-                <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_out_per_s) }}</strong>
-                ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_out_per_s) }})
-              </span>
+              <template v-if="inspectedSplitInputs">
+                <span v-if="inspectedSplitInputs.probe" class="readout-metric">
+                  {{ isZh ? `Probe 输入 (${inspectedSplitInputs.probe.op})` : `Probe in (${inspectedSplitInputs.probe.op})` }}
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedSplitInputs.probe.bytes_out_per_s) }}</strong>
+                  ({{ formatExactInt(inspectedSplitInputs.probe.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(inspectedSplitInputs.probe.bytes_out) }})
+                </span>
+                <span
+                  v-for="b in inspectedSplitInputs.builds"
+                  :key="b.op"
+                  class="readout-metric"
+                >
+                  {{ isZh ? `Build 输入 (${b.op})` : `Build in (${b.op})` }}
+                  <strong>{{ formatExactInt(b.rows_out) }}</strong>
+                  {{ isZh ? '行' : 'rows' }}
+                  ({{ formatBytes(b.bytes_out) }} ·
+                  <template v-if="!cursorState.inGlobalGap && b.active && b.bytes_out_per_s !== null">
+                    {{ formatByteRate(b.bytes_out_per_s) }}
+                  </template>
+                  <template v-else-if="isOpCompleted(b)">
+                    {{ isZh ? '已完成' : 'done' }}
+                  </template>
+                  <template v-else>
+                    {{ isZh ? '等待中' : 'idle' }}
+                  </template>)
+                </span>
+                <span class="readout-metric">
+                  {{ isZh ? '输出' : 'Out' }}
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_out_per_s) }}</strong>
+                  ({{ formatExactInt(inspectedOp.op.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(inspectedOp.op.bytes_out) }})
+                </span>
+              </template>
+              <template v-else>
+                <span class="readout-metric">
+                  {{ isZh ? '累计输入' : 'Cumul. in' }}
+                  <strong>{{ formatExactInt(inspectedOp.op.rows_in) }}</strong>
+                  {{ isZh ? '行' : 'rows' }}
+                  ({{ formatBytes(inspectedOp.op.bytes_in) }})
+                </span>
+                <span class="readout-metric">
+                  {{ isZh ? '累计输出' : 'Cumul. out' }}
+                  <strong>{{ formatExactInt(inspectedOp.op.rows_out) }}</strong>
+                  {{ isZh ? '行' : 'rows' }}
+                  ({{ formatBytes(inspectedOp.op.bytes_out) }})
+                </span>
+                <span class="readout-metric">
+                  {{ isZh ? '瞬时入速' : 'In rate' }}
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_in_per_s) }}</strong>
+                  ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_in_per_s) }})
+                </span>
+                <span class="readout-metric">
+                  {{ isZh ? '瞬时出速' : 'Out rate' }}
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_out_per_s) }}</strong>
+                  ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_out_per_s) }})
+                </span>
+              </template>
             </div>
 
             <div class="flow-worker-chips">
