@@ -350,6 +350,27 @@ impl BatchStream {
         Ok(Some((batch, reservation)))
     }
 
+    /// Pops the next batch without failing on destination-pool admission,
+    /// returning its existing memory reservation when the batch came from a
+    /// resident memory segment.
+    pub(crate) fn next_batch_preserving_charge(
+        &self,
+        check_cancelled: CheckCancelled<'_>,
+    ) -> exn::Result<Option<(RowVector, Option<MemoryReservation>)>, ExecError> {
+        check_cancelled()?;
+        let Some(BufferedBatch {
+            mut batch,
+            reservation,
+        }) = self.pop_owned(None, "BatchStream", check_cancelled)?
+        else {
+            return Ok(None);
+        };
+        if let Some(schema) = &self.schema {
+            batch.schema = Arc::clone(schema);
+        }
+        Ok(Some((batch, reservation)))
+    }
+
     /// Borrow the backing vector allocations for parallel replay, leaving the live
     /// reservations with the stream. Disk and pull segments use sequential replay.
     pub(crate) fn memory_batches(&self) -> Option<Vec<RowVector>> {

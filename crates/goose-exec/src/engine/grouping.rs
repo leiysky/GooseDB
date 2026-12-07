@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod dictionary;
+pub(super) mod dictionary;
 pub(super) mod partial;
 mod ranges;
 pub(super) mod sink;
@@ -1084,15 +1084,49 @@ pub(super) fn execute_grouping(
     req: GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    match execute_grouping_filtered(req, ctx, vec![], &mut Vec::new(), None)? {
-        GroupingOutput::Complete(rows, profile) => Ok((rows, profile)),
+    let (rows, profile, _) = execute_grouping_with_dict_sink(req, ctx, None)?;
+    Ok((rows, profile))
+}
+
+/// Runs a grouping stage while allowing the caller (such as `CascadingRollupExec`) to
+/// retain dictionary-encoded group keys across downstream grouping before decoding once.
+pub(super) fn execute_grouping_keep_dicts(
+    req: GroupingRequest<'_, '_>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<
+    (
+        BatchStream,
+        ExecutionProfileNode,
+        Vec<dictionary::GroupDictionary>,
+    ),
+    ExecError,
+> {
+    let mut dicts = Vec::new();
+    let (rows, profile, _) = execute_grouping_with_dict_sink(req, ctx, Some(&mut dicts))?;
+    Ok((rows, profile, dicts))
+}
+
+fn execute_grouping_with_dict_sink(
+    req: GroupingRequest<'_, '_>,
+    ctx: &ExecutionContext<'_>,
+    keep_dictionaries: Option<&mut Vec<dictionary::GroupDictionary>>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode, ()), ExecError> {
+    match execute_grouping_filtered_inner(
+        req,
+        ctx,
+        vec![],
+        &mut Vec::new(),
+        None,
+        keep_dictionaries,
+    )? {
+        GroupingOutput::Complete(rows, profile) => Ok((rows, profile, ())),
         GroupingOutput::Pipeline(source, steps) => {
             let result =
                 run_decomposed_pipeline(source, steps, false, PipelineSinkKind::Collect, ctx)?;
             let GlobalSinkResult::Batches(rows) = result.sink_result else {
                 unreachable!()
             };
-            Ok((rows, result.profile))
+            Ok((rows, result.profile, ()))
         }
     }
 }
@@ -1103,6 +1137,17 @@ pub(super) fn execute_grouping_filtered<'plan>(
     filters: Vec<goose_vector::RuntimeFilter>,
     output_steps: &mut Vec<StreamStep>,
     rank: Option<(usize, &[SortExpr])>,
+) -> exn::Result<GroupingOutput<'plan>, ExecError> {
+    execute_grouping_filtered_inner(req, ctx, filters, output_steps, rank, None)
+}
+
+fn execute_grouping_filtered_inner<'plan>(
+    req: GroupingRequest<'plan, '_>,
+    ctx: &ExecutionContext<'_>,
+    filters: Vec<goose_vector::RuntimeFilter>,
+    output_steps: &mut Vec<StreamStep>,
+    rank: Option<(usize, &[SortExpr])>,
+    keep_dictionaries: Option<&mut Vec<dictionary::GroupDictionary>>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
     let agg_kind = Kind::HashAgg(match req.mode {
         HashAggMode::Partial | HashAggMode::RollupPartial(_) => AggProfile::Partial,
@@ -1347,7 +1392,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
             ctx,
         )?
     };
-    if !dictionaries.is_empty() {
+    if !dictionaries.is_empty() && keep_dictionaries.is_none() {
         out_batches =
             dictionary::decode_all(&mut dictionaries, out_batches, req.schema, ctx, &metrics)?;
     }
@@ -1441,6 +1486,9 @@ pub(super) fn execute_grouping_filtered<'plan>(
     } else {
         node_prof
     };
+    if let Some(sink_dicts) = keep_dictionaries {
+        *sink_dicts = dictionaries;
+    }
     Ok(GroupingOutput::Complete(out_batches, profile))
 }
 

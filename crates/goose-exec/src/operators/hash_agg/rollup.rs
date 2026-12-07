@@ -122,6 +122,7 @@ pub(crate) fn execute(
     schema: &Schema,
     defaults: &[Vec<ScalarValue>],
     partial_result_types: Option<&[DataType]>,
+    decode_slots: &[Option<Arc<Vector>>],
     level0_grouped: bool,
     config: &ExecutionConfig,
     shard: Option<(usize, usize)>,
@@ -351,11 +352,16 @@ pub(crate) fn execute(
         let emit = |b: &RowVector| -> exn::Result<RowVector, ExecError> {
             let mut next = 0;
             let mut cols = Vec::with_capacity(out_schema.len());
-            for e in &set[..n] {
+            for (slot, e) in set[..n].iter().enumerate() {
                 cols.push(match e {
                     Expr::Column { .. } => {
                         next += 1;
-                        b.column(next - 1).clone()
+                        let col = b.column(next - 1);
+                        if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
+                            crate::engine::decode_dict_column(col, labels)?
+                        } else {
+                            col.clone()
+                        }
                     }
                     Expr::Literal(v) => Arc::new(Vector::new_constant(v.clone(), b.num_rows)),
                     _ => unreachable!(),
@@ -672,6 +678,7 @@ mod tests {
                 &out_schema,
                 &[],
                 None,
+                &[],
                 grouped,
                 &cfg,
                 None,
@@ -770,5 +777,187 @@ mod tests {
         );
         drop(stage);
         assert_eq!(unbounded.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn cascading_rollup_decodes_dictionary_slots_during_parallel_emit() {
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                    ScalarValue::Utf8("Books_Long_Category_Name".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let encoded_schema = Arc::new(Schema::new(vec![
+            Field::new("cat", DataType::UInt8, true),
+            Field::new("sub", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let plain_schema = Arc::new(Schema::new(vec![
+            Field::new("cat", DataType::Utf8, true),
+            Field::new("sub", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("cat", DataType::Utf8, true),
+            Field::new("sub", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let sets = vec![
+            vec![col("cat"), col("sub"), lit(0i64), col("v")],
+            vec![
+                col("cat"),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                lit(1i64),
+                col("v"),
+            ],
+            vec![
+                Expr::Literal(ScalarValue::Null(DataType::Utf8)),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                lit(3i64),
+                col("v"),
+            ],
+        ];
+        let groups = vec![col("cat"), col("sub"), col("gid")];
+        let args = vec![goose_ir::count(col("v"))];
+        let enc_batch = RowVector::new(
+            Arc::clone(&encoded_schema),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::UInt8,
+                        &[
+                            ScalarValue::UInt8(0),
+                            ScalarValue::UInt8(0),
+                            ScalarValue::UInt8(1),
+                            ScalarValue::Null(DataType::UInt8),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &[
+                            ScalarValue::Int64(10),
+                            ScalarValue::Int64(20),
+                            ScalarValue::Int64(10),
+                            ScalarValue::Int64(30),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &[
+                            ScalarValue::Int64(5),
+                            ScalarValue::Int64(7),
+                            ScalarValue::Int64(11),
+                            ScalarValue::Int64(13),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let plain_batch = RowVector::new(
+            Arc::clone(&plain_schema),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &[
+                            ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                            ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                            ScalarValue::Utf8("Books_Long_Category_Name".into()),
+                            ScalarValue::Null(DataType::Utf8),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+                enc_batch.column(1).clone(),
+                enc_batch.column(2).clone(),
+            ],
+        )
+        .unwrap();
+
+        let cfg = ExecutionConfig::default().with_num_drivers(2);
+        let pool = MemoryPool::unbounded();
+        let mut enc_out = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "RollupOut",
+        );
+        let enc_charge = charge_batch(&enc_batch, Some(pool.clone()), "RollupIn", None).unwrap();
+        execute(
+            vec![(enc_batch, enc_charge)],
+            (*encoded_schema).clone(),
+            &sets,
+            &groups,
+            &args,
+            &out_schema,
+            &[],
+            None,
+            &[Some(Arc::clone(&labels)), None, None],
+            true,
+            &cfg,
+            None,
+            Some(&pool),
+            None,
+            &mut enc_out,
+        )
+        .unwrap();
+        let enc_batches = enc_out.finish().unwrap().into_batches().unwrap();
+        // Verify dictionary-backed columns share the exact `labels` Arc on non-null levels.
+        let mut saw_dict = false;
+        for b in &enc_batches {
+            if let Vector::Dictionary(d) = b.column(0).as_ref() {
+                assert!(Arc::ptr_eq(&d.values, &labels));
+                saw_dict = true;
+            }
+        }
+        assert!(saw_dict);
+
+        let mut plain_out =
+            SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "RollupPlain");
+        execute(
+            vec![(plain_batch, MemoryReservation::new(None, "RollupPlain"))],
+            (*plain_schema).clone(),
+            &sets,
+            &groups,
+            &args,
+            &out_schema,
+            &[],
+            None,
+            &[],
+            true,
+            &cfg,
+            None,
+            None,
+            None,
+            &mut plain_out,
+        )
+        .unwrap();
+        let plain_batches = plain_out.finish().unwrap().into_batches().unwrap();
+
+        let collect = |bs: &[RowVector]| {
+            let mut rows: Vec<_> = bs
+                .iter()
+                .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)))
+                .collect();
+            rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            rows
+        };
+        assert_eq!(collect(&enc_batches), collect(&plain_batches));
+        assert_eq!(collect(&enc_batches).len(), 8); // 4 level-0 + 3 level-1 + 1 grand total
+        drop(enc_batches);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }
