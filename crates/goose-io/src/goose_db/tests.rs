@@ -312,6 +312,7 @@ fn explicit_codecs_roundtrip_and_check_block_crc() {
             &data.schema,
             &GooseWriteOptions {
                 compression: Some(name.into()),
+                format_version: Some(VERSION_V1),
                 ..GooseWriteOptions::default()
             },
         )
@@ -1183,4 +1184,409 @@ fn native_reads_hidden_filter_before_payload_and_reopens_changed_generation() {
     assert_eq!(kept.get_row(0), input.get_row(1)[1..]);
     GooseDb::append_batches(&path, "records", &schema, &[input]).unwrap();
     assert!(inspect(&path).root.generation > db.root.generation);
+}
+
+fn compat_corpus_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k32", DataType::Int32, true),
+        Field::new("d", DataType::Date32, false),
+        Field::new("amt", DataType::Decimal(12, 2), true),
+        Field::new("score", DataType::Float64, true),
+        Field::new("flag", DataType::Boolean, false),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("raw", DataType::Binary, true),
+    ]);
+    let n = 64usize;
+    let id = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let k32 = (0..n)
+        .map(|i| {
+            if i % 7 == 0 {
+                ScalarValue::Null(DataType::Int32)
+            } else {
+                ScalarValue::Int32((i as i32) * 3 - 50)
+            }
+        })
+        .collect();
+    let d = (0..n)
+        .map(|i| ScalarValue::Date32(19_000 + i as i32))
+        .collect();
+    let amt = (0..n)
+        .map(|i| {
+            if i % 11 == 0 {
+                ScalarValue::Null(DataType::Decimal(12, 2))
+            } else {
+                ScalarValue::Decimal128((i as i128) * 125 - 1000, 12, 2)
+            }
+        })
+        .collect();
+    let score = (0..n)
+        .map(|i| {
+            if i % 9 == 0 {
+                ScalarValue::Null(DataType::Float64)
+            } else {
+                ScalarValue::Float64((i as f64) * 0.5 - 10.0)
+            }
+        })
+        .collect();
+    let flag = (0..n).map(|i| ScalarValue::Boolean(i % 2 == 0)).collect();
+    let label = (0..n)
+        .map(|i| {
+            if i % 13 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else if i % 2 == 0 {
+                ScalarValue::Utf8(format!("k{i}"))
+            } else {
+                ScalarValue::Utf8(format!("https://service.goose.internal/v2/items/{i:06}"))
+            }
+        })
+        .collect();
+    let raw = (0..n)
+        .map(|i| {
+            if i % 5 == 0 {
+                ScalarValue::Null(DataType::Binary)
+            } else {
+                ScalarValue::Binary(vec![(i as u8), (i.wrapping_mul(7)) as u8, 0xAB, 0xCD])
+            }
+        })
+        .collect();
+    let data = batch(&schema, &[id, k32, d, amt, score, flag, label, raw]);
+    (schema, data)
+}
+
+fn compat_rle_const_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("run_id", DataType::Int64, false),
+        Field::new("const_tag", DataType::Utf8, false),
+        Field::new("all_null", DataType::Int32, true),
+        Field::new("wide_dec", DataType::Decimal(38, 4), true),
+    ]);
+    let n = 128usize;
+    let run_id = (0..n)
+        .map(|i| ScalarValue::Int64((i / 32) as i64))
+        .collect();
+    let const_tag = (0..n)
+        .map(|_| ScalarValue::Utf8("constant-tag".into()))
+        .collect();
+    let all_null = (0..n).map(|_| ScalarValue::Null(DataType::Int32)).collect();
+    let wide_dec = (0..n)
+        .map(|i| {
+            if i % 16 == 0 {
+                ScalarValue::Null(DataType::Decimal(38, 4))
+            } else {
+                ScalarValue::Decimal128(i128::from(i64::MAX) + 1_000 + (i as i128), 38, 4)
+            }
+        })
+        .collect();
+    let data = batch(&schema, &[run_id, const_tag, all_null, wide_dec]);
+    (schema, data)
+}
+
+fn compat_fsst_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("trace_id", DataType::Utf8, false),
+    ]);
+    let n = 4_096usize;
+    let id = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let trace_id = (0..n)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let a = state;
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let b = state;
+            let prefix = if i % 64 == 0 { "err_" } else { "ok__" };
+            ScalarValue::Utf8(format!("{prefix}{a:016x}{b:012x}"))
+        })
+        .collect();
+    let data = batch(&schema, &[id, trace_id]);
+    (schema, data)
+}
+
+#[test]
+fn compat_corpus_reads_v1_and_v2_and_rejects_unknown_version() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
+    let (schema, expected) = compat_corpus_schema_and_batch();
+
+    // 1. Frozen v1 fixture (VERSION = 1, whole-stripe v1 blocks).
+    let v1_path = fixture_dir.join("sample_v1.goose");
+    let db_v1 = inspect(&v1_path);
+    assert_eq!(db_v1.format_version(), VERSION_V1);
+    assert_eq!(db_v1.page_index_bytes(), 0);
+    let src_v1 = db_v1.open_table("compat", Some("compat")).unwrap();
+    let got_v1 = RowVector::concat(Arc::new(schema.clone()), &scan(&src_v1)).unwrap();
+    assert_eq!(got_v1, expected);
+
+    // 2. Frozen v2 base fixture (VERSION = 2, paged columns + binary page index).
+    let v2_path = fixture_dir.join("sample_v2.goose");
+    let db_v2 = inspect(&v2_path);
+    assert_eq!(db_v2.format_version(), VERSION_V2);
+    assert!(db_v2.page_index_bytes() > 0);
+    let src_v2 = db_v2.open_table("compat", Some("compat")).unwrap();
+    let got_v2 = RowVector::concat(Arc::new(schema.clone()), &scan(&src_v2)).unwrap();
+    assert_eq!(got_v2, expected);
+
+    // 3. Frozen v2 RLE / Constant / all-null / wide-Decimal fixture.
+    let (rle_schema, rle_expected) = compat_rle_const_schema_and_batch();
+    let rle_path = fixture_dir.join("sample_v2_rle_const.goose");
+    let db_rle = inspect(&rle_path);
+    assert_eq!(db_rle.format_version(), VERSION_V2);
+    let src_rle = db_rle.open_table("rle_const", Some("rle_const")).unwrap();
+    let got_rle = RowVector::concat(Arc::new(rle_schema), &scan(&src_rle)).unwrap();
+    assert_eq!(got_rle, rle_expected);
+
+    // 4. Frozen v2 FSST string fixture + encoded-domain prefix pushdown verification.
+    let (fsst_schema, fsst_expected) = compat_fsst_schema_and_batch();
+    let fsst_path = fixture_dir.join("sample_v2_fsst.goose");
+    let db_fsst = inspect(&fsst_path);
+    assert_eq!(db_fsst.format_version(), VERSION_V2);
+    let src_fsst = db_fsst.open_table("traces", Some("traces")).unwrap();
+    let got_fsst = RowVector::concat(Arc::new(fsst_schema), &scan(&src_fsst)).unwrap();
+    assert_eq!(got_fsst, fsst_expected);
+    let like_filter = Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            Expr::Column {
+                id: Default::default(),
+                qualifier: None,
+                name: "trace_id".into(),
+                data_type: DataType::Utf8,
+            },
+            Expr::Literal(ScalarValue::Utf8("err_%".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    let (morsels, _) = src_fsst
+        .plan_morsels(Some(&[0]), &[like_filter], 4096)
+        .unwrap();
+    let matched: usize = morsels
+        .iter()
+        .flat_map(|m| src_fsst.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(matched, 64);
+
+    // 5. Frozen unknown-version fixture (VERSION = 99, valid magic & CRC32).
+    let v99_path = fixture_dir.join("sample_v99_unknown.goose");
+    let err = GooseDb::inspect_location(&v99_path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .expect("unknown version 99 must be rejected");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(
+        err.message.contains("Unsupported Goose format version 99"),
+        "expected clear version error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn v1_file_append_upgrades_safely_and_preserves_old_v1_stripes() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
+    let (schema, expected) = compat_corpus_schema_and_batch();
+    let dir = TestDir::new();
+    let path = dir.0.join("upgraded.goose");
+    std::fs::copy(fixture_dir.join("sample_v1.goose"), &path).unwrap();
+
+    // Append a new v2 stripe onto the copied v1 file.
+    GooseDb::append_batches(&path, "compat", &schema, std::slice::from_ref(&expected)).unwrap();
+    let db = inspect(&path);
+    assert_eq!(db.format_version(), VERSION_V2);
+    let src = db.open_table("compat", Some("compat")).unwrap();
+    let got = RowVector::concat(Arc::new(schema.clone()), &scan(&src)).unwrap();
+    let doubled = RowVector::concat(Arc::new(schema), &[expected.clone(), expected]).unwrap();
+    assert_eq!(got, doubled);
+}
+
+#[test]
+fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
+    let dir = TestDir::new();
+    let path = dir.0.join("pruning.goose");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]);
+    let n = 65_536usize; // 16 pages of 4,096 rows inside a single stripe.
+    let ks: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let payloads: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("payload-row-{i:08}-{}", "x".repeat(48))))
+        .collect();
+    let data = batch(&schema, &[ks, payloads]);
+    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    assert_eq!(db.format_version(), VERSION_V2);
+    assert!(db.page_index_bytes() > 0);
+
+    // Full scan baseline.
+    let src_full = db.open_table("t", None).unwrap();
+    let (m_full, _) = src_full.plan_morsels(None, &[], 4096).unwrap();
+    assert_eq!(m_full.len(), 1);
+    let full_rows: usize = m_full
+        .iter()
+        .flat_map(|m| src_full.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(full_rows, n);
+    let full_metrics = src_full.scan_metrics();
+    assert_eq!(full_metrics.total_pages, 16);
+    assert_eq!(full_metrics.pruned_pages, 0);
+
+    // Selective filter touching only page 0 (k < 1000): skips 15/16 pages!
+    let src_sel = db.open_table("t", None).unwrap();
+    let filter = goose_ir::col("k").lt(Expr::Literal(ScalarValue::Int64(1000)));
+    let (m_sel, _) = src_sel
+        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .unwrap();
+    let sel_rows: usize = m_sel
+        .iter()
+        .flat_map(|m| src_sel.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(sel_rows, 1000);
+    let sel_metrics = src_sel.scan_metrics();
+    assert_eq!(sel_metrics.total_pages, 16);
+    assert_eq!(sel_metrics.pruned_pages, 15);
+    assert!(
+        sel_metrics.bytes_read * 4 < full_metrics.bytes_read,
+        "expected >4x I/O reduction from page pruning: sel={} vs full={}",
+        sel_metrics.bytes_read,
+        full_metrics.bytes_read
+    );
+}
+
+#[test]
+fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
+    let dir = TestDir::new();
+    let path = dir.0.join("fsst.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]);
+    let n = 20_480usize; // 5 pages -> eligible for FSST.
+    let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let urls: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            let prefix = match i % 5 {
+                0 => "aa00",
+                1 => "bb11",
+                2 => "cc22",
+                3 => "dd33",
+                _ => "ee44",
+            };
+            let hi = next_u64();
+            let lo = next_u64();
+            ScalarValue::Utf8(format!("{prefix}{hi:016x}{lo:012x}"))
+        })
+        .collect();
+    let data = batch(&schema, &[ids, urls.clone()]);
+    GooseDb::append_batches(&path, "web", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    let url_col = &db.catalog.tables["web"].stripes[0].columns[1];
+    assert!(
+        url_col.paged.as_ref().unwrap().fsst.is_some(),
+        "expected FSST table on URL column"
+    );
+
+    // 1. Exact Eq pushdown (encoded-domain compare, zero string decode for non-matches).
+    let target_str = match &urls[12_345] {
+        ScalarValue::Utf8(s) => s.clone(),
+        _ => unreachable!(),
+    };
+    let src_eq = db.open_table("web", None).unwrap();
+    let eq_filter = goose_ir::col("url").eq(Expr::Literal(ScalarValue::Utf8(target_str.clone())));
+    let (m_eq, _) = src_eq
+        .plan_morsels(None, std::slice::from_ref(&eq_filter), 4096)
+        .unwrap();
+    let eq_batches: Vec<RowVector> = m_eq
+        .iter()
+        .flat_map(|m| src_eq.read_morsel(m, 4096).unwrap())
+        .map(|b| b.compact())
+        .filter(|b| b.num_rows > 0)
+        .collect();
+    assert_eq!(eq_batches.len(), 1);
+    assert_eq!(eq_batches[0].num_rows, 1);
+    assert_eq!(eq_batches[0].get_row(0)[0], ScalarValue::Int64(12_345));
+
+    // 2. Prefix LIKE pushdown (prefix-only FSST decode).
+    let src_pfx = db.open_table("web", None).unwrap();
+    let pfx_filter = Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            Expr::Column {
+                id: Default::default(),
+                qualifier: None,
+                name: "url".into(),
+                data_type: DataType::Utf8,
+            },
+            Expr::Literal(ScalarValue::Utf8("dd33%".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    let (m_pfx, _) = src_pfx
+        .plan_morsels(Some(&[0]), std::slice::from_ref(&pfx_filter), 4096)
+        .unwrap();
+    let pfx_count: usize = m_pfx
+        .iter()
+        .flat_map(|m| src_pfx.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(pfx_count, n / 5);
+}
+
+#[test]
+fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
+    let dir = TestDir::new();
+    let path = dir.0.join("dict_crc.goose");
+    let schema = Schema::new(vec![
+        Field::new("flag", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 8_192usize;
+    let flags: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(["AIR", "RAIL", "SHIP", "TRUCK"][i % 4].into()))
+        .collect();
+    let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let data = batch(&schema, &[flags, vs]);
+    GooseDb::append_batches(&path, "d", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    let flag_col = &db.catalog.tables["d"].stripes[0].columns[0];
+    assert!(flag_col.paged.as_ref().unwrap().dict.is_some());
+
+    let src = db.open_table("d", None).unwrap();
+    let filter = goose_ir::col("flag").eq(Expr::Literal(ScalarValue::Utf8("RAIL".into())));
+    let (morsels, _) = src
+        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .unwrap();
+    let rows: usize = morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(rows, n / 4);
+
+    // Flip 1 bit inside the first v2 page payload and confirm CRC32 detects corruption.
+    let mut raw = std::fs::read(&path).unwrap();
+    let page_off = flag_col.paged.as_ref().unwrap().data_offset as usize;
+    raw[page_off] ^= 0x40;
+    std::fs::write(&path, raw).unwrap();
+    let corrupted = inspect(&path).open_table("d", None).unwrap();
+    let (morsels, _) = corrupted.plan_morsels(None, &[], 4096).unwrap();
+    let err = corrupted.read_morsel(&morsels[0], 4096).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(err.message.contains("checksum"));
 }

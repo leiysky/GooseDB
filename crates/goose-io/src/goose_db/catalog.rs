@@ -64,10 +64,14 @@ impl CatalogSegmentRef {
         let json = decompress(compressed, self.uncompressed_len as usize)?;
         let segment: CatalogSegment = serde_json::from_slice(&json)
             .map_err(|e| IoError::data_corruption(format!("Invalid Goose catalog: {e}")))?;
-        if segment.magic.as_bytes() != MAGIC || segment.version != VERSION {
-            exn::bail!(IoError::data_corruption(
-                "Invalid Goose catalog magic or version"
-            ));
+        if segment.magic.as_bytes() != MAGIC {
+            exn::bail!(IoError::data_corruption("Invalid Goose catalog magic"));
+        }
+        if segment.version < MIN_VERSION || segment.version > VERSION {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Goose catalog version {} (supported: {MIN_VERSION}..={VERSION})",
+                segment.version
+            )));
         }
         Ok(segment)
     }

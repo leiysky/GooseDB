@@ -1253,6 +1253,7 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
                 target_stripe_bytes: Some(65536),
                 target_column_chunk_bytes: Some(32768),
                 stripe_rows: Some(4096),
+                ..Default::default()
             }
         );
         let payload = src.encode_stage_source(&[]).unwrap().unwrap();

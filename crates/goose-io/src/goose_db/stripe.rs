@@ -32,8 +32,11 @@ use super::encoding::lane_payload;
 use super::encoding::ColumnEncoding;
 use super::encoding::EncodingChoice;
 use super::io_error;
+use super::paged::write_paged_column;
+use super::paged::PagedColumnMeta;
 use super::GooseTableEntry;
 use super::DATA_START;
+use super::VERSION;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::stage_scan::WireScalar;
 use crate::stats::ColumnStats;
@@ -89,12 +92,25 @@ impl StripeSizing {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct StripeOptions {
     pub(super) profile: EncoderProfile,
     pub(super) codec: CodecChoice,
     pub(super) column_options: std::collections::BTreeMap<String, (EncodingChoice, CodecChoice)>,
     pub(super) sizing: StripeSizing,
+    pub(super) format_version: u16,
+}
+
+impl Default for StripeOptions {
+    fn default() -> Self {
+        Self {
+            profile: EncoderProfile::default(),
+            codec: CodecChoice::default(),
+            column_options: std::collections::BTreeMap::new(),
+            sizing: StripeSizing::default(),
+            format_version: VERSION,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,7 +130,8 @@ impl StripeMeta {
         }
         for (col, field) in self.columns.iter().zip(&schema.fields) {
             col.validate(self.num_rows, end)?;
-            if !col.encoding.compatible(&field.data_type) || (!field.nullable && col.null_count > 0)
+            if (col.paged.is_none() && !col.encoding.compatible(&field.data_type))
+                || (!field.nullable && col.null_count > 0)
             {
                 exn::bail!(IoError::data_corruption(
                     "Invalid Goose encoding or column nullability"
@@ -152,17 +169,31 @@ impl StripeMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ColumnChunkMeta {
     pub(super) uncompressed_len: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) blocks: Vec<BlockSpan>,
     pub(super) codec: ColumnCodec,
     pub(super) encoding: ColumnEncoding,
     pub(super) logical_bytes: u64,
     null_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) distinct_count: Option<u64>,
     min: Option<WireScalar>,
     max: Option<WireScalar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) paged: Option<PagedColumnMeta>,
 }
 
 impl ColumnChunkMeta {
     fn validate(&self, rows: u64, end: u64) -> Result<(), IoError> {
+        if let Some(paged) = &self.paged {
+            paged.validate(end)?;
+            if self.uncompressed_len == 0 || self.null_count > rows {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Goose v2 column size or null count"
+                ));
+            }
+            return Ok(());
+        }
         let mut next_offset = self.blocks.first().map(|b| b.offset).unwrap_or(0);
         let mut total = 0u64;
         for block in &self.blocks {
@@ -192,6 +223,22 @@ impl ColumnChunkMeta {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn storage_bytes(&self) -> u64 {
+        if let Some(paged) = &self.paged {
+            paged.storage_bytes()
+        } else {
+            self.blocks.iter().fold(0u64, |acc, b| {
+                acc.saturating_add(u64::from(b.compressed_len))
+            })
+        }
+    }
+
+    pub(super) fn page_index_bytes(&self) -> u64 {
+        self.paged
+            .as_ref()
+            .map_or(0, |p| u64::from(p.page_index.compressed_len))
     }
 
     pub(super) fn effective_bytes(&self) -> u64 {
@@ -289,6 +336,44 @@ pub(super) fn write_stripe(
                 field.name
             )));
         }
+        let (encoding_choice, codec_choice) = options
+            .column_options
+            .get(&field.name)
+            .copied()
+            .unwrap_or((EncodingChoice::Auto, options.codec));
+        let use_v2 = options.format_version >= 2
+            && !matches!(
+                encoding_choice,
+                EncodingChoice::Frame | EncodingChoice::Physical(ColumnEncoding::ByteStreamSplit)
+            )
+            && !matches!(codec_choice, CodecChoice::Explicit(ColumnCodec::Snappy));
+        if use_v2 {
+            let res = write_paged_column(
+                out,
+                field,
+                vector,
+                encoding_choice,
+                codec_choice,
+                options.profile,
+            )?;
+            columns.push(ColumnChunkMeta {
+                uncompressed_len: res.uncompressed_len,
+                blocks: Vec::new(),
+                codec: res.primary_codec,
+                encoding: if res.primary_encoding.compatible(&field.data_type) {
+                    res.primary_encoding
+                } else {
+                    ColumnEncoding::Frame
+                },
+                logical_bytes: res.logical_bytes,
+                null_count: res.null_count,
+                distinct_count: res.distinct_count,
+                min: res.min.as_ref().map(WireScalar::from),
+                max: res.max.as_ref().map(WireScalar::from),
+                paged: Some(res.meta),
+            });
+            continue;
+        }
         let mut min: Option<ScalarValue> = None;
         let mut max: Option<ScalarValue> = None;
         let mut ordered = !matches!(field.data_type, goose_ir::DataType::Variant);
@@ -323,14 +408,9 @@ pub(super) fn write_stripe(
         if null_count != 0 {
             logical_bytes += batch.num_rows.div_ceil(8);
         }
-        let (encoding, codec) = options
-            .column_options
-            .get(&field.name)
-            .copied()
-            .unwrap_or((EncodingChoice::Auto, options.codec));
         let (encoding, payload) =
-            encoding.encode(field, vector, options.profile, codec, logical_bytes)?;
-        let codec = codec.choose(&payload, &field.data_type)?;
+            encoding_choice.encode(field, vector, options.profile, codec_choice, logical_bytes)?;
+        let codec = codec_choice.choose(&payload, &field.data_type)?;
         let mut blocks = Vec::with_capacity(payload.len().div_ceil(BLOCK_BYTES));
         for block in payload.chunks(BLOCK_BYTES) {
             let compressed = codec.compress(block)?;
@@ -349,8 +429,10 @@ pub(super) fn write_stripe(
             encoding,
             logical_bytes: logical_bytes as u64,
             null_count,
+            distinct_count: None,
             min: min.as_ref().filter(|_| ordered).map(WireScalar::from),
             max: max.as_ref().filter(|_| ordered).map(WireScalar::from),
+            paged: None,
         });
     }
     Ok(StripeMeta {
