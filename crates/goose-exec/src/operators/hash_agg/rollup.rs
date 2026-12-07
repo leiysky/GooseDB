@@ -825,4 +825,177 @@ mod tests {
         drop(stage);
         assert_eq!(unbounded.reserved_bytes(), 0);
     }
+
+    #[test]
+    fn cascading_rollup_merges_four_col_centered_int_stddev_partials() {
+        use std::collections::BTreeMap;
+
+        const BASE: i64 = 1_i64 << 54;
+        let agg_expr = Expr::Aggregate {
+            func: AggFunc::StddevSampCentered,
+            args: vec![col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Float64,
+        };
+        let raw_schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("v", DataType::Int64, true),
+        ]);
+        let spec = AggSpec::from_expr(&agg_expr, &raw_schema).unwrap();
+        let state_fields = spec.partial_fields(0);
+        assert_eq!(state_fields.len(), 4);
+
+        let mut input_fields = vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ];
+        input_fields.extend(state_fields.clone());
+        let input_schema = Arc::new(Schema::new(input_fields));
+        let out_schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("gid", DataType::Int64, false),
+            Field::new("dev", DataType::Float64, true),
+        ]);
+
+        // Finest-level partial states (n, origin, mean, m2):
+        // - ("x", 1): n=0 (all NULLs) -> NULL at level 0
+        // - ("x", 2): n=1, [BASE + 1] -> NULL at level 0
+        // - ("x", 3): n=1, [BASE + 3] -> NULL at level 0; merges with ("x", 2) at ("x", NULL) ->
+        //   sqrt(2)
+        // - ("y", 1): n=2, [BASE + 5, BASE + 7] -> origin=BASE+5, mean=1.0, m2=2.0 -> sqrt(2)
+        // Grand total (NULL, NULL): [BASE+1, BASE+3, BASE+5, BASE+7] -> sample stddev = sqrt(20 /
+        // 3)
+        let rows: Vec<(&str, i32, i64, i64, f64, f64)> = vec![
+            ("x", 1, 0, 0, 0.0, 0.0),
+            ("x", 2, 1, BASE + 1, 0.0, 0.0),
+            ("x", 3, 1, BASE + 3, 0.0, 0.0),
+            ("y", 1, 2, BASE + 5, 1.0, 2.0),
+        ];
+        let mk_str = |vals: Vec<&str>| {
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &vals
+                        .into_iter()
+                        .map(|s| ScalarValue::Utf8(s.into()))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let mk_i32 = |vals: Vec<i32>| {
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &vals.into_iter().map(ScalarValue::Int32).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let mk_i64 = |vals: Vec<i64>| {
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &vals.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let mk_f64 = |vals: Vec<f64>| {
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Float64,
+                    &vals
+                        .into_iter()
+                        .map(ScalarValue::Float64)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let batch = RowVector::new(
+            input_schema.clone(),
+            vec![
+                mk_str(rows.iter().map(|r| r.0).collect()),
+                mk_i32(rows.iter().map(|r| r.1).collect()),
+                mk_i64(rows.iter().map(|r| r.2).collect()),
+                mk_i64(rows.iter().map(|r| r.3).collect()),
+                mk_f64(rows.iter().map(|r| r.4).collect()),
+                mk_f64(rows.iter().map(|r| r.5).collect()),
+            ],
+        )
+        .unwrap();
+
+        let state_cols: Vec<Expr> = state_fields.iter().map(|f| col(&f.name)).collect();
+        let make_set = |a: Expr, b: Expr, gid: i64| {
+            let mut v = vec![a, b, lit(gid)];
+            v.extend(state_cols.clone());
+            v
+        };
+        let sets = vec![
+            make_set(col("a"), col("b"), 0),
+            make_set(col("a"), lit(ScalarValue::Null(DataType::Int32)), 1),
+            make_set(
+                lit(ScalarValue::Null(DataType::Utf8)),
+                lit(ScalarValue::Null(DataType::Int32)),
+                3,
+            ),
+        ];
+        let groups = vec![col("a"), col("b"), col("gid")];
+        let mut buffer = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "Out");
+        let cfg = ExecutionConfig::default().with_num_drivers(2);
+        let charge = charge_batch(&batch, None, "RollupInput", None).unwrap();
+        execute(
+            vec![(batch, charge)],
+            (*input_schema).clone(),
+            &sets,
+            &groups,
+            std::slice::from_ref(&agg_expr),
+            &out_schema,
+            &[],
+            None,
+            true,
+            &cfg,
+            None,
+            None,
+            None,
+            &mut buffer,
+        )
+        .unwrap();
+        let out_batches = buffer.finish().unwrap().into_batches().unwrap();
+        let mut got = BTreeMap::new();
+        for b in out_batches {
+            for r in 0..b.num_rows {
+                let key = format!(
+                    "{:?}|{:?}|{:?}",
+                    b.column(0).get_scalar(r),
+                    b.column(1).get_scalar(r),
+                    b.column(2).get_scalar(r),
+                );
+                assert!(got.insert(key, b.column(3).get_scalar(r)).is_none());
+            }
+        }
+        assert_eq!(got.len(), 7);
+        let expect_opt = |key: &str, want: Option<f64>| match (got.get(key).unwrap(), want) {
+            (ScalarValue::Null(DataType::Float64), None) => {}
+            (ScalarValue::Float64(v), Some(w)) => {
+                assert!((v - w).abs() < 1e-12, "{key}: got {v}, want {w}");
+            }
+            (other, _) => panic!("{key}: unexpected {other:?}, want {want:?}"),
+        };
+        expect_opt("Utf8(\"x\")|Int32(1)|Int64(0)", None);
+        expect_opt("Utf8(\"x\")|Int32(2)|Int64(0)", None);
+        expect_opt("Utf8(\"x\")|Int32(3)|Int64(0)", None);
+        expect_opt("Utf8(\"y\")|Int32(1)|Int64(0)", Some(2.0_f64.sqrt()));
+        expect_opt("Utf8(\"x\")|Null(Int32)|Int64(1)", Some(2.0_f64.sqrt()));
+        expect_opt("Utf8(\"y\")|Null(Int32)|Int64(1)", Some(2.0_f64.sqrt()));
+        expect_opt(
+            "Null(Utf8)|Null(Int32)|Int64(3)",
+            Some((20.0_f64 / 3.0).sqrt()),
+        );
+    }
 }
