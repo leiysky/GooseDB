@@ -681,67 +681,197 @@ fn extract_bitpacked_single(
     }
 }
 
-/// Fast Parquet 1-bit definition level decoder (`max_def == 1`).
-pub(super) fn decode_def_levels_1(
-    data: &[u8],
-    count: usize,
-    scratch: &mut Vec<u32>,
-) -> exn::Result<(usize, Option<Bitmap>), IoError> {
-    if count == 0 {
-        return Ok((0, None));
+/// Streams 1-bit Parquet RLE / bit-packed runs directly into packed LSB-first `u64` bitmap
+/// words while counting set bits in the same pass, avoiding 32× `Vec<u32>` expansion.
+struct BitWordWriter {
+    words: MutableBuffer<u64>,
+    cur: u64,
+    /// Number of valid low bits currently buffered in `cur` (`0..64`).
+    /// Invariant: all bits at positions `>= bit_off` in `cur` are `0`.
+    bit_off: u32,
+    ones: usize,
+}
+
+impl BitWordWriter {
+    #[inline]
+    fn new(total_bits: usize) -> Self {
+        Self {
+            words: MutableBuffer::with_capacity(total_bits.div_ceil(64)),
+            cur: 0,
+            bit_off: 0,
+            ones: 0,
+        }
     }
-    // Fast single all-valid RLE run check: common case avoids full decode
-    if !data.is_empty() {
-        let mut pos = 0usize;
-        if let Ok(header) = read_varint_u64(data, &mut pos) {
-            if (header & 1) == 0
-                && (header >> 1) >= count as u64
-                && pos < data.len()
-                && data[pos] == 1
-            {
-                return Ok((count, None));
+
+    #[inline]
+    fn push_repeated(&mut self, bit: bool, mut len: usize) {
+        if len == 0 {
+            return;
+        }
+        if bit {
+            self.ones += len;
+        }
+        let fill = if bit { u64::MAX } else { 0u64 };
+        if self.bit_off != 0 {
+            let space = (64 - self.bit_off) as usize;
+            if len < space {
+                if bit {
+                    self.cur |= ((1u64 << len) - 1) << self.bit_off;
+                }
+                self.bit_off += len as u32;
+                return;
+            }
+            if bit {
+                self.cur |= u64::MAX << self.bit_off;
+            }
+            self.words.push(self.cur);
+            self.cur = 0;
+            self.bit_off = 0;
+            len -= space;
+        }
+        let full = len / 64;
+        if full != 0 {
+            self.words.resize(self.words.len() + full, fill);
+        }
+        let rem = len & 63;
+        if rem != 0 {
+            if bit {
+                self.cur = (1u64 << rem) - 1;
+            }
+            self.bit_off = rem as u32;
+        }
+    }
+
+    #[inline]
+    fn push_packed(&mut self, bytes: &[u8], len: usize) {
+        if len == 0 {
+            return;
+        }
+        let full_words = len / 64;
+        let rem_bits = len & 63;
+        let full_bytes = &bytes[..full_words * 8];
+        let (chunks, _) = full_bytes.as_chunks::<8>();
+        if self.bit_off == 0 {
+            for &chunk in chunks {
+                let w = u64::from_le_bytes(chunk);
+                self.ones += w.count_ones() as usize;
+                self.words.push(w);
+            }
+            if rem_bits != 0 {
+                let w = load_masked_tail_bits(&bytes[full_words * 8..], rem_bits);
+                self.ones += w.count_ones() as usize;
+                self.cur = w;
+                self.bit_off = rem_bits as u32;
+            }
+            return;
+        }
+        let shift = self.bit_off;
+        let inv = 64 - shift;
+        for &chunk in chunks {
+            let w = u64::from_le_bytes(chunk);
+            self.ones += w.count_ones() as usize;
+            self.words.push(self.cur | (w << shift));
+            self.cur = w >> inv;
+        }
+        if rem_bits != 0 {
+            let w = load_masked_tail_bits(&bytes[full_words * 8..], rem_bits);
+            self.ones += w.count_ones() as usize;
+            self.cur |= w << shift;
+            let total = self.bit_off + rem_bits as u32;
+            if total >= 64 {
+                self.words.push(self.cur);
+                self.cur = w >> inv;
+                self.bit_off = total - 64;
+            } else {
+                self.bit_off = total;
             }
         }
     }
 
-    decode_rle_hybrid_u32(data, 1, count, scratch)?;
-    let mut non_null = 0usize;
-    for &v in scratch.iter() {
-        non_null += usize::from(v != 0);
+    #[inline]
+    fn finish(mut self, count: usize) -> (usize, Bitmap) {
+        if self.bit_off != 0 {
+            self.words.push(self.cur);
+        }
+        debug_assert_eq!(self.words.len(), count.div_ceil(64));
+        (
+            self.ones,
+            Bitmap::from_raw_words(self.words.freeze(), count),
+        )
     }
+}
+
+#[inline]
+fn load_masked_tail_bits(src: &[u8], rem_bits: usize) -> u64 {
+    debug_assert!((1..64).contains(&rem_bits));
+    let rem_bytes = rem_bits.div_ceil(8);
+    let mut tail = [0u8; 8];
+    tail[..rem_bytes].copy_from_slice(&src[..rem_bytes]);
+    let mask = (1u64 << rem_bits) - 1;
+    u64::from_le_bytes(tail) & mask
+}
+
+fn decode_rle_bitpack_1_bitmap(data: &[u8], count: usize) -> exn::Result<(usize, Bitmap), IoError> {
+    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+        exn::bail!(IoError::data_corruption(
+            "Parquet RLE output exceeds the decoded size limit"
+        ));
+    }
+    if count == 0 {
+        return Ok((0, Bitmap::new_all_unset(0)));
+    }
+    let mut writer = BitWordWriter::new(count);
+    visit_hybrid_runs(data, 1, count, |run, len| {
+        match run {
+            HybridRun::Repeated(v) => writer.push_repeated(v != 0, len),
+            HybridRun::Packed(bytes) => writer.push_packed(bytes, len),
+        }
+        Ok(true)
+    })?;
+    Ok(writer.finish(count))
+}
+
+/// Fast Parquet 1-bit definition level decoder (`max_def == 1`).
+pub(super) fn decode_def_levels_1(
+    data: &[u8],
+    count: usize,
+    _scratch: &mut Vec<u32>,
+) -> exn::Result<(usize, Option<Bitmap>), IoError> {
+    if count == 0 {
+        return Ok((0, None));
+    }
+    if count > super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() {
+        exn::bail!(IoError::data_corruption(
+            "Parquet RLE output exceeds the decoded size limit"
+        ));
+    }
+    // Fast single RLE run check: avoids bitmap allocation on all-valid pages and avoids
+    // run-header iteration on all-null pages.
+    if !data.is_empty() {
+        let mut pos = 0usize;
+        if let Ok(header) = read_varint_u64(data, &mut pos) {
+            if (header & 1) == 0 && (header >> 1) >= count as u64 && pos < data.len() {
+                if data[pos] == 1 {
+                    return Ok((count, None));
+                }
+                if data[pos] == 0 {
+                    return Ok((0, Some(Bitmap::new_all_unset(count))));
+                }
+            }
+        }
+    }
+
+    let (non_null, bitmap) = decode_rle_bitpack_1_bitmap(data, count)?;
     if non_null == count {
         return Ok((count, None));
     }
-    let nw = count.div_ceil(64);
-    let mut words = MutableBuffer::<u64>::with_capacity(nw);
-    let full_chunks = count / 64;
-    for w_idx in 0..full_chunks {
-        let base = w_idx * 64;
-        let mut w = 0u64;
-        for bit in 0..64 {
-            w |= u64::from(scratch[base + bit] != 0) << bit;
-        }
-        words.push(w);
-    }
-    let rem = count % 64;
-    if rem != 0 {
-        let base = full_chunks * 64;
-        let mut w = 0u64;
-        for bit in 0..rem {
-            w |= u64::from(scratch[base + bit] != 0) << bit;
-        }
-        words.push(w);
-    }
-    Ok((
-        non_null,
-        Some(Bitmap::from_raw_words(words.freeze(), count)),
-    ))
+    Ok((non_null, Some(bitmap)))
 }
 
 pub(super) fn decode_rle_bool_values(
     buf: &[u8],
     count: usize,
-    scratch: &mut Vec<u32>,
+    _scratch: &mut Vec<u32>,
 ) -> exn::Result<Vector, IoError> {
     if count == 0 {
         return Ok(Vector::Flat(FlatVector::Boolean {
@@ -762,13 +892,9 @@ pub(super) fn decode_rle_bool_values(
     let rle_data = buf
         .get(4..rle_end)
         .ok_or_else(|| IoError::data_corruption("Truncated RLE Boolean payload"))?;
-    decode_rle_hybrid_u32(rle_data, 1, count, scratch)?;
-    let mut mb = MutableBitmap::with_capacity(count);
-    for &v in scratch.iter().take(count) {
-        mb.push(v != 0);
-    }
+    let (_, values) = decode_rle_bitpack_1_bitmap(rle_data, count)?;
     Ok(Vector::Flat(FlatVector::Boolean {
-        values: mb.freeze(),
+        values,
         nulls: None,
         len: count,
     }))
@@ -1893,5 +2019,312 @@ mod tests {
         let bad_offset = [4u8, 0, b'x', 1, 5]; // offset 5 > out_pos 1
         let mut small = vec![0u8; 4];
         assert!(snappy_decompress_into(&bad_offset, &mut small, 4).is_err());
+    }
+
+    fn write_rle_run(out: &mut Vec<u8>, val: u8, len: usize) {
+        encode_varint((len as u64) << 1, out);
+        out.push(val);
+    }
+
+    fn write_bitpacked_run(out: &mut Vec<u8>, bits: &[bool], pad_ones: bool) {
+        let groups = bits.len().div_ceil(8);
+        assert!(groups > 0);
+        encode_varint(((groups as u64) << 1) | 1, out);
+        let mut packed = vec![0u8; groups];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                packed[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        if pad_ones {
+            for i in bits.len()..groups * 8 {
+                packed[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&packed);
+    }
+
+    fn reference_decode_def_levels_1(
+        data: &[u8],
+        count: usize,
+    ) -> exn::Result<(usize, Option<Bitmap>), IoError> {
+        if count == 0 {
+            return Ok((0, None));
+        }
+        let mut scratch = Vec::new();
+        decode_rle_hybrid_u32(data, 1, count, &mut scratch)?;
+        let non_null = scratch.iter().filter(|&&v| v != 0).count();
+        if non_null == count {
+            return Ok((count, None));
+        }
+        let mut words = MutableBuffer::<u64>::with_capacity(count.div_ceil(64));
+        let full = count / 64;
+        for wi in 0..full {
+            let mut w = 0u64;
+            for b in 0..64 {
+                w |= u64::from(scratch[wi * 64 + b] != 0) << b;
+            }
+            words.push(w);
+        }
+        let rem = count % 64;
+        if rem != 0 {
+            let mut w = 0u64;
+            for b in 0..rem {
+                w |= u64::from(scratch[full * 64 + b] != 0) << b;
+            }
+            words.push(w);
+        }
+        Ok((
+            non_null,
+            Some(Bitmap::from_raw_words(words.freeze(), count)),
+        ))
+    }
+
+    fn assert_def_levels_match_reference(data: &[u8], count: usize, expected_bits: &[bool]) {
+        assert_eq!(expected_bits.len(), count);
+        let mut scratch = Vec::new();
+        let (got_nn, got_bm) = decode_def_levels_1(data, count, &mut scratch).unwrap();
+        let (ref_nn, ref_bm) = reference_decode_def_levels_1(data, count).unwrap();
+        let expected_nn = expected_bits.iter().filter(|&&b| b).count();
+        assert_eq!(got_nn, expected_nn, "non_null mismatch for count={count}");
+        assert_eq!(
+            got_nn, ref_nn,
+            "reference non_null mismatch for count={count}"
+        );
+        match (got_bm, ref_bm) {
+            (None, None) => assert_eq!(expected_nn, count),
+            (Some(g), Some(r)) => {
+                assert_eq!(g.len(), count);
+                assert_eq!(r.len(), count);
+                assert_eq!(
+                    g.to_aligned_words().as_slice(),
+                    r.to_aligned_words().as_slice(),
+                    "raw u64 word mismatch (including tail padding bits) for count={count}"
+                );
+                for (row, &exp) in expected_bits.iter().enumerate() {
+                    assert_eq!(
+                        g.is_set(row),
+                        exp,
+                        "bit mismatch at row={row} (count={count})"
+                    );
+                }
+            }
+            (g, r) => panic!(
+                "bitmap presence mismatch for count={count}: got={}, ref={}",
+                g.is_some(),
+                r.is_some()
+            ),
+        }
+
+        // Also differentially verify `decode_rle_bool_values` on the exact same 1-bit stream.
+        let mut bool_buf = Vec::with_capacity(4 + data.len());
+        bool_buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bool_buf.extend_from_slice(data);
+        let vec = decode_rle_bool_values(&bool_buf, count, &mut scratch).unwrap();
+        let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = vec else {
+            panic!("expected FlatVector::Boolean");
+        };
+        assert_eq!(len, count);
+        assert!(nulls.is_none());
+        for (row, &exp) in expected_bits.iter().enumerate() {
+            assert_eq!(values.is_set(row), exp, "bool mismatch at row={row}");
+        }
+    }
+
+    #[test]
+    fn decode_def_levels_1_all_null_and_zero_null_pages() {
+        let counts = [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 255, 256, 4096];
+        for &count in &counts {
+            if count == 0 {
+                assert_def_levels_match_reference(&[], 0, &[]);
+                continue;
+            }
+            let all_true = vec![true; count];
+            let all_false = vec![false; count];
+
+            // Single RLE run (fast path for both all-valid and all-null)
+            let mut rle_all_1 = Vec::new();
+            write_rle_run(&mut rle_all_1, 1, count);
+            assert_def_levels_match_reference(&rle_all_1, count, &all_true);
+
+            let mut rle_all_0 = Vec::new();
+            write_rle_run(&mut rle_all_0, 0, count);
+            assert_def_levels_match_reference(&rle_all_0, count, &all_false);
+
+            // Split RLE runs (bypasses single-run fast path)
+            if count >= 2 {
+                let mid = count / 2;
+                let mut split_1 = Vec::new();
+                write_rle_run(&mut split_1, 1, mid);
+                write_rle_run(&mut split_1, 1, count - mid);
+                assert_def_levels_match_reference(&split_1, count, &all_true);
+
+                let mut split_0 = Vec::new();
+                write_rle_run(&mut split_0, 0, mid);
+                write_rle_run(&mut split_0, 0, count - mid);
+                assert_def_levels_match_reference(&split_0, count, &all_false);
+            }
+
+            // Pure bit-packed runs (with 1-bit padding garbage in trailing unused bits!)
+            let mut bp_all_1 = Vec::new();
+            write_bitpacked_run(&mut bp_all_1, &all_true, true);
+            assert_def_levels_match_reference(&bp_all_1, count, &all_true);
+
+            let mut bp_all_0 = Vec::new();
+            write_bitpacked_run(&mut bp_all_0, &all_false, true);
+            assert_def_levels_match_reference(&bp_all_0, count, &all_false);
+        }
+    }
+
+    #[test]
+    fn decode_def_levels_1_word_and_page_boundary_nulls() {
+        let counts = [
+            1, 2, 7, 8, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257,
+        ];
+        let probes = [
+            0, 1, 7, 8, 62, 63, 64, 65, 126, 127, 128, 129, 191, 192, 255,
+        ];
+
+        for &count in &counts {
+            let mut boundary_positions: Vec<usize> =
+                probes.iter().copied().filter(|&p| p < count).collect();
+            boundary_positions.push(count - 1);
+            if count >= 2 {
+                boundary_positions.push(count - 2);
+            }
+            boundary_positions.sort_unstable();
+            boundary_positions.dedup();
+
+            for &pos in &boundary_positions {
+                for single_val in [false, true] {
+                    let mut bits = vec![!single_val; count];
+                    bits[pos] = single_val;
+
+                    // 1. Pure bit-packed (with pad_ones = true to catch unmasked tail bits)
+                    let mut bp = Vec::new();
+                    write_bitpacked_run(&mut bp, &bits, true);
+                    assert_def_levels_match_reference(&bp, count, &bits);
+
+                    // 2. Exact RLE prefix + 1-element RLE + RLE suffix
+                    let mut rle = Vec::new();
+                    if pos > 0 {
+                        write_rle_run(&mut rle, u8::from(!single_val), pos);
+                    }
+                    write_rle_run(&mut rle, u8::from(single_val), 1);
+                    if pos + 1 < count {
+                        write_rle_run(&mut rle, u8::from(!single_val), count - pos - 1);
+                    }
+                    assert_def_levels_match_reference(&rle, count, &bits);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_def_levels_1_mixed_rle_and_bitpack_all_bit_offsets() {
+        // Exhaustively test every starting `bit_off` in 0..64 entering a bit-packed run of
+        // varying lengths (covering <64, ==64, and >64 bits plus unaligned tail crossing 64).
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_bit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 1) != 0
+        };
+
+        for prefix_len in 0..=66usize {
+            for bp_len in [1usize, 7, 8, 9, 31, 32, 63, 64, 65, 127, 128, 131] {
+                for suffix_len in [0usize, 1, 5, 63, 64, 65] {
+                    let mut stream = Vec::new();
+                    let mut expected = Vec::with_capacity(prefix_len + bp_len + suffix_len);
+
+                    let prefix_val = (prefix_len & 1) == 0;
+                    if prefix_len > 0 {
+                        write_rle_run(&mut stream, u8::from(prefix_val), prefix_len);
+                        expected.resize(prefix_len, prefix_val);
+                    }
+
+                    let bp_bits: Vec<bool> = (0..bp_len).map(|_| next_bit()).collect();
+                    // Note: Parquet bit-packed runs always encode multiples of 8 values; when
+                    // followed by another run, pad to a multiple of 8 so the run boundary aligns.
+                    let bp_emit_len = if suffix_len > 0 {
+                        bp_len.div_ceil(8) * 8
+                    } else {
+                        bp_len
+                    };
+                    let mut bp_full = bp_bits;
+                    while bp_full.len() < bp_emit_len {
+                        bp_full.push(next_bit());
+                    }
+                    write_bitpacked_run(&mut stream, &bp_full, true);
+                    expected.extend_from_slice(&bp_full);
+
+                    if suffix_len > 0 {
+                        let suffix_val = !prefix_val;
+                        write_rle_run(&mut stream, u8::from(suffix_val), suffix_len);
+                        expected.resize(expected.len() + suffix_len, suffix_val);
+                    }
+
+                    let total = expected.len();
+                    assert_def_levels_match_reference(&stream, total, &expected);
+                }
+            }
+        }
+
+        // Realistic TPC-DS ~0.5% NULL page (122,880 rows) with mixed RLE + bit-packed runs.
+        let total = 122_880usize;
+        let mut stream = Vec::new();
+        let mut expected = Vec::with_capacity(total);
+        let mut pos = 0usize;
+        while pos < total {
+            let rem = total - pos;
+            if (pos / 199).is_multiple_of(2) {
+                let run = rem.min(187 + (pos % 29));
+                write_rle_run(&mut stream, 1, run);
+                expected.resize(expected.len() + run, true);
+                pos += run;
+            } else {
+                let run = rem.min(16);
+                let mut chunk = vec![true; run];
+                chunk[0] = false;
+                if run > 9 {
+                    chunk[9] = false;
+                }
+                let emit = if pos + run < total {
+                    run.div_ceil(8) * 8
+                } else {
+                    run
+                };
+                chunk.resize(emit.min(rem), true);
+                write_bitpacked_run(&mut stream, &chunk, true);
+                expected.extend_from_slice(&chunk);
+                pos += chunk.len();
+            }
+        }
+        assert_def_levels_match_reference(&stream, total, &expected);
+    }
+
+    #[test]
+    fn decode_def_levels_1_error_handling_matches_reference() {
+        let mut scratch = Vec::new();
+        // Empty input with non-zero count
+        assert!(decode_def_levels_1(&[], 1, &mut scratch).is_err());
+        // Truncated RLE value byte
+        assert!(decode_def_levels_1(&[4u8], 2, &mut scratch).is_err());
+        // Truncated bit-packed payload (header says 2 groups = 2 bytes, only 1 byte present)
+        assert!(decode_def_levels_1(&[(2u8 << 1) | 1, 0xFF], 16, &mut scratch).is_err());
+        // Oversized count rejected with zero allocation on both def-levels and required RLE
+        // BOOLEAN pages (e.g., malformed `num_values = i32::MAX` or `usize::MAX`).
+        let huge = super::super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() + 1;
+        let mut valid_rle = Vec::new();
+        write_rle_run(&mut valid_rle, 1, huge);
+        assert!(decode_def_levels_1(&valid_rle, huge, &mut scratch).is_err());
+
+        let malformed_bool_page = [2u8, 0, 0, 0, 2, 1];
+        assert!(decode_rle_bool_values(&malformed_bool_page, huge, &mut scratch).is_err());
+        assert!(
+            decode_rle_bool_values(&malformed_bool_page, i32::MAX as usize, &mut scratch).is_err()
+        );
+        assert!(decode_rle_bool_values(&malformed_bool_page, usize::MAX, &mut scratch).is_err());
     }
 }
