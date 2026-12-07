@@ -52,6 +52,7 @@ export function ResultGrid({
   runTitle,
   ranAtMs,
   stale = false,
+  stackedHeaders = false,
   headerLeft,
   headerRight,
   toast,
@@ -60,6 +61,7 @@ export function ResultGrid({
   runTitle?: string;
   ranAtMs?: number | null;
   stale?: boolean;
+  stackedHeaders?: boolean;
   headerLeft?: ReactNode;
   headerRight?: ReactNode;
   toast: (message: string) => void;
@@ -69,6 +71,7 @@ export function ResultGrid({
   const [top, setTop] = useState(0);
   const [height, setHeight] = useState(400);
   const [headerHeight, setHeaderHeight] = useState(ROW_HEIGHT);
+  const [hScroll, setHScroll] = useState({ canLeft: false, canRight: false, overflows: false });
   const [page, setPage] = useState<{ offset: number; rows: unknown[][] } | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -78,6 +81,18 @@ export function ResultGrid({
   const [sort, setSort] = useState<{ index: number; descending: boolean } | null>(null);
   const [cell, setCell] = useState<{ index: number; name: string; text: string } | null>(null);
 
+  const syncHScroll = (el: HTMLDivElement) => {
+    const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+    const overflows = maxLeft > 4;
+    const canLeft = overflows && el.scrollLeft > 4;
+    const canRight = overflows && el.scrollLeft < maxLeft - 4;
+    setHScroll((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight && prev.overflows === overflows
+        ? prev
+        : { canLeft, canRight, overflows },
+    );
+  };
+
   useLayoutEffect(() => {
     const el = host.current;
     if (!el) return;
@@ -85,12 +100,15 @@ export function ResultGrid({
       setHeight(el.clientHeight || 400);
       const th = theadRef.current?.offsetHeight;
       if (th && th > 0) setHeaderHeight(th);
+      syncHScroll(el);
     };
     measure();
     const observe = new ResizeObserver(measure);
     observe.observe(el);
+    const tableEl = el.querySelector("table");
+    if (tableEl) observe.observe(tableEl);
     return () => observe.disconnect();
-  }, [inspect]);
+  }, [inspect, stackedHeaders, showColumns, job.job_id, job.schema.length, page]);
 
   const total = job.total_rows;
   const bodyHeight = Math.max(ROW_HEIGHT, height - headerHeight);
@@ -265,86 +283,125 @@ export function ResultGrid({
           </button>
         </div>
       )}
+      {hScroll.overflows && (
+        <div className="result-hscroll-cue" data-testid="result-hscroll-cue">
+          <span className="result-hscroll-count">{fmtNum(job.schema.length)} columns</span>
+          <button
+            type="button"
+            className="result-hscroll-btn"
+            onClick={() => {
+              const el = host.current;
+              if (!el) return;
+              const step = Math.max(180, Math.round(el.clientWidth * 0.65));
+              const delta = hScroll.canRight ? step : -el.scrollLeft;
+              el.scrollBy({ left: delta, behavior: "smooth" });
+            }}
+          >
+            {hScroll.canRight ? "Scroll horizontally →" : "← Back to first column"}
+          </button>
+        </div>
+      )}
       <div className="result-body">
-        <div
-          className="result-scroll"
-          ref={host}
-          tabIndex={0}
-          aria-label="Result rows"
-          onScroll={(e) => setTop(e.currentTarget.scrollTop)}
-        >
-          <table className="result-grid">
-            <thead ref={theadRef}>
-              <tr>
-                <th className="row-num-col">#</th>
-                {job.schema.map((col, i) => {
-                  const meta = colMeta[i];
-                  return (
-                    <th key={i} className={meta.numeric ? "numeric" : ""} title={`${col.name} (${col.data_type})`}>
-                      <span className="col-head">
-                        <span className="col-type-icon" aria-hidden="true">
-                          {meta.glyph}
-                        </span>
-                        {inspect === null ? (
-                          <span className="col-name">{col.name}</span>
-                        ) : (
-                          <button
-                            className="col-name underline decoration-dotted underline-offset-2"
-                            title="Sort inspected rows"
-                            onClick={() =>
-                              setSort((previous) =>
-                                previous?.index === i && previous.descending
-                                  ? null
-                                  : { index: i, descending: previous?.index === i },
-                              )
-                            }
-                          >
-                            {col.name}
-                            {sort?.index === i ? (sort.descending ? " ↓" : " ↑") : ""}
-                          </button>
-                        )}
-                        <small>{meta.label}</small>
-                      </span>
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody>
-              {before > 0 && (
-                <tr aria-hidden="true">
-                  <td className="spacer" colSpan={job.schema.length + 1} style={{ height: before }} />
-                </tr>
-              )}
-              {shown.map(({ row, index }) => (
-                <tr key={index} data-row={index + 1}>
-                  <th scope="row" className="row-num-col">
-                    {fmtNum(index + 1)}
-                  </th>
-                  {row.map((value, i) => {
-                    const f = formatCell(value);
+        <div className="result-scroll-wrap">
+          <div
+            className="result-scroll"
+            ref={host}
+            tabIndex={0}
+            aria-label="Result rows"
+            onScroll={(e) => {
+              setTop(e.currentTarget.scrollTop);
+              syncHScroll(e.currentTarget);
+            }}
+          >
+            <table className={`result-grid${stackedHeaders ? " result-grid-stacked" : ""}`}>
+              <thead ref={theadRef}>
+                <tr>
+                  <th className="row-num-col">#</th>
+                  {job.schema.map((col, i) => {
+                    const meta = colMeta[i];
+                    const nameNode =
+                      inspect === null ? (
+                        <span className="col-name">{col.name}</span>
+                      ) : (
+                        <button
+                          className="col-name underline decoration-dotted underline-offset-2"
+                          title="Sort inspected rows"
+                          onClick={() =>
+                            setSort((previous) =>
+                              previous?.index === i && previous.descending
+                                ? null
+                                : { index: i, descending: previous?.index === i },
+                            )
+                          }
+                        >
+                          {col.name}
+                          {sort?.index === i ? (sort.descending ? " ↓" : " ↑") : ""}
+                        </button>
+                      );
                     return (
-                      <td
-                        key={i}
-                        className={f.kind === "num" ? "numeric" : ""}
-                        onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
-                        onDoubleClick={() =>
-                          navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
-                        }
-                      >
-                        {f.text}
-                      </td>
+                      <th key={i} className={meta.numeric ? "numeric" : ""} title={`${col.name} (${col.data_type})`}>
+                        {stackedHeaders ? (
+                          <span className="col-head col-head-stacked">
+                            <span className="col-head-top">{nameNode}</span>
+                            <span className="col-head-meta">
+                              <span className="col-type-icon" aria-hidden="true">
+                                {meta.glyph}
+                              </span>
+                              <small>{meta.label}</small>
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="col-head">
+                            <span className="col-type-icon" aria-hidden="true">
+                              {meta.glyph}
+                            </span>
+                            {nameNode}
+                            <small>{meta.label}</small>
+                          </span>
+                        )}
+                      </th>
                     );
                   })}
                 </tr>
-              ))}
-              {after > 0 && (
-                <tr aria-hidden="true">
-                  <td className="spacer" colSpan={job.schema.length + 1} style={{ height: after }} />
-                </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {before > 0 && (
+                  <tr aria-hidden="true">
+                    <td className="spacer" colSpan={job.schema.length + 1} style={{ height: before }} />
+                  </tr>
+                )}
+                {shown.map(({ row, index }) => (
+                  <tr key={index} data-row={index + 1}>
+                    <th scope="row" className="row-num-col">
+                      {fmtNum(index + 1)}
+                    </th>
+                    {row.map((value, i) => {
+                      const f = formatCell(value);
+                      return (
+                        <td
+                          key={i}
+                          className={f.kind === "num" ? "numeric" : ""}
+                          onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
+                          onDoubleClick={() =>
+                            navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
+                          }
+                        >
+                          {f.text}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+                {after > 0 && (
+                  <tr aria-hidden="true">
+                    <td className="spacer" colSpan={job.schema.length + 1} style={{ height: after }} />
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          {hScroll.canLeft && <div className="result-scroll-fade result-scroll-fade-left" aria-hidden="true" />}
+          {hScroll.canRight && <div className="result-scroll-fade result-scroll-fade-right" aria-hidden="true" />}
         </div>
         {showColumns && (
           <ColumnStatsPanel

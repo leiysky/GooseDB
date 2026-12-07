@@ -544,6 +544,17 @@ export function SqlStudioPage({
     return [l.timeoutMs, l.memoryLimit, l.maxScanBytes].filter((v) => v.trim().length > 0).length;
   }, [currentTabState.limits]);
 
+  const effectiveMaxScanBytes = useMemo(() => {
+    const tabScan = parseByteSizeInput(currentTabState.limits.maxScanBytes);
+    const sandboxScan = sandbox?.default_max_scan_bytes ?? null;
+    if (tabScan != null && tabScan > 0 && sandboxScan != null && sandboxScan > 0) {
+      return Math.min(tabScan, sandboxScan);
+    }
+    if (tabScan != null && tabScan > 0) return tabScan;
+    if (sandboxScan != null && sandboxScan > 0) return sandboxScan;
+    return null;
+  }, [currentTabState.limits.maxScanBytes, sandbox?.default_max_scan_bytes]);
+
   const catalogGroups = useMemo<CatalogGroup[]>(() => {
     const map = new Map<string, CatalogGroup["items"]>();
     const add = (
@@ -2984,6 +2995,7 @@ export function SqlStudioPage({
             workspace={workspace}
             authEpoch={authEpoch}
             widthPx={summaryPanelWidth}
+            maxScanBytes={effectiveMaxScanBytes}
             onQueryInEditor={(nextSql, label) => {
               onSqlChange(nextSql);
               onToast(label ? `Loaded query for ${label}` : "Loaded query in editor");

@@ -6,7 +6,9 @@ import {
   Copy,
   Database,
   HardDrive,
+  Play,
   RefreshCw,
+  ShieldAlert,
   Table2,
   X,
 } from "lucide-react";
@@ -20,10 +22,12 @@ import {
   buildTableDefinitionSql,
   columnTypeGlyph,
   computeNumericBoxGeometry,
+  detectConstantColumn,
   getCachedTableSummary,
   invalidateTableSummaryCache,
   parseDescribeRows,
   parseSummarizeRows,
+  shouldAutoProfileTable,
   storageSchemeForTarget,
   tableSummaryCacheKey,
   updateCachedTableSummary,
@@ -47,6 +51,7 @@ interface TableSummaryPanelProps {
   workspace: string;
   authEpoch: number;
   widthPx: number;
+  maxScanBytes?: number | null;
   onQueryInEditor: (sql: string, label?: string) => void;
   onInsertColumn: (columnName: string) => void;
   onClose: () => void;
@@ -76,6 +81,37 @@ function fmtBoundValue(raw: string | null): string {
 }
 
 function QuartileDistributionBar({ col }: { col: SummarizeColumnRow }) {
+  const nullPct = col.nullPercentage ?? 0;
+  if (col.count !== null && col.count > 0 && nullPct >= 99.95) {
+    return <span className="ts-all-null">All NULL</span>;
+  }
+
+  const constant = detectConstantColumn(col);
+  if (constant) {
+    const valText = constant.value !== null ? fmtBoundValue(constant.value) : null;
+    const constLabel = valText !== null ? `constant ${valText}` : "constant";
+    const title = valText !== null ? `Constant value: ${constant.value}` : "Constant column";
+    const w = 88;
+    const h = 16;
+    const pad = 4;
+    return (
+      <div className="ts-const-dist" title={title}>
+        <svg
+          className="ts-dist-svg ts-dist-svg-const"
+          viewBox={`0 0 ${w} ${h}`}
+          preserveAspectRatio="xMidYMid meet"
+          role="img"
+          aria-label={`Constant value for ${col.columnName}: ${valText ?? "single value"}`}
+        >
+          <title>{title}</title>
+          <line x1={pad} y1={h / 2} x2={w - pad} y2={h / 2} stroke="var(--border-soft)" strokeWidth="1.5" />
+          <circle cx={w / 2} cy={h / 2} r={3.2} fill="var(--accent)" />
+        </svg>
+        <span className="ts-const-label">{constLabel}</span>
+      </div>
+    );
+  }
+
   const geom = computeNumericBoxGeometry(col);
   if (geom) {
     const w = 120;
@@ -128,20 +164,21 @@ function QuartileDistributionBar({ col }: { col: SummarizeColumnRow }) {
     );
   }
 
-  const nullPct = col.nullPercentage ?? 0;
-  if (col.count !== null && col.count > 0 && nullPct >= 99.95) {
-    return <span className="ts-all-null">All NULL</span>;
-  }
-
   const ratio =
     col.count && col.count > 0 && col.approxUnique !== null
       ? Math.max(0, Math.min(100, (col.approxUnique / col.count) * 100))
       : null;
 
   if (ratio !== null) {
-    const title = `~${fmtNum(col.approxUnique)} distinct of ${fmtNum(col.count)} rows (${ratio.toFixed(1)}% cardinality)`;
+    const title = `~${fmtNum(col.approxUnique)} distinct of ${fmtNum(col.count)} rows (${ratio.toFixed(1)}% distinct ratio)`;
     const label =
-      ratio >= 99 ? "unique" : ratio >= 1 ? `${ratio.toFixed(0)}% card.` : ratio > 0 ? "<1% card." : "0% card.";
+      ratio >= 99
+        ? "unique"
+        : ratio >= 1
+          ? `distinct ratio ${ratio.toFixed(0)}%`
+          : ratio > 0
+            ? "distinct ratio <1%"
+            : "distinct ratio 0%";
     return (
       <div className="ts-card-bar" title={title}>
         <div className="ts-card-bar-track">
@@ -160,6 +197,7 @@ export function TableSummaryPanel({
   workspace,
   authEpoch,
   widthPx,
+  maxScanBytes,
   onQueryInEditor,
   onInsertColumn,
   onClose,
@@ -170,10 +208,16 @@ export function TableSummaryPanel({
   const [copiedName, setCopiedName] = useState(false);
   const [copiedDdl, setCopiedDdl] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [manualProfileKey, setManualProfileKey] = useState<string | null>(null);
 
   const cacheKey = useMemo(
     () => tableSummaryCacheKey(target.fq, target.snapshotId, workspace),
     [target.fq, target.snapshotId, workspace],
+  );
+
+  const autoProfileDecision = useMemo(
+    () => shouldAutoProfileTable(target, maxScanBytes),
+    [target, maxScanBytes],
   );
 
   const [entry, setEntry] = useState<TableSummaryCacheEntry | null>(() => getCachedTableSummary(cacheKey) ?? null);
@@ -280,12 +324,19 @@ export function TableSummaryPanel({
     [cancelSlot, workspace],
   );
 
-  // 1. Always load SUMMARIZE for the selected table (populates row count & Column Profile).
+  // 1. Auto-run SUMMARIZE for small tables, or run on demand when user clicks "Run full profile".
+  const shouldRunSummarize = autoProfileDecision.auto || manualProfileKey === cacheKey;
+
   useEffect(() => {
     const cached = getCachedTableSummary(cacheKey);
     if (cached?.summarizeRows) {
       setEntry(cached);
       setSummarizeFromCache(true);
+      return;
+    }
+
+    if (!shouldRunSummarize) {
+      setSummarizeLoading(false);
       return;
     }
 
@@ -329,7 +380,7 @@ export function TableSummaryPanel({
       cancelSlot("summarize");
       cancelSlot("summarize-rows");
     };
-  }, [cacheKey, target.fq, refreshNonce, authEpoch, runBackgroundQuery, cancelSlot]);
+  }, [cacheKey, target.fq, refreshNonce, authEpoch, shouldRunSummarize, runBackgroundQuery, cancelSlot]);
 
   // 2. Lazily execute SELECT * LIMIT 100 when Preview tab is opened (cached per table/snapshot).
   useEffect(() => {
@@ -519,6 +570,25 @@ export function TableSummaryPanel({
     );
   }, [entry?.summarizeRows, colFilter]);
 
+  const filteredSchemaFields = useMemo(() => {
+    const needle = colFilter.trim().toLowerCase();
+    if (!needle) return schemaFields;
+    return schemaFields.filter(
+      (f) => f.name.toLowerCase().includes(needle) || f.dataType.toLowerCase().includes(needle),
+    );
+  }, [schemaFields, colFilter]);
+
+  const isAutoProfileSkipped =
+    !entry?.summarizeRows &&
+    !summarizeLoading &&
+    !summarizeError &&
+    !shouldRunSummarize;
+
+  const handleRunFullProfile = () => {
+    setSummarizeError(null);
+    setManualProfileKey(cacheKey);
+  };
+
   const definitionSql = useMemo(
     () => buildTableDefinitionSql(target, schemaFields),
     [target, schemaFields],
@@ -549,12 +619,16 @@ export function TableSummaryPanel({
   };
 
   const handleRefresh = () => {
+    const hadProfile = Boolean(entry?.summarizeRows) || manualProfileKey === cacheKey;
     invalidateTableSummaryCache(cacheKey);
     cancelAllInFlight();
     setEntry(null);
     setSummarizeError(null);
     setPreviewError(null);
     setSummarizeFromCache(false);
+    if (hadProfile && !autoProfileDecision.auto) {
+      setManualProfileKey(cacheKey);
+    }
     setRefreshNonce((n) => n + 1);
   };
 
@@ -737,7 +811,68 @@ export function TableSummaryPanel({
               </div>
             </div>
 
-            {summarizeLoading && !entry?.summarizeRows ? (
+            {isAutoProfileSkipped ? (
+              <div className="ts-profile-list">
+                <div className="ts-guard-banner" role="status" data-testid="table-summary-large-guard">
+                  <div className="ts-guard-head">
+                    <ShieldAlert size={15} className="shrink-0" style={{ color: "var(--warn-text)" }} />
+                    <div className="min-w-0 flex-1">
+                      <div className="ts-guard-title">{autoProfileDecision.reason}</div>
+                      <div className="ts-guard-desc">
+                        Catalog metadata shown below without scanning table data.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="ts-guard-actions">
+                    <button
+                      id="btn-run-full-profile"
+                      className="nb-btn nb-btn-ink !h-7 !px-3 !text-[11.5px]"
+                      onClick={handleRunFullProfile}
+                    >
+                      <Play size={11} />
+                      Run full profile
+                    </button>
+                  </div>
+                </div>
+                {filteredSchemaFields.length > 0 ? (
+                  filteredSchemaFields.map((f) => (
+                    <div key={f.name} className="ts-col-row ts-col-row-catalog">
+                      <div className="ts-col-top">
+                        <span className="col-type-icon shrink-0" aria-hidden="true">
+                          {columnTypeGlyph(f.dataType)}
+                        </span>
+                        <button
+                          className="ts-col-name-btn"
+                          title={`Click to insert ${quoteIdent(f.name)} at cursor`}
+                          onClick={() => onInsertColumn(f.name)}
+                        >
+                          {f.name}
+                        </button>
+                        <span className="ts-col-type" title={f.dataType}>
+                          {f.dataType.toLowerCase()}
+                        </span>
+                        <div className="ts-col-badges">
+                          {f.partitionKey && (
+                            <span className="pill info !py-0 !text-[9.5px]">PART</span>
+                          )}
+                          <span className={`pill !py-0 !text-[10px] ${f.nullable ? "" : "ok"}`}>
+                            {f.nullable ? "nullable" : "not null"}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="ts-empty-state">
+                    <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                      {colFilter.trim()
+                        ? "No columns match filter."
+                        : "No catalog column metadata available yet — click Run full profile or open Definition."}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : summarizeLoading && !entry?.summarizeRows ? (
               <div className="ts-empty-state">
                 <RefreshCw size={15} className="animate-spin" style={{ color: "var(--accent)" }} />
                 <div className="text-[12.5px] font-semibold" style={{ color: "var(--ink-2)" }}>
@@ -775,6 +910,7 @@ export function TableSummaryPanel({
                     const minLabel = fmtBoundValue(col.min);
                     const maxLabel = fmtBoundValue(col.max);
                     const hasRange = col.min !== null || col.max !== null;
+                    const constant = detectConstantColumn(col);
                     return (
                       <div key={col.columnName} className="ts-col-row">
                         <div className="ts-col-top">
@@ -818,9 +954,19 @@ export function TableSummaryPanel({
                         <div className="ts-col-bottom">
                           <div
                             className="ts-col-range"
-                            title={hasRange ? `Min: ${col.min ?? "NULL"}\nMax: ${col.max ?? "NULL"}` : undefined}
+                            title={
+                              constant
+                                ? constant.value !== null
+                                  ? `Constant value: ${constant.value}`
+                                  : "Constant column"
+                                : hasRange
+                                  ? `Min: ${col.min ?? "NULL"}\nMax: ${col.max ?? "NULL"}`
+                                  : undefined
+                            }
                           >
-                            {hasRange ? (
+                            {constant ? (
+                              <span>{constant.value !== null ? fmtBoundValue(constant.value) : "—"}</span>
+                            ) : hasRange ? (
                               <>
                                 <span>{minLabel}</span>
                                 <span className="ts-range-sep">…</span>
@@ -832,7 +978,7 @@ export function TableSummaryPanel({
                           </div>
                           <div className="ts-col-dist">
                             <QuartileDistributionBar col={col} />
-                            {col.avg !== null && (
+                            {!constant && col.avg !== null && (
                               <span
                                 className="ts-col-avg"
                                 title={
@@ -885,6 +1031,7 @@ export function TableSummaryPanel({
                 job={entry.previewJob}
                 runTitle="Preview"
                 ranAtMs={entry.previewRanAtMs}
+                stackedHeaders
                 toast={onToast}
               />
             ) : null}

@@ -1,5 +1,20 @@
-import { quoteIdent } from "./format.ts";
+import { fmtBytes, fmtNum, quoteIdent } from "./format.ts";
 import type { FieldDto, JobRecord, TableMaintenanceReport } from "../types.ts";
+
+export const AUTO_PROFILE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const AUTO_PROFILE_MAX_ROWS = 500_000;
+
+export interface AutoProfileDecision {
+  auto: boolean;
+  reason?: string;
+  estimatedBytes?: number;
+  estimatedRows?: number;
+}
+
+export interface ConstantColumnInfo {
+  isConstant: true;
+  value: string | null;
+}
 
 export interface TableSummaryTarget {
   name: string;
@@ -140,6 +155,87 @@ export function storageSchemeForTarget(target: Pick<TableSummaryTarget, "kind" |
   return { scheme: target.kind ? target.kind.toUpperCase() : "Catalog", remote: false };
 }
 
+/**
+ * Decide whether clicking a table in the catalog should automatically trigger
+ * a full-table `SUMMARIZE` scan, or pause behind an explicit user trigger.
+ */
+export function shouldAutoProfileTable(
+  table: Pick<TableSummaryTarget, "kind" | "rows" | "bytes" | "location" | "paths">,
+  maxScanBytes?: number | null,
+): AutoProfileDecision {
+  const estimatedBytes =
+    table.bytes != null && Number.isFinite(table.bytes) && table.bytes >= 0 ? table.bytes : undefined;
+  const estimatedRows =
+    table.rows != null && Number.isFinite(table.rows) && table.rows >= 0 ? table.rows : undefined;
+
+  const effectiveMaxBytes =
+    maxScanBytes != null && Number.isFinite(maxScanBytes) && maxScanBytes > 0
+      ? Math.min(AUTO_PROFILE_MAX_BYTES, maxScanBytes)
+      : AUTO_PROFILE_MAX_BYTES;
+
+  if (estimatedBytes !== undefined && estimatedBytes > effectiveMaxBytes) {
+    const scanText =
+      estimatedRows !== undefined
+        ? `Estimated scan ${fmtBytes(estimatedBytes)} (${fmtNum(estimatedRows)} rows)`
+        : `Estimated scan ${fmtBytes(estimatedBytes)}`;
+    return {
+      auto: false,
+      reason: `${scanText} — skipped automatic full-table profile`,
+      estimatedBytes,
+      estimatedRows,
+    };
+  }
+
+  if (estimatedRows !== undefined && estimatedRows > AUTO_PROFILE_MAX_ROWS) {
+    const scanText =
+      estimatedBytes !== undefined
+        ? `Estimated scan ${fmtBytes(estimatedBytes)} (${fmtNum(estimatedRows)} rows)`
+        : `Estimated ${fmtNum(estimatedRows)} rows`;
+    return {
+      auto: false,
+      reason: `${scanText} — skipped automatic full-table profile`,
+      estimatedBytes,
+      estimatedRows,
+    };
+  }
+
+  const storage = storageSchemeForTarget(table);
+  if (storage.remote && estimatedBytes === undefined && estimatedRows === undefined) {
+    return {
+      auto: false,
+      reason: `Remote ${storage.scheme} table with unknown scan size — skipped automatic full-table profile`,
+    };
+  }
+
+  return {
+    auto: true,
+    estimatedBytes,
+    estimatedRows,
+  };
+}
+
+/**
+ * Detect whether a profiled column has a single constant non-null value
+ * (`min === max` when both are non-null, or `approxUnique === 1` with non-null data).
+ */
+export function detectConstantColumn(col: SummarizeColumnRow): ConstantColumnInfo | null {
+  const nullPct = col.nullPercentage ?? 0;
+  if (col.count !== null && col.count > 0 && nullPct >= 99.95) {
+    return null;
+  }
+  const minMaxEqual = col.min !== null && col.max !== null && col.min === col.max;
+  const singleDistinct =
+    col.approxUnique === 1 &&
+    (col.min !== null || col.max !== null || (col.count !== null && col.count > 0));
+  if (!minMaxEqual && !singleDistinct) {
+    return null;
+  }
+  return {
+    isConstant: true,
+    value: col.min ?? col.max ?? null,
+  };
+}
+
 export function buildSummarizeSql(fq: string): string {
   return `SUMMARIZE ${quoteIdent(fq)};`;
 }
@@ -269,6 +365,9 @@ export interface NumericBoxGeometry {
  * from a `SUMMARIZE` row. Returns null for non-numeric or degenerate ranges.
  */
 export function computeNumericBoxGeometry(col: SummarizeColumnRow): NumericBoxGeometry | null {
+  if (detectConstantColumn(col) !== null) {
+    return null;
+  }
   const min = asNullableNumber(col.min);
   const max = asNullableNumber(col.max);
   if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) {
@@ -278,9 +377,11 @@ export function computeNumericBoxGeometry(col: SummarizeColumnRow): NumericBoxGe
     return null;
   }
   const span = max - min;
+  if (span <= 0) {
+    return null;
+  }
   const clampPct = (val: number | null): number => {
     if (val === null || !Number.isFinite(val)) return 50;
-    if (span <= 0) return 50;
     return Math.max(0, Math.min(100, ((val - min) / span) * 100));
   };
   return {
