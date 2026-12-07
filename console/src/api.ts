@@ -10,6 +10,8 @@ import type {
   NotebookListResponse,
   QueryRecord,
   ResultChunkResponse,
+  ResultFilterSpec,
+  ResultViewQuery,
   SourceVersionDriftDto,
   SourceVersionDto,
   StageExecutionMode,
@@ -209,7 +211,44 @@ export const api = {
       signal,
     });
   },
-  jobColumnStats(jobId: number, signal?: AbortSignal): Promise<JobColumnStatsResponse> {
+  jobResultView(
+    jobId: number,
+    offset: number,
+    limit: number,
+    view: ResultViewQuery,
+    signal?: AbortSignal,
+  ): Promise<ResultChunkResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}/results`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        offset,
+        limit,
+        sort: view.sort ?? undefined,
+        filters: view.filters ?? [],
+      }),
+      signal,
+    });
+  },
+  jobColumnStats(
+    jobId: number,
+    signal?: AbortSignal,
+    filters?: ResultFilterSpec[],
+  ): Promise<JobColumnStatsResponse> {
+    if (filters && filters.length > 0) {
+      return requestJson(`/api/v1/jobs/${jobId}/column-stats`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ filters }),
+        signal,
+      });
+    }
     return requestJson(`/api/v1/jobs/${jobId}/column-stats`, {
       headers: { Accept: "application/json" },
       signal,
@@ -226,7 +265,11 @@ export const api = {
       signal,
     });
   },
-  async exportJobResults(jobId: number, format: "csv" | "tsv" | "jsonl" | "json"): Promise<Blob> {
+  async exportJobResults(
+    jobId: number,
+    format: "csv" | "tsv" | "jsonl" | "json",
+    view?: ResultViewQuery | null,
+  ): Promise<Blob> {
     const accept =
       format === "csv"
         ? "text/csv"
@@ -235,8 +278,18 @@ export const api = {
           : format === "json"
             ? "application/json"
             : "application/x-ndjson";
+    const hasView = Boolean(view && (view.sort || (view.filters && view.filters.length > 0)));
     const res = await fetch(`/api/v1/jobs/${jobId}/results`, {
-      headers: authHeaders({ Accept: accept }),
+      method: hasView ? "POST" : "GET",
+      headers: authHeaders(
+        hasView ? { Accept: accept, "Content-Type": "application/json" } : { Accept: accept },
+      ),
+      body: hasView
+        ? JSON.stringify({
+            sort: view?.sort ?? undefined,
+            filters: view?.filters ?? [],
+          })
+        : undefined,
     });
     if (res.status === 401) onUnauthorizedHandler?.();
     if (!res.ok) throw new ApiError(res.status, await res.text());

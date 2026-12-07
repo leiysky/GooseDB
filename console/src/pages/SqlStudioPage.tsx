@@ -70,6 +70,7 @@ import type {
   JobRecord,
   NotebookMetaDto,
   QueryRecord,
+  ResultViewQuery,
   SandboxPosture,
   SourceVersionDriftDto,
   SourceVersionDto,
@@ -298,6 +299,7 @@ export function SqlStudioPage({
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [activeResultView, setActiveResultView] = useState<ResultViewQuery | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
   const [tabStripWidth, setTabStripWidth] = useState(800);
 
@@ -1434,16 +1436,25 @@ export function SqlStudioPage({
     }
   }
 
-  async function handleExportJob(jobId: number, format: "csv" | "tsv" | "jsonl" | "json") {
+  async function handleExportJob(
+    jobId: number,
+    format: "csv" | "tsv" | "jsonl" | "json",
+    view?: ResultViewQuery | null,
+  ) {
+    const hasView = Boolean(view && (view.sort || (view.filters && view.filters.length > 0)));
     try {
-      const blob = await api.exportJobResults(jobId, format);
+      const blob = await api.exportJobResults(jobId, format, view);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `goose-job-${jobId}.${format}`;
+      a.download = `goose-job-${jobId}${hasView ? "-view" : ""}.${format}`;
       a.click();
       URL.revokeObjectURL(url);
-      onToast(`Exported job #${jobId} as ${format.toUpperCase()}`);
+      onToast(
+        hasView
+          ? `Exported filtered/sorted view for job #${jobId} as ${format.toUpperCase()}`
+          : `Exported job #${jobId} as ${format.toUpperCase()}`,
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Export failed", "err");
     }
@@ -1455,7 +1466,7 @@ export function SqlStudioPage({
         ? activeJob
         : currentTabState.lastSucceeded?.job ?? activeJob;
     if (!exportTarget) return;
-    await handleExportJob(exportTarget.job_id, format);
+    await handleExportJob(exportTarget.job_id, format, activeResultView);
   }
 
   function handleSaveCurrentQuery() {
@@ -1630,15 +1641,25 @@ export function SqlStudioPage({
     </div>
   );
 
+  const hasActiveResultView = Boolean(
+    activeResultView &&
+      (activeResultView.sort || (activeResultView.filters && activeResultView.filters.length > 0)),
+  );
+
   const exportControl = displayJob && !displayJob.explain_text && (
     <div className="flex items-center gap-1">
       <button
         id="export-csv"
         className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
+        title={
+          hasActiveResultView
+            ? "Export active sorted/filtered full result as CSV"
+            : "Export full result as CSV"
+        }
         onClick={() => void handleExport("csv")}
       >
         <Download size={11} />
-        Export CSV
+        {hasActiveResultView ? "Export view CSV" : "Export CSV"}
       </button>
       <div className="relative">
         <button
@@ -2736,7 +2757,7 @@ export function SqlStudioPage({
               onAddCell={handleAddCell}
               onMoveCell={handleMoveNotebookCell}
               onDeleteCell={handleDeleteNotebookCell}
-              onExportCsv={(jobId) => void handleExportJob(jobId, "csv")}
+              onExportCsv={(jobId, view) => void handleExportJob(jobId, "csv", view)}
               onToast={onToast}
             />
           </div>
@@ -2902,6 +2923,7 @@ export function SqlStudioPage({
                         stale={resultStale}
                         headerLeft={dockTabsLeft}
                         headerRight={exportControl}
+                        onViewChange={setActiveResultView}
                         toast={onToast}
                       />
                     ) : currentTabState.failedStatement && !running ? (

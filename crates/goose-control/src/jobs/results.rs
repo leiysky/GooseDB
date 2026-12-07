@@ -140,6 +140,7 @@ pub(super) struct Results {
     inline_limit: usize,
     total_limit: usize,
     cache: Mutex<Cache>,
+    views: Mutex<super::view::ViewCache>,
 }
 impl Results {
     pub fn new(dir: Option<&Path>, inline: usize, total: usize) -> exn::Result<Self, ControlError> {
@@ -183,6 +184,7 @@ impl Results {
         Ok(results)
     }
     pub fn memory(inline: usize, total: usize) -> Self {
+        let view_limit = (total / 2).max(4 << 20);
         Self {
             directory: None,
             directory_lock: None,
@@ -191,6 +193,7 @@ impl Results {
             inline_limit: inline,
             total_limit: total,
             cache: Mutex::default(),
+            views: Mutex::new(super::view::ViewCache::new(16, view_limit)),
         }
     }
     pub(super) fn writer(&self, id: u64, schema: &Schema, force: bool) -> ResultWriter {
@@ -239,17 +242,91 @@ impl Results {
     pub fn prune_expired_files(&self, store: &dyn super::JobStore) {
         self.files.lock().retain(|id, _| store.contains(*id));
         self.memory_spills.lock().retain(|id| store.contains(id));
+        self.views.lock().retain_jobs(|id| store.contains(id));
     }
 
     pub(super) fn discard(&self, id: u64) {
         self.files.lock().remove(&id);
         self.memory_spills.lock().retain(|key| key != id);
+        self.views.lock().remove_job(id);
         let mut cache = self.cache.lock();
         if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id) {
             if let Some(entry) = cache.entries.remove(pos) {
                 cache.size -= entry.bytes;
             }
         }
+    }
+
+    fn is_available(&self, r: &JobRecord) -> bool {
+        if r.state != JobState::Succeeded {
+            return false;
+        }
+        if r.total_rows == 0 {
+            return true;
+        }
+        if let Some(path) = &r.result_uri {
+            if path.starts_with("memory://") {
+                self.memory_spills.lock().get(r.job_id).is_some()
+            } else {
+                self.files
+                    .lock()
+                    .get(&r.job_id)
+                    .is_some_and(|f| f.path.is_file())
+            }
+        } else {
+            self.cache.lock().entries.iter().any(|e| e.id == r.job_id)
+        }
+    }
+
+    pub(super) fn query_view(
+        &self,
+        r: &JobRecord,
+        filters: &[super::view::ResultFilterSpec],
+        sort: Option<&super::view::ResultSortSpec>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> exn::Result<(ResultData, usize), ControlError> {
+        if r.state != JobState::Succeeded {
+            exn::bail!(ControlError::internal("Results are not ready"));
+        }
+        if filters.is_empty() && sort.is_none() {
+            let data = self.open(r).map_err(page_err_to_control)?;
+            return Ok((data, r.total_rows));
+        }
+        let schema = logical_schema(&r.columns).map_err(page_err_to_control)?;
+        let compiled = super::view::compile_view(r.job_id, &schema, filters, sort)?;
+        if !self.is_available(r) {
+            self.views.lock().remove_job(r.job_id);
+            exn::bail!(ControlError::new(
+                goose_ir::ErrorCode::Expired,
+                "Results expired"
+            ));
+        }
+        if let Some((cached_schema, batches, total_rows)) =
+            self.views.lock().get(&compiled.cache_key)
+        {
+            return Ok((ResultData::from_inline(cached_schema, batches), total_rows));
+        }
+        let data = self.open(r).map_err(page_err_to_control)?;
+        let view = super::view::execute_view(
+            data,
+            &compiled,
+            r.total_rows,
+            r.result.total_bytes,
+            max_rows,
+            max_bytes,
+        )?;
+        let out_schema = Arc::clone(&view.schema);
+        let out_batches = Arc::clone(&view.batches);
+        let total_rows = view.total_rows;
+        self.views.lock().insert(super::view::CachedView {
+            key: compiled.cache_key,
+            schema: view.schema,
+            batches: view.batches,
+            total_rows: view.total_rows,
+            bytes: view.bytes,
+        });
+        Ok((ResultData::from_inline(out_schema, out_batches), total_rows))
     }
     pub(super) fn open(&self, r: &JobRecord) -> Result<ResultData, PageError> {
         if r.state != JobState::Succeeded {
@@ -312,60 +389,100 @@ impl Results {
     }
 
     pub fn column_stats(&self, r: &JobRecord) -> Result<JobColumnStats, PageError> {
-        const MAX_NUMERIC_DISTINCT: usize = 65_536;
-        const MAX_CAT_DISTINCT: usize = 10_000;
-
         let data = self.open(r)?;
-        let fields = data.schema.fields.clone();
-        let mut accs: Vec<ColStatsAcc> = fields
-            .iter()
-            .map(|f| ColStatsAcc::new(f.name.clone(), &f.data_type))
-            .collect();
-        let mut total_rows = 0usize;
+        column_stats_from_opener(&data.schema.clone(), || self.open(r))
+    }
 
-        data.visit(0, usize::MAX, |batch| {
-            total_rows += batch.num_rows;
+    pub(super) fn column_stats_filtered(
+        &self,
+        r: &JobRecord,
+        filters: &[super::view::ResultFilterSpec],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> exn::Result<JobColumnStats, ControlError> {
+        if filters.is_empty() {
+            return self
+                .column_stats(r)
+                .map_err(|e| page_err_to_control(e).into());
+        }
+        let (data, _) = self.query_view(r, filters, None, max_rows, max_bytes)?;
+        let schema = Arc::clone(&data.schema);
+        let Storage::Inline(batches) = data.storage else {
+            unreachable!("filtered view always materializes inline batches");
+        };
+        column_stats_from_opener(&schema, || {
+            Ok(ResultData::from_inline(
+                Arc::clone(&schema),
+                Arc::clone(&batches),
+            ))
+        })
+        .map_err(|e| page_err_to_control(e).into())
+    }
+}
+
+fn page_err_to_control(err: PageError) -> ControlError {
+    match err {
+        PageError::Expired => ControlError::new(goose_ir::ErrorCode::Expired, "Results expired"),
+        PageError::Io(msg) => ControlError::internal(msg),
+    }
+}
+
+fn column_stats_from_opener(
+    schema: &Schema,
+    mut open: impl FnMut() -> Result<ResultData, PageError>,
+) -> Result<JobColumnStats, PageError> {
+    const MAX_NUMERIC_DISTINCT: usize = 65_536;
+    const MAX_CAT_DISTINCT: usize = 10_000;
+
+    let mut accs: Vec<ColStatsAcc> = schema
+        .fields
+        .iter()
+        .map(|f| ColStatsAcc::new(f.name.clone(), &f.data_type))
+        .collect();
+    let mut total_rows = 0usize;
+
+    open()?.visit(0, usize::MAX, |batch| {
+        total_rows += batch.num_rows;
+        for (c, acc) in accs.iter_mut().enumerate() {
+            let Some(vec) = batch.columns.get(c) else {
+                continue;
+            };
+            for row in 0..batch.num_rows {
+                let val = vec.get_scalar(row);
+                acc.observe(&val, MAX_NUMERIC_DISTINCT, MAX_CAT_DISTINCT);
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut need_hist = false;
+    for a in &mut accs {
+        if a.prepare_histogram() {
+            need_hist = true;
+        }
+    }
+    if need_hist {
+        open()?.visit(0, usize::MAX, |batch| {
             for (c, acc) in accs.iter_mut().enumerate() {
+                if acc.hist_bins <= 1 {
+                    continue;
+                }
                 let Some(vec) = batch.columns.get(c) else {
                     continue;
                 };
                 for row in 0..batch.num_rows {
                     let val = vec.get_scalar(row);
-                    acc.observe(&val, MAX_NUMERIC_DISTINCT, MAX_CAT_DISTINCT);
+                    acc.observe_histogram(&val);
                 }
             }
             Ok(())
         })?;
-
-        let mut need_hist = false;
-        for a in &mut accs {
-            if a.prepare_histogram() {
-                need_hist = true;
-            }
-        }
-        if need_hist {
-            self.open(r)?.visit(0, usize::MAX, |batch| {
-                for (c, acc) in accs.iter_mut().enumerate() {
-                    if acc.hist_bins <= 1 {
-                        continue;
-                    }
-                    let Some(vec) = batch.columns.get(c) else {
-                        continue;
-                    };
-                    for row in 0..batch.num_rows {
-                        let val = vec.get_scalar(row);
-                        acc.observe_histogram(&val);
-                    }
-                }
-                Ok(())
-            })?;
-        }
-
-        Ok(JobColumnStats {
-            total_rows,
-            columns: accs.into_iter().map(|a| a.finish(total_rows)).collect(),
-        })
     }
+
+    Ok(JobColumnStats {
+        total_rows,
+        columns: accs.into_iter().map(|a| a.finish(total_rows)).collect(),
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -927,6 +1044,13 @@ impl TableSource for MaterializedParquetTableSource {
 }
 
 impl ResultData {
+    pub(super) fn from_inline(schema: Arc<Schema>, batches: Arc<Vec<RowVector>>) -> Self {
+        Self {
+            schema,
+            storage: Storage::Inline(batches),
+        }
+    }
+
     pub(super) fn actual_bytes(&self) -> Option<usize> {
         match &self.storage {
             Storage::Inline(batches) => Some(

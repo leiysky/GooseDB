@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { fmtNum } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
-import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse } from "../types";
+import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse, ResultFilterSpec } from "../types";
 
 interface NormalizedColStat extends ColumnQuickStats {
   distinctCapped?: boolean;
@@ -108,6 +108,7 @@ export function ColumnStatsPanel({
   rows,
   offset,
   totalRows,
+  filters,
   onClose,
 }: {
   jobId: number;
@@ -115,6 +116,7 @@ export function ColumnStatsPanel({
   rows: unknown[][];
   offset: number;
   totalRows: number;
+  filters?: ResultFilterSpec[];
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -122,13 +124,15 @@ export function ColumnStatsPanel({
   const [loading, setLoading] = useState(true);
   const [fallbackError, setFallbackError] = useState(false);
 
+  const filterKey = useMemo(() => JSON.stringify(filters ?? []), [filters]);
+
   useEffect(() => {
     const controller = new AbortController();
     setServerStats(null);
     setLoading(true);
     setFallbackError(false);
     api
-      .jobColumnStats(jobId, controller.signal)
+      .jobColumnStats(jobId, controller.signal, filters)
       .then((res) => {
         if (!controller.signal.aborted) {
           setServerStats(res);
@@ -142,7 +146,7 @@ export function ColumnStatsPanel({
         }
       });
     return () => controller.abort();
-  }, [jobId]);
+  }, [jobId, filterKey]);
 
   const fallbackStats = useMemo(
     () => (serverStats ? [] : computeColumnStats(rows, schema)),

@@ -333,10 +333,12 @@ async fn route_authorized_request(
             | "/api/v1/notebooks/check-versions"
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
-    ) || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
-        && (req.path.starts_with("/api/v1/internal/worker/")
-            || req.path.starts_with("/api/v1/admin/workers/"))
-        && req.path.ends_with("/drain"));
+    ) || (req.path.starts_with("/api/v1/jobs/")
+        && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
+        || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
+            && (req.path.starts_with("/api/v1/internal/worker/")
+                || req.path.starts_with("/api/v1/admin/workers/"))
+            && req.path.ends_with("/drain"));
     if req.method == "POST"
         && json_route
         && !req.headers.get("content-type").is_some_and(|value| {

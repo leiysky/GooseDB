@@ -28,6 +28,7 @@ import {
 import type {
   CatalogView,
   NotebookMetaDto,
+  ResultViewQuery,
   SandboxPosture,
   SourceVersionDriftDto,
 } from "../types";
@@ -134,11 +135,12 @@ function NotebookCellItem({
   onCancel: () => void;
   onMove: (delta: -1 | 1) => void;
   onDelete: () => void;
-  onExportCsv: (jobId: number) => void;
+  onExportCsv: (jobId: number, view?: ResultViewQuery | null) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const [editingMd, setEditingMd] = useState(!cell.sql.trim());
+  const [cellResultView, setCellResultView] = useState<ResultViewQuery | null>(null);
   const isSql = isSqlCell(cell);
 
   const cellCatalog = useMemo(
@@ -401,13 +403,14 @@ function NotebookCellItem({
             }
             ranAtMs={state.ranAtMs}
             stale={analysis.stale}
+            onViewChange={setCellResultView}
             headerRight={
               <button
                 className="soft-btn soft-btn-outlined !h-6 !px-2 !text-[11px]"
-                onClick={() => onExportCsv(state.job!.job_id)}
+                onClick={() => onExportCsv(state.job!.job_id, cellResultView)}
               >
                 <Download size={11} />
-                Export CSV
+                {cellResultView ? "Export view CSV" : "Export CSV"}
               </button>
             }
             toast={(msg) => onToast(msg)}
@@ -490,7 +493,7 @@ export function NotebookCellsView({
   onAddCell: (kind?: NotebookCellKind) => void;
   onMoveCell: (cellId: string, delta: -1 | 1) => void;
   onDeleteCell: (cellId: string) => void;
-  onExportCsv: (jobId: number) => void;
+  onExportCsv: (jobId: number, view?: ResultViewQuery | null) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }) {
   const [libraryOpen, setLibraryOpen] = useState(false);

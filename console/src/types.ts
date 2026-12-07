@@ -396,10 +396,43 @@ export interface QueryRecord {
   error?: string | null;
 }
 
+export type ResultSortDirection = "asc" | "desc";
+
+export type ResultFilterOp =
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "contains"
+  | "is_null"
+  | "is_not_null";
+
+export interface ResultSortSpec {
+  column_index: number;
+  column?: string;
+  direction: ResultSortDirection;
+}
+
+export interface ResultFilterSpec {
+  column_index: number;
+  column?: string;
+  op: ResultFilterOp;
+  value?: string;
+}
+
+export interface ResultViewQuery {
+  sort?: ResultSortSpec | null;
+  filters?: ResultFilterSpec[];
+}
+
 export interface ResultChunkResponse {
   chunk_index: number;
   chunk_count: number;
   row_count: number;
+  total_rows?: number;
+  source_total_rows?: number;
   rows: unknown[][];
 }
 

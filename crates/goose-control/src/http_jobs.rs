@@ -22,6 +22,9 @@ use super::HttpOut;
 use super::ParsedHttpRequest;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
+use crate::jobs::format::JsonWindow;
+use crate::jobs::view::ColumnStatsRequest;
+use crate::jobs::view::ResultQueryRequest;
 use crate::jobs::PageError;
 use crate::ControlError;
 use crate::ControlPlane;
@@ -78,6 +81,8 @@ struct Window {
     rows: usize,
     index: usize,
     count: usize,
+    total_rows: Option<usize>,
+    source_total_rows: Option<usize>,
 }
 fn stream_results(
     data: crate::jobs::ResultData,
@@ -89,7 +94,13 @@ fn stream_results(
         writer,
         &data.schema,
         format,
-        Some((window.index, window.count, window.rows)),
+        Some(JsonWindow {
+            index: window.index,
+            count: window.count,
+            rows: window.rows,
+            total_rows: window.total_rows,
+            source_total_rows: window.source_total_rows,
+        }),
     )?;
     data.visit(window.offset, window.rows, |batch| encoder.push(&batch))?;
     encoder.finish()
@@ -194,6 +205,8 @@ async fn results(
         rows: limit.min(record.total_rows - offset),
         index: offset / crate::jobs::CHUNK_ROWS,
         count,
+        total_rows: None,
+        source_total_rows: None,
     };
     let manager = control.jobs.clone();
     let source = match crate::spawn_blocking(move || manager.data(&record)).await {
@@ -376,10 +389,76 @@ pub(super) async fn route(
                 }
             }
             ("GET", Some("results")) => results(req, control, j).await,
+            ("POST", Some("results")) => query_results(req, control, j).await,
             ("GET", Some("column-stats")) => column_stats(control, j).await,
+            ("POST", Some("column-stats")) => query_column_stats(req, control, j).await,
             _ => error(404, "Unknown job route"),
         }
     }
+}
+
+async fn query_results(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    record: JobRecord,
+) -> HttpOut {
+    if record.result_uri.as_deref() == Some("stream://pending") {
+        return error(409, "Results are available after the job succeeds");
+    }
+    if record.result_uri.as_deref() == Some("stream://consumed") {
+        return error(410, "Result stream already consumed");
+    }
+    if record.state != JobState::Succeeded {
+        return error(409, "Results are available after the job succeeds");
+    }
+    let Some(format) = Format::negotiate(req.headers.get("accept")) else {
+        return error(406, "Unsupported result format");
+    };
+    let query: ResultQueryRequest = if req.body.is_empty() {
+        ResultQueryRequest::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(q) => q,
+            Err(e) => return error(400, format!("Invalid result query request: {e}")),
+        }
+    };
+    let source_total_rows = record.total_rows;
+    let manager = control.jobs.clone();
+    let filters = query.filters;
+    let sort = query.sort;
+    let (source, filtered_total) =
+        match crate::spawn_blocking(move || manager.query_view(&record, &filters, sort.as_ref()))
+            .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return HttpOut::error(&e),
+            Err(e) => return error(500, format!("Result query task failed: {e}")),
+        };
+    let count = filtered_total.div_ceil(crate::jobs::CHUNK_ROWS);
+    let offset = query.offset.unwrap_or(0).min(filtered_total);
+    let limit = query
+        .limit
+        .unwrap_or(filtered_total)
+        .min(filtered_total.saturating_sub(offset));
+    let window = Window {
+        offset,
+        rows: limit,
+        index: offset / crate::jobs::CHUNK_ROWS,
+        count,
+        total_rows: Some(filtered_total),
+        source_total_rows: Some(source_total_rows),
+    };
+    let (send, recv) = asyncband::mpsc::bounded(2);
+    crate::spawn_blocking(move || {
+        if let Err(e) = stream_results(source, format, window, ChunkWriter(send.clone())) {
+            let _ = tokio::runtime::Handle::current()
+                .block_on(send.send(Err(std::io::Error::other(e))));
+        }
+    });
+    let mut response = HttpOut::empty(200);
+    response.content_type = format.media().into();
+    response.stream = Some(recv);
+    response.with_header("Vary", "Accept")
 }
 
 async fn column_stats(control: &ControlPlane, record: JobRecord) -> HttpOut {
@@ -394,6 +473,34 @@ async fn column_stats(control: &ControlPlane, record: JobRecord) -> HttpOut {
         Ok(Ok(stats)) => HttpOut::json(200, &stats),
         Ok(Err(crate::jobs::PageError::Expired)) => error(410, "Result expired"),
         Ok(Err(crate::jobs::PageError::Io(e))) => error(500, e),
+        Err(e) => error(500, format!("Column stats task failed: {e}")),
+    }
+}
+
+async fn query_column_stats(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    record: JobRecord,
+) -> HttpOut {
+    if record.result_uri.as_deref() == Some("stream://consumed") {
+        return error(410, "Result stream already consumed");
+    }
+    if record.state != JobState::Succeeded {
+        return error(409, "Column stats are available after the job succeeds");
+    }
+    let body: ColumnStatsRequest = if req.body.is_empty() {
+        ColumnStatsRequest::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(e) => return error(400, format!("Invalid column-stats request: {e}")),
+        }
+    };
+    let ctrl = control.clone();
+    let filters = body.filters;
+    match crate::spawn_blocking(move || ctrl.jobs.column_stats_filtered(&record, &filters)).await {
+        Ok(Ok(stats)) => HttpOut::json(200, &stats),
+        Ok(Err(e)) => HttpOut::error(&e),
         Err(e) => error(500, format!("Column stats task failed: {e}")),
     }
 }

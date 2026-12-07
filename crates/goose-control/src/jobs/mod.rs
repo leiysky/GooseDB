@@ -16,6 +16,7 @@ pub(crate) mod format;
 pub(crate) mod live;
 mod results;
 mod store;
+pub(crate) mod view;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -980,6 +981,34 @@ impl JobManager {
         r: &JobRecord,
     ) -> Result<results::JobColumnStats, results::PageError> {
         self.results.column_stats(r)
+    }
+
+    pub(crate) fn query_view(
+        &self,
+        r: &JobRecord,
+        filters: &[view::ResultFilterSpec],
+        sort: Option<&view::ResultSortSpec>,
+    ) -> exn::Result<(ResultData, usize), ControlError> {
+        self.results.query_view(
+            r,
+            filters,
+            sort,
+            self.options.max_input_rows,
+            self.options.max_input_bytes,
+        )
+    }
+
+    pub(crate) fn column_stats_filtered(
+        &self,
+        r: &JobRecord,
+        filters: &[view::ResultFilterSpec],
+    ) -> exn::Result<results::JobColumnStats, ControlError> {
+        self.results.column_stats_filtered(
+            r,
+            filters,
+            self.options.max_input_rows,
+            self.options.max_input_bytes,
+        )
     }
 
     fn bind_job_inputs(

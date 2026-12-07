@@ -136,6 +136,14 @@ fn ndjson_keys(schema: &goose_ir::Schema) -> Vec<String> {
     keys
 }
 
+pub(crate) struct JsonWindow {
+    pub(crate) index: usize,
+    pub(crate) count: usize,
+    pub(crate) rows: usize,
+    pub(crate) total_rows: Option<usize>,
+    pub(crate) source_total_rows: Option<usize>,
+}
+
 pub(crate) enum Encoder<W: Write> {
     Arrow(Box<goose_io::arrow_ipc::ArrowIpcStreamWriter<W>>),
     Text {
@@ -152,7 +160,7 @@ impl<W: Write> Encoder<W> {
         writer: W,
         schema: &goose_ir::Schema,
         format: Format,
-        window: Option<(usize, usize, usize)>,
+        window: Option<JsonWindow>,
     ) -> Result<Self, PageError> {
         if format == Format::Arrow {
             return Ok(Self::Arrow(Box::new(
@@ -161,13 +169,20 @@ impl<W: Write> Encoder<W> {
         }
         let mut out = std::io::BufWriter::with_capacity(32768, writer);
         let delimiter = if format == Format::Tsv { b'\t' } else { b',' };
-        if let Some((index, count, rows)) = window.filter(|_| format == Format::Json) {
+        if let Some(w) = window.filter(|_| format == Format::Json) {
             write!(
                 out,
-                "{{\"chunk_index\":{},\"chunk_count\":{},\"row_count\":{},\"rows\":[",
-                index, count, rows
+                "{{\"chunk_index\":{},\"chunk_count\":{},\"row_count\":{}",
+                w.index, w.count, w.rows
             )
             .map_err(io_error)?;
+            if let Some(total) = w.total_rows {
+                write!(out, ",\"total_rows\":{total}").map_err(io_error)?;
+            }
+            if let Some(source_total) = w.source_total_rows {
+                write!(out, ",\"source_total_rows\":{source_total}").map_err(io_error)?;
+            }
+            out.write_all(b",\"rows\":[").map_err(io_error)?;
         }
         if matches!(format, Format::Csv | Format::Tsv) {
             delimited(
