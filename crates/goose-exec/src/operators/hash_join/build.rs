@@ -933,7 +933,7 @@ impl HashJoinTable {
         let lookup = {
             let _phase = goose_ir::timeline::phase("construct lookup");
             Lookup::build_reserved(
-                build_keys.iter().map(|v| v.to_flat()).collect(),
+                build_keys.into_iter().map(|v| v.to_flat()).collect(),
                 n,
                 drivers,
                 max_direct_bytes,
@@ -969,6 +969,26 @@ impl HashJoinTable {
             metrics,
             _reservation: reservation,
         })
+    }
+
+    /// Releases raw build key buffers no longer referenced by probe for `probe_types`
+    /// (`Empty`, or `Direct`/`DomainU64`/`DomainU128` when probe types use the encoded
+    /// fast path) and shrinks the pool charge. Must only be called after runtime filters
+    /// for this join have been built.
+    pub(crate) fn release_redundant_keys(&mut self, probe_types: &[DataType]) {
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        if !index.release_redundant_keys(probe_types) {
+            return;
+        }
+        let next = self
+            .build_batch
+            .approx_memory_bytes()
+            .saturating_add(self.matched_build.len())
+            .saturating_add(index.approx_memory_bytes());
+        let cur = self._reservation.bytes();
+        self._reservation.shrink(cur.saturating_sub(next));
     }
 
     /// O(1) structural check returning `(original_right_key_col, key_data_type)` when this table
