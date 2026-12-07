@@ -1018,15 +1018,20 @@ mod tests {
 
     #[test]
     fn sixteen_thread_tight_limit_rollback_stress_preserves_budget_and_zeros_out() {
-        let limit = 256 * 1024;
+        // Keep the budget tight enough that even 2 concurrent threads contend,
+        // and periodically request an over-limit batch/resize so both rollback
+        // paths are deterministically exercised on low-core CI runners.
+        let limit = 128 * 1024;
         let pool = MemoryPool::new(limit);
-        let rejected = AtomicUsize::new(0);
+        let charge_rejected = AtomicUsize::new(0);
+        let resize_rejected = AtomicUsize::new(0);
         let barrier = std::sync::Barrier::new(16);
 
         std::thread::scope(|scope| {
             for tid in 0..16usize {
                 let pool = Arc::clone(&pool);
-                let rejected = &rejected;
+                let charge_rejected = &charge_rejected;
+                let resize_rejected = &resize_rejected;
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
@@ -1040,18 +1045,20 @@ mod tests {
                         let mut donor = MemoryReservation::new(Some(Arc::clone(&pool)), "donor");
                         let _ = donor.try_grow(4096);
                         let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "tight");
-                        match res.charge_batch(8192, slabs, Some(&mut donor)) {
+                        let charge_private = if iter % 23 == 0 { limit } else { 8192 };
+                        match res.charge_batch(charge_private, slabs, Some(&mut donor)) {
                             Ok(()) => {
                                 let mut replacement = SharedSlabs::default();
                                 let rid = 100 + ((tid + iter) % 16);
                                 replacement.insert((rid * 128, 32 * 1024), 32 * 1024);
-                                if res.resize_state(12 * 1024, replacement).is_err() {
-                                    rejected.fetch_add(1, Ordering::Relaxed);
+                                let resize_private = if iter % 19 == 0 { limit } else { 12 * 1024 };
+                                if res.resize_state(resize_private, replacement).is_err() {
+                                    resize_rejected.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Err(err) => {
                                 assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-                                rejected.fetch_add(1, Ordering::Relaxed);
+                                charge_rejected.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         drop(res);
@@ -1062,8 +1069,9 @@ mod tests {
         });
 
         assert!(
-            rejected.load(Ordering::Relaxed) > 0,
-            "tight-limit stress test must exercise rollback paths"
+            charge_rejected.load(Ordering::Relaxed) > 0
+                && resize_rejected.load(Ordering::Relaxed) > 0,
+            "tight-limit stress test must exercise both charge_batch and resize_state rollback paths"
         );
         assert!(pool.peak_bytes() <= limit);
         assert_eq!(pool.reserved_bytes(), 0);
