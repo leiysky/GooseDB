@@ -1,6 +1,6 @@
 # Coordinator service and CLI
 
-The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them on workers and stores their results. It lives in `goose-control` and is started with `goose serve`. A coordinator keeps jobs in memory and treats workers as interchangeable, so several coordinators can run side by side. How a job runs on workers is in [Distributed execution](distributed.md). User guides: [Coordinator and workers](../cluster/coordinator-and-workers.md), [Protocols and console](../cluster/protocols-and-console.md).
+The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them on workers and stores their results. It lives in `goose-control` and is started with `goose serve`. A coordinator keeps jobs in memory and treats workers as interchangeable, so several coordinators can run side by side. How a job runs on workers is in [Distributed execution](distributed.md). User guides: [Coordinator and workers](/guide/cluster/coordinator-and-workers), [Protocols and console](/reference/api/protocols-and-console).
 
 ## The `goose` CLI
 

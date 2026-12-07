@@ -1,0 +1,58 @@
+# Permanent 301 redirects from pre-IA documentation URLs to canonical 3-layer paths.
+# Supported by Cloudflare Pages / Workers Static Assets.
+
+# Guide
+/guide/overview                     /guide/                                    301
+/guide/overview.html                /guide/                                    301
+/guide/workspace-dsl                /reference/workspace-dsl                   301
+/guide/workspace-dsl.html           /reference/workspace-dsl                   301
+
+# SQL -> Reference / SQL
+/sql                                /reference/sql/data-types                  301
+/sql/                               /reference/sql/data-types                  301
+/sql/data-types                     /reference/sql/data-types                  301
+/sql/data-types.html                /reference/sql/data-types                  301
+/sql/type-system                    /reference/sql/type-rules                  301
+/sql/type-system.html               /reference/sql/type-rules                  301
+/sql/queries                        /reference/sql/queries                     301
+/sql/queries.html                   /reference/sql/queries                     301
+/sql/dml-and-ddl                    /reference/sql/dml-and-ddl                 301
+/sql/dml-and-ddl.html               /reference/sql/dml-and-ddl                 301
+
+# Storage -> Reference / Formats & Guide
+/storage                            /reference/formats/open-formats            301
+/storage/                           /reference/formats/open-formats            301
+/storage/goose-format               /reference/formats/goose-format            301
+/storage/goose-format.html          /reference/formats/goose-format            301
+/storage/open-formats               /reference/formats/open-formats            301
+/storage/open-formats.html          /reference/formats/open-formats            301
+/storage/caching-and-spill          /guide/caching-and-spill                   301
+/storage/caching-and-spill.html     /guide/caching-and-spill                   301
+
+# Cluster -> Guide / Cluster & Reference / API
+/cluster                            /guide/cluster/coordinator-and-workers     301
+/cluster/                           /guide/cluster/coordinator-and-workers     301
+/cluster/coordinator-and-workers    /guide/cluster/coordinator-and-workers     301
+/cluster/coordinator-and-workers.html /guide/cluster/coordinator-and-workers   301
+/cluster/protocols-and-console      /reference/api/protocols-and-console       301
+/cluster/protocols-and-console.html /reference/api/protocols-and-console       301
+/cluster/security-and-deployment    /guide/cluster/security-and-deployment     301
+/cluster/security-and-deployment.html /guide/cluster/security-and-deployment   301
+/cluster/operations-runbook         /guide/cluster/operations-runbook          301
+/cluster/operations-runbook.html    /guide/cluster/operations-runbook          301
+
+# Embed -> Guide / Embed
+/embed                              /guide/embed/python                        301
+/embed/                             /guide/embed/python                        301
+/embed/python                       /guide/embed/python                        301
+/embed/python.html                  /guide/embed/python                        301
+/embed/c-abi-and-rust               /guide/embed/c-abi-and-rust                301
+/embed/c-abi-and-rust.html          /guide/embed/c-abi-and-rust                301
+/embed/sdks                         /guide/embed/sdks                          301
+/embed/sdks.html                    /guide/embed/sdks                          301
+
+# Architecture
+/architecture/overview              /architecture/                             301
+/architecture/overview.html         /architecture/                             301
+/architecture/glossary              /reference/glossary                        301
+/architecture/glossary.html         /reference/glossary                        301

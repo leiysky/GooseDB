@@ -1,48 +1,63 @@
-# GooseDB 文档风格规范（v1）
+---
+title: Documentation Style Guide
+description: Writing conventions for GooseDB documentation, architecture pages, benchmarks, blog posts, and changelog entries.
+---
 
-适用于 README、ARCHITECTURE.md、docs/ 下所有页面和 CHANGELOG。目标读者是第一次接触 GooseDB、会写 Rust 和 SQL 的工程师。
+# GooseDB Documentation Style Guide (v1)
 
-## 1. 先结论，后细节
-- 每页、每节第一段回答「这是什么、为什么存在」，最多三句。实现细节放在后面或子页面。
-- 读者只读每节第一段，也应该能说出这个模块是干什么的。
+Applies to `README.md`, `ARCHITECTURE.md`, every page under `docs/`, and `CHANGELOG.md`. Target readers are engineers comfortable with Rust and SQL who are meeting GooseDB for the first time.
 
-## 2. 一段只讲一个概念
-- 一段话超过一个新概念，就拆开。
-- 一句话最多出现 **两个** 代码标识符（类型名、函数名、配置项）。超过就拆句，或改成列表。
-- 不写括号里套括号；括号里的内容如果重要，就单独成句。
+## 1. Conclusions First, Details Second
 
-## 3. 术语
-- 第一次出现的术语给一句话定义，用普通词解释，例如：「morsel：一次调度的工作单元，通常是一个行组的一部分。」
-- 术语表放在 docs/architecture/glossary.md，正文第一次出现时链接过去。
-- 同一个东西只用一个名字。代码里的类型名用反引号，正文里优先用普通名词（「内存池」，必要时附 `MemoryPool`）。
+- The opening paragraph of each page and section answers "what is this and why does it exist?" in at most three sentences. Put implementation details below or on child pages.
+- A reader who reads only the first paragraph of every section should be able to explain what the module does.
 
-## 4. 数字和常量
-- 写出数字时说明它的意义和出处，例如「每个分片最多 64 个桶（`SHUFFLE_BUCKETS`）」。
-- 会随调参变化的数字（阈值、上限）放子页面，主文档只说「有上限，见 …」。
+## 2. One Concept per Paragraph
 
-## 5. 不写的东西
-- 不写历史（「以前是…现在改成…」），历史在 CHANGELOG 和提交记录里。
-- 不写外部引擎名和对比（首页基准图、Benchmarks 与 Blog 页面例外，且必须附完整版本、方法与复现路径，并如实列出较慢查询）。
-- 不写营销式形容词（「极快」「强大」）；用可验证的事实代替。
+- If a paragraph introduces more than one new concept, split it.
+- Keep at most **two** code identifiers (type names, function names, configuration keys) per sentence. Split longer sentences or use a list.
+- Avoid nested parentheses. If a parenthetical remark matters, make it its own sentence.
 
-## 6. 结构
-- ARCHITECTURE.md 只放：一张数据流图、每个 crate 一段（它负责什么、为什么边界划在这里）、横切机制的索引。目标长度 200 行以内。
-- 细节放 `docs/architecture/<主题>.md`，每页一个主题，开头同样是「是什么、为什么」。
-- 每个子页面末尾列出「代码入口」：关键模块路径，方便跳转。
+## 3. Terminology & Product Naming
+
+- Use **GooseDB** for the product in prose and titles. Use `goose` only for the CLI binary and `pygoose` for the Python package.
+- Define each technical term in plain words on first use — for example, "morsel: one scheduled unit of work, usually a slice of rows from a row group."
+- Keep shared definitions in `docs/reference/glossary.md` ([Glossary](/reference/glossary)) and link there on first use.
+- Use one name per concept. Put code identifiers in backticks and prefer plain nouns in prose ("memory pool", with `MemoryPool` when needed).
+
+## 4. Numbers and Constants
+
+- Explain the meaning and source of every constant — for example, "up to 64 buckets per partition (`SHUFFLE_BUCKETS`)."
+- Put tunable thresholds and caps on dedicated subpages; main overview pages only state that a bound exists and link to the reference page.
+
+## 5. What Not to Write
+
+- Do not write project history ("used to be X, now changed to Y"); history belongs in `CHANGELOG.md` and commit messages.
+- Do not name or compare against external engines in Guide, Reference, or Architecture docs. **Exemption**: the homepage benchmark chart, **Benchmarks** (`/benchmarks/`), and **Blog** (`/blog/`) pages may compare against external engines, provided they include exact versions, methodology, reproducible commands, and honestly list slower queries.
+- Do not use marketing adjectives ("blazing fast", "powerful"); replace them with verifiable facts.
+
+## 6. Structure
+
+- `ARCHITECTURE.md` holds only: one data-flow diagram, one paragraph per crate (what it owns and why the boundary is there), and an index of cross-cutting mechanisms. Target length: under 200 lines.
+- Put detailed topics under `docs/architecture/<topic>.md`, one topic per page, starting with "what and why".
+- End each architecture subpage with a "Code entry points" section listing key module paths.
 
 ## 7. CHANGELOG
-- 每条从用户能感知的变化写起：「`goose sql` 现在会把耗时单独输出到标准错误。」而不是「重构 output.rs 的计时路径」。
-- 一条一个变化；内部重构不进 CHANGELOG，除非影响性能或行为，此时写影响（「SF10 Q09 快约 15%」）。
-- 不回改历史条目。
 
-### 以后写新条目：写「用户注意到什么」
-- 第一句回答：用户升级后会看到、用到或必须改什么。主语是用户能接触的东西：命令、SQL、配置项、API、输出、错误信息。
-- 写法模板：「`<用户能接触的东西>` 现在 `<新行为>`。」需要时补一句「之前会 `<旧行为>`」，只用于说明修了什么，不写实现过程。
-- 性能条目写清工作负载、数据规模和变化量（与 CONTRIBUTING.md「Documentation and release notes」一致）：「SF10 Iceberg Q18 冷查询快约 15%。」
-- 不兼容变更单独标出，并写清调用方要改什么：「`--scratch` 改名为 `--scratch-dir`，旧名不再接受。」
-- 开发过程中的修补并入该功能的最终描述；纯内部重构、工具链变更写在 PR 描述里，不进 CHANGELOG。
-- 自查：不看代码的用户读这一条，能否知道自己是否受影响？不能就重写。
+- Start every entry with the user-observable change: "`goose sql` now writes query timing to stderr." rather than "Refactor timing path in output.rs."
+- One change per entry. Pure internal refactors stay out of `CHANGELOG.md` unless they change performance or behavior, in which case report the observable impact ("SF10 Q09 is ~15% faster").
+- Do not rewrite historical entries.
 
-## 8. 重写时不丢信息
-- 每次重写附一份对照清单：原文每条事实 → 新位置（页面和小节），或标明「删除：理由」。
-- 删除只允许三种理由：与代码不符（附代码位置）、重复、属于历史。
+### Writing New Entries: Focus on What Users Notice
+
+- First sentence answers: what will a user see, use, or need to change after upgrading? The subject is a user-facing surface: command, SQL, setting, API, output, or error message.
+- Template: "`<user-facing surface>` now `<new behavior>`." Add "Previously `<old behavior>`." when clarifying a fix, without narrating implementation internals.
+- Performance entries state workload, data scale, and delta (matching `CONTRIBUTING.md`): "SF10 Iceberg Q18 cold query is ~15% faster."
+- Flag breaking changes explicitly and state what callers must update: "`--scratch` was renamed to `--scratch-dir`; the old flag is no longer accepted."
+- Fold follow-up fixes made during development into the final feature description; internal refactors and tooling updates belong in the PR description.
+- Self-check: can a user who never reads the source code tell whether this entry affects them? If not, rewrite it.
+
+## 8. Lossless Rewrites
+
+- When reorganizing or rewriting documentation, keep a mapping from every original fact to its new home (page and section), or record an explicit deletion reason.
+- Only three deletion reasons are allowed: contradicts the code (cite the file), duplicate, or historical narration.

@@ -73,7 +73,7 @@ with pygoose.connect("app.goose") as db:
     db.sql("SELECT COUNT(*) AS n FROM daily_events").show()
 ```
 
-Pass `workspace="config/Goosefile"` to share project mounts, or stream results zero-copy into `pyarrow.RecordBatchReader.from_stream(result)` and `polars.from_arrow(result)`. See [Python](/embed/python).
+Pass `workspace="config/Goosefile"` to share project mounts, or stream results zero-copy into `pyarrow.RecordBatchReader.from_stream(result)` and `polars.from_arrow(result)`. See [Python](/guide/embed/python).
 
 ## 6. Coordinator & Web Console
 
@@ -84,4 +84,4 @@ goose serve --http 0.0.0.0:8080 --dev-token   # non-loopback requires auth or --
 
 Open `http://127.0.0.1:8080/` for the Web Console, or connect via `goose --endpoint http://127.0.0.1:8080 "CALL tpch(6)"`, `pygoose.connect("http://127.0.0.1:8080")`, or the TypeScript and Go SDKs.
 
-[Workspace DSL (`Goosefile`)](/guide/workspace-dsl) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Python](/embed/python) · [C ABI & Rust](/embed/c-abi-and-rust) · [HTTP SDKs (TS & Go)](/embed/sdks)
+[Workspace DSL (`Goosefile`)](/reference/workspace-dsl) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Python](/guide/embed/python) · [C ABI & Rust](/guide/embed/c-abi-and-rust) · [TypeScript & Go Clients](/guide/embed/sdks)

@@ -1,6 +1,6 @@
 # Embedding API
 
-`goose-dataframe` is the API for running GooseDB inside another program. The Rust API, the C library, the Python package and the `goose` CLI are all built on it. It connects the engine core to `goose-io`, which is why it is the one crate that depends on both. User guides: [C ABI and Rust](../embed/c-abi-and-rust.md), [Python](../embed/python.md), [SDKs](../embed/sdks.md).
+`goose-dataframe` is the API for running GooseDB inside another program. The Rust API, the C library, the Python package and the `goose` CLI are all built on it. It connects the engine core to `goose-io`, which is why it is the one crate that depends on both. User guides: [C ABI and Rust](/guide/embed/c-abi-and-rust), [Python](/guide/embed/python), [SDKs](/guide/embed/sdks).
 
 ## Database and Session
 
@@ -30,7 +30,7 @@ Memory rules for Arrow buffers handed across the boundary are in [Memory and spi
 
 The Python package has no dependencies (`dependencies = []`). It calls the C library through `ctypes`. Arrow results are passed as `PyCapsule`s named `"arrow_array_stream"`.
 
-Wheels are built for `manylinux_2_39_*` and `macosx_14_0_arm64`, plus a clean source distribution.
+Wheels are built for `manylinux_2_28_*` and `macosx_14_0_arm64`, plus a clean source distribution.
 
 On a remote connection, a query can use the `stream_arrow` result mode, which returns a live streaming cursor; see [Coordinator service](coordinator.md#results).
 

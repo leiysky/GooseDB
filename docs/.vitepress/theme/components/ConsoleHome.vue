@@ -75,21 +75,21 @@ const philosophies = computed(() =>
           index: '01',
           title: '有预算，才可预期',
           body: '稳定性首先是一种架构约束：每条查询都可以设定内存上限、扫描字节预算和截止时间。连接、排序和聚合超出内存上限时优先落盘继续执行，或返回明确的结构化错误，而不是把宿主机拖垮或挤占相邻租户。',
-          link: '/storage/caching-and-spill',
+          link: '/guide/caching-and-spill',
           linkText: '缓存、落盘与查询限额 →',
         },
         {
           index: '02',
           title: '从笔记本到集群，是同一个引擎',
           body: '命令行 `goose`、Python `pygoose`，以及 `goose serve` 加无状态 `goose worker` 共用同一套算子与 SQL 语义；测试集同时覆盖进程内执行和跨 TCP 分布式执行。Worker 在查询之间不保留状态，集群可按负载扩容或缩到零。',
-          link: '/cluster/coordinator-and-workers',
+          link: '/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator 与无状态 Worker →',
         },
         {
           index: '03',
           title: '数据在哪，就在哪算',
           body: '直接读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 `.goose` 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
-          link: '/storage/open-formats',
+          link: '/reference/formats/open-formats',
           linkText: '开放格式与表函数 →',
         },
       ]
@@ -98,21 +98,21 @@ const philosophies = computed(() =>
           index: '01',
           title: 'Predictable under budgets',
           body: 'Stability is an execution contract: every query can carry an explicit memory cap, scan-byte budget, and deadline. When a join, sort, or aggregation outgrows memory, it spills to disk or fails with a typed error instead of crashing the host or starving neighbors.',
-          link: '/storage/caching-and-spill',
+          link: '/guide/caching-and-spill',
           linkText: 'Memory budgets & external spill →',
         },
         {
           index: '02',
           title: 'One engine from laptop to cluster',
           body: 'The CLI, pygoose, and goose serve + stateless goose worker share the same operators, optimizer, and SQL rules — verified in-process and over TCP by the same SQL suite. Workers hold no state between queries and scale to zero when idle.',
-          link: '/cluster/coordinator-and-workers',
+          link: '/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator & stateless workers →',
         },
         {
           index: '03',
           title: 'Direct on open formats',
           body: 'Read and write Parquet, Iceberg, CSV/TSV, JSON Lines, and .goose working sets in place without a mandatory ingest pipeline or catalog daemon. Results stream out as Apache Arrow for pyarrow, Polars, and pandas.',
-          link: '/storage/open-formats',
+          link: '/reference/formats/open-formats',
           linkText: 'Open formats & storage →',
         },
       ],
@@ -238,10 +238,10 @@ async function copyRepro() {
           }}
         </p>
         <div class="home-actions">
-          <a :href="withBase('/guide/quickstart')" class="btn btn-run">
+          <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
             {{ isZh ? '快速上手' : 'Quickstart' }} <span aria-hidden="true">→</span>
           </a>
-          <a :href="withBase('/benchmarks/reproduce')" class="btn btn-primary">
+          <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="btn btn-primary">
             {{ isZh ? '复现跑分' : 'Reproduce benchmark' }}
           </a>
           <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">
@@ -311,7 +311,7 @@ async function copyRepro() {
             }}
           </p>
         </div>
-        <a :href="withBase('/benchmarks/reproduce')" class="inline-link">
+        <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="inline-link">
           {{ isZh ? '完整复现指南与环境说明 →' : 'Full reproduce guide & protocol →' }}
         </a>
       </div>
@@ -360,7 +360,7 @@ async function copyRepro() {
             }}
           </p>
         </div>
-        <a :href="withBase('/architecture/overview')" class="inline-link">
+        <a :href="withBase('/architecture/')" class="inline-link">
           {{ isZh ? '阅读架构文档 →' : 'Read architecture →' }}
         </a>
       </div>
@@ -394,11 +394,13 @@ async function copyRepro() {
 
     <!-- 5. Compact documentation jump strip -->
     <nav class="home-footer-nav" :aria-label="isZh ? '文档入口' : 'Documentation links'">
-      <a :href="withBase('/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
-      <a :href="withBase('/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
-      <a :href="withBase('/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
-      <a :href="withBase('/guide/overview')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
-      <a :href="withBase('/architecture/overview')">{{ isZh ? '架构' : 'Architecture' }}</a>
+      <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
+      <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
+      <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
+      <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
+      <a :href="withBase('/reference/')">{{ isZh ? '参考手册' : 'Reference' }}</a>
+      <a :href="withBase('/architecture/')">{{ isZh ? '架构' : 'Architecture' }}</a>
+      <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
       <a href="https://github.com/leiysky/GooseDB" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
   </div>

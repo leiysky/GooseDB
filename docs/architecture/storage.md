@@ -4,7 +4,7 @@ All file, object-store and catalog access goes through `goose-io`. It implements
 
 ## Workspace
 
-A workspace describes where data lives and how to reach it: mounts, secrets and settings. It is written in a small language, in a `Goosefile` or typed in the REPL. `goose_io::workspace` compiles it into a `WorkspaceSpec`. The language is described in the [workspace DSL guide](../guide/workspace-dsl.md).
+A workspace describes where data lives and how to reach it: mounts, secrets and settings. It is written in a small language, in a `Goosefile` or typed in the REPL. `goose_io::workspace` compiles it into a `WorkspaceSpec`. The language is described in the [Workspace DSL reference](/reference/workspace-dsl).
 
 A compiled workspace has a fingerprint, a `blake3` hash from `fingerprint()`, so two equal workspaces can be recognized.
 
@@ -48,7 +48,7 @@ On a local disk the writer locks the catalog file, checks its previous contents 
 
 ## The native `.goose` format
 
-`.goose` is GooseDB's own table format; its files start with the magic `GOOSEDB1`. The user guide is [goose-format](../storage/goose-format.md).
+`.goose` is GooseDB's own table format; its files start with the magic `GOOSEDB1`. The user guide is [Native `.goose` Format](/reference/formats/goose-format).
 
 - The file has two 64-byte root slots, A and B, written alternately, so a crash during a write leaves the other one valid. A footer follows the data.
 - On object storage, the table catalog sits at the end of the file and is read with one 64 KiB range request from the tail, when it fits.
@@ -123,7 +123,7 @@ Cache behavior that protects warm data:
 - After the cache is reopened, stored object suffixes are revalidated.
 - Parquet prefetch is armed (`arm_morsels`) only after scan ranges are assigned to workers.
 
-The [caching and spill guide](../storage/caching-and-spill.md) covers configuration.
+The [caching and spill guide](/guide/caching-and-spill) covers configuration.
 
 <a id="io-scheduling"></a>
 

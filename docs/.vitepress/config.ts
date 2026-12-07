@@ -13,15 +13,20 @@
 // limitations under the License.
 
 import { defineConfig } from 'vitepress'
+import { writeRssFeed } from './rss'
+import { navEn, sidebarEn } from './sidebar/en'
+import { navZh, sidebarZh } from './sidebar/zh'
 import { paletteInitScript } from './theme/palette'
 
 const SITE = 'https://goosedb.org'
-const DESCRIPTION =
+const DESCRIPTION_EN =
   'Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
+const DESCRIPTION_ZH =
+  '开源分析型 SQL 引擎（Rust）——原地查询 Parquet、Iceberg、CSV 与 JSON，支持进程内嵌入、命令行与无状态集群'
 
 export default defineConfig({
   title: 'GooseDB',
-  description: DESCRIPTION,
+  description: DESCRIPTION_EN,
   cleanUrls: true,
   lastUpdated: false,
   appearance: true,
@@ -32,114 +37,112 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/favicon-16.png' }],
     ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon-180.png' }],
+    ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB Blog', href: '/feed.xml' }],
+    ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#0B6E69' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#0F1215' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'GooseDB' }],
     ['meta', { property: 'og:title', content: 'GooseDB' }],
-    ['meta', { property: 'og:description', content: DESCRIPTION }],
+    ['meta', { property: 'og:description', content: DESCRIPTION_EN }],
     ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
     ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: 'GooseDB — The fast analytical SQL engine' }],
+    ['meta', { property: 'og:image:alt', content: 'GooseDB — Analytical SQL engine for open data' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: `${SITE}/og-image-1200x630.png` }],
   ],
   markdown: {
     theme: { light: 'github-light', dark: 'github-dark' },
   },
+  locales: {
+    root: {
+      label: 'English',
+      lang: 'en-US',
+      title: 'GooseDB',
+      description: DESCRIPTION_EN,
+      themeConfig: {
+        nav: navEn,
+        sidebar: sidebarEn,
+        notFound: {
+          code: '404',
+          title: 'Page not found',
+          quote: 'This page does not exist on goosedb.org. Use search or return to the GooseDB docs home.',
+          linkLabel: 'Go to GooseDB home',
+          linkText: 'Back to docs',
+        },
+      },
+    },
+    zh: {
+      label: '简体中文',
+      lang: 'zh-CN',
+      link: '/zh/',
+      title: 'GooseDB',
+      description: DESCRIPTION_ZH,
+      themeConfig: {
+        nav: navZh,
+        sidebar: sidebarZh,
+        outline: { label: '本页目录' },
+        docFooter: { prev: '上一页', next: '下一页' },
+        returnToTopLabel: '回到顶部',
+        sidebarMenuLabel: '目录',
+        darkModeSwitchLabel: '外观',
+        langMenuLabel: '切换语言',
+        notFound: {
+          code: '404',
+          title: '页面不存在',
+          quote: '该页面在 goosedb.org 上不存在。请使用搜索或返回 GooseDB 文档首页。',
+          linkLabel: '返回 GooseDB 首页',
+          linkText: '返回文档首页',
+        },
+      },
+    },
+  },
   themeConfig: {
     siteTitle: false,
-    notFound: {
-      code: '404',
-      title: 'Page not found',
-      quote: 'This page does not exist on goosedb.org. Use search or return to the GooseDB docs home.',
-      linkLabel: 'Go to GooseDB home',
-      linkText: 'Back to docs',
+    search: {
+      provider: 'local',
+      options: {
+        locales: {
+          zh: {
+            translations: {
+              button: { buttonText: '搜索文档', buttonAriaLabel: '搜索文档' },
+              modal: {
+                displayDetails: '显示详细列表',
+                resetButtonTitle: '清除查询条件',
+                backButtonTitle: '关闭搜索',
+                noResultsText: '无法找到相关结果',
+                footer: {
+                  selectText: '选择',
+                  selectKeyAriaLabel: '输入',
+                  navigateText: '切换',
+                  navigateUpKeyAriaLabel: '上箭头',
+                  navigateDownKeyAriaLabel: '下箭头',
+                  closeText: '关闭',
+                  closeKeyAriaLabel: 'ESC',
+                },
+              },
+            },
+          },
+        },
+      },
     },
-    search: { provider: 'local' },
     socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
-    nav: [
-      { text: 'Guide', link: '/guide/overview', activeMatch: '^/guide/' },
-      { text: 'Benchmarks', link: '/benchmarks/', activeMatch: '^/benchmarks/' },
-      { text: 'SQL', link: '/sql/data-types', activeMatch: '^/sql/' },
-      { text: 'Storage', link: '/storage/goose-format', activeMatch: '^/storage/' },
-      { text: 'Cluster', link: '/cluster/coordinator-and-workers', activeMatch: '^/cluster/' },
-      { text: 'Embed', link: '/embed/python', activeMatch: '^/embed/' },
-      { text: 'Architecture', link: '/architecture/overview', activeMatch: '^/architecture/' },
-    ],
-    sidebar: [
-      {
-        text: 'Guide',
-        items: [
-          { text: 'Overview', link: '/guide/overview' },
-          { text: 'Quickstart', link: '/guide/quickstart' },
-          { text: 'Workspace DSL', link: '/guide/workspace-dsl' },
-          { text: 'CLI and REPL', link: '/guide/cli-and-repl' },
-          { text: 'Sample datasets', link: '/guide/sample-datasets' },
-        ],
-      },
-      {
-        text: 'Benchmarks',
-        items: [
-          { text: 'SF100 results (121 queries)', link: '/benchmarks/' },
-          { text: 'Reproduce', link: '/benchmarks/reproduce' },
-        ],
-      },
-      {
-        text: 'SQL',
-        items: [
-          { text: 'Data types', link: '/sql/data-types' },
-          { text: 'Queries', link: '/sql/queries' },
-          { text: 'DML and DDL', link: '/sql/dml-and-ddl' },
-        ],
-      },
-      {
-        text: 'Storage',
-        items: [
-          { text: '.goose format', link: '/storage/goose-format' },
-          { text: 'Open formats', link: '/storage/open-formats' },
-          { text: 'Caching and spill', link: '/storage/caching-and-spill' },
-        ],
-      },
-      {
-        text: 'Cluster',
-        items: [
-          { text: 'Coordinator and workers', link: '/cluster/coordinator-and-workers' },
-          { text: 'Protocols and Console', link: '/cluster/protocols-and-console' },
-          { text: 'Security and deployment', link: '/cluster/security-and-deployment' },
-          { text: 'Operations runbook', link: '/cluster/operations-runbook' },
-        ],
-      },
-      {
-        text: 'Embed',
-        items: [
-          { text: 'Python', link: '/embed/python' },
-          { text: 'C ABI and Rust', link: '/embed/c-abi-and-rust' },
-          { text: 'HTTP SDKs (TS & Go)', link: '/embed/sdks' },
-        ],
-      },
-      {
-        text: 'Architecture',
-        items: [
-          { text: 'Overview', link: '/architecture/overview' },
-          { text: 'Crate boundaries', link: '/architecture/crates' },
-          { text: 'SQL front end', link: '/architecture/sql' },
-          { text: 'Types, vectors and functions', link: '/architecture/types' },
-          { text: 'Optimizer', link: '/architecture/optimizer' },
-          { text: 'Physical planning', link: '/architecture/physical-plan' },
-          { text: 'Execution engine', link: '/architecture/execution' },
-          { text: 'Memory and spilling', link: '/architecture/memory' },
-          { text: 'Distributed execution', link: '/architecture/distributed' },
-          { text: 'Storage and formats', link: '/architecture/storage' },
-          { text: 'Embedding API', link: '/architecture/embedding' },
-          { text: 'Coordinator service and CLI', link: '/architecture/coordinator' },
-          { text: 'Security', link: '/architecture/security' },
-          { text: 'Observability', link: '/architecture/observability' },
-          { text: 'Testing', link: '/architecture/testing' },
-          { text: 'Glossary', link: '/architecture/glossary' },
-        ],
-      },
-    ],
+  },
+  transformPageData(pageData) {
+    if (/^(zh\/)?blog\//.test(pageData.relativePath)) {
+      pageData.frontmatter.sidebar ??= false
+      if (/^(zh\/)?blog\/2/.test(pageData.relativePath)) {
+        pageData.frontmatter.head ??= []
+        pageData.frontmatter.head.push(
+          ['meta', { property: 'og:type', content: 'article' }],
+          ['meta', { property: 'og:description', content: String(pageData.frontmatter.summary ?? '') }],
+        )
+      }
+    }
+  },
+  async buildEnd(config) {
+    await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
+    await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')
   },
 })

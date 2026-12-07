@@ -1,6 +1,6 @@
 # Security
 
-A coordinator accepts SQL and workspaces from clients it does not fully trust. Security has three parts: knowing who the caller is (authentication), limiting what they can do and use (scopes, tenants, quotas), and stopping a submitted workspace from reaching the host or the internal network. Authentication code lives in `goose_io::auth`; HTTP guards live in `goose-control`. Deployment advice is in [Security and deployment](../cluster/security-and-deployment.md).
+A coordinator accepts SQL and workspaces from clients it does not fully trust. Security has three parts: knowing who the caller is (authentication), limiting what they can do and use (scopes, tenants, quotas), and stopping a submitted workspace from reaching the host or the internal network. Authentication code lives in `goose_io::auth`; HTTP guards live in `goose-control`. Deployment advice is in [Security and deployment](/guide/cluster/security-and-deployment).
 
 ## Authentication
 
