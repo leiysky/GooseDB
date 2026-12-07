@@ -79,29 +79,25 @@ trait MatchRows {
 
 /// Engage 2-stage software prefetching once the hash directory exceeds L2 cache
 /// (131,072 u32 buckets = 512 KiB; combined with build keys + links >= 1.5 MiB).
+#[cfg(target_arch = "x86_64")]
 const PACKED_PREFETCH_MIN_BUCKETS: usize = 131_072;
 
 /// Number of probe rows overlapped per prefetch block. 64 slots hide full DRAM
 /// latency across bucket and build-key/link loads while keeping stack buffers in L1 (~1.75 KiB).
+#[cfg(target_arch = "x86_64")]
 const PACKED_PREFETCH_BLOCK: usize = 64;
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn prefetch_ref<T>(elem: &T) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: `elem` is a valid shared reference to an in-bounds slice element.
-        // `_mm_prefetch` is an architectural cache-line hint with no memory side effects
-        // and cannot fault or alias mutably.
-        unsafe {
-            std::arch::x86_64::_mm_prefetch(
-                std::ptr::from_ref(elem).cast::<i8>(),
-                std::arch::x86_64::_MM_HINT_T0,
-            );
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = elem;
+    // SAFETY: `elem` is a valid shared reference to an in-bounds slice element.
+    // `_mm_prefetch` is an architectural cache-line hint with no memory side effects
+    // and cannot fault or alias mutably.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            std::ptr::from_ref(elem).cast::<i8>(),
+            std::arch::x86_64::_MM_HINT_T0,
+        );
     }
 }
 
@@ -309,12 +305,14 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn probe_packed_u64(
         &mut self,
         packed: &PackedRows<'_>,
         probe: &mut Vec<u32>,
         build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
+        let _phase = goose_ir::timeline::phase("packed u64 prefetch");
         macro_rules! emit_as {
             ($kind:ident) => {
                 self.emit_packed_u64::<
@@ -337,6 +335,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn emit_packed_u64<
         const MARK: bool,
         const UNMATCHED: bool,
@@ -397,6 +396,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn process_packed_block<
         const MARK: bool,
@@ -806,11 +806,15 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                if buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS {
+                #[cfg(target_arch = "x86_64")]
+                let res = if buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS {
                     emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
                 } else {
                     emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
-                }
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let res = emitter.probe_matches(&packed, out_probe_indices, out_build_indices);
+                res
             }
             _ => emitter.probe_matches(
                 &LookupRows {
@@ -1146,6 +1150,7 @@ mod tests {
     use super::*;
     use crate::OperatorMetrics;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection() {
         let build_rows = 100_000usize;
@@ -1366,6 +1371,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "release-mode DS78/DS97 PackedRows software prefetch microbenchmark"]
     fn packed_rows_prefetch_bench() {
@@ -1402,6 +1408,10 @@ mod tests {
                     (i + 2_000_000_000).wrapping_mul(0x94D0_49BB_1331_11EB)
                 }
             })
+            .collect();
+        // 0% miss / 100% hit keys (every probe walks bucket -> build -> links)
+        let probe_all_hit: Vec<u64> = (0..PROBE_N)
+            .map(|i| build[(i.wrapping_mul(2_654_435_761)) % BUILD_N])
             .collect();
 
         let bench_scalar = |keys: &[u64]| -> (f64, u64) {
@@ -1467,7 +1477,11 @@ mod tests {
             (t0.elapsed().as_secs_f64() * 1e3, hits_cnt)
         }
 
-        for (name, keys) in [("99.98%_miss", &probe_miss), ("90%_miss_anti", &probe_anti)] {
+        for (name, keys) in [
+            ("99.98%_miss", &probe_miss),
+            ("90%_miss_anti", &probe_anti),
+            ("0%_miss_allhit", &probe_all_hit),
+        ] {
             let (ms_s, h_s) = bench_scalar(keys);
             let (ms_32, h_32) = bench_pref::<32>(keys, &build, &buckets, &links);
             let (ms_64, h_64) = bench_pref::<64>(keys, &build, &buckets, &links);
