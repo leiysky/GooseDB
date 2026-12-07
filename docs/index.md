@@ -1,7 +1,7 @@
 ---
 layout: page
 sidebar: false
-title: GooseDB documentation
+title: GooseDB — Analytical SQL engine for open data
 ---
 
 <script setup>

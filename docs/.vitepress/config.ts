@@ -17,7 +17,7 @@ import { paletteInitScript } from './theme/palette'
 
 const SITE = 'https://goosedb.org'
 const DESCRIPTION =
-  'Lighter, faster, stronger open-data SQL engine — one zero-dependency Rust binary and Python package, scaling to stateless workers'
+  'Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
 
 export default defineConfig({
   title: 'GooseDB',
@@ -61,6 +61,7 @@ export default defineConfig({
     socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
     nav: [
       { text: 'Guide', link: '/guide/overview', activeMatch: '^/guide/' },
+      { text: 'Benchmarks', link: '/benchmarks/', activeMatch: '^/benchmarks/' },
       { text: 'SQL', link: '/sql/data-types', activeMatch: '^/sql/' },
       { text: 'Storage', link: '/storage/goose-format', activeMatch: '^/storage/' },
       { text: 'Cluster', link: '/cluster/coordinator-and-workers', activeMatch: '^/cluster/' },
@@ -76,6 +77,13 @@ export default defineConfig({
           { text: 'Workspace DSL', link: '/guide/workspace-dsl' },
           { text: 'CLI and REPL', link: '/guide/cli-and-repl' },
           { text: 'Sample datasets', link: '/guide/sample-datasets' },
+        ],
+      },
+      {
+        text: 'Benchmarks',
+        items: [
+          { text: 'SF100 results (121 queries)', link: '/benchmarks/' },
+          { text: 'Reproduce', link: '/benchmarks/reproduce' },
         ],
       },
       {
