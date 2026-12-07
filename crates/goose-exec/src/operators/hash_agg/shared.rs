@@ -452,6 +452,13 @@ pub(crate) struct DriverRadixStage {
 }
 
 impl DriverRadixStage {
+    #[cfg(test)]
+    pub(super) fn saved_local_table_count(&self) -> usize {
+        self.saved_local
+            .as_ref()
+            .map_or(0, |saved| on_saved!(saved, ts => ts.len()))
+    }
+
     pub(super) fn saved_integer_table(&mut self, hash: u64) -> Option<&mut I64AggTable> {
         match &mut self.saved_local {
             Some(SavedLocal::I64(tables))

@@ -122,10 +122,11 @@ pub(super) const DEFAULT_MIN_RADIX_DECISION_ROWS: usize = 16_384;
 pub(super) const DEFAULT_RADIX_MIN_UNIQUE_RATIO: f64 = 0.75;
 
 /// Minimum rows and uniqueness for immediate Radix fast-exit on near-unique streams
-/// (`rows_seen >= 4_096 && u >= 0.95`), avoiding unnecessary `Partitioned` / `SavedLocal`
-/// build-and-split work on high-cardinality inputs while keeping medium-NDV streams in the
-/// full observation window. Overridable via `GOOSE_HASH_AGG_RADIX_FAST_UNIQUE`.
-pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 4_096;
+/// (`rows_seen >= 1_024 && u >= 0.95`), avoiding unnecessary `Partitioned` / `SavedLocal`
+/// build-and-split work on wide-key high-cardinality inputs (which overflow `Local`'s L2
+/// budget in ~1K–4K rows) while keeping medium-NDV streams in the full observation window.
+/// Overridable via `GOOSE_HASH_AGG_RADIX_FAST_UNIQUE`.
+pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 1_024;
 pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;

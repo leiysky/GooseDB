@@ -2137,7 +2137,7 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
     assert_eq!(total_count, 24_576);
 
     // 2a) Near-unique high-cardinality stream (u = 1.0 >= 0.95): fast-exits straight into Radix
-    //     at >= 4,096 rows without building large Partitioned/SavedLocal tables.
+    //     once Local overflows with >= 1,024 rows, without building Partitioned/SavedLocal tables.
     let mut fast_states = Vec::new();
     for d in 0..2 {
         let mut st = agg.new_driver_state();
@@ -2223,6 +2223,67 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
     assert!(matches!(st, DriverAggState::Radix(_)));
     let out = tuned.finalize_parallel(vec![st], 8, 1024).unwrap();
     assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 6_000);
+}
+
+#[test]
+fn wide_key_near_unique_stream_fast_exits_directly_from_local_to_radix() {
+    let wide_schema = Arc::new(Schema::new(vec![
+        Field::new("s0", DataType::Utf8, false),
+        Field::new("s1", DataType::Utf8, false),
+        Field::new("s2", DataType::Utf8, false),
+        Field::new("s3", DataType::Utf8, false),
+    ]));
+    let wide_output = Arc::new(Schema::new(vec![
+        Field::new("s0", DataType::Utf8, false),
+        Field::new("s1", DataType::Utf8, false),
+        Field::new("s2", DataType::Utf8, false),
+        Field::new("s3", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let mut agg = HashAggExec::new(
+        vec![col("s0"), col("s1"), col("s2"), col("s3")],
+        &[count_star()],
+        &wide_schema,
+        HashAggMode::Single,
+        wide_output,
+        64,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg.enable_shared_partitions(&wide_schema, 8, None, false);
+
+    // Wide out-of-line UTF-8 keys overflow Local's 256 KiB L2 budget in a single 1,536-row batch
+    // (< 4,096 rows). With u = 1.0 >= 0.95 and rows >= 1,024, the driver must exit directly from
+    // Local -> Radix (1 saved table) instead of promoting to 64 Partitioned tables first.
+    let n = 1_536usize;
+    let make_col = |prefix: &str| -> Vec<ScalarValue> {
+        (0..n)
+            .map(|i| ScalarValue::Utf8(format!("{prefix}_{i:08}_payload_wide_key_value")))
+            .collect()
+    };
+    let c0 = make_col("cat");
+    let c1 = make_col("cls");
+    let c2 = make_col("brd");
+    let c3 = make_col("prd");
+    let batch = scalar_batch(wide_schema, &[&c0, &c1, &c2, &c3]);
+
+    let mut st = agg.new_driver_state();
+    agg.ingest_batch(&mut st, &batch).unwrap();
+    match &st {
+        DriverAggState::Radix(stage) => {
+            assert_eq!(
+                stage.saved_local_table_count(),
+                1,
+                "wide-key near-unique stream must fast-exit Local -> Radix directly (1 saved table)"
+            );
+        }
+        other => panic!(
+            "expected direct Local -> Radix fast-exit on 1,536-row wide-key batch, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    let out = agg.finalize_parallel(vec![st], 8, 1024).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), n);
 }
 
 #[test]
