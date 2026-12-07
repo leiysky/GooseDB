@@ -37,3 +37,5 @@ NDVs = "NDVs"
 [default.extend-words]
 # SQL logic test signature: two integer columns and one text column.
 IIT = "IIT"
+# Column-store database cited in blog prologue (C-Store / Tuple Mover).
+Vertica = "Vertica"
