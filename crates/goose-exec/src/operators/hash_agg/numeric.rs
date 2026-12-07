@@ -19,6 +19,7 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
+use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -40,8 +41,23 @@ pub(super) enum NumericAcc {
         counts: Vec<u64>,
         scale: i8,
     },
+    /// Exact integer AVG accumulator for Int8..Int64 and UInt8..UInt32.
+    /// Up to `u64::MAX` values sum in `i128` without overflow.
+    IntAvg {
+        sums: Vec<i128>,
+        counts: Vec<u64>,
+    },
     Stddev {
         counts: Vec<u64>,
+        means: Vec<f64>,
+        m2s: Vec<f64>,
+    },
+    /// Columnar centered online variance for integer `STDDEV_SAMP` (`Int8..Int64`,
+    /// `UInt8..UInt32`). Preserves exact per-group origin centering without per-group
+    /// `Box<ExtendedAgg>` heap allocations or 2D covariance work.
+    StddevCenteredInt {
+        counts: Vec<u64>,
+        origins: Vec<i64>,
         means: Vec<f64>,
         m2s: Vec<f64>,
     },
@@ -63,9 +79,28 @@ impl NumericAcc {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<WideDecimal>())
                 .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
+            Self::IntAvg { sums, counts } => sums
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i128>())
+                .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
             Self::Stddev { counts, means, m2s } => counts
                 .capacity()
                 .saturating_mul(std::mem::size_of::<u64>())
+                .saturating_add(means.capacity().saturating_mul(std::mem::size_of::<f64>()))
+                .saturating_add(m2s.capacity().saturating_mul(std::mem::size_of::<f64>())),
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } => counts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u64>())
+                .saturating_add(
+                    origins
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<i64>()),
+                )
                 .saturating_add(means.capacity().saturating_mul(std::mem::size_of::<f64>()))
                 .saturating_add(m2s.capacity().saturating_mul(std::mem::size_of::<f64>())),
             Self::DecimalExtremum { values, valid, .. } => values
@@ -236,9 +271,21 @@ fn add_extreme(dst: &mut i128, valid: &mut u8, min: bool, value: i128) {
 }
 
 pub(super) fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
-    *n += 1;
+    let next = *n + 1;
+    *n = next;
+    // Exact IEEE-754 identities: when n == 1 and value is finite, delta == value
+    // so mean becomes value + 0.0 and delta * (value - mean) == 0.0. Dividing by
+    // powers of two (2, 4) is bit-identical to multiplying by 0.5 / 0.25.
+    if next == 1 && value.is_finite() {
+        *mean = value + 0.0;
+        return;
+    }
     let delta = value - *mean;
-    *mean += delta / *n as f64;
+    *mean += match next {
+        2 => delta * 0.5,
+        4 => delta * 0.25,
+        _ => delta / next as f64,
+    };
     *m2 += delta * (value - *mean);
 }
 
@@ -274,6 +321,96 @@ pub(super) fn merge_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, b: u64, 
     }
 }
 
+#[inline(always)]
+fn add_centered_i64(n: &mut u64, origin: &mut i64, mean: &mut f64, m2: &mut f64, value: i64) {
+    let next = *n + 1;
+    *n = next;
+    if next == 1 {
+        *origin = value;
+        return;
+    }
+    let x = (i128::from(value) - i128::from(*origin)) as f64;
+    let delta = x - *mean;
+    *mean += match next {
+        2 => delta * 0.5,
+        4 => delta * 0.25,
+        _ => delta / next as f64,
+    };
+    *m2 += delta * (x - *mean);
+}
+
+#[inline(always)]
+fn add_centered_narrow(n: &mut u64, origin: &mut i64, mean: &mut f64, m2: &mut f64, value: i64) {
+    let next = *n + 1;
+    *n = next;
+    if next == 1 {
+        *origin = value;
+        return;
+    }
+    // Narrow integer inputs (Int8..Int32, UInt8..UInt32) never overflow i64 subtraction.
+    let x = (value - *origin) as f64;
+    let delta = x - *mean;
+    *mean += match next {
+        2 => delta * 0.5,
+        4 => delta * 0.25,
+        _ => delta / next as f64,
+    };
+    *m2 += delta * (x - *mean);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Columnar centered variance fields are passed by mutable slice element"
+)]
+fn merge_centered_i64(
+    n: &mut u64,
+    origin: &mut i64,
+    mean: &mut f64,
+    m2: &mut f64,
+    b_n: u64,
+    b_origin: i64,
+    b_mean: f64,
+    b_m2: f64,
+) {
+    if b_n == 0 {
+        return;
+    }
+    if *n == 0 {
+        *n = b_n;
+        *origin = b_origin;
+        *mean = b_mean;
+        *m2 = b_m2;
+        return;
+    }
+    let total = *n + b_n;
+    let right = b_n as f64 / total as f64;
+    let weight = *n as f64 * right;
+    let dx = (i128::from(b_origin) - i128::from(*origin)) as f64 + (b_mean - *mean);
+    *m2 += b_m2 + weighted_product(dx, dx, weight);
+    *mean += dx * right;
+    *n = total;
+}
+
+/// Encodes one centered integer `STDDEV_SAMP` state into `Moments` binary wire layout
+/// without heap allocation (`48` bytes when empty, `68` bytes with `origin_x`).
+fn encode_centered_i64_moments(count: u64, origin: i64, mean: f64, m2: f64) -> ([u8; 68], usize) {
+    let mut buf = [0u8; 68];
+    if count == 0 {
+        return (buf, 48);
+    }
+    buf[0..8].copy_from_slice(&count.to_le_bytes());
+    buf[8..16].copy_from_slice(&mean.to_le_bytes());
+    // y (16..24) = 0.0
+    buf[24..32].copy_from_slice(&m2.to_le_bytes());
+    // yy (32..40) = 0.0, xy (40..48) = 0.0
+    buf[48] = 1; // version
+    buf[49] = 1; // origin_x present
+    buf[50] = 0; // origin_x scale = 0
+    buf[51..67].copy_from_slice(&i128::from(origin).to_le_bytes());
+    buf[67] = 0; // origin_y absent
+    (buf, 68)
+}
+
 impl NumericAcc {
     pub(super) fn new(spec: &AggSpec) -> Option<Self> {
         Some(match (&spec.func, &spec.input_type) {
@@ -287,6 +424,10 @@ impl NumericAcc {
                 counts: vec![],
                 scale: *scale,
             },
+            (AggFunc::Avg, _) if spec.has_int_avg_state() => Self::IntAvg {
+                sums: vec![],
+                counts: vec![],
+            },
             (AggFunc::Min | AggFunc::Max, DataType::Decimal(..)) => Self::DecimalExtremum {
                 values: vec![],
                 valid: vec![],
@@ -297,6 +438,14 @@ impl NumericAcc {
                 means: vec![],
                 m2s: vec![],
             },
+            (AggFunc::StddevSampCentered, _) if spec.has_int_centered_stddev_state() => {
+                Self::StddevCenteredInt {
+                    counts: vec![],
+                    origins: vec![],
+                    means: vec![],
+                    m2s: vec![],
+                }
+            }
             _ => return None,
         })
     }
@@ -311,8 +460,23 @@ impl NumericAcc {
                 totals.push(WideDecimal::default());
                 counts.push(0);
             }
+            Self::IntAvg { sums, counts } => {
+                sums.push(0);
+                counts.push(0);
+            }
             Self::Stddev { counts, means, m2s } => {
                 counts.push(0);
+                means.push(0.0);
+                m2s.push(0.0);
+            }
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } => {
+                counts.push(0);
+                origins.push(0);
                 means.push(0.0);
                 m2s.push(0.0);
             }
@@ -333,8 +497,23 @@ impl NumericAcc {
                 totals.reserve(extra);
                 counts.reserve(extra);
             }
+            Self::IntAvg { sums, counts } => {
+                sums.reserve(extra);
+                counts.reserve(extra);
+            }
             Self::Stddev { counts, means, m2s } => {
                 counts.reserve(extra);
+                means.reserve(extra);
+                m2s.reserve(extra);
+            }
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } => {
+                counts.reserve(extra);
+                origins.reserve(extra);
                 means.reserve(extra);
                 m2s.reserve(extra);
             }
@@ -364,6 +543,10 @@ impl NumericAcc {
                 totals[d].merge(b[s]);
                 counts[d] += c[s];
             }
+            (Self::IntAvg { sums, counts }, Self::IntAvg { sums: b, counts: c }) => {
+                sums[d] = sums[d].wrapping_add(b[s]);
+                counts[d] += c[s];
+            }
             (
                 Self::Stddev { counts, means, m2s },
                 Self::Stddev {
@@ -373,6 +556,31 @@ impl NumericAcc {
                 },
             ) => {
                 merge_variance(&mut counts[d], &mut means[d], &mut m2s[d], n[s], m[s], b[s]);
+            }
+            (
+                Self::StddevCenteredInt {
+                    counts,
+                    origins,
+                    means,
+                    m2s,
+                },
+                Self::StddevCenteredInt {
+                    counts: n,
+                    origins: o,
+                    means: m,
+                    m2s: b,
+                },
+            ) => {
+                merge_centered_i64(
+                    &mut counts[d],
+                    &mut origins[d],
+                    &mut means[d],
+                    &mut m2s[d],
+                    n[s],
+                    o[s],
+                    m[s],
+                    b[s],
+                );
             }
             (
                 Self::DecimalExtremum { values, valid, min },
@@ -399,6 +607,12 @@ impl NumericAcc {
                 totals[gid].add(*v);
                 counts[gid] += 1;
             }
+            (Self::IntAvg { sums, counts }, v) => {
+                if let Some(x) = v.as_integer() {
+                    sums[gid] = sums[gid].wrapping_add(x);
+                    counts[gid] += 1;
+                }
+            }
             (Self::DecimalExtremum { values, valid, min }, ScalarValue::Decimal128(v, ..)) => {
                 add_extreme(&mut values[gid], &mut valid[gid], *min, *v)
             }
@@ -407,12 +621,50 @@ impl NumericAcc {
                     add_variance(&mut counts[gid], &mut means[gid], &mut m2s[gid], x);
                 }
             }
+            (
+                Self::StddevCenteredInt {
+                    counts,
+                    origins,
+                    means,
+                    m2s,
+                },
+                v,
+            ) => {
+                if let Some(x) = v.as_integer().and_then(|n| i64::try_from(n).ok()) {
+                    add_centered_i64(
+                        &mut counts[gid],
+                        &mut origins[gid],
+                        &mut means[gid],
+                        &mut m2s[gid],
+                        x,
+                    );
+                }
+            }
             _ => {}
         }
     }
 
     /// Fold an unfiltered input into registers, updating the single group once per batch.
     pub(super) fn update_dense_decimal(&mut self, flat: &FlatVector, len: usize) -> bool {
+        if let Self::IntAvg { sums, counts } = self {
+            if flat.nulls().is_some() {
+                return false;
+            }
+            goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32] {
+                match flat {
+                    #(FlatVector::Kind { values, .. } => {
+                        let mut total = sums[0];
+                        for &value in &values[..len] {
+                            total = total.wrapping_add(i128::from(value));
+                        }
+                        sums[0] = total;
+                        counts[0] += len as u64;
+                        return true;
+                    })*
+                    _ => return false,
+                }
+            });
+        }
         let FlatVector::Decimal128 {
             values,
             nulls: None,
@@ -582,6 +834,19 @@ impl NumericAcc {
                     counts[g] += 1;
                 }
             }
+            (Self::IntAvg { sums, counts }, input) => {
+                goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32] {
+                    match input {
+                        #(FlatVector::Kind { values, .. } => {
+                            for (g, r) in rows {
+                                sums[g] = sums[g].wrapping_add(i128::from(values[r]));
+                                counts[g] += 1;
+                            }
+                        })*
+                        _ => unreachable!("integer AVG argument"),
+                    }
+                });
+            }
             (
                 Self::DecimalExtremum { values, valid, min },
                 FlatVector::Decimal128 { values: input, .. },
@@ -612,6 +877,43 @@ impl NumericAcc {
                     }
                     _ => unreachable!("numeric aggregate argument"),
                 }
+            }
+            (
+                Self::StddevCenteredInt {
+                    counts,
+                    origins,
+                    means,
+                    m2s,
+                },
+                input,
+            ) => {
+                goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, UInt8, UInt16, UInt32] {
+                    match input {
+                        #(FlatVector::Kind { values, .. } => {
+                            for (g, r) in rows {
+                                add_centered_narrow(
+                                    &mut counts[g],
+                                    &mut origins[g],
+                                    &mut means[g],
+                                    &mut m2s[g],
+                                    i64::from(values[r]),
+                                );
+                            }
+                        })*
+                        FlatVector::Int64 { values, .. } => {
+                            for (g, r) in rows {
+                                add_centered_i64(
+                                    &mut counts[g],
+                                    &mut origins[g],
+                                    &mut means[g],
+                                    &mut m2s[g],
+                                    values[r],
+                                );
+                            }
+                        }
+                        _ => unreachable!("centered integer STDDEV_SAMP argument"),
+                    }
+                });
             }
             _ => unreachable!("decimal aggregate argument"),
         }
@@ -663,6 +965,32 @@ impl NumericAcc {
                 }
                 Ok(3)
             }
+            Self::IntAvg { sums, counts } => {
+                let (
+                    FlatVector::Int64 { values: lows, .. },
+                    FlatVector::Int64 { values: highs, .. },
+                    FlatVector::Int64 { values: ns, .. },
+                ) = (flat(0)?, flat(1)?, flat(2)?)
+                else {
+                    return Err(exn::Exn::new(ExecError::invalid_sql(
+                        "Invalid integer AVG partial state",
+                    )));
+                };
+                let (lo, hi, n) = (flat(0)?.nulls(), flat(1)?.nulls(), flat(2)?.nulls());
+                for (g, r) in rows {
+                    if lo.is_some_and(|b| !b.is_set(r))
+                        || hi.is_some_and(|b| !b.is_set(r))
+                        || n.is_some_and(|b| !b.is_set(r))
+                    {
+                        continue;
+                    }
+                    let count = u64::try_from(ns[r])
+                        .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
+                    sums[g] = sums[g].wrapping_add(super::signed_sum_from_parts(lows[r], highs[r]));
+                    counts[g] += count;
+                }
+                Ok(3)
+            }
             Self::Stddev { counts, means, m2s } => {
                 let (
                     FlatVector::Int64 { values: ns, .. },
@@ -694,6 +1022,9 @@ impl NumericAcc {
                     );
                 }
                 Ok(3)
+            }
+            Self::StddevCenteredInt { .. } => {
+                unreachable!("centered integer STDDEV_SAMP Final uses Binary moments path")
             }
         }
     }
@@ -830,6 +1161,38 @@ impl NumericAcc {
                     .collect();
                 vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
             }
+            Self::IntAvg { sums, counts } if mode == HashAggMode::Partial => {
+                let mut lows = goose_vector::MutableBuffer::with_capacity(range.len());
+                let mut highs = goose_vector::MutableBuffer::with_capacity(range.len());
+                for &sum in &sums[range.clone()] {
+                    lows.push(sum as i64);
+                    highs.push((sum >> 64) as i64);
+                }
+                vec![
+                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: lows.freeze(),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: highs.freeze(),
+                        nulls: None,
+                    })),
+                    count_col(&counts[range]),
+                ]
+            }
+            Self::IntAvg { sums, counts } => {
+                let vals: Vec<_> = range
+                    .clone()
+                    .map(|i| {
+                        if counts[i] == 0 {
+                            0.0
+                        } else {
+                            sums[i] as f64 / counts[i] as f64
+                        }
+                    })
+                    .collect();
+                vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
+            }
             Self::Stddev { counts, means, m2s } if mode == HashAggMode::Partial => vec![
                 count_col(&counts[range.clone()]),
                 doubles(&means[range.clone()], None),
@@ -843,6 +1206,36 @@ impl NumericAcc {
                             0.0
                         } else {
                             nonnegative_variance(m2s[i] / (counts[i] - 1) as f64).sqrt()
+                        }
+                    })
+                    .collect();
+                vec![doubles(&vals, validity(range.map(|i| counts[i] >= 2)))]
+            }
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } if mode == HashAggMode::Partial => {
+                let mut builder =
+                    BinaryViewBuilder::with_capacity_and_bytes(range.len(), range.len() * 68);
+                for i in range {
+                    let (buf, len) =
+                        encode_centered_i64_moments(counts[i], origins[i], means[i], m2s[i]);
+                    builder
+                        .try_append(&buf[..len])
+                        .map_err(ExecError::from_vector)?;
+                }
+                vec![Arc::new(Vector::Flat(builder.finish()))]
+            }
+            Self::StddevCenteredInt { counts, m2s, .. } => {
+                let vals: Vec<_> = range
+                    .clone()
+                    .map(|i| {
+                        if counts[i] < 2 {
+                            0.0
+                        } else {
+                            (nonnegative_variance(m2s[i]) / (counts[i] - 1) as f64).sqrt()
                         }
                     })
                     .collect();
@@ -1366,5 +1759,243 @@ mod tests {
             .merge_partials(&stddev_states, std::iter::once((0, 0)))
             .unwrap_err();
         assert!(err.message.contains("Negative partial aggregate count"));
+    }
+
+    #[test]
+    fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
+        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
+        let expr = goose_ir::Expr::Aggregate {
+            func: AggFunc::Avg,
+            args: vec![goose_ir::col("x")],
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            data_type: DataType::Float64,
+        };
+        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        assert!(spec.has_int_avg_state());
+        assert_eq!(spec.partial_col_count(), 3);
+
+        // Two partial partitions with values exceeding 53-bit f64 precision and opposite signs.
+        // Group 0: [i64::MAX, i64::MAX, -i64::MAX, -i64::MAX, 10] -> exact sum = 10, count = 5, avg
+        // = 2.0 Group 1: all NULL -> NULL
+        // Group 2: [i64::MIN, i64::MAX] -> exact sum = -1, count = 2, avg = -0.5
+        let mut p1 = NumericAcc::new(&spec).unwrap();
+        let mut p2 = NumericAcc::new(&spec).unwrap();
+        for _ in 0..3 {
+            p1.push();
+            p2.push();
+        }
+        let v1 = Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(i64::MAX),
+                ScalarValue::Int64(i64::MAX),
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(i64::MIN),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        let v2 = Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(-i64::MAX),
+                ScalarValue::Int64(-i64::MAX),
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(i64::MAX),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        p1.update(&v1, [(0, 0), (0, 1), (1, 2), (2, 3)].into_iter());
+        p2.update(&v2, [(0, 0), (0, 1), (0, 2), (2, 3)].into_iter());
+
+        let s1 = p1.emit(0..3, &spec, HashAggMode::Partial).unwrap();
+        let s2 = p2.emit(0..3, &spec, HashAggMode::Partial).unwrap();
+        assert_eq!(s1.len(), 3);
+
+        // Merge both partials into Final IntAvg.
+        let mut fin = NumericAcc::new(&spec).unwrap();
+        for _ in 0..3 {
+            fin.push();
+        }
+        fin.merge_partials(&s1, (0..3).map(|i| (i, i))).unwrap();
+        fin.merge_partials(&s2, (0..3).map(|i| (i, i))).unwrap();
+        let out = fin.emit(0..3, &spec, HashAggMode::Final).unwrap();
+        assert_eq!(out[0].get_scalar(0), ScalarValue::Float64(2.0));
+        assert_eq!(out[0].get_scalar(1), ScalarValue::Null(DataType::Float64));
+        assert_eq!(out[0].get_scalar(2), ScalarValue::Float64(-0.5));
+
+        // Direct finalize_partial_column matches Final emit on single partial state.
+        let direct = spec.finalize_partial_column(&s2).unwrap();
+        assert_eq!(
+            direct.get_scalar(0),
+            ScalarValue::Float64((-2i128 * i128::from(i64::MAX) + 10) as f64 / 3.0)
+        );
+        assert_eq!(direct.get_scalar(1), ScalarValue::Null(DataType::Float64));
+        assert_eq!(direct.get_scalar(2), ScalarValue::Float64(i64::MAX as f64));
+
+        // Dense single-group fast path (no nulls) matches exact sum.
+        let mut dense = NumericAcc::new(&spec).unwrap();
+        dense.push();
+        let dv = Vector::from_scalars(
+            &DataType::Int32,
+            &[
+                ScalarValue::Int32(10),
+                ScalarValue::Int32(-4),
+                ScalarValue::Int32(6),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        assert!(dense.update_dense_decimal(&dv, 3));
+        let dense_out = dense.emit(0..1, &spec, HashAggMode::Single).unwrap();
+        assert_eq!(dense_out[0].get_scalar(0), ScalarValue::Float64(4.0));
+    }
+
+    #[test]
+    fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
+        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
+        let expr = goose_ir::Expr::Aggregate {
+            func: AggFunc::StddevSampCentered,
+            args: vec![goose_ir::col("x")],
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            data_type: DataType::Float64,
+        };
+        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        assert!(spec.has_int_centered_stddev_state());
+
+        let groups_data: [Vec<i64>; 5] = [
+            vec![],
+            vec![42],
+            vec![i64::MAX, i64::MAX - 1],
+            vec![i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1],
+            vec![100, 102, 98, 104, 96],
+        ];
+        let mut acc = NumericAcc::new(&spec).unwrap();
+        let mut expected_moments = Vec::new();
+        for (g, vals) in groups_data.iter().enumerate() {
+            acc.push();
+            let mut m = super::super::moments::Moments::default();
+            let scalars: Vec<_> = vals.iter().map(|&v| ScalarValue::Int64(v)).collect();
+            for sv in &scalars {
+                m.add_values(sv, sv);
+            }
+            if !scalars.is_empty() {
+                let flat = Vector::from_scalars(&DataType::Int64, &scalars)
+                    .unwrap()
+                    .to_flat();
+                acc.update(&flat, (0..scalars.len()).map(|r| (g, r)));
+            }
+            expected_moments.push(m);
+        }
+
+        // Single mode output must match Moments bit-for-bit.
+        let single_out = acc.emit(0..5, &spec, HashAggMode::Single).unwrap();
+        for (g, m) in expected_moments.iter().enumerate() {
+            let got = single_out[0].get_scalar(g);
+            let want = m
+                .finish(AggFunc::StddevSampCentered)
+                .map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64);
+            match (&got, &want) {
+                (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+                    assert_eq!(a.to_bits(), b.to_bits(), "group {g} mismatch: {a} vs {b}");
+                }
+                _ => assert_eq!(got, want, "group {g} mismatch"),
+            }
+        }
+
+        // Partial Binary wire output must decode cleanly via Moments::decode and finalize
+        // identically.
+        let partial_out = acc.emit(0..5, &spec, HashAggMode::Partial).unwrap();
+        let finalized = spec.finalize_partial_column(&partial_out).unwrap();
+        for g in 0..5 {
+            assert_eq!(finalized.get_scalar(g), single_out[0].get_scalar(g));
+        }
+
+        // Split two-partial merge via Moments::decode + Moments::merge must also match.
+        let mut left = NumericAcc::new(&spec).unwrap();
+        let mut right = NumericAcc::new(&spec).unwrap();
+        left.push();
+        right.push();
+        let lv = Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(i64::MAX),
+                ScalarValue::Int64(i64::MAX - 2),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        let rv = Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(i64::MAX - 1),
+                ScalarValue::Int64(i64::MAX - 3),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        left.update(&lv, [(0, 0), (0, 1)].into_iter());
+        right.update(&rv, [(0, 0), (0, 1)].into_iter());
+        let lp = left.emit(0..1, &spec, HashAggMode::Partial).unwrap();
+        let rp = right.emit(0..1, &spec, HashAggMode::Partial).unwrap();
+        let mut m_left = match lp[0].get_scalar(0) {
+            ScalarValue::Binary(b) => super::super::moments::Moments::decode(&b).unwrap(),
+            other => panic!("expected binary moments, got {other:?}"),
+        };
+        let m_right = match rp[0].get_scalar(0) {
+            ScalarValue::Binary(b) => super::super::moments::Moments::decode(&b).unwrap(),
+            other => panic!("expected binary moments, got {other:?}"),
+        };
+        assert!(m_left.merge(&m_right));
+        left.merge(0, &right, 0);
+        let merged_out = left.emit(0..1, &spec, HashAggMode::Single).unwrap();
+        assert_eq!(
+            merged_out[0].get_scalar(0),
+            ScalarValue::Float64(m_left.finish(AggFunc::StddevSampCentered).unwrap())
+        );
+    }
+
+    #[test]
+    fn add_variance_power_of_two_fast_path_is_bit_exact() {
+        let naive = |vals: &[f64]| -> (u64, f64, f64) {
+            let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+            for &v in vals {
+                n += 1;
+                let delta = v - mean;
+                mean += delta / n as f64;
+                m2 += delta * (v - mean);
+            }
+            (n, mean, m2)
+        };
+        for seq in [
+            vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            vec![-0.0, 10.5, -3.25, 7.125, 0.0],
+            vec![f64::INFINITY, 1.0],
+            vec![f64::NEG_INFINITY, 1.0],
+            vec![f64::NAN, 1.0],
+            vec![f64::MAX, f64::MAX, f64::MAX, f64::MAX],
+        ] {
+            let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+            for &v in &seq {
+                add_variance(&mut n, &mut mean, &mut m2, v);
+            }
+            let (en, em, em2) = naive(&seq);
+            assert_eq!(n, en);
+            if em.is_nan() {
+                assert!(mean.is_nan());
+            } else {
+                assert_eq!(mean.to_bits(), em.to_bits(), "mean bits differ on {seq:?}");
+            }
+            if em2.is_nan() {
+                assert!(m2.is_nan());
+            } else {
+                assert_eq!(m2.to_bits(), em2.to_bits(), "m2 bits differ on {seq:?}");
+            }
+        }
     }
 }

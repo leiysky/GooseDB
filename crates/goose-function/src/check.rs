@@ -405,7 +405,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 )));
             }
             if *func == goose_ir::AggFunc::Avg {
-                widen_integer_average(&mut typed);
+                widen_u64_average(&mut typed);
             }
             if *func == goose_ir::AggFunc::StringAgg {
                 typed = typed
@@ -634,6 +634,16 @@ pub fn coerce_to(expr: Expr, target: &DataType) -> Expr {
 fn widen_integer_average(args: &mut [Expr]) {
     if let [arg] = args {
         if arg.get_type().is_integer() {
+            *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
+        }
+    }
+}
+
+// Signed integers (Int8..Int64) and UInt8..UInt32 sum into i128 without overflow
+// for up to u64::MAX rows, so only UInt64 needs Decimal(20, 0) widening in HashAgg.
+fn widen_u64_average(args: &mut [Expr]) {
+    if let [arg] = args {
+        if arg.get_type() == DataType::UInt64 {
             *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
         }
     }

@@ -286,6 +286,13 @@ impl AggSpec {
         {
             exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
         }
+        if spec.has_int_avg_state()
+            && (col_dt(0) != Some(&DataType::Int64)
+                || col_dt(1) != Some(&DataType::Int64)
+                || col_dt(2) != Some(&DataType::Int64))
+        {
+            exn::bail!(ExecError::invalid_sql("Invalid integer AVG partial state"));
+        }
         Ok(spec)
     }
 
@@ -322,6 +329,30 @@ impl AggSpec {
         }
     }
 
+    pub(super) fn is_int_avg_input(dt: &DataType) -> bool {
+        matches!(
+            dt,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+        )
+    }
+
+    pub(super) fn has_int_avg_state(&self) -> bool {
+        self.func == AggFunc::Avg && !self.distinct && Self::is_int_avg_input(&self.input_type)
+    }
+
+    pub(super) fn has_int_centered_stddev_state(&self) -> bool {
+        self.func == AggFunc::StddevSampCentered
+            && !self.distinct
+            && self.order_by.is_empty()
+            && Self::is_int_avg_input(&self.input_type)
+    }
+
     pub(super) fn has_signed_sum_state(&self) -> bool {
         self.func == AggFunc::Sum
             && !self.distinct
@@ -336,7 +367,11 @@ impl AggSpec {
         match self.func {
             AggFunc::Sum if self.wide_decimal_sum => 3,
             AggFunc::Sum if self.has_signed_sum_state() => 2,
-            AggFunc::Avg if matches!(self.input_type, DataType::Decimal(..)) => 3,
+            AggFunc::Avg
+                if matches!(self.input_type, DataType::Decimal(..)) || self.has_int_avg_state() =>
+            {
+                3
+            }
             AggFunc::Avg => 2,
             AggFunc::StddevSamp => 3,
             _ => self.func.partial_width(),
@@ -427,6 +462,11 @@ impl AggSpec {
                     Field::new(format!("__avg_cnt_{idx}"), DataType::Int64, false),
                 ]
             }
+            AggFunc::Avg if self.has_int_avg_state() => vec![
+                Field::new(format!("__avg_lo_{idx}"), DataType::Int64, false),
+                Field::new(format!("__avg_hi_{idx}"), DataType::Int64, false),
+                Field::new(format!("__avg_cnt_{idx}"), DataType::Int64, false),
+            ],
             AggFunc::Avg => vec![
                 Field::new(format!("__avg_sum_{idx}"), DataType::Float64, true),
                 Field::new(format!("__avg_cnt_{idx}"), DataType::Int64, false),
@@ -560,6 +600,19 @@ impl AggSpec {
                     }
                     .value()
                     .unwrap_or_default()
+                }),
+                validity(count.as_slice(), 1),
+            ),
+            (
+                AggFunc::Avg,
+                [FlatVector::Int64 { values: low, .. }, FlatVector::Int64 { values: high, .. }, FlatVector::Int64 { values: count, .. }],
+            ) => (
+                AlignedBuffer::from_fn(count.len(), |i| {
+                    if count[i] > 0 {
+                        signed_sum_from_parts(low[i], high[i]) as f64 / count[i] as f64
+                    } else {
+                        0.0
+                    }
                 }),
                 validity(count.as_slice(), 1),
             ),
@@ -700,6 +753,10 @@ pub enum AggSlot {
         sum: f64,
         has_val: bool,
     },
+    IntAvg {
+        sum: i128,
+        count: u64,
+    },
     Avg {
         sum: f64,
         count: u64,
@@ -751,6 +808,7 @@ impl AggSlot {
                     count: 0,
                     scale,
                 }),
+                ref dt if AggSpec::is_int_avg_input(dt) => Self::IntAvg { sum: 0, count: 0 },
                 _ => Self::Avg { sum: 0.0, count: 0 },
             },
             AggFunc::Min | AggFunc::Max => Self::MinMaxScalar {
@@ -837,6 +895,12 @@ impl AggSlot {
                     *has_val = true;
                 }
             }
+            Self::IntAvg { sum, count } => {
+                if let Some(v) = sv.as_integer() {
+                    *sum = sum.wrapping_add(v);
+                    *count += 1;
+                }
+            }
             Self::Avg { sum, count } => {
                 if let Some(v) = scalar_as_f64(sv) {
                     *sum += v;
@@ -911,6 +975,10 @@ impl AggSlot {
                 *a += *b;
                 *ha = true;
             }
+            (Self::IntAvg { sum: sa, count: ca }, Self::IntAvg { sum: sb, count: cb }) => {
+                *sa = sa.wrapping_add(*sb);
+                *ca += *cb;
+            }
             (Self::Avg { sum: sa, count: ca }, Self::Avg { sum: sb, count: cb }) => {
                 *sa += *sb;
                 *ca += *cb;
@@ -976,6 +1044,13 @@ impl AggSlot {
                     ScalarValue::Null(output_type.clone())
                 }
             }
+            Self::IntAvg { sum, count } => {
+                if *count == 0 {
+                    ScalarValue::Null(DataType::Float64)
+                } else {
+                    ScalarValue::Float64(*sum as f64 / (*count as f64))
+                }
+            }
             Self::Avg { sum, count } => {
                 if *count == 0 {
                     ScalarValue::Null(DataType::Float64)
@@ -992,7 +1067,7 @@ impl AggSlot {
 }
 
 #[inline]
-fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
+pub(super) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(lo as u64)
 }
 
@@ -2407,8 +2482,39 @@ mod partial_merge_tests {
 
     #[test]
     fn centered_moment_reservations_match_owned_slots() {
-        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
-        for distinct in [false, true] {
+        // Non-distinct integer centered stddev uses columnar flat arrays (no Box<ExtendedAgg>).
+        let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let expr_int = Expr::Aggregate {
+            func: AggFunc::StddevSampCentered,
+            args: vec![goose_ir::col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Float64,
+        };
+        let spec_int = AggSpec::from_expr(&expr_int, &int_schema).unwrap();
+        let mut col_int = TypedAccCol::new(&spec_int);
+        for g in 0..5 {
+            col_int.push_default(&spec_int);
+            for n in 0..g {
+                col_int.add_scalar_at(g, &ScalarValue::Int64(n as i64));
+            }
+        }
+        let TypedAccCol::Numeric(col) = &col_int else {
+            unreachable!("integer centered stddev should use columnar NumericAcc")
+        };
+        assert_eq!(
+            col_int.approx_memory_bytes(&spec_int),
+            col.approx_memory_bytes()
+        );
+        assert!(col.approx_memory_bytes() >= 5 * 32);
+
+        // Distinct integer and Decimal centered stddev keep Fallback(AggSlot) accounting.
+        for (dt, distinct, is_decimal) in [
+            (DataType::Int64, true, false),
+            (DataType::Decimal(20, 0), false, true),
+        ] {
+            let schema = Schema::new(vec![Field::new("v", dt, true)]);
             let expr = Expr::Aggregate {
                 func: AggFunc::StddevSampCentered,
                 args: vec![goose_ir::col("v")],
@@ -2422,7 +2528,12 @@ mod partial_merge_tests {
             for g in 0..5 {
                 col.push_default(&spec);
                 for n in 0..g {
-                    col.add_scalar_at(g, &ScalarValue::Int64(n as i64));
+                    let sv = if is_decimal {
+                        ScalarValue::Decimal128(n as i128, 20, 0)
+                    } else {
+                        ScalarValue::Int64(n as i64)
+                    };
+                    col.add_scalar_at(g, &sv);
                 }
             }
             let TypedAccCol::Fallback(slots) = &col else {

@@ -612,9 +612,8 @@ impl<'a> KeyColReader<'a> {
 pub(super) enum StoredKeyCol {
     Fixed {
         values: goose_vector::FixedColumnBuilder,
-        /// Bounds proved for previous signed 64-bit keys used by packed grouping.
-        u31_ok: bool,
-        i32_ok: bool,
+        /// Tightest packed encoding proved for previous signed 64-bit keys.
+        enc: packed::IntEnc,
         signed64: bool,
     },
     Bytes {
@@ -670,8 +669,7 @@ impl StoredKeyCol {
         if let Some(values) = goose_vector::FixedColumnBuilder::with_capacity(dt, 0) {
             Self::Fixed {
                 values,
-                u31_ok: true,
-                i32_ok: true,
+                enc: packed::IntEnc::U8,
                 signed64: matches!(dt, DataType::Int64 | DataType::TimestampMicros),
             }
         } else {
@@ -707,16 +705,15 @@ impl StoredKeyCol {
         let Self::Fixed {
             values,
             signed64,
-            u31_ok,
-            i32_ok,
+            enc,
         } = self
         else {
             unreachable!()
         };
-        if let Some(v) = value.filter(|&v| *signed64 && v >= 1 << 31) {
-            *u31_ok = false;
-            let v = v as i64;
-            *i32_ok &= v == i64::from(v as i32);
+        if *signed64 {
+            if let Some(v) = value {
+                *enc = packed::widen_enc(*enc, packed::i64_scalar_enc(v as i64));
+            }
         }
         values.push(value);
     }
@@ -1170,14 +1167,25 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         if extra == 0 {
             return;
         }
-        let target = ((self.num_groups + extra) * 10 / 7 + 1).next_power_of_two();
-        if target > self.slots.len() {
-            self.rehash_to(target);
-        }
+        self.reserve_slots_for_additional(extra);
         self.reserve_payload(extra);
     }
 
-    fn reserve_payload(&mut self, extra: usize) {
+    pub(super) fn reserve_slots_for_additional(&mut self, extra: usize) {
+        if extra == 0 {
+            return;
+        }
+        let target = ((self.num_groups + extra) * 10 / 7 + 1).next_power_of_two();
+        if target > self.slots.len() {
+            if self.num_groups == 0 {
+                self.slots = vec![u32::MAX; target];
+            } else {
+                self.rehash_to(target);
+            }
+        }
+    }
+
+    pub(super) fn reserve_payload(&mut self, extra: usize) {
         if K::CACHE_HASH {
             self.hashes.reserve(extra);
         }
