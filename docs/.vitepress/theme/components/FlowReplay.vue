@@ -61,7 +61,7 @@ import {
   type WorkerSamplePoint,
 } from '../../flow/parser'
 
-type PresetKey = 'q1' | 'q9'
+type PresetKey = 'q1' | 'q9' | 'q9-before'
 
 const props = withDefaults(
   defineProps<{
@@ -70,7 +70,7 @@ const props = withDefaults(
   }>(),
   {
     lang: 'en',
-    initialQuery: 'q1',
+    initialQuery: 'q9',
   },
 )
 
@@ -84,7 +84,7 @@ const inlineGapPatternId = `${svgUid}-inline-gap-hatch`
 const nodeShadowId = `${svgUid}-node-shadow`
 
 const REAL_Q1_HASH = 'c408818053fac6b2'
-const REAL_Q9_HASH = '8175b3ed4b294be0'
+const REAL_Q9_HASHES = new Set(['339a45928fc0e199', '8175b3ed4b294be0'])
 
 const PRESETS: Record<
   PresetKey,
@@ -99,10 +99,17 @@ const PRESETS: Record<
   },
   q9: {
     path: '/samples/flow/q9.real.jsonl',
-    labelEn: 'TPC-H Q9',
-    labelZh: 'TPC-H Q9',
-    queryLabel: 'TPC-H Q9 (SF100)',
-    defaultT: 13423,
+    labelEn: 'Q9 (after)',
+    labelZh: 'Q9 (修复后)',
+    queryLabel: 'TPC-H Q9 · after #251 (SF100)',
+    defaultT: 4059,
+  },
+  'q9-before': {
+    path: '/samples/flow/q9-before251.real.jsonl',
+    labelEn: 'Q9 (before)',
+    labelZh: 'Q9 (修复前)',
+    queryLabel: 'TPC-H Q9 · before #251 (SF100)',
+    defaultT: 5520,
   },
 }
 
@@ -391,8 +398,12 @@ onMounted(() => {
     }
     const params = new URLSearchParams(window.location.search)
     const qParam = params.get('query')?.toLowerCase()
-    if (qParam === 'q1' || qParam === 'q9') {
-      preset = qParam
+    if (qParam === 'q1') {
+      preset = 'q1'
+    } else if (qParam === 'q9' || qParam === 'q9-after' || qParam === 'q9-after251' || qParam === 'after251') {
+      preset = 'q9'
+    } else if (qParam === 'q9-before' || qParam === 'q9-before251' || qParam === 'before251') {
+      preset = 'q9-before'
     }
     const tParam = params.get('t')
     if (tParam !== null && tParam.trim() !== '') {
@@ -609,14 +620,35 @@ const headerQueryLabel = computed(() => {
   return 'query'
 })
 
+const headerDurationLabel = computed(() => {
+  if (!trace.value) return ''
+  const ms = trace.value.durationMs
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
+})
+
+const headerCapacityLabel = computed(() => {
+  if (!trace.value) return ''
+  const wCount = trace.value.header.workers.length
+  const cores = trace.value.workerCoreCount
+  if (cores > 0) {
+    if (wCount <= 1) {
+      return isZh.value ? `${cores} 核` : `${cores} cores`
+    }
+    return isZh.value ? `${wCount} 个 worker · ${cores} 核` : `${wCount} workers · ${cores} cores`
+  }
+  if (isZh.value) return `${wCount} 个 worker`
+  return wCount === 1 ? '1 worker' : `${wCount} workers`
+})
+
 const hasDiskActivity = computed(() => (trace.value?.maxDiskBytes ?? 0) > 0)
 const hasS3Activity = computed(() => (trace.value?.maxS3Bytes ?? 0) > 0)
 const kpiCount = computed(() => 2 + (hasDiskActivity.value ? 1 : 0) + (hasS3Activity.value ? 1 : 0))
 
 const isRealQ9 = computed(
   () =>
-    trace.value?.header.queryHash === REAL_Q9_HASH ||
-    (activeSource.value === 'q9' && trace.value?.header.synthetic === false),
+    REAL_Q9_HASHES.has(trace.value?.header.queryHash ?? '') ||
+    ((activeSource.value === 'q9' || activeSource.value === 'q9-before') &&
+      trace.value?.header.synthetic === false),
 )
 
 const isRealQ1 = computed(
@@ -780,6 +812,15 @@ const headlineTakeaway = computed<string>(() => {
     const endStr = formatByteRate(endRate)
     const multEn = mult >= 2 ? ` ~${mult}×` : ''
     const multZh = mult >= 2 ? `约 ${mult}×` : ''
+    const stallPhase = queryPhases.value.find((p) => p.kind === 'stall')
+    if (stallPhase) {
+      const stallSec = ((stallPhase.endMs - stallPhase.startMs) / 1000).toFixed(1)
+      const stallRange = formatPhaseRangeSec(stallPhase.startMs, stallPhase.endMs)
+      const multParen = mult >= 2 ? ` (${mult}×)` : ''
+      return isZh.value
+        ? `构建 5 张哈希表（${memPeak}）；${stallSec}s 单线程阻塞（${stallRange}）后探测达 ${peakStr}${multParen}。`
+        : `5 build tables (${memPeak}); ${stallSec}s single-thread stall (${stallRange}) before ${peakStr} probe${multParen}.`
+    }
     return isZh.value
       ? `构建 5 张哈希表（${memPeak}）；lineitem 探测扩增${multZh}至 ${peakStr}，Project 收窄至 ${endStr}。`
       : `5 build tables (${memPeak}); lineitem probe expands${multEn} to ${peakStr}, Project trims to ${endStr}.`
@@ -1568,17 +1609,11 @@ const memoryKpiTooltip = computed(() => {
           <span>·</span>
           <span>{{ isZh ? `${trace.header.plan.length} 个算子` : `${trace.header.plan.length} ops` }}</span>
           <span>·</span>
-          <span>
-            {{
-              isZh
-                ? `${trace.header.workers.length} 个 worker`
-                : trace.header.workers.length === 1
-                  ? '1 worker'
-                  : `${trace.header.workers.length} workers`
-            }}
-          </span>
+          <span>{{ headerCapacityLabel }}</span>
           <span>·</span>
           <span>{{ trace.header.sample_ms }} ms</span>
+          <span>·</span>
+          <span>{{ headerDurationLabel }}</span>
         </p>
         <p v-else class="bench-sub">
           {{ isZh ? '正在加载采样数据…' : 'Loading sample trace…' }}
@@ -1602,6 +1637,14 @@ const memoryKpiTooltip = computed(() => {
             @click="loadPreset('q9')"
           >
             {{ isZh ? PRESETS.q9.labelZh : PRESETS.q9.labelEn }}
+          </button>
+          <button
+            type="button"
+            class="filter-pill"
+            :class="{ active: activeSource === 'q9-before' }"
+            @click="loadPreset('q9-before')"
+          >
+            {{ isZh ? PRESETS['q9-before'].labelZh : PRESETS['q9-before'].labelEn }}
           </button>
         </div>
 
@@ -1647,23 +1690,27 @@ const memoryKpiTooltip = computed(() => {
     </div>
 
     <template v-if="trace && currentFrame">
-      <!-- Compact 2-KPI Strip (Peak edge flow + Memory by default; Disk/S3 only when > 0) -->
+      <!-- Compact 2-KPI Strip (Active edge flow + Memory by default; Disk/S3 only when > 0) -->
       <dl class="bench-kpis flow-kpis" :style="{ '--kpi-cols': String(kpiCount) }">
         <div class="bench-kpi">
           <dt :title="peakEdgeKpiTooltip">
             <span class="swatch swatch-goose" />
-            <span>{{ isZh ? '最大边流量' : 'Peak edge flow' }}</span>
-            <span
-              class="flow-kpi-edge"
-              :class="{ 'is-empty': !peakEdgeLabel }"
-            >
-              {{ peakEdgeLabel || '\u00A0' }}
+            <span>{{ isZh ? '当前边流量' : 'Active edge flow' }}</span>
+            <span v-if="trace.maxEdgeBytesPerS > 0" class="flow-kpi-edge-peak">
+              {{ isZh ? `峰值 ${formatByteRate(trace.maxEdgeBytesPerS)}` : `peak ${formatByteRate(trace.maxEdgeBytesPerS)}` }}
             </span>
             <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
           </dt>
-          <dd class="bench-kpi-val">
+          <dd class="bench-kpi-val flow-kpi-val-row">
             <span class="accent-num">
               {{ kpiPeakEdge.rate === null ? '—' : formatByteRate(kpiPeakEdge.rate) }}
+            </span>
+            <span
+              class="flow-kpi-edge"
+              :class="{ 'is-empty': !peakEdgeLabel }"
+              :title="peakEdgeLabel"
+            >
+              {{ peakEdgeLabel || '\u00A0' }}
             </span>
           </dd>
         </div>
@@ -2376,7 +2423,7 @@ const memoryKpiTooltip = computed(() => {
             :key="phase.id"
             type="button"
             class="flow-phase-chip"
-            :class="{ active: activePhaseId === phase.id }"
+            :class="{ active: activePhaseId === phase.id, 'is-stall': phase.kind === 'stall' }"
             @click="jumpToPhase(phase)"
           >
             <span class="flow-phase-name">{{ isZh ? phase.labelZh : phase.labelEn }}</span>
@@ -2678,8 +2725,8 @@ const memoryKpiTooltip = computed(() => {
               :class="{ active: smartPacing }"
               :title="
                 isZh
-                  ? '智能变速：突发/阶段切换自动 0.35× 慢放，静默段自动快进'
-                  : 'Smart pacing: 0.35× slow-mo on bursts & transitions, 3.8× fast-forward on flatlines'
+                  ? '智能变速：突发/阶段切换自动 0.35× 慢放，单线程阻塞保持 1.0× 原速，平稳段平滑快进'
+                  : 'Smart pacing: 0.35× slow-mo on bursts & surges, 1.0× normal speed on single-thread stalls, smooth cruise on steady stretches'
               "
               @click="setSmartPacing(true)"
             >
@@ -2737,10 +2784,10 @@ const memoryKpiTooltip = computed(() => {
           <summary>{{ isZh ? '关于采样数据' : 'About the data' }}</summary>
           <p class="bench-method">
             <template v-if="isZh">
-              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
+              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
             </template>
             <template v-else>
-              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
+              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
             </template>
           </p>
         </details>

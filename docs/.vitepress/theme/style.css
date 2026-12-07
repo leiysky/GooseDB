@@ -2198,12 +2198,24 @@ html.dark .flow-widget {
   font-variant-numeric: tabular-nums;
 }
 
+.flow-kpi-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.flow-kpi-val-row > .accent-num {
+  flex-shrink: 0;
+}
+
 .flow-kpi-edge {
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--brand-text);
-  font: 600 10.5px/1.35 var(--font-mono);
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font: 500 11px/1.35 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -2215,6 +2227,17 @@ html.dark .flow-widget {
   visibility: hidden;
 }
 
+.flow-kpi-edge-peak {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--brand-text);
+  font: 600 10.5px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .flow-kpi-mem-peak {
   padding: 1px 6px;
   border-radius: 4px;
@@ -2223,6 +2246,7 @@ html.dark .flow-widget {
   font: 600 10.5px/1.35 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .flow-kpi-info {
@@ -2481,6 +2505,16 @@ html.dark .flow-widget {
   background: var(--accent-soft);
   border-color: var(--brand-text);
   color: var(--brand-text);
+}
+
+.flow-phase-chip.is-stall {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--flow-border));
+}
+
+.flow-phase-chip.is-stall.active {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
 }
 
 .flow-phase-range {

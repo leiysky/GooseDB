@@ -51,6 +51,7 @@ import {
   detectQueryPhases,
   formatPhaseRangeSec,
   getPacingAtTime,
+  SMART_NORMAL_SPEED,
   SMART_SLOWMO_SPEED,
 } from '../.vitepress/flow/pacing.ts'
 
@@ -141,30 +142,43 @@ function testRealSampleQ9() {
 
   assert.equal(trace.header.format, 'goose-flow-v0')
   assert.equal(trace.header.synthetic, false)
-  assert.equal(trace.header.commit, '9045d839')
-  assert.equal(trace.header.queryHash, '8175b3ed4b294be0')
-  assert.equal(trace.header.sample_ms, 100)
+  assert.equal(trace.header.queryHash, '339a45928fc0e199')
+  assert.equal(trace.header.sample_ms, 20)
   assert.deepEqual(trace.header.workers, ['w0'])
+  assert.equal(trace.workerCoreCount, 16, '20 ms Q9 (after #251) exposes 16 worker cores via threads[]')
   assert.equal(trace.header.plan.length, 15)
-  assert.equal(trace.timestamps.length, 146)
+  assert.equal(trace.timestamps.length, 224)
   assert.equal(trace.minT, 0)
-  assert.equal(trace.maxT, 14597)
+  assert.equal(trace.maxT, 4503)
   assert.equal(trace.globalGaps.length, 0)
   assert.equal(trace.maxDiskBytes, 0, 'real Q9 has no disk spill')
   assert.equal(trace.maxS3Bytes, 0, 'real Q9 has no S3 reads')
-  assert.equal(trace.maxMemoryBytes, 10645764391, 'real Q9 peak memory across frames (10.6 GB)')
+  assert.ok(trace.maxMemoryBytes > 10.6e9 && trace.maxMemoryBytes < 10.7e9, 'real Q9 peak memory ~10.65 GB')
+  assert.ok(trace.maxEdgeBytesPerS > 10.5e9, 'real Q9 peak edge (orders scan) exceeds 10.5 GB/s')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
-  // Mid-probe frame at t=13423ms: build pipelines done, P5 probe spine streaming
-  const cursor = resolveTimeCursor(trace, 13423)
+  // Per-thread samples preserved cleanly on worker rows
+  const midWorkerSample = trace.workerSeries.w0[Math.floor(trace.workerSeries.w0.length / 2)]
+  assert.ok(Array.isArray(midWorkerSample.threads) && midWorkerSample.threads.length === 17, 'w0 carries main + 16 worker threads')
+  assert.ok(
+    midWorkerSample.threads.some((th) => th.id === 'main'),
+    'threads[] includes main coordinator thread',
+  )
+  assert.ok(
+    midWorkerSample.threads.some((th) => th.id === 'goose-worker-0' && th.cpu_busy > 0.5 && typeof th.op === 'string'),
+    'threads[] preserves per-thread cpu_busy and active op ID',
+  )
+
+  // Mid-probe frame at t=4059ms: build pipelines done, P5 probe spine streaming
+  const cursor = resolveTimeCursor(trace, 4059)
   assert.equal(cursor.inGlobalGap, false)
   const frame = trace.frames[cursor.frameIndex]
-  assert.equal(frame.t_ms, 13423)
+  assert.equal(frame.t_ms, 4059)
   for (const buildOp of ['n0', 'n1', 'n2', 'n3', 'n4', 'n5']) {
-    assert.equal(frame.operators[buildOp].progress, 1, `build op ${buildOp} done at 13423ms`)
+    assert.equal(frame.operators[buildOp].progress, 1, `build op ${buildOp} done at 4059ms`)
   }
   for (const probeOp of ['n6', 'n7', 'n8', 'n9', 'n10', 'n11']) {
-    assert.ok(frame.operators[probeOp].active, `probe op ${probeOp} active at 13423ms`)
+    assert.ok(frame.operators[probeOp].active, `probe op ${probeOp} active at 4059ms`)
   }
   assert.equal(frame.peak_edge_from, 'n9')
   assert.equal(frame.peak_edge_to, 'n10')
@@ -192,6 +206,37 @@ function testRealSampleQ9() {
     buildEdgeN4N8.path.endsWith(` ${n8.x + n8.width / 2} ${n8.y}`),
     'n4->n8 enters n8 top-center cleanly without colliding with n7->n8 probe edge',
   )
+}
+
+function testRealSampleQ9Before251() {
+  const text = readFileSync(path.join(samplesDir, 'q9-before251.real.jsonl'), 'utf8')
+  const trace = parseFlowJsonl(text)
+
+  assert.equal(trace.header.format, 'goose-flow-v0')
+  assert.equal(trace.header.synthetic, false)
+  assert.equal(trace.header.queryHash, '339a45928fc0e199')
+  assert.equal(trace.header.sample_ms, 20)
+  assert.equal(trace.workerCoreCount, 16)
+  assert.equal(trace.timestamps.length, 295)
+  assert.equal(trace.minT, 0)
+  assert.equal(trace.maxT, 5917)
+  assert.equal(trace.globalGaps.length, 0)
+
+  // Single-thread stall around t=4500ms: 1 hot thread on n12 (HashAggregate), 16 cold worker threads
+  const stallCursor = resolveTimeCursor(trace, 4500)
+  const stallFrame = trace.frames[stallCursor.frameIndex]
+  const threads = stallFrame.workers.w0?.sample?.threads ?? []
+  assert.equal(threads.length, 17)
+  const hot = threads.filter((th) => th.cpu_busy >= 0.25)
+  const cold = threads.filter((th) => th.cpu_busy < 0.05)
+  assert.equal(hot.length, 1, 'exactly 1 thread hot during before251 stall')
+  assert.equal(hot[0].op, 'n12', 'hot coordinator thread is pinned in HashAggregate n12')
+  assert.equal(cold.length, 16, 'all 16 worker threads are cold during before251 stall')
+  assert.equal(stallFrame.peak_edge_bytes_per_s, 0, 'zero edge flow during single-thread stall')
+
+  // Exact conservation at end
+  assertExactConservationAtFinalFrame(trace)
+  assert.equal(trace.frames[trace.frames.length - 1].operators.n14.rows_out, 175)
 }
 
 function testMockMultiWorkerQ1() {
@@ -499,8 +544,8 @@ function testFrameInterpolation() {
   assert.equal(nanFrame.t_ms, q9.minT)
 
   // Exact timestamp matches discrete frame
-  const idx = q9.timestamps.indexOf(13423)
-  assert.ok(idx > 0 && idx < q9.frames.length - 1, '13423ms exists in real Q9 trace')
+  const idx = q9.timestamps.indexOf(4059)
+  assert.ok(idx > 0 && idx < q9.frames.length - 1, '4059ms exists in real 20ms Q9 trace')
   const fA = q9.frames[idx]
   const fB = q9.frames[idx + 1]
   const exact = interpolateFrame(q9, fA.t_ms)
@@ -518,6 +563,10 @@ function testFrameInterpolation() {
   assert.equal(mid.index, idx)
   assert.equal(mid.nextIndex, idx + 1)
   assert.ok(Math.abs(mid.alpha - 0.5) < 1e-9)
+  assert.ok(
+    Array.isArray(mid.workers.w0?.sample?.threads) && mid.workers.w0.sample.threads.length === 17,
+    'interpolated worker sample preserves per-thread array',
+  )
 
   // Verify operator counters, rates, progress, KPI memory, CPU, peak edge
   const expBytesOutRate = ((fA.operators.n9.bytes_out_per_s ?? 0) + (fB.operators.n9.bytes_out_per_s ?? 0)) / 2
@@ -604,13 +653,13 @@ function testFrameInterpolation() {
 }
 
 function testSmoothingAndBurstDecayTail() {
-  // 1. Temporal smoothing dampens noisy 100ms tick wobble on Q9 probe spine
+  // 1. Temporal smoothing dampens noisy 20ms tick wobble on Q9 probe spine
   const q9Text = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
   const q9 = parseFlowJsonl(q9Text)
 
   const probeIndices = []
   for (let i = 0; i < q9.frames.length; i++) {
-    if (q9.timestamps[i] >= 12100 && q9.timestamps[i] <= 14400) {
+    if (q9.timestamps[i] >= 3875 && q9.timestamps[i] <= 4486) {
       probeIndices.push(i)
     }
   }
@@ -632,15 +681,15 @@ function testSmoothingAndBurstDecayTail() {
     `Gaussian smoothing cuts probe tick wobble by >55% (raw=${Math.round(rawJitterSum / 1e6)}M vs smooth=${Math.round(smoothJitterSum / 1e6)}M)`,
   )
 
-  // 2. 500ms persistence decay tail keeps brief Q9 bursts (supplier n3 active only at t=205ms) visible
+  // 2. 500ms persistence decay tail keeps brief Q9 bursts (supplier n3 active only at t=121ms) visible
   const atStart = computeSmoothedOperatorVisuals(q9, 0).n3
   assert.equal(atStart.active, false, 'n3 starts cleanly idle at t=0')
-  const atBurst = computeSmoothedOperatorVisuals(q9, 205).n3
-  assert.equal(atBurst.active, true, 'n3 is active during burst at t=205ms')
+  const atBurst = computeSmoothedOperatorVisuals(q9, 121).n3
+  assert.equal(atBurst.active, true, 'n3 is active during burst at t=121ms')
   assert.ok(atBurst.activity >= 0.8, 'n3 burst has strong visual opacity')
-  const atTail200 = computeSmoothedOperatorVisuals(q9, 405).n3
-  const atTail350 = computeSmoothedOperatorVisuals(q9, 555).n3
-  const atAfterDecay = computeSmoothedOperatorVisuals(q9, 205 + BURST_DECAY_MS + 100).n3
+  const atTail200 = computeSmoothedOperatorVisuals(q9, 321).n3
+  const atTail350 = computeSmoothedOperatorVisuals(q9, 471).n3
+  const atAfterDecay = computeSmoothedOperatorVisuals(q9, 121 + BURST_DECAY_MS + 100).n3
   assert.equal(atTail200.active, true, 'n3 remains visible 200ms after burst drops to 0')
   assert.equal(atTail350.active, true, 'n3 remains visible 350ms after burst drops to 0')
   assert.ok(
@@ -651,7 +700,7 @@ function testSmoothingAndBurstDecayTail() {
 
   // 3. Global fixed edge width invariance: unrelated edge changes never shift another edge's width
   const baseWidthN6 = computeEdgeStrokeWidth(
-    computeSmoothedOperatorVisuals(q9, 13423).n6.bytesOutPerS,
+    computeSmoothedOperatorVisuals(q9, 4059).n6.bytesOutPerS,
     null,
     q9.maxEdgeBytesPerS,
     q9.maxEdgeRowsPerS,
@@ -663,7 +712,7 @@ function testSmoothingAndBurstDecayTail() {
     }
   })
   const afterOtherEdgeDropWidthN6 = computeEdgeStrokeWidth(
-    computeSmoothedOperatorVisuals(alteredTrace, 13423).n6.bytesOutPerS,
+    computeSmoothedOperatorVisuals(alteredTrace, 4059).n6.bytesOutPerS,
     null,
     alteredTrace.maxEdgeBytesPerS,
     alteredTrace.maxEdgeRowsPerS,
@@ -700,57 +749,116 @@ function testSmoothingAndBurstDecayTail() {
 }
 
 function testSmartPacingAndPhases() {
-  const q9Text = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
-  const q9 = parseFlowJsonl(q9Text)
-  const sched = computeSmartPacingSchedule(q9)
+  // 1. Q9 (after #251, 20ms): Build (0–3.8s) · Probe surge (3.8–4.5s)
+  const q9AfterText = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
+  const q9After = parseFlowJsonl(q9AfterText)
+  const afterSched = computeSmartPacingSchedule(q9After)
 
-  assert.equal(sched.realDurationMs, q9.durationMs)
+  assert.equal(afterSched.realDurationMs, q9After.durationMs)
   assert.ok(
-    sched.virtualDurationMs >= 7000 && sched.virtualDurationMs <= 10500,
-    `Q9 smart virtual duration (${(sched.virtualDurationMs / 1000).toFixed(2)}s) sits cleanly in ~7–10s`,
+    afterSched.virtualDurationMs >= 4000 && afterSched.virtualDurationMs <= 6500,
+    `Q9 after251 virtual duration (${(afterSched.virtualDurationMs / 1000).toFixed(2)}s) stays crisp`,
   )
-  assert.ok(sched.slowMoBands.length >= 3, 'Q9 highlights brief build bursts, orders burst, and probe surge')
+  assert.ok(afterSched.slowMoBands.length >= 3, 'Q9 after251 highlights initial bursts, orders burst, and probe surge')
 
-  // Slow-mo (< 0.5x) on brief bursts & probe surge onset
-  const pInitBurst = getPacingAtTime(sched, 150)
-  const pOrdersBurst = getPacingAtTime(sched, 5464)
-  const pProbeOnset = getPacingAtTime(sched, 12050)
-  assert.equal(pInitBurst.regime, 'slowmo')
-  assert.ok(pInitBurst.speed < 0.5 && pInitBurst.speed === SMART_SLOWMO_SPEED, 'initial part/supplier/nation burst plays in 0.35x slow-mo')
-  assert.equal(pOrdersBurst.regime, 'slowmo')
-  assert.ok(pOrdersBurst.speed < 0.5, '5.92 GB/s orders burst plays in slow-mo')
-  assert.equal(pProbeOnset.regime, 'slowmo')
-  assert.ok(pProbeOnset.speed < 0.5, '6-edge probe surge onset plays in slow-mo')
+  assert.equal(getPacingAtTime(afterSched, 80).regime, 'slowmo', 'initial part/nation/supplier burst plays in 0.35x slow-mo')
+  assert.equal(getPacingAtTime(afterSched, 80).speed, SMART_SLOWMO_SPEED)
+  assert.equal(getPacingAtTime(afterSched, 3225).regime, 'slowmo', '10.7 GB/s orders burst plays in slow-mo')
+  assert.equal(getPacingAtTime(afterSched, 4059).regime, 'slowmo', '6-edge probe surge plays in slow-mo')
+  assert.equal(getPacingAtTime(afterSched, 1500).regime, 'cruise', 'long monotonous lineitem scan cruises smoothly')
 
-  // Fast-forward (>= 2.5x) on flatline stretches
-  const pFlatline = getPacingAtTime(sched, 9800)
-  assert.equal(pFlatline.regime, 'fastfwd')
-  assert.ok(pFlatline.speed >= 2.5, `flatline plays in fast-forward (${pFlatline.speed}x >= 2.5x)`)
+  const afterPhases = detectQueryPhases(q9After)
+  assert.deepEqual(
+    afterPhases.map((p) => p.kind),
+    ['build', 'probe'],
+    'Q9 after251 has no stall phase: Build + Probe surge',
+  )
+  assert.equal(formatPhaseRangeSec(afterPhases[0].startMs, afterPhases[0].endMs), '0\u20133.8s')
+  assert.equal(formatPhaseRangeSec(afterPhases[1].startMs, afterPhases[1].endMs), '3.8\u20134.5s')
 
-  // Composable with baseSpeed & Real-time toggle
-  const stepSmart1x = advanceSmartPlayhead(sched, 9800, 100, 1, true) - 9800
-  const stepSmart2x = advanceSmartPlayhead(sched, 9800, 100, 2, true) - 9800
-  const stepReal1x = advanceSmartPlayhead(sched, 9800, 100, 1, false) - 9800
+  // 2. Q9 (before #251, 20ms): single-thread stall (3.8–5.2s) MUST play at 1.0x normal speed (NEVER fast-forward!)
+  const q9BeforeText = readFileSync(path.join(samplesDir, 'q9-before251.real.jsonl'), 'utf8')
+  const q9Before = parseFlowJsonl(q9BeforeText)
+  const beforeSched = computeSmartPacingSchedule(q9Before)
+
+  assert.equal(beforeSched.realDurationMs, q9Before.durationMs)
+  assert.ok(
+    beforeSched.virtualDurationMs >= 5500 && beforeSched.virtualDurationMs <= 8000,
+    `Q9 before251 virtual duration (${(beforeSched.virtualDurationMs / 1000).toFixed(2)}s) preserves real stall feel`,
+  )
+  assert.ok(beforeSched.slowMoBands.length >= 3, 'Q9 before251 highlights initial bursts, orders burst, and probe surge')
+
+  for (const stallT of [3851, 4100, 4500, 5000, 5200]) {
+    const pac = getPacingAtTime(beforeSched, stallT)
+    assert.equal(pac.regime, 'normal', `before251 stall at ${stallT}ms must stay in normal regime (got ${pac.regime})`)
+    assert.equal(pac.speed, SMART_NORMAL_SPEED, `before251 stall at ${stallT}ms must play at 1.0x (got ${pac.speed}x)`)
+  }
+  assert.equal(getPacingAtTime(beforeSched, 5400).regime, 'slowmo', 'before251 probe surge plays in 0.35x slow-mo')
+
+  // Phase chapters on before251: Build (0–3.8s) · Single-thread agg (3.8–5.2s) · Probe surge (5.2–5.9s)
+  const beforePhases = detectQueryPhases(q9Before)
+  assert.deepEqual(
+    beforePhases.map((p) => p.kind),
+    ['build', 'stall', 'probe'],
+    'Q9 before251 detects Build, Single-thread agg stall, and Probe surge chapters',
+  )
+  assert.equal(beforePhases[1].labelEn, 'Single-thread agg')
+  assert.equal(beforePhases[1].labelZh, '单线程聚合')
+  assert.equal(formatPhaseRangeSec(beforePhases[0].startMs, beforePhases[0].endMs), '0\u20133.8s')
+  assert.equal(formatPhaseRangeSec(beforePhases[1].startMs, beforePhases[1].endMs), '3.8\u20135.2s')
+  assert.equal(formatPhaseRangeSec(beforePhases[2].startMs, beforePhases[2].endMs), '5.2\u20135.9s')
+  assert.equal(getPacingAtTime(beforeSched, beforePhases[1].jumpMs).speed, SMART_NORMAL_SPEED)
+  assert.ok(beforePhases[2].jumpMs >= 5250 && beforePhases[2].jumpMs <= 5300, 'Probe surge jump lands on active probe start')
+
+  // Composable with baseSpeed & Real-time toggle + piecewise slow-mo boundary deceleration
+  const stepSmart1x = advanceSmartPlayhead(beforeSched, 1500, 100, 1, true) - 1500
+  const stepSmart2x = advanceSmartPlayhead(beforeSched, 1500, 100, 2, true) - 1500
+  const stepReal1x = advanceSmartPlayhead(beforeSched, 1500, 100, 1, false) - 1500
   assert.ok(Math.abs(stepReal1x - 100) < 1e-6, 'Real-time mode advances strictly 1:1 with wall clock')
-  assert.ok(stepSmart1x >= 250, 'Smart mode fast-forwards flatline at >= 2.5x')
+  assert.ok(stepSmart1x >= 200, 'Smart mode cruises steady single-edge scan at >= 2.0x')
   assert.ok(Math.abs(stepSmart2x - stepSmart1x * 2) < 1e-6, 'Smart pacing composes linearly with 2x base speed')
 
-  // Piecewise integration hits slow-mo boundary cleanly without overshooting across burst
-  const beforeProbe = 11790
-  const afterCross = advanceSmartPlayhead(sched, beforeProbe, 100, 1, true)
-  assert.ok(afterCross > 11810 && afterCross < 11860, `piecewise step (${afterCross.toFixed(1)}ms) decelerates right at slow-mo boundary`)
+  // Inside stall, Smart 1x advances strictly 1:1 with wall clock (never fast-forwards!)
+  const stallStep = advanceSmartPlayhead(beforeSched, 4200, 100, 1, true) - 4200
+  assert.ok(Math.abs(stallStep - 100) < 1e-6, 'Smart 1x advances single-thread stall strictly at 1.0x')
 
-  // Phase chapter detection on Q9: Build (0–8.8s) · Flatline (8.8–11.9s) · Probe surge (11.9–14.6s)
-  const phases = detectQueryPhases(q9)
-  assert.deepEqual(
-    phases.map((p) => p.kind),
-    ['build', 'flatline', 'probe'],
-    'Q9 auto-detects Build, Flatline, and Probe surge chapters',
-  )
-  assert.equal(formatPhaseRangeSec(0, 8796), '0\u20138.8s')
-  assert.ok(phases[2].jumpMs >= 11800 && phases[2].jumpMs <= 12000, 'Probe surge jump lands right on active probe start')
+  // Piecewise integration decelerates cleanly right at slow-mo boundary (5236ms)
+  const beforeProbe = 5216
+  const afterCross = advanceSmartPlayhead(beforeSched, beforeProbe, 100, 1, true)
+  // 20ms at 1.0x -> hits 5236ms, remaining 80ms at 0.35x -> +28ms => 5264ms
+  assert.ok(afterCross > 5255 && afterCross < 5275, `piecewise step (${afterCross.toFixed(1)}ms) decelerates right at slow-mo boundary`)
 
-  // Verify Q1 smart pacing & phase detection
+  // 3. True zero-CPU idle flatline still fast-forwards at >= 2.5x
+  const idleLines = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        synthetic: false,
+        query: 'true-idle-flatline',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [
+          { id: 'n0', kind: 'ParquetScan', table: 'a', pipeline: 0, children: [] },
+          { id: 'n1', kind: 'HashJoin', pipeline: 1, children: ['n0'] },
+        ],
+      },
+    }),
+  ]
+  for (let t = 0; t <= 2000; t += 100) {
+    const n0b = t <= 300 ? t * 1000 : 300_000
+    const n1b = t >= 1600 ? (t - 1500) * 1000 : 0
+    const cpu = t > 300 && t < 1600 ? 0.0 : 0.8
+    idleLines.push(JSON.stringify({ t_ms: t, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: n0b, rows_out: n0b, bytes_in: n0b, bytes_out: n0b }))
+    idleLines.push(JSON.stringify({ t_ms: t, worker: 'w0', op: 'n1', kind: 'HashJoin', rows_in: n0b, rows_out: n1b, bytes_in: n0b, bytes_out: n1b }))
+    idleLines.push(JSON.stringify({ t_ms: t, worker: 'w0', op: null, mem_bytes: 1_000_000, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: cpu }))
+  }
+  const idleTrace = parseFlowJsonl(idleLines.join('\n'))
+  const idleSched = computeSmartPacingSchedule(idleTrace)
+  const pIdle = getPacingAtTime(idleSched, 900)
+  assert.equal(pIdle.regime, 'fastfwd', 'true 0%-CPU idle stretch still fast-forwards')
+  assert.ok(pIdle.speed >= 2.5)
+
+  // 4. Verify Q1 smart pacing & phase detection
   const q1Text = readFileSync(path.join(samplesDir, 'q1.real.jsonl'), 'utf8')
   const q1 = parseFlowJsonl(q1Text)
   const q1Sched = computeSmartPacingSchedule(q1)
@@ -761,6 +869,7 @@ function testSmartPacingAndPhases() {
 
 testRealSampleQ1()
 testRealSampleQ9()
+testRealSampleQ9Before251()
 testMockMultiWorkerQ1()
 testMockMultiWorkerQ9()
 testGapDetectionAndNoInterpolation()

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { FlowPlanNode, ParsedFlowTrace } from './parser.ts'
+import type { FlowFrame, FlowPlanNode, ParsedFlowTrace } from './parser.ts'
 
 export type PacingRegime = 'slowmo' | 'normal' | 'cruise' | 'fastfwd'
 
@@ -36,7 +36,7 @@ export interface SmartPacingSchedule {
   virtualDurationMs: number
 }
 
-export type QueryPhaseKind = 'build' | 'flatline' | 'probe' | 'scan' | 'finish'
+export type QueryPhaseKind = 'build' | 'stall' | 'flatline' | 'probe' | 'scan' | 'finish'
 
 export interface QueryPhase {
   id: string
@@ -53,11 +53,138 @@ export const SMART_NORMAL_SPEED = 1.0
 export const SMART_CRUISE_SPEED = 2.4
 export const SMART_FASTFWD_SPEED = 3.8
 
-const BRIEF_BURST_MAX_MS = 650
-const SURGE_HOLD_MS = 560
+const BRIEF_BURST_MAX_MS = 700
+const SURGE_HOLD_MS = 700
 const IDLE_MIN_STRETCH_MS = 350
-const STEADY_LONG_TRACE_MS = 4500
+const STALL_MIN_STRETCH_MS = 400
+const STEADY_LONG_TRACE_MS = 4000
 const SLOWMO_GAP_MERGE_MS = 150
+
+interface FrameThreadHeat {
+  hasThreads: boolean
+  totalThreads: number
+  hotThreads: number
+  coldThreads: number
+  dominantHotOp: string | null
+}
+
+function analyzeFrameThreadHeat(frame: FlowFrame): FrameThreadHeat {
+  let totalThreads = 0
+  let hotThreads = 0
+  let coldThreads = 0
+  const hotOpCounts = new Map<string, number>()
+
+  for (const w of Object.values(frame.workers)) {
+    const threads = w.sample?.threads
+    if (!threads || threads.length === 0) continue
+    totalThreads += threads.length
+    for (const th of threads) {
+      if (th.cpu_busy >= 0.25) {
+        hotThreads++
+        if (th.op) {
+          hotOpCounts.set(th.op, (hotOpCounts.get(th.op) ?? 0) + 1)
+        }
+      } else if (th.cpu_busy < 0.05) {
+        coldThreads++
+      }
+    }
+  }
+
+  let dominantHotOp: string | null = null
+  let dominantCount = 0
+  for (const [op, cnt] of hotOpCounts.entries()) {
+    if (cnt > dominantCount) {
+      dominantCount = cnt
+      dominantHotOp = op
+    }
+  }
+
+  return {
+    hasThreads: totalThreads > 0,
+    totalThreads,
+    hotThreads,
+    coldThreads,
+    dominantHotOp,
+  }
+}
+
+/**
+ * Returns true when a frame exhibits a single-threaded / low-parallelism stall
+ * (near-zero edge flow with 1–2 hot threads + the rest cold, or fallback
+ * `0.02 < cpu_busy < 0.15` when per-thread samples are absent).
+ */
+function isSingleThreadStallCandidate(
+  frame: FlowFrame,
+  hasEdgeFlow: boolean,
+  maxEdgeBytesPerS: number,
+  heat: FrameThreadHeat,
+): boolean {
+  const nearZeroEdge =
+    !hasEdgeFlow || frame.peak_edge_bytes_per_s < Math.max(1e6, maxEdgeBytesPerS * 0.002)
+  if (!nearZeroEdge) return false
+
+  if (heat.hasThreads && heat.totalThreads >= 4) {
+    return (
+      heat.hotThreads >= 1 &&
+      heat.hotThreads <= 2 &&
+      heat.coldThreads >= Math.max(3, heat.totalThreads - 2)
+    )
+  }
+  return frame.mean_cpu_busy > 0.02 && frame.mean_cpu_busy < 0.15
+}
+
+/**
+ * Returns true when a frame is truly idle (zero edge flow, not a single-thread
+ * stall, and near-zero CPU / zero hot threads).
+ */
+function isTrueIdleCandidate(
+  frame: FlowFrame,
+  hasEdgeFlow: boolean,
+  isStall: boolean,
+  heat: FrameThreadHeat,
+): boolean {
+  if (hasEdgeFlow || isStall) return false
+  if (heat.hasThreads && heat.totalThreads >= 4) {
+    return heat.hotThreads === 0 && frame.mean_cpu_busy <= 0.02
+  }
+  return frame.mean_cpu_busy <= 0.02
+}
+
+/**
+ * Detects contiguous single-threaded stall stretches (`>= STALL_MIN_STRETCH_MS`).
+ */
+function detectSingleThreadStallFrames(
+  trace: ParsedFlowTrace,
+  frameHasEdgeFlow: boolean[],
+  frameHeat: FrameThreadHeat[],
+): boolean[] {
+  const n = trace.frames.length
+  const ts = trace.timestamps
+  const isStall = new Array<boolean>(n).fill(false)
+  let runStart = -1
+
+  for (let i = 0; i <= n; i++) {
+    const cand =
+      i < n &&
+      isSingleThreadStallCandidate(
+        trace.frames[i],
+        frameHasEdgeFlow[i],
+        trace.maxEdgeBytesPerS,
+        frameHeat[i],
+      )
+    if (cand && runStart === -1) {
+      runStart = i
+    } else if (!cand && runStart !== -1) {
+      const runEnd = i - 1
+      const startIdx = runStart === 0 && runEnd > 0 ? 1 : runStart
+      if (ts[runEnd] - ts[startIdx] >= STALL_MIN_STRETCH_MS) {
+        for (let k = startIdx; k <= runEnd; k++) isStall[k] = true
+      }
+      runStart = -1
+    }
+  }
+  return isStall
+}
 
 interface DirectedEdgeRef {
   id: string
@@ -78,11 +205,13 @@ function collectDirectedEdges(plan: FlowPlanNode[]): DirectedEdgeRef[] {
 /**
  * Computes a deterministic per-segment smart pacing schedule over the trace's
  * real timeline:
- * - High-activity surges, brief build bursts (<= 650 ms), and sharp phase
- *   transitions automatically play at 0.35x slow-motion.
- * - Long idle / flatline stretches automatically fast-forward at 3.5x.
- * - Long single-edge steady stretches cruise smoothly at 2.2x so long queries
- *   complete in an engaging ~7–10s while short queries stay near 1.0x.
+ * - High-activity surges, brief bursts (<= 700 ms), and sharp phase transitions
+ *   automatically play at 0.35x slow-motion.
+ * - Single-threaded stall / low-parallelism coordinator stretches (>= 400 ms)
+ *   play strictly at 1.0x normal speed so viewers feel the real stall duration.
+ * - Truly idle flatline stretches (zero edge flow + near-zero CPU) fast-forward
+ *   at 3.8x.
+ * - Long single-edge steady stretches cruise smoothly at 2.4x on longer traces.
  */
 export function computeSmartPacingSchedule(trace: ParsedFlowTrace): SmartPacingSchedule {
   const n = trace.frames.length
@@ -217,35 +346,63 @@ export function computeSmartPacingSchedule(trace: ParsedFlowTrace): SmartPacingS
     }
   }
 
-  // Merge tiny gaps (<= SLOWMO_GAP_MERGE_MS) between adjacent slow-mo windows for crisp bands.
+  // Detect single-threaded stall stretches (>= 400 ms): always play at 1.0x normal speed!
+  const frameHasEdgeFlow = activeEdgeCount.map((c) => c > 0)
+  const frameHeat = trace.frames.map((f) => analyzeFrameThreadHeat(f))
+  const isStallFrame = detectSingleThreadStallFrames(trace, frameHasEdgeFlow, frameHeat)
+  const isStallInterval = new Array<boolean>(intervalCount).fill(false)
   for (let i = 0; i < intervalCount; i++) {
-    if (isSlowMo[i]) continue
+    isStallInterval[i] = isStallFrame[i] && isStallFrame[i + 1]
+  }
+
+  // Never mark a single-threaded stall interval as slow-mo or fast-forward.
+  for (let i = 0; i < intervalCount; i++) {
+    if (isStallInterval[i]) isSlowMo[i] = false
+  }
+
+  // Merge tiny gaps (<= SLOWMO_GAP_MERGE_MS) between adjacent slow-mo windows for crisp bands,
+  // without ever bridging across a single-threaded stall interval.
+  for (let i = 0; i < intervalCount; i++) {
+    if (isSlowMo[i] || isStallInterval[i]) continue
     let prevSlow = i - 1
     while (prevSlow >= 0 && !isSlowMo[prevSlow]) prevSlow--
     let nextSlow = i + 1
     while (nextSlow < intervalCount && !isSlowMo[nextSlow]) nextSlow++
     if (prevSlow >= 0 && nextSlow < intervalCount) {
       const gapMs = ts[nextSlow] - ts[prevSlow + 1]
-      if (gapMs <= SLOWMO_GAP_MERGE_MS) {
+      let crossesStall = false
+      for (let k = prevSlow + 1; k < nextSlow; k++) {
+        if (isStallInterval[k]) {
+          crossesStall = true
+          break
+        }
+      }
+      if (!crossesStall && gapMs <= SLOWMO_GAP_MERGE_MS) {
         for (let k = prevSlow + 1; k < nextSlow; k++) isSlowMo[k] = true
       }
     }
   }
 
-  // Identify contiguous zero-edge-flow idle stretches >= IDLE_MIN_STRETCH_MS.
+  // Identify contiguous truly-idle stretches >= IDLE_MIN_STRETCH_MS (never fast-forward
+  // single-threaded stalls or high-CPU parallel hash-table build phases!).
   const isIdleInterval = new Array<boolean>(intervalCount).fill(false)
   for (let i = 0; i < intervalCount; i++) {
-    // An interval [i, i+1] is zero-flow if neither endpoint has active edge flow.
-    // Note: frame i+1 represents the delta during (ts[i], ts[i+1]], so activeEdgeCount[i+1] === 0
-    // means zero dataflow occurred across that interval.
-    isIdleInterval[i] = activeEdgeCount[i + 1] === 0 && activeEdgeCount[i] === 0
+    if (isStallInterval[i]) continue
+    const idleA = isTrueIdleCandidate(trace.frames[i], frameHasEdgeFlow[i], isStallFrame[i], frameHeat[i])
+    const idleB = isTrueIdleCandidate(
+      trace.frames[i + 1],
+      frameHasEdgeFlow[i + 1],
+      isStallFrame[i + 1],
+      frameHeat[i + 1],
+    )
+    isIdleInterval[i] = idleA && idleB
   }
 
   const isLongIdle = new Array<boolean>(intervalCount).fill(false)
   {
     let runStart = -1
     for (let i = 0; i <= intervalCount; i++) {
-      const idle = i < intervalCount && isIdleInterval[i] && !isSlowMo[i]
+      const idle = i < intervalCount && isIdleInterval[i] && !isSlowMo[i] && !isStallInterval[i]
       if (idle && runStart === -1) {
         runStart = i
       } else if (!idle && runStart !== -1) {
@@ -258,7 +415,7 @@ export function computeSmartPacingSchedule(trace: ParsedFlowTrace): SmartPacingS
     }
   }
 
-  // Identify long monotonous single/dual-edge steady runs on longer traces (> 4.5s).
+  // Identify long monotonous single/dual-edge steady runs on longer traces (> 4.0s).
   const isSteadyCruise = new Array<boolean>(intervalCount).fill(false)
   if (trace.durationMs > STEADY_LONG_TRACE_MS) {
     let runStart = -1
@@ -267,6 +424,7 @@ export function computeSmartPacingSchedule(trace: ParsedFlowTrace): SmartPacingS
       const eligible =
         i < intervalCount &&
         !isSlowMo[i] &&
+        !isStallInterval[i] &&
         !isLongIdle[i] &&
         activeEdgeCount[i + 1] > 0 &&
         activeEdgeCount[i + 1] <= 2
@@ -299,7 +457,10 @@ export function computeSmartPacingSchedule(trace: ParsedFlowTrace): SmartPacingS
 
     let regime: PacingRegime = 'normal'
     let speed = SMART_NORMAL_SPEED
-    if (isSlowMo[i]) {
+    if (isStallInterval[i]) {
+      regime = 'normal'
+      speed = SMART_NORMAL_SPEED
+    } else if (isSlowMo[i]) {
       regime = 'slowmo'
       speed = SMART_SLOWMO_SPEED
     } else if (isLongIdle[i]) {
@@ -476,9 +637,9 @@ export function detectQueryPhases(trace: ParsedFlowTrace): QueryPhase[] {
   const ts = trace.timestamps
   const edges = collectDirectedEdges(plan)
 
-  // Per-frame edge activity & flatline detection.
+  // Per-frame edge activity, single-threaded stall, and true-idle flatline detection.
   const frameHasEdgeFlow = new Array<boolean>(n).fill(false)
-  const frameFlatlineCandidate = new Array<boolean>(n).fill(false)
+  const frameHeat = new Array<FrameThreadHeat>(n)
   for (let i = 0; i < n; i++) {
     const f = trace.frames[i]
     let anyEdge = false
@@ -490,10 +651,22 @@ export function detectQueryPhases(trace: ParsedFlowTrace): QueryPhase[] {
       }
     }
     frameHasEdgeFlow[i] = anyEdge
-    frameFlatlineCandidate[i] = !anyEdge && f.mean_cpu_busy < 0.15
+    frameHeat[i] = analyzeFrameThreadHeat(f)
   }
 
-  // Mark long flatline stretches (>= 900 ms) so brief 1-frame pauses don't split phases.
+  const isStallFrame = detectSingleThreadStallFrames(trace, frameHasEdgeFlow, frameHeat)
+
+  const frameFlatlineCandidate = new Array<boolean>(n).fill(false)
+  for (let i = 0; i < n; i++) {
+    frameFlatlineCandidate[i] = isTrueIdleCandidate(
+      trace.frames[i],
+      frameHasEdgeFlow[i],
+      isStallFrame[i],
+      frameHeat[i],
+    )
+  }
+
+  // Mark long truly-idle flatline stretches (>= 900 ms) so brief pauses don't split phases.
   const isFlatlineFrame = new Array<boolean>(n).fill(false)
   {
     let runStart = -1
@@ -533,7 +706,9 @@ export function detectQueryPhases(trace: ParsedFlowTrace): QueryPhase[] {
         probeStarted = true
       }
 
-      if (isFlatlineFrame[i]) {
+      if (isStallFrame[i]) {
+        frameKind[i] = 'stall'
+      } else if (isFlatlineFrame[i]) {
         frameKind[i] = 'flatline'
       } else if (!probeStarted) {
         frameKind[i] = 'build'
@@ -559,17 +734,31 @@ export function detectQueryPhases(trace: ParsedFlowTrace): QueryPhase[] {
     const merged: Array<{ kind: QueryPhaseKind; startIdx: number; endIdx: number }> = []
     for (const run of rawRuns) {
       const dur = ts[run.endIdx] - ts[run.startIdx]
-      if (merged.length > 0 && dur < 200 && run.kind !== 'probe') {
+      if (merged.length > 0 && dur < 200 && run.kind !== 'probe' && run.kind !== 'stall') {
         merged[merged.length - 1].endIdx = run.endIdx
       } else {
         merged.push({ ...run })
       }
     }
 
-    // Expand boundaries cleanly so phases tile [minT, maxT] continuously.
+    // Compute clean contiguous phase boundaries [minT, maxT]. Because each probe frame's
+    // rate represents the interval (ts[startIdx - 1], ts[startIdx]], anchor a probe
+    // phase's start boundary to ts[startIdx - 1] so a preceding build or stall ends
+    // cleanly at its last observed tick (e.g. 3.8–5.2s on before251).
+    const planHasAgg = plan.some((p) => p.kind.toLowerCase().includes('agg'))
+    const boundaries: number[] = merged.map((run, idx) => {
+      if (idx === 0) return trace.minT
+      if (run.kind === 'probe' && run.startIdx > 0) {
+        const prevStartMs = ts[merged[idx - 1].startIdx]
+        const candidate = ts[run.startIdx - 1]
+        if (candidate > prevStartMs) return candidate
+      }
+      return ts[run.startIdx]
+    })
+
     const phases: QueryPhase[] = merged.map((run, idx) => {
-      const startMs = idx === 0 ? trace.minT : ts[run.startIdx]
-      const endMs = idx === merged.length - 1 ? trace.maxT : ts[merged[idx + 1].startIdx]
+      const startMs = boundaries[idx]
+      const endMs = idx === merged.length - 1 ? trace.maxT : boundaries[idx + 1]
       let jumpMs = startMs
       if (run.kind === 'probe') {
         // Jump straight to the first frame with active probe edges so the user sees live flow.
@@ -579,9 +768,36 @@ export function detectQueryPhases(trace: ParsedFlowTrace): QueryPhase[] {
             break
           }
         }
+      } else if (run.kind === 'stall') {
+        // Land cleanly inside the stall at 1.0x normal speed.
+        jumpMs = ts[Math.min(run.endIdx, run.startIdx + 1)]
       }
+
+      // Label single-threaded stalls accurately when the active thread runs an aggregate.
+      let stallLabel = { en: 'Single-thread stall', zh: '单线程阻塞' }
+      if (run.kind === 'stall') {
+        const opHits = new Map<string, number>()
+        for (let i = run.startIdx; i <= run.endIdx; i++) {
+          const dom = frameHeat[i].dominantHotOp
+          if (dom) opHits.set(dom, (opHits.get(dom) ?? 0) + 1)
+        }
+        let topOp: string | null = null
+        let topCnt = 0
+        for (const [op, cnt] of opHits.entries()) {
+          if (cnt > topCnt) {
+            topCnt = cnt
+            topOp = op
+          }
+        }
+        const topKind = topOp ? (nodeById.get(topOp)?.kind.toLowerCase() ?? '') : ''
+        if (topKind.includes('agg') || (!topOp && planHasAgg)) {
+          stallLabel = { en: 'Single-thread agg', zh: '单线程聚合' }
+        }
+      }
+
       const labels: Record<QueryPhaseKind, { en: string; zh: string }> = {
         build: { en: 'Build', zh: '构建' },
+        stall: stallLabel,
         flatline: { en: 'Flatline', zh: '静默期' },
         probe: { en: 'Probe surge', zh: '探测爆发' },
         scan: { en: 'Scan', zh: '扫描' },

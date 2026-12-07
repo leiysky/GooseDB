@@ -21,6 +21,7 @@ import {
   type SampleGap,
   type WorkerSamplePoint,
   type WorkerSummaryAtTime,
+  type WorkerThreadSample,
 } from './parser.ts'
 
 export interface InterpolatedOperatorState extends OperatorAggregateAtTime {
@@ -99,8 +100,11 @@ function getSmoothedCache(trace: ParsedFlowTrace): SmoothedTraceCache {
     segmentIds[i] = seg
   }
 
-  const maxRadiusMs = SMOOTH_SIGMA_MS * 3
-  const twoSigmaSq = 2 * SMOOTH_SIGMA_MS * SMOOTH_SIGMA_MS
+  // Scale Gaussian kernel gently with sample cadence so 20 ms traces keep short
+  // bursts crisp while 100 ms traces retain the full 125 ms sigma (~294 ms FWHM).
+  const sigmaMs = Math.max(55, Math.min(SMOOTH_SIGMA_MS, trace.header.sample_ms * 2.8))
+  const maxRadiusMs = sigmaMs * 3
+  const twoSigmaSq = 2 * sigmaMs * sigmaMs
   const byOp: Record<string, SmoothedOpPoint[]> = {}
 
   for (const node of trace.header.plan) {
@@ -385,6 +389,46 @@ function interpolateOperatorSample(
   return a ?? b
 }
 
+function interpolateWorkerThreads(
+  a: WorkerThreadSample[] | undefined,
+  b: WorkerThreadSample[] | undefined,
+  alpha: number,
+): WorkerThreadSample[] | undefined {
+  if (!a && !b) return undefined
+  if (!a) return b
+  if (!b) return a
+  const mapB = new Map<string, WorkerThreadSample>()
+  for (const th of b) mapB.set(th.id, th)
+  const seen = new Set<string>()
+  const merged: WorkerThreadSample[] = []
+  for (const thA of a) {
+    seen.add(thA.id)
+    const thB = mapB.get(thA.id)
+    if (thB) {
+      merged.push({
+        id: thA.id,
+        cpu_busy: Math.max(0, Math.min(1, lerp(thA.cpu_busy, thB.cpu_busy, alpha))),
+        op: alpha < 0.5 ? thA.op : thB.op,
+      })
+    } else {
+      merged.push({
+        id: thA.id,
+        cpu_busy: Math.max(0, Math.min(1, lerp(thA.cpu_busy, 0, alpha))),
+        op: alpha < 0.5 ? thA.op : null,
+      })
+    }
+  }
+  for (const thB of b) {
+    if (seen.has(thB.id)) continue
+    merged.push({
+      id: thB.id,
+      cpu_busy: Math.max(0, Math.min(1, lerp(0, thB.cpu_busy, alpha))),
+      op: alpha < 0.5 ? null : thB.op,
+    })
+  }
+  return merged
+}
+
 function interpolateWorkerSample(
   a: WorkerSamplePoint,
   b: WorkerSamplePoint,
@@ -405,6 +449,10 @@ function interpolateWorkerSample(
   }
   if (a.prefetch_bytes !== undefined || b.prefetch_bytes !== undefined) {
     sample.prefetch_bytes = lerp(a.prefetch_bytes ?? 0, b.prefetch_bytes ?? 0, alpha)
+  }
+  const threads = interpolateWorkerThreads(a.threads, b.threads, alpha)
+  if (threads !== undefined) {
+    sample.threads = threads
   }
   return sample
 }

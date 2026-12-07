@@ -42,6 +42,12 @@ export interface RawOperatorSample {
   bytes_out: number
 }
 
+export interface WorkerThreadSample {
+  id: string
+  cpu_busy: number
+  op: string | null
+}
+
 export interface RawWorkerSample {
   t_ms: number
   worker: string
@@ -51,6 +57,7 @@ export interface RawWorkerSample {
   s3_bytes_read: number
   prefetch_bytes?: number
   cpu_busy: number
+  threads?: WorkerThreadSample[]
 }
 
 /**
@@ -91,6 +98,7 @@ export interface WorkerSamplePoint {
   s3_bytes_read: number
   prefetch_bytes?: number
   cpu_busy: number
+  threads?: WorkerThreadSample[]
   // Derived S3 interval volume & rate (from adjacent non-gap sample)
   s3_interval_bytes: number
   s3_bytes_per_s: number | null
@@ -177,6 +185,8 @@ export interface ParsedFlowTrace {
   maxS3Bytes: number
   maxEdgeBytesPerS: number
   maxEdgeRowsPerS: number
+  /** Observed worker thread count when per-thread samples are present (0 if absent). */
+  workerCoreCount: number
   /** Final cumulative operator totals across all workers. */
   operatorFinals: Record<string, { rows_in: number; rows_out: number; bytes_in: number; bytes_out: number }>
 }
@@ -191,6 +201,20 @@ function asFiniteNumber(value: unknown, fallback = 0): number {
 function asNonNegative(value: unknown, fallback = 0): number {
   const n = asFiniteNumber(value, fallback)
   return n < 0 ? 0 : n
+}
+
+function parseThreadSamples(raw: unknown): WorkerThreadSample[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: WorkerThreadSample[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    if (typeof obj.id !== 'string' || obj.id.length === 0) continue
+    const cpuBusy = Math.max(0, Math.min(1, asFiniteNumber(obj.cpu_busy, 0)))
+    const op = typeof obj.op === 'string' && obj.op.length > 0 ? obj.op : null
+    out.push({ id: obj.id, cpu_busy: cpuBusy, op })
+  }
+  return out
 }
 
 function parsePlanNode(raw: unknown, idx: number): FlowPlanNode {
@@ -325,6 +349,10 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
       if (typeof rec.prefetch_bytes === 'number' && Number.isFinite(rec.prefetch_bytes)) {
         sample.prefetch_bytes = asNonNegative(rec.prefetch_bytes)
       }
+      const threads = parseThreadSamples(rec.threads)
+      if (threads !== undefined) {
+        sample.threads = threads
+      }
       rawWorkers.push(sample)
     } else if (typeof rec.op === 'string' && rec.op.length > 0) {
       rawOps.push({
@@ -457,6 +485,9 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
       }
       if (cur.prefetch_bytes !== undefined) {
         point.prefetch_bytes = cur.prefetch_bytes
+      }
+      if (cur.threads !== undefined) {
+        point.threads = cur.threads
       }
       points.push(point)
       byTime.set(cur.t_ms, point)
@@ -768,6 +799,26 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     }
   })
 
+  // Derive worker core count from per-thread samples when available.
+  const observedThreadIds = new Set<string>()
+  for (const pts of Object.values(workerSeries)) {
+    for (const pt of pts) {
+      if (pt.threads) {
+        for (const th of pt.threads) observedThreadIds.add(th.id)
+      }
+    }
+  }
+  let workerCoreCount = 0
+  if (observedThreadIds.size > 0) {
+    const gooseWorkers = Array.from(observedThreadIds).filter((id) => id.startsWith('goose-worker-'))
+    if (gooseWorkers.length > 0) {
+      workerCoreCount = gooseWorkers.length
+    } else {
+      const nonMain = Array.from(observedThreadIds).filter((id) => id !== 'main')
+      workerCoreCount = nonMain.length > 0 ? nonMain.length : observedThreadIds.size
+    }
+  }
+
   return {
     header: finalHeader,
     timestamps,
@@ -785,6 +836,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     maxS3Bytes,
     maxEdgeBytesPerS,
     maxEdgeRowsPerS,
+    workerCoreCount,
     operatorFinals,
   }
 }
