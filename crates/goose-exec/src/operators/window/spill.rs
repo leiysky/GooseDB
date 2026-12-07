@@ -2335,4 +2335,189 @@ mod tests {
         drop(actual);
         assert_eq!(pool.reserved_bytes(), 0);
     }
+
+    #[test]
+    fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
+        let label_count = 4_096usize;
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..label_count)
+                    .map(|i| {
+                        ScalarValue::Utf8(format!(
+                            "shared_slab_survivor_payload_{i:06}_padding_0123456789abcdef"
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let mut slab_bytes = 0usize;
+        labels.visit_allocations(&mut |_, bytes| slab_bytes += bytes);
+        assert!(slab_bytes > 200 * 1024);
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("metric", DataType::Int64, false),
+        ]));
+        let mk_batch = |metric_base: i64| {
+            let rows = 64usize;
+            let grps = vec![ScalarValue::Int64(0); rows];
+            let indices: Vec<u32> = (0..rows).map(|r| (r % label_count) as u32).collect();
+            let metrics: Vec<_> = (0..rows)
+                .map(|r| ScalarValue::Int64(metric_base + r as i64))
+                .collect();
+            RowVector::new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &grps).unwrap()),
+                    Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                        indices: goose_vector::AlignedBuffer::from_slice(&indices),
+                        values: Arc::clone(&labels),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &metrics).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+
+        // 1. Dropping earlier batches and their reservations while later batches still hold the
+        //    shared `Arc` slab must keep `pool.reserved_bytes() >= slab_bytes` until the very last
+        //    surviving owner drops.
+        let pool = MemoryPool::new(4 << 20);
+        let mut batches = vec![mk_batch(0), mk_batch(1_000), mk_batch(2_000)];
+        let mut charges: Vec<MemoryReservation> = batches
+            .iter()
+            .map(|b| charge_batch(b, Some(pool.clone()), "WindowExec", None).unwrap())
+            .collect();
+        let charged_all = pool.reserved_bytes();
+        assert!(charged_all >= slab_bytes);
+        assert!(charged_all < slab_bytes * 2);
+        assert_eq!(Arc::strong_count(&labels), 4); // test local + 3 batches
+
+        batches.remove(0);
+        charges.remove(0);
+        assert_eq!(Arc::strong_count(&labels), 3);
+        assert!(
+            pool.reserved_bytes() >= slab_bytes,
+            "dropping batch 0 must not release shared slab held by surviving batches: reserved={} slab={}",
+            pool.reserved_bytes(),
+            slab_bytes
+        );
+
+        batches.remove(0);
+        charges.remove(0);
+        assert_eq!(Arc::strong_count(&labels), 2);
+        assert!(
+            pool.reserved_bytes() >= slab_bytes,
+            "dropping batch 1 must not release shared slab held by final surviving batch: reserved={} slab={}",
+            pool.reserved_bytes(),
+            slab_bytes
+        );
+
+        // 2. Running `compact_prefix` on both a single batch (where `take` may retain `labels`) and
+        //    multiple batches (where `RowVector::concat` materializes the surviving rows into fresh
+        //    flat strings and releases `labels`): whenever any surviving batch still holds `labels`
+        //    (`strong_count > 1`), both `pool.reserved_bytes()` and `buffered_bytes` must stay >=
+        //    `slab_bytes`; when all references are released (`strong_count == 1`), reservation
+        //    tracks the materialized survivors accurately.
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("metric"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }];
+        let out_schema =
+            Arc::new(WindowExpr::stage_schema(&exprs, Some(4), &input_schema).unwrap());
+        let config = ExecutionConfig::default().with_num_drivers(2);
+        let check = || Ok(());
+        let stage = WindowStage {
+            input_schema: Arc::clone(&input_schema),
+            exprs: &exprs,
+            limit: Some(4),
+            schema: out_schema,
+            config: &config,
+            pool: Some(pool.clone()),
+            runtime: None,
+            metrics: OperatorMetrics::new_arc(),
+            cancelled: None,
+            parent_cancelled: None,
+            check_cancelled: &check,
+        };
+
+        let mut single_seen = TableSet::default();
+        let mut single_bytes: usize = batches
+            .iter()
+            .map(|b| batch_unique_bytes(b, &mut single_seen))
+            .sum();
+        assert!(stage
+            .compact_prefix(
+                &mut batches,
+                &mut charges,
+                &mut single_seen,
+                &mut single_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap());
+        assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 4);
+        if Arc::strong_count(&labels) > 1 {
+            assert!(
+                pool.reserved_bytes() >= slab_bytes && single_bytes >= slab_bytes,
+                "retained dictionary slab must remain charged: reserved={} buffered={} slab={}",
+                pool.reserved_bytes(),
+                single_bytes,
+                slab_bytes
+            );
+        } else {
+            assert!(pool.reserved_bytes() >= single_bytes);
+        }
+        drop(charges);
+        drop(batches);
+        assert_eq!(Arc::strong_count(&labels), 1);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        let mut multi_batches = vec![mk_batch(1_000), mk_batch(2_000)];
+        let mut multi_charges: Vec<_> = multi_batches
+            .iter()
+            .map(|b| charge_batch(b, Some(pool.clone()), "WindowExec", None).unwrap())
+            .collect();
+        let mut seen = TableSet::default();
+        let mut buffered_bytes: usize = multi_batches
+            .iter()
+            .map(|b| batch_unique_bytes(b, &mut seen))
+            .sum();
+        assert!(stage
+            .compact_prefix(
+                &mut multi_batches,
+                &mut multi_charges,
+                &mut seen,
+                &mut buffered_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap());
+        assert_eq!(
+            multi_batches
+                .iter()
+                .map(RowVector::active_rows)
+                .sum::<usize>(),
+            4
+        );
+        if Arc::strong_count(&labels) > 1 {
+            assert!(pool.reserved_bytes() >= slab_bytes && buffered_bytes >= slab_bytes);
+        } else {
+            assert!(pool.reserved_bytes() >= buffered_bytes);
+        }
+        drop(multi_charges);
+        drop(multi_batches);
+        assert_eq!(Arc::strong_count(&labels), 1);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
