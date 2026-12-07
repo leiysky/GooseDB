@@ -1352,6 +1352,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sql",
  "goose-vector",
+ "libc",
  "log",
  "parking_lot 0.13.0",
  "s1",

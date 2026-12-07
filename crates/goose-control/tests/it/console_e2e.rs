@@ -336,6 +336,9 @@ async fn console_html_includes_six_pages_without_external_assets() {
                     "default_timeout_ms": null,
                     "scratch_enabled": false,
                     "object_cache_enabled": false,
+                    "max_cell_input_rows": 1_000_000,
+                    "max_cell_input_bytes": 134_217_728,
+                    "notebooks_enabled": false,
                 })
             );
         }
@@ -410,6 +413,9 @@ async fn console_reports_the_coordinators_scoped_sandbox_settings() {
             "default_timeout_ms": 1500,
             "scratch_enabled": true,
             "object_cache_enabled": true,
+            "max_cell_input_rows": 1_000_000,
+            "max_cell_input_bytes": 134_217_728,
+            "notebooks_enabled": false,
         })
     );
     http_server.stop().await;

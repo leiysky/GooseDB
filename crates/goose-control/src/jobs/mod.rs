@@ -996,26 +996,60 @@ impl JobManager {
                 req.inputs.len()
             )));
         }
+        // Per-request workspace settings are untrusted: they may only tighten below the server cap.
         let max_rows = req
             .workspace
             .as_ref()
             .and_then(|w| w.max_cell_input_rows().ok().flatten())
-            .unwrap_or(self.options.max_input_rows);
+            .map_or(self.options.max_input_rows, |req_cap| {
+                req_cap.min(self.options.max_input_rows)
+            });
         let max_bytes = req
             .workspace
             .as_ref()
             .and_then(|w| w.max_cell_input_bytes().ok().flatten())
-            .unwrap_or(self.options.max_input_bytes);
+            .map_or(self.options.max_input_bytes, |req_cap| {
+                req_cap.min(self.options.max_input_bytes)
+            });
 
         let mut seen_lower = std::collections::HashSet::with_capacity(req.inputs.len());
-        let mut total_rows: usize = 0;
-        let mut total_bytes: usize = 0;
-        let mut bound_sources: Vec<(String, Arc<dyn goose_io::TableSource>)> =
-            Vec::with_capacity(req.inputs.len());
+        let catalog_view = control.catalog_view();
+        let active_db = req
+            .workspace
+            .as_ref()
+            .and_then(|w| w.database.as_deref())
+            .map(str::to_ascii_lowercase);
 
         {
             let state = control.catalog.read_state();
             let effective = state.session.effective_catalog();
+            let is_sample_qualified = |full: &str, ns: Option<&str>| -> bool {
+                let lower = full.to_ascii_lowercase();
+                let ns_lower = ns.map(str::to_ascii_lowercase);
+                lower.starts_with("sample.")
+                    || ns_lower
+                        .as_deref()
+                        .is_some_and(|n| n == "sample" || n.starts_with("sample."))
+            };
+            let matches_name = |full: &str, ns: Option<&str>, alias: &str| -> bool {
+                if full.eq_ignore_ascii_case(alias) {
+                    return true;
+                }
+                let sample = is_sample_qualified(full, ns);
+                if sample {
+                    let active_matches = active_db.as_deref().is_some_and(|db| {
+                        full.to_ascii_lowercase().starts_with(&format!("{db}."))
+                            || ns.is_some_and(|n| n.eq_ignore_ascii_case(db))
+                    });
+                    if !active_matches {
+                        return false;
+                    }
+                }
+                full.rsplit('.')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(alias))
+            };
+
             for alias in req.inputs.keys() {
                 if !is_valid_cell_alias(alias) {
                     exn::bail!(ControlError::invalid_sql(format!(
@@ -1028,13 +1062,37 @@ impl JobManager {
                         "Duplicate cell input alias '{alias}' (case-insensitive)"
                     )));
                 }
-                let conflicts = state.session.catalog_table_exists(alias).unwrap_or(false)
+                let conflicts_catalog_view = catalog_view
+                    .tables
+                    .iter()
+                    .any(|t| matches_name(&t.name, t.namespace.as_deref(), alias))
+                    || catalog_view.catalogs.iter().any(|(cat, members)| {
+                        let cat_sample = cat.eq_ignore_ascii_case("sample")
+                            || cat.to_ascii_lowercase().starts_with("sample.");
+                        members.iter().any(|m| {
+                            let fq = if m.contains('.') {
+                                m.clone()
+                            } else {
+                                format!("{cat}.{m}")
+                            };
+                            if cat_sample {
+                                matches_name(&fq, Some(cat.as_str()), alias)
+                            } else {
+                                fq.eq_ignore_ascii_case(alias)
+                                    || m.rsplit('.')
+                                        .next()
+                                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(alias))
+                            }
+                        })
+                    });
+                let conflicts = conflicts_catalog_view
+                    || state.session.catalog_table_exists(alias).unwrap_or(false)
                     || state.session.table_schema(alias).is_some()
                     || state
                         .registrations
                         .keys()
-                        .any(|k| k.eq_ignore_ascii_case(alias))
-                    || effective.keys().any(|k| k.eq_ignore_ascii_case(alias));
+                        .any(|k| matches_name(k, None, alias))
+                    || effective.keys().any(|k| matches_name(k, None, alias));
                 if conflicts {
                     exn::bail!(ControlError::invalid_sql(format!(
                         "Cell input alias '{alias}' conflicts with an existing table or view in the workspace/catalog; rename the cell to avoid ambiguity"
@@ -1043,11 +1101,23 @@ impl JobManager {
             }
         }
 
+        let mut total_rows: usize = 0;
+        let mut total_bytes: usize = 0;
+        // Deduplicate cumulative row/byte accounting when multiple aliases (e.g. `cell_1` and
+        // `orders_by_day`) reference the same upstream job_id.
+        let mut counted_jobs: std::collections::HashSet<u64> =
+            std::collections::HashSet::with_capacity(req.inputs.len());
+        let mut bound_sources: Vec<(String, Arc<dyn goose_io::TableSource>)> =
+            Vec::with_capacity(req.inputs.len());
+
         for (alias, &upstream_id) in &req.inputs {
             let Some(upstream) = self.store.get(upstream_id) else {
-                exn::bail!(ControlError::table_not_found(format!(
-                    "Upstream cell '{alias}' references unknown or expired job #{upstream_id}; re-run the upstream cell"
-                )));
+                exn::bail!(ControlError::new(
+                    goose_ir::ErrorCode::Expired,
+                    format!(
+                        "Materialized result for cell '{alias}' (job #{upstream_id}) has expired or is no longer retained; re-run the upstream cell"
+                    ),
+                ));
             };
             if upstream.tenant_id != req.tenant.id()
                 || upstream.owner_subject != control.principal.subject
@@ -1063,17 +1133,13 @@ impl JobManager {
                 )));
             }
             let rows = upstream.total_rows;
-            let bytes = upstream.result.total_bytes.unwrap_or(0);
-            total_rows = total_rows.saturating_add(rows);
-            total_bytes = total_bytes.saturating_add(bytes);
+            let first_seen = counted_jobs.insert(upstream_id);
+            if first_seen {
+                total_rows = total_rows.saturating_add(rows);
+            }
             if rows > max_rows || total_rows > max_rows {
                 exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job #{upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or adjust via Goosefile (`set max_cell_input_rows = ...`) or `goose serve --max-cell-input-rows`."
-                )));
-            }
-            if bytes > max_bytes || total_bytes > max_bytes {
-                exn::bail!(ControlError::invalid_sql(format!(
-                    "Upstream cell '{alias}' (job #{upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or adjust via Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
+                    "Upstream cell '{alias}' (job #{upstream_id}: {rows} rows, cumulative {total_rows} rows) exceeds cell input row limit ({max_rows} rows). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_rows = ...`) or `goose serve --max-cell-input-rows`."
                 )));
             }
             let data = self.results.open(&upstream).map_err(|err| match err {
@@ -1087,6 +1153,23 @@ impl JobManager {
                     "Cannot open materialized result for cell '{alias}' (job #{upstream_id}): {msg}"
                 )),
             })?;
+            let bytes = match upstream.result.total_bytes {
+                Some(b) => b,
+                None if rows == 0 => 0,
+                None => data.actual_bytes().ok_or_else(|| {
+                    ControlError::invalid_sql(format!(
+                        "Cannot determine materialized byte size for upstream cell '{alias}' (job #{upstream_id}); refusing to bypass byte limit ({max_bytes} bytes)"
+                    ))
+                })?,
+            };
+            if first_seen {
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+            if bytes > max_bytes || total_bytes > max_bytes {
+                exn::bail!(ControlError::invalid_sql(format!(
+                    "Upstream cell '{alias}' (job #{upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
+                )));
+            }
             bound_sources.push((alias.clone(), data.into_table_source(alias.clone())));
         }
 

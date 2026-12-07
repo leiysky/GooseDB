@@ -283,7 +283,7 @@ async fn route_with_cors(
     let response = if req.method == "OPTIONS" {
         HttpOut::empty(if origin.is_some() { 204 } else { 403 })
     } else {
-        route_authorized_request(req, control).await
+        route_authorized_request(req, local, control).await
     };
     if let Some(origin) = origin {
         response
@@ -300,7 +300,11 @@ async fn route_with_cors(
     }
 }
 
-async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
+async fn route_authorized_request(
+    req: ParsedHttpRequest,
+    local: SocketAddr,
+    control: &ControlPlane,
+) -> HttpOut {
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with("/api/v1/internal/worker/");
@@ -465,7 +469,7 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
     match (req.method.as_str(), req.path.as_str()) {
         (_, path) if path == "/api/v1/notebooks" || path.starts_with("/api/v1/notebooks/") => {
             let scoped = request_control();
-            crate::notebooks::route(&req, &scoped).await
+            crate::notebooks::route(&req, local, &scoped).await
         }
         (_, path) if path == "/api/v1/jobs" || path.starts_with("/api/v1/jobs/") => {
             let scoped = request_control();

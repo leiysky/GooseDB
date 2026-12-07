@@ -657,7 +657,11 @@ export function NotebookCellsView({
         <div className="nb-card notebook-drift-banner" role="status">
           <AlertTriangle size={15} className="shrink-0" />
           <div className="min-w-0 flex-1 text-[12px]">
-            <div className="font-semibold">数据已更新，结果可能不同</div>
+            <div className="font-semibold">
+              {versionDrifts.some((d) => d.status !== "unknown")
+                ? "数据已更新，结果可能不同"
+                : "部分数据源版本未知，结果可能不同"}
+            </div>
             <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
               {versionDrifts.map((d) => `${d.table}（${d.reason}）`).join(" · ")}
             </div>

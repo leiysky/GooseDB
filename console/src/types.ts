@@ -34,6 +34,7 @@ export interface SourceVersionDto {
 export interface SourceVersionDriftDto {
   table: string;
   kind: string;
+  status?: "changed" | "unknown";
   previous_fingerprint: string;
   current_fingerprint?: string | null;
   previous_snapshot_id?: number | null;

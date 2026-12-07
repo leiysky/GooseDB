@@ -927,6 +927,23 @@ impl TableSource for MaterializedParquetTableSource {
 }
 
 impl ResultData {
+    pub(super) fn actual_bytes(&self) -> Option<usize> {
+        match &self.storage {
+            Storage::Inline(batches) => Some(
+                batches
+                    .iter()
+                    .fold(0usize, |acc, b| acc.saturating_add(b.logical_byte_size())),
+            ),
+            Storage::Parquet(src, disk) => src
+                .estimated_size_bytes()
+                .or_else(|| {
+                    disk.as_ref()
+                        .and_then(|d| std::fs::metadata(&d.path).ok().map(|m| m.len()))
+                })
+                .and_then(|b| usize::try_from(b).ok()),
+        }
+    }
+
     pub(super) fn into_table_source(self, alias: String) -> Arc<dyn TableSource> {
         match self.storage {
             Storage::Inline(batches) => Arc::new(goose_io::MemoryTableSource::new(
