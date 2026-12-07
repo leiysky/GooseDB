@@ -232,7 +232,6 @@ impl WindowStage<'_> {
         }
         if !spill {
             let mut work_charge = self.charge();
-            let mut used_rank_in_place = false;
             let mut result = self.memory_result(&buffered, &mut work_charge);
             if result
                 .as_ref()
@@ -242,22 +241,16 @@ impl WindowStage<'_> {
                 && buffered.iter().all(|batch| batch.selection.is_none())
             {
                 work_charge.clear();
-                used_rank_in_place = true;
                 result = self.rank_in_place(&buffered, &mut work_charge, self.config.num_drivers);
             }
             match result {
                 Ok(result) => {
                     drop(buffered);
-                    if used_rank_in_place {
-                        // `rank_in_place` reuses the input column buffers in `result` and only
-                        // reserves the appended rank columns in `work_charge`, so keep the
-                        // input slab leases alive while `emit` transfers them into `out`.
-                        self.emit(result, &mut out, &mut work_charge)?;
-                        drop(input_charges);
-                    } else {
-                        drop(input_charges);
-                        self.emit(result, &mut out, &mut work_charge)?;
-                    }
+                    // Both `memory_result` (e.g. `unordered::decimal_window` or dictionary/view
+                    // gathers) and `rank_in_place` can reuse input `Arc` slabs in `result`. Keep
+                    // `input_charges` alive until `emit` transfers shared slab leases into `out`.
+                    self.emit(result, &mut out, &mut work_charge)?;
+                    drop(input_charges);
                     return out.finish();
                 }
                 Err(err)
@@ -385,6 +378,7 @@ impl WindowStage<'_> {
         }
         drop(scratch);
         std::mem::swap(batches, &mut compact);
+        drop(compact);
         *charges = next_charges;
         *seen_slabs = next_seen;
         *buffered_bytes = next_bytes;

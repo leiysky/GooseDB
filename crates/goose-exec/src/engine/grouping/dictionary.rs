@@ -268,14 +268,35 @@ fn finalize_encoded_column(
             DataType::UInt32,
         )
     };
+    let labels = Vector::Flat(FlatVector::Utf8 {
+        views: label_views.freeze(),
+        buffers: Arc::new(vec![StringBuffer::from(payload)]),
+        nulls: None,
+    });
+    finish_encoded_column(codes, code_type, labels, reservation)
+}
+
+fn finish_encoded_column(
+    codes: Vector,
+    code_type: DataType,
+    labels: Vector,
+    mut reservation: MemoryReservation,
+) -> Option<EncodedColumn> {
+    if reservation.pool().is_some() {
+        let mut slabs = crate::memory_pool::SharedSlabs::default();
+        labels.visit_allocations(&mut |id, size| {
+            slabs.insert((id, size), size);
+        });
+        let mut codes_bytes = 0usize;
+        codes.visit_allocations(&mut |_, size| {
+            codes_bytes = codes_bytes.saturating_add(size);
+        });
+        reservation.resize_state(codes_bytes, slabs).ok()?;
+    }
     Some(EncodedColumn {
         codes,
         code_type,
-        labels: Vector::Flat(FlatVector::Utf8 {
-            views: label_views.freeze(),
-            buffers: Arc::new(vec![StringBuffer::from(payload)]),
-            nulls: None,
-        }),
+        labels,
         reservation,
     })
 }
@@ -585,19 +606,16 @@ fn encode(
                 StringView::new_inline(value)
             };
             label_views.push(view);
-            Some(EncodedColumn {
-                codes: Vector::Flat(FlatVector::UInt8 {
-                    values: MutableBuffer::<u8>::zeroed(cv.len).freeze(),
-                    nulls: None,
-                }),
-                code_type: DataType::UInt8,
-                labels: Vector::Flat(FlatVector::Utf8 {
-                    views: label_views.freeze(),
-                    buffers: Arc::new(vec![StringBuffer::from(payload)]),
-                    nulls: None,
-                }),
-                reservation,
-            })
+            let codes = Vector::Flat(FlatVector::UInt8 {
+                values: MutableBuffer::<u8>::zeroed(cv.len).freeze(),
+                nulls: None,
+            });
+            let labels = Vector::Flat(FlatVector::Utf8 {
+                views: label_views.freeze(),
+                buffers: Arc::new(vec![StringBuffer::from(payload)]),
+                nulls: None,
+            });
+            finish_encoded_column(codes, DataType::UInt8, labels, reservation)
         }
         _ => None,
     }
@@ -1218,6 +1236,37 @@ mod tests {
         let enc = encode(&flat, distinct, false, Some(pool.clone())).unwrap();
         assert_eq!(enc.code_type, DataType::UInt16);
         assert_eq!(enc.labels.len(), distinct);
+        let before_share = pool.reserved_bytes();
+        let mut label_bytes = 0usize;
+        enc.labels
+            .visit_allocations(&mut |_, size| label_bytes += size);
+        assert!(label_bytes > 32 * 1024);
+        let shared_batch = RowVector::new(
+            Arc::new(Schema::new(vec![goose_ir::Field::new(
+                "s",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+                indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1u32]),
+                values: Arc::new(enc.labels.clone()),
+                nulls: None,
+            }))],
+        )
+        .unwrap();
+        let shared_charge =
+            crate::spill_buffer::charge_batch(&shared_batch, Some(pool.clone()), "RollupOut", None)
+                .unwrap();
+        // Sharing `enc.labels` into an output batch must not double-charge the label slabs.
+        assert!(
+            pool.reserved_bytes().saturating_sub(before_share) < label_bytes / 4,
+            "label slabs were double-charged: before={} after={} label_bytes={}",
+            before_share,
+            pool.reserved_bytes(),
+            label_bytes
+        );
+        drop(shared_charge);
+        drop(shared_batch);
         for (r, expected) in rows.iter().enumerate() {
             let ScalarValue::UInt16(code) = enc.codes.get_scalar(r) else {
                 panic!("expected UInt16 code");
