@@ -502,7 +502,7 @@ fn filter_rle_raw_dict_lazy_active(
     clippy::too_many_arguments,
     reason = "Shared sparse/dense RLE active-row dictionary filter loop"
 )]
-fn filter_rle_active_with(
+fn filter_rle_active_sink(
     rle_data: &[u8],
     bit_width: u8,
     non_null_count: usize,
@@ -512,27 +512,22 @@ fn filter_rle_active_with(
     dict_len: usize,
     rle_buf: &mut Vec<u32>,
     out_active: &mut Vec<u32>,
-    mut kept_dict_ids: Option<&mut Vec<u32>>,
+    mut id_sink: impl DictIdSink,
     mut pass: impl FnMut(u32) -> bool,
 ) -> exn::Result<(), IoError> {
     let mut rows = [0u32; 64];
-    let mut ids = [0u32; 64];
-    let mut used = 0;
+    let mut used = 0usize;
     let mut emit = |m_row, id| {
         rows[used] = m_row;
-        if kept_dict_ids.is_some() {
-            ids[used] = id;
-        }
+        id_sink.stage(used, id);
         used += usize::from(pass(id));
         if used == rows.len() {
             out_active.extend_from_slice(&rows);
-            if let Some(kept) = kept_dict_ids.as_deref_mut() {
-                kept.extend_from_slice(&ids);
-            }
+            id_sink.flush_batch(used);
             used = 0;
         }
     };
-    if act_slice.len().saturating_mul(2) < non_null_count {
+    if act_slice.len().saturating_mul(4) < non_null_count {
         visit_rle_sparse(
             rle_data,
             bit_width,
@@ -550,9 +545,156 @@ fn filter_rle_active_with(
             emit(m_row, rle_buf[p_row]);
         }
     }
-    out_active.extend_from_slice(&rows[..used]);
-    if let Some(kept) = kept_dict_ids {
-        kept.extend_from_slice(&ids[..used]);
+    if used > 0 {
+        out_active.extend_from_slice(&rows[..used]);
+        id_sink.flush_batch(used);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared sparse/dense RLE active-row dictionary filter loop"
+)]
+fn filter_rle_active_with(
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    act_slice: &[u32],
+    dict_len: usize,
+    rle_buf: &mut Vec<u32>,
+    out_active: &mut Vec<u32>,
+    kept_dict_ids: Option<&mut Vec<u32>>,
+    pass: impl FnMut(u32) -> bool,
+) -> exn::Result<(), IoError> {
+    if let Some(ids) = kept_dict_ids {
+        filter_rle_active_sink(
+            rle_data,
+            bit_width,
+            non_null_count,
+            morsel_start,
+            page_row_base,
+            act_slice,
+            dict_len,
+            rle_buf,
+            out_active,
+            CollectIds(ids, [0u32; 64]),
+            pass,
+        )
+    } else {
+        filter_rle_active_sink(
+            rle_data,
+            bit_width,
+            non_null_count,
+            morsel_start,
+            page_row_base,
+            act_slice,
+            dict_len,
+            rle_buf,
+            out_active,
+            DiscardIds,
+            pass,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared nullable RLE dictionary active/dense filter loop"
+)]
+fn filter_rle_nullable_sink(
+    bm: &Bitmap,
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    dict_len: usize,
+    local_start: usize,
+    local_end: usize,
+    ov_start: usize,
+    morsel_start: usize,
+    page_active: Option<&[u32]>,
+    rle_buf: &mut Vec<u32>,
+    out_active: &mut Vec<u32>,
+    mut id_sink: impl DictIdSink,
+    mut pass: impl FnMut(u32) -> bool,
+) -> exn::Result<(), IoError> {
+    if local_start >= local_end || page_active.is_some_and(<[u32]>::is_empty) {
+        return Ok(());
+    }
+    decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
+    let mut val_cursor = if local_start > 0 {
+        bm.slice(0, local_start).count_ones()
+    } else {
+        0
+    };
+    let valid = bm.slice(local_start, local_end - local_start);
+    let base = (ov_start - morsel_start) as u32;
+    let mut rows_buf = [0u32; 64];
+    if let Some(rows) = page_active {
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        let mut cur_word = 0usize;
+        let mut cur_bits = valid.get_word(0);
+        let mut word_val_base = val_cursor;
+        let mut used = 0usize;
+        for &row in rows {
+            let rel = (row - base) as usize;
+            let target_word = rel >> 6;
+            while cur_word < target_word {
+                word_val_base += cur_bits.count_ones() as usize;
+                cur_word += 1;
+                cur_bits = valid.get_word(cur_word);
+            }
+            let mask = 1u64 << (rel & 63);
+            if cur_bits & mask != 0 {
+                let prefix_ones = (cur_bits & (mask - 1)).count_ones() as usize;
+                let id = rle_buf[word_val_base + prefix_ones];
+                rows_buf[used] = row;
+                id_sink.stage(used, id);
+                used += usize::from(pass(id));
+                if used == rows_buf.len() {
+                    out_active.extend_from_slice(&rows_buf);
+                    id_sink.flush_batch(used);
+                    used = 0;
+                }
+            }
+        }
+        if used > 0 {
+            out_active.extend_from_slice(&rows_buf[..used]);
+            id_sink.flush_batch(used);
+        }
+    } else {
+        for w in 0..valid.num_words() {
+            let mut bits = valid.get_word(w);
+            if bits == 0 {
+                continue;
+            }
+            let word_base = base + (w * 64) as u32;
+            let mut used = 0usize;
+            if bits == u64::MAX {
+                for (i, &id) in rle_buf[val_cursor..val_cursor + 64].iter().enumerate() {
+                    rows_buf[used] = word_base + i as u32;
+                    id_sink.stage(used, id);
+                    used += usize::from(pass(id));
+                }
+                val_cursor += 64;
+            } else {
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let id = rle_buf[val_cursor];
+                    val_cursor += 1;
+                    rows_buf[used] = word_base + tz;
+                    id_sink.stage(used, id);
+                    used += usize::from(pass(id));
+                }
+            }
+            if used > 0 {
+                out_active.extend_from_slice(&rows_buf[..used]);
+                id_sink.flush_batch(used);
+            }
+        }
     }
     Ok(())
 }
@@ -573,40 +715,194 @@ fn filter_rle_nullable_with(
     morsel_start: usize,
     page_active: Option<&[u32]>,
     rle_buf: &mut Vec<u32>,
-    val_idx_scratch: &mut Vec<u32>,
     out_active: &mut Vec<u32>,
-    mut kept_dict_ids: Option<&mut Vec<u32>>,
-    mut pass: impl FnMut(u32) -> bool,
+    kept_dict_ids: Option<&mut Vec<u32>>,
+    pass: impl FnMut(u32) -> bool,
 ) -> exn::Result<(), IoError> {
-    decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
-    let mut val_cursor = if local_start > 0 {
-        bm.slice(0, local_start).count_ones()
+    if let Some(ids) = kept_dict_ids {
+        filter_rle_nullable_sink(
+            bm,
+            rle_data,
+            bit_width,
+            non_null_count,
+            dict_len,
+            local_start,
+            local_end,
+            ov_start,
+            morsel_start,
+            page_active,
+            rle_buf,
+            out_active,
+            CollectIds(ids, [0u32; 64]),
+            pass,
+        )
     } else {
-        0
-    };
-    let valid = bm.slice(local_start, local_end - local_start);
-    let base = (ov_start - morsel_start) as u32;
-    let mut emit_match = |m_row: u32, dict_id: u32| {
-        if dict_id != u32::MAX && pass(dict_id) {
-            out_active.push(m_row);
-            if let Some(ids) = kept_dict_ids.as_deref_mut() {
-                ids.push(dict_id);
+        filter_rle_nullable_sink(
+            bm,
+            rle_data,
+            bit_width,
+            non_null_count,
+            dict_len,
+            local_start,
+            local_end,
+            ov_start,
+            morsel_start,
+            page_active,
+            rle_buf,
+            out_active,
+            DiscardIds,
+            pass,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fast path when every dictionary entry satisfies the predicate"
+)]
+fn filter_rle_all_pass(
+    valid_bm: Option<&Bitmap>,
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    dict_len: usize,
+    local_start: usize,
+    local_end: usize,
+    ov_start: usize,
+    ov_end: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    page_active: Option<&[u32]>,
+    rle_buf: &mut Vec<u32>,
+    out_active: &mut Vec<u32>,
+    kept_dict_ids: Option<&mut Vec<u32>>,
+) -> exn::Result<(), IoError> {
+    let lo = (ov_start - morsel_start) as u32;
+    let hi = (ov_end - morsel_start) as u32;
+    match (valid_bm, page_active, kept_dict_ids) {
+        (None, Some(rows), None) => {
+            out_active.extend_from_slice(rows);
+        }
+        (None, None, None) => {
+            out_active.extend(lo..hi);
+        }
+        (Some(bm), Some(rows), None) => {
+            let mut buf = [0u32; 64];
+            let mut used = 0usize;
+            for &row in rows {
+                buf[used] = row;
+                used += usize::from(bm.is_set(morsel_start + row as usize - page_row_base));
+                if used == buf.len() {
+                    out_active.extend_from_slice(&buf);
+                    used = 0;
+                }
+            }
+            if used > 0 {
+                out_active.extend_from_slice(&buf[..used]);
             }
         }
-    };
-    if let Some(rows) = page_active {
-        val_idx_scratch.clear();
-        val_idx_scratch.resize(valid.len(), u32::MAX);
-        for rel in valid.iter_set_bits() {
-            val_idx_scratch[rel] = rle_buf[val_cursor];
-            val_cursor += 1;
+        (Some(bm), None, None) => {
+            let valid = bm.slice(local_start, local_end - local_start);
+            let mut buf = [0u32; 64];
+            for w in 0..valid.num_words() {
+                let mut bits = valid.get_word(w);
+                if bits == 0 {
+                    continue;
+                }
+                let word_base = lo + (w * 64) as u32;
+                if bits == u64::MAX {
+                    out_active.extend(word_base..word_base + 64);
+                    continue;
+                }
+                let mut used = 0usize;
+                while bits != 0 {
+                    buf[used] = word_base + bits.trailing_zeros();
+                    used += 1;
+                    bits &= bits - 1;
+                }
+                out_active.extend_from_slice(&buf[..used]);
+            }
         }
-        for &row in rows {
-            emit_match(row, val_idx_scratch[(row - base) as usize]);
+        (None, None, Some(ids)) => {
+            out_active.extend(lo..hi);
+            visit_dict_range(
+                rle_data,
+                bit_width,
+                non_null_count,
+                local_start,
+                local_end,
+                dict_len,
+                |block| match block {
+                    IdBlock::Repeated(id, len) => ids.resize(ids.len() + len, id),
+                    IdBlock::Values(vals) => ids.extend_from_slice(vals),
+                },
+            )?;
         }
-    } else {
-        for (rel, &id) in valid.iter_set_bits().zip(&rle_buf[val_cursor..]) {
-            emit_match(base + rel as u32, id);
+        (None, Some(rows), Some(ids)) => {
+            filter_rle_active_with(
+                rle_data,
+                bit_width,
+                non_null_count,
+                morsel_start,
+                page_row_base,
+                rows,
+                dict_len,
+                rle_buf,
+                out_active,
+                Some(ids),
+                |_| true,
+            )?;
+        }
+        (Some(bm), None, Some(ids)) => {
+            decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
+            let mut val_cursor = if local_start > 0 {
+                bm.slice(0, local_start).count_ones()
+            } else {
+                0
+            };
+            let valid = bm.slice(local_start, local_end - local_start);
+            let mut buf = [0u32; 64];
+            for w in 0..valid.num_words() {
+                let mut bits = valid.get_word(w);
+                if bits == 0 {
+                    continue;
+                }
+                let word_base = lo + (w * 64) as u32;
+                if bits == u64::MAX {
+                    out_active.extend(word_base..word_base + 64);
+                    ids.extend_from_slice(&rle_buf[val_cursor..val_cursor + 64]);
+                    val_cursor += 64;
+                    continue;
+                }
+                let cnt = bits.count_ones() as usize;
+                ids.extend_from_slice(&rle_buf[val_cursor..val_cursor + cnt]);
+                val_cursor += cnt;
+                let mut used = 0usize;
+                while bits != 0 {
+                    buf[used] = word_base + bits.trailing_zeros();
+                    used += 1;
+                    bits &= bits - 1;
+                }
+                out_active.extend_from_slice(&buf[..used]);
+            }
+        }
+        (Some(bm), Some(rows), Some(ids)) => {
+            filter_rle_nullable_with(
+                bm,
+                rle_data,
+                bit_width,
+                non_null_count,
+                dict_len,
+                local_start,
+                local_end,
+                ov_start,
+                morsel_start,
+                Some(rows),
+                rle_buf,
+                out_active,
+                Some(ids),
+                |_| true,
+            )?;
         }
     }
     Ok(())
@@ -980,7 +1276,7 @@ fn filter_column_morsel_from_chunk(
                 let est = ((morsel_rows as f64) * est_sel * 1.15).round() as usize;
                 est.clamp(morsel_rows.min(4096), morsel_rows)
             } else {
-                morsel_rows.min(65_536)
+                morsel_rows.min(131_072)
             }
         }
     };
@@ -1220,141 +1516,93 @@ fn filter_column_morsel_from_chunk(
                                             sink,
                                         )?;
                                     } else {
-                                        if ensure_pass_count(
+                                        let pc = ensure_pass_count(
                                             pass_count,
                                             comp,
                                             raw_buf,
                                             dict_len,
                                             &mut scratch.dict_pass_words,
-                                        ) == 0
-                                        {
+                                        );
+                                        if pc == 0 {
                                             continue;
                                         }
-                                        filter_rle_active_with(
-                                            rle_data,
-                                            bit_width,
-                                            parsed.non_null_count,
-                                            morsel_start,
-                                            page_row_base,
-                                            act_slice,
-                                            dict_len,
-                                            &mut scratch.rle_buf,
-                                            &mut out_active,
-                                            keep_values.then_some(&mut kept_dict_ids),
-                                            |dict_id| {
-                                                dict_word_is_set(
-                                                    &scratch.dict_pass_words,
-                                                    dict_len,
-                                                    dict_id,
-                                                )
-                                            },
-                                        )?;
+                                        if keep_values && kept_dict_ids.capacity() == 0 {
+                                            kept_dict_ids.reserve(init_cap);
+                                        }
+                                        if pc == dict_len {
+                                            filter_rle_all_pass(
+                                                None,
+                                                rle_data,
+                                                bit_width,
+                                                parsed.non_null_count,
+                                                dict_len,
+                                                local_start,
+                                                local_end,
+                                                ov_start,
+                                                ov_end,
+                                                morsel_start,
+                                                page_row_base,
+                                                Some(act_slice),
+                                                &mut scratch.rle_buf,
+                                                &mut out_active,
+                                                keep_values.then_some(&mut kept_dict_ids),
+                                            )?;
+                                        } else {
+                                            filter_rle_active_with(
+                                                rle_data,
+                                                bit_width,
+                                                parsed.non_null_count,
+                                                morsel_start,
+                                                page_row_base,
+                                                act_slice,
+                                                dict_len,
+                                                &mut scratch.rle_buf,
+                                                &mut out_active,
+                                                keep_values.then_some(&mut kept_dict_ids),
+                                                |dict_id| {
+                                                    dict_word_is_set(
+                                                        &scratch.dict_pass_words,
+                                                        dict_len,
+                                                        dict_id,
+                                                    )
+                                                },
+                                            )?;
+                                        }
                                     }
                                 } else {
-                                    if ensure_pass_count(
+                                    let pc = ensure_pass_count(
                                         pass_count,
                                         comp,
                                         raw_buf,
                                         dict_len,
                                         &mut scratch.dict_pass_words,
-                                    ) == 0
-                                    {
+                                    );
+                                    if pc == 0 {
                                         continue;
                                     }
-                                    let base_m = (ov_start - morsel_start) as u32;
-                                    filter_rle_dict_dense(
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        local_start,
-                                        local_end,
-                                        base_m,
-                                        &scratch.dict_pass_words,
-                                        dict_len,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                    )?;
-                                }
-                            }
-                            Some(bm) => {
-                                if ensure_pass_count(
-                                    pass_count,
-                                    comp,
-                                    raw_buf,
-                                    dict_len,
-                                    &mut scratch.dict_pass_words,
-                                ) == 0
-                                {
-                                    continue;
-                                }
-                                filter_rle_nullable_with(
-                                    bm,
-                                    rle_data,
-                                    bit_width,
-                                    parsed.non_null_count,
-                                    dict_len,
-                                    local_start,
-                                    local_end,
-                                    ov_start,
-                                    morsel_start,
-                                    page_active,
-                                    &mut scratch.rle_buf,
-                                    &mut scratch.val_idx_scratch,
-                                    &mut out_active,
-                                    keep_values.then_some(&mut kept_dict_ids),
-                                    |dict_id| {
-                                        dict_word_is_set(
-                                            &scratch.dict_pass_words,
+                                    if keep_values && kept_dict_ids.capacity() == 0 {
+                                        kept_dict_ids.reserve(init_cap);
+                                    }
+                                    if pc == dict_len {
+                                        filter_rle_all_pass(
+                                            None,
+                                            rle_data,
+                                            bit_width,
+                                            parsed.non_null_count,
                                             dict_len,
-                                            dict_id,
-                                        )
-                                    },
-                                )?;
-                            }
-                        }
-                    }
-                    FilterDictState::Decoded { pass: d_sel, .. } => {
-                        let count = d_sel.active_count();
-                        if count == 0 {
-                            continue;
-                        }
-                        let all = count == d_sel.len();
-                        let single = if count == 1 {
-                            d_sel.as_bitmap().and_then(|b| b.iter_set_bits().next())
-                        } else {
-                            None
-                        };
-                        let selected = |id: u32| {
-                            all || single.map_or_else(
-                                || d_sel.is_selected(id as usize),
-                                |value| value == id as usize,
-                            )
-                        };
-                        match &parsed.valid_bm {
-                            None => {
-                                if let Some(act_slice) = page_active {
-                                    filter_rle_active_with(
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        morsel_start,
-                                        page_row_base,
-                                        act_slice,
-                                        d_sel.len(),
-                                        &mut scratch.rle_buf,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                        selected,
-                                    )?;
-                                } else {
-                                    let base_m = (ov_start - morsel_start) as u32;
-                                    if let Some(bm) = d_sel.as_bitmap() {
-                                        let nw = bm.num_words();
-                                        scratch.dict_pass_words.clear();
-                                        scratch.dict_pass_words.reserve(nw);
-                                        for w in 0..nw {
-                                            scratch.dict_pass_words.push(bm.get_word(w));
-                                        }
+                                            local_start,
+                                            local_end,
+                                            ov_start,
+                                            ov_end,
+                                            morsel_start,
+                                            page_row_base,
+                                            None,
+                                            &mut scratch.rle_buf,
+                                            &mut out_active,
+                                            keep_values.then_some(&mut kept_dict_ids),
+                                        )?;
+                                    } else {
+                                        let base_m = (ov_start - morsel_start) as u32;
                                         filter_rle_dict_dense(
                                             rle_data,
                                             bit_width,
@@ -1363,51 +1611,188 @@ fn filter_column_morsel_from_chunk(
                                             local_end,
                                             base_m,
                                             &scratch.dict_pass_words,
-                                            d_sel.len(),
+                                            dict_len,
                                             &mut out_active,
                                             keep_values.then_some(&mut kept_dict_ids),
                                         )?;
-                                    } else {
-                                        decode_dict_ids(
+                                    }
+                                }
+                            }
+                            Some(bm) => {
+                                let pc = ensure_pass_count(
+                                    pass_count,
+                                    comp,
+                                    raw_buf,
+                                    dict_len,
+                                    &mut scratch.dict_pass_words,
+                                );
+                                if pc == 0 {
+                                    continue;
+                                }
+                                if keep_values && kept_dict_ids.capacity() == 0 {
+                                    kept_dict_ids.reserve(init_cap);
+                                }
+                                if pc == dict_len {
+                                    filter_rle_all_pass(
+                                        Some(bm),
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        dict_len,
+                                        local_start,
+                                        local_end,
+                                        ov_start,
+                                        ov_end,
+                                        morsel_start,
+                                        page_row_base,
+                                        page_active,
+                                        &mut scratch.rle_buf,
+                                        &mut out_active,
+                                        keep_values.then_some(&mut kept_dict_ids),
+                                    )?;
+                                } else {
+                                    filter_rle_nullable_with(
+                                        bm,
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        dict_len,
+                                        local_start,
+                                        local_end,
+                                        ov_start,
+                                        morsel_start,
+                                        page_active,
+                                        &mut scratch.rle_buf,
+                                        &mut out_active,
+                                        keep_values.then_some(&mut kept_dict_ids),
+                                        |dict_id| {
+                                            dict_word_is_set(
+                                                &scratch.dict_pass_words,
+                                                dict_len,
+                                                dict_id,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    FilterDictState::Decoded { pass: d_sel, .. } => {
+                        let count = d_sel.active_count();
+                        if count == 0 {
+                            continue;
+                        }
+                        if keep_values && kept_dict_ids.capacity() == 0 {
+                            kept_dict_ids.reserve(init_cap);
+                        }
+                        if count == d_sel.len() {
+                            filter_rle_all_pass(
+                                parsed.valid_bm.as_ref(),
+                                rle_data,
+                                bit_width,
+                                parsed.non_null_count,
+                                d_sel.len(),
+                                local_start,
+                                local_end,
+                                ov_start,
+                                ov_end,
+                                morsel_start,
+                                page_row_base,
+                                page_active,
+                                &mut scratch.rle_buf,
+                                &mut out_active,
+                                keep_values.then_some(&mut kept_dict_ids),
+                            )?;
+                        } else {
+                            let single = if count == 1 {
+                                d_sel.as_bitmap().and_then(|b| b.iter_set_bits().next())
+                            } else {
+                                None
+                            };
+                            let selected = |id: u32| {
+                                single.map_or_else(
+                                    || d_sel.is_selected(id as usize),
+                                    |value| value == id as usize,
+                                )
+                            };
+                            match &parsed.valid_bm {
+                                None => {
+                                    if let Some(act_slice) = page_active {
+                                        filter_rle_active_with(
                                             rle_data,
                                             bit_width,
                                             parsed.non_null_count,
+                                            morsel_start,
+                                            page_row_base,
+                                            act_slice,
                                             d_sel.len(),
                                             &mut scratch.rle_buf,
+                                            &mut out_active,
+                                            keep_values.then_some(&mut kept_dict_ids),
+                                            selected,
                                         )?;
-                                        for (rel, &dict_id) in scratch.rle_buf
-                                            [local_start..local_end]
-                                            .iter()
-                                            .enumerate()
-                                        {
-                                            if selected(dict_id) {
-                                                out_active.push(base_m + rel as u32);
-                                                if keep_values {
-                                                    kept_dict_ids.push(dict_id);
+                                    } else {
+                                        let base_m = (ov_start - morsel_start) as u32;
+                                        if let Some(bm) = d_sel.as_bitmap() {
+                                            let nw = bm.num_words();
+                                            scratch.dict_pass_words.clear();
+                                            scratch.dict_pass_words.reserve(nw);
+                                            for w in 0..nw {
+                                                scratch.dict_pass_words.push(bm.get_word(w));
+                                            }
+                                            filter_rle_dict_dense(
+                                                rle_data,
+                                                bit_width,
+                                                parsed.non_null_count,
+                                                local_start,
+                                                local_end,
+                                                base_m,
+                                                &scratch.dict_pass_words,
+                                                d_sel.len(),
+                                                &mut out_active,
+                                                keep_values.then_some(&mut kept_dict_ids),
+                                            )?;
+                                        } else {
+                                            decode_dict_ids(
+                                                rle_data,
+                                                bit_width,
+                                                parsed.non_null_count,
+                                                d_sel.len(),
+                                                &mut scratch.rle_buf,
+                                            )?;
+                                            for (rel, &dict_id) in scratch.rle_buf
+                                                [local_start..local_end]
+                                                .iter()
+                                                .enumerate()
+                                            {
+                                                if selected(dict_id) {
+                                                    out_active.push(base_m + rel as u32);
+                                                    if keep_values {
+                                                        kept_dict_ids.push(dict_id);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            Some(bm) => {
-                                filter_rle_nullable_with(
-                                    bm,
-                                    rle_data,
-                                    bit_width,
-                                    parsed.non_null_count,
-                                    d_sel.len(),
-                                    local_start,
-                                    local_end,
-                                    ov_start,
-                                    morsel_start,
-                                    page_active,
-                                    &mut scratch.rle_buf,
-                                    &mut scratch.val_idx_scratch,
-                                    &mut out_active,
-                                    keep_values.then_some(&mut kept_dict_ids),
-                                    selected,
-                                )?;
+                                Some(bm) => {
+                                    filter_rle_nullable_with(
+                                        bm,
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        d_sel.len(),
+                                        local_start,
+                                        local_end,
+                                        ov_start,
+                                        morsel_start,
+                                        page_active,
+                                        &mut scratch.rle_buf,
+                                        &mut out_active,
+                                        keep_values.then_some(&mut kept_dict_ids),
+                                        selected,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1643,7 +2028,7 @@ mod tests {
                 expected.iter().map(|row| row % 4).collect::<Vec<_>>()
             );
         }
-        for step in [1, 4] {
+        for step in [1, 4, 8] {
             let active = (3..128).step_by(step).collect::<Vec<_>>();
             assert!(filter_rle_active_with(
                 &packed,
@@ -1660,5 +2045,265 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    fn reference_nullable_filter(
+        bm: &Bitmap,
+        decoded: &[u32],
+        local: std::ops::Range<usize>,
+        base: u32,
+        page_active: Option<&[u32]>,
+        mut pass: impl FnMut(u32) -> bool,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let valid = bm.slice(local.start, local.end - local.start);
+        let mut dense = vec![u32::MAX; valid.len()];
+        for (val_cursor, rel) in
+            (bm.slice(0, local.start).count_ones()..).zip(valid.iter_set_bits())
+        {
+            dense[rel] = decoded[val_cursor];
+        }
+        let mut out_rows = Vec::new();
+        let mut out_ids = Vec::new();
+        if let Some(rows) = page_active {
+            for &r in rows {
+                let id = dense[(r - base) as usize];
+                if id != u32::MAX && pass(id) {
+                    out_rows.push(r);
+                    out_ids.push(id);
+                }
+            }
+        } else {
+            for (rel, &id) in dense.iter().enumerate() {
+                if id != u32::MAX && pass(id) {
+                    out_rows.push(base + rel as u32);
+                    out_ids.push(id);
+                }
+            }
+        }
+        (out_rows, out_ids)
+    }
+
+    #[test]
+    fn word_wise_nullable_rle_filter_matches_reference_across_word_boundaries() {
+        type Pattern = (&'static str, fn(usize) -> bool);
+        let patterns: [Pattern; 4] = [
+            ("all_null", |_| false),
+            ("all_valid", |_| true),
+            ("mixed_words", |i| match i / 64 {
+                0 => true,
+                1 => false,
+                2 => i % 3 != 0,
+                _ => i % 2 == 0,
+            }),
+            ("sparse_nulls", |i| i % 37 != 5 && i % 64 != 63),
+        ];
+
+        for (name, pred_valid) in patterns {
+            let page_rows = 211usize;
+            let mut mb = MutableBitmap::with_capacity(page_rows);
+            let mut non_null = 0usize;
+            for i in 0..page_rows {
+                let v = pred_valid(i);
+                mb.push(v);
+                non_null += usize::from(v);
+            }
+            let bm = mb.freeze();
+
+            let padded_len = non_null.next_multiple_of(8);
+            let groups = padded_len / 8;
+            let mut rle = Vec::new();
+            if groups > 0 {
+                rle.push(((groups << 1) | 1) as u8);
+                for g in 0..groups {
+                    let mut acc = 0u16;
+                    for k in 0..8 {
+                        let idx = g * 8 + k;
+                        let val = ((idx * 3 + 1) % 4) as u16;
+                        acc |= val << (k * 2);
+                    }
+                    rle.extend_from_slice(&acc.to_le_bytes());
+                }
+            }
+            let mut decoded = Vec::new();
+            decode_dict_ids(&rle, 2, non_null, 4, &mut decoded).unwrap();
+
+            for (local_start, local_end) in [(0, page_rows), (13, 199), (64, 128), (67, 71)] {
+                let morsel_start = 100usize;
+                let page_row_base = 100usize;
+                let ov_start = page_row_base + local_start;
+                let ov_end = page_row_base + local_end;
+                let base = (ov_start - morsel_start) as u32;
+                let len = (local_end - local_start) as u32;
+
+                let active_cases: Vec<Option<Vec<u32>>> = vec![
+                    None,
+                    Some(Vec::new()),
+                    Some((0..len).step_by(5).map(|d| base + d).collect()),
+                    Some((0..len).filter(|d| d % 7 != 2).map(|d| base + d).collect()),
+                ];
+
+                for act in &active_cases {
+                    let page_active = act.as_deref();
+                    let (exp_rows, exp_ids) = reference_nullable_filter(
+                        &bm,
+                        &decoded,
+                        local_start..local_end,
+                        base,
+                        page_active,
+                        |id| id == 0 || id == 3,
+                    );
+
+                    let mut out_rows = Vec::new();
+                    let mut out_ids = Vec::new();
+                    filter_rle_nullable_with(
+                        &bm,
+                        &rle,
+                        2,
+                        non_null,
+                        4,
+                        local_start,
+                        local_end,
+                        ov_start,
+                        morsel_start,
+                        page_active,
+                        &mut Vec::new(),
+                        &mut out_rows,
+                        Some(&mut out_ids),
+                        |id| id == 0 || id == 3,
+                    )
+                    .unwrap();
+                    assert_eq!(out_rows, exp_rows, "rows mismatch for {name}");
+                    assert_eq!(out_ids, exp_ids, "ids mismatch for {name}");
+
+                    let mut out_rows_only = Vec::new();
+                    filter_rle_nullable_with(
+                        &bm,
+                        &rle,
+                        2,
+                        non_null,
+                        4,
+                        local_start,
+                        local_end,
+                        ov_start,
+                        morsel_start,
+                        page_active,
+                        &mut Vec::new(),
+                        &mut out_rows_only,
+                        None,
+                        |id| id == 0 || id == 3,
+                    )
+                    .unwrap();
+                    assert_eq!(out_rows_only, exp_rows, "rows_only mismatch for {name}");
+
+                    let (exp_all_rows, exp_all_ids) = reference_nullable_filter(
+                        &bm,
+                        &decoded,
+                        local_start..local_end,
+                        base,
+                        page_active,
+                        |_| true,
+                    );
+                    let mut all_rows_no_ids = Vec::new();
+                    filter_rle_all_pass(
+                        Some(&bm),
+                        &[],
+                        2,
+                        non_null,
+                        4,
+                        local_start,
+                        local_end,
+                        ov_start,
+                        ov_end,
+                        morsel_start,
+                        page_row_base,
+                        page_active,
+                        &mut Vec::new(),
+                        &mut all_rows_no_ids,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        all_rows_no_ids, exp_all_rows,
+                        "all_pass no_ids mismatch for {name}"
+                    );
+
+                    let mut all_rows_with_ids = Vec::new();
+                    let mut all_ids = Vec::new();
+                    filter_rle_all_pass(
+                        Some(&bm),
+                        &rle,
+                        2,
+                        non_null,
+                        4,
+                        local_start,
+                        local_end,
+                        ov_start,
+                        ov_end,
+                        morsel_start,
+                        page_row_base,
+                        page_active,
+                        &mut Vec::new(),
+                        &mut all_rows_with_ids,
+                        Some(&mut all_ids),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        all_rows_with_ids, exp_all_rows,
+                        "all_pass rows mismatch for {name}"
+                    );
+                    assert_eq!(all_ids, exp_all_ids, "all_pass ids mismatch for {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_pass_non_null_fast_path_skips_rle_when_not_keeping_values() {
+        let mut packed = vec![33];
+        packed.extend([0b1110_0100; 32]);
+
+        let mut rows = Vec::new();
+        filter_rle_all_pass(
+            None,
+            &[],
+            2,
+            128,
+            4,
+            10,
+            95,
+            210,
+            295,
+            200,
+            200,
+            None,
+            &mut Vec::new(),
+            &mut rows,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows, (10u32..95).collect::<Vec<_>>());
+
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        filter_rle_all_pass(
+            None,
+            &packed,
+            2,
+            128,
+            4,
+            10,
+            95,
+            210,
+            295,
+            200,
+            200,
+            None,
+            &mut Vec::new(),
+            &mut rows,
+            Some(&mut ids),
+        )
+        .unwrap();
+        assert_eq!(rows, (10u32..95).collect::<Vec<_>>());
+        assert_eq!(ids, (10u32..95).map(|r| r % 4).collect::<Vec<_>>());
     }
 }

@@ -449,6 +449,28 @@ pub(super) fn append_dense_dict_ids(
                 {
                     out.extend_from_slice(ids);
                     rows = &rows[ids.len()..];
+                } else if ids.len() >= 16 {
+                    let mut chunk_at = at;
+                    for chunk in ids.chunks(8) {
+                        let chunk_end = chunk_at + chunk.len();
+                        if rows
+                            .get(chunk.len() - 1)
+                            .is_some_and(|&r| physical(r) == chunk_end - 1)
+                        {
+                            out.extend_from_slice(chunk);
+                            rows = &rows[chunk.len()..];
+                        } else {
+                            while let Some((&row, rest)) = rows.split_first() {
+                                let index = physical(row);
+                                if index >= chunk_end {
+                                    break;
+                                }
+                                out.push(chunk[index - chunk_at]);
+                                rows = rest;
+                            }
+                        }
+                        chunk_at = chunk_end;
+                    }
                 } else {
                     while let Some((&row, rest)) = rows.split_first() {
                         let index = physical(row);
@@ -1109,7 +1131,7 @@ pub(super) fn plain_text_views(
     rows: usize,
     valid: Option<&Bitmap>,
     page_offset: usize,
-) -> exn::Result<(AlignedBuffer<goose_vector::StringView>, usize), IoError> {
+) -> exn::Result<(MutableBuffer<goose_vector::StringView>, usize), IoError> {
     use goose_vector::StringView;
     let mut live_bytes = 0;
     let mut views = MutableBuffer::with_capacity(rows);
@@ -1131,31 +1153,46 @@ pub(super) fn plain_text_views(
         views.push(view);
         Ok(())
     })?;
-    Ok((views.freeze(), live_bytes))
+    Ok((views, live_bytes))
 }
 
 /// Keep the decompression allocation only when at least half of its capacity
-/// backs out-of-line views. Both prefixes and unused scratch count toward cost.
+/// backs out-of-line views. Otherwise compact only the already-validated
+/// out-of-line payloads into an exact-sized buffer without re-parsing UTF-8.
 pub(super) fn dense_text_page(
     page: &mut Vec<u8>,
     values: std::ops::Range<usize>,
     rows: usize,
     nulls: Option<Bitmap>,
 ) -> exn::Result<Vector, IoError> {
+    use goose_vector::StringView;
     let payload = &page[values.clone()];
-    let (views, live_bytes) = plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
+    let (mut views, live_bytes) = plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
     let buffers = if live_bytes == 0 {
         Vec::new()
     } else if live_bytes < page.capacity().div_ceil(2) {
-        drop(views);
-        return gather_plain_utf8(payload, rows, nulls.as_ref(), 0..rows);
+        let mut compact = Vec::with_capacity(live_bytes);
+        for view in views.as_mut_slice() {
+            if !view.is_inline() {
+                let (_, offset) = view.out_of_line_loc();
+                let start = offset as usize;
+                let end = start + view.len as usize;
+                let bytes = &page[start..end];
+                let new_off = u32::try_from(compact.len()).map_err(|_| {
+                    IoError::data_corruption("Parquet string offset exceeds 32 bits")
+                })?;
+                compact.extend_from_slice(bytes);
+                *view = StringView::new_out_of_line(bytes, 0, new_off);
+            }
+        }
+        vec![compact.into()]
     } else {
         let mut backing = std::mem::take(page);
         backing.truncate(values.end);
         vec![backing.into()]
     };
     Ok(Vector::Flat(FlatVector::Utf8 {
-        views,
+        views: views.freeze(),
         buffers: Arc::new(buffers),
         nulls,
     }))
@@ -2326,5 +2363,27 @@ mod tests {
             decode_rle_bool_values(&malformed_bool_page, i32::MAX as usize, &mut scratch).is_err()
         );
         assert!(decode_rle_bool_values(&malformed_bool_page, usize::MAX, &mut scratch).is_err());
+    }
+
+    #[test]
+    fn append_dense_dict_ids_handles_subchunk_holes_across_32_row_blocks() {
+        let count = 133usize;
+        let expected_ids: Vec<u32> = (0..count).map(|i| ((i * 5 + 3) % 7) as u32).collect();
+        let mut packed = Vec::new();
+        encode_bitpacked_run(&expected_ids, 3, &mut packed);
+
+        // Drop a few rows so 32-row blocks fail all-32 while most 8-row sub-chunks stay dense.
+        let holes = [0usize, 11, 31, 40, 64, 95, 132];
+        let rows: Vec<u32> = (0..count)
+            .filter(|i| !holes.contains(i))
+            .map(|i| (i + 10) as u32)
+            .collect();
+        let mut out = MutableBuffer::with_capacity(rows.len());
+        append_dense_dict_ids(&packed, 3, count, 7, &rows, 100, 110, &mut out).unwrap();
+        let expected: Vec<u32> = (0..count)
+            .filter(|i| !holes.contains(i))
+            .map(|i| expected_ids[i])
+            .collect();
+        assert_eq!(out.as_slice(), expected.as_slice());
     }
 }
