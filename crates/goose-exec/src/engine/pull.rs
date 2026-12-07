@@ -447,16 +447,15 @@ pub(crate) fn execute_to_output(
     let started = Instant::now();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
-    let flow = super::start_local_flow_sampler(plan, ctx, &pool);
-    let _flow_scan = flow.as_ref().map(|(_, b)| b.enter());
-    let _flow_cpu = flow.as_ref().map(|(_, b)| b.enter_query_cpu());
-    let (mut flow_sampler, flow_registry) = match flow {
-        Some((sampler, _)) => {
-            let reg = sampler.registry();
-            (Some(sampler), Some(reg))
-        }
-        None => (None, ctx.flow_registry.clone()),
-    };
+    let (mut flow_sampler, _flow_scan, _flow_cpu, flow_registry) =
+        match super::start_local_flow_sampler(plan, ctx, &pool) {
+            Some((sampler, budget, cpu_scope)) => {
+                let reg = sampler.registry();
+                let scan = budget.enter();
+                (Some(sampler), Some(scan), Some(cpu_scope), Some(reg))
+            }
+            None => (None, None, None, ctx.flow_registry.clone()),
+        };
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),

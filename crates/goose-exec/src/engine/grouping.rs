@@ -1122,6 +1122,7 @@ pub(super) fn execute_grouping_filtered<'plan>(
     if let Some(plan) = req.plan {
         ctx.register_flow_plan(plan, &metrics);
     }
+    let _flow_op = crate::flow::enter_op(&metrics);
     let mut unique_bypass_fallback: Option<String> = None;
     if req.mode == HashAggMode::Final
         && req.positional_input.is_none()

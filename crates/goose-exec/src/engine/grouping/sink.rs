@@ -43,6 +43,7 @@ impl AggregateDriver {
             instance: Some(self.exec.metrics.profile_id()),
             rows: batch.active_rows(),
         });
+        let _flow_op = crate::flow::enter_op(&self.exec.metrics);
         if crate::flow::is_active() {
             let bytes = flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
             self.exec.metrics.add_bytes_in(bytes);

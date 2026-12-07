@@ -1065,6 +1065,7 @@ fn build_one_join(
     }
 
     let build_result = {
+        let _flow_op = crate::flow::enter_op(&join_metrics);
         let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashJoinBuild",
             instance: Some(join_metrics.profile_id()),
@@ -1102,8 +1103,10 @@ fn build_one_join(
         }
         Err(err) => return Err(err),
     };
-    let filters =
-        collect_join_advisory_filters(&ht, right, on.len() > 1, spec, scan_proj_schema, ctx);
+    let filters = {
+        let _flow_op = crate::flow::enter_op(&join_metrics);
+        collect_join_advisory_filters(&ht, right, on.len() > 1, spec, scan_proj_schema, ctx)
+    };
     Ok(BuiltJoin::Full {
         table: ht,
         right_profile: right_prof,
@@ -1300,6 +1303,7 @@ fn build_scan_source(
     let _deadline = ctx.config.query_deadline.enter();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_scan(spec, &metrics);
+    let _flow_op = crate::flow::enter_op(&metrics);
     let ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
         ExecError::table_not_found(format!("Table '{}' not found in catalog", spec.table_name))
     })?;
@@ -2479,6 +2483,7 @@ fn run_table_source<'a>(
             instance: Some(source_metrics.profile_id()),
             rows: 0,
         });
+        let _flow_op = crate::flow::enter_op(source_metrics);
         let mut timer = ScanReadTimer::new(sequence);
         // Reserve room for width variation between a row-group average and the next
         // decoded batch. Charge any overshoot before downstream operators see it.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -61,6 +62,7 @@ impl ScanTiming {
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
     profile_id: std::sync::OnceLock<u64>,
+    flow_op: AtomicU32,
     scan_timing: parking_lot::Mutex<ScanTiming>,
     pub wall_time_ns: AtomicU64,
     pub rows_in: AtomicU64,
@@ -84,6 +86,20 @@ impl OperatorMetrics {
         *self
             .profile_id
             .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Record this operator's 0-based `FlowPlanNode` index (stored as `idx + 1`; `0` = unset).
+    #[inline]
+    pub(crate) fn set_flow_op(&self, idx: usize) {
+        if let Ok(encoded) = u32::try_from(idx.saturating_add(1)) {
+            self.flow_op.store(encoded, Ordering::Relaxed);
+        }
+    }
+
+    /// Encoded `FlowPlanNode` identifier (`0` = unset, `idx + 1` = node `idx`).
+    #[inline]
+    pub(crate) fn flow_op(&self) -> u32 {
+        self.flow_op.load(Ordering::Relaxed)
     }
 
     pub(crate) fn new_join() -> Arc<Self> {

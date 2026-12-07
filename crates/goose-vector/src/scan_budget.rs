@@ -22,7 +22,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod cpu;
+pub use cpu::current_thread_flow_op;
+pub use cpu::enter_thread_flow_op;
 pub use cpu::QueryCpuScope;
+pub use cpu::ThreadCpuSnapshot;
+pub use cpu::ThreadFlowOpGuard;
+pub use cpu::NO_FLOW_OP;
 mod read_limits;
 mod work;
 use read_limits::ReadAdmission;

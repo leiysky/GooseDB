@@ -382,6 +382,9 @@ pub(super) fn apply_steps_and_feed_with_bytes(
 ) -> exn::Result<(), ExecError> {
     let track_flow_bytes = ctx.flow_sampling_active();
     for (idx, step) in steps.iter().enumerate() {
+        let _flow_op = track_flow_bytes
+            .then(|| crate::flow::enter_op(step.profile_label().1))
+            .flatten();
         let _span = goose_ir::timeline::enter(|| {
             let (operator, metrics) = step.profile_label();
             goose_ir::timeline::Activity::Compute {
@@ -691,7 +694,7 @@ pub(super) fn feed_sink_with_bytes(
         },
         rows: batch.active_rows(),
     });
-    if ctx.flow_sampling_active() {
+    let _flow_op = if ctx.flow_sampling_active() {
         let sink_metrics: Option<&OperatorMetrics> = match sink {
             DriverSink::TopN(_, m)
             | DriverSink::TableSink(_, m)
@@ -704,8 +707,13 @@ pub(super) fn feed_sink_with_bytes(
         };
         if let Some(m) = sink_metrics {
             m.add_bytes_in(in_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64));
+            crate::flow::enter_op(m)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     match sink {
         DriverSink::Branch(push, driver) => push(*driver, batch, donor)?,
         DriverSink::Stream(w) => w.push(batch)?,

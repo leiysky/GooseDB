@@ -407,7 +407,11 @@ pub(crate) fn start_local_flow_sampler(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     memory_pool: &Arc<MemoryPool>,
-) -> Option<(crate::flow::FlowSampler, goose_vector::ScanByteBudget)> {
+) -> Option<(
+    crate::flow::FlowSampler,
+    goose_vector::ScanByteBudget,
+    goose_vector::QueryCpuScope,
+)> {
     if ctx.flow_registry.is_some() || ctx.worker_shard.is_some() {
         return None;
     }
@@ -420,6 +424,9 @@ pub(crate) fn start_local_flow_sampler(
     if budget.query_cpu().is_none() {
         budget.set_cpu_capacity(ctx.config.num_drivers.max(1));
     }
+    // Enter query CPU tracking on the caller thread before spawning the sampler so the
+    // coordinator thread is already visible on the t_ms=0 baseline sample.
+    let cpu_scope = budget.enter_query_cpu();
     let sampler = crate::flow::FlowSampler::start_local(
         plan,
         Arc::clone(memory_pool),
@@ -428,7 +435,7 @@ pub(crate) fn start_local_flow_sampler(
         ctx.config.query_hash.as_deref(),
         ctx.config.build_commit.as_deref(),
     )?;
-    Some((sampler, budget))
+    Some((sampler, budget, cpu_scope))
 }
 
 pub fn execute_physical_plan(
@@ -440,19 +447,20 @@ pub fn execute_physical_plan(
     let cache = CteResults::default();
     let memory_pool =
         MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
-    let flow = start_local_flow_sampler(plan, ctx, &memory_pool);
-    let _flow_scan = flow.as_ref().map(|(_, b)| b.enter());
-    let _cpu = flow
-        .as_ref()
-        .map(|(_, b)| b.enter_query_cpu())
-        .unwrap_or_else(|| ctx.config.scan_byte_budget.enter_query_cpu());
-    let (mut flow_sampler, flow_registry) = match flow {
-        Some((sampler, _)) => {
-            let reg = sampler.registry();
-            (Some(sampler), Some(reg))
-        }
-        None => (None, ctx.flow_registry.clone()),
-    };
+    let (mut flow_sampler, _flow_scan, _cpu, flow_registry) =
+        match start_local_flow_sampler(plan, ctx, &memory_pool) {
+            Some((sampler, budget, cpu_scope)) => {
+                let reg = sampler.registry();
+                let scan = budget.enter();
+                (Some(sampler), Some(scan), cpu_scope, Some(reg))
+            }
+            None => (
+                None,
+                None,
+                ctx.config.scan_byte_budget.enter_query_cpu(),
+                ctx.flow_registry.clone(),
+            ),
+        };
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(Arc::clone(&memory_pool)),
@@ -894,6 +902,7 @@ fn execute_cascading_rollup(
     let (source, profile) = execute_node_stream(input, ctx, sink_summary)?;
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
+    let _flow_op = crate::flow::enter_op(&metrics);
     let start = Instant::now();
     let mut batches = Vec::new();
     while let Some((batch, charge)) = source.next_charged_batch_checking(
@@ -1172,6 +1181,7 @@ fn run_sort(
     let GlobalSinkResult::SortStates(states) = pipe_res.sink_result else {
         unreachable!()
     };
+    let _flow_op = crate::flow::enter_op(&metrics);
     let out = finish_sort_states_for_output(
         states,
         FinishSortParams {
@@ -1234,6 +1244,7 @@ fn execute_ordered_topn(
     let GlobalSinkResult::TopNStates(states) = pipe_res.sink_result else {
         unreachable!()
     };
+    let _flow_op = crate::flow::enter_op(&metrics);
     let out_batches = merge_topn_states(
         states,
         FinishSortParams {

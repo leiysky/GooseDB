@@ -34,6 +34,10 @@
 //!   - `prefetch_bytes`: live buffered column-chunk bytes currently resident in prefetch queues.
 //!   - `cpu_busy`: fraction in `[0.0, 1.0]` over the sampling interval relative to worker CPU
 //!     capacity.
+//!   - `threads` (optional): per-thread breakdown `[{"id", "cpu_busy", "op"}]` emitted on local
+//!     worker rows when per-thread CPU clocks are available. `cpu_busy` is in `[0.0, 1.0]` for that
+//!     OS thread over the sampling interval; `op` is the active plan node ID (`"n0"`..) or `null`
+//!     when idle.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -77,6 +81,18 @@ static ACTIVE_SAMPLERS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn is_active() -> bool {
     ACTIVE_SAMPLERS.load(Ordering::Relaxed) != 0
+}
+
+/// Record the active flow operator on the current OS thread for the duration of the guard.
+///
+/// Zero-cost no-op (one relaxed atomic load) when flow sampling is disabled.
+#[inline]
+pub(crate) fn enter_op(metrics: &OperatorMetrics) -> Option<goose_vector::ThreadFlowOpGuard> {
+    if !is_active() {
+        return None;
+    }
+    let op = metrics.flow_op();
+    (op != goose_vector::NO_FLOW_OP).then(|| goose_vector::enter_thread_flow_op(op))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +255,7 @@ impl FlowRegistry {
     }
 
     fn push_metrics(&self, idx: usize, metrics: &Arc<OperatorMetrics>) {
+        metrics.set_flow_op(idx);
         let mut slot = self.slots[idx].write();
         if !slot.iter().any(|existing| Arc::ptr_eq(existing, metrics)) {
             slot.push(Arc::clone(metrics));
@@ -593,6 +610,87 @@ impl CpuTracker {
     }
 }
 
+struct ThreadCpuTracker {
+    prev_ns: HashMap<String, u64>,
+    prev_t_ns: u64,
+    initialized: bool,
+}
+
+impl ThreadCpuTracker {
+    fn new() -> Self {
+        Self {
+            prev_ns: HashMap::new(),
+            prev_t_ns: 0,
+            initialized: false,
+        }
+    }
+
+    fn compute<'a>(
+        &mut self,
+        t_ns: u64,
+        snapshots: Option<Vec<goose_vector::ThreadCpuSnapshot>>,
+        nodes: &'a [FlowPlanNode],
+    ) -> Vec<ThreadHeatSample<'a>> {
+        let Some(mut snapshots) = snapshots else {
+            return Vec::new();
+        };
+        snapshots.sort_by(|a, b| thread_sort_key(&a.id).cmp(&thread_sort_key(&b.id)));
+        let dt_ns = if self.initialized {
+            t_ns.saturating_sub(self.prev_t_ns)
+        } else {
+            t_ns
+        };
+        self.prev_t_ns = t_ns;
+        self.initialized = true;
+
+        let mut out = Vec::with_capacity(snapshots.len());
+        for snap in snapshots {
+            let prev = self
+                .prev_ns
+                .insert(snap.id.clone(), snap.cpu_ns)
+                .unwrap_or(0);
+            let cpu_busy = if dt_ns == 0 {
+                0.0
+            } else {
+                let dc_ns = snap.cpu_ns.saturating_sub(prev);
+                (dc_ns as f64 / dt_ns as f64).clamp(0.0, 1.0)
+            };
+            let op_idx = if snap.active && snap.active_op.is_some() {
+                snap.active_op
+            } else if cpu_busy >= 0.005 {
+                snap.last_op
+            } else {
+                None
+            };
+            let op = op_idx.and_then(|idx| nodes.get(idx as usize).map(|n| n.id.as_str()));
+            out.push(ThreadHeatSample {
+                id: snap.id,
+                cpu_busy,
+                op,
+            });
+        }
+        out
+    }
+}
+
+fn thread_sort_key(id: &str) -> (u8, usize, &str) {
+    if let Some(rest) = id.strip_prefix("goose-worker-") {
+        if let Ok(idx) = rest.parse::<usize>() {
+            return (1, idx, id);
+        }
+    }
+    if id == "main" {
+        return (0, 0, id);
+    }
+    (0, 1, id)
+}
+
+struct ThreadHeatSample<'a> {
+    id: String,
+    cpu_busy: f64,
+    op: Option<&'a str>,
+}
+
 struct SamplerStop {
     stopped: Mutex<bool>,
     wake: Condvar,
@@ -707,6 +805,7 @@ impl FlowSampler {
                 let _host = host.enter();
                 let mut buf = String::with_capacity(2048);
                 let mut cpu_trackers: HashMap<String, CpuTracker> = HashMap::new();
+                let mut thread_tracker = ThreadCpuTracker::new();
                 // Emit t_ms=0 baseline sample immediately.
                 emit_tick(
                     &mut writer,
@@ -715,6 +814,7 @@ impl FlowSampler {
                     &thread_registry,
                     &source,
                     &mut cpu_trackers,
+                    &mut thread_tracker,
                 );
                 let _ = writer.flush();
 
@@ -732,6 +832,7 @@ impl FlowSampler {
                         &thread_registry,
                         &source,
                         &mut cpu_trackers,
+                        &mut thread_tracker,
                     );
                     let _ = writer.flush();
                     guard = thread_stop.stopped.lock();
@@ -745,6 +846,7 @@ impl FlowSampler {
                     &thread_registry,
                     &source,
                     &mut cpu_trackers,
+                    &mut thread_tracker,
                 );
                 let _ = writer.flush();
             });
@@ -803,6 +905,7 @@ fn emit_tick(
     registry: &FlowRegistry,
     source: &WorkerSource,
     cpu_trackers: &mut HashMap<String, CpuTracker>,
+    thread_tracker: &mut ThreadCpuTracker,
 ) {
     let elapsed = started.elapsed();
     let t_ns = elapsed.as_nanos() as u64;
@@ -824,6 +927,8 @@ fn emit_tick(
                 .entry("w0".to_string())
                 .or_insert_with(CpuTracker::new)
                 .compute(t_ns, budget.query_cpu());
+            let threads =
+                thread_tracker.compute(t_ns, budget.query_thread_cpus(), registry.nodes());
             write_worker_row(
                 buf,
                 WorkerRow {
@@ -834,6 +939,7 @@ fn emit_tick(
                     s3_bytes_read,
                     prefetch_bytes,
                     cpu_busy,
+                    threads: &threads,
                 },
             );
         }
@@ -853,6 +959,7 @@ fn emit_tick(
                         s3_bytes_read: snap.s3_bytes_read,
                         prefetch_bytes: snap.prefetch_bytes,
                         cpu_busy,
+                        threads: &[],
                     },
                 );
             }
@@ -887,20 +994,39 @@ struct WorkerRow<'a> {
     s3_bytes_read: u64,
     prefetch_bytes: u64,
     cpu_busy: f64,
+    threads: &'a [ThreadHeatSample<'a>],
 }
 
 fn write_worker_row(buf: &mut String, row: WorkerRow<'_>) {
     let _ = write!(buf, "{{\"t_ms\":{},\"worker\":", row.t_ms);
     write_json_str(buf, row.worker);
-    let _ = writeln!(
+    let _ = write!(
         buf,
-        ",\"op\":null,\"mem_bytes\":{},\"disk_bytes\":{},\"s3_bytes_read\":{},\"prefetch_bytes\":{},\"cpu_busy\":{:.4}}}",
+        ",\"op\":null,\"mem_bytes\":{},\"disk_bytes\":{},\"s3_bytes_read\":{},\"prefetch_bytes\":{},\"cpu_busy\":{:.4}",
         row.mem_bytes,
         row.disk_bytes,
         row.s3_bytes_read,
         row.prefetch_bytes,
         row.cpu_busy
     );
+    if !row.threads.is_empty() {
+        buf.push_str(",\"threads\":[");
+        for (i, t) in row.threads.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str("{\"id\":");
+            write_json_str(buf, &t.id);
+            let _ = write!(buf, ",\"cpu_busy\":{:.4},\"op\":", t.cpu_busy);
+            match t.op {
+                Some(op) => write_json_str(buf, op),
+                None => buf.push_str("null"),
+            }
+            buf.push('}');
+        }
+        buf.push(']');
+    }
+    buf.push_str("}\n");
 }
 
 fn write_header(
@@ -997,8 +1123,18 @@ mod tests {
     use crate::engine::ExecutionContext;
     use crate::planner::PhysicalPlanner;
 
+    static SAMPLER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
         let mut builder = GlobalContext::isolated();
+        for (k, v) in vars {
+            builder = builder.env(*k, *v);
+        }
+        builder.build()
+    }
+
+    fn host_ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
+        let mut builder = GlobalContext::builder_from_host();
         for (k, v) in vars {
             builder = builder.env(*k, *v);
         }
@@ -1106,6 +1242,7 @@ mod tests {
 
     #[test]
     fn local_execution_emits_valid_jsonl_matching_profile_counts() {
+        let _lock = SAMPLER_TEST_LOCK.lock();
         let out_path = std::env::temp_dir().join(format!(
             "goose_flow_local_{}.jsonl",
             goose_ir::timeline::pipeline_id()
@@ -1251,6 +1388,7 @@ mod tests {
 
     #[test]
     fn distributed_flow_workers_emit_multi_worker_rows() {
+        let _lock = SAMPLER_TEST_LOCK.lock();
         let out_path = std::env::temp_dir().join(format!(
             "goose_flow_dist_{}.jsonl",
             goose_ir::timeline::pipeline_id()
@@ -1306,6 +1444,170 @@ mod tests {
         assert!(lines[0].contains("\"commit\":\"1234abcd\""));
         assert!(content.contains("\"worker\":\"w0\",\"op\":null,\"mem_bytes\":1024,\"disk_bytes\":2048,\"s3_bytes_read\":4096,\"prefetch_bytes\":512"));
         assert!(content.contains("\"worker\":\"w1\",\"op\":null,\"mem_bytes\":3072,\"disk_bytes\":0,\"s3_bytes_read\":8192,\"prefetch_bytes\":256"));
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn thread_heat_tracker_sorts_naturally_and_clears_idle_ops() {
+        let nodes = vec![
+            FlowPlanNode {
+                id: "n0".into(),
+                kind: "ParquetScan".into(),
+                table: Some("t".into()),
+                pipeline: 0,
+                children: vec![],
+                is_scan: true,
+            },
+            FlowPlanNode {
+                id: "n12".into(),
+                kind: "HashAggregate".into(),
+                table: None,
+                pipeline: 1,
+                children: vec!["n0".into()],
+                is_scan: false,
+            },
+        ];
+        let mut tracker = ThreadCpuTracker::new();
+        // Tick 0: baseline (dt=0 -> cpu_busy=0.0).
+        let t0 = tracker.compute(
+            0,
+            Some(vec![
+                goose_vector::ThreadCpuSnapshot {
+                    id: "goose-worker-10".into(),
+                    cpu_ns: 0,
+                    active: false,
+                    active_op: None,
+                    last_op: None,
+                },
+                goose_vector::ThreadCpuSnapshot {
+                    id: "goose-worker-2".into(),
+                    cpu_ns: 0,
+                    active: false,
+                    active_op: None,
+                    last_op: None,
+                },
+                goose_vector::ThreadCpuSnapshot {
+                    id: "main".into(),
+                    cpu_ns: 0,
+                    active: true,
+                    active_op: Some(1),
+                    last_op: Some(1),
+                },
+            ]),
+            &nodes,
+        );
+        let ids: Vec<&str> = t0.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["main", "goose-worker-2", "goose-worker-10"]);
+        assert_eq!(t0[0].op, Some("n12"));
+        assert_eq!(t0[1].op, None);
+
+        // Tick 1 (100 ms later): main burned 98 ms on n12, worker-2 burned 80 ms on n0 and just
+        // parked right before the tick, worker-10 stayed idle with stale last_op=0.
+        let t1 = tracker.compute(
+            100_000_000,
+            Some(vec![
+                goose_vector::ThreadCpuSnapshot {
+                    id: "goose-worker-10".into(),
+                    cpu_ns: 0,
+                    active: false,
+                    active_op: None,
+                    last_op: Some(0),
+                },
+                goose_vector::ThreadCpuSnapshot {
+                    id: "goose-worker-2".into(),
+                    cpu_ns: 80_000_000,
+                    active: false,
+                    active_op: None,
+                    last_op: Some(0),
+                },
+                goose_vector::ThreadCpuSnapshot {
+                    id: "main".into(),
+                    cpu_ns: 98_000_000,
+                    active: true,
+                    active_op: Some(1),
+                    last_op: Some(1),
+                },
+            ]),
+            &nodes,
+        );
+        assert!((t1[0].cpu_busy - 0.98).abs() < 1e-6);
+        assert_eq!(t1[0].op, Some("n12"));
+        assert!((t1[1].cpu_busy - 0.80).abs() < 1e-6);
+        assert_eq!(t1[1].op, Some("n0"));
+        assert_eq!(t1[2].cpu_busy, 0.0);
+        assert_eq!(t1[2].op, None);
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    #[test]
+    fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation() {
+        let _lock = SAMPLER_TEST_LOCK.lock();
+        let out_path = std::env::temp_dir().join(format!(
+            "goose_flow_threads_{}.jsonl",
+            goose_ir::timeline::pipeline_id()
+        ));
+        let _ = std::fs::remove_file(&out_path);
+        let host = host_ctx_with_env(&[
+            (FLOW_SAMPLE_MS_ENV, "15"),
+            (FLOW_SAMPLE_OUT_ENV, out_path.to_str().unwrap()),
+        ]);
+        let _guard = host.enter();
+
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let plan = PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", schema),
+        };
+        let pool = MemoryPool::unbounded();
+        let budget = ScanByteBudget::tracked(None);
+        budget.set_cpu_capacity(4);
+        let _scan = budget.enter();
+        let _cpu = budget.enter_query_cpu();
+        let mut sampler = FlowSampler::start_local(
+            &plan,
+            pool,
+            None,
+            budget.clone(),
+            Some("cafebabe"),
+            Some("296189bf"),
+        )
+        .unwrap();
+        let reg = sampler.registry();
+        let metrics = OperatorMetrics::new_arc();
+        reg.register_plan(&plan, &metrics);
+        {
+            let _op = enter_op(&metrics);
+            // Fan out across the global MorselThreadPool so worker threads inherit flow_op="n0".
+            crate::pool::MorselThreadPool::global().map(4, 4, |_| {
+                let clock = goose_ir::GlobalContext::current()
+                    .executor_thread_clock()
+                    .unwrap();
+                let start = clock.nanos().unwrap();
+                while clock.nanos().unwrap() - start < 25_000_000 {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        sampler.finish();
+
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        let worker_rows: Vec<&str> = content
+            .lines()
+            .skip(1)
+            .filter(|l| l.contains("\"op\":null"))
+            .collect();
+        assert!(
+            worker_rows.iter().any(|l| l.contains("\"threads\":[")),
+            "expected per-thread breakdown on local worker rows:\n{content}"
+        );
+        assert!(
+            worker_rows
+                .iter()
+                .any(|l| l.contains("\"op\":\"n0\"") && l.contains("goose-worker-")),
+            "expected goose-worker-* threads to inherit active op n0:\n{content}"
+        );
         let _ = std::fs::remove_file(&out_path);
     }
 }

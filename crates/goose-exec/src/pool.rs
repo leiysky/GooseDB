@@ -326,6 +326,7 @@ struct ScopeTask {
     profile_pipeline: usize,
     profiling_active: bool,
     profile_owner: Option<goose_ir::timeline::OperatorContext>,
+    flow_op: u32,
     pool: std::sync::Weak<PoolState>,
     context: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
@@ -779,10 +780,16 @@ impl MorselThreadPool {
                 ErasedFn,
             >(dyn_ref as *const _)
         };
+        let flow_op = if crate::flow::is_active() {
+            goose_vector::current_thread_flow_op()
+        } else {
+            goose_vector::NO_FLOW_OP
+        };
         let task = Arc::new(ScopeTask {
             profile_pipeline,
             profiling_active,
             profile_owner,
+            flow_op,
             pool: Arc::downgrade(shared),
             context: goose_ir::GlobalContext::current(),
             tenant: tenant.clone(),
@@ -948,6 +955,8 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     let _tenant = task.tenant.enter();
     let _deadline = task.deadline.replace();
     let _scan = task.scan_budget.enter();
+    let _flow_op = (task.flow_op != goose_vector::NO_FLOW_OP)
+        .then(|| goose_vector::enter_thread_flow_op(task.flow_op));
     let start = fastant::Instant::now();
     let budget = QuantumBudget {
         shared,
