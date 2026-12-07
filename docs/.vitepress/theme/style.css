@@ -2178,6 +2178,8 @@ html.dark .flow-widget {
 
 .vp-doc .flow-widget .bench-kpi-val {
   margin-top: 3px;
+  min-height: 25px;
+  white-space: nowrap;
   font: 700 21px/1.15 var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
@@ -2189,8 +2191,14 @@ html.dark .flow-widget {
   color: var(--brand-text);
   font: 600 10.5px/1.35 var(--font-mono);
   font-variant-numeric: tabular-nums;
-  max-width: 100%;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.flow-kpi-edge.is-empty {
+  visibility: hidden;
 }
 
 .flow-kpi-mem-peak {
@@ -2414,27 +2422,30 @@ html.dark .flow-widget {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 12px;
-  padding: 10px 18px;
+  gap: 8px 10px;
+  padding: 10px 16px;
   border-top: 1px solid var(--flow-border-subtle);
   background: var(--flow-canvas-bg);
 }
 
 .flow-controls.is-single-worker {
-  padding: 8px 18px;
+  padding: 8px 16px;
 }
 
 .flow-btn-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .flow-ctrl-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   gap: 5px;
-  padding: 5px 10px;
+  padding: 5px 8px;
   border: 1px solid var(--flow-border);
   border-radius: 7px;
   background: var(--flow-card-bg);
@@ -2452,6 +2463,7 @@ html.dark .flow-widget {
 }
 
 .flow-ctrl-primary {
+  min-width: 72px;
   background: var(--accent-run-bg);
   color: var(--accent-run-ink);
   border-color: transparent;
@@ -2467,14 +2479,14 @@ html.dark .flow-widget {
   min-width: 240px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .flow-inline-svg {
   flex: 1 1 auto;
   display: block;
   width: 100%;
-  height: 48px;
+  height: 46px;
   cursor: ew-resize;
   touch-action: none;
   user-select: none;
@@ -2487,23 +2499,27 @@ html.dark .flow-widget {
 
 .inline-axis-label {
   fill: var(--ink-muted);
-  font: 500 8.5px/1 var(--font-mono);
+  font: 500 8px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .flow-inline-readout {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 152px;
+  width: 152px;
+  box-sizing: border-box;
   gap: 6px;
-  padding: 4px 9px;
+  padding: 4px 8px;
   border: 1px solid var(--flow-border);
   border-radius: 7px;
   background: var(--flow-card-bg);
   box-shadow: var(--flow-shadow-ctrl);
   color: var(--ink-2);
-  font: 600 11.5px/1.3 var(--font-mono);
+  font: 600 11px/1.3 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
 }
 
 .flow-scrubber-wrap {
@@ -2522,11 +2538,13 @@ html.dark .flow-widget {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
 }
 
 .flow-speed-group {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--flow-border);
   border-radius: 7px;
   overflow: hidden;
@@ -2560,6 +2578,7 @@ html.dark .flow-widget {
 .flow-time-readout {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
   padding: 4px 10px;
   border: 1px solid var(--flow-border);
@@ -2572,7 +2591,10 @@ html.dark .flow-widget {
 }
 
 .flow-time-cur {
+  display: inline-block;
+  text-align: right;
   color: var(--ink);
+  font-variant-numeric: tabular-nums;
 }
 
 .flow-time-sep {
@@ -2581,6 +2603,7 @@ html.dark .flow-widget {
 
 .flow-time-max {
   color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .flow-gap-chip {
@@ -2594,9 +2617,16 @@ html.dark .flow-widget {
 
 .flow-kpis dt {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px 6px;
+  gap: 6px;
+  min-height: 20px;
+  overflow: hidden;
+}
+
+.flow-kpis dt > span:nth-child(2) {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .swatch-mem { background: var(--flow-mem); }
@@ -2631,15 +2661,30 @@ html.dark .flow-widget {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px 16px;
+  min-height: 22px;
   margin-bottom: 10px;
 }
 
 .vp-doc .flow-widget .flow-takeaway {
   margin: 0;
+  min-width: 0;
   color: var(--ink);
   font: 600 14.5px/1.4 var(--font-sans);
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
+}
+
+@container (min-width: 760px) {
+  .flow-stage-hd {
+    flex-wrap: nowrap;
+  }
+
+  .vp-doc .flow-widget .flow-takeaway {
+    flex: 1 1 auto;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 .flow-line-sample {
@@ -2770,20 +2815,11 @@ html.dark .flow-widget {
   stroke-opacity: 0.98;
 }
 
-.dag-edge-pulse {
+.dag-edge-stream {
   fill: none;
   stroke: var(--flow-card-bg);
-  stroke-width: 1.3;
-  stroke-opacity: 0.72;
-  stroke-dasharray: 5 11;
   stroke-linecap: round;
-  animation: flow-dash 1.1s linear infinite;
-}
-
-@keyframes flow-dash {
-  to {
-    stroke-dashoffset: -16;
-  }
+  pointer-events: none;
 }
 
 .dag-edge-rate {
@@ -2984,6 +3020,7 @@ html.dark .flow-widget {
   background: var(--flow-card-bg);
   color: var(--ink-2);
   font: 600 11px/1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .flow-readout-close {
@@ -3016,6 +3053,7 @@ html.dark .flow-widget {
 .flow-readout-metrics strong {
   font-family: var(--font-mono);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
 
@@ -3039,6 +3077,7 @@ html.dark .flow-widget {
   background: var(--flow-card-bg);
   box-shadow: var(--flow-shadow-ctrl);
   font: 500 11.5px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ink-2);
 }
 
@@ -3125,9 +3164,38 @@ html.dark .flow-widget {
   fill: var(--flow-s3);
 }
 
+.swim-playhead {
+  will-change: transform;
+}
+
+.scrubber-played-fill {
+  fill: var(--brand-text);
+  fill-opacity: 0.065;
+  pointer-events: none;
+}
+
+.scrubber-played-rail {
+  fill: var(--brand-text);
+  fill-opacity: 0.45;
+  pointer-events: none;
+}
+
 .playhead-line {
   stroke: var(--ink);
-  stroke-width: 1.75;
+  stroke-width: 1.5;
+}
+
+.playhead-level-bar {
+  stroke: var(--brand-text);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-opacity: 0.88;
+}
+
+.playhead-level-dot {
+  fill: var(--brand-text);
+  stroke: var(--flow-card-bg);
+  stroke-width: 1.25;
 }
 
 .playhead-head {
@@ -3157,7 +3225,14 @@ html.dark .playhead-head {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dag-edge-pulse {
-    animation: none;
+  .dag-edge-stream {
+    display: none;
+  }
+
+  .dag-pipe-group,
+  .dag-edge-group,
+  .dag-node,
+  .dag-node-bg {
+    transition: none;
   }
 }

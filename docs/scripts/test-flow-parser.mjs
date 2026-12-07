@@ -38,6 +38,11 @@ import {
   layoutOperatorDag,
   splitOperatorLabel,
 } from '../.vitepress/flow/dagLayout.ts'
+import {
+  computeEdgeFlowSpeed,
+  FLOW_DASH_PERIOD,
+  interpolateFrame,
+} from '../.vitepress/flow/interpolate.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const docsRoot = path.resolve(__dirname, '..')
@@ -427,6 +432,161 @@ function testFormattersAndHelpers() {
   assert.ok(wPeak >= 12.5 && wPeak <= 13.5, `1.11 GB/s peak width (${wPeak}) is clearly thick`)
 }
 
+function testFrameInterpolation() {
+  // 1. Single-frame trace
+  const singleText = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        query: 'single-frame',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [{ id: 'n0', kind: 'ParquetScan', table: 't', pipeline: 0, children: [] }],
+      },
+    }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 10, rows_out: 10, bytes_in: 100, bytes_out: 100 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: null, mem_bytes: 2048, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: 0.5 }),
+  ].join('\n')
+  const singleTrace = parseFlowJsonl(singleText)
+  const singleMid = interpolateFrame(singleTrace, 50)
+  assert.ok(singleMid !== null)
+  assert.equal(singleMid.t_ms, 0)
+  assert.equal(singleMid.index, 0)
+  assert.equal(singleMid.nextIndex, 0)
+  assert.equal(singleMid.alpha, 0)
+  assert.equal(singleMid.total_mem_bytes, 2048)
+  assert.equal(singleMid.operators.n0.rows_out, 10)
+
+  // Empty trace returns null
+  const emptyTrace = { ...singleTrace, frames: [], timestamps: [] }
+  assert.equal(interpolateFrame(emptyTrace, 0), null)
+
+  // 2. Real SF100 Q9 boundary, exact timestamp, and midpoint interpolation
+  const q9Text = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
+  const q9 = parseFlowJsonl(q9Text)
+
+  // Out-of-range clamping
+  const beforeStart = interpolateFrame(q9, -250)
+  assert.ok(beforeStart !== null)
+  assert.equal(beforeStart.t_ms, q9.minT)
+  assert.equal(beforeStart.index, 0)
+  assert.equal(beforeStart.alpha, 0)
+
+  const afterEnd = interpolateFrame(q9, q9.maxT + 500)
+  assert.ok(afterEnd !== null)
+  assert.equal(afterEnd.t_ms, q9.maxT)
+  assert.equal(afterEnd.index, q9.frames.length - 1)
+  assert.equal(afterEnd.alpha, 0)
+
+  const nanFrame = interpolateFrame(q9, Number.NaN)
+  assert.ok(nanFrame !== null)
+  assert.equal(nanFrame.t_ms, q9.minT)
+
+  // Exact timestamp matches discrete frame
+  const idx = q9.timestamps.indexOf(13423)
+  assert.ok(idx > 0 && idx < q9.frames.length - 1, '13423ms exists in real Q9 trace')
+  const fA = q9.frames[idx]
+  const fB = q9.frames[idx + 1]
+  const exact = interpolateFrame(q9, fA.t_ms)
+  assert.ok(exact !== null)
+  assert.equal(exact.alpha, 0)
+  assert.equal(exact.total_mem_bytes, fA.total_mem_bytes)
+  assert.equal(exact.operators.n9.bytes_out_per_s, fA.operators.n9.bytes_out_per_s)
+  assert.equal(exact.operators.n9.activity, 1)
+
+  // Midpoint interpolation (alpha = 0.5)
+  const midT = (fA.t_ms + fB.t_ms) / 2
+  const mid = interpolateFrame(q9, midT)
+  assert.ok(mid !== null)
+  assert.equal(mid.inGlobalGap, false)
+  assert.equal(mid.index, idx)
+  assert.equal(mid.nextIndex, idx + 1)
+  assert.ok(Math.abs(mid.alpha - 0.5) < 1e-9)
+
+  // Verify operator counters, rates, progress, KPI memory, CPU, peak edge
+  const expBytesOutRate = ((fA.operators.n9.bytes_out_per_s ?? 0) + (fB.operators.n9.bytes_out_per_s ?? 0)) / 2
+  const expRowsOutRate = ((fA.operators.n9.rows_out_per_s ?? 0) + (fB.operators.n9.rows_out_per_s ?? 0)) / 2
+  const expRowsOut = (fA.operators.n9.rows_out + fB.operators.n9.rows_out) / 2
+  const expProgress = (fA.operators.n9.progress + fB.operators.n9.progress) / 2
+  assert.ok(Math.abs((mid.operators.n9.bytes_out_per_s ?? 0) - expBytesOutRate) < 1e-6)
+  assert.ok(Math.abs((mid.operators.n9.rows_out_per_s ?? 0) - expRowsOutRate) < 1e-6)
+  assert.ok(Math.abs(mid.operators.n9.rows_out - expRowsOut) < 1e-6)
+  assert.ok(Math.abs(mid.operators.n9.progress - expProgress) < 1e-9)
+  assert.ok(Math.abs(mid.total_mem_bytes - (fA.total_mem_bytes + fB.total_mem_bytes) / 2) < 1e-6)
+  assert.ok(Math.abs(mid.mean_cpu_busy - (fA.mean_cpu_busy + fB.mean_cpu_busy) / 2) < 1e-9)
+  assert.ok(Math.abs(mid.peak_edge_bytes_per_s - expBytesOutRate) < 1e-6)
+  assert.equal(mid.peak_edge_from, 'n9')
+  assert.equal(mid.peak_edge_to, 'n10')
+
+  // 3. Smooth activity fade-in/out & gap non-interpolation
+  const fadeAndGapLines = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        synthetic: false,
+        query: 'fade-and-gap',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [
+          { id: 'n0', kind: 'ParquetScan', table: 't', pipeline: 0, children: [] },
+          { id: 'n1', kind: 'Project', pipeline: 0, children: ['n0'] },
+        ],
+      },
+    }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 0, rows_out: 0, bytes_in: 0, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n1', kind: 'Project', rows_in: 0, rows_out: 0, bytes_in: 0, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: null, mem_bytes: 1000, disk_bytes: 100, s3_bytes_read: 0, cpu_busy: 0.2 }),
+
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 100, rows_out: 100, bytes_in: 1000, bytes_out: 1000 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: 'n1', kind: 'Project', rows_in: 100, rows_out: 100, bytes_in: 1000, bytes_out: 800 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: null, mem_bytes: 3000, disk_bytes: 500, s3_bytes_read: 400, cpu_busy: 0.8 }),
+
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 100, rows_out: 100, bytes_in: 1000, bytes_out: 1000 }),
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: 'n1', kind: 'Project', rows_in: 100, rows_out: 100, bytes_in: 1000, bytes_out: 800 }),
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: null, mem_bytes: 2000, disk_bytes: 300, s3_bytes_read: 400, cpu_busy: 0.4 }),
+
+    // Global gap 200 -> 600
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 200, rows_out: 200, bytes_in: 2000, bytes_out: 2000 }),
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: 'n1', kind: 'Project', rows_in: 200, rows_out: 200, bytes_in: 2000, bytes_out: 1600 }),
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: null, mem_bytes: 1500, disk_bytes: 0, s3_bytes_read: 800, cpu_busy: 0.5 }),
+  ]
+  const fgTrace = parseFlowJsonl(fadeAndGapLines.join('\n'))
+
+  // Fade-in between t=0 (idle) and t=100 (active): activity = 0.25 at t=25ms
+  const fadeIn = interpolateFrame(fgTrace, 25)
+  assert.ok(fadeIn !== null)
+  assert.ok(Math.abs(fadeIn.operators.n0.activity - 0.25) < 1e-9)
+  assert.ok(Math.abs((fadeIn.operators.n0.bytes_out_per_s ?? 0) - 2500) < 1e-6)
+  assert.ok(Math.abs(fadeIn.total_mem_bytes - 1500) < 1e-6)
+  assert.ok(Math.abs(fadeIn.total_disk_bytes - 200) < 1e-6)
+  assert.ok(Math.abs(fadeIn.mean_cpu_busy - 0.35) < 1e-9)
+
+  // Fade-out between t=100 (active) and t=200 (idle): activity = 0.5 at t=150ms
+  const fadeOut = interpolateFrame(fgTrace, 150)
+  assert.ok(fadeOut !== null)
+  assert.ok(Math.abs(fadeOut.operators.n0.activity - 0.5) < 1e-9)
+  assert.ok(Math.abs((fadeOut.operators.n0.bytes_out_per_s ?? 0) - 5000) < 1e-6)
+
+  // Inside gap [200, 600]: never interpolates!
+  const insideGap = interpolateFrame(fgTrace, 400)
+  assert.ok(insideGap !== null)
+  assert.equal(insideGap.inGlobalGap, true)
+  assert.equal(insideGap.alpha, 0)
+  assert.equal(insideGap.operators.n0.activity, 0)
+
+  // 4. Rate-proportional edge flow speed
+  assert.equal(computeEdgeFlowSpeed(0, 0, 5.92e9, 1e7), 0)
+  assert.equal(computeEdgeFlowSpeed(null, null, 5.92e9, 1e7), 0)
+  assert.equal(computeEdgeFlowSpeed(-100, -10, 5.92e9, 1e7), 0)
+  const sLow = computeEdgeFlowSpeed(52.3e6, 1e5, 5.92e9, 1e7)
+  const sMid = computeEdgeFlowSpeed(464e6, 1e6, 5.92e9, 1e7)
+  const sHigh = computeEdgeFlowSpeed(1.11e9, 2e6, 5.92e9, 1e7)
+  const sMax = computeEdgeFlowSpeed(5.92e9, 1e7, 5.92e9, 1e7)
+  assert.ok(sLow > 0 && sLow < sMid && sMid < sHigh && sHigh < sMax, 'edge flow speed scales strictly monotonically with bytes_out_per_s')
+  assert.ok(sMax / 60 < FLOW_DASH_PERIOD / 2, 'max dash step per 60fps frame stays below Nyquist aliasing limit')
+  assert.ok(computeEdgeFlowSpeed(null, 5e5, 5.92e9, 1e7) > 0, 'falls back to rows/s when byte rate is null')
+}
+
 testRealSampleQ1()
 testRealSampleQ9()
 testMockMultiWorkerQ1()
@@ -435,5 +595,6 @@ testGapDetectionAndNoInterpolation()
 testOmittedSyntheticFlag()
 testBushyAndDiamondLayout()
 testFormattersAndHelpers()
+testFrameInterpolation()
 
-console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, prefetch_bytes, synthetic flag, bushy DAG, and formatters passed)')
+console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, interpolation & flow speed, prefetch_bytes, synthetic flag, bushy DAG, and formatters passed)')

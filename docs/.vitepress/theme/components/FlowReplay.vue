@@ -25,6 +25,13 @@ import {
   type PositionedNode,
 } from '../../flow/dagLayout'
 import {
+  computeEdgeFlowSpeed,
+  FLOW_DASH_PERIOD,
+  interpolateFrame,
+  type InterpolatedFlowFrame,
+  type InterpolatedOperatorState,
+} from '../../flow/interpolate'
+import {
   formatByteRate,
   formatBytes,
   formatCompactRows,
@@ -35,7 +42,6 @@ import {
   parseFlowJsonl,
   resolveOperatorInputRates,
   resolveTimeCursor,
-  type FlowFrame,
   type OperatorAggregateAtTime,
   type ParsedFlowTrace,
   type SampleGap,
@@ -94,11 +100,12 @@ const loadError = ref<string>('')
 const loading = ref<boolean>(true)
 const dragOver = ref<boolean>(false)
 
-const currentTimeMs = ref<number>(0)
+const playheadMs = ref<number>(0)
 const isPlaying = ref<boolean>(false)
 const speed = ref<number>(1)
 const selectedOpId = ref<string | null>(null)
 const hoveredOpId = ref<string | null>(null)
+const prefersReducedMotion = ref<boolean>(false)
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const swimlaneSvgRef = ref<SVGSVGElement | null>(null)
@@ -106,14 +113,63 @@ const inlineTimelineSvgRef = ref<SVGSVGElement | null>(null)
 const isScrubbing = ref<boolean>(false)
 const scrubTarget = ref<'swim' | 'inline'>('swim')
 
+// Per-edge accumulated dash phases (in SVG units, modulo FLOW_DASH_PERIOD).
+// Accumulated continuously inside the RAF loop so smooth rate changes never
+// reset or jitter dash positions.
+const edgeFlowPhases: Record<string, number> = {}
+const flowPhaseTick = ref<number>(0)
+
 let rafId: number | null = null
 let lastRafTs = 0
+let reducedMotionAccumMs = 0
+let reducedMotionMql: MediaQueryList | null = null
+
+function onReducedMotionChange(event: MediaQueryListEvent) {
+  prefersReducedMotion.value = event.matches
+  reducedMotionAccumMs = 0
+}
+
+function resetEdgeFlowPhases() {
+  for (const key of Object.keys(edgeFlowPhases)) {
+    delete edgeFlowPhases[key]
+  }
+  flowPhaseTick.value++
+}
 
 function stopPlayback() {
   isPlaying.value = false
+  reducedMotionAccumMs = 0
   if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
     cancelAnimationFrame(rafId)
     rafId = null
+  }
+}
+
+function advanceEdgeFlowPhases(dtWallMs: number) {
+  if (prefersReducedMotion.value || !trace.value) return
+  const frame = currentFrame.value
+  if (!frame || frame.inGlobalGap) return
+  const dtSec = dtWallMs / 1000
+  if (dtSec <= 0) return
+  const speedScale = Math.sqrt(speed.value)
+  let moved = false
+  for (const edge of dagLayout.value.edges) {
+    const src = frame.operators[edge.from]
+    if (!src || src.has_gap || !src.active) continue
+    const velocity = computeEdgeFlowSpeed(
+      src.bytes_out_per_s,
+      src.rows_out_per_s,
+      trace.value.maxEdgeBytesPerS,
+      trace.value.maxEdgeRowsPerS,
+    )
+    if (velocity > 0) {
+      const prev = edgeFlowPhases[edge.id] ?? 0
+      edgeFlowPhases[edge.id] = (prev + velocity * speedScale * dtSec) % FLOW_DASH_PERIOD
+      moved = true
+    }
+  }
+  if (moved) {
+    flowPhaseTick.value++
   }
 }
 
@@ -122,15 +178,37 @@ function tickPlayback(now: number) {
     rafId = null
     return
   }
-  const dtWall = lastRafTs > 0 ? Math.min(80, now - lastRafTs) : 16
+  const dtWall = lastRafTs > 0 ? Math.min(80, Math.max(0, now - lastRafTs)) : 16.667
   lastRafTs = now
-  const nextT = currentTimeMs.value + dtWall * speed.value
+
+  if (prefersReducedMotion.value) {
+    // Reduced motion: step cleanly frame-to-frame without sub-frame interpolation or dash motion.
+    reducedMotionAccumMs += dtWall * speed.value
+    const stepMs = trace.value.header.sample_ms
+    if (reducedMotionAccumMs >= stepMs) {
+      const steps = Math.floor(reducedMotionAccumMs / stepMs)
+      reducedMotionAccumMs -= steps * stepMs
+      const curIdx = cursorState.value.frameIndex
+      const nextIdx = Math.min(trace.value.timestamps.length - 1, curIdx + steps)
+      playheadMs.value = trace.value.timestamps[nextIdx] ?? trace.value.maxT
+      if (nextIdx >= trace.value.timestamps.length - 1 || playheadMs.value >= trace.value.maxT) {
+        playheadMs.value = trace.value.maxT
+        stopPlayback()
+        return
+      }
+    }
+    rafId = requestAnimationFrame(tickPlayback)
+    return
+  }
+
+  const nextT = playheadMs.value + dtWall * speed.value
   if (nextT >= trace.value.maxT) {
-    currentTimeMs.value = trace.value.maxT
+    playheadMs.value = trace.value.maxT
     stopPlayback()
     return
   }
-  currentTimeMs.value = nextT
+  playheadMs.value = nextT
+  advanceEdgeFlowPhases(dtWall)
   rafId = requestAnimationFrame(tickPlayback)
 }
 
@@ -140,11 +218,13 @@ function togglePlay() {
     stopPlayback()
     return
   }
-  if (currentTimeMs.value >= trace.value.maxT) {
-    currentTimeMs.value = trace.value.minT
+  if (playheadMs.value >= trace.value.maxT) {
+    playheadMs.value = trace.value.minT
+    resetEdgeFlowPhases()
   }
   isPlaying.value = true
   lastRafTs = 0
+  reducedMotionAccumMs = 0
   rafId = requestAnimationFrame(tickPlayback)
 }
 
@@ -152,20 +232,17 @@ function stepBy(deltaSteps: number) {
   if (!trace.value) return
   stopPlayback()
   const stepMs = trace.value.header.sample_ms
-  if (!cursorState.value.inGlobalGap && trace.value.timestamps.length > 0) {
+  if (prefersReducedMotion.value && !cursorState.value.inGlobalGap && trace.value.timestamps.length > 0) {
     const curIdx = cursorState.value.frameIndex
-    const nextIdx = curIdx + deltaSteps
-    if (nextIdx >= 0 && nextIdx < trace.value.timestamps.length) {
-      const dt = Math.abs(trace.value.timestamps[nextIdx] - trace.value.timestamps[curIdx])
-      if (dt <= stepMs * 1.5) {
-        currentTimeMs.value = trace.value.timestamps[nextIdx]
-        return
-      }
-    }
+    const nextIdx = Math.max(0, Math.min(trace.value.timestamps.length - 1, curIdx + deltaSteps))
+    playheadMs.value = trace.value.timestamps[nextIdx]
+    return
   }
-  const snapped = Math.round(currentTimeMs.value / stepMs) * stepMs
-  const target = Math.max(trace.value.minT, Math.min(trace.value.maxT, snapped + deltaSteps * stepMs))
-  currentTimeMs.value = target
+  const target = Math.max(
+    trace.value.minT,
+    Math.min(trace.value.maxT, playheadMs.value + deltaSteps * stepMs),
+  )
+  playheadMs.value = target
 }
 
 function setSpeed(nextSpeed: number) {
@@ -184,15 +261,16 @@ function defaultStartTime(parsed: ParsedFlowTrace, preset?: PresetKey): number {
 
 function applyParsedTrace(parsed: ParsedFlowTrace, source: PresetKey | 'custom', explicitT?: number) {
   stopPlayback()
+  resetEdgeFlowPhases()
   trace.value = parsed
   activeSource.value = source
   selectedOpId.value = null
   hoveredOpId.value = null
   loadError.value = ''
   if (typeof explicitT === 'number' && Number.isFinite(explicitT)) {
-    currentTimeMs.value = Math.max(parsed.minT, Math.min(parsed.maxT, explicitT))
+    playheadMs.value = Math.max(parsed.minT, Math.min(parsed.maxT, explicitT))
   } else {
-    currentTimeMs.value = defaultStartTime(parsed, source === 'custom' ? undefined : source)
+    playheadMs.value = defaultStartTime(parsed, source === 'custom' ? undefined : source)
   }
 }
 
@@ -255,6 +333,11 @@ onMounted(() => {
   let preset: PresetKey = props.initialQuery
   let explicitT: number | undefined
   if (typeof window !== 'undefined') {
+    if (typeof window.matchMedia === 'function') {
+      reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)')
+      prefersReducedMotion.value = reducedMotionMql.matches
+      reducedMotionMql.addEventListener('change', onReducedMotionChange)
+    }
     const params = new URLSearchParams(window.location.search)
     const qParam = params.get('query')?.toLowerCase()
     if (qParam === 'q1' || qParam === 'q9') {
@@ -271,6 +354,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPlayback()
+  if (reducedMotionMql) {
+    reducedMotionMql.removeEventListener('change', onReducedMotionChange)
+    reducedMotionMql = null
+  }
 })
 
 // ============================================================================
@@ -279,12 +366,45 @@ onBeforeUnmount(() => {
 
 const cursorState = computed(() => {
   if (!trace.value) return { frameIndex: 0, inGlobalGap: false, gap: null as SampleGap | null }
-  return resolveTimeCursor(trace.value, currentTimeMs.value)
+  return resolveTimeCursor(trace.value, playheadMs.value)
 })
 
-const currentFrame = computed<FlowFrame | null>(() => {
+const currentFrame = computed<InterpolatedFlowFrame | null>(() => {
   if (!trace.value || trace.value.frames.length === 0) return null
-  return trace.value.frames[cursorState.value.frameIndex] ?? null
+  if (prefersReducedMotion.value) {
+    const cursor = cursorState.value
+    const discrete = trace.value.frames[cursor.frameIndex]
+    if (!discrete) return null
+    const operators: Record<string, InterpolatedOperatorState> = {}
+    for (const [id, op] of Object.entries(discrete.operators)) {
+      operators[id] = {
+        ...op,
+        activity: !cursor.inGlobalGap && op.active ? 1 : 0,
+      }
+    }
+    return {
+      ...discrete,
+      nextIndex: discrete.index,
+      alpha: 0,
+      inGlobalGap: cursor.inGlobalGap,
+      gap: cursor.gap,
+      operators,
+    }
+  }
+  return interpolateFrame(trace.value, playheadMs.value)
+})
+
+const displayTimeMs = computed<number>(() => {
+  if (!trace.value) return 0
+  if (prefersReducedMotion.value && currentFrame.value) {
+    return currentFrame.value.t_ms
+  }
+  return playheadMs.value
+})
+
+const maxTimeMinWidth = computed<string>(() => {
+  const maxStr = trace.value ? formatTimeMs(trace.value.maxT) : '10,000 ms'
+  return `${Math.max(maxStr.length, 6)}ch`
 })
 
 const dagLayout = computed<DagLayoutResult>(() => {
@@ -303,7 +423,7 @@ const activePipelines = computed<Set<number>>(() => {
 
 const hasActivePipeline = computed(() => activePipelines.value.size > 0)
 
-function opState(opId: string): OperatorAggregateAtTime | null {
+function opState(opId: string): InterpolatedOperatorState | null {
   return currentFrame.value?.operators[opId] ?? null
 }
 
@@ -473,20 +593,34 @@ function edgeMetrics(edge: PositionedEdge) {
   const inGap = cursorState.value.inGlobalGap || Boolean(src?.has_gap)
   const bytesPerS = inGap ? null : (src?.bytes_out_per_s ?? null)
   const rowsPerS = inGap ? null : (src?.rows_out_per_s ?? null)
-  const active = !inGap && ((bytesPerS !== null && bytesPerS > 0) || (rowsPerS !== null && rowsPerS > 0))
-  const width = active && trace.value
-    ? computeEdgeStrokeWidth(
-        bytesPerS,
-        rowsPerS,
-        trace.value.maxEdgeBytesPerS,
-        trace.value.maxEdgeRowsPerS,
-        frameActivePeak.value,
-      )
-    : 1.5
+  const activity = inGap ? 0 : (src?.activity ?? 0)
+  const active =
+    !inGap &&
+    activity > 0.01 &&
+    ((bytesPerS !== null && bytesPerS > 0) || (rowsPerS !== null && rowsPerS > 0))
+  const width =
+    active && trace.value
+      ? computeEdgeStrokeWidth(
+          bytesPerS,
+          rowsPerS,
+          trace.value.maxEdgeBytesPerS,
+          trace.value.maxEdgeRowsPerS,
+          frameActivePeak.value,
+        )
+      : 1.5
   const isPeak =
     active &&
     currentFrame.value?.peak_edge_from === edge.from &&
     currentFrame.value?.peak_edge_to === edge.to
+  const flowSpeed =
+    active && trace.value
+      ? computeEdgeFlowSpeed(
+          bytesPerS,
+          rowsPerS,
+          trace.value.maxEdgeBytesPerS,
+          trace.value.maxEdgeRowsPerS,
+        )
+      : 0
   let rateLabel = ''
   if (active) {
     if (bytesPerS !== null && bytesPerS >= 1000) {
@@ -495,15 +629,37 @@ function edgeMetrics(edge: PositionedEdge) {
       rateLabel = formatRowRate(rowsPerS)
     }
   }
-  return { active, width, bytesPerS, rowsPerS, isPeak, rateLabel }
+  return { active, activity, width, bytesPerS, rowsPerS, isPeak, rateLabel, flowSpeed }
 }
 
-function edgeLabelY(edge: PositionedEdge): number {
-  if (edge.orientation !== 'horizontal') return edge.labelY
-  const m = edgeMetrics(edge)
-  const clearance = m.active ? Math.max(13.5, m.width / 2 + 9) : 13.5
-  return edge.midY - clearance
+function edgeDashArray(width: number): string {
+  const dash = width >= 6 ? 6.5 : 5
+  const gap = FLOW_DASH_PERIOD - dash
+  return `${dash} ${gap}`
 }
+
+function edgeDashOffset(edgeId: string): number {
+  // Touch flowPhaseTick so Vue updates stroke-dashoffset in lockstep with RAF.
+  void flowPhaseTick.value
+  return -(edgeFlowPhases[edgeId] ?? 0)
+}
+
+const renderedEdges = computed(() =>
+  dagLayout.value.edges.map((edge) => {
+    const metrics = edgeMetrics(edge)
+    const labelY =
+      edge.orientation === 'horizontal'
+        ? edge.midY - (metrics.active ? Math.max(13.5, metrics.width / 2 + 9) : 13.5)
+        : edge.labelY
+    return {
+      edge,
+      metrics,
+      labelY,
+      dashArray: edgeDashArray(metrics.width),
+      streamWidth: Math.max(1.15, Math.min(2.6, metrics.width * 0.24)).toFixed(2),
+    }
+  }),
+)
 
 function edgeTooltipText(edge: PositionedEdge): string {
   const m = edgeMetrics(edge)
@@ -550,6 +706,7 @@ const heroCallout = computed<{
   pillY: number
   pillW: number
   label: string
+  opacity: number
 } | null>(() => {
   if (!trace.value || !currentFrame.value || cursorState.value.inGlobalGap) return null
   const f = currentFrame.value
@@ -565,6 +722,7 @@ const heroCallout = computed<{
   if (blockedBelow) return null
 
   const m = edgeMetrics(edge)
+  if (!m.active || m.activity <= 0.04) return null
   const rateText = formatByteRate(f.peak_edge_bytes_per_s)
   let label = isZh.value ? `峰值 · ${rateText}` : `Peak · ${rateText}`
   const probeIn = incomingProbeOp(edge.from)
@@ -580,7 +738,7 @@ const heroCallout = computed<{
   const pillX = Math.max(halfW + 8, Math.min(dagLayout.value.width - halfW - 8, edge.midX))
   const pillY = cardBottom + 21
   const tipY = edge.midY + m.width / 2 + 4
-  return { edge, tipY, pillX, pillY, pillW, label }
+  return { edge, tipY, pillX, pillY, pillW, label, opacity: m.activity }
 })
 
 // Click-to-open operator detail drawer (hidden by default until a node is clicked)
@@ -657,11 +815,11 @@ const SWIM_PAD_T = 34
 const SWIM_PAD_B = 14
 const SWIM_PLOT_W = SWIM_W - SWIM_PAD_L - SWIM_PAD_R
 
-const INLINE_W = 540
-const INLINE_H = 48
-const INLINE_PAD_L = 8
-const INLINE_PAD_R = 8
-const INLINE_PAD_T = 17
+const INLINE_W = 280
+const INLINE_H = 46
+const INLINE_PAD_L = 6
+const INLINE_PAD_R = 6
+const INLINE_PAD_T = 15
 const INLINE_PAD_B = 3
 const INLINE_PLOT_W = INLINE_W - INLINE_PAD_L - INLINE_PAD_R
 const INLINE_BAR_H = INLINE_H - INLINE_PAD_T - INLINE_PAD_B
@@ -685,12 +843,19 @@ const swimHeight = computed(() => {
   return SWIM_PAD_T + n * laneHeight.value + Math.max(0, n - 1) * laneGap.value + SWIM_PAD_B
 })
 
+const timeDomainStart = computed(() => trace.value?.minT ?? 0)
+
 const timeDomainEnd = computed(() => {
   if (!trace.value) return 1000
-  return trace.value.maxT + trace.value.header.sample_ms
+  return trace.value.durationMs > 0
+    ? trace.value.maxT
+    : trace.value.minT + trace.value.header.sample_ms
 })
 
-const timeDomainStart = computed(() => trace.value?.minT ?? 0)
+const playheadFrac = computed(() => {
+  if (!trace.value || trace.value.durationMs <= 0) return 0
+  return Math.max(0, Math.min(1, (displayTimeMs.value - trace.value.minT) / trace.value.durationMs))
+})
 
 function mapTimeToX(tMs: number, padL: number, plotW: number): number {
   const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
@@ -780,10 +945,21 @@ function buildWorkerBucketsForGeometry(
   const innerH = Math.max(8, laneH - padV * 2)
   const baselineY = laneY + laneH - padV
 
-  return series.map((pt) => {
-    const x1 = mapTimeToX(pt.t_ms, padL, plotW)
-    const x2 = mapTimeToX(pt.t_ms + sampleMs, padL, plotW)
-    const rawW = Math.max(1.4, x2 - x1)
+  const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
+  const defaultBucketW = Math.max(1.4, (sampleMs / span) * plotW)
+  const plotRight = padL + plotW
+
+  return series.map((pt, i) => {
+    const rawX1 = mapTimeToX(pt.t_ms, padL, plotW)
+    const nextPt = series[i + 1]
+    const nextT = nextPt ? Math.min(nextPt.t_ms, pt.t_ms + sampleMs) : pt.t_ms + sampleMs
+    const rawX2 = nextPt ? mapTimeToX(nextT, padL, plotW) : Math.min(plotRight, rawX1 + defaultBucketW)
+    let x1 = rawX1
+    let rawW = Math.max(1.4, rawX2 - rawX1)
+    if (x1 + rawW > plotRight) {
+      x1 = Math.max(padL, plotRight - rawW)
+      rawW = Math.min(rawW, plotRight - x1)
+    }
     const inset = rawW >= 8 ? 1 : 0.25
     const w = Math.max(1, rawW - inset)
 
@@ -844,7 +1020,9 @@ function buildWorkerGapRectsForGeometry(
     .filter((item): item is { key: string; x: number; w: number; gap: SampleGap } => item !== null)
 }
 
-const workerLanes = computed(() => {
+// Precompute static storage-tier bucket geometry once per trace/layout so 60fps
+// playback only updates the playhead position and live interpolated readouts.
+const workerLaneGeometry = computed(() => {
   if (!trace.value) return []
   const h = laneHeight.value
   const gap = laneGap.value
@@ -852,25 +1030,35 @@ const workerLanes = computed(() => {
     const y = SWIM_PAD_T + idx * (h + gap)
     const buckets = buildWorkerBucketsForGeometry(worker, y, h, SWIM_PAD_L, SWIM_PLOT_W, 3)
     const gapRects = buildWorkerGapRectsForGeometry(worker, SWIM_PAD_L, SWIM_PLOT_W)
-    const cur = currentFrame.value?.workers[worker] ?? null
+    return { worker, idx, y, h, buckets, gapRects }
+  })
+})
+
+const workerLanes = computed(() => {
+  const scale = workerByteScale.value
+  return workerLaneGeometry.value.map((lane) => {
+    const cur = currentFrame.value?.workers[lane.worker] ?? null
     const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
     const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
     const totalBytes = sample ? sample.mem_bytes + sample.disk_bytes + sample.s3_interval_bytes : 0
+    const innerH = Math.max(8, lane.h - 6)
+    const baselineY = lane.y + lane.h - 3
+    const cursorH =
+      !inGap && totalBytes > 0 ? Math.min(innerH, Math.max(1.5, (totalBytes / scale) * innerH)) : 0
+    const cursorTopY = baselineY - cursorH
     return {
-      worker,
-      idx,
-      y,
-      h,
-      buckets,
-      gapRects,
+      ...lane,
       sample,
       inGap,
       totalBytes,
+      baselineY,
+      cursorH,
+      cursorTopY,
     }
   })
 })
 
-const inlineWorkerTrack = computed(() => {
+const inlineTrackGeometry = computed(() => {
   if (!trace.value || !isSingleWorker.value) return null
   const worker = trace.value.header.workers[0]
   const buckets = buildWorkerBucketsForGeometry(
@@ -882,23 +1070,42 @@ const inlineWorkerTrack = computed(() => {
     2,
   )
   const gapRects = buildWorkerGapRectsForGeometry(worker, INLINE_PAD_L, INLINE_PLOT_W)
-  const cur = currentFrame.value?.workers[worker] ?? null
+  return { worker, buckets, gapRects }
+})
+
+const inlineWorkerTrack = computed(() => {
+  const geom = inlineTrackGeometry.value
+  if (!geom) return null
+  const cur = currentFrame.value?.workers[geom.worker] ?? null
   const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
   const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
   const totalBytes = sample ? sample.mem_bytes + sample.disk_bytes + sample.s3_interval_bytes : 0
-  return { worker, buckets, gapRects, sample, inGap, totalBytes }
+  const innerH = Math.max(8, INLINE_BAR_H - 4)
+  const baselineY = INLINE_PAD_T + INLINE_BAR_H - 2
+  const cursorH =
+    !inGap && totalBytes > 0
+      ? Math.min(innerH, Math.max(1.5, (totalBytes / workerByteScale.value) * innerH))
+      : 0
+  const cursorTopY = baselineY - cursorH
+  return {
+    ...geom,
+    sample,
+    inGap,
+    totalBytes,
+    baselineY,
+    cursorH,
+    cursorTopY,
+  }
 })
 
 const playheadX = computed(() => {
   if (!trace.value) return SWIM_PAD_L
-  const halfBucket = trace.value.header.sample_ms * 0.5
-  return xForTime(Math.min(timeDomainEnd.value, currentTimeMs.value + halfBucket))
+  return SWIM_PAD_L + playheadFrac.value * SWIM_PLOT_W
 })
 
 const inlinePlayheadX = computed(() => {
   if (!trace.value) return INLINE_PAD_L
-  const halfBucket = trace.value.header.sample_ms * 0.5
-  return inlineXForTime(Math.min(timeDomainEnd.value, currentTimeMs.value + halfBucket))
+  return INLINE_PAD_L + playheadFrac.value * INLINE_PLOT_W
 })
 
 function scrubFromPointer(event: PointerEvent, mode: 'swim' | 'inline') {
@@ -912,10 +1119,8 @@ function scrubFromPointer(event: PointerEvent, mode: 'swim' | 'inline') {
   const plotW = mode === 'inline' ? INLINE_PLOT_W : SWIM_PLOT_W
   const svgX = ((event.clientX - rect.left) / rect.width) * viewW
   const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW))
-  const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
-  const rawT = timeDomainStart.value + rel * span - trace.value.header.sample_ms * 0.5
-  const clamped = Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT))
-  currentTimeMs.value = Math.round(clamped)
+  const rawT = trace.value.minT + rel * trace.value.durationMs
+  playheadMs.value = Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT))
 }
 
 function onTrackPointerDown(event: PointerEvent, mode: 'swim' | 'inline') {
@@ -945,7 +1150,7 @@ function onTrackPointerUp(event: PointerEvent) {
 function onSliderInput(event: Event) {
   stopPlayback()
   const val = Number((event.target as HTMLInputElement).value)
-  if (Number.isFinite(val)) currentTimeMs.value = val
+  if (Number.isFinite(val)) playheadMs.value = val
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -1120,10 +1325,10 @@ const memoryKpiTooltip = computed(() => {
             <span class="swatch swatch-goose" />
             <span>{{ isZh ? '最大边流量' : 'Peak edge flow' }}</span>
             <span
-              v-if="peakEdgeLabel"
               class="flow-kpi-edge"
+              :class="{ 'is-empty': !peakEdgeLabel }"
             >
-              {{ peakEdgeLabel }}
+              {{ peakEdgeLabel || '\u00A0' }}
             </span>
             <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
           </dt>
@@ -1285,40 +1490,46 @@ const memoryKpiTooltip = computed(() => {
                   </g>
                 </g>
 
-                <!-- Edges (base + dynamic flow stroke + subtle glow on thick/peak edges) -->
+                <!-- Edges (base + dynamic flow stroke + subtle glow + rate-driven directional stream) -->
                 <g class="dag-edges">
                   <g
-                    v-for="edge in dagLayout.edges"
-                    :key="edge.id"
+                    v-for="item in renderedEdges"
+                    :key="item.edge.id"
                     class="dag-edge-group"
-                    :class="{ 'edge-dimmed': hasActivePipeline && !edgeMetrics(edge).active }"
+                    :class="{ 'edge-dimmed': hasActivePipeline && !item.metrics.active }"
                   >
-                    <title>{{ edgeTooltipText(edge) }}</title>
+                    <title>{{ edgeTooltipText(item.edge) }}</title>
                     <path
                       class="dag-edge-base"
-                      :class="{ 'is-build': edge.isBuildEdge }"
-                      :d="edge.path"
-                      :marker-end="edgeMetrics(edge).active ? undefined : `url(#${arrowIdleId})`"
+                      :class="{ 'is-build': item.edge.isBuildEdge }"
+                      :d="item.edge.path"
+                      :marker-end="item.metrics.active && item.metrics.activity > 0.35 ? undefined : `url(#${arrowIdleId})`"
                     />
                     <path
-                      v-if="edgeMetrics(edge).active && (edgeMetrics(edge).isPeak || edgeMetrics(edge).width >= 4.5)"
+                      v-if="item.metrics.active && (item.metrics.isPeak || item.metrics.width >= 4.5)"
                       class="dag-edge-glow"
-                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
-                      :d="edge.path"
-                      :stroke-width="edgeMetrics(edge).width + (edgeMetrics(edge).isPeak ? 6 : 4)"
+                      :class="{ 'is-peak': item.metrics.isPeak }"
+                      :d="item.edge.path"
+                      :stroke-width="item.metrics.width + (item.metrics.isPeak ? 6 : 4)"
+                      :stroke-opacity="((item.metrics.isPeak ? 0.22 : 0.14) * item.metrics.activity).toFixed(3)"
                     />
                     <path
-                      v-if="edgeMetrics(edge).active"
+                      v-if="item.metrics.active"
                       class="dag-edge-flow"
-                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
-                      :d="edge.path"
-                      :stroke-width="edgeMetrics(edge).width"
-                      :marker-end="edgeMetrics(edge).width < 6.5 ? `url(#${arrowActiveId})` : undefined"
+                      :class="{ 'is-peak': item.metrics.isPeak }"
+                      :d="item.edge.path"
+                      :stroke-width="item.metrics.width"
+                      :stroke-opacity="((item.metrics.isPeak ? 0.98 : 0.9) * item.metrics.activity).toFixed(3)"
+                      :marker-end="item.metrics.width < 6.5 ? `url(#${arrowActiveId})` : undefined"
                     />
                     <path
-                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 4.5"
-                      class="dag-edge-pulse"
-                      :d="edge.path"
+                      v-if="!prefersReducedMotion && item.metrics.active && item.metrics.flowSpeed > 0 && item.metrics.activity > 0.02"
+                      class="dag-edge-stream"
+                      :d="item.edge.path"
+                      :stroke-width="item.streamWidth"
+                      :stroke-dasharray="item.dashArray"
+                      :stroke-dashoffset="edgeDashOffset(item.edge.id).toFixed(2)"
+                      :stroke-opacity="(0.78 * item.metrics.activity).toFixed(3)"
                     />
                   </g>
                 </g>
@@ -1405,22 +1616,28 @@ const memoryKpiTooltip = computed(() => {
 
                 <!-- Crisp tabular rate labels directly above active edges -->
                 <g class="dag-edge-labels" pointer-events="none">
-                  <template v-for="edge in dagLayout.edges" :key="`lbl-${edge.id}`">
+                  <template v-for="item in renderedEdges" :key="`lbl-${item.edge.id}`">
                     <text
-                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).rateLabel"
+                      v-if="item.metrics.active && item.metrics.rateLabel && item.metrics.activity > 0.04"
                       class="dag-edge-rate"
-                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
-                      :x="edge.labelX"
-                      :y="edgeLabelY(edge)"
-                      :text-anchor="edge.orientation === 'horizontal' ? 'middle' : 'start'"
+                      :class="{ 'is-peak': item.metrics.isPeak }"
+                      :x="item.edge.labelX"
+                      :y="item.labelY"
+                      :opacity="item.metrics.activity.toFixed(3)"
+                      :text-anchor="item.edge.orientation === 'horizontal' ? 'middle' : 'start'"
                     >
-                      {{ edgeMetrics(edge).rateLabel }}
+                      {{ item.metrics.rateLabel }}
                     </text>
                   </template>
                 </g>
 
                 <!-- Subtle editorial callout arrow pointing directly at the hero thick edge -->
-                <g v-if="heroCallout" class="dag-hero-callout" pointer-events="none">
+                <g
+                  v-if="heroCallout"
+                  class="dag-hero-callout"
+                  :opacity="heroCallout.opacity.toFixed(3)"
+                  pointer-events="none"
+                >
                   <line
                     class="dag-callout-line"
                     :x1="heroCallout.edge.midX"
@@ -1759,17 +1976,38 @@ const memoryKpiTooltip = computed(() => {
                 </text>
               </g>
 
-              <g class="swim-playhead" pointer-events="none">
+              <g
+                class="swim-playhead"
+                :transform="`translate(${playheadX.toFixed(3)} 0)`"
+                pointer-events="none"
+              >
                 <line
                   class="playhead-line"
-                  :x1="playheadX"
+                  x1="0"
                   :y1="SWIM_PAD_T - 5"
-                  :x2="playheadX"
+                  x2="0"
                   :y2="swimHeight - SWIM_PAD_B + 2"
                 />
+                <template v-for="lane in workerLanes" :key="`cur-${lane.worker}`">
+                  <line
+                    v-if="lane.cursorH > 0"
+                    class="playhead-level-bar"
+                    x1="0"
+                    :y1="lane.cursorTopY"
+                    x2="0"
+                    :y2="lane.baselineY"
+                  />
+                  <circle
+                    v-if="lane.cursorH > 0"
+                    class="playhead-level-dot"
+                    cx="0"
+                    :cy="lane.cursorTopY"
+                    r="2.4"
+                  />
+                </template>
                 <polygon
                   class="playhead-head"
-                  :points="`${playheadX - 5.5},${SWIM_PAD_T - 12} ${playheadX + 5.5},${SWIM_PAD_T - 12} ${playheadX},${SWIM_PAD_T - 4}`"
+                  :points="`-5.5,${SWIM_PAD_T - 12} 5.5,${SWIM_PAD_T - 12} 0,${SWIM_PAD_T - 4}`"
                 />
               </g>
             </svg>
@@ -1814,7 +2052,7 @@ const memoryKpiTooltip = computed(() => {
             :aria-label="isZh ? '回放与存储层时间轴' : 'Playback and worker memory timeline'"
             :aria-valuemin="trace.minT"
             :aria-valuemax="trace.maxT"
-            :aria-valuenow="Math.round(currentTimeMs)"
+            :aria-valuenow="Math.round(displayTimeMs)"
             @pointerdown="onTrackPointerDown($event, 'inline')"
             @pointermove="onTrackPointerMove"
             @pointerup="onTrackPointerUp"
@@ -1924,18 +2162,57 @@ const memoryKpiTooltip = computed(() => {
               />
             </g>
 
-            <!-- Playhead indicator -->
-            <g class="swim-playhead" pointer-events="none">
+            <!-- Smooth played-region fill & progress track -->
+            <rect
+              v-if="playheadFrac > 0"
+              class="scrubber-played-fill"
+              :x="INLINE_PAD_L"
+              :y="INLINE_PAD_T"
+              :width="(playheadFrac * INLINE_PLOT_W).toFixed(3)"
+              :height="INLINE_BAR_H"
+              rx="3"
+            />
+            <rect
+              v-if="playheadFrac > 0"
+              class="scrubber-played-rail"
+              :x="INLINE_PAD_L"
+              :y="INLINE_PAD_T + INLINE_BAR_H - 2"
+              :width="(playheadFrac * INLINE_PLOT_W).toFixed(3)"
+              height="2"
+              rx="1"
+            />
+
+            <!-- Playhead indicator (smooth continuous fractional transform + interpolated level cue) -->
+            <g
+              class="swim-playhead"
+              :transform="`translate(${inlinePlayheadX.toFixed(3)} 0)`"
+              pointer-events="none"
+            >
               <line
                 class="playhead-line"
-                :x1="inlinePlayheadX"
+                x1="0"
                 :y1="INLINE_PAD_T - 2"
-                :x2="inlinePlayheadX"
+                x2="0"
                 :y2="INLINE_H - INLINE_PAD_B + 1"
+              />
+              <line
+                v-if="inlineWorkerTrack.cursorH > 0"
+                class="playhead-level-bar"
+                x1="0"
+                :y1="inlineWorkerTrack.cursorTopY"
+                x2="0"
+                :y2="inlineWorkerTrack.baselineY"
+              />
+              <circle
+                v-if="inlineWorkerTrack.cursorH > 0"
+                class="playhead-level-dot"
+                cx="0"
+                :cy="inlineWorkerTrack.cursorTopY"
+                r="2.4"
               />
               <polygon
                 class="playhead-head"
-                :points="`${inlinePlayheadX - 4},${INLINE_PAD_T - 6} ${inlinePlayheadX + 4},${INLINE_PAD_T - 6} ${inlinePlayheadX},${INLINE_PAD_T - 1}`"
+                :points="`-4,${INLINE_PAD_T - 6} 4,${INLINE_PAD_T - 6} 0,${INLINE_PAD_T - 1}`"
               />
             </g>
           </svg>
@@ -1967,8 +2244,8 @@ const memoryKpiTooltip = computed(() => {
             class="flow-range"
             :min="trace.minT"
             :max="trace.maxT"
-            :step="trace.header.sample_ms"
-            :value="Math.round(currentTimeMs)"
+            :step="prefersReducedMotion ? trace.header.sample_ms : 1"
+            :value="Math.round(displayTimeMs)"
             :aria-label="isZh ? '回放时间轴' : 'Playback timeline cursor'"
             @input="onSliderInput"
           />
@@ -1989,7 +2266,7 @@ const memoryKpiTooltip = computed(() => {
           </div>
 
           <div class="flow-time-readout">
-            <span class="flow-time-cur">{{ formatTimeMs(currentTimeMs) }}</span>
+            <span class="flow-time-cur" :style="{ minWidth: maxTimeMinWidth }">{{ formatTimeMs(displayTimeMs) }}</span>
             <span class="flow-time-sep">/</span>
             <span class="flow-time-max">{{ formatTimeMs(trace.maxT) }}</span>
             <span v-if="cursorState.inGlobalGap" class="flow-gap-chip">
