@@ -106,16 +106,22 @@ pub(super) fn decode_all(
     Ok(result)
 }
 
-/// Use the same payload-lineage proof as deferred grouping. Every intermediate
+/// Use the same structural payload-lineage check as deferred grouping. Every intermediate
 /// step must pass the column through exactly once without consuming it as a key.
+/// Returns `(route_slots, suffix_join_indices)` where each suffix join must be verified
+/// unique before rewriting the payload column.
 fn payload_route<'a>(
     steps: &'a [StreamStep],
     mut schema: &'a Schema,
     mut slot: usize,
-) -> Option<Vec<usize>> {
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut slots = vec![slot];
-    for step in steps {
-        let lineage = through_unique_probes(std::slice::from_ref(step), schema)?;
+    let mut suffix_joins = Vec::new();
+    for (step_idx, step) in steps.iter().enumerate() {
+        let lineage = through_single_int_probes(std::slice::from_ref(step), schema)?;
+        if !lineage.suffix_joins.is_empty() {
+            suffix_joins.push(step_idx);
+        }
         if lineage.protected.contains(&slot) {
             return None;
         }
@@ -137,7 +143,7 @@ fn payload_route<'a>(
         slot = next;
         slots.push(slot);
     }
-    Some(slots)
+    Some((slots, suffix_joins))
 }
 
 struct EncodedColumn {
@@ -602,7 +608,7 @@ pub(super) fn prepare(
         else {
             continue;
         };
-        if table.join_type != JoinType::Inner || table.unique_integer_key_col().is_none() {
+        if table.join_type != JoinType::Inner || table.single_integer_key_col().is_none() {
             continue;
         }
         let build_rows = table.build_batch.num_rows;
@@ -610,6 +616,7 @@ pub(super) fn prepare(
         let Some(table) = Arc::get_mut(table) else {
             continue;
         };
+        let mut verified_unique = false;
         for join_slot in 0..output_schema.len() {
             if output_schema.field(join_slot).data_type != DataType::Utf8 {
                 continue;
@@ -625,7 +632,8 @@ pub(super) fn prepare(
             {
                 continue;
             }
-            let Some(route) = payload_route(suffix, output_schema, join_slot) else {
+            let Some((route, suffix_joins)) = payload_route(suffix, output_schema, join_slot)
+            else {
                 continue;
             };
             let Some(&input_slot) = route.last() else {
@@ -668,6 +676,30 @@ pub(super) fn prepare(
             } else {
                 right
             };
+            if !verified_unique {
+                if table.unique_integer_key_col().is_none() {
+                    break;
+                }
+                verified_unique = true;
+            }
+            if !suffix_joins.is_empty() {
+                let mut suffix_tables: Vec<_> = suffix_joins
+                    .iter()
+                    .filter_map(|&idx| match &suffix[idx] {
+                        StreamStep::HashJoinProbe { table: t, .. } => {
+                            Some((t.build_batch.num_rows, t.as_ref()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                suffix_tables.sort_unstable_by_key(|(rows, _)| *rows);
+                if suffix_tables
+                    .into_iter()
+                    .any(|(_, t)| t.unique_integer_key_col().is_none())
+                {
+                    break;
+                }
+            }
             let start = Instant::now();
             let Some(encoded) = encode(
                 &table.build_batch.columns[packed],

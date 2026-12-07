@@ -971,6 +971,14 @@ impl HashJoinTable {
         })
     }
 
+    /// O(1) structural check returning `(original_right_key_col, key_data_type)` when this table
+    /// uses a single-integer lookup layout eligible for [`Self::unique_integer_key_col`].
+    pub(crate) fn single_integer_key_col(&self) -> Option<(usize, DataType)> {
+        let col = self.build_key_col?;
+        let dt = self.index.as_ref()?.single_integer_type()?;
+        Some((col, dt))
+    }
+
     /// Returns `(original_right_key_col, key_data_type)` when this table is backed by a
     /// runtime-verified unique integer key, proving every build column is
     /// functionally determined by the join key.
@@ -978,6 +986,13 @@ impl HashJoinTable {
         let col = self.build_key_col?;
         let dt = self.index.as_ref()?.unique_integer_type()?;
         Some((col, dt))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unique_single_int_checked(&self) -> bool {
+        self.index
+            .as_ref()
+            .is_some_and(super::lookup::Lookup::unique_single_int_checked)
     }
 
     /// Attempts to build ONLY an exact bitset (or empty) `RuntimeFilter` for an Inner or LeftSemi

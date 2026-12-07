@@ -112,8 +112,9 @@ struct DeferredFdRecovery {
 
 pub(super) use goose_ir::properties::direct_slot as bare_column_index;
 
-/// A unique integer build key can stand in for an equal, losslessly comparable probe column.
-fn unique_inner_keys(
+/// O(1) structural check for a single-integer inner join whose build key can
+/// stand in for an equal, losslessly comparable probe column once verified unique.
+fn single_integer_inner_keys(
     table: &HashJoinTable,
     probe_keys: &[Expr],
     probe_schema: &Schema,
@@ -122,7 +123,7 @@ fn unique_inner_keys(
     if table.join_type != JoinType::Inner {
         return None;
     }
-    let (build, build_type) = table.unique_integer_key_col()?;
+    let (build, build_type) = table.single_integer_key_col()?;
     let probe = bare_column_index(probe, probe_schema).filter(|&i| {
         let ty = &probe_schema.field(i).data_type;
         *ty == build_type
@@ -138,17 +139,20 @@ struct BuildLineage<'a> {
     group_input: &'a Schema,
     columns: Vec<Option<usize>>,
     protected: HashSet<usize>,
+    suffix_joins: Vec<usize>,
 }
 
-/// Trace a verified build's columns through direct projections and subsequent
-/// unique inner probes. Keep every intermediate join key available for matching.
-fn through_unique_probes<'a>(
+/// Trace a build's columns structurally through direct projections and subsequent
+/// single-integer inner probes. Records suffix join indices whose uniqueness must
+/// be verified before committing deferral.
+fn through_single_int_probes<'a>(
     steps: &'a [StreamStep],
     mut schema: &'a Schema,
 ) -> Option<BuildLineage<'a>> {
     let mut columns: Vec<_> = (0..schema.len()).map(Some).collect();
     let mut protected = HashSet::new();
-    for step in steps {
+    let mut suffix_joins = Vec::new();
+    for (step_idx, step) in steps.iter().enumerate() {
         match step {
             StreamStep::Project { op, .. } => {
                 columns = op
@@ -167,7 +171,8 @@ fn through_unique_probes<'a>(
                 output_projection,
                 ..
             } if probe_schema == schema => {
-                let (_, probe) = unique_inner_keys(table, probe_keys, schema)?;
+                let (_, probe) = single_integer_inner_keys(table, probe_keys, schema)?;
+                suffix_joins.push(step_idx);
                 if let Some(slot) = *columns.get(probe?)? {
                     protected.insert(slot);
                 }
@@ -190,6 +195,7 @@ fn through_unique_probes<'a>(
         group_input: schema,
         columns,
         protected,
+        suffix_joins,
     })
 }
 
@@ -234,7 +240,8 @@ fn defer_build_keys(
     if table.retained_bytes() > retention_limit {
         return None;
     }
-    let (orig_build_key_col, probe_key_col) = unique_inner_keys(table, probe_keys, probe_schema)?;
+    let (orig_build_key_col, probe_key_col) =
+        single_integer_inner_keys(table, probe_keys, probe_schema)?;
     let join_out_schema = output_schema.as_ref();
     let (left_idxs, right_idxs): (Vec<usize>, Vec<usize>) = match output_projection {
         Some((l, r)) => (l.clone(), r.clone()),
@@ -250,7 +257,8 @@ fn defer_build_keys(
         group_input,
         columns,
         mut protected,
-    } = through_unique_probes(suffix, join_out_schema)?;
+        suffix_joins,
+    } = through_single_int_probes(suffix, join_out_schema)?;
     let mut referenced = HashSet::new();
     for expr in aggr_exprs.iter().chain(
         group_exprs
@@ -321,6 +329,20 @@ fn defer_build_keys(
         return None;
     }
     let anchor_reduced_idx = group_slots[anchor_group_idx].ok()?;
+
+    // Verify integer key uniqueness only after structural deferral checks succeed.
+    // Check smaller builds first so duplicate small tables fail before large ones.
+    let mut tables_to_verify = Vec::with_capacity(1 + suffix_joins.len());
+    tables_to_verify.push((table.build_batch.num_rows, table.as_ref()));
+    for &suffix_idx in &suffix_joins {
+        if let StreamStep::HashJoinProbe { table: t, .. } = &suffix[suffix_idx] {
+            tables_to_verify.push((t.build_batch.num_rows, t.as_ref()));
+        }
+    }
+    tables_to_verify.sort_unstable_by_key(|(rows, _)| *rows);
+    for (_, t) in tables_to_verify {
+        t.unique_integer_key_col()?;
+    }
 
     // Prune deferred right-side columns out of the HashJoinProbe step so they are never gathered
     // across raw probe rows.
@@ -475,6 +497,7 @@ fn check_unique_final_agg_pipeline(
     let mut origins: Vec<Option<PartialOrigin<'_>>> = (0..schema.len())
         .map(|i| (i < partial_k).then_some(PartialOrigin::Direct(i)))
         .collect();
+    let mut join_tables: Vec<&HashJoinTable> = Vec::new();
     for step in steps {
         match step {
             StreamStep::Filter { .. } | StreamStep::RuntimeFilter { .. } => {}
@@ -495,13 +518,15 @@ fn check_unique_final_agg_pipeline(
                 output_projection,
                 ..
             } => {
-                let Some((build, probe)) = unique_inner_keys(table, probe_keys, probe_schema)
+                let Some((build, probe)) =
+                    single_integer_inner_keys(table, probe_keys, probe_schema)
                 else {
                     return Ok(FinalAggUniqueBypass::NotEligible);
                 };
                 if output_projection.is_none() && table.right_col_map.is_some() {
                     return Ok(FinalAggUniqueBypass::NotEligible);
                 }
+                join_tables.push(table.as_ref());
                 let equivalent = probe.and_then(|i| match origins[i] {
                     Some(PartialOrigin::Direct(o)) => Some(o),
                     _ => None,
@@ -565,13 +590,20 @@ fn check_unique_final_agg_pipeline(
             }
         }
     }
-    if seen.iter().all(|&present| present) {
-        return Ok(FinalAggUniqueBypass::Direct);
-    }
     for o in 0..partial_k {
         if !seen[o] && build_candidates[o].is_empty() {
             return Ok(FinalAggUniqueBypass::NotEligible);
         }
+    }
+    // Verify integer join-key uniqueness only after confirming output lineage covers all keys.
+    join_tables.sort_unstable_by_key(|t| t.build_batch.num_rows);
+    for t in join_tables {
+        if t.unique_integer_key_col().is_none() {
+            return Ok(FinalAggUniqueBypass::NotEligible);
+        }
+    }
+    if seen.iter().all(|&present| present) {
+        return Ok(FinalAggUniqueBypass::Direct);
     }
     let t0 = Instant::now();
     let mut proved_cols = Vec::new();
@@ -1409,4 +1441,214 @@ pub(super) fn execute_grouping_filtered<'plan>(
         node_prof
     };
     Ok(GroupingOutput::Complete(out_batches, profile))
+}
+
+#[cfg(test)]
+mod uniqueness_gating_tests {
+    use std::collections::HashMap;
+
+    use goose_ir::col;
+    use goose_ir::Field;
+
+    use super::*;
+    use crate::config::ExecutionConfig;
+
+    fn build_sparse_int64_join(
+        build_schema: Schema,
+        keys: &[i64],
+        payload_col: Vector,
+    ) -> Arc<HashJoinTable> {
+        let key_vec = Vector::from_scalars(
+            &DataType::Int64,
+            &keys
+                .iter()
+                .copied()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let batch = RowVector::new_with_rows(
+            Arc::new(build_schema.clone()),
+            vec![Arc::new(key_vec), Arc::new(payload_col)],
+            keys.len(),
+        )
+        .unwrap();
+        let table = HashJoinTable::build_with_input_charge(
+            vec![batch],
+            Arc::new(build_schema),
+            &[col("o_orderkey")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_join(),
+            1,
+            None,
+            None,
+            &[false],
+        )
+        .unwrap();
+        // Sparse Int64 keys force Storage::DomainU64 { layout: NarrowDomain::SingleInt }.
+        assert_eq!(table.single_integer_key_col(), Some((0, DataType::Int64)));
+        assert!(!table.unique_single_int_checked());
+        Arc::new(table)
+    }
+
+    #[test]
+    fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
+        // Mirror TPC-H Q9: orders join outputs only Date32 (no Utf8), and GROUP BY uses
+        // (nation, o_year) — not o_orderkey. Neither try_defer_unique_join_group_keys nor
+        // dictionary::prepare should touch Lookup::unique_integer_type().
+        let sparse_keys: Vec<i64> = (0..64).map(|i| (i + 1) * 1_000_000_000_i64).collect();
+        let dates = Vector::from_scalars(
+            &DataType::Date32,
+            &(0..64)
+                .map(|i| ScalarValue::Date32(10_000 + i))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let build_schema = Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("o_orderdate", DataType::Date32, false),
+        ]);
+        let table = build_sparse_int64_join(build_schema, &sparse_keys, dates);
+
+        let probe_schema = Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("nation", DataType::Utf8, false),
+        ]);
+        let join_out_schema = Arc::new(Schema::new(vec![
+            Field::new("nation", DataType::Utf8, false),
+            Field::new("o_orderdate", DataType::Date32, false),
+        ]));
+        let mut steps = vec![StreamStep::HashJoinProbe {
+            table: Arc::clone(&table),
+            probe_keys: vec![col("l_orderkey")],
+            residual_filter: None,
+            probe_schema,
+            output_schema: Arc::clone(&join_out_schema),
+            output_projection: Some((vec![1], vec![1])),
+            batch_size: 1024,
+            name: "HashJoinExec (Inner)".into(),
+            right_profile: ExecutionProfileNode {
+                kind: Kind::Values,
+                rf_meta: Default::default(),
+                operator: "ValuesExec".into(),
+                metrics: Default::default(),
+                children: vec![],
+            },
+        }];
+
+        let input_plan = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: join_out_schema.as_ref().clone(),
+        };
+        let agg_schema = Schema::new(vec![
+            Field::new("nation", DataType::Utf8, false),
+            Field::new("o_orderdate", DataType::Date32, false),
+        ]);
+        let req = GroupingRequest {
+            plan: None,
+            input: &input_plan,
+            group_exprs: vec![col("nation"), col("o_orderdate")],
+            aggr_exprs: &[],
+            mode: HashAggMode::Single,
+            schema: &agg_schema,
+            default_groups: &[],
+            default_key_positions: &[],
+            operator: "HashAggExec (Single)".into(),
+            needed_output_cols: None,
+            positional_input: None,
+        };
+
+        assert!(try_defer_unique_join_group_keys(&mut steps, &req, &[], usize::MAX).is_none());
+        assert!(
+            !table.unique_single_int_checked(),
+            "defer_build_keys must not scan DomainU64 uniqueness when join key is not in GROUP BY"
+        );
+
+        // Drop our extra Arc ref so dictionary::prepare passes Arc::get_mut and reaches the
+        // per-column Utf8 guard.
+        let mut steps_for_dict = steps;
+        let weak = Arc::downgrade(&table);
+        drop(table);
+        let catalog = HashMap::new();
+        let config = ExecutionConfig::default();
+        let ctx = ExecutionContext::local(&config, &catalog);
+        let dicts = dictionary::prepare(&mut steps_for_dict, &req, &ctx);
+        assert!(dicts.is_empty());
+        let strong = weak.upgrade().expect("step holds sole table ref");
+        assert!(
+            !strong.unique_single_int_checked(),
+            "dictionary::prepare must not scan DomainU64 uniqueness when join has no Utf8 outputs"
+        );
+    }
+
+    #[test]
+    fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
+        let sparse_keys: Vec<i64> = (0..64).map(|i| (i + 1) * 1_000_000_000_i64).collect();
+        let names = Vector::from_scalars(
+            &DataType::Utf8,
+            &(0..64)
+                .map(|i| ScalarValue::Utf8(format!("customer_name_{i:04}")))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let build_schema = Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("c_name", DataType::Utf8, false),
+        ]);
+
+        let make_case = |keys: &[i64]| {
+            let table = build_sparse_int64_join(build_schema.clone(), keys, names.clone());
+            let probe_schema = Schema::new(vec![Field::new("l_orderkey", DataType::Int64, false)]);
+            let join_out_schema = Arc::new(Schema::new(vec![
+                Field::new("l_orderkey", DataType::Int64, false),
+                Field::new("c_name", DataType::Utf8, false),
+            ]));
+            let mut steps = vec![StreamStep::HashJoinProbe {
+                table: Arc::clone(&table),
+                probe_keys: vec![col("l_orderkey")],
+                residual_filter: None,
+                probe_schema,
+                output_schema: Arc::clone(&join_out_schema),
+                output_projection: Some((vec![0], vec![1])),
+                batch_size: 1024,
+                name: "HashJoinExec (Inner)".into(),
+                right_profile: ExecutionProfileNode {
+                    kind: Kind::Values,
+                    rf_meta: Default::default(),
+                    operator: "ValuesExec".into(),
+                    metrics: Default::default(),
+                    children: vec![],
+                },
+            }];
+            let input_plan = PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: join_out_schema.as_ref().clone(),
+            };
+            let agg_schema = join_out_schema.as_ref().clone();
+            let req = GroupingRequest {
+                plan: None,
+                input: &input_plan,
+                group_exprs: vec![col("l_orderkey"), col("c_name")],
+                aggr_exprs: &[],
+                mode: HashAggMode::Single,
+                schema: &agg_schema,
+                default_groups: &[],
+                default_key_positions: &[],
+                operator: "HashAggExec (Single)".into(),
+                needed_output_cols: None,
+                positional_input: None,
+            };
+            let deferred = try_defer_unique_join_group_keys(&mut steps, &req, &[], usize::MAX);
+            (deferred.is_some(), table.unique_single_int_checked())
+        };
+
+        // Unique sparse Int64 keys -> verifies uniqueness and defers c_name.
+        assert_eq!(make_case(&sparse_keys), (true, true));
+
+        // Duplicate sparse Int64 keys -> verifies uniqueness and safely rejects deferral.
+        let mut dup_keys = sparse_keys;
+        dup_keys[31] = dup_keys[7];
+        assert_eq!(make_case(&dup_keys), (false, true));
+    }
 }

@@ -17,6 +17,7 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
 use goose_ir::DataType;
 use goose_vector::Bitmap;
@@ -226,6 +227,7 @@ pub(crate) struct Lookup {
     buckets: Vec<u32>,
     next: Vec<u32>,
     rows: usize,
+    unique_single_int: OnceLock<bool>,
 }
 
 #[derive(Default)]
@@ -665,6 +667,7 @@ impl Lookup {
                 buckets: vec![],
                 next: vec![],
                 rows,
+                unique_single_int: OnceLock::new(),
             });
         }
         let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
@@ -702,6 +705,7 @@ impl Lookup {
                     buckets: Vec::new(),
                     next: Vec::new(),
                     rows,
+                    unique_single_int: OnceLock::new(),
                 });
             };
             let direct = (|| {
@@ -742,6 +746,7 @@ impl Lookup {
                             buckets,
                             next,
                             rows,
+                            unique_single_int: OnceLock::new(),
                         });
                     }
                     Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
@@ -765,6 +770,7 @@ impl Lookup {
                         buckets: vec![],
                         next: vec![],
                         rows,
+                        unique_single_int: OnceLock::new(),
                     });
                 }
                 Some(bounds) => {
@@ -906,6 +912,7 @@ impl Lookup {
             rows,
             next,
             buckets,
+            unique_single_int: OnceLock::new(),
         })
     }
 
@@ -922,32 +929,57 @@ impl Lookup {
         }
     }
 
+    /// O(1) structural check for single-integer lookup layouts whose key uniqueness can
+    /// be verified on demand via [`Self::unique_integer_type`].
+    pub(crate) fn single_integer_type(&self) -> Option<DataType> {
+        match &self.storage {
+            Storage::Direct { .. }
+            | Storage::DomainU64 {
+                layout: NarrowDomain::SingleInt,
+                ..
+            } => Some(self.keys[0].data_type()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unique_single_int_checked(&self) -> bool {
+        self.unique_single_int.get().is_some()
+    }
+
     /// Prove uniqueness of matching integer keys. Hash collisions do not imply
     /// duplicate keys; abandon this optional proof if comparisons exceed O(rows).
     pub(crate) fn unique_integer_type(&self) -> Option<DataType> {
+        let dt = self.single_integer_type()?;
         if matches!(self.storage, Storage::Direct { .. }) {
-            return self.next.is_empty().then(|| self.keys[0].data_type());
+            return self.next.is_empty().then_some(dt);
         }
-        let Storage::DomainU64 {
-            values,
-            layout: NarrowDomain::SingleInt,
-        } = &self.storage
-        else {
-            return None;
-        };
-        let mut remaining = self.rows;
-        for (row, &link) in self.next.iter().enumerate() {
-            let mut other = link;
-            while other != EMPTY_BUCKET {
-                remaining = remaining.checked_sub(1)?;
-                let i = other as usize;
-                if values[row] == values[i] {
-                    return None;
+        let unique = *self.unique_single_int.get_or_init(|| {
+            let Storage::DomainU64 {
+                values,
+                layout: NarrowDomain::SingleInt,
+            } = &self.storage
+            else {
+                return false;
+            };
+            let mut remaining = self.rows;
+            for (row, &link) in self.next.iter().enumerate() {
+                let mut other = link;
+                while other != EMPTY_BUCKET {
+                    let Some(left) = remaining.checked_sub(1) else {
+                        return false;
+                    };
+                    remaining = left;
+                    let i = other as usize;
+                    if values[row] == values[i] {
+                        return false;
+                    }
+                    other = self.next[i];
                 }
-                other = self.next[i];
             }
-        }
-        Some(self.keys[0].data_type())
+            true
+        });
+        unique.then_some(dt)
     }
 
     pub(crate) fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
@@ -1685,5 +1717,36 @@ mod tests {
         // Tight budget (128 KiB < 400 KiB) -> falls back cleanly to hashed lookup.
         let hashed = Lookup::build_with_budget(vec![key], vals.len(), 2, 128 * 1024).unwrap();
         assert!(!hashed.is_direct_int());
+    }
+
+    #[test]
+    fn single_integer_type_is_o1_and_unique_integer_type_caches_result() {
+        // Sparse Int64 keys force Storage::DomainU64 { layout: NarrowDomain::SingleInt }.
+        let unique_vals: Vec<i64> = (0..64).map(|i| i * 1_000_000_000_i64).collect();
+        let unique_key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&unique_vals),
+            nulls: None,
+        };
+        let unique_lookup =
+            Lookup::build_with_budget(vec![unique_key], unique_vals.len(), 1, 0).unwrap();
+        assert!(!unique_lookup.is_direct_int());
+        assert_eq!(unique_lookup.single_integer_type(), Some(DataType::Int64));
+        assert!(!unique_lookup.unique_single_int_checked());
+        assert_eq!(unique_lookup.unique_integer_type(), Some(DataType::Int64));
+        assert!(unique_lookup.unique_single_int_checked());
+        assert_eq!(unique_lookup.unique_integer_type(), Some(DataType::Int64));
+
+        let mut dup_vals = unique_vals;
+        dup_vals[31] = dup_vals[7];
+        let dup_key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&dup_vals),
+            nulls: None,
+        };
+        let dup_lookup = Lookup::build_with_budget(vec![dup_key], dup_vals.len(), 1, 0).unwrap();
+        assert_eq!(dup_lookup.single_integer_type(), Some(DataType::Int64));
+        assert!(!dup_lookup.unique_single_int_checked());
+        assert_eq!(dup_lookup.unique_integer_type(), None);
+        assert!(dup_lookup.unique_single_int_checked());
+        assert_eq!(dup_lookup.unique_integer_type(), None);
     }
 }
