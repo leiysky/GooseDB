@@ -742,6 +742,7 @@ fn execute_window(
     input: &PhysicalPlan,
     window_exprs: &[WindowExpr],
     partition_limit: Option<usize>,
+    post_filter: Option<&Expr>,
     schema: &Schema,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
@@ -762,11 +763,12 @@ fn execute_window(
         return Err(ExecError::internal("Window input did not produce batches").into());
     };
     let start = Instant::now();
-    let result = window::execute_stream(
+    let result = window::execute_stream_with_filter(
         batches,
         Arc::new(input.schema()),
         window_exprs,
         partition_limit,
+        post_filter,
         Arc::new(schema.clone()),
         ctx.config,
         ctx.memory_pool.clone(),
@@ -1493,9 +1495,15 @@ fn execute_node_stream(
             window_exprs,
             partition_limit,
             schema,
-        } if !steps::streams_row_numbers(plan) => {
-            execute_window(plan, input, window_exprs, *partition_limit, schema, ctx)
-        }
+        } if !steps::streams_row_numbers(plan) => execute_window(
+            plan,
+            input,
+            window_exprs,
+            *partition_limit,
+            None,
+            schema,
+            ctx,
+        ),
         PhysicalPlan::WithCtes { .. } => {
             let cache = ctx
                 .cte_results

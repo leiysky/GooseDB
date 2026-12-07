@@ -50,6 +50,7 @@ struct WindowStage<'a> {
     input_schema: Arc<Schema>,
     exprs: &'a [WindowExpr],
     limit: Option<usize>,
+    post_filter: Option<&'a Expr>,
     schema: Arc<Schema>,
     config: &'a ExecutionConfig,
     pool: Option<Arc<MemoryPool>>,
@@ -64,6 +65,7 @@ struct WindowStage<'a> {
     clippy::too_many_arguments,
     reason = "The window stage reuses the pipeline's execution resources"
 )]
+#[cfg(test)]
 pub(crate) fn execute_stream(
     input: BatchStream,
     input_schema: Arc<Schema>,
@@ -78,10 +80,47 @@ pub(crate) fn execute_stream(
     parent_cancelled: Option<&AtomicBool>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<BatchStream, ExecError> {
+    execute_stream_with_filter(
+        input,
+        input_schema,
+        exprs,
+        limit,
+        None,
+        schema,
+        config,
+        pool,
+        spill_runtime,
+        metrics,
+        cancelled,
+        parent_cancelled,
+        check_cancelled,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The window stage reuses the pipeline's execution resources"
+)]
+pub(crate) fn execute_stream_with_filter(
+    input: BatchStream,
+    input_schema: Arc<Schema>,
+    exprs: &[WindowExpr],
+    limit: Option<usize>,
+    post_filter: Option<&Expr>,
+    schema: Arc<Schema>,
+    config: &ExecutionConfig,
+    pool: Option<Arc<MemoryPool>>,
+    spill_runtime: Option<Arc<dyn SpillRuntime>>,
+    metrics: Arc<OperatorMetrics>,
+    cancelled: Option<&AtomicBool>,
+    parent_cancelled: Option<&AtomicBool>,
+    check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<BatchStream, ExecError> {
     let stage = WindowStage {
         input_schema,
         exprs,
         limit,
+        post_filter,
         schema,
         config,
         pool,
@@ -190,7 +229,16 @@ impl WindowStage<'_> {
         }
         if !spill {
             let input_bytes = input_charge.bytes();
-            let mut result = self.memory_result(&buffered, &mut input_charge);
+            let can_release = self.runtime.is_none()
+                || self
+                    .pool
+                    .as_ref()
+                    .is_none_or(|p| p.available_bytes() >= input_bytes);
+            let mut result = if can_release {
+                self.memory_result_releasing(&mut buffered, &mut input_charge)
+            } else {
+                self.memory_result(&buffered, &mut input_charge)
+            };
             if result
                 .as_ref()
                 .is_err_and(|err| err.code == ErrorCode::MemoryLimitExceeded)
@@ -359,12 +407,32 @@ impl WindowStage<'_> {
         reservation: &mut MemoryReservation,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         execute_charged(
-            batches,
+            WindowBatches::Borrowed(batches),
             &self.input_schema,
             self.exprs,
             self.limit,
             &self.schema,
             self.config,
+            self.post_filter,
+            self.pool.clone(),
+            reservation,
+            &|| self.check(),
+        )
+    }
+
+    fn memory_result_releasing(
+        &self,
+        batches: &mut Vec<RowVector>,
+        reservation: &mut MemoryReservation,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        execute_charged(
+            WindowBatches::Owned(batches),
+            &self.input_schema,
+            self.exprs,
+            self.limit,
+            &self.schema,
+            self.config,
+            self.post_filter,
             self.pool.clone(),
             reservation,
             &|| self.check(),
@@ -446,12 +514,13 @@ impl WindowStage<'_> {
                     let mut config = self.config.clone();
                     config.num_drivers = 1;
                     execute_charged(
-                        &batches,
+                        WindowBatches::Borrowed(&batches),
                         &self.input_schema,
                         self.exprs,
                         self.limit,
                         &self.schema,
                         &config,
+                        self.post_filter,
                         self.pool.clone(),
                         &mut charge,
                         &|| self.check(),
@@ -1642,6 +1711,7 @@ mod tests {
             input_schema: input.clone(),
             exprs: &exprs,
             limit: None,
+            post_filter: None,
             schema: schema.clone(),
             config: &config,
             pool: Some(pool.clone()),
@@ -1683,6 +1753,7 @@ mod tests {
             input_schema: schema.clone(),
             exprs: &[],
             limit: None,
+            post_filter: None,
             schema,
             config: &ExecutionConfig::default(),
             pool: Some(pool.clone()),

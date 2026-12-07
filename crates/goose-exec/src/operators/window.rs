@@ -32,7 +32,7 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-pub(crate) use spill::execute_stream;
+pub(crate) use spill::execute_stream_with_filter;
 
 use super::ordering::comparator;
 use super::ordering::concat_batches;
@@ -249,7 +249,7 @@ fn streaming_bounded_rank_prefilter(
                         partition.len(),
                     );
                 }
-                let (mut rows, offsets) = keys::groups((0..n).collect(), &hashes, &partition);
+                let (mut rows, offsets) = keys::groups((0..n).collect(), |r| hashes[r], &partition);
                 let compare = comparator(&ordering, &first.order_by);
                 let mut peers = Vec::new();
                 let mut kept = Vec::new();
@@ -341,16 +341,39 @@ pub(crate) fn execute_batches_with_cancel(
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let mut reservation = MemoryReservation::new(memory_pool.clone(), "WindowExec");
     execute_charged(
-        batches,
+        WindowBatches::Borrowed(batches),
         input,
         exprs,
         limit,
         schema,
         config,
+        None,
         memory_pool,
         &mut reservation,
         check_cancelled,
     )
+}
+
+enum WindowBatches<'a> {
+    Borrowed(&'a [RowVector]),
+    Owned(&'a mut Vec<RowVector>),
+}
+
+impl WindowBatches<'_> {
+    fn as_slice(&self) -> &[RowVector] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    fn replace_with_combined(&mut self, combined: &RowVector) {
+        if let Self::Owned(v) = self {
+            if v.len() > 1 {
+                **v = vec![combined.clone()];
+            }
+        }
+    }
 }
 
 #[expect(
@@ -358,12 +381,13 @@ pub(crate) fn execute_batches_with_cancel(
     reason = "A window stage shares execution resources with its input pipeline"
 )]
 fn execute_charged(
-    batches: &[RowVector],
+    mut input_batches: WindowBatches<'_>,
     input: &Schema,
     exprs: &[WindowExpr],
     limit: Option<usize>,
     schema: &Schema,
     config: &ExecutionConfig,
+    post_filter: Option<&Expr>,
     memory_pool: Option<Arc<MemoryPool>>,
     reservation: &mut MemoryReservation,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
@@ -372,9 +396,13 @@ fn execute_charged(
     let first = exprs
         .first()
         .ok_or_else(|| ExecError::internal("Window stage has no functions"))?;
-    let dense = if batches.iter().any(|b| b.selection.is_some()) {
-        let mut out = Vec::with_capacity(batches.len());
-        for batch in batches {
+    let mut dense = if input_batches
+        .as_slice()
+        .iter()
+        .any(|b| b.selection.is_some())
+    {
+        let mut out = Vec::with_capacity(input_batches.as_slice().len());
+        for batch in input_batches.as_slice() {
             check_cancelled()?;
             if batch.selection.is_some() {
                 reservation.try_grow(estimate_batches_bytes(std::slice::from_ref(batch)))?;
@@ -387,18 +415,23 @@ fn execute_charged(
     } else {
         None
     };
-    let batches = dense.as_deref().unwrap_or(batches);
     let bound_func = WindowExpr::prefix_function(exprs);
     let workers = config.num_drivers.max(1);
-    let raw_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
-    let prefiltered = if let (
+    let raw_rows: usize = dense
+        .as_deref()
+        .unwrap_or_else(|| input_batches.as_slice())
+        .iter()
+        .map(|b| b.active_rows())
+        .sum();
+    let mut prefiltered = if let (
         Some(k),
         Some(bf @ (WindowFunc::Rank | WindowFunc::RowNumber | WindowFunc::DenseRank)),
     ) = (limit, bound_func)
     {
-        if batches.len() >= 2 && raw_rows >= k.saturating_mul(16).max(8_192) {
+        let cur = dense.as_deref().unwrap_or_else(|| input_batches.as_slice());
+        if cur.len() >= 2 && raw_rows >= k.saturating_mul(16).max(8_192) {
             streaming_bounded_rank_prefilter(
-                batches,
+                cur,
                 first,
                 exprs,
                 k,
@@ -412,12 +445,13 @@ fn execute_charged(
     } else {
         None
     };
-    let batches = if let Some(ref survivors) = prefiltered {
-        drop(dense);
-        survivors.as_slice()
-    } else {
-        batches
-    };
+    if prefiltered.is_some() {
+        dense = None;
+    }
+    let batches = prefiltered
+        .as_deref()
+        .or(dense.as_deref())
+        .unwrap_or_else(|| input_batches.as_slice());
     let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
     if total_rows > u32::MAX as usize {
         exn::bail!(ExecError::overflow(
@@ -491,8 +525,20 @@ fn execute_charged(
         });
         concat_batches(narrow, &inputs, workers)?
     } else {
-        concat_batches(input_schema.clone(), batches, workers)?
+        let combined = concat_batches(input_schema.clone(), batches, workers)?;
+        // Once all input batches have been concatenated into a single contiguous batch
+        // and we do not need deferred payload gathers from the original batch list, drop
+        // any intermediate copies and replace the caller's multi-batch buffer with a
+        // zero-copy clone of `combined` so peak memory does not hold two copies of input.
+        dense = None;
+        prefiltered = None;
+        input_batches.replace_with_combined(&combined);
+        combined
     };
+    let batches = prefiltered
+        .as_deref()
+        .or(dense.as_deref())
+        .unwrap_or_else(|| input_batches.as_slice());
     let n = batch.num_rows;
     if n == 0 || limit == Some(0) {
         return Ok(vec![]);
@@ -553,7 +599,9 @@ fn execute_charged(
             .min(workers.min(64) * 4)
             .next_power_of_two()
     };
-    let chunk = n.div_ceil(workers).max(8192);
+    let chunk = n.div_ceil(workers).max(8192).next_power_of_two();
+    let chunk_shift = chunk.trailing_zeros();
+    let chunk_mask = chunk - 1;
     let partitions = if keys.is_empty() {
         vec![]
     } else {
@@ -577,23 +625,21 @@ fn execute_charged(
                 ends[j] += ends[j - 1];
             }
             let mut cursor = ends[..nshards].to_vec();
-            let mut rows = vec![0; len];
+            let mut rows = vec![0u32; len];
             for (r, &h) in hashes.iter().enumerate() {
                 let shard = h as usize & (nshards - 1);
-                rows[cursor[shard]] = start + r;
+                rows[cursor[shard]] = (start + r) as u32;
                 cursor[shard] += 1;
             }
             (hashes, ends, rows)
         })
     };
-    let mut hashes = Vec::with_capacity(if keys.is_empty() { 0 } else { n });
-    let scatter = partitions
-        .into_iter()
-        .map(|(mut part, ends, rows)| {
-            hashes.append(&mut part);
-            (ends, rows)
-        })
-        .collect::<Vec<_>>();
+    let mut chunk_hashes = Vec::with_capacity(partitions.len());
+    let mut scatter = Vec::with_capacity(partitions.len());
+    for (part_hashes, ends, rows) in partitions {
+        chunk_hashes.push(part_hashes);
+        scatter.push((ends, rows));
+    }
     let mut prepared = Vec::with_capacity(exprs.len());
     for expr in exprs {
         let aggregate = expr
@@ -651,6 +697,7 @@ fn execute_charged(
             "Window output schema mismatch",
         )));
     }
+    let win_schema = post_filter.map(|_| Arc::new(Schema::new(fields.to_vec())));
     let deferred = deferred.then(|| {
         let mut end = 0;
         DeferredInput {
@@ -680,14 +727,18 @@ fn execute_charged(
             } else {
                 scatter
                     .iter()
-                    .flat_map(|(ends, rows)| rows[ends[i]..ends[i + 1]].iter().copied())
+                    .flat_map(|(ends, rows)| rows[ends[i]..ends[i + 1]].iter().map(|&r| r as usize))
                     .collect()
             };
             let mut output_charge = MemoryReservation::new(memory_pool.clone(), "WindowExec");
             if rows.is_empty() {
                 return Ok((Vec::new(), output_charge));
             }
-            let (mut rows, offsets) = keys::groups(rows, &hashes, &keys);
+            let (mut rows, offsets) = keys::groups(
+                rows,
+                |r| chunk_hashes[r >> chunk_shift][r & chunk_mask],
+                &keys,
+            );
             let mut cols = fields
                 .iter()
                 .zip(&prepared)
@@ -713,7 +764,7 @@ fn execute_charged(
                 }
                 survivors.extend(kept.iter().map(|&r| r as u32));
             }
-            let columns = cols
+            let mut columns = cols
                 .into_iter()
                 .zip(&prepared)
                 .map(|(c, w)| {
@@ -723,6 +774,38 @@ fn execute_charged(
                     Ok(vector)
                 })
                 .collect::<exn::Result<Vec<_>, ExecError>>()?;
+            if let (Some(predicate), Some(win_schema)) = (post_filter, win_schema.as_ref()) {
+                if !survivors.is_empty() {
+                    let win_batch = RowVector::new(
+                        win_schema.clone(),
+                        columns.iter().cloned().map(Arc::new).collect(),
+                    )
+                    .map_err(ExecError::from_vector)?;
+                    let mask = crate::expr_eval::eval_filter(predicate, &win_batch)?;
+                    let active = mask.active_count();
+                    drop(win_batch);
+                    if active == 0 {
+                        drop(columns);
+                        output_charge.shrink(output_charge.bytes());
+                        return Ok((Vec::new(), output_charge));
+                    }
+                    if active < survivors.len() {
+                        let pass = mask.to_indices();
+                        survivors = pass.iter().map(|&idx| survivors[idx as usize]).collect();
+                        columns = columns.into_iter().map(|v| v.take(&pass)).collect();
+                        let mut kept_bytes = 0usize;
+                        let mut seen = goose_ir::hash::TableSet::default();
+                        for col in &columns {
+                            col.visit_allocations(&mut |id, bytes| {
+                                if seen.insert(id) {
+                                    kept_bytes = kept_bytes.saturating_add(bytes);
+                                }
+                            });
+                        }
+                        output_charge.shrink(output_charge.bytes().saturating_sub(kept_bytes));
+                    }
+                }
+            }
             let size = config.batch_size.max(1);
             let batches = pool
                 .map(survivors.len().div_ceil(size), partition_workers, |j| {
@@ -1052,5 +1135,149 @@ mod prefilter_tests {
                 assert_eq!(proj_keys(&actual), proj_keys(&expected));
             }
         }
+    }
+
+    #[test]
+    fn window_post_filter_and_owned_input_release_match_unfiltered_exact() {
+        use goose_ir::BinaryOp;
+        use goose_ir::WindowFrame;
+        use goose_ir::WindowFrameBound;
+        use goose_ir::WindowFrameUnits;
+
+        let input_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("day", DataType::Int32, false),
+            Field::new("web_sales", DataType::Int64, true),
+            Field::new("store_sales", DataType::Int64, true),
+        ]);
+        let out_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("day", DataType::Int32, false),
+            Field::new("web_sales", DataType::Int64, true),
+            Field::new("store_sales", DataType::Int64, true),
+            Field::new("__w_web", DataType::Int64, true),
+            Field::new("__w_store", DataType::Int64, true),
+        ]);
+
+        // Build 6 multi-batch inputs spanning 16 partitions so shards see:
+        // - partitions with 0 passing rows (web always NULL or <= store)
+        // - partitions with partial passing rows
+        // - partitions with all passing rows
+        let mut batches = Vec::new();
+        for chunk in 0..6i32 {
+            let mut items = Vec::new();
+            let mut days = Vec::new();
+            let mut webs = Vec::new();
+            let mut stores = Vec::new();
+            for item in 0..16i64 {
+                for step in 0..4i32 {
+                    let day = chunk * 4 + step;
+                    items.push(ScalarValue::Int64(item));
+                    days.push(ScalarValue::Int32(day));
+                    let (w, s) = match item % 4 {
+                        0 => (ScalarValue::Null(DataType::Int64), ScalarValue::Int64(10)),
+                        1 => (ScalarValue::Int64(i64::from(day)), ScalarValue::Int64(100)),
+                        2 => (
+                            if step == 3 {
+                                ScalarValue::Int64(500)
+                            } else {
+                                ScalarValue::Null(DataType::Int64)
+                            },
+                            ScalarValue::Int64(50),
+                        ),
+                        _ => (ScalarValue::Int64(200), ScalarValue::Int64(10)),
+                    };
+                    webs.push(w);
+                    stores.push(s);
+                }
+            }
+            batches.push(
+                RowVector::new(
+                    Arc::new(input_schema.clone()),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &items).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int32, &days).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &webs).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &stores).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+
+        let frame = Some(WindowFrame {
+            units: WindowFrameUnits::Rows,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: WindowFrameBound::CurrentRow,
+        });
+        let col = |name: &str, dt: DataType| Expr::Column {
+            name: name.into(),
+            qualifier: None,
+            id: goose_ir::ColumnId::default(),
+            data_type: dt,
+        };
+        let make_max = |arg: &str, out: &str| WindowExpr {
+            func: WindowFunc::Max,
+            args: vec![col(arg, DataType::Int64)],
+            partition_by: vec![col("item_sk", DataType::Int64)],
+            order_by: vec![goose_ir::SortExpr {
+                expr: col("day", DataType::Int32),
+                asc: true,
+                nulls_first: false,
+            }],
+            frame,
+            output_name: out.into(),
+            data_type: DataType::Int64,
+            filter: None,
+        };
+        let exprs = [
+            make_max("web_sales", "__w_web"),
+            make_max("store_sales", "__w_store"),
+        ];
+        let post_filter = Expr::BinaryExpr {
+            left: Box::new(col("__w_web", DataType::Int64)),
+            op: BinaryOp::Gt,
+            right: Box::new(col("__w_store", DataType::Int64)),
+            data_type: DataType::Boolean,
+        };
+
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(4)
+            .with_batch_size(64);
+        let unfiltered =
+            execute_batches(&batches, &input_schema, &exprs, None, &out_schema, &cfg).unwrap();
+        let expected_filtered: Vec<RowVector> = unfiltered
+            .iter()
+            .filter_map(|b| {
+                let sel = crate::expr_eval::eval_filter(&post_filter, b).unwrap();
+                (sel.active_count() > 0).then(|| b.clone().with_selection(sel).compact())
+            })
+            .collect();
+
+        let pool = MemoryPool::new(64 * 1024 * 1024);
+        let mut owned = batches;
+        assert_eq!(owned.len(), 6);
+        let mut res = MemoryReservation::new(Some(pool.clone()), "WindowExec");
+        let actual = execute_charged(
+            WindowBatches::Owned(&mut owned),
+            &input_schema,
+            &exprs,
+            None,
+            &out_schema,
+            &cfg,
+            Some(&post_filter),
+            Some(pool.clone()),
+            &mut res,
+            &|| Ok(()),
+        )
+        .unwrap();
+        // Multi-batch owned input must have been collapsed to 1 combined batch.
+        assert_eq!(owned.len(), 1);
+        assert_eq!(rows_multiset(&actual), rows_multiset(&expected_filtered));
+        let total_in = owned[0].num_rows;
+        let total_out: usize = actual.iter().map(|b| b.num_rows).sum();
+        assert!(total_out > 0 && total_out < total_in);
+        drop(res);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

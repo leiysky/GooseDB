@@ -20,7 +20,7 @@ use crate::operators::ordering::column_comparator;
 /// representative input rows, independently of the final scatter positions.
 pub(super) fn groups(
     rows: Vec<usize>,
-    hashes: &[u64],
+    hash_of: impl Fn(usize) -> u64,
     keys: &[FlatVector],
 ) -> (Vec<usize>, Vec<usize>) {
     if keys.is_empty() {
@@ -36,7 +36,7 @@ pub(super) fn groups(
     let mut groups = Vec::<(usize, Option<usize>, usize)>::new();
     let mut ids = Vec::with_capacity(rows.len());
     for &row in &rows {
-        let hash = hashes[row];
+        let hash = hash_of(row);
         let head = heads.get(&hash).copied();
         let mut current = head;
         let id = loop {

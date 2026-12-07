@@ -1678,11 +1678,79 @@ fn build_pipeline_source<'plan>(
                         }
                     }
                 }
+                PhysicalPlan::Window {
+                    input,
+                    window_exprs,
+                    partition_limit,
+                    schema,
+                } if !super::steps::streams_row_numbers(other) => {
+                    let post_filter = window_output_post_filter(steps, &input.schema(), schema);
+                    super::execute_window(
+                        other,
+                        input,
+                        window_exprs,
+                        *partition_limit,
+                        post_filter,
+                        schema,
+                        ctx,
+                    )?
+                }
                 _ => execute_node_stream(other, ctx, &mut None)?,
             };
             Ok(PipelineSource::replay(batches, other.schema(), child_prof))
         }
     }
+}
+
+/// Returns a pure, total filter sitting immediately above a `WindowExec` when
+/// every referenced column is a window output column (`schema.fields[input_len..]`)
+/// resolving identically against the window-output-only projection. The upstream
+/// `StreamStep::Filter` remains in `steps` so fallback/spill paths stay sound.
+fn window_output_post_filter<'a>(
+    steps: &'a [StreamStep],
+    input_schema: &Schema,
+    schema: &Schema,
+) -> Option<&'a Expr> {
+    let StreamStep::Filter { op, .. } = steps.first()? else {
+        return None;
+    };
+    let input_len = input_schema.len();
+    if schema.len() <= input_len {
+        return None;
+    }
+    let predicate = &op.predicate;
+    if !predicate.is_infallible_with(
+        Some(schema),
+        false,
+        &|f| {
+            matches!(
+                f,
+                goose_ir::ScalarFunc::ExtractEpoch | goose_ir::ScalarFunc::TryStrptime
+            )
+        },
+        None,
+    ) {
+        return None;
+    }
+    let win_schema = Schema::new(schema.fields[input_len..].to_vec());
+    let mut has_window_col = false;
+    let only_window_cols = !predicate.any_expr(&mut |node| {
+        if !matches!(node, Expr::Column { .. }) {
+            return false;
+        }
+        let Some(slot) = goose_ir::properties::column_slot(node, schema) else {
+            return true;
+        };
+        if slot < input_len {
+            return true;
+        }
+        if goose_ir::properties::column_slot(node, &win_schema) != Some(slot - input_len) {
+            return true;
+        }
+        has_window_col = true;
+        false
+    });
+    (only_window_cols && has_window_col).then_some(predicate)
 }
 
 pub(super) fn decompose_pipeline<'plan>(
@@ -3920,5 +3988,86 @@ mod affinity_tests {
         let mut actual_full = collect_pairs(&full_plan, 4, false, false);
         actual_full.sort_unstable();
         assert_eq!(actual_full, expected_full);
+    }
+
+    #[test]
+    fn window_output_post_filter_guards_infallibility_and_column_scope() {
+        use goose_ir::BinaryOp;
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+
+        use crate::operators::filter::FilterOp;
+
+        let input_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("sales", DataType::Int64, true),
+        ]);
+        let schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("sales", DataType::Int64, true),
+            Field::new("__w0", DataType::Int64, true),
+            Field::new("__w1", DataType::Int64, true),
+        ]);
+        let col = |name: &str| Expr::Column {
+            name: name.into(),
+            qualifier: None,
+            id: goose_ir::ColumnId::default(),
+            data_type: DataType::Int64,
+        };
+        let make_filter = |predicate: Expr| {
+            vec![StreamStep::Filter {
+                op: FilterOp {
+                    predicate,
+                    compaction_threshold: 0.5,
+                    metrics: OperatorMetrics::new_arc(),
+                },
+                name: "FilterExec".into(),
+            }]
+        };
+
+        // 1. Pure window-output-only comparison qualifies.
+        let ok_pred = Expr::BinaryExpr {
+            left: Box::new(col("__w0")),
+            op: BinaryOp::Gt,
+            right: Box::new(col("__w1")),
+            data_type: DataType::Boolean,
+        };
+        let steps_ok = make_filter(ok_pred.clone());
+        assert_eq!(
+            window_output_post_filter(&steps_ok, &input_schema, &schema),
+            Some(&ok_pred)
+        );
+
+        // 2. Predicate referencing an input column is rejected.
+        let mixed_pred = Expr::BinaryExpr {
+            left: Box::new(col("item_sk")),
+            op: BinaryOp::Gt,
+            right: Box::new(col("__w0")),
+            data_type: DataType::Boolean,
+        };
+        let steps_mixed = make_filter(mixed_pred);
+        assert!(window_output_post_filter(&steps_mixed, &input_schema, &schema).is_none());
+
+        // 3. Fallible division on window outputs is rejected.
+        let fallible_pred = Expr::BinaryExpr {
+            left: Box::new(Expr::BinaryExpr {
+                left: Box::new(Expr::Literal(ScalarValue::Int64(1))),
+                op: BinaryOp::IntDiv,
+                right: Box::new(col("__w0")),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+            data_type: DataType::Boolean,
+        };
+        let steps_fallible = make_filter(fallible_pred);
+        assert!(window_output_post_filter(&steps_fallible, &input_schema, &schema).is_none());
+
+        // 4. Constant predicate with no window columns and empty steps are rejected.
+        let const_pred = Expr::Literal(ScalarValue::Boolean(true));
+        let steps_const = make_filter(const_pred);
+        assert!(window_output_post_filter(&steps_const, &input_schema, &schema).is_none());
+        assert!(window_output_post_filter(&[], &input_schema, &schema).is_none());
     }
 }

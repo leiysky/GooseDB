@@ -317,6 +317,7 @@ mod tests {
             input_schema: Arc::new(Schema::new(Vec::new())),
             exprs: &[],
             limit: None,
+            post_filter: None,
             schema: Arc::new(Schema::new(Vec::new())),
             config: &ExecutionConfig::default(),
             pool: Some(pool.clone()),

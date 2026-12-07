@@ -297,7 +297,7 @@ impl PhysicalPlanner<'_> {
             }
         } else if !on.is_empty()
             && !has_int64_float_key
-            && matches!(join_type, JoinType::Left | JoinType::Inner)
+            && matches!(join_type, JoinType::Left | JoinType::Inner | JoinType::Full)
         {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
@@ -513,6 +513,11 @@ fn should_flip_local_join(
     if compact_groups {
         return flipped < current;
     }
+    if join_type == JoinType::Full {
+        // Both sides are already outer-tracked; flip when the left input is
+        // materially smaller so the hash table holds the smaller relation.
+        return flipped * 1.1 < current;
+    }
     // A right outer join tracks matches and scans unmatched build rows.
     join_type == JoinType::Left
         && (flipped + left.est_rows * 8.0 + right.est_rows * 2.0) * 1.35 < current
@@ -591,6 +596,13 @@ fn flip_join(
         Some(f) => Some(rename(f, &ls.merge(&rs), &restored)?),
         None => None,
     };
+    let mut join_schema = probe_schema.merge(&ls);
+    for (i, f) in join_schema.fields[..rs.len()].iter_mut().enumerate() {
+        f.nullable = schema.field(ls.len() + i).nullable;
+    }
+    for (i, f) in join_schema.fields[rs.len()..].iter_mut().enumerate() {
+        f.nullable = schema.field(i).nullable;
+    }
     let join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: Box::new(probe),
@@ -602,12 +614,13 @@ fn flip_join(
             JoinType::Right => JoinType::Left,
             JoinType::Left => JoinType::Right,
             JoinType::Inner => JoinType::Inner,
+            JoinType::Full => JoinType::Full,
             _ => return None,
         },
         on,
         null_equals_null: null_equals_null.to_vec(),
         filter: residual,
-        schema: probe_schema.merge(&ls),
+        schema: join_schema,
         output_projection: None,
     };
     Some(PhysicalPlan::Project {
@@ -615,4 +628,93 @@ fn flip_join(
         exprs: restored.fields.iter().map(goose_ir::col_ref).collect(),
         schema: schema.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+
+    use super::*;
+
+    fn est(rows: f64, bytes: u64) -> size::PlanSizeEstimate {
+        size::PlanSizeEstimate {
+            est_rows: rows,
+            est_bytes: bytes,
+            base_rows: rows,
+            broadcast_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn local_full_join_flips_only_when_left_is_materially_smaller() {
+        let small = est(100_000.0, 3_200_000);
+        let large = est(400_000.0, 12_800_000);
+        let near = est(105_000.0, 3_360_000);
+
+        assert!(should_flip_local_join(JoinType::Full, false, small, large));
+        assert!(!should_flip_local_join(JoinType::Full, false, large, small));
+        assert!(!should_flip_local_join(JoinType::Full, false, small, near));
+    }
+
+    #[test]
+    fn flip_join_full_preserves_colliding_names_nullability_and_residual() {
+        let left_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]);
+        let right_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]);
+        let out_schema = Schema::new(vec![
+            Field::new("item_sk", DataType::Int64, true),
+            Field::new("val", DataType::Int64, true),
+            Field::new("item_sk", DataType::Int64, true),
+            Field::new("val", DataType::Int64, true),
+        ]);
+        let left = PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("web", left_schema.clone()),
+        };
+        let right = PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("store", right_schema.clone()),
+        };
+        let on = vec![(
+            goose_ir::col_ref(left_schema.field(0)),
+            goose_ir::col_ref(right_schema.field(0)),
+        )];
+        let flipped = flip_join(
+            &left,
+            &right,
+            JoinType::Full,
+            &on,
+            &[false],
+            &None,
+            &out_schema,
+            1,
+        )
+        .expect("full join with colliding names should flip");
+
+        let PhysicalPlan::Project { input, schema, .. } = flipped else {
+            panic!("expected restoring Project above flipped Full join");
+        };
+        assert_eq!(schema, out_schema);
+        let PhysicalPlan::HashJoin {
+            join_type,
+            left: probe,
+            right: build,
+            schema: join_schema,
+            ..
+        } = *input
+        else {
+            panic!("expected flipped HashJoin");
+        };
+        assert_eq!(join_type, JoinType::Full);
+        assert!(join_schema.fields.iter().all(|f| f.nullable));
+        assert!(matches!(probe.as_ref(), PhysicalPlan::Project { .. }));
+        assert!(matches!(
+            build.as_ref(),
+            PhysicalPlan::Scan { spec } if spec.table_name == "web"
+        ));
+    }
 }
