@@ -386,23 +386,38 @@ impl MutableBitmap {
         self.len += 1;
     }
 
+    /// Append the lowest `count` bits (`1..=64`) of `bits` (upper bits must be zero).
+    #[inline]
+    pub fn append_bits(&mut self, bits: u64, count: usize) {
+        debug_assert!(count <= 64);
+        if count == 0 {
+            return;
+        }
+        let bits = if count == 64 {
+            bits
+        } else {
+            bits & ((1u64 << count) - 1)
+        };
+        let offset = self.len & 63;
+        if offset == 0 {
+            self.words.push(bits);
+        } else {
+            let last = self.words.len() - 1;
+            self.words.as_mut_slice()[last] |= bits << offset;
+            if count > 64 - offset {
+                self.words.push(bits >> (64 - offset));
+            }
+        }
+        self.len += count;
+    }
+
     /// Append an arbitrary bitmap slice, or an all-valid range.
     pub fn append_range(&mut self, source: Option<&Bitmap>, len: usize) {
         debug_assert!(source.is_none_or(|b| b.len() == len));
         for i in 0..len.div_ceil(64) {
             let count = (len - i * 64).min(64);
             let bits = source.map_or_else(|| u64::MAX >> (64 - count), |b| b.get_word(i));
-            let offset = self.len % 64;
-            if offset == 0 {
-                self.words.push(bits);
-            } else {
-                let last = self.words.len() - 1;
-                self.words.as_mut_slice()[last] |= bits << offset;
-                if count > 64 - offset {
-                    self.words.push(bits >> (64 - offset));
-                }
-            }
-            self.len += count;
+            self.append_bits(bits, count);
         }
     }
 
@@ -618,6 +633,75 @@ impl<'a> Iterator for SelectedIter<'a> {
         match self {
             SelectedIter::Range(r) => r.next(),
             SelectedIter::Bits(b) => b.next(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::buffer::AlignedBuffer;
+    use crate::vector::DictionaryVector;
+    use crate::vector::FlatVector;
+    use crate::vector::Vector;
+
+    #[test]
+    fn mutable_bitmap_append_bits_matches_push_across_word_boundaries() {
+        let mut expected = MutableBitmap::new();
+        let mut actual = MutableBitmap::new();
+        let chunks = [
+            (0b10110u64, 5usize),
+            (u64::MAX, 64),
+            (0u64, 17),
+            (0xAAAA_5555_1234_5678u64, 63),
+            (0xFFFF_FFFF_FFFF_FFFFu64, 3),
+            (0b1u64, 1),
+            (0u64, 0),
+        ];
+        for (bits, count) in chunks {
+            for b in 0..count {
+                expected.push((bits >> b) & 1 != 0);
+            }
+            actual.append_bits(bits, count);
+        }
+        let exp = expected.freeze();
+        let act = actual.freeze();
+        assert_eq!(act.len(), exp.len());
+        for i in 0..exp.len() {
+            assert_eq!(act.is_set(i), exp.is_set(i), "bit mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn nullable_dictionary_try_to_flat_fast_and_oob_null_fallback_agree() {
+        let values = Arc::new(Vector::Flat(FlatVector::Int32 {
+            values: AlignedBuffer::from_slice(&[10, 20, 30]),
+            nulls: None,
+        }));
+        let nulls = Bitmap::from_bools(&[true, false, true, false]);
+        // Fast path: null slots hold in-bounds index 0
+        let fast = Vector::Dictionary(DictionaryVector {
+            values: values.clone(),
+            indices: AlignedBuffer::from_slice(&[2, 0, 1, 0]),
+            nulls: Some(nulls.clone()),
+        })
+        .try_to_flat()
+        .unwrap();
+        // Fallback path: null slots hold out-of-bounds sentinel u32::MAX
+        let fallback = Vector::Dictionary(DictionaryVector {
+            values,
+            indices: AlignedBuffer::from_slice(&[2, u32::MAX, 1, 999]),
+            nulls: Some(nulls),
+        })
+        .try_to_flat()
+        .unwrap();
+        let fast_v = Vector::Flat(fast);
+        let fallback_v = Vector::Flat(fallback);
+        assert_eq!(fast_v.len(), 4);
+        for i in 0..4 {
+            assert_eq!(fast_v.get_scalar(i), fallback_v.get_scalar(i));
         }
     }
 }

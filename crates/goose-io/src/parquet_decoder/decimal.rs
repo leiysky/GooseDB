@@ -285,53 +285,34 @@ pub(super) fn gather_plain(
         .ok_or_else(|| IoError::data_corruption("Truncated decimal page"))?;
     macro_rules! integer {
         ($ty:ty,$width:literal) => {{
-            let read = |i: usize| {
-                <$ty>::from_le_bytes(bytes[i * $width..(i + 1) * $width].try_into().unwrap())
-            };
-            let limit = <$ty>::try_from(10i128.pow(precision.into())).ok();
-            if page.valid_bm.is_none() {
-                if let Some((rows, base, page)) = selected {
-                    let (chunks, _) = bytes.as_chunks::<$width>();
-                    project_coefficients(
-                        rows.len(),
-                        |i| <$ty>::from_le_bytes(chunks[base + rows[i] as usize - page]),
-                        None,
-                        precision,
-                        scale,
-                    )
-                } else {
-                    dense_integer(
-                        &bytes[range.start * $width..range.end * $width],
-                        <$ty>::from_le_bytes,
-                        precision,
-                        scale,
-                    )
-                }
-            } else if let Some(limit) = limit {
-                decode(
-                    page.valid_bm.as_ref(),
+            let (chunks, tail) = bytes.as_chunks::<$width>();
+            debug_assert!(tail.is_empty());
+            if let Some(bits) = page.valid_bm.as_ref() {
+                gather_nullable_integer(
+                    bits,
+                    chunks,
                     range,
                     selected,
+                    <$ty>::from_le_bytes,
                     precision,
                     scale,
-                    |i| {
-                        let v = read(i);
-                        if v <= -limit || v >= limit {
-                            return Err(exn::Exn::new(IoError::data_corruption(
-                                "Parquet decimal coefficient overflow",
-                            )));
-                        }
-                        Ok(i128::from(v))
-                    },
+                )
+            } else if let Some((rows, base, page)) = selected {
+                gather_selected_integer(
+                    chunks,
+                    rows,
+                    base,
+                    page,
+                    <$ty>::from_le_bytes,
+                    precision,
+                    scale,
                 )
             } else {
-                decode(
-                    page.valid_bm.as_ref(),
-                    range,
-                    selected,
+                dense_integer(
+                    &bytes[range.start * $width..range.end * $width],
+                    <$ty>::from_le_bytes,
                     precision,
                     scale,
-                    |i| Ok(i128::from(read(i))),
                 )
             }
         }};
@@ -361,6 +342,200 @@ pub(super) fn gather_plain(
         }
     }
 }
+fn gather_selected_integer<const WIDTH: usize, T: Coefficient>(
+    chunks: &[[u8; WIDTH]],
+    rows: &[u32],
+    base: usize,
+    page: usize,
+    read: impl Fn([u8; WIDTH]) -> T,
+    precision: u8,
+    scale: i8,
+) -> exn::Result<Vector, IoError> {
+    let limit = T::try_from(10i128.pow(precision.into())).ok();
+    let mut out = MutableBuffer::with_capacity(rows.len());
+    let mut invalid = false;
+    let (row_chunks, remainder) = rows.as_chunks::<8>();
+    for chunk in row_chunks {
+        let first = chunk[0];
+        let mut buf = [0i128; 8];
+        if chunk[7] == first.saturating_add(7) {
+            let start = base + first as usize - page;
+            let src = &chunks[start..start + 8];
+            if let Some(limit) = limit {
+                for (dst, &raw) in buf.iter_mut().zip(src) {
+                    let v = read(raw);
+                    invalid |= v <= -limit || v >= limit;
+                    *dst = v.into();
+                }
+            } else {
+                for (dst, &raw) in buf.iter_mut().zip(src) {
+                    *dst = read(raw).into();
+                }
+            }
+        } else if let Some(limit) = limit {
+            for (dst, &r) in buf.iter_mut().zip(chunk) {
+                let v = read(chunks[base + r as usize - page]);
+                invalid |= v <= -limit || v >= limit;
+                *dst = v.into();
+            }
+        } else {
+            for (dst, &r) in buf.iter_mut().zip(chunk) {
+                *dst = read(chunks[base + r as usize - page]).into();
+            }
+        }
+        out.extend_from_slice(&buf);
+    }
+    for &r in remainder {
+        let v = read(chunks[base + r as usize - page]);
+        if let Some(limit) = limit {
+            invalid |= v <= -limit || v >= limit;
+        }
+        out.push(v.into());
+    }
+    if invalid {
+        exn::bail!(IoError::data_corruption(
+            "Parquet decimal coefficient overflow"
+        ));
+    }
+    Ok(vector(out.freeze(), None, precision, scale))
+}
+
+fn gather_nullable_integer<const WIDTH: usize, T: Coefficient>(
+    bits: &Bitmap,
+    chunks: &[[u8; WIDTH]],
+    range: std::ops::Range<usize>,
+    selected: Option<(&[u32], usize, usize)>,
+    read: impl Fn([u8; WIDTH]) -> T,
+    precision: u8,
+    scale: i8,
+) -> exn::Result<Vector, IoError> {
+    let limit = T::try_from(10i128.pow(precision.into())).ok();
+    let mut invalid = false;
+    if let Some((rows, base, page)) = selected {
+        if rows.is_empty() {
+            return Ok(vector(
+                MutableBuffer::with_capacity(0).freeze(),
+                None,
+                precision,
+                scale,
+            ));
+        }
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        let mut out = MutableBuffer::with_capacity(rows.len());
+        let mut validity = MutableBitmap::with_capacity(rows.len());
+        let mut nullable = false;
+        let mut cur_word = 0usize;
+        let mut cur_bits = bits.get_word(0);
+        let mut word_val_base = 0usize;
+        let mut buf = [0i128; 64];
+        let mut val_word = 0u64;
+        let mut used = 0usize;
+        for &r in rows {
+            let row = base + r as usize - page;
+            let target_word = row >> 6;
+            while cur_word < target_word {
+                word_val_base += cur_bits.count_ones() as usize;
+                cur_word += 1;
+                cur_bits = bits.get_word(cur_word);
+            }
+            let mask = 1u64 << (row & 63);
+            if cur_bits & mask != 0 {
+                let idx = word_val_base + (cur_bits & (mask - 1)).count_ones() as usize;
+                let v = read(chunks[idx]);
+                if let Some(limit) = limit {
+                    invalid |= v <= -limit || v >= limit;
+                }
+                buf[used] = v.into();
+                val_word |= 1u64 << used;
+            } else {
+                buf[used] = 0;
+                nullable = true;
+            }
+            used += 1;
+            if used == 64 {
+                out.extend_from_slice(&buf);
+                validity.append_bits(val_word, 64);
+                val_word = 0;
+                used = 0;
+            }
+        }
+        if used > 0 {
+            out.extend_from_slice(&buf[..used]);
+            validity.append_bits(val_word, used);
+        }
+        if invalid {
+            exn::bail!(IoError::data_corruption(
+                "Parquet decimal coefficient overflow"
+            ));
+        }
+        return Ok(vector(
+            out.freeze(),
+            nullable.then(|| validity.freeze()),
+            precision,
+            scale,
+        ));
+    }
+
+    let valid = bits.slice(range.start, range.len());
+    let mut dense = if range.start > 0 {
+        bits.slice(0, range.start).count_ones()
+    } else {
+        0
+    };
+    if valid.all_set() {
+        return project_coefficients(
+            range.len(),
+            |i| read(chunks[dense + i]),
+            None,
+            precision,
+            scale,
+        );
+    }
+    let mut out = MutableBuffer::with_capacity(range.len());
+    for w in 0..valid.num_words() {
+        let rem = (range.len() - w * 64).min(64);
+        let mut word = valid.get_word(w);
+        if word == 0 {
+            out.resize(out.len() + rem, 0);
+        } else if word == u64::MAX {
+            let mut buf = [0i128; 64];
+            let src = &chunks[dense..dense + 64];
+            if let Some(limit) = limit {
+                for (dst, &raw) in buf.iter_mut().zip(src) {
+                    let v = read(raw);
+                    invalid |= v <= -limit || v >= limit;
+                    *dst = v.into();
+                }
+            } else {
+                for (dst, &raw) in buf.iter_mut().zip(src) {
+                    *dst = read(raw).into();
+                }
+            }
+            out.extend_from_slice(&buf);
+            dense += 64;
+        } else {
+            let mut buf = [0i128; 64];
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let v = read(chunks[dense]);
+                dense += 1;
+                if let Some(limit) = limit {
+                    invalid |= v <= -limit || v >= limit;
+                }
+                buf[tz] = v.into();
+            }
+            out.extend_from_slice(&buf[..rem]);
+        }
+    }
+    if invalid {
+        exn::bail!(IoError::data_corruption(
+            "Parquet decimal coefficient overflow"
+        ));
+    }
+    Ok(vector(out.freeze(), Some(valid), precision, scale))
+}
+
 fn decode(
     valid: Option<&Bitmap>,
     range: std::ops::Range<usize>,
@@ -509,5 +684,133 @@ mod tests {
             };
             assert_eq!(v.get_scalar(out), expected);
         }
+    }
+
+    #[test]
+    fn word_wise_nullable_and_selected_integer_decimal_match_reference() {
+        let page_rows = 211usize;
+        type Pattern = (&'static str, fn(usize) -> bool);
+        let patterns: [Pattern; 4] = [
+            ("all_null", |_| false),
+            ("all_valid", |_| true),
+            ("mixed_words", |i| match i / 64 {
+                0 => true,
+                1 => false,
+                2 => i % 3 != 0,
+                _ => i % 2 == 0,
+            }),
+            ("sparse_nulls", |i| i % 29 != 7 && i % 64 != 63),
+        ];
+
+        for (name, pred_valid) in patterns {
+            let mut mb = MutableBitmap::with_capacity(page_rows);
+            let mut non_null = 0usize;
+            for i in 0..page_rows {
+                let v = pred_valid(i);
+                mb.push(v);
+                non_null += usize::from(v);
+            }
+            let bm = mb.freeze();
+            let raw_vals: Vec<[u8; 8]> = (0..non_null)
+                .map(|i| (((i as i64) * 37) - 5000).to_le_bytes())
+                .collect();
+
+            for range in [0..page_rows, 13..199, 64..128, 67..71] {
+                let dense_fast = gather_nullable_integer(
+                    &bm,
+                    &raw_vals,
+                    range.clone(),
+                    None,
+                    i64::from_le_bytes,
+                    15,
+                    2,
+                )
+                .unwrap();
+                let dense_ref = decode(Some(&bm), range.clone(), None, 15, 2, |i| {
+                    Ok(i128::from(i64::from_le_bytes(raw_vals[i])))
+                })
+                .unwrap();
+                assert_eq!(dense_fast.len(), dense_ref.len(), "dense len {name}");
+                for i in 0..dense_ref.len() {
+                    assert_eq!(
+                        dense_fast.get_scalar(i),
+                        dense_ref.get_scalar(i),
+                        "dense mismatch {name} at {i}"
+                    );
+                }
+
+                let rows: Vec<u32> = range
+                    .clone()
+                    .filter(|r| r % 5 != 2)
+                    .map(|r| (r + 10) as u32)
+                    .collect();
+                let sel_fast = gather_nullable_integer(
+                    &bm,
+                    &raw_vals,
+                    range.clone(),
+                    Some((&rows, 100, 110)),
+                    i64::from_le_bytes,
+                    15,
+                    2,
+                )
+                .unwrap();
+                let sel_ref = decode(
+                    Some(&bm),
+                    range.clone(),
+                    Some((&rows, 100, 110)),
+                    15,
+                    2,
+                    |i| Ok(i128::from(i64::from_le_bytes(raw_vals[i]))),
+                )
+                .unwrap();
+                assert_eq!(sel_fast.len(), sel_ref.len(), "sel len {name}");
+                for i in 0..sel_ref.len() {
+                    assert_eq!(
+                        sel_fast.get_scalar(i),
+                        sel_ref.get_scalar(i),
+                        "sel mismatch {name} at {i}"
+                    );
+                }
+            }
+        }
+
+        // Contiguous + non-contiguous 8-row chunks in gather_selected_integer
+        let raw_all: Vec<[u8; 8]> = (0..130usize)
+            .map(|i| (((i as i64) * 19) - 200).to_le_bytes())
+            .collect();
+        let holes = [0usize, 19, 63, 129];
+        let rows: Vec<u32> = (0..130usize)
+            .filter(|i| !holes.contains(i))
+            .map(|i| (i + 5) as u32)
+            .collect();
+        let fast =
+            gather_selected_integer(&raw_all, &rows, 100, 105, i64::from_le_bytes, 15, 2).unwrap();
+        assert_eq!(fast.len(), rows.len());
+        for (idx, &r) in rows.iter().enumerate() {
+            let src_i = (r - 5) as usize;
+            let expected = i128::from(i64::from_le_bytes(raw_all[src_i]));
+            assert_eq!(
+                fast.get_scalar(idx),
+                ScalarValue::Decimal128(expected, 15, 2)
+            );
+        }
+
+        // Overflow detection on selected & nullable paths
+        let bad = [100i32.to_le_bytes(), 5i32.to_le_bytes()];
+        assert!(gather_selected_integer(&bad, &[0, 1], 0, 0, i32::from_le_bytes, 2, 0).is_err());
+        let bm2 = Bitmap::from_bools(&[true, false]);
+        assert!(
+            gather_nullable_integer(&bm2, &bad[..1], 0..2, None, i32::from_le_bytes, 2, 0).is_err()
+        );
+        assert!(gather_nullable_integer(
+            &bm2,
+            &bad[..1],
+            0..2,
+            Some((&[0, 1], 0, 0)),
+            i32::from_le_bytes,
+            2,
+            0
+        )
+        .is_err());
     }
 }

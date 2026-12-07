@@ -179,7 +179,21 @@ fn gather_plain_page_typed(
         sink: &mut BufferedSink<T>,
     ) {
         if let Some(act) = act_slice {
-            for &m_row in act {
+            let sz = T::SIZE;
+            let (chunks, remainder) = act.as_chunks::<8>();
+            for chunk in chunks {
+                let first = chunk[0];
+                if chunk[7] == first.saturating_add(7) {
+                    let start = (morsel_start + first as usize) - page_row_base;
+                    sink.extend_from_raw_le(&values_buf[start * sz..(start + 8) * sz], 8);
+                } else {
+                    for &m_row in chunk {
+                        let p_row = (morsel_start + m_row as usize) - page_row_base;
+                        sink.push(T::read_at(values_buf, p_row));
+                    }
+                }
+            }
+            for &m_row in remainder {
                 let p_row = (morsel_start + m_row as usize) - page_row_base;
                 sink.push(T::read_at(values_buf, p_row));
             }
@@ -749,24 +763,73 @@ fn gather_payload_column_from_chunk(
                             let validity = null_flags.get_or_insert_with(|| {
                                 MutableBitmap::new_all_set(gathered_dict_ids.len())
                             });
-                            let mut append = |offset: Option<u32>| {
-                                gathered_dict_ids
-                                    .push(offset.map_or(0, |i| scratch.rle_buf[i as usize]));
-                                validity.push(offset.is_some());
-                            };
                             if let Some(rows) = selected {
-                                valid_word_offsets(mask, &mut scratch.val_idx_scratch);
-                                for &r in rows {
-                                    let row = morsel_start + r as usize - page_row_base;
-                                    append(physical_value_at(mask, &scratch.val_idx_scratch, row));
+                                if !rows.is_empty() {
+                                    debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+                                    let mut cur_word = 0usize;
+                                    let mut cur_bits = mask.get_word(0);
+                                    let mut word_val_base = 0usize;
+                                    let mut id_buf = [0u32; 64];
+                                    let mut val_word = 0u64;
+                                    let mut used = 0usize;
+                                    for &r in rows {
+                                        let row = morsel_start + r as usize - page_row_base;
+                                        let target_word = row >> 6;
+                                        while cur_word < target_word {
+                                            word_val_base += cur_bits.count_ones() as usize;
+                                            cur_word += 1;
+                                            cur_bits = mask.get_word(cur_word);
+                                        }
+                                        let bit_mask = 1u64 << (row & 63);
+                                        if cur_bits & bit_mask != 0 {
+                                            let idx = word_val_base
+                                                + (cur_bits & (bit_mask - 1)).count_ones() as usize;
+                                            id_buf[used] = scratch.rle_buf[idx];
+                                            val_word |= 1u64 << used;
+                                        } else {
+                                            id_buf[used] = 0;
+                                        }
+                                        used += 1;
+                                        if used == 64 {
+                                            gathered_dict_ids.extend_from_slice(&id_buf);
+                                            validity.append_bits(val_word, 64);
+                                            val_word = 0;
+                                            used = 0;
+                                        }
+                                    }
+                                    if used > 0 {
+                                        gathered_dict_ids.extend_from_slice(&id_buf[..used]);
+                                        validity.append_bits(val_word, used);
+                                    }
                                 }
                             } else {
-                                let mut next = mask.slice(0, local_start).count_ones() as u32;
-                                for r in local_start..local_end {
-                                    let valid = mask.is_set(r);
-                                    append(valid.then_some(next));
-                                    next += u32::from(valid);
+                                let valid = mask.slice(local_start, local_end - local_start);
+                                let mut next = if local_start > 0 {
+                                    mask.slice(0, local_start).count_ones()
+                                } else {
+                                    0
+                                };
+                                for w in 0..valid.num_words() {
+                                    let rem = (valid.len() - w * 64).min(64);
+                                    let mut bits = valid.get_word(w);
+                                    if bits == 0 {
+                                        gathered_dict_ids.resize(gathered_dict_ids.len() + rem, 0);
+                                    } else if bits == u64::MAX {
+                                        gathered_dict_ids
+                                            .extend_from_slice(&scratch.rle_buf[next..next + 64]);
+                                        next += 64;
+                                    } else {
+                                        let mut id_buf = [0u32; 64];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            id_buf[tz] = scratch.rle_buf[next];
+                                            next += 1;
+                                        }
+                                        gathered_dict_ids.extend_from_slice(&id_buf[..rem]);
+                                    }
                                 }
+                                validity.append_range(Some(&valid), valid.len());
                             }
                         } else {
                             if let Some(rows) = selected
@@ -817,9 +880,7 @@ fn gather_payload_column_from_chunk(
                                 }
                             }
                             if let Some(bits) = &mut null_flags {
-                                for _ in 0..count {
-                                    bits.push(true);
-                                }
+                                bits.append_range(None, count);
                             }
                         }
                         emitted_so_far += count;

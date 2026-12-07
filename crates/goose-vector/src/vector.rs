@@ -740,15 +740,21 @@ impl Vector {
                         }
                         return Vector::new_null(d.values.data_type(), len).try_to_flat();
                     }
-                    let mut safe_indices = Vec::with_capacity(len);
-                    for (i, &idx) in d.indices.as_slice().iter().enumerate() {
-                        if dict_nulls.is_set(i) {
-                            safe_indices.push(idx);
-                        } else {
-                            safe_indices.push(0);
+                    let values_len = d.values.len();
+                    let raw_indices = d.indices.as_slice();
+                    let mut taken = if raw_indices.iter().all(|&idx| (idx as usize) < values_len) {
+                        d.values.take(raw_indices).try_to_flat()?
+                    } else {
+                        let mut safe_indices = Vec::with_capacity(len);
+                        for (i, &idx) in raw_indices.iter().enumerate() {
+                            if dict_nulls.is_set(i) {
+                                safe_indices.push(idx);
+                            } else {
+                                safe_indices.push(0);
+                            }
                         }
-                    }
-                    let mut taken = d.values.take(&safe_indices).try_to_flat()?;
+                        d.values.take(&safe_indices).try_to_flat()?
+                    };
                     let merged_nulls = Some(match taken.nulls() {
                         Some(inner_n) => inner_n.bitwise_and(dict_nulls),
                         None => dict_nulls.clone(),
