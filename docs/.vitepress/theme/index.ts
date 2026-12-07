@@ -15,6 +15,21 @@
 import type { Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme-without-fonts'
 import ArchDiagram from './components/ArchDiagram.vue'
+import BenchDriftWidget from './components/blog/BenchDriftWidget.vue'
+import BenchGridWidget from './components/blog/BenchGridWidget.vue'
+import BenchNoiseWidget from './components/blog/BenchNoiseWidget.vue'
+import CardJoinOrderWidget from './components/blog/CardJoinOrderWidget.vue'
+import CardQ05Widget from './components/blog/CardQ05Widget.vue'
+import CardQErrorWidget from './components/blog/CardQErrorWidget.vue'
+import HeartCounterWidget from './components/blog/HeartCounterWidget.vue'
+import HeartQ9ReplayWidget from './components/blog/HeartQ9ReplayWidget.vue'
+import PrefetchLatencyWidget from './components/blog/PrefetchLatencyWidget.vue'
+import PrefetchSaturationWidget from './components/blog/PrefetchSaturationWidget.vue'
+import PrefetchSsdWidget from './components/blog/PrefetchSsdWidget.vue'
+import PrefetchTimelineWidget from './components/blog/PrefetchTimelineWidget.vue'
+import PrologueFormatsWidget from './components/blog/PrologueFormatsWidget.vue'
+import PrologueScaleWidget from './components/blog/PrologueScaleWidget.vue'
+import PrologueTimelineWidget from './components/blog/PrologueTimelineWidget.vue'
 import Layout from './Layout.vue'
 import './style.css'
 
@@ -23,5 +38,20 @@ export default {
   Layout,
   enhanceApp({ app }) {
     app.component('ArchDiagram', ArchDiagram)
+    app.component('PrefetchSsdWidget', PrefetchSsdWidget)
+    app.component('PrefetchLatencyWidget', PrefetchLatencyWidget)
+    app.component('PrefetchSaturationWidget', PrefetchSaturationWidget)
+    app.component('PrefetchTimelineWidget', PrefetchTimelineWidget)
+    app.component('BenchNoiseWidget', BenchNoiseWidget)
+    app.component('BenchGridWidget', BenchGridWidget)
+    app.component('BenchDriftWidget', BenchDriftWidget)
+    app.component('HeartCounterWidget', HeartCounterWidget)
+    app.component('HeartQ9ReplayWidget', HeartQ9ReplayWidget)
+    app.component('CardJoinOrderWidget', CardJoinOrderWidget)
+    app.component('CardQErrorWidget', CardQErrorWidget)
+    app.component('CardQ05Widget', CardQ05Widget)
+    app.component('PrologueTimelineWidget', PrologueTimelineWidget)
+    app.component('PrologueScaleWidget', PrologueScaleWidget)
+    app.component('PrologueFormatsWidget', PrologueFormatsWidget)
   },
 } satisfies Theme

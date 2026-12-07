@@ -56,3 +56,21 @@
 /architecture/overview.html         /architecture/                             301
 /architecture/glossary              /reference/glossary                        301
 /architecture/glossary.html         /reference/glossary                        301
+
+# Blog (legacy standalone HTML previews -> native VitePress editorial posts)
+/blog/prefetch/zh                   /zh/blog/2026/prefetch                     301
+/blog/prefetch/zh.html              /zh/blog/2026/prefetch                     301
+/blog/prefetch/en                   /blog/2026/prefetch                        301
+/blog/prefetch/en.html              /blog/2026/prefetch                        301
+/blog/benchmark-faster/zh           /zh/blog/2026/benchmark-faster             301
+/blog/benchmark-faster/zh.html      /zh/blog/2026/benchmark-faster             301
+/blog/benchmark-faster/en           /blog/2026/benchmark-faster                301
+/blog/benchmark-faster/en.html      /blog/2026/benchmark-faster                301
+/blog/query-heart-monitor/zh        /zh/blog/2026/query-heart-monitor          301
+/blog/query-heart-monitor/zh.html   /zh/blog/2026/query-heart-monitor          301
+/blog/query-heart-monitor/en        /blog/2026/query-heart-monitor             301
+/blog/query-heart-monitor/en.html   /blog/2026/query-heart-monitor             301
+/blog/cardinality-estimation/zh     /zh/blog/2026/cardinality-estimation       301
+/blog/cardinality-estimation/zh.html /zh/blog/2026/cardinality-estimation      301
+/blog/cardinality-estimation/en     /blog/2026/cardinality-estimation          301
+/blog/cardinality-estimation/en.html /blog/2026/cardinality-estimation         301

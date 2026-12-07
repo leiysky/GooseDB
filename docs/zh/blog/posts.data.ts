@@ -13,9 +13,8 @@
 // limitations under the License.
 
 import { makePostsLoader, type Post } from '../../.vitepress/blog'
-import { STATIC_POSTS_ZH } from '../../blog/static-posts'
 
 declare const data: Post[]
 export { data }
 
-export default makePostsLoader('zh/blog/2*/**/*.md', STATIC_POSTS_ZH)
+export default makePostsLoader('zh/blog/2*/**/*.md')

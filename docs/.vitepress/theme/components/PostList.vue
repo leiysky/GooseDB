@@ -57,10 +57,6 @@ function tagHref(id: string): string {
   return withBase(`${isZh.value ? '/zh/blog/tags' : '/blog/tags'}#${id}`)
 }
 
-function isStaticHtml(url: string): boolean {
-  return url.endsWith('.html')
-}
-
 const feedHref = computed(() => withBase(isZh.value ? '/zh/feed.xml' : '/feed.xml'))
 const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/blog/tags'))
 </script>
@@ -68,7 +64,12 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
 <template>
   <div class="blog-list-shell">
     <div class="blog-toolbar">
-      <div v-if="availableTags.length" class="blog-filter-pills" role="group" :aria-label="isZh ? '按标签筛选' : 'Filter by tag'">
+      <div
+        v-if="availableTags.length"
+        class="blog-filter-pills"
+        role="group"
+        :aria-label="isZh ? '按标签筛选' : 'Filter by tag'"
+      >
         <button
           type="button"
           class="filter-pill"
@@ -114,19 +115,20 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
       <li v-for="post in visiblePosts" :key="post.url" class="card blog-card">
         <div class="blog-card-meta">
           <time :datetime="post.date" class="blog-date">{{ post.date }}</time>
-          <span v-if="post.author.length" class="blog-meta-sep" aria-hidden="true">·</span>
-          <span v-if="post.author.length" class="blog-authors">{{ authorNames(post.author) }}</span>
-          <a
-            v-if="post.translation"
-            :href="withBase(post.translation)"
-            :target="isStaticHtml(post.translation) ? '_self' : undefined"
-            class="blog-card-translation"
-          >
+          <template v-if="post.readingTime">
+            <span class="blog-meta-sep" aria-hidden="true">·</span>
+            <span class="blog-reading-time">{{ post.readingTime }}</span>
+          </template>
+          <template v-if="!post.hideAuthor && post.author.length">
+            <span class="blog-meta-sep" aria-hidden="true">·</span>
+            <span class="blog-authors">{{ authorNames(post.author) }}</span>
+          </template>
+          <a v-if="post.translation" :href="withBase(post.translation)" class="blog-card-translation">
             {{ isZh ? 'EN' : '中文' }}
           </a>
         </div>
         <h2 class="blog-card-title">
-          <a :href="withBase(post.url)" :target="isStaticHtml(post.url) ? '_self' : undefined">{{ post.title }}</a>
+          <a :href="withBase(post.url)">{{ post.title }}</a>
         </h2>
         <p class="blog-card-summary">{{ post.summary }}</p>
         <div v-if="post.tags.length" class="blog-tags">
