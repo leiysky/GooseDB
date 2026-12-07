@@ -390,10 +390,9 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 rows: batch.active_rows(),
             }
         });
+        let step_in_bytes = in_bytes.take();
         if track_flow_bytes {
-            let bytes = in_bytes
-                .take()
-                .unwrap_or_else(|| batch.decoded_bytes() as u64);
+            let bytes = step_in_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
             step.profile_label().1.add_bytes_in(bytes);
         }
         match step {
