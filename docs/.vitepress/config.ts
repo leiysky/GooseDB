@@ -15,18 +15,47 @@
 import { defineConfig } from 'vitepress'
 import { paletteInitScript } from './theme/palette'
 
+const SITE = 'https://goosedb.org'
+const DESCRIPTION =
+  'Lighter, faster, stronger open-data SQL engine — one zero-dependency Rust binary and Python package, scaling to stateless workers'
+
 export default defineConfig({
-  title: 'goose',
-  description: 'Lighter, faster, stronger open-data SQL engine — one zero-dependency Rust binary and Python package, scaling to stateless workers',
+  title: 'GooseDB',
+  description: DESCRIPTION,
   cleanUrls: true,
   lastUpdated: false,
   appearance: true,
-  head: [['script', { id: 'goose-docs-palette' }, paletteInitScript]],
+  sitemap: { hostname: SITE },
+  head: [
+    ['script', { id: 'goose-docs-palette' }, paletteInitScript],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/favicon-16.png' }],
+    ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon-180.png' }],
+    ['meta', { name: 'theme-color', content: '#0B6E69' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: 'GooseDB' }],
+    ['meta', { property: 'og:title', content: 'GooseDB' }],
+    ['meta', { property: 'og:description', content: DESCRIPTION }],
+    ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png` }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { property: 'og:image:alt', content: 'GooseDB — The fast analytical SQL engine' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:image', content: `${SITE}/og-image-1200x630.png` }],
+  ],
   markdown: {
     theme: { light: 'github-light', dark: 'github-dark' },
   },
   themeConfig: {
     siteTitle: false,
+    notFound: {
+      code: '404',
+      title: 'Page not found',
+      quote: 'This page does not exist on goosedb.org. Use search or return to the GooseDB docs home.',
+      linkLabel: 'Go to GooseDB home',
+      linkText: 'Back to docs',
+    },
     search: { provider: 'local' },
     socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
     nav: [

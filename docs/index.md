@@ -1,7 +1,7 @@
 ---
 layout: page
 sidebar: false
-title: goose documentation
+title: GooseDB documentation
 ---
 
 <script setup>
