@@ -413,6 +413,10 @@ impl Packed {
             }
     }
 
+    pub(super) fn empty_static(layout: Layout) -> Self {
+        Self::empty(layout)
+    }
+
     fn empty(layout: Layout) -> Self {
         let words = if layout.bits <= 64 {
             Words::Small(vec![])
@@ -555,6 +559,16 @@ pub(super) fn fill_static_hashes(
     key_vecs: &[Arc<Vector>],
     hashes: &mut Vec<u64>,
 ) -> bool {
+    let mut scratch = None;
+    fill_static_hashes_with_scratch(types, key_vecs, hashes, &mut scratch)
+}
+
+pub(super) fn fill_static_hashes_with_scratch(
+    types: &[DataType],
+    key_vecs: &[Arc<Vector>],
+    hashes: &mut Vec<u64>,
+    scratch: &mut Option<Packed>,
+) -> bool {
     let Some(layout) = Layout::static_fixed(types) else {
         return false;
     };
@@ -564,8 +578,9 @@ pub(super) fn fill_static_hashes(
         .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
         .collect();
     let readers: Vec<KeyColReader<'_>> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-    let batch = Packed::batch_static(layout, &readers, n, None);
+    let batch = Packed::batch_static(layout, &readers, n, scratch.take());
     batch.fill_hashes(hashes);
+    *scratch = Some(batch);
     true
 }
 

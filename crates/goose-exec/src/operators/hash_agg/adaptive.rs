@@ -106,6 +106,8 @@ pub(crate) enum AdaptiveState<K: GroupKeyStore> {
         hash_buf: Vec<u64>,
         part_rows: Vec<Vec<usize>>,
         part_gids: Vec<Vec<u32>>,
+        rows_seen: usize,
+        radix_decided: bool,
     },
 }
 
@@ -130,6 +132,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 hash_buf,
                 part_rows,
                 part_gids,
+                ..
             } => {
                 fn nested_bytes<T>(buffers: &Vec<Vec<T>>) -> usize {
                     buffers
@@ -218,6 +221,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 hash_buf,
                 part_rows,
                 part_gids,
+                ..
             } => {
                 drop((hash_buf, part_rows, part_gids));
                 let mut partitions = partitions.into_iter();
@@ -281,9 +285,14 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             hash_buf: Vec::new(),
             part_rows: Vec::new(),
             part_gids: Vec::new(),
+            rows_seen: 0,
+            radix_decided: false,
         };
         if let Self::Local {
-            table, hash_buf, ..
+            table,
+            hash_buf,
+            rows_seen,
+            ..
         } = std::mem::replace(self, dummy)
         {
             *self = Self::Partitioned {
@@ -291,7 +300,15 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 hash_buf,
                 part_rows: vec![Vec::new(); num_partitions],
                 part_gids: vec![Vec::new(); num_partitions],
+                rows_seen,
+                radix_decided: false,
             };
+        }
+    }
+
+    fn mark_radix_decided(&mut self) {
+        if let Self::Partitioned { radix_decided, .. } = self {
+            *radix_decided = true;
         }
     }
 
@@ -617,6 +634,20 @@ impl DriverAggState {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.promote_if_needed(num_partitions, threshold)),
+        }
+    }
+
+    pub(super) fn force_promote(&mut self, num_partitions: usize) {
+        match self {
+            Self::Global { .. } | Self::Radix(_) => {}
+            other => on_adaptive!(other, s => s.force_promote(num_partitions)),
+        }
+    }
+
+    pub(super) fn mark_radix_decided(&mut self) {
+        match self {
+            Self::Global { .. } | Self::Radix(_) => {}
+            other => on_adaptive!(other, s => s.mark_radix_decided()),
         }
     }
 }

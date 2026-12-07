@@ -60,7 +60,7 @@ pub(super) fn fold_majority(
                 let p = (hash >> 48) as usize & (partitions.len() - 1);
                 &mut partitions[p]
             }
-            DriverAggState::Radix(stage) => stage.saved_integer_table()?,
+            DriverAggState::Radix(stage) => stage.saved_integer_table(hash)?,
             _ => return None,
         };
         let group = table.primary_group(candidate.into(), hash)?;
@@ -126,7 +126,10 @@ pub(super) fn fold_majority(
         if let Some(count) = counts {
             *count += hits as u64;
         }
-        if let DriverAggState::I64(AdaptiveState::Local { rows_seen, .. }) = state {
+        if let DriverAggState::I64(
+            AdaptiveState::Local { rows_seen, .. } | AdaptiveState::Partitioned { rows_seen, .. },
+        ) = state
+        {
             *rows_seen += hits;
         }
         Some(())

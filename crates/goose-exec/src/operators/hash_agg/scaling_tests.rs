@@ -507,6 +507,10 @@ fn shared_partitioned_micro_scatter_matches_exact_counts_and_sums_across_key_kin
         Field::new("k_yr", DataType::Int64, true),
         Field::new("v", DataType::Int64, true),
     ]));
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "0")
+        .build();
+    let _guard = host.enter();
     // Shared backing slab for out-of-line strings (> 12 bytes).
     let mut sb = StringViewBuilder::with_capacity(6_000);
     for i in 0..6_000usize {
@@ -782,7 +786,7 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
     for const_first in [true, false] {
         let mut local = Utf8AggTable::new(Arc::new(Vec::new()), 4);
         local.find_or_insert_null();
-        let saved = SavedLocal::Utf8(local);
+        let saved = SavedLocal::Utf8(vec![local]);
         let mut stage =
             shared::DriverRadixStage::new(saved, 0, &[DataType::Utf8], &[], false, radix_parts);
         let first = if const_first {
@@ -1206,11 +1210,11 @@ fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
                 // The driver reservation is released before external replay.
                 charge.try_grow(pool.limit_bytes() - headroom).unwrap();
             }
-            let saved = shared::SavedLocal::I64(I64AggTable::with_config(
+            let saved = shared::SavedLocal::I64(vec![I64AggTable::with_config(
                 &DataType::Int64,
                 exec.agg_specs.clone(),
                 16,
-            ));
+            )]);
             let mut stage = shared::DriverRadixStage::new(
                 saved,
                 0,
@@ -1299,6 +1303,10 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         )
         .unwrap();
         if radix {
+            let host = goose_ir::GlobalContext::isolated()
+                .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "0")
+                .build();
+            let _guard = host.enter();
             agg.enable_shared_partitions(&schema, 2, None, false);
         }
         let mut states = Vec::new();
@@ -1641,6 +1649,8 @@ fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
         hash_buf: vec![],
         part_rows: vec![vec![], vec![]],
         part_gids: vec![vec![], vec![]],
+        rows_seen: 0,
+        radix_decided: false,
     });
     let keys: Vec<Vec<_>> = (0..2)
         .map(|part| {
@@ -2036,4 +2046,289 @@ fn index_budget_exact_miss_probe_matches_static_packed_hashes() {
             }
         }
     }
+}
+
+#[test]
+fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("k2", DataType::Int32, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("k2", DataType::Int32, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let make_batch = |keys: &[i32]| {
+        let k0: Vec<_> = keys.iter().map(|&k| ScalarValue::Int32(k)).collect();
+        let k1: Vec<_> = keys
+            .iter()
+            .map(|&k| ScalarValue::Int32(k * 3 + 1))
+            .collect();
+        let k2: Vec<_> = keys
+            .iter()
+            .map(|&k| ScalarValue::Int32(k * 7 + 2))
+            .collect();
+        scalar_batch(schema.clone(), &[&k0, &k1, &k2])
+    };
+
+    // 1) Medium-cardinality stream (~10K repeating groups): early 4K window looks ~100% unique, but
+    //    observation window waits until 16,384 rows where u = 10K / 16.384K = 0.610 < 0.75 and
+    //    locks the driver into Partitioned without staging raw rows.
+    let mut agg = HashAggExec::new(
+        vec![col("k0"), col("k1"), col("k2")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output.clone(),
+        8,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg.enable_shared_partitions(&schema, 8, None, false);
+    let mut state = agg.new_driver_state();
+    for b in 0..6 {
+        let keys: Vec<i32> = (0..4_096).map(|i| (b * 4_096 + i) % 10_000).collect();
+        agg.ingest_batch(&mut state, &make_batch(&keys)).unwrap();
+        assert!(
+            !matches!(state, DriverAggState::Radix(_)),
+            "medium-NDV stream should stay out of Radix at batch {b}"
+        );
+        if b == 1 {
+            // After 8,192 unique rows: promoted to Partitioned, decision still pending.
+            assert!(matches!(
+                state,
+                DriverAggState::Row(AdaptiveState::Partitioned {
+                    radix_decided: false,
+                    ..
+                })
+            ));
+        }
+    }
+    assert!(matches!(
+        state,
+        DriverAggState::Row(AdaptiveState::Partitioned {
+            radix_decided: true,
+            ..
+        })
+    ));
+    let out = agg.finalize_parallel(vec![state], 8, 1024).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 10_000);
+    let total_count: i64 = out
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |r| b.column(3).get_scalar(r)))
+        .map(|s| match s {
+            ScalarValue::Int64(v) => v,
+            other => panic!("unexpected count scalar {other:?}"),
+        })
+        .sum();
+    assert_eq!(total_count, 24_576);
+
+    // 2) High-cardinality stream: promotes Local -> Partitioned, then switches Partitioned -> Radix
+    //    at 16,384 rows while preserving every Partitioned group in SavedLocal.
+    let mut states = Vec::new();
+    for d in 0..2 {
+        let mut st = agg.new_driver_state();
+        for b in 0..6 {
+            let base = d * 100_000 + b * 4_096;
+            let keys: Vec<i32> = (0..4_096).map(|i| base + i).collect();
+            agg.ingest_batch(&mut st, &make_batch(&keys)).unwrap();
+            if b < 3 {
+                assert!(
+                    !matches!(st, DriverAggState::Radix(_)),
+                    "should not enter Radix before 16,384 rows (batch {b})"
+                );
+            } else {
+                assert!(
+                    matches!(st, DriverAggState::Radix(_)),
+                    "high-NDV stream should enter Radix at >= 16,384 rows (batch {b})"
+                );
+            }
+        }
+        states.push(st);
+    }
+    let out = agg.finalize_parallel(states, 2, 1024).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 49_152);
+
+    // 3) Sweep overrides via GlobalContext env vars: lower window (8,192 rows) and lower uniqueness
+    //    threshold (0.50) switch a 73%-unique stream at 8,192 rows (which stays Partitioned under
+    //    the default 0.75 threshold).
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_HASH_AGG_RADIX_MIN_ROWS", "8192")
+        .env("GOOSE_HASH_AGG_RADIX_MIN_UNIQUE", "0.50")
+        .build();
+    let _guard = host.enter();
+    let mut tuned = HashAggExec::new(
+        vec![col("k0"), col("k1"), col("k2")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        8,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    tuned.enable_shared_partitions(&schema, 8, None, false);
+    let mut st = tuned.new_driver_state();
+    // 8,192 rows with 6,000 distinct keys (~73.2% unique, below default 0.75, above 0.50).
+    for b in 0..2 {
+        let keys: Vec<i32> = (0..4_096).map(|i| (b * 4_096 + i) % 6_000).collect();
+        tuned.ingest_batch(&mut st, &make_batch(&keys)).unwrap();
+    }
+    assert!(matches!(st, DriverAggState::Radix(_)));
+    let out = tuned.finalize_parallel(vec![st], 8, 1024).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 6_000);
+}
+
+#[test]
+fn radix_probe_budget_triggers_early_transition_under_tight_memory_without_oom_or_spill() {
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("k2", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("k2", DataType::Int32, false),
+        Field::new("n", DataType::Int64, false),
+        Field::new("s", DataType::Int64, false),
+    ]));
+
+    // Tight 8 MiB pool across 4 drivers => radix_probe_budget = 8 MiB / 32 = 256 KiB.
+    // Partitioned hits 256 KiB well before the 32,768-row window and switches cleanly
+    // into Radix without hitting OOM or triggering premature disk spill.
+    let pool = MemoryPool::new(8 << 20);
+    let mut agg = HashAggExec::new(
+        vec![col("k0"), col("k1"), col("k2")],
+        &[count_star(), goose_ir::sum(col("v"))],
+        &schema,
+        HashAggMode::Single,
+        output.clone(),
+        8,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    agg.enable_shared_partitions(&schema, 4, Some(pool.limit_bytes()), true);
+
+    let dir = std::env::temp_dir().join(format!("goose_radix_budget_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch: Arc<dyn goose_vector::SpillRuntime> =
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.clone()));
+    let spill =
+        spill::AggSpillCoordinator::new(Arc::new(agg.clone()), scratch, 1024, Some(&pool), 4);
+
+    let mut retained = MemoryReservation::new(Some(pool.clone()), "driver");
+    let mut state = agg.new_driver_state();
+    let mut transitioned_at_rows = None;
+    let total_rows = 16_384i32;
+    let batch_rows = 2_048i32;
+    for start in (0..total_rows).step_by(batch_rows as usize) {
+        let k0: Vec<_> = (start..start + batch_rows)
+            .map(ScalarValue::Int32)
+            .collect();
+        let k1: Vec<_> = (start..start + batch_rows)
+            .map(|k| ScalarValue::Int32(k * 5))
+            .collect();
+        let k2: Vec<_> = (start..start + batch_rows)
+            .map(|k| ScalarValue::Int32(k * 11))
+            .collect();
+        let vals: Vec<_> = (start..start + batch_rows)
+            .map(|k| ScalarValue::Int64(i64::from(k)))
+            .collect();
+        let batch = scalar_batch(schema.clone(), &[&k0, &k1, &k2, &vals]);
+        let ingest = agg
+            .try_ingest_batch(&mut state, &batch, false, true, true, Some(&mut retained))
+            .unwrap();
+        assert!(
+            matches!(ingest, exec::Ingest::Applied),
+            "tight-memory high-NDV ingest must not OOM or deny admission at row {start}"
+        );
+        if transitioned_at_rows.is_none() && matches!(state, DriverAggState::Radix(_)) {
+            transitioned_at_rows = Some((start + batch_rows) as usize);
+        }
+    }
+    assert!(
+        transitioned_at_rows.is_some_and(|rows| rows < exec::DEFAULT_MIN_RADIX_DECISION_ROWS),
+        "expected early Radix transition before 32,768 rows under tight memory, got {transitioned_at_rows:?}"
+    );
+    state.finish_ingest(&mut retained).unwrap();
+    assert!(!spill.has_spilled(), "should not spill during observation");
+    let out = agg
+        .finish_groups(vec![state], 4, 1024, None, Some(&pool), Some(&spill))
+        .unwrap();
+    drop(retained);
+    assert!(
+        !spill.has_spilled(),
+        "should finalize cleanly without spill"
+    );
+    assert_eq!(
+        out.iter().map(|b| b.num_rows).sum::<usize>(),
+        total_rows as usize
+    );
+    let sum_total: i64 = out
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |r| b.column(4).get_scalar(r)))
+        .map(|s| match s {
+            ScalarValue::Int64(v) => v,
+            other => panic!("unexpected sum scalar {other:?}"),
+        })
+        .sum();
+    let expected_sum = i64::from(total_rows) * i64::from(total_rows - 1) / 2;
+    assert_eq!(sum_total, expected_sum);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Low-cardinality query under an even tighter pool (2 MiB / 4 drivers => 64 KiB budget)
+    // must remain compact in Local rather than splitting into Partitioned or Radix.
+    let tight_pool = MemoryPool::new(2 << 20);
+    let mut low_agg = HashAggExec::new(
+        vec![col("k0"), col("k1"), col("k2")],
+        &[count_star(), goose_ir::sum(col("v"))],
+        &schema,
+        HashAggMode::Single,
+        output,
+        8,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&tight_pool));
+    low_agg.enable_shared_partitions(&schema, 4, Some(tight_pool.limit_bytes()), false);
+    let mut low_retained = MemoryReservation::new(Some(tight_pool), "low-ndv-driver");
+    let mut low_state = low_agg.new_driver_state();
+    for b in 0..8 {
+        let k0: Vec<_> = (0..1_024).map(|i| ScalarValue::Int32(i % 200)).collect();
+        let k1: Vec<_> = (0..1_024)
+            .map(|i| ScalarValue::Int32((i % 200) * 3))
+            .collect();
+        let k2: Vec<_> = (0..1_024)
+            .map(|i| ScalarValue::Int32((i % 200) * 7))
+            .collect();
+        let vals: Vec<_> = (0..1_024).map(|_| ScalarValue::Int64(1)).collect();
+        let batch = scalar_batch(schema.clone(), &[&k0, &k1, &k2, &vals]);
+        let ingest = low_agg
+            .try_ingest_batch(
+                &mut low_state,
+                &batch,
+                false,
+                true,
+                true,
+                Some(&mut low_retained),
+            )
+            .unwrap();
+        assert!(matches!(ingest, exec::Ingest::Applied), "batch {b} failed");
+        assert!(
+            matches!(low_state, DriverAggState::Row(AdaptiveState::Local { .. })),
+            "low-NDV query should remain compact in Local under tight pool (batch {b})"
+        );
+    }
+    let low_out = low_agg.finalize_parallel(vec![low_state], 4, 512).unwrap();
+    assert_eq!(low_out.iter().map(|b| b.num_rows).sum::<usize>(), 200);
 }
