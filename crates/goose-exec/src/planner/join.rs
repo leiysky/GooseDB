@@ -297,7 +297,7 @@ impl PhysicalPlanner<'_> {
             }
         } else if !on.is_empty()
             && !has_int64_float_key
-            && matches!(join_type, JoinType::Left | JoinType::Inner)
+            && matches!(join_type, JoinType::Left | JoinType::Inner | JoinType::Full)
         {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
@@ -513,6 +513,11 @@ fn should_flip_local_join(
     if compact_groups {
         return flipped < current;
     }
+    if join_type == JoinType::Full {
+        // Full outer join tracks matched build rows and scans unmatched build rows in either
+        // orientation, so building the materially smaller side strictly saves memory and work.
+        return flipped * 1.15 < current;
+    }
     // A right outer join tracks matches and scans unmatched build rows.
     join_type == JoinType::Left
         && (flipped + left.est_rows * 8.0 + right.est_rows * 2.0) * 1.35 < current
@@ -602,6 +607,7 @@ fn flip_join(
             JoinType::Right => JoinType::Left,
             JoinType::Left => JoinType::Right,
             JoinType::Inner => JoinType::Inner,
+            JoinType::Full => JoinType::Full,
             _ => return None,
         },
         on,

@@ -2041,3 +2041,157 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_full_outer_join_flips_smaller_left_to_build_and_preserves_results() {
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::Vector;
+
+    let make_field = |name: &str| Field::new(name, DataType::Int64, true).with_id(next_column_id());
+    let l_id = make_field("id");
+    let l_val = make_field("val");
+    let r_id = make_field("id");
+    let r_val = make_field("val");
+    let ls = Schema::new(vec![l_id.clone(), l_val.clone()]);
+    let rs = Schema::new(vec![r_id.clone(), r_val.clone()]);
+
+    let make_batch = |schema: &Schema, rows: &[(i64, i64)]| -> RowVector {
+        let ids = Vector::from_scalars(
+            &DataType::Int64,
+            &rows
+                .iter()
+                .map(|(k, _)| ScalarValue::Int64(*k))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let vals = Vector::from_scalars(
+            &DataType::Int64,
+            &rows
+                .iter()
+                .map(|(_, v)| ScalarValue::Int64(*v))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        RowVector::new_with_rows(
+            Arc::new(schema.clone()),
+            vec![Arc::new(ids), Arc::new(vals)],
+            rows.len(),
+        )
+        .unwrap()
+    };
+
+    // Small left (4 rows: keys 1, 2, 3, 999) vs large right (500 rows: keys 2..=501).
+    let small_rows = vec![(1, 10), (2, 20), (3, 30), (999, 99)];
+    let large_rows: Vec<(i64, i64)> = (2..=501).map(|k| (k, k * 100)).collect();
+    let small_table: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+        "small_t",
+        ls.clone(),
+        vec![make_batch(&ls, &small_rows)],
+    ));
+    let large_table: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+        "large_t",
+        rs.clone(),
+        vec![make_batch(&rs, &large_rows)],
+    ));
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("small_t".into(), small_table),
+        ("large_t".into(), large_table),
+    ]);
+    let cfg = ExecutionConfig::default().with_num_drivers(4);
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    let out_schema = Schema::new(vec![
+        l_id.clone(),
+        l_val.clone(),
+        r_id.clone(),
+        r_val.clone(),
+    ]);
+    let scan_small = L::TableScan(TableScanSpec::new("small_t", ls.clone()));
+    let scan_large = L::TableScan(TableScanSpec::new("large_t", rs.clone()));
+
+    let build_table_name = |plan: &PhysicalPlan| -> Option<String> {
+        let mut cur = plan;
+        while let PhysicalPlan::Project { input, .. } = cur {
+            cur = input;
+        }
+        let PhysicalPlan::HashJoin {
+            right,
+            join_type: JoinType::Full,
+            ..
+        } = cur
+        else {
+            return None;
+        };
+        let mut r = right.as_ref();
+        while let PhysicalPlan::Project { input, .. } = r {
+            r = input;
+        }
+        match r {
+            PhysicalPlan::Scan { spec } => Some(spec.table_name.clone()),
+            _ => None,
+        }
+    };
+
+    // 1. Small left FULL OUTER JOIN large right -> flips so small_t is on the build (right) side,
+    //    and preserves exact output column order, matched rows, and unmatched rows on both sides.
+    let flipped_logical = L::Join {
+        left: Box::new(scan_small.clone()),
+        right: Box::new(scan_large.clone()),
+        join_type: JoinType::Full,
+        on: vec![(col_ref(&l_id), col_ref(&r_id))],
+        filter: None,
+        schema: out_schema.clone(),
+    };
+    let p_flipped = planner.plan(&flipped_logical).unwrap();
+    assert_eq!(
+        build_table_name(&p_flipped).as_deref(),
+        Some("small_t"),
+        "expected smaller left side of FULL join to flip onto build side: {}",
+        p_flipped.display_tree()
+    );
+    let ctx = crate::engine::ExecutionContext::local(&cfg, &catalog);
+    let (batches, _) = crate::engine::execute_physical_plan(&p_flipped, &ctx).unwrap();
+    type FullRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+    let mut rows: Vec<FullRow> = Vec::new();
+    let as_opt = |v: ScalarValue| match v {
+        ScalarValue::Int64(x) => Some(x),
+        ScalarValue::Null(_) => None,
+        other => panic!("unexpected scalar {other:?}"),
+    };
+    for b in batches {
+        let b = b.compact();
+        for r in 0..b.num_rows {
+            rows.push((
+                as_opt(b.column(0).get_scalar(r)),
+                as_opt(b.column(1).get_scalar(r)),
+                as_opt(b.column(2).get_scalar(r)),
+                as_opt(b.column(3).get_scalar(r)),
+            ));
+        }
+    }
+    assert_eq!(rows.len(), 502); // 2 unmatched left (1, 999) + 2 matched (2, 3) + 498 unmatched right (4..=501)
+    assert!(rows.contains(&(Some(1), Some(10), None, None)));
+    assert!(rows.contains(&(Some(999), Some(99), None, None)));
+    assert!(rows.contains(&(Some(2), Some(20), Some(2), Some(200))));
+    assert!(rows.contains(&(Some(3), Some(30), Some(3), Some(300))));
+    assert!(rows.contains(&(None, None, Some(501), Some(50100))));
+
+    // 2. Large left FULL OUTER JOIN small right -> keeps small_t on the build (right) side.
+    let unflipped_logical = L::Join {
+        left: Box::new(scan_large),
+        right: Box::new(scan_small),
+        join_type: JoinType::Full,
+        on: vec![(col_ref(&r_id), col_ref(&l_id))],
+        filter: None,
+        schema: Schema::new(vec![r_id, r_val, l_id, l_val]),
+    };
+    let p_unflipped = planner.plan(&unflipped_logical).unwrap();
+    assert_eq!(
+        build_table_name(&p_unflipped).as_deref(),
+        Some("small_t"),
+        "expected already-smaller right side of FULL join to stay on build side: {}",
+        p_unflipped.display_tree()
+    );
+}
