@@ -134,6 +134,13 @@ impl Default for Optimizer {
     }
 }
 
+const PRE_REORDER_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
+    &rules::common_subplans::PreReorderCommonSubplans,
+    &rules::cte::SharedCteFilters,
+    &rules::projection_pruning::FinalProjectionPruning,
+    &RedundantElimination,
+];
+
 const POST_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
     &rules::common_subplans::CommonSubplans,
     &rules::cte::SharedCteFilters,
@@ -366,14 +373,17 @@ impl Optimizer {
             }
         }
         // Admission and execution must see the same materialized scans and
-        // projected widths, including common subplans and grouped membership.
+        // projected widths, including non-join common subplans and grouped membership.
+        // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
+        // freeze an unselective fact-dimension prefix across selective dimensions.
         if self.topology.is_some() {
             let pre: &[&dyn OptimizerRule] = &[
                 &rules::aggregate_membership::GroupedMembership,
                 &rules::intersect_inputs::IntersectInputs,
             ];
             (plan, _) = self.apply_rules(plan, pre, next_iter, stats, observe)?;
-            (plan, _) = self.apply_rules(plan, POST_LAYOUT_RULES, next_iter, stats, observe)?;
+            (plan, _) =
+                self.apply_rules(plan, PRE_REORDER_LAYOUT_RULES, next_iter, stats, observe)?;
         }
         Ok((plan, next_iter))
     }
@@ -398,24 +408,25 @@ impl Optimizer {
                 }
             }
         }
-        if let Some(rule) = pool.filter(|_| self.skipped_rule != Some(JoinReorder::NAME)) {
-            let (next, changed) = rule.search(plan, stats, join_trace)?;
-            observe(next_iter, JoinReorder::NAME, changed, &next);
-            plan = next;
-            // Reordering exposes new join inputs for predicate and aggregate
-            // placement. Revisit those rules without starting a second search.
-            if changed {
-                let dependent: &[&dyn OptimizerRule] = &[
-                    &PredicatePushdown,
-                    &rules::join_reductions::JoinReductions,
-                    &rules::existential::ExistentialSelfJoin,
-                ];
-                (plan, _) = self.apply_rules(plan, dependent, next_iter + 1, stats, observe)?;
-                // Independent join searches can expose the same filtered
-                // dimension after their candidate trees have been reordered.
-                (plan, _) =
-                    self.apply_rules(plan, POST_LAYOUT_RULES, next_iter + 1, stats, observe)?;
+        if let Some(rule) = pool {
+            if self.skipped_rule != Some(JoinReorder::NAME) {
+                let (next, changed) = rule.search(plan, stats, join_trace)?;
+                observe(next_iter, JoinReorder::NAME, changed, &next);
+                plan = next;
+                // Reordering exposes new join inputs for predicate and aggregate
+                // placement. Revisit those rules without starting a second search.
+                if changed {
+                    let dependent: &[&dyn OptimizerRule] = &[
+                        &PredicatePushdown,
+                        &rules::join_reductions::JoinReductions,
+                        &rules::existential::ExistentialSelfJoin,
+                    ];
+                    (plan, _) = self.apply_rules(plan, dependent, next_iter + 1, stats, observe)?;
+                }
             }
+            // Lift shared inner-join subplans after JoinReorder has placed selective
+            // dimensions at the bottom of each branch.
+            (plan, _) = self.apply_rules(plan, POST_LAYOUT_RULES, next_iter + 1, stats, observe)?;
         }
         Ok(plan)
     }
@@ -764,5 +775,195 @@ mod tests {
                 "join the filtered relation before the unfiltered mid input in execution order: {tree}");
             insta::assert_snapshot!(name, tree);
         }
+    }
+
+    #[test]
+    fn common_subplans_defers_inner_joins_until_after_join_reorder() {
+        use goose_ir::JoinType;
+
+        let stats = MockStats::rows([
+            ("fact", 10_000_000),
+            ("store", 100),
+            ("promo", 1_000),
+            ("date_dim", 73_000),
+            ("item", 200_000),
+        ])
+        .with_ndvs([
+            ("fact", "f_store_sk", 100),
+            ("store", "s_store_sk", 100),
+            ("fact", "f_promo_sk", 1_000),
+            ("promo", "p_promo_sk", 1_000),
+            ("fact", "f_date_sk", 73_000),
+            ("date_dim", "d_date_sk", 73_000),
+            ("fact", "f_item_sk", 200_000),
+            ("item", "i_item_sk", 200_000),
+        ]);
+
+        let fact_schema = Schema::new(vec![
+            Field::new("f_store_sk", DataType::Int64, false),
+            Field::new("f_promo_sk", DataType::Int64, false),
+            Field::new("f_date_sk", DataType::Int64, false),
+            Field::new("f_item_sk", DataType::Int64, false),
+            Field::new("f_price", DataType::Float64, false),
+        ]);
+        let store_schema = Schema::new(vec![
+            Field::new("s_store_sk", DataType::Int64, false),
+            Field::new("s_gmt", DataType::Int64, false),
+        ]);
+        let promo_schema = Schema::new(vec![
+            Field::new("p_promo_sk", DataType::Int64, false),
+            Field::new("p_flag", DataType::Int64, false),
+        ]);
+        let date_schema = Schema::new(vec![
+            Field::new("d_date_sk", DataType::Int64, false),
+            Field::new("d_year", DataType::Int64, false),
+            Field::new("d_moy", DataType::Int64, false),
+        ]);
+        let item_schema = Schema::new(vec![
+            Field::new("i_item_sk", DataType::Int64, false),
+            Field::new("i_cat", DataType::Int64, false),
+        ]);
+
+        let scan = |name: &str, schema: &Schema| {
+            LogicalPlan::TableScan(TableScanSpec::new(name, schema.clone()))
+        };
+        let filtered_store = || scan("store", &store_schema);
+        let filtered_promo = || LogicalPlan::Filter {
+            input: Box::new(scan("promo", &promo_schema)),
+            predicate: col("p_flag").eq(lit(1_i64)),
+        };
+        let filtered_date = || LogicalPlan::Filter {
+            input: Box::new(scan("date_dim", &date_schema)),
+            predicate: col("d_year")
+                .eq(lit(1998_i64))
+                .and(col("d_moy").eq(lit(11_i64))),
+        };
+        let filtered_item = || LogicalPlan::Filter {
+            input: Box::new(scan("item", &item_schema)),
+            predicate: col("i_cat").eq(lit(7_i64)),
+        };
+
+        // Both branches start with `fact ⋈ store` (unselective), matching DS61's SQL FROM order,
+        // before joining selective `date_dim` and `item` (and `promo` on the left branch).
+        let promo_join = {
+            let j1 = inner_join(
+                scan("fact", &fact_schema),
+                filtered_store(),
+                vec![(col("f_store_sk"), col("s_store_sk"))],
+            );
+            let j2 = inner_join(
+                j1,
+                filtered_promo(),
+                vec![(col("f_promo_sk"), col("p_promo_sk"))],
+            );
+            let j3 = inner_join(
+                j2,
+                filtered_date(),
+                vec![(col("f_date_sk"), col("d_date_sk"))],
+            );
+            inner_join(
+                j3,
+                filtered_item(),
+                vec![(col("f_item_sk"), col("i_item_sk"))],
+            )
+        };
+        let all_join = {
+            let j1 = inner_join(
+                scan("fact", &fact_schema),
+                filtered_store(),
+                vec![(col("f_store_sk"), col("s_store_sk"))],
+            );
+            let j2 = inner_join(
+                j1,
+                filtered_date(),
+                vec![(col("f_date_sk"), col("d_date_sk"))],
+            );
+            inner_join(
+                j2,
+                filtered_item(),
+                vec![(col("f_item_sk"), col("i_item_sk"))],
+            )
+        };
+
+        let sum_price = |alias: &str| goose_ir::sum(col("f_price")).alias(alias);
+        let agg = |input: LogicalPlan, alias: &str| LogicalPlan::Aggregate {
+            input: Box::new(input),
+            group_exprs: vec![],
+            aggr_exprs: vec![sum_price(alias)],
+            default_groups: vec![],
+            schema: Schema::new(vec![Field::new(alias, DataType::Float64, true)]),
+        };
+
+        let left = agg(promo_join, "promotions");
+        let right = agg(all_join, "total");
+        let schema = Schema::new(vec![
+            Field::new("promotions", DataType::Float64, true),
+            Field::new("total", DataType::Float64, true),
+        ]);
+        let plan = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Cross,
+            on: vec![],
+            filter: None,
+            schema,
+        };
+
+        let opt = Optimizer::new();
+        let pre = opt.optimize_pre_routing(plan, Some(&stats), false).unwrap();
+        let pre_tree = pre.plan.display_tree();
+        assert!(
+            !pre_tree.contains("CteScan:"),
+            "pre-routing must not freeze shared inner-join prefixes before JoinReorder:\n{pre_tree}"
+        );
+
+        let finalized = opt
+            .finalize_for_topology(pre, 1, 8 * 1024 * 1024, Some(&stats))
+            .unwrap();
+        let final_tree = finalized.plan.display_tree();
+        assert!(
+            final_tree.contains("WithCtes"),
+            "post-reorder CommonSubplans should still share the reordered join subtree:\n{final_tree}"
+        );
+        // The lifted CTE must already include selective `date_dim` and `item` filters
+        // rather than materializing the raw 10M-row `fact ⋈ store` prefix.
+        let LogicalPlan::WithCtes { ctes, .. } = &finalized.plan else {
+            panic!("expected top-level WithCtes:\n{final_tree}");
+        };
+        let cte_trees: String = ctes
+            .iter()
+            .map(|c| c.plan.display_tree())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            cte_trees.contains("TableScan: date_dim") && !cte_trees.contains("TableScan: store"),
+            "shared CTE should lift the selective post-reorder fact ⋈ date_dim subtree instead of freezing unselective store:\n{cte_trees}"
+        );
+
+        // Non-join common subplans (e.g. repeated Aggregates) must still lift pre-routing.
+        let dup_agg = LogicalPlan::Aggregate {
+            input: Box::new(scan("fact", &fact_schema)),
+            group_exprs: vec![col("f_store_sk")],
+            aggr_exprs: vec![sum_price("s")],
+            default_groups: vec![],
+            schema: Schema::new(vec![
+                Field::new("f_store_sk", DataType::Int64, false),
+                Field::new("s", DataType::Float64, true),
+            ]),
+        };
+        let union_schema = dup_agg.schema();
+        let dup_plan = LogicalPlan::Union {
+            all: true,
+            inputs: vec![dup_agg.clone(), dup_agg],
+            schema: union_schema,
+        };
+        let pre_non_join = opt
+            .optimize_pre_routing(dup_plan, Some(&stats), false)
+            .unwrap();
+        assert!(
+            pre_non_join.plan.display_tree().contains("WithCtes"),
+            "non-join common subplans must still lift before routing:\n{}",
+            pre_non_join.plan.display_tree()
+        );
     }
 }

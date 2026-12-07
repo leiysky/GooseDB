@@ -34,7 +34,9 @@ use super::bindings::slot;
 use crate::OptimizerRule;
 
 pub struct CommonSubplans;
-fn shareable(p: &LogicalPlan) -> bool {
+pub(crate) struct PreReorderCommonSubplans;
+
+fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
     if let LogicalPlan::Window { window_exprs, .. } = p {
         return !window_exprs.iter().any(|w| {
             w.func == goose_ir::WindowFunc::RowNumber
@@ -42,15 +44,19 @@ fn shareable(p: &LogicalPlan) -> bool {
                 && w.order_by.is_empty()
         });
     }
-    matches!(
-        p,
+    match p {
+        LogicalPlan::Join {
+            join_type: JoinType::Inner | JoinType::Cross,
+            ..
+        } => allow_reorderable_joins,
         LogicalPlan::Join { .. }
-            | LogicalPlan::AsofJoin { .. }
-            | LogicalPlan::Aggregate { .. }
-            | LogicalPlan::Expand { .. }
-            | LogicalPlan::Distinct { .. }
-            | LogicalPlan::Union { .. }
-    )
+        | LogicalPlan::AsofJoin { .. }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Expand { .. }
+        | LogicalPlan::Distinct { .. }
+        | LogicalPlan::Union { .. } => true,
+        _ => false,
+    }
 }
 /// Reconstruct positional lineage before column pruning for inner equijoin trees.
 /// The widened tree is a comparison key only. A consumer always reads the
@@ -274,6 +280,7 @@ impl<'a> Candidates<'a> {
         inside: bool,
         consumer: Option<Lookup<'a>>,
         distinct: Option<&'a LogicalPlan>,
+        allow_inner_joins: bool,
     ) -> u64 {
         use std::hash::Hash;
         use std::hash::Hasher;
@@ -343,7 +350,7 @@ impl<'a> Candidates<'a> {
                 LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. } => distinct,
                 _ => None,
             };
-            let shape = self.visit(c, inside, lookup, distinct);
+            let shape = self.visit(c, inside, lookup, distinct, allow_inner_joins);
             shape.hash(&mut hash);
             child_shape = Some(shape);
         }
@@ -357,7 +364,7 @@ impl<'a> Candidates<'a> {
             hash.finish()
         };
         if !inside
-            && (shareable(p)
+            && (shareable(p, allow_inner_joins)
                 || matches!(p, LogicalPlan::Filter {input, ..} if matches!(input.as_ref(), LogicalPlan::TableScan(_))))
         {
             self.buckets.entry(shape).or_default().push((pos, p));
@@ -365,222 +372,248 @@ impl<'a> Candidates<'a> {
         shape
     }
 }
+
+fn optimize_common_subplans(
+    mut plan: LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    allow_inner_joins: bool,
+) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
+    // sink staging always see `Sink` as the root operator.
+    if let LogicalPlan::Sink { input, spec } = &mut plan {
+        let (opt_input, changed) =
+            optimize_common_subplans(input.take(), stats, allow_inner_joins)?;
+        **input = opt_input;
+        let _ = spec;
+        return Ok((plan, changed));
+    }
+
+    fn apply(
+        p: LogicalPlan,
+        pos: &mut usize,
+        ends: &[usize],
+        matches: &HashMap<usize, Consumer<'_>>,
+        created: &mut Vec<(u64, LogicalPlan)>,
+    ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+        let index = *pos;
+        *pos += 1;
+        if index > 0 && matches!(p, LogicalPlan::WithCtes { .. }) {
+            *pos = ends[index];
+            return Ok(Transformed::no(p));
+        }
+        if let Some(Consumer {
+            id,
+            definition,
+            columns,
+            residual,
+        }) = matches.get(&index)
+        {
+            let id = *id;
+            let schema = p.schema();
+            let source = definition.schema();
+            let shared = LogicalPlan::CteRef {
+                id,
+                schema: source.clone(),
+            };
+            if !created.iter().any(|(existing, _)| *existing == id) {
+                created.push((id, (*definition).clone()));
+            }
+            let same_fields = columns.iter().copied().eq(0..source.len())
+                && source == schema
+                && source
+                    .fields
+                    .iter()
+                    .zip(&schema.fields)
+                    .all(|(a, b)| a.qualifier == b.qualifier);
+            if same_fields {
+                *pos = ends[index];
+                return Ok(Transformed::yes(super::bindings::wrap_filter(
+                    shared,
+                    residual.clone(),
+                )));
+            }
+            let exprs = columns
+                .iter()
+                .zip(&schema.fields)
+                .map(|(&i, d)| {
+                    let f = source.field(i);
+                    let e = col_ref(f);
+                    (slot(&e, &source) == Some(i)).then(|| {
+                        if e.output_name() == d.name {
+                            e
+                        } else {
+                            e.alias(&d.name)
+                        }
+                    })
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(exprs) = exprs {
+                *pos = ends[index];
+                return Ok(Transformed::yes(super::bindings::wrap_filter(
+                    LogicalPlan::Project {
+                        input: Box::new(shared),
+                        exprs,
+                        schema,
+                    },
+                    residual.clone(),
+                )));
+            }
+        }
+        map_plan_children(p, |child| apply(child, pos, ends, matches, created))
+    }
+    let mut candidates = Candidates::default();
+    candidates.visit(&plan, false, None, None, allow_inner_joins);
+    let original_last = candidates.last_id;
+    let mut matches = HashMap::new();
+    for bucket in candidates.buckets.into_values().filter(|b| b.len() > 1) {
+        let mut exact = HashMap::<LogicalPlan, Vec<_>>::new();
+        for (pos, p) in bucket {
+            let entry = if matches!(p, LogicalPlan::Filter { .. }) {
+                filtered_scan(p)
+            } else {
+                let lineage = matches!(p, LogicalPlan::Join { .. })
+                    .then(|| join_lineage(p))
+                    .flatten();
+                let (key, cols) = match lineage {
+                    Some((wide, cols)) => (canonical(&wide), cols),
+                    None => (canonical(p), (0..p.schema().len()).collect()),
+                };
+                key.map(|key| (key, cols, Vec::new()))
+            };
+            if let Some((key, columns, residual)) = entry {
+                exact
+                    .entry(key)
+                    .or_default()
+                    .push((pos, p, columns, residual));
+            }
+        }
+        for group in exact.into_values().filter(|g| g.len() > 1) {
+            if stats.is_some_and(|s| {
+                prefer_independent(group.iter().map(|(pos, ..)| candidates.lookups.get(pos)), s)
+            }) {
+                continue;
+            }
+            let Some((first, definition, payload, _)) = group
+                .iter()
+                .filter(|(_, _, _, rest)| rest.is_empty())
+                .max_by_key(|(_, _, cols, _)| cols.len())
+            else {
+                continue;
+            };
+            let Some(id) = original_last
+                .checked_add(*first as u64)
+                .and_then(|v| v.checked_add(1))
+            else {
+                continue;
+            };
+            for (pos, _, needed, residual) in &group {
+                if let Some(columns) = needed
+                    .iter()
+                    .map(|c| payload.iter().position(|field| field == c))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    matches.insert(
+                        *pos,
+                        Consumer {
+                            id,
+                            definition,
+                            columns,
+                            residual: residual.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Ok((plan, false));
+    }
+    let mut created = Vec::new();
+    let r = apply(
+        plan.clone(),
+        &mut 0,
+        &candidates.ends,
+        &matches,
+        &mut created,
+    )?;
+    fn visible(p: &LogicalPlan, uses: &mut HashMap<u64, usize>) {
+        if let LogicalPlan::CteRef { id, .. } = p {
+            *uses.entry(*id).or_default() += 1;
+            return;
+        }
+        for child in p.children() {
+            visible(child, uses);
+        }
+    }
+    let mut uses = HashMap::new();
+    visible(&r.data, &mut uses);
+    let mut single_defs: HashMap<u64, LogicalPlan> = HashMap::new();
+    let mut multi_defs: Vec<CteDef> = Vec::new();
+    for (id, def_plan) in created {
+        if id > original_last && uses.get(&id).copied().unwrap_or(0) <= 1 {
+            single_defs.insert(id, def_plan);
+        } else {
+            multi_defs.push(CteDef {
+                materialized: false,
+                id,
+                plan: def_plan,
+            });
+        }
+    }
+    let shared = !multi_defs.is_empty();
+    if !shared {
+        return Ok((plan, false));
+    }
+    let body = if single_defs.is_empty() {
+        r.data
+    } else {
+        transform_plan_up(r.data, &mut |p| {
+            Ok(match p {
+                LogicalPlan::CteRef { id, .. } => {
+                    if let Some(def) = single_defs.remove(&id) {
+                        Transformed::yes(def)
+                    } else {
+                        Transformed::no(p)
+                    }
+                }
+                _ => Transformed::no(p),
+            })
+        })?
+        .data
+    };
+    let wrapped = super::cte::wrap_or_merge_ctes(body, multi_defs);
+    Ok((wrapped, true))
+}
+
 impl OptimizerRule for CommonSubplans {
     fn name(&self) -> &'static str {
         "CommonSubplans"
     }
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        self.optimize_with_stats(plan, None)
+        optimize_common_subplans(plan, None, true)
     }
     fn optimize_with_stats(
         &self,
-        mut plan: LogicalPlan,
+        plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
-        // sink staging always see `Sink` as the root operator.
-        if let LogicalPlan::Sink { input, spec } = &mut plan {
-            let (opt_input, changed) = self.optimize_with_stats(input.take(), stats)?;
-            **input = opt_input;
-            let _ = spec;
-            return Ok((plan, changed));
-        }
+        optimize_common_subplans(plan, stats, true)
+    }
+}
 
-        fn apply(
-            p: LogicalPlan,
-            pos: &mut usize,
-            ends: &[usize],
-            matches: &HashMap<usize, Consumer<'_>>,
-            created: &mut Vec<(u64, LogicalPlan)>,
-        ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
-            let index = *pos;
-            *pos += 1;
-            if index > 0 && matches!(p, LogicalPlan::WithCtes { .. }) {
-                *pos = ends[index];
-                return Ok(Transformed::no(p));
-            }
-            if let Some(Consumer {
-                id,
-                definition,
-                columns,
-                residual,
-            }) = matches.get(&index)
-            {
-                let id = *id;
-                let schema = p.schema();
-                let source = definition.schema();
-                let shared = LogicalPlan::CteRef {
-                    id,
-                    schema: source.clone(),
-                };
-                if !created.iter().any(|(existing, _)| *existing == id) {
-                    created.push((id, (*definition).clone()));
-                }
-                let same_fields = columns.iter().copied().eq(0..source.len())
-                    && source == schema
-                    && source
-                        .fields
-                        .iter()
-                        .zip(&schema.fields)
-                        .all(|(a, b)| a.qualifier == b.qualifier);
-                if same_fields {
-                    *pos = ends[index];
-                    return Ok(Transformed::yes(super::bindings::wrap_filter(
-                        shared,
-                        residual.clone(),
-                    )));
-                }
-                let exprs = columns
-                    .iter()
-                    .zip(&schema.fields)
-                    .map(|(&i, d)| {
-                        let f = source.field(i);
-                        let e = col_ref(f);
-                        (slot(&e, &source) == Some(i)).then(|| {
-                            if e.output_name() == d.name {
-                                e
-                            } else {
-                                e.alias(&d.name)
-                            }
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(exprs) = exprs {
-                    *pos = ends[index];
-                    return Ok(Transformed::yes(super::bindings::wrap_filter(
-                        LogicalPlan::Project {
-                            input: Box::new(shared),
-                            exprs,
-                            schema,
-                        },
-                        residual.clone(),
-                    )));
-                }
-            }
-            map_plan_children(p, |child| apply(child, pos, ends, matches, created))
-        }
-        let mut candidates = Candidates::default();
-        candidates.visit(&plan, false, None, None);
-        let original_last = candidates.last_id;
-        let mut matches = HashMap::new();
-        for bucket in candidates.buckets.into_values().filter(|b| b.len() > 1) {
-            let mut exact = HashMap::<LogicalPlan, Vec<_>>::new();
-            for (pos, p) in bucket {
-                let entry = if matches!(p, LogicalPlan::Filter { .. }) {
-                    filtered_scan(p)
-                } else {
-                    let lineage = matches!(p, LogicalPlan::Join { .. })
-                        .then(|| join_lineage(p))
-                        .flatten();
-                    let (key, cols) = match lineage {
-                        Some((wide, cols)) => (canonical(&wide), cols),
-                        None => (canonical(p), (0..p.schema().len()).collect()),
-                    };
-                    key.map(|key| (key, cols, Vec::new()))
-                };
-                if let Some((key, columns, residual)) = entry {
-                    exact
-                        .entry(key)
-                        .or_default()
-                        .push((pos, p, columns, residual));
-                }
-            }
-            for group in exact.into_values().filter(|g| g.len() > 1) {
-                if stats.is_some_and(|s| {
-                    prefer_independent(group.iter().map(|(pos, ..)| candidates.lookups.get(pos)), s)
-                }) {
-                    continue;
-                }
-                let Some((first, definition, payload, _)) = group
-                    .iter()
-                    .filter(|(_, _, _, rest)| rest.is_empty())
-                    .max_by_key(|(_, _, cols, _)| cols.len())
-                else {
-                    continue;
-                };
-                let Some(id) = original_last
-                    .checked_add(*first as u64)
-                    .and_then(|v| v.checked_add(1))
-                else {
-                    continue;
-                };
-                for (pos, _, needed, residual) in &group {
-                    if let Some(columns) = needed
-                        .iter()
-                        .map(|c| payload.iter().position(|field| field == c))
-                        .collect::<Option<Vec<_>>>()
-                    {
-                        matches.insert(
-                            *pos,
-                            Consumer {
-                                id,
-                                definition,
-                                columns,
-                                residual: residual.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if matches.is_empty() {
-            return Ok((plan, false));
-        }
-        let mut created = Vec::new();
-        let r = apply(
-            plan.clone(),
-            &mut 0,
-            &candidates.ends,
-            &matches,
-            &mut created,
-        )?;
-        fn visible(p: &LogicalPlan, uses: &mut HashMap<u64, usize>) {
-            if let LogicalPlan::CteRef { id, .. } = p {
-                *uses.entry(*id).or_default() += 1;
-                return;
-            }
-            for child in p.children() {
-                visible(child, uses);
-            }
-        }
-        let mut uses = HashMap::new();
-        visible(&r.data, &mut uses);
-        let mut single_defs: HashMap<u64, LogicalPlan> = HashMap::new();
-        let mut multi_defs: Vec<CteDef> = Vec::new();
-        for (id, def_plan) in created {
-            if id > original_last && uses.get(&id).copied().unwrap_or(0) <= 1 {
-                single_defs.insert(id, def_plan);
-            } else {
-                multi_defs.push(CteDef {
-                    materialized: false,
-                    id,
-                    plan: def_plan,
-                });
-            }
-        }
-        let shared = !multi_defs.is_empty();
-        if !shared {
-            return Ok((plan, false));
-        }
-        let body = if single_defs.is_empty() {
-            r.data
-        } else {
-            transform_plan_up(r.data, &mut |p| {
-                Ok(match p {
-                    LogicalPlan::CteRef { id, .. } => {
-                        if let Some(def) = single_defs.remove(&id) {
-                            Transformed::yes(def)
-                        } else {
-                            Transformed::no(p)
-                        }
-                    }
-                    _ => Transformed::no(p),
-                })
-            })?
-            .data
-        };
-        let wrapped = super::cte::wrap_or_merge_ctes(body, multi_defs);
-        Ok((wrapped, true))
+impl OptimizerRule for PreReorderCommonSubplans {
+    fn name(&self) -> &'static str {
+        "CommonSubplans"
+    }
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        optimize_common_subplans(plan, None, false)
+    }
+    fn optimize_with_stats(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        optimize_common_subplans(plan, stats, false)
     }
 }
 
