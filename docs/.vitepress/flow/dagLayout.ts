@@ -86,39 +86,39 @@ export function formatOperatorLabel(kind: string, table?: string): string {
 }
 
 /**
- * Computes stroke width for an active or idle edge from instantaneous rate.
- * When `frameMax` is provided and material (>= 5% of the trace peak), normalizes
- * against the active frame's peak so multi-stage queries (e.g., a probe phase
- * following a faster build scan) preserve clear visual contrast across active
- * edges while keeping tiny tail flows thin.
+ * Computes stroke width for an active or idle edge from its throughput rate
+ * against the trace's global maximum (`maxBytesPerS` / `maxRowsPerS`).
+ *
+ * Strictly global scaling: never re-normalizes against an active frame's peak,
+ * so an edge's visual thickness always encodes the exact same bytes/s across
+ * the entire query and never jumps when an unrelated edge fluctuates.
+ *
+ * Uses a wide logarithmic curve across [1.75px, 13.5px] so low-rate edges
+ * (e.g. 52 MB/s ≈ 3.8px), mid-range edges (464 MB/s ≈ 7.8px), probe peaks
+ * (1.11 GB/s ≈ 9.7px), and global bursts (5.92 GB/s = 13.5px) stay cleanly
+ * separated without saturating.
  */
 export function computeEdgeStrokeWidth(
   bytesPerS: number | null,
   rowsPerS: number | null,
   maxBytesPerS: number,
   maxRowsPerS: number,
-  frameMax?: { bytesPerS?: number; rowsPerS?: number },
 ): number {
   const MIN_IDLE = 1.5
   const MIN_ACTIVE = 1.75
   const MAX_ACTIVE = 13.5
+  const LOG_GAIN = 160
 
   let ratio = 0
   if (bytesPerS !== null && bytesPerS > 0 && maxBytesPerS > 0) {
-    const framePeak = frameMax?.bytesPerS ?? 0
-    const refMax = framePeak > 0 ? Math.max(framePeak, maxBytesPerS * 0.05) : maxBytesPerS
-    ratio = Math.min(1, bytesPerS / refMax)
+    ratio = Math.min(1, bytesPerS / maxBytesPerS)
   } else if (rowsPerS !== null && rowsPerS > 0 && maxRowsPerS > 0) {
-    const framePeak = frameMax?.rowsPerS ?? 0
-    const refMax = framePeak > 0 ? Math.max(framePeak, maxRowsPerS * 0.05) : maxRowsPerS
-    ratio = Math.min(1, rowsPerS / refMax)
+    ratio = Math.min(1, rowsPerS / maxRowsPerS)
   } else {
     return MIN_IDLE
   }
 
-  // Power scaling (gamma = 0.8) gives strong visual separation from thin (~2.8px)
-  // low-rate edges through medium (~7.6px) to thick (~13.5px) peak edges.
-  const norm = Math.pow(ratio, 0.8)
+  const norm = Math.log1p(ratio * LOG_GAIN) / Math.log1p(LOG_GAIN)
   return Number((MIN_ACTIVE + norm * (MAX_ACTIVE - MIN_ACTIVE)).toFixed(2))
 }
 

@@ -39,10 +39,20 @@ import {
   splitOperatorLabel,
 } from '../.vitepress/flow/dagLayout.ts'
 import {
+  BURST_DECAY_MS,
   computeEdgeFlowSpeed,
+  computeSmoothedOperatorVisuals,
   FLOW_DASH_PERIOD,
   interpolateFrame,
 } from '../.vitepress/flow/interpolate.ts'
+import {
+  advanceSmartPlayhead,
+  computeSmartPacingSchedule,
+  detectQueryPhases,
+  formatPhaseRangeSec,
+  getPacingAtTime,
+  SMART_SLOWMO_SPEED,
+} from '../.vitepress/flow/pacing.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const docsRoot = path.resolve(__dirname, '..')
@@ -423,13 +433,19 @@ function testFormattersAndHelpers() {
   assert.equal(computeEdgeStrokeWidth(0, 0, 1e9, 1e6), 1.5)
   assert.equal(computeEdgeStrokeWidth(null, null, 1e9, 1e6), 1.5)
   assert.ok(computeEdgeStrokeWidth(1e9, 1e6, 1e9, 1e6) > computeEdgeStrokeWidth(1e8, 1e5, 1e9, 1e6))
-  // Active-frame scaling on Q9 probe spine (52.3 MB/s .. 464 MB/s .. 1.11 GB/s, global max 5.92 GB/s)
-  const wLow = computeEdgeStrokeWidth(52.3e6, 1e5, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
-  const wMid = computeEdgeStrokeWidth(464e6, 1e6, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
-  const wPeak = computeEdgeStrokeWidth(1.11e9, 2e6, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
-  assert.ok(wLow >= 2.0 && wLow <= 3.5, `52.3 MB/s width (${wLow}) stays thin`)
-  assert.ok(wMid >= 6.5 && wMid <= 9.5, `464 MB/s width (${wMid}) sits clearly in mid-range`)
-  assert.ok(wPeak >= 12.5 && wPeak <= 13.5, `1.11 GB/s peak width (${wPeak}) is clearly thick`)
+  // Global fixed edge width scale on Q9 (max 5.92 GB/s): strictly invariant to other edges
+  // and well-separated across 52.3 MB/s, 464 MB/s, 1.11 GB/s, and 5.92 GB/s.
+  const wLow = computeEdgeStrokeWidth(52.3e6, 1e5, 5.92e9, 1e7)
+  const wLowRepeat = computeEdgeStrokeWidth(52.3e6, 1e5, 5.92e9, 1e7)
+  const wMid = computeEdgeStrokeWidth(464e6, 1e6, 5.92e9, 1e7)
+  const wProbe = computeEdgeStrokeWidth(1.11e9, 2e6, 5.92e9, 1e7)
+  const wPeak = computeEdgeStrokeWidth(5.92e9, 1e7, 5.92e9, 1e7)
+  assert.equal(wLow, wLowRepeat, 'global edge width is purely deterministic and independent of unrelated edges')
+  assert.ok(wLow >= 3.0 && wLow <= 4.5, `52.3 MB/s width (${wLow}) sits cleanly around ~3.5–4px`)
+  assert.ok(wMid >= 7.0 && wMid <= 9.0, `464 MB/s width (${wMid}) sits clearly in mid-range (~8px)`)
+  assert.ok(wProbe >= 9.0 && wProbe <= 11.5, `1.11 GB/s probe width (${wProbe}) is boldly thicker than 464 MB/s`)
+  assert.equal(wPeak, 13.5, 'global max hits 13.5px ceiling')
+  assert.ok(wLow < wMid && wMid < wProbe && wProbe < wPeak, 'global edge width is strictly monotonic')
 }
 
 function testFrameInterpolation() {
@@ -587,6 +603,162 @@ function testFrameInterpolation() {
   assert.ok(computeEdgeFlowSpeed(null, 5e5, 5.92e9, 1e7) > 0, 'falls back to rows/s when byte rate is null')
 }
 
+function testSmoothingAndBurstDecayTail() {
+  // 1. Temporal smoothing dampens noisy 100ms tick wobble on Q9 probe spine
+  const q9Text = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
+  const q9 = parseFlowJsonl(q9Text)
+
+  const probeIndices = []
+  for (let i = 0; i < q9.frames.length; i++) {
+    if (q9.timestamps[i] >= 12100 && q9.timestamps[i] <= 14400) {
+      probeIndices.push(i)
+    }
+  }
+  let rawJitterSum = 0
+  let smoothJitterSum = 0
+  for (let k = 1; k < probeIndices.length; k++) {
+    const iPrev = probeIndices[k - 1]
+    const iCur = probeIndices[k]
+    const rPrev = q9.frames[iPrev].operators.n9.bytes_out_per_s ?? 0
+    const rCur = q9.frames[iCur].operators.n9.bytes_out_per_s ?? 0
+    rawJitterSum += Math.abs(rCur - rPrev)
+
+    const sPrev = computeSmoothedOperatorVisuals(q9, q9.timestamps[iPrev]).n9.bytesOutPerS ?? 0
+    const sCur = computeSmoothedOperatorVisuals(q9, q9.timestamps[iCur]).n9.bytesOutPerS ?? 0
+    smoothJitterSum += Math.abs(sCur - sPrev)
+  }
+  assert.ok(
+    smoothJitterSum < rawJitterSum * 0.45,
+    `Gaussian smoothing cuts probe tick wobble by >55% (raw=${Math.round(rawJitterSum / 1e6)}M vs smooth=${Math.round(smoothJitterSum / 1e6)}M)`,
+  )
+
+  // 2. 500ms persistence decay tail keeps brief Q9 bursts (supplier n3 active only at t=205ms) visible
+  const atStart = computeSmoothedOperatorVisuals(q9, 0).n3
+  assert.equal(atStart.active, false, 'n3 starts cleanly idle at t=0')
+  const atBurst = computeSmoothedOperatorVisuals(q9, 205).n3
+  assert.equal(atBurst.active, true, 'n3 is active during burst at t=205ms')
+  assert.ok(atBurst.activity >= 0.8, 'n3 burst has strong visual opacity')
+  const atTail200 = computeSmoothedOperatorVisuals(q9, 405).n3
+  const atTail350 = computeSmoothedOperatorVisuals(q9, 555).n3
+  const atAfterDecay = computeSmoothedOperatorVisuals(q9, 205 + BURST_DECAY_MS + 100).n3
+  assert.equal(atTail200.active, true, 'n3 remains visible 200ms after burst drops to 0')
+  assert.equal(atTail350.active, true, 'n3 remains visible 350ms after burst drops to 0')
+  assert.ok(
+    atBurst.activity > atTail200.activity && atTail200.activity > atTail350.activity,
+    'burst decay tail fades monotonically over 500ms',
+  )
+  assert.equal(atAfterDecay.active, false, 'n3 decays cleanly back to idle after 500ms tail')
+
+  // 3. Global fixed edge width invariance: unrelated edge changes never shift another edge's width
+  const baseWidthN6 = computeEdgeStrokeWidth(
+    computeSmoothedOperatorVisuals(q9, 13423).n6.bytesOutPerS,
+    null,
+    q9.maxEdgeBytesPerS,
+    q9.maxEdgeRowsPerS,
+  )
+  const alteredTrace = structuredClone(q9)
+  alteredTrace.frames.forEach((f) => {
+    if (f.operators.n9 && f.operators.n9.bytes_out_per_s !== null) {
+      f.operators.n9.bytes_out_per_s *= 0.25
+    }
+  })
+  const afterOtherEdgeDropWidthN6 = computeEdgeStrokeWidth(
+    computeSmoothedOperatorVisuals(alteredTrace, 13423).n6.bytesOutPerS,
+    null,
+    alteredTrace.maxEdgeBytesPerS,
+    alteredTrace.maxEdgeRowsPerS,
+  )
+  assert.equal(
+    baseWidthN6,
+    afterOtherEdgeDropWidthN6,
+    'changing unrelated edge n9 must never change n6 stroke width',
+  )
+
+  // 4. Smoothing & decay tail never bleed across a global missing-sample gap
+  const gapLines = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        synthetic: false,
+        query: 'gap-smooth-check',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [{ id: 'n0', kind: 'ParquetScan', table: 't', pipeline: 0, children: [] }],
+      },
+    }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 0, rows_out: 0, bytes_in: 0, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: null, mem_bytes: 1000, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: 0.5 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 1000, rows_out: 1000, bytes_in: 100000, bytes_out: 100000 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: null, mem_bytes: 1000, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: 0.9 }),
+    // Global gap 100 -> 500
+    JSON.stringify({ t_ms: 500, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 1000, rows_out: 1000, bytes_in: 100000, bytes_out: 100000 }),
+    JSON.stringify({ t_ms: 500, worker: 'w0', op: null, mem_bytes: 1000, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: 0.1 }),
+  ]
+  const gapTrace = parseFlowJsonl(gapLines.join('\n'))
+  assert.equal(computeSmoothedOperatorVisuals(gapTrace, 300).n0.active, false, 'inside global gap stays inactive')
+  assert.equal(computeSmoothedOperatorVisuals(gapTrace, 500).n0.active, false, 'decay tail does not leak across global gap')
+}
+
+function testSmartPacingAndPhases() {
+  const q9Text = readFileSync(path.join(samplesDir, 'q9.real.jsonl'), 'utf8')
+  const q9 = parseFlowJsonl(q9Text)
+  const sched = computeSmartPacingSchedule(q9)
+
+  assert.equal(sched.realDurationMs, q9.durationMs)
+  assert.ok(
+    sched.virtualDurationMs >= 7000 && sched.virtualDurationMs <= 10500,
+    `Q9 smart virtual duration (${(sched.virtualDurationMs / 1000).toFixed(2)}s) sits cleanly in ~7–10s`,
+  )
+  assert.ok(sched.slowMoBands.length >= 3, 'Q9 highlights brief build bursts, orders burst, and probe surge')
+
+  // Slow-mo (< 0.5x) on brief bursts & probe surge onset
+  const pInitBurst = getPacingAtTime(sched, 150)
+  const pOrdersBurst = getPacingAtTime(sched, 5464)
+  const pProbeOnset = getPacingAtTime(sched, 12050)
+  assert.equal(pInitBurst.regime, 'slowmo')
+  assert.ok(pInitBurst.speed < 0.5 && pInitBurst.speed === SMART_SLOWMO_SPEED, 'initial part/supplier/nation burst plays in 0.35x slow-mo')
+  assert.equal(pOrdersBurst.regime, 'slowmo')
+  assert.ok(pOrdersBurst.speed < 0.5, '5.92 GB/s orders burst plays in slow-mo')
+  assert.equal(pProbeOnset.regime, 'slowmo')
+  assert.ok(pProbeOnset.speed < 0.5, '6-edge probe surge onset plays in slow-mo')
+
+  // Fast-forward (>= 2.5x) on flatline stretches
+  const pFlatline = getPacingAtTime(sched, 9800)
+  assert.equal(pFlatline.regime, 'fastfwd')
+  assert.ok(pFlatline.speed >= 2.5, `flatline plays in fast-forward (${pFlatline.speed}x >= 2.5x)`)
+
+  // Composable with baseSpeed & Real-time toggle
+  const stepSmart1x = advanceSmartPlayhead(sched, 9800, 100, 1, true) - 9800
+  const stepSmart2x = advanceSmartPlayhead(sched, 9800, 100, 2, true) - 9800
+  const stepReal1x = advanceSmartPlayhead(sched, 9800, 100, 1, false) - 9800
+  assert.ok(Math.abs(stepReal1x - 100) < 1e-6, 'Real-time mode advances strictly 1:1 with wall clock')
+  assert.ok(stepSmart1x >= 250, 'Smart mode fast-forwards flatline at >= 2.5x')
+  assert.ok(Math.abs(stepSmart2x - stepSmart1x * 2) < 1e-6, 'Smart pacing composes linearly with 2x base speed')
+
+  // Piecewise integration hits slow-mo boundary cleanly without overshooting across burst
+  const beforeProbe = 11790
+  const afterCross = advanceSmartPlayhead(sched, beforeProbe, 100, 1, true)
+  assert.ok(afterCross > 11810 && afterCross < 11860, `piecewise step (${afterCross.toFixed(1)}ms) decelerates right at slow-mo boundary`)
+
+  // Phase chapter detection on Q9: Build (0–8.8s) · Flatline (8.8–11.9s) · Probe surge (11.9–14.6s)
+  const phases = detectQueryPhases(q9)
+  assert.deepEqual(
+    phases.map((p) => p.kind),
+    ['build', 'flatline', 'probe'],
+    'Q9 auto-detects Build, Flatline, and Probe surge chapters',
+  )
+  assert.equal(formatPhaseRangeSec(0, 8796), '0\u20138.8s')
+  assert.ok(phases[2].jumpMs >= 11800 && phases[2].jumpMs <= 12000, 'Probe surge jump lands right on active probe start')
+
+  // Verify Q1 smart pacing & phase detection
+  const q1Text = readFileSync(path.join(samplesDir, 'q1.real.jsonl'), 'utf8')
+  const q1 = parseFlowJsonl(q1Text)
+  const q1Sched = computeSmartPacingSchedule(q1)
+  assert.ok(q1Sched.slowMoBands.length >= 1, 'Q1 highlights startup ramp in slow-mo')
+  assert.ok(q1Sched.virtualDurationMs >= 3000 && q1Sched.virtualDurationMs <= 5500, 'Q1 virtual duration stays crisp')
+  assert.ok(detectQueryPhases(q1).length >= 2, 'Q1 auto-detects clickable execution phases')
+}
+
 testRealSampleQ1()
 testRealSampleQ9()
 testMockMultiWorkerQ1()
@@ -596,5 +768,7 @@ testOmittedSyntheticFlag()
 testBushyAndDiamondLayout()
 testFormattersAndHelpers()
 testFrameInterpolation()
+testSmoothingAndBurstDecayTail()
+testSmartPacingAndPhases()
 
-console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, interpolation & flow speed, prefetch_bytes, synthetic flag, bushy DAG, and formatters passed)')
+console.log('test-flow-parser: OK (real SF100 Q1 & Q9, mock multi-worker Q1 & Q9, gaps/no-interpolation, interpolation & flow speed, global edge width, temporal smoothing + 500ms decay tail, smart pacing & phase chapters passed)')

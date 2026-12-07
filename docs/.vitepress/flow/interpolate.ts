@@ -41,6 +41,280 @@ export interface InterpolatedFlowFrame extends Omit<FlowFrame, 'operators'> {
 
 export const FLOW_DASH_PERIOD = 16
 
+/** Gaussian temporal smoothing sigma (FWHM ≈ 294 ms, right in the 280–350 ms window). */
+export const SMOOTH_SIGMA_MS = 125
+
+/** Exponential persistence decay tail duration for short bursts (500 ms nominal). */
+export const BURST_DECAY_MS = 500
+const BURST_DECAY_TAU_MS = 220
+const BURST_DECAY_FADE_START_MS = 420
+const BURST_DECAY_CUTOFF_MS = 540
+
+export interface SmoothedOperatorVisual {
+  bytesOutPerS: number | null
+  rowsOutPerS: number | null
+  activity: number
+  active: boolean
+  isDecayTail: boolean
+}
+
+interface SmoothedOpPoint {
+  bytesOutPerS: number
+  rowsOutPerS: number
+  activity: number
+  rawActive: boolean
+  hasGap: boolean
+}
+
+interface SmoothedTraceCache {
+  segmentIds: number[]
+  /** Per-operator Gaussian-smoothed points indexed by frame index. */
+  byOp: Record<string, SmoothedOpPoint[]>
+}
+
+const smoothedCache = new WeakMap<ParsedFlowTrace, SmoothedTraceCache>()
+
+function tailDecayFactor(dtMs: number): number {
+  if (dtMs < 0 || dtMs >= BURST_DECAY_CUTOFF_MS) return 0
+  const expDecay = Math.exp(-dtMs / BURST_DECAY_TAU_MS)
+  if (dtMs <= BURST_DECAY_FADE_START_MS) return expDecay
+  const u = (dtMs - BURST_DECAY_FADE_START_MS) / (BURST_DECAY_CUTOFF_MS - BURST_DECAY_FADE_START_MS)
+  const smoothZero = 0.5 * (1 + Math.cos(Math.PI * u))
+  return expDecay * smoothZero
+}
+
+function getSmoothedCache(trace: ParsedFlowTrace): SmoothedTraceCache {
+  const existing = smoothedCache.get(trace)
+  if (existing) return existing
+
+  const n = trace.frames.length
+  const ts = trace.timestamps
+  const segmentIds: number[] = new Array(n).fill(0)
+  let seg = 0
+  for (let i = 1; i < n; i++) {
+    const prevT = ts[i - 1]
+    const curT = ts[i]
+    const crossesGap = trace.globalGaps.some((g) => g.startMs >= prevT && g.endMs <= curT)
+    if (crossesGap) seg++
+    segmentIds[i] = seg
+  }
+
+  const maxRadiusMs = SMOOTH_SIGMA_MS * 3
+  const twoSigmaSq = 2 * SMOOTH_SIGMA_MS * SMOOTH_SIGMA_MS
+  const byOp: Record<string, SmoothedOpPoint[]> = {}
+
+  for (const node of trace.header.plan) {
+    const pts: SmoothedOpPoint[] = new Array(n)
+    for (let i = 0; i < n; i++) {
+      const opI = trace.frames[i].operators[node.id]
+      if (!opI || opI.has_gap) {
+        pts[i] = {
+          bytesOutPerS: 0,
+          rowsOutPerS: 0,
+          activity: 0,
+          rawActive: false,
+          hasGap: Boolean(opI?.has_gap),
+        }
+        continue
+      }
+      // Keep an idle initial frame cleanly at rest at t = minT so playback
+      // ramps smoothly from 0 instead of pre-glowing at t=0.
+      if (i === 0 && !opI.active) {
+        pts[i] = {
+          bytesOutPerS: 0,
+          rowsOutPerS: 0,
+          activity: 0,
+          rawActive: false,
+          hasGap: false,
+        }
+        continue
+      }
+
+      const tI = ts[i]
+      const segI = segmentIds[i]
+      let sumW = 0
+      let sumBytes = 0
+      let sumRows = 0
+      let sumAct = 0
+
+      // Expand left within same gap-free segment and kernel radius.
+      for (let j = i; j >= 0; j--) {
+        if (segmentIds[j] !== segI) break
+        const dt = tI - ts[j]
+        if (dt > maxRadiusMs) break
+        const opJ = trace.frames[j].operators[node.id]
+        if (!opJ || opJ.has_gap) break
+        const w = Math.exp(-(dt * dt) / twoSigmaSq)
+        sumW += w
+        sumBytes += w * (opJ.bytes_out_per_s ?? 0)
+        sumRows += w * (opJ.rows_out_per_s ?? 0)
+        sumAct += w * (opJ.active ? 1 : 0)
+      }
+
+      // Expand right within same gap-free segment and kernel radius.
+      for (let j = i + 1; j < n; j++) {
+        if (segmentIds[j] !== segI) break
+        const dt = ts[j] - tI
+        if (dt > maxRadiusMs) break
+        const opJ = trace.frames[j].operators[node.id]
+        if (!opJ || opJ.has_gap) break
+        const w = Math.exp(-(dt * dt) / twoSigmaSq)
+        sumW += w
+        sumBytes += w * (opJ.bytes_out_per_s ?? 0)
+        sumRows += w * (opJ.rows_out_per_s ?? 0)
+        sumAct += w * (opJ.active ? 1 : 0)
+      }
+
+      const gBytes = sumW > 0 ? sumBytes / sumW : 0
+      const gRows = sumW > 0 ? sumRows / sumW : 0
+      const gAct = sumW > 0 ? sumAct / sumW : 0
+      // Preserve strong visual presence on brief 1-frame bursts while keeping Gaussian smoothness.
+      const act = opI.active ? Math.max(gAct, 0.88) : gAct
+
+      pts[i] = {
+        bytesOutPerS: gBytes,
+        rowsOutPerS: gRows,
+        activity: Math.min(1, act),
+        rawActive: opI.active,
+        hasGap: false,
+      }
+    }
+    byOp[node.id] = pts
+  }
+
+  const cache: SmoothedTraceCache = { segmentIds, byOp }
+  smoothedCache.set(trace, cache)
+  return cache
+}
+
+/**
+ * Pure, deterministic, gap-safe temporal smoothing + 500 ms persistence decay tail
+ * for visual edge widths, opacity, and stream velocity.
+ *
+ * - Smooths noisy 100 ms sample ticks with a ~294 ms FWHM Gaussian kernel.
+ * - Retains brief burst edges (e.g. `nation`, `supplier`, `part`) with a smooth
+ *   ~500 ms exponential decay tail after their raw rate returns to 0.
+ * - Never blurs or decays across global or per-operator missing-sample gaps.
+ */
+export function computeSmoothedOperatorVisuals(
+  trace: ParsedFlowTrace,
+  playheadMs: number,
+): Record<string, SmoothedOperatorVisual> {
+  const result: Record<string, SmoothedOperatorVisual> = {}
+  const n = trace.frames.length
+  if (n === 0) return result
+
+  const rawT = Number.isFinite(playheadMs) ? playheadMs : trace.minT
+  const t = Math.max(trace.minT, Math.min(trace.maxT, rawT))
+
+  const inGlobalGap = trace.globalGaps.some((g) => t > g.startMs && t < g.endMs)
+  if (inGlobalGap) {
+    for (const node of trace.header.plan) {
+      result[node.id] = {
+        bytesOutPerS: null,
+        rowsOutPerS: null,
+        activity: 0,
+        active: false,
+        isDecayTail: false,
+      }
+    }
+    return result
+  }
+
+  const cache = getSmoothedCache(trace)
+  const ts = trace.timestamps
+
+  // Locate bracketing indices [lo, hi] for t.
+  let lo = 0
+  let hi = n - 1
+  if (t <= ts[0]) {
+    lo = 0
+    hi = 0
+  } else if (t >= ts[n - 1]) {
+    lo = n - 1
+    hi = n - 1
+  } else {
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1
+      if (ts[mid] <= t) lo = mid
+      else hi = mid
+    }
+  }
+
+  const tA = ts[lo]
+  const tB = ts[hi]
+  const alpha = hi > lo && tB > tA ? (t - tA) / (tB - tA) : 0
+  const activeSeg = cache.segmentIds[lo]
+
+  for (const node of trace.header.plan) {
+    const series = cache.byOp[node.id]
+    if (!series) {
+      result[node.id] = {
+        bytesOutPerS: null,
+        rowsOutPerS: null,
+        activity: 0,
+        active: false,
+        isDecayTail: false,
+      }
+      continue
+    }
+
+    const ptA = series[lo]
+    const ptB = series[hi]
+    if (ptB.hasGap && alpha > 0) {
+      result[node.id] = {
+        bytesOutPerS: null,
+        rowsOutPerS: null,
+        activity: 0,
+        active: false,
+        isDecayTail: false,
+      }
+      continue
+    }
+
+    const interpBytes = lerp(ptA.bytesOutPerS, ptB.bytesOutPerS, alpha)
+    const interpRows = lerp(ptA.rowsOutPerS, ptB.rowsOutPerS, alpha)
+    const interpAct = lerp(ptA.activity, ptB.activity, alpha)
+
+    // 500 ms exponential persistence decay tail from recent active smoothed frames.
+    let tailBytes = 0
+    let tailRows = 0
+    let tailAct = 0
+    for (let j = lo; j >= 0; j--) {
+      if (cache.segmentIds[j] !== activeSeg) break
+      const dt = t - ts[j]
+      if (dt >= BURST_DECAY_CUTOFF_MS) break
+      const ptJ = series[j]
+      if (ptJ.hasGap) break
+      if (!ptJ.rawActive && ptJ.activity <= 0.01) continue
+      const decay = tailDecayFactor(dt)
+      if (decay <= 0) continue
+      const b = ptJ.bytesOutPerS * decay
+      const r = ptJ.rowsOutPerS * decay
+      const a = ptJ.activity * decay
+      if (b > tailBytes) tailBytes = b
+      if (r > tailRows) tailRows = r
+      if (a > tailAct) tailAct = a
+    }
+
+    const bytesOutPerS = Math.max(interpBytes, tailBytes)
+    const rowsOutPerS = Math.max(interpRows, tailRows)
+    const activity = Math.min(1, Math.max(interpAct, tailAct))
+    const active = activity > 0.02 && (bytesOutPerS > 0 || rowsOutPerS > 0)
+    const isDecayTail = active && interpAct < 0.15 && tailAct > interpAct
+
+    result[node.id] = {
+      bytesOutPerS: active ? bytesOutPerS : 0,
+      rowsOutPerS: active ? rowsOutPerS : 0,
+      activity: active ? activity : 0,
+      active,
+      isDecayTail,
+    }
+  }
+
+  return result
+}
+
 function lerp(a: number, b: number, alpha: number): number {
   return a + (b - a) * alpha
 }
