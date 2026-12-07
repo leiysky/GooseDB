@@ -23,6 +23,7 @@ use crate::operators::hash_join::lookup::KeyScratch;
 use crate::operators::hash_join::lookup::Lookup;
 
 pub(super) struct Spec<'a> {
+    plan: &'a PhysicalPlan,
     pub(super) left: &'a PhysicalPlan,
     right: &'a PhysicalPlan,
     probe: usize,
@@ -76,6 +77,7 @@ impl<'a> Spec<'a> {
             return None;
         }
         Some(Self {
+            plan,
             left,
             right,
             probe,
@@ -87,6 +89,7 @@ impl<'a> Spec<'a> {
     pub(super) fn build(self, ctx: &ExecutionContext<'_>) -> exn::Result<Membership, ExecError> {
         let (stream, right_profile) = execute_node_stream(self.right, ctx, &mut None)?;
         let metrics = OperatorMetrics::new_join();
+        ctx.register_flow_plan(self.plan, &metrics);
         let start = Instant::now();
         let (batch, _batch_charge) =
             collect_subquery_build(stream, Arc::new(self.right.schema()), &metrics, ctx)?;

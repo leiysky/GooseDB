@@ -39,6 +39,14 @@ thread_local! {
     static WORKER_POOL: Cell<*const PoolState> = const { Cell::new(std::ptr::null()) };
     static NESTED_NS: Cell<u64> = const { Cell::new(0) };
     static CURRENT_DRIVER: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>> = const { RefCell::new(None) };
+    static CURRENT_PIPELINE_DRIVER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Returns the active `(pipeline_id, driver_id)` on the current worker thread, even when
+/// timeline profiling is not enabled.
+#[inline]
+pub fn current_pipeline_driver() -> Option<(usize, usize)> {
+    CURRENT_PIPELINE_DRIVER.get()
 }
 
 pub(crate) struct NodePoolScope(Option<Arc<MorselThreadPool>>);
@@ -316,6 +324,7 @@ struct Completion {
 
 struct ScopeTask {
     profile_pipeline: usize,
+    profiling_active: bool,
     profile_owner: Option<goose_ir::timeline::OperatorContext>,
     pool: std::sync::Weak<PoolState>,
     context: Arc<goose_ir::GlobalContext>,
@@ -673,6 +682,7 @@ impl MorselThreadPool {
         // The common one-driver case does not allocate slots or wake sleeping workers.
         let mut initial = None;
         let profile_pipeline = goose_ir::timeline::pipeline_id();
+        let profiling_active = goose_ir::timeline::is_active();
         let profile_owner = goose_ir::timeline::current_operator();
         let mut initial_wait = None;
         if num_drivers == 1 && active == 1 && (!self.worker_node || nested) {
@@ -696,7 +706,7 @@ impl MorselThreadPool {
                     driver: 0,
                     owner: profile_owner,
                 });
-                with_driver(shared, &tenant, || {
+                with_driver(shared, &tenant, profile_pipeline, 0, || {
                     branch.run(0, || step(0, init(0), &budget))
                 })
             }));
@@ -771,6 +781,7 @@ impl MorselThreadPool {
         };
         let task = Arc::new(ScopeTask {
             profile_pipeline,
+            profiling_active,
             profile_owner,
             pool: Arc::downgrade(shared),
             context: goose_ir::GlobalContext::current(),
@@ -800,7 +811,7 @@ impl MorselThreadPool {
         }
         let first = usize::from(participate || initial_blocked);
         if first < num_drivers {
-            if task.profile_pipeline != 0 {
+            if task.profiling_active && task.profile_pipeline != 0 {
                 for d in first..num_drivers {
                     queue.profiling.ready(task.profile_pipeline, d);
                 }
@@ -881,15 +892,28 @@ impl MorselThreadPool {
     }
 }
 
-fn with_driver<T>(pool: &PoolState, tenant: &goose_ir::TenantTag, run: impl FnOnce() -> T) -> T {
+fn with_driver<T>(
+    pool: &PoolState,
+    tenant: &goose_ir::TenantTag,
+    pipeline: usize,
+    driver: usize,
+    run: impl FnOnce() -> T,
+) -> T {
     let _query_cpu = goose_vector::ScanByteBudget::current().enter_query_cpu();
-    struct Restore(Option<(*const PoolState, goose_ir::TenantTag)>);
+    struct Restore(
+        Option<(*const PoolState, goose_ir::TenantTag)>,
+        Option<(usize, usize)>,
+    );
     impl Drop for Restore {
         fn drop(&mut self) {
+            CURRENT_PIPELINE_DRIVER.set(self.1);
             CURRENT_DRIVER.set(self.0.take());
         }
     }
-    let _guard = Restore(CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), tenant.clone()))));
+    let _guard = Restore(
+        CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), tenant.clone()))),
+        CURRENT_PIPELINE_DRIVER.replace(Some((pipeline, driver))),
+    );
     run()
 }
 
@@ -941,9 +965,13 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             driver,
             owner: task.profile_owner,
         });
-        with_driver(shared, &task.tenant, || unsafe {
-            (&*task.func)(driver, &budget)
-        })
+        with_driver(
+            shared,
+            &task.tenant,
+            task.profile_pipeline,
+            driver,
+            || unsafe { (&*task.func)(driver, &budget) },
+        )
     }));
     let elapsed = cpu
         .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)

@@ -68,6 +68,7 @@ pub(in crate::engine) fn try_streaming_partial(
         return Ok(None);
     }
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let exec = Arc::new(
         HashAggExec::new(
             group_exprs.clone(),

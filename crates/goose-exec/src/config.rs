@@ -108,6 +108,11 @@ pub struct ExecutionConfig {
     pub shuffle_mode: ShuffleMode,
     pub shuffle_uri: Option<String>,
     pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
+    /// Optional hex hash of the query SQL text (used in execution flow sampling headers without
+    /// embedding raw query text or user literals).
+    pub query_hash: Option<String>,
+    /// Optional git commit identifier emitted in execution flow sampling headers.
+    pub build_commit: Option<String>,
 }
 
 // Overpartition each driver so skewed hash buckets can be scheduled independently.
@@ -150,6 +155,8 @@ impl Default for ExecutionConfig {
             shuffle_mode: ShuffleMode::Auto,
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
+            query_hash: None,
+            build_commit: None,
         }
     }
 }

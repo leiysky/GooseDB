@@ -852,6 +852,9 @@ impl HashJoinTable {
 
         if n == 0 || join_type == JoinType::Cross {
             let reservation = reservation.finish(payload_bytes)?;
+            if crate::flow::is_active() {
+                metrics.add_bytes_in(build_batch.decoded_bytes() as u64);
+            }
             metrics.add_rows_in(n as u64);
             metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(Self {
@@ -936,6 +939,9 @@ impl HashJoinTable {
             .saturating_add(matched_bytes)
             .saturating_add(index.as_ref().map_or(0, Lookup::approx_memory_bytes));
         let reservation = reservation.finish(total_table_bytes)?;
+        if crate::flow::is_active() {
+            metrics.add_bytes_in(build_batch.decoded_bytes() as u64);
+        }
         metrics.add_rows_in(n as u64);
         metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(Self {

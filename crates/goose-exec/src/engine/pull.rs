@@ -447,9 +447,20 @@ pub(crate) fn execute_to_output(
     let started = Instant::now();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
+    let flow = super::start_local_flow_sampler(plan, ctx, &pool);
+    let _flow_scan = flow.as_ref().map(|(_, b)| b.enter());
+    let _flow_cpu = flow.as_ref().map(|(_, b)| b.enter_query_cpu());
+    let (mut flow_sampler, flow_registry) = match flow {
+        Some((sampler, _)) => {
+            let reg = sampler.registry();
+            (Some(sampler), Some(reg))
+        }
+        None => (None, ctx.flow_registry.clone()),
+    };
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
+        flow_registry,
         ..ctx.clone()
     };
     let sink = PhysicalPullSink::for_output(
@@ -458,12 +469,14 @@ pub(crate) fn execute_to_output(
         ctx.shared_cancelled.clone().unwrap_or_default(),
     );
     let mut summary = None;
-    let node = stream_plan_into_sink(cache.register_root_ctes(plan), &sink, &ctx, &mut summary)
+    let body = cache.register_root_ctes(plan, ctx.flow_registry.as_deref());
+    let node = stream_plan_into_sink(body, &sink, &ctx, &mut summary)
         .map_err(|e| super::spill_guidance(e, &ctx))?;
-    Ok((
-        Vec::new(),
-        finish_physical_profile(started, node, summary, &ctx, &pool),
-    ))
+    let profile = finish_physical_profile(started, node, summary, &ctx, &pool);
+    if let Some(sampler) = &mut flow_sampler {
+        sampler.finish();
+    }
+    Ok((Vec::new(), profile))
 }
 
 fn inline_root(mut plan: &PhysicalPlan) -> bool {
@@ -509,6 +522,7 @@ impl LocalStreamContext {
     fn run<T>(
         &self,
         catalog: &HashMap<String, Arc<dyn TableSource>>,
+        flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
         work: impl FnOnce(&ExecutionContext<'_>) -> exn::Result<T, ExecError>,
     ) -> exn::Result<T, ExecError> {
         let _global = self.global.enter();
@@ -524,6 +538,7 @@ impl LocalStreamContext {
             sink_runtime: self.sink.clone(),
             spill_runtime: self.spill.clone(),
             memory_pool: Some(Arc::clone(&self.pool)),
+            flow_registry,
             ..ExecutionContext::local(&self.config, catalog)
         };
         catch_unwind(AssertUnwindSafe(|| work(&ctx)))
@@ -570,22 +585,60 @@ impl LocalStreamContext {
 
     /// Transfer a bound physical plan and its catalog snapshot into the stream.
     pub fn open(
-        self,
+        mut self,
         plan: PhysicalPlan,
         catalog: HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<PhysicalPlanStream, ExecError> {
         let pool = Arc::clone(&self.pool);
         let cancelled = Arc::clone(&self.cancelled);
+        let flow_enabled = {
+            let _global = self.global.enter();
+            crate::flow::resolve_config().is_some()
+        };
+        if flow_enabled {
+            if !self.config.scan_byte_budget.tracks_progress() {
+                self.config.scan_byte_budget =
+                    ScanByteBudget::tracked(self.config.scan_byte_budget.remaining());
+            }
+            if self.config.scan_byte_budget.query_cpu().is_none() {
+                self.config
+                    .scan_byte_budget
+                    .set_cpu_capacity(self.config.num_drivers.max(1));
+            }
+        }
         let source = if inline_root(&plan) {
             let mut output = None;
+            let mut flow_sampler: Option<crate::flow::FlowSampler> = None;
             PullSource::Inline(Box::new(move || {
-                self.run(&catalog, |ctx| {
+                let existing_reg = flow_sampler
+                    .as_ref()
+                    .map(crate::flow::FlowSampler::registry);
+                self.run(&catalog, existing_reg, |ctx| {
                     ctx.check_cancelled()?;
                     if output.is_none() {
                         let started = Instant::now();
                         let mut summary = None;
-                        let plan = self.ctes.register_root_ctes(&plan);
-                        let result = RootBatches::open(plan, ctx, &mut summary)?;
+                        if flow_enabled && flow_sampler.is_none() {
+                            flow_sampler = crate::flow::FlowSampler::start_local(
+                                &plan,
+                                Arc::clone(&pool),
+                                ctx.spill_runtime.clone(),
+                                self.config.scan_byte_budget.clone(),
+                                ctx.config.query_hash.as_deref(),
+                                ctx.config.build_commit.as_deref(),
+                            );
+                        }
+                        let flow_registry = flow_sampler
+                            .as_ref()
+                            .map(crate::flow::FlowSampler::registry);
+                        let exec_ctx = ExecutionContext {
+                            flow_registry,
+                            ..ctx.clone()
+                        };
+                        let body = self
+                            .ctes
+                            .register_root_ctes(&plan, exec_ctx.flow_registry.as_deref());
+                        let result = RootBatches::open(body, &exec_ctx, &mut summary)?;
                         output = Some((result, summary, started));
                     }
                     let rows = &output.as_ref().unwrap().0.rows;
@@ -599,13 +652,12 @@ impl LocalStreamContext {
                         }
                     }
                     let (result, summary, started) = output.take().unwrap();
-                    Ok(PullStep::Finished(Box::new(finish_physical_profile(
-                        started,
-                        result.finish(),
-                        summary,
-                        ctx,
-                        &pool,
-                    ))))
+                    let profile =
+                        finish_physical_profile(started, result.finish(), summary, ctx, &pool);
+                    if let Some(mut sampler) = flow_sampler.take() {
+                        sampler.finish();
+                    }
+                    Ok(PullStep::Finished(Box::new(profile)))
                 })
             }))
         } else {
@@ -624,14 +676,38 @@ impl LocalStreamContext {
                 .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let producer = workers
                 .start(move || {
-                    let result = self.run(&catalog, |ctx| {
+                    let result = self.run(&catalog, None, |ctx| {
                         let started = Instant::now();
                         let mut summary = None;
-                        let body = self.ctes.register_root_ctes(&plan);
-                        let node = stream_plan_into_sink(body, &sink, ctx, &mut summary)?;
-                        Ok(Box::new(finish_physical_profile(
-                            started, node, summary, ctx, &sink.pool,
-                        )))
+                        let mut flow_sampler = if flow_enabled {
+                            crate::flow::FlowSampler::start_local(
+                                &plan,
+                                Arc::clone(&sink.pool),
+                                ctx.spill_runtime.clone(),
+                                self.config.scan_byte_budget.clone(),
+                                ctx.config.query_hash.as_deref(),
+                                ctx.config.build_commit.as_deref(),
+                            )
+                        } else {
+                            None
+                        };
+                        let flow_registry = flow_sampler
+                            .as_ref()
+                            .map(crate::flow::FlowSampler::registry);
+                        let exec_ctx = ExecutionContext {
+                            flow_registry,
+                            ..ctx.clone()
+                        };
+                        let body = self
+                            .ctes
+                            .register_root_ctes(&plan, exec_ctx.flow_registry.as_deref());
+                        let node = stream_plan_into_sink(body, &sink, &exec_ctx, &mut summary)?;
+                        let profile =
+                            finish_physical_profile(started, node, summary, &exec_ctx, &sink.pool);
+                        if let Some(sampler) = &mut flow_sampler {
+                            sampler.finish();
+                        }
+                        Ok(Box::new(profile))
                     });
                     match result {
                         Ok(profile) => Some(profile),

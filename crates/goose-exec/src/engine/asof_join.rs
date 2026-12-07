@@ -80,6 +80,7 @@ pub(super) fn build_source(
         OperatorMetrics::new_arc(),
     )?;
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     metrics.add_rows_in(
         sorted_left
             .num_rows()

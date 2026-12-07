@@ -1075,8 +1075,9 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M6 adds bounded batch restore for adaptive exchange redistribution.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M6");
+/// X3M7 adds per-worker live memory, live disk spill, S3 read, and prefetch resident bytes to
+/// `WorkerScanSnapshot`.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M7");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1100,6 +1101,10 @@ fn write_stage_snapshot(w: &mut BufWriter, snapshot: &goose_vector::WorkerScanSn
         w.opt_u64(sample.plan.bytes);
         w.u64(sample.completed);
     });
+    w.u64(snapshot.mem_bytes);
+    w.u64(snapshot.live_disk_bytes);
+    w.u64(snapshot.s3_bytes_read);
+    w.u64(snapshot.prefetch_bytes);
 }
 
 fn read_stage_snapshot(
@@ -1123,6 +1128,10 @@ fn read_stage_snapshot(
                 completed: r.u64()?,
             })
         })?,
+        mem_bytes: r.u64()?,
+        live_disk_bytes: r.u64()?,
+        s3_bytes_read: r.u64()?,
+        prefetch_bytes: r.u64()?,
     })
 }
 
@@ -2134,5 +2143,38 @@ impl WireMessage {
             )));
         }
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod flow_wire_tests {
+    use super::*;
+
+    #[test]
+    fn static_progress_roundtrips_worker_resource_bytes() {
+        let sample = goose_vector::WorkerScanSnapshot {
+            cpu: Some((123_456_789, 8)),
+            counters: [10, 20, 30, 40, 50],
+            shards: Vec::new(),
+            mem_bytes: 64 << 20,
+            live_disk_bytes: 12 << 20,
+            s3_bytes_read: 99 << 20,
+            prefetch_bytes: 8 << 20,
+        };
+        let encoded = WireMessage::StaticProgress {
+            sample: sample.clone(),
+        }
+        .encode();
+        let WireMessage::StaticProgress { sample: decoded } =
+            WireMessage::decode(&encoded).unwrap()
+        else {
+            panic!("expected StaticProgress");
+        };
+        assert_eq!(decoded.cpu, sample.cpu);
+        assert_eq!(decoded.counters, sample.counters);
+        assert_eq!(decoded.mem_bytes, sample.mem_bytes);
+        assert_eq!(decoded.live_disk_bytes, sample.live_disk_bytes);
+        assert_eq!(decoded.s3_bytes_read, sample.s3_bytes_read);
+        assert_eq!(decoded.prefetch_bytes, sample.prefetch_bytes);
     }
 }

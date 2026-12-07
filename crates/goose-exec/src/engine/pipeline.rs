@@ -864,6 +864,7 @@ fn build_one_join(
         unreachable!()
     };
     let join_metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(node, &join_metrics);
     for rf in &mut build_filters {
         rf.producer_join_id.get_or_insert(join_metrics.join_id);
     }
@@ -1298,6 +1299,7 @@ fn build_scan_source(
     }
     let _deadline = ctx.config.query_deadline.enter();
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_scan(spec, &metrics);
     let ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
         ExecError::table_not_found(format!("Table '{}' not found in catalog", spec.table_name))
     })?;
@@ -1533,6 +1535,7 @@ fn build_pipeline_source<'plan>(
                 );
             }
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             Ok(PipelineSource::Materialized {
                 batches: buffer_batches(batches, ctx, &metrics, "Values")?,
                 schema: schema.clone(),
@@ -1557,6 +1560,7 @@ fn build_pipeline_source<'plan>(
                 vec![]
             };
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             Ok(PipelineSource::Materialized {
                 batches: buffer_batches(batches, ctx, &metrics, "EmptyRelation")?,
                 schema: schema.clone(),
@@ -1574,6 +1578,7 @@ fn build_pipeline_source<'plan>(
             ..
         } => {
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             let stream = ctx
                 .exchange_stream_override
                 .as_ref()
@@ -1644,6 +1649,7 @@ fn build_pipeline_source<'plan>(
                         .collect();
                     match execute_grouping_filtered(
                         GroupingRequest {
+                            plan: Some(other),
                             input,
                             group_exprs: group_exprs.clone(),
                             aggr_exprs,

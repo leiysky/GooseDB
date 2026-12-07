@@ -1375,6 +1375,7 @@ impl OpenDalObjectStore {
                     self.metrics
                         .bytes_transferred
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    crate::object_store::query_scan().observe_s3_read(bytes.len() as u64);
                     Ok(bytes)
                 }
             }?;

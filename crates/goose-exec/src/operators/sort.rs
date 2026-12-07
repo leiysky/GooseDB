@@ -695,6 +695,11 @@ pub(crate) fn merge_topn_states(
             break;
         }
         let values = topn_batch(&batch, &params.schema)?;
+        if crate::flow::is_active() {
+            params
+                .metrics
+                .add_output_bytes(values.decoded_bytes() as u64);
+        }
         let released = batch.iter().map(|item| item.bytes).sum();
         batch.clear();
         charge.shrink(released);

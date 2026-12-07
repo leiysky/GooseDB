@@ -30,6 +30,10 @@ pub fn warning(name: &str, fields: impl FnOnce() -> Value) {
     write(log::Level::Warn, name, fields);
 }
 
+pub fn warn_message(name: &str, message: &str) {
+    log::warn!("{name}: {message}");
+}
+
 fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     if !log::log_enabled!(target: TARGET, level) {
         return;

@@ -284,6 +284,7 @@ impl ObjectStoreMetrics {
         self.bytes_transferred
             .fetch_add(bytes as u64, Ordering::Relaxed);
         self.io_wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        query_scan().observe_s3_read(bytes as u64);
     }
 
     /// Snapshot the physical store and optional sparse-cache layers together.

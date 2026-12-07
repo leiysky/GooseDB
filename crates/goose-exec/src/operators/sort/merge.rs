@@ -1073,6 +1073,11 @@ pub(crate) fn finish_sort_states_for_output(
                 )
                 .spill_output(output == SortOutput::Spill);
                 for batch in sorted {
+                    if crate::flow::is_active() {
+                        params
+                            .metrics
+                            .add_output_bytes(batch.decoded_bytes() as u64);
+                    }
                     out.push_with_charge(batch, Some(&mut probe_res))?;
                 }
                 let stream = out.finish()?;
@@ -1222,6 +1227,9 @@ fn finish_kway_merge(
             let start = Instant::now();
             let batch = cursor.next(check)?;
             if let Some(b) = &batch {
+                if crate::flow::is_active() {
+                    metrics.add_output_bytes(b.decoded_bytes() as u64);
+                }
                 metrics.add_rows_out(b.num_rows as u64);
                 metrics.add_batches_out(1);
             }
@@ -1250,7 +1258,12 @@ fn finish_kway_merge(
         "SortMergeOutput",
     )
     .spill_output(spill_output);
-    let out_rows = merge_run_group_into_sink(runs, &final_spec, |batch| out.push(batch))?;
+    let out_rows = merge_run_group_into_sink(runs, &final_spec, |batch| {
+        if crate::flow::is_active() {
+            metrics.add_output_bytes(batch.decoded_bytes() as u64);
+        }
+        out.push(batch)
+    })?;
     let stream = out.finish()?;
     metrics.add_rows_out(out_rows as u64);
     metrics.add_batches_out(stream.num_batches() as u64);

@@ -48,6 +48,7 @@ struct SpillQueryDir {
     last_read: Mutex<Option<(PathBuf, PreadFile)>>,
     owner: Mutex<Option<SpillOwner>>,
     bytes_spilled: AtomicU64,
+    live_bytes: AtomicU64,
     files_created: AtomicU64,
     next_file_seq: AtomicU64,
 }
@@ -153,6 +154,7 @@ impl DiskSpillRuntime {
                 last_read: Mutex::default(),
                 owner: Mutex::default(),
                 bytes_spilled: AtomicU64::new(0),
+                live_bytes: AtomicU64::new(0),
                 files_created: AtomicU64::new(0),
                 next_file_seq: AtomicU64::new(1),
             }),
@@ -273,6 +275,7 @@ impl DiskSpillRuntime {
                 query_dir: Arc::clone(&self.inner),
                 path,
                 pages: IoMemoryCharge::new(budget),
+                live_bytes: 0,
             },
             writer: BufWriter::with_capacity(buffer_capacity, file),
             buffers,
@@ -298,6 +301,10 @@ impl SpillRuntime for DiskSpillRuntime {
     fn files_created(&self) -> u64 {
         self.inner.files_created.load(Ordering::Relaxed)
     }
+
+    fn live_bytes(&self) -> u64 {
+        self.inner.live_bytes.load(Ordering::Relaxed)
+    }
 }
 
 // Keep the compressed pages charged for exactly the lifetime of the file. A
@@ -306,6 +313,7 @@ struct SpillFile {
     query_dir: Arc<SpillQueryDir>,
     path: PathBuf,
     pages: IoMemoryCharge,
+    live_bytes: u64,
 }
 
 impl SpillFile {
@@ -342,6 +350,15 @@ impl Drop for SpillFile {
             *last = None;
         }
         drop(last);
+        if self.live_bytes != 0 {
+            let n = self.live_bytes;
+            let _ =
+                self.query_dir
+                    .live_bytes
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(n))
+                    });
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -407,6 +424,12 @@ impl DiskSpillFileWriter {
                 .map_err(|e| crate::local_access_error(&self.file.path, e))?;
         }
         self.file_pos = end;
+        let added = u64::from(len);
+        self.file.live_bytes = self.file.live_bytes.saturating_add(added);
+        self.file
+            .query_dir
+            .live_bytes
+            .fetch_add(added, Ordering::Relaxed);
         Ok(ChunkIndex {
             file_offset: offset,
             compressed_len: len,
@@ -841,6 +864,45 @@ mod tests {
             "RAII Drop must remove {}",
             query_dir_path.display()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_bytes_tracks_open_spill_files_and_drops_to_zero() {
+        let root = std::env::temp_dir().join(format!("goose_spill_live_{}", crate::new_run_id()));
+        let rt = DiskSpillRuntime::new(&root);
+        assert_eq!(rt.live_bytes(), 0);
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ids: Vec<ScalarValue> = (0..512).map(ScalarValue::Int64).collect();
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            )],
+        )
+        .unwrap();
+
+        let mut w1 = rt.create_disk_spill_file("run_a").unwrap();
+        let b1 = w1.write_batch(&batch).unwrap();
+        assert_eq!(rt.live_bytes(), b1);
+        let r1 = w1.finish_disk().unwrap();
+        assert_eq!(rt.live_bytes(), b1);
+
+        let mut w2 = rt.create_disk_spill_file("run_b").unwrap();
+        let b2 = w2.write_batch(&batch).unwrap();
+        assert_eq!(rt.live_bytes(), b1 + b2);
+        let r2 = w2.finish_disk().unwrap();
+        assert_eq!(rt.live_bytes(), b1 + b2);
+        assert_eq!(rt.bytes_spilled(), b1 + b2);
+
+        drop(r1);
+        assert_eq!(rt.live_bytes(), b2);
+        assert_eq!(rt.bytes_spilled(), b1 + b2);
+
+        drop(r2);
+        assert_eq!(rt.live_bytes(), 0);
+        assert_eq!(rt.bytes_spilled(), b1 + b2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

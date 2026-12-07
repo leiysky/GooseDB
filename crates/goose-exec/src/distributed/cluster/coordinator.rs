@@ -1087,14 +1087,25 @@ impl Coordinator {
                 };
                 // A static partition has no split-claim RPC. Sample its cumulative counters
                 // over the existing worker transport while a tracked query is running.
+                let flow_workers = crate::flow::resolve_config()
+                    .map(|_| crate::flow::DistributedFlowWorkers::new(worker_addrs));
+                let mut flow_sampler = flow_workers.as_ref().and_then(|workers| {
+                    crate::flow::FlowSampler::start_distributed(
+                        plan,
+                        Arc::clone(workers),
+                        config.query_hash.as_deref(),
+                        config.build_commit.as_deref(),
+                    )
+                });
                 let run = || {
                     let budget = goose_vector::ScanByteBudget::current();
-                    if budget.progress().is_none() {
+                    if budget.progress().is_none() && flow_workers.is_none() {
                         return run();
                     }
                     std::thread::scope(|scope| {
                         let (done, finished) = std::sync::mpsc::channel::<()>();
                         let stages = &stages;
+                        let flow_workers = flow_workers.clone();
                         spawn_rpc(scope, move || {
                             use std::sync::mpsc::RecvTimeoutError;
                             use std::time::Duration;
@@ -1118,6 +1129,9 @@ impl Coordinator {
                                             &addr, job_id,
                                         )
                                     {
+                                        if let Some(flow) = &flow_workers {
+                                            flow.update(&addr, sample.clone());
+                                        }
                                         let mut seen = stages.static_progress.lock();
                                         budget.observe_worker_cpu(&addr, sample.cpu);
                                         budget.merge_static_snapshot(
@@ -1175,6 +1189,9 @@ impl Coordinator {
                 } else {
                     run()
                 };
+                if let Some(sampler) = &mut flow_sampler {
+                    sampler.finish();
+                }
                 drop(credit_server);
                 let collect_shuffle = res.is_ok() && crate::metrics::shuffle::enabled();
                 let totals =

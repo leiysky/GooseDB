@@ -139,9 +139,28 @@ impl RgPrefetchPlan {
 
 type Chunks = HashMap<usize, ColumnChunkSlice>;
 
+struct PrefetchResidentGuard {
+    budget: goose_vector::ScanByteBudget,
+    bytes: u64,
+}
+
+impl PrefetchResidentGuard {
+    fn new(budget: goose_vector::ScanByteBudget, bytes: u64) -> Self {
+        budget.add_prefetch_bytes(bytes);
+        Self { budget, bytes }
+    }
+}
+
+impl Drop for PrefetchResidentGuard {
+    fn drop(&mut self) {
+        self.budget.sub_prefetch_bytes(self.bytes);
+    }
+}
+
 struct PrefetchedBytes {
     data: bytes::Bytes,
-    _charge: Arc<crate::memory::IoMemoryCharge>,
+    _charge: Option<Arc<crate::memory::IoMemoryCharge>>,
+    _resident: Option<Arc<PrefetchResidentGuard>>,
 }
 
 impl AsRef<[u8]> for PrefetchedBytes {
@@ -370,17 +389,26 @@ impl MorselPrefetchHubInner {
             )
             .await?;
         validate_range_batch(&ranges, &buffers)?;
+        let resident_bytes: u64 = buffers.iter().map(|b| b.len() as u64).sum();
+        let resident = (resident_bytes != 0 && self.scan_budget.is_tracked()).then(|| {
+            Arc::new(PrefetchResidentGuard::new(
+                self.scan_budget.clone(),
+                resident_bytes,
+            ))
+        });
         Ok(plan
             .cols
             .iter()
             .zip(buffers)
             .map(|(&(col, start, _), bytes)| {
-                let bytes = match &charge {
-                    Some(charge) => bytes::Bytes::from_owner(PrefetchedBytes {
+                let bytes = if charge.is_some() || resident.is_some() {
+                    bytes::Bytes::from_owner(PrefetchedBytes {
                         data: bytes,
                         _charge: charge.clone(),
-                    }),
-                    None => bytes,
+                        _resident: resident.clone(),
+                    })
+                } else {
+                    bytes
                 };
                 (
                     col,
@@ -1008,5 +1036,49 @@ mod tests {
         let t2 = hub2.new_ticket(0);
         assert!(t1.get_chunks().unwrap().contains_key(&0));
         assert!(t2.get_chunks().unwrap().contains_key(&0));
+    }
+
+    #[test]
+    fn prefetch_resident_bytes_tracks_buffered_chunks_and_clears_on_drop() {
+        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let _guard = budget.enter();
+        assert_eq!(budget.prefetch_resident_bytes(), 0);
+
+        let (started_tx, started) = channel();
+        let (finished_tx, finished) = channel();
+        let store = Arc::new(ObservedStore {
+            started: started_tx,
+            finished: finished_tx,
+            first_gate: Semaphore::new(1),
+            panic_first: false,
+        });
+        let hub = MorselPrefetchHub::start(
+            store,
+            ObjectStoreScanOptions {
+                io_concurrency: 2,
+                prefetch_morsels: 1,
+                ..Default::default()
+            },
+            vec![RgPrefetchPlan {
+                file_key: "resident.parquet".to_owned(),
+                file_len: 1024 * 1024,
+                cols: vec![(0, 0, 4096), (1, 4096, 2048)],
+                morsel_count: 1,
+            }],
+        );
+        let wait = Duration::from_secs(2);
+        assert_eq!(started.recv_timeout(wait).unwrap(), 0);
+        assert_eq!(finished.recv_timeout(wait).unwrap(), 0);
+
+        let ticket = hub.new_ticket(0);
+        let chunks = ticket.get_chunks().unwrap();
+        assert_eq!(budget.prefetch_resident_bytes(), 4096 + 2048);
+
+        ticket.release();
+        // `chunks` still holds ColumnChunkSlice references to the buffered Bytes.
+        assert_eq!(budget.prefetch_resident_bytes(), 4096 + 2048);
+        drop(chunks);
+        drop(hub);
+        assert_eq!(budget.prefetch_resident_bytes(), 0);
     }
 }

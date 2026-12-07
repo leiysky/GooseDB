@@ -21,6 +21,7 @@ pub mod distributed;
 pub mod engine;
 pub mod error;
 pub(crate) mod expr_eval;
+pub mod flow;
 mod global;
 pub mod memory_pool;
 pub mod metrics;

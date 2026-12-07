@@ -125,6 +125,7 @@ pub(crate) fn run<T: Send>(
     count: usize,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
 ) -> exn::Result<Vec<T>, ExecError> {
+    let pipeline = goose_ir::timeline::pipeline_id();
     let path = goose_ir::task_path::Fork::detach(count);
     let branch = path.branch();
     let pool = MorselThreadPool::global();
@@ -171,9 +172,10 @@ pub(crate) fn run<T: Send>(
                         .into());
                     }
                     CURRENT.set(Some(continuation.clone()));
-                    let result = with_driver(&continuation.pool.state, &tenant, || {
-                        branch.run(driver, || work(driver))
-                    });
+                    let result =
+                        with_driver(&continuation.pool.state, &tenant, pipeline, driver, || {
+                            branch.run(driver, || work(driver))
+                        });
                     if result.is_ok() {
                         branch.completed(driver);
                     }

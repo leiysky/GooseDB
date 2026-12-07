@@ -38,7 +38,7 @@ pub(super) struct DriverQueues(BTreeMap<(usize, usize), Pending>);
 
 impl DriverQueues {
     pub(super) fn ready(&mut self, pipeline: usize, driver: usize) {
-        if pipeline == 0 {
+        if !timeline::is_active() || pipeline == 0 {
             return;
         }
         self.0.entry((pipeline, driver)).or_insert_with(|| {
@@ -60,7 +60,7 @@ impl DriverQueues {
         reason: Option<&DriverBlock>,
     ) {
         let ticket = reason.and_then(DriverBlock::ticket);
-        let wake = if task.profile_pipeline != 0 {
+        let wake = if task.profiling_active && task.profile_pipeline != 0 {
             let since = timeline::timestamp().expect("captured pipeline");
             let signal = ticket.map(|_| Arc::new(AtomicU64::new(u64::MAX)));
             self.0.insert(
@@ -83,7 +83,7 @@ impl DriverQueues {
     }
 
     pub(super) fn dispatch(&mut self, pipeline: usize, driver: usize) {
-        if pipeline == 0 {
+        if !timeline::is_active() || pipeline == 0 {
             return;
         }
         let Some(pending) = self.0.remove(&(pipeline, driver)) else {

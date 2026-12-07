@@ -54,6 +54,7 @@ pub(super) struct Spec {
 }
 
 pub(super) struct GroupedTopK<'a> {
+    plan: &'a PhysicalPlan,
     source: &'a PhysicalPlan,
     spec: Spec,
     output: Schema,
@@ -62,6 +63,7 @@ pub(super) struct GroupedTopK<'a> {
 
 impl<'a> GroupedTopK<'a> {
     pub(super) fn plan(
+        plan: &'a PhysicalPlan,
         input: &'a PhysicalPlan,
         sorts: &[SortExpr],
         fetch: usize,
@@ -160,6 +162,7 @@ impl<'a> GroupedTopK<'a> {
             return None;
         }
         Some(Self {
+            plan,
             source,
             output: output.clone(),
             projection,
@@ -201,6 +204,7 @@ impl<'a> GroupedTopK<'a> {
         let types = [self.spec.group, self.spec.value].map(|i| &source.fields[i].data_type);
         let output = Arc::new(self.output);
         let metrics = OperatorMetrics::new_arc();
+        ctx.register_flow_plan(self.plan, &metrics);
         metrics.add_rows_in(pipe.profile.metrics.rows_out);
         metrics.add_batches_in(pipe.profile.metrics.batches_out);
         let mut buffer = SpillableBatchBuffer::new(
@@ -260,6 +264,7 @@ impl<'a> GroupedTopK<'a> {
 /// Merge every contribution to a group before it competes for the result prefix.
 /// Consume merged partitions a batch at a time instead of retaining their complete output.
 pub(super) fn rank_complete_groups(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     sorts: &[SortExpr],
     fetch: usize,
@@ -326,6 +331,8 @@ pub(super) fn rank_complete_groups(
         use crate::operators::hash_agg::HashAggExec;
         let metrics = OperatorMetrics::new_arc();
         let aggregate_metrics = OperatorMetrics::new_arc();
+        ctx.register_flow_plan(plan, &metrics);
+        ctx.register_flow_plan(aggregate, &aggregate_metrics);
         let config = ctx.config;
         let mut exec = HashAggExec::new(
             group_exprs.clone(),

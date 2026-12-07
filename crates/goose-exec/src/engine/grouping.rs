@@ -59,6 +59,7 @@ use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 
 pub(super) struct GroupingRequest<'plan, 'a> {
+    pub(super) plan: Option<&'plan PhysicalPlan>,
     pub(super) input: &'plan PhysicalPlan,
     pub(super) group_exprs: Vec<Expr>,
     pub(super) aggr_exprs: &'a [Expr],
@@ -1035,6 +1036,9 @@ pub(super) fn execute_grouping_filtered<'plan>(
         Some((fetch, order, order_slots(output_steps, req.schema, order)?))
     });
     let metrics = OperatorMetrics::new_arc();
+    if let Some(plan) = req.plan {
+        ctx.register_flow_plan(plan, &metrics);
+    }
     let mut unique_bypass_fallback: Option<String> = None;
     if req.mode == HashAggMode::Final
         && req.positional_input.is_none()

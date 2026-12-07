@@ -573,10 +573,12 @@ impl Session {
         let _scan = budget.enter();
         budget.set_cpu_capacity(ctx.config.num_drivers);
         let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);
+        let old_query_hash = ctx.config.query_hash.take();
         let mut guard = QuerySetup {
             ctx,
             state: &state,
             old_budget,
+            old_query_hash,
             armed: true,
         };
         let pool = guard.ctx.config.memory_limit_bytes.map_or_else(
@@ -584,9 +586,19 @@ impl Session {
             goose_exec::MemoryPool::new,
         );
         guard.ctx.query_pool = Some(pool.clone());
+        let flow_active = match goose_exec::flow::resolve_config_checked() {
+            goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => true,
+            goose_exec::flow::FlowSampleConfigResolution::Disabled => false,
+            goose_exec::flow::FlowSampleConfigResolution::Invalid(msg) => {
+                goose_io::execution_log::warn_message("flow_sampling_disabled", &msg);
+                false
+            }
+        };
         let mut execute = |range: std::ops::Range<usize>, scoped| {
             let bound = bind_params(&sql[range.clone()], params)
                 .map_err(|e| DataFrameError::remap_sql(e, sql, |s| s.offset(range.start)))?;
+            guard.ctx.config.query_hash =
+                flow_active.then(|| goose_exec::flow::hash_query_text(&bound.sql));
             self.execute_one(guard.ctx, &state, &bound.sql, scoped)
                 .map_err(|e| {
                     DataFrameError::remap_sql(e, sql, |s| {
@@ -683,6 +695,7 @@ struct QuerySetup<'a> {
     ctx: &'a mut SessionContext,
     state: &'a QueryState,
     old_budget: ScanByteBudget,
+    old_query_hash: Option<String>,
     armed: bool,
 }
 
@@ -690,6 +703,7 @@ impl Drop for QuerySetup<'_> {
     fn drop(&mut self) {
         self.ctx.query_pool = None;
         self.ctx.config.scan_byte_budget = std::mem::take(&mut self.old_budget);
+        self.ctx.config.query_hash = self.old_query_hash.take();
         if self.armed {
             let cancelled = self.state.cancel.load(Ordering::Acquire);
             self.state

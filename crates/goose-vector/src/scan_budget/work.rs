@@ -57,6 +57,10 @@ pub struct WorkerScanSnapshot {
     pub cpu: Option<(u64, u64)>,
     pub counters: [u64; 5],
     pub shards: Vec<ShardSnapshot>,
+    pub mem_bytes: u64,
+    pub live_disk_bytes: u64,
+    pub s3_bytes_read: u64,
+    pub prefetch_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -325,6 +329,10 @@ impl ScanByteBudget {
                 self.progress().unwrap_or_default().0,
             ],
             shards,
+            mem_bytes: 0,
+            live_disk_bytes: 0,
+            s3_bytes_read: self.s3_bytes_read(),
+            prefetch_bytes: self.prefetch_resident_bytes(),
         }
     }
 

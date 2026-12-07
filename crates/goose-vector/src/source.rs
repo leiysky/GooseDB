@@ -1151,6 +1151,10 @@ pub trait SpillRuntime: Send + Sync {
     fn create_spill_file(&self, tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError>;
     fn bytes_spilled(&self) -> u64;
     fn files_created(&self) -> u64;
+    /// Current live bytes resident on disk across open spill files (decremented on `Drop`).
+    fn live_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Pluggable worker-side storage provider for decoding self-contained stage scan descriptors,

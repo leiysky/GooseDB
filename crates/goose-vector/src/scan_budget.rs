@@ -86,6 +86,8 @@ struct ScanProgress {
     completed: AtomicU64,
     rows: AtomicU64,
     bytes: AtomicU64,
+    prefetch_resident_bytes: AtomicU64,
+    s3_bytes_read: AtomicU64,
 }
 
 impl ScanProgress {
@@ -204,6 +206,56 @@ impl ScanByteBudget {
                 v.saturating_add(bytes)
             });
         }
+    }
+
+    #[inline]
+    pub fn is_tracked(&self) -> bool {
+        self.1.is_some()
+    }
+
+    #[inline]
+    pub fn add_prefetch_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            if let Some(p) = &self.1 {
+                p.prefetch_resident_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn sub_prefetch_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            if let Some(p) = &self.1 {
+                p.prefetch_resident_bytes
+                    .update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        v.saturating_sub(bytes)
+                    });
+            }
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_resident_bytes(&self) -> u64 {
+        self.1
+            .as_ref()
+            .map_or(0, |p| p.prefetch_resident_bytes.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn observe_s3_read(&self, bytes: u64) {
+        if bytes != 0 {
+            if let Some(p) = &self.1 {
+                p.s3_bytes_read.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn s3_bytes_read(&self) -> u64 {
+        self.1
+            .as_ref()
+            .map_or(0, |p| p.s3_bytes_read.load(Ordering::Relaxed))
     }
 
     /// Cumulative split, row, byte and spill counters reported by one remote stage attempt.

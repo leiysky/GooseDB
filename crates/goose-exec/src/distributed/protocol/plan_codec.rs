@@ -1883,6 +1883,7 @@ fn decode_profile_node_body(
         batches_in: r.u64()?,
         batches_out: r.u64()?,
         morsels_processed: r.u64()?,
+        bytes_in: 0,
         output_bytes: r.u64()?,
         bytes_scanned: r.u64()?,
         pruned_row_groups: r.u64()?,

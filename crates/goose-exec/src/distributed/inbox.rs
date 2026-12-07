@@ -371,6 +371,8 @@ struct Job {
     active_stages: usize,
     cancelled: Arc<AtomicBool>,
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
+    stage_pools: Vec<std::sync::Weak<crate::memory_pool::MemoryPool>>,
+    stage_spills: Vec<std::sync::Weak<dyn SpillRuntime>>,
     exchanges: HashMap<u64, ExchangeQueue>,
 }
 
@@ -389,6 +391,8 @@ impl Job {
             scan_charge: None,
             cancelled,
             spill_runtime,
+            stage_pools: Vec::new(),
+            stage_spills: Vec::new(),
             exchanges: HashMap::new(),
         }
     }
@@ -836,6 +840,68 @@ impl WorkerInbox {
             .jobs
             .get(&id)
             .map(|j| j.static_progress.clone())
+    }
+
+    pub(crate) fn register_stage_resources(
+        &self,
+        job_id: u64,
+        pool: &Arc<crate::memory_pool::MemoryPool>,
+        spill: Option<&Arc<dyn SpillRuntime>>,
+    ) {
+        let mut inner = self.inner.lock();
+        let Some(job) = inner.jobs.get_mut(&job_id) else {
+            return;
+        };
+        job.stage_pools.retain(|p| p.strong_count() > 0);
+        if !job.stage_pools.iter().any(|p| {
+            p.upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, pool))
+        }) {
+            job.stage_pools.push(Arc::downgrade(pool));
+        }
+        job.stage_spills.retain(|s| s.strong_count() > 0);
+        if let Some(spill) = spill {
+            if !job.stage_spills.iter().any(|s| {
+                s.upgrade()
+                    .is_some_and(|existing| Arc::ptr_eq(&existing, spill))
+            }) {
+                job.stage_spills.push(Arc::downgrade(spill));
+            }
+        }
+    }
+
+    /// Returns `(live_mem_bytes, live_disk_bytes)` across all active stage pools, inbox
+    /// exchange buffers, and open spill files belonging to `job_id`.
+    pub(crate) fn job_resource_bytes(&self, job_id: u64) -> (u64, u64) {
+        let inner = self.inner.lock();
+        let Some(job) = inner.jobs.get(&job_id) else {
+            return (0, 0);
+        };
+        let mut mem_bytes = 0u64;
+        for weak in &job.stage_pools {
+            if let Some(pool) = weak.upgrade() {
+                mem_bytes = mem_bytes.saturating_add(pool.reserved_bytes() as u64);
+            }
+        }
+        for exchange in job.exchanges.values() {
+            mem_bytes = mem_bytes.saturating_add(exchange.hot_bytes.load(Ordering::Relaxed) as u64);
+        }
+        let mut live_disk_bytes = job
+            .spill_runtime
+            .as_ref()
+            .map_or(0, |spill| spill.live_bytes());
+        for weak in &job.stage_spills {
+            if let Some(spill) = weak.upgrade() {
+                if job
+                    .spill_runtime
+                    .as_ref()
+                    .is_none_or(|inbox_spill| !Arc::ptr_eq(inbox_spill, &spill))
+                {
+                    live_disk_bytes = live_disk_bytes.saturating_add(spill.live_bytes());
+                }
+            }
+        }
+        (mem_bytes, live_disk_bytes)
     }
 
     pub fn enter_stage(

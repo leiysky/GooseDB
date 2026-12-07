@@ -1073,8 +1073,21 @@ impl SessionContext {
     }
 
     fn execute_etl_statement(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {
-        let stmt = self.bound_sql(query)?;
-        self.execute_bound_etl_statement(stmt)
+        let prev_hash = self.config.query_hash.take();
+        match goose_exec::flow::resolve_config_checked() {
+            goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => {
+                self.config.query_hash = Some(goose_exec::flow::hash_query_text(query));
+            }
+            goose_exec::flow::FlowSampleConfigResolution::Disabled => {}
+            goose_exec::flow::FlowSampleConfigResolution::Invalid(msg) => {
+                goose_io::execution_log::warn_message("flow_sampling_disabled", &msg);
+            }
+        }
+        let result = self
+            .bound_sql(query)
+            .and_then(|stmt| self.execute_bound_etl_statement(stmt));
+        self.config.query_hash = prev_hash;
+        result
     }
 
     pub(crate) fn execute_bound_etl_statement(

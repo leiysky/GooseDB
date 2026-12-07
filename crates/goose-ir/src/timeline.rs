@@ -113,14 +113,18 @@ pub fn driver_interval(interval: DriverInterval) {
     }
 }
 
-/// A capture-local identity, allocated once per physical pipeline. Zero is unassigned.
+/// Returns whether a timeline observer (e.g. `goose profile`) is currently installed.
+#[inline]
+pub fn is_active() -> bool {
+    OBSERVER.get().is_some()
+}
+
+/// Process-unique identity allocated once per physical pipeline. Zero is unassigned.
+/// Allocated unconditionally so execution flow sampling and diagnostics can correlate
+/// pipelines and drivers without enabling timeline profiling.
 pub fn pipeline_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
-    if OBSERVER.get().is_some() {
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    } else {
-        0
-    }
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[inline]

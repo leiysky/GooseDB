@@ -467,9 +467,11 @@ fn dispatch_worker_request(
         WireMessage::ReadStaticProgress { job_id } => {
             let budget = state.inbox.static_progress(job_id).unwrap_or_default();
             budget.set_cpu_capacity(state.cpu_cores());
-            WireMessage::StaticProgress {
-                sample: budget.worker_snapshot(),
-            }
+            let mut sample = budget.worker_snapshot();
+            let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
+            sample.mem_bytes = mem_bytes;
+            sample.live_disk_bytes = live_disk_bytes;
+            WireMessage::StaticProgress { sample }
         }
         WireMessage::Shutdown => {
             *state.accepting_stages.lock() = false;
@@ -942,6 +944,9 @@ fn prepare_worker_stage_env(
         incoming_exchanges: params.incoming_exchanges,
     })?;
     let stage_spill = open_worker_spill_runtime(state.storage.as_ref())?;
+    state
+        .inbox
+        .register_stage_resources(params.job_id, &pool, stage_spill.as_ref());
     let virtual_bucket_assignment = virtual_bucket_assignment_for_stage(params.incoming_exchanges);
     Ok(PreparedWorkerStageEnv {
         shuffle_writer_store,
@@ -1133,6 +1138,10 @@ fn execute_worker_stage(
     };
     let limit = env.pool.limit_bytes();
     let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
+    let mut progress = goose_vector::ScanByteBudget::current().worker_snapshot();
+    let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
+    progress.mem_bytes = mem_bytes;
+    progress.live_disk_bytes = live_disk_bytes;
     if let Some(cleanup) = cleanup {
         let outcomes = ctx.staged_sink_outcomes.expect("staged collector");
         let outcomes = std::mem::take(&mut *outcomes.lock());
@@ -1142,7 +1151,7 @@ fn execute_worker_stage(
             .map_err(|e| DistributedError::from_io_value(&e))?;
         return Ok(WireMessage::SinkStageResult {
             task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
-            progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
+            progress,
             outcomes_json,
             effective_memory_limit_bytes,
             profile,
@@ -1157,7 +1166,7 @@ fn execute_worker_stage(
     };
     let response = WireMessage::StageResult {
         task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
-        progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
+        progress,
         batches_bytes,
         effective_memory_limit_bytes,
         profile,

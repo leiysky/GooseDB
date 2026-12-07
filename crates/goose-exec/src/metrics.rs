@@ -68,6 +68,7 @@ pub struct OperatorMetrics {
     pub batches_in: AtomicU64,
     pub batches_out: AtomicU64,
     pub morsels_processed: AtomicU64,
+    pub bytes_in: AtomicU64,
     pub output_bytes: AtomicU64,
     pub bytes_scanned: AtomicU64,
     pub pruned_row_groups: AtomicU64,
@@ -138,6 +139,11 @@ impl OperatorMetrics {
     }
 
     #[inline]
+    pub fn add_bytes_in(&self, n: u64) {
+        self.bytes_in.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn add_output_bytes(&self, n: u64) {
         self.output_bytes.fetch_add(n, Ordering::Relaxed);
     }
@@ -176,6 +182,7 @@ impl OperatorMetrics {
             batches_in: self.batches_in.load(Ordering::Relaxed),
             batches_out: self.batches_out.load(Ordering::Relaxed),
             morsels_processed: self.morsels_processed.load(Ordering::Relaxed),
+            bytes_in: self.bytes_in.load(Ordering::Relaxed),
             output_bytes: self.output_bytes.load(Ordering::Relaxed),
             bytes_scanned: self.bytes_scanned.load(Ordering::Relaxed),
             pruned_row_groups: self.pruned_row_groups.load(Ordering::Relaxed),
@@ -199,6 +206,7 @@ pub struct MetricsSnapshot {
     pub batches_in: u64,
     pub batches_out: u64,
     pub morsels_processed: u64,
+    pub bytes_in: u64,
     pub output_bytes: u64,
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,

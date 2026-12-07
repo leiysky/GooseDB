@@ -194,12 +194,20 @@ pub(crate) struct CteResults {
 }
 
 impl CteResults {
-    fn register_root_ctes<'a>(&self, mut plan: &'a PhysicalPlan) -> &'a PhysicalPlan {
+    fn register_root_ctes<'a>(
+        &self,
+        mut plan: &'a PhysicalPlan,
+        flow_registry: Option<&crate::flow::FlowRegistry>,
+    ) -> &'a PhysicalPlan {
         if matches!(plan, PhysicalPlan::WithCtes { .. }) {
             let mut defs = self.defs.lock();
             while let PhysicalPlan::WithCtes { ctes, body } = plan {
                 for cte in ctes {
-                    defs.insert(cte.id, Arc::new(cte.plan.clone()));
+                    let cloned = Arc::new(cte.plan.clone());
+                    if let Some(reg) = flow_registry {
+                        reg.register_cloned_subtree(&cte.plan, &cloned);
+                    }
+                    defs.insert(cte.id, cloned);
                 }
                 plan = body;
             }
@@ -244,6 +252,8 @@ pub struct ExecutionContext<'a> {
     /// and stores opaque driver outcomes in `staged_sink_outcomes` instead of committing locally.
     pub(crate) staged_sink_run_id: Option<String>,
     pub(crate) staged_sink_outcomes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    /// Optional per-query live operator metrics registry for `GOOSE_FLOW_SAMPLE_MS`.
+    pub(crate) flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -300,6 +310,28 @@ impl<'a> ExecutionContext<'a> {
             exchange_stream_override: None,
             staged_sink_run_id: None,
             staged_sink_outcomes: None,
+            flow_registry: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flow_sampling_active(&self) -> bool {
+        self.flow_registry.is_some()
+    }
+
+    pub(crate) fn register_flow_plan(&self, plan: &PhysicalPlan, metrics: &Arc<OperatorMetrics>) {
+        if let Some(reg) = &self.flow_registry {
+            reg.register_plan(plan, metrics);
+        }
+    }
+
+    pub(crate) fn register_flow_scan(
+        &self,
+        spec: &goose_ir::TableScanSpec,
+        metrics: &Arc<OperatorMetrics>,
+    ) {
+        if let Some(reg) = &self.flow_registry {
+            reg.register_scan(spec, metrics);
         }
     }
 
@@ -371,19 +403,60 @@ fn spill_guidance(err: exn::Exn<ExecError>, ctx: &ExecutionContext<'_>) -> exn::
     err
 }
 
+pub(crate) fn start_local_flow_sampler(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    memory_pool: &Arc<MemoryPool>,
+) -> Option<(crate::flow::FlowSampler, goose_vector::ScanByteBudget)> {
+    if ctx.flow_registry.is_some() || ctx.worker_shard.is_some() {
+        return None;
+    }
+    let _cfg = crate::flow::resolve_config()?;
+    let budget = if ctx.config.scan_byte_budget.tracks_progress() {
+        ctx.config.scan_byte_budget.clone()
+    } else {
+        goose_vector::ScanByteBudget::tracked(ctx.config.scan_byte_budget.remaining())
+    };
+    if budget.query_cpu().is_none() {
+        budget.set_cpu_capacity(ctx.config.num_drivers.max(1));
+    }
+    let sampler = crate::flow::FlowSampler::start_local(
+        plan,
+        Arc::clone(memory_pool),
+        ctx.spill_runtime.clone(),
+        budget.clone(),
+        ctx.config.query_hash.as_deref(),
+        ctx.config.build_commit.as_deref(),
+    )?;
+    Some((sampler, budget))
+}
+
 pub fn execute_physical_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     let t0 = Instant::now();
-    let _cpu = ctx.config.scan_byte_budget.enter_query_cpu();
     let mut sink_summary = None;
     let cache = CteResults::default();
     let memory_pool =
         MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
+    let flow = start_local_flow_sampler(plan, ctx, &memory_pool);
+    let _flow_scan = flow.as_ref().map(|(_, b)| b.enter());
+    let _cpu = flow
+        .as_ref()
+        .map(|(_, b)| b.enter_query_cpu())
+        .unwrap_or_else(|| ctx.config.scan_byte_budget.enter_query_cpu());
+    let (mut flow_sampler, flow_registry) = match flow {
+        Some((sampler, _)) => {
+            let reg = sampler.registry();
+            (Some(sampler), Some(reg))
+        }
+        None => (None, ctx.flow_registry.clone()),
+    };
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(Arc::clone(&memory_pool)),
+        flow_registry,
         ..ctx.clone()
     };
     let (stream, profile_node) =
@@ -391,6 +464,9 @@ pub fn execute_physical_plan(
     let batches = BoundedBatchCollector::collect(&stream, &memory_pool, &|| ctx.check_cancelled())
         .map_err(|e| spill_guidance(e, &ctx))?;
     let profile = finish_physical_profile(t0, profile_node, sink_summary, &ctx, &memory_pool);
+    if let Some(sampler) = &mut flow_sampler {
+        sampler.finish();
+    }
     Ok((batches, profile))
 }
 
@@ -591,6 +667,7 @@ fn execute_subquery_join(
     let (probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
     let (build, rp) = execute_node_stream(right, ctx, sink_summary)?;
     let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
     let start = Instant::now();
     let (build, _build_charge) =
         collect_subquery_build(build, Arc::new(right.schema()), &metrics, ctx)?;
@@ -653,6 +730,7 @@ fn execute_subquery_join(
 }
 
 fn execute_window(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     window_exprs: &[WindowExpr],
     partition_limit: Option<usize>,
@@ -660,6 +738,7 @@ fn execute_window(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let pipe = run_streaming_pipeline(
         input,
         PipelineSinkKind::WindowInput(
@@ -703,6 +782,7 @@ fn execute_window(
 }
 
 fn execute_cte_ref(
+    plan: &PhysicalPlan,
     id: u64,
     schema: &Schema,
     ctx: &ExecutionContext<'_>,
@@ -720,6 +800,7 @@ fn execute_cte_ref(
     let cell = cache.results.lock().entry(id).or_default().clone();
     let mut children = Vec::new();
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let batches = cell
         .get_or_init(|| {
             let (stream, profile) =
@@ -771,6 +852,7 @@ fn execute_cte_ref(
     reason = "Cascading rollup requires input plan, expressions, default groups, mode, schema, and context"
 )]
 fn execute_cascading_rollup(
+    plan: &PhysicalPlan,
     expand_input: &PhysicalPlan,
     group_exprs: &[Expr],
     aggr_exprs: &[Expr],
@@ -811,6 +893,7 @@ fn execute_cascading_rollup(
     };
     let (source, profile) = execute_node_stream(input, ctx, sink_summary)?;
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let start = Instant::now();
     let mut batches = Vec::new();
     while let Some((batch, charge)) = source.next_charged_batch_checking(
@@ -862,6 +945,7 @@ fn execute_cascading_rollup(
 }
 
 fn execute_distinct(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     partial: bool,
     ctx: &ExecutionContext<'_>,
@@ -869,9 +953,11 @@ fn execute_distinct(
     let schema = input.schema();
     let (rows, mut profile) = if schema.fields.is_empty() {
         let (source, mut steps) = decompose_pipeline(input, ctx, vec![])?;
+        let metrics = OperatorMetrics::new_arc();
+        ctx.register_flow_plan(plan, &metrics);
         steps.push(StreamStep::Limit {
             ordered_input: false,
-            op: LimitOp::new(0, Some(1), OperatorMetrics::new_arc()),
+            op: LimitOp::new(0, Some(1), metrics),
             name: "DistinctExec".into(),
         });
         let pipe = run_decomposed_pipeline(source, steps, false, PipelineSinkKind::Collect, ctx)?;
@@ -883,6 +969,7 @@ fn execute_distinct(
         let positional = schema.with_global_ids();
         execute_grouping(
             GroupingRequest {
+                plan: Some(plan),
                 input,
                 group_exprs: positional.fields.iter().map(goose_ir::col_ref).collect(),
                 aggr_exprs: &[],
@@ -902,6 +989,7 @@ fn execute_distinct(
 }
 
 fn execute_set_operation(
+    plan: &PhysicalPlan,
     inputs: &[PhysicalPlan],
     op: SetOp,
     all: bool,
@@ -915,6 +1003,7 @@ fn execute_set_operation(
     }
     let t0 = Instant::now();
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let resources = SetResources {
         pool: ctx.memory_pool.clone(),
         spill: ctx.spill_runtime.clone(),
@@ -982,6 +1071,7 @@ impl RootBatches {
     ) -> exn::Result<Self, ExecError> {
         if let PhysicalPlan::Sort { input, exprs } = plan {
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             let (rows, profile) = run_sort(
                 input,
                 exprs,
@@ -1015,11 +1105,12 @@ impl RootBatches {
 }
 
 fn execute_sort_node(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    execute_sort_node_with_spill_output(input, exprs, ctx, false)
+    execute_ordered_sort(Some(plan), input, exprs, ctx, false, 0, None)
 }
 
 fn execute_sort_node_with_spill_output(
@@ -1028,10 +1119,11 @@ fn execute_sort_node_with_spill_output(
     ctx: &ExecutionContext<'_>,
     spill_output: bool,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    execute_ordered_sort(input, exprs, ctx, spill_output, 0, None)
+    execute_ordered_sort(None, input, exprs, ctx, spill_output, 0, None)
 }
 
 fn execute_ordered_sort(
+    plan: Option<&PhysicalPlan>,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
     ctx: &ExecutionContext<'_>,
@@ -1044,6 +1136,10 @@ fn execute_ordered_sort(
     } else {
         SortOutput::Buffer
     };
+    let metrics = OperatorMetrics::new_arc();
+    if let Some(plan) = plan {
+        ctx.register_flow_plan(plan, &metrics);
+    }
     run_sort(
         input,
         exprs,
@@ -1051,7 +1147,7 @@ fn execute_ordered_sort(
         output,
         false,
         skip..fetch.unwrap_or(usize::MAX),
-        OperatorMetrics::new_arc(),
+        metrics,
     )
 }
 
@@ -1104,6 +1200,7 @@ fn run_sort(
 }
 
 fn execute_ordered_topn(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     exprs: &[SortExpr],
     fetch: usize,
@@ -1118,9 +1215,10 @@ fn execute_ordered_topn(
         && matches!(input, PhysicalPlan::Scan { spec } if ctx.catalog.get(&spec.table_name)
             .and_then(|src| src.row_count_upper_bound()).is_some_and(|rows| rows <= fetch as u64))
     {
-        return execute_ordered_sort(input, exprs, ctx, false, skip, Some(fetch));
+        return execute_ordered_sort(Some(plan), input, exprs, ctx, false, skip, Some(fetch));
     }
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let sort_exprs = Arc::new(exprs.to_vec());
     let schema = Arc::new(input.schema());
     let pipe_res = run_streaming_pipeline(
@@ -1169,10 +1267,12 @@ fn ordered_range(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
     match input.as_ref() {
         PhysicalPlan::Sort { .. } => *skip > 0 || fetch.is_some_and(|n| n > 0),
         PhysicalPlan::TopN {
-            input,
+            input: topn_in,
             exprs,
             fetch,
-        } if *skip > 0 => grouped_topk::GroupedTopK::plan(input, exprs, *fetch, ctx).is_none(),
+        } if *skip > 0 => {
+            grouped_topk::GroupedTopK::plan(input, topn_in, exprs, *fetch, ctx).is_none()
+        }
         _ => false,
     }
 }
@@ -1203,6 +1303,7 @@ fn configure_sink_writer(
 }
 
 fn execute_sink_node(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     spec: &SinkSpec,
     ctx: &ExecutionContext<'_>,
@@ -1218,6 +1319,7 @@ fn execute_sink_node(
     let input_schema = Arc::new(input.schema());
     let spec_arc = Arc::new(spec.clone());
     let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
     let worker_id = ctx.worker_shard.map_or(0, |(w, _)| w);
     let is_staged = ctx.staged_sink_run_id.is_some();
     if !is_staged {
@@ -1381,27 +1483,35 @@ fn execute_node_stream(
             partition_limit,
             schema,
         } if !steps::streams_row_numbers(plan) => {
-            execute_window(input, window_exprs, *partition_limit, schema, ctx)
+            execute_window(plan, input, window_exprs, *partition_limit, schema, ctx)
         }
         PhysicalPlan::WithCtes { .. } => {
             let cache = ctx
                 .cte_results
                 .ok_or_else(|| ExecError::internal("Missing query-scoped CTE cache"))?;
-            execute_node_stream(cache.register_root_ctes(plan), ctx, sink_summary)
+            execute_node_stream(
+                cache.register_root_ctes(plan, ctx.flow_registry.as_deref()),
+                ctx,
+                sink_summary,
+            )
         }
-        PhysicalPlan::CteRef { id, schema, .. } => execute_cte_ref(*id, schema, ctx, sink_summary),
+        PhysicalPlan::CteRef { id, schema, .. } => {
+            execute_cte_ref(plan, *id, schema, ctx, sink_summary)
+        }
         PhysicalPlan::Limit { input, skip, fetch } if ordered_range(plan, ctx) => {
             let end = fetch.map(|n| skip.saturating_add(n));
             let (out, child) = match &**input {
-                PhysicalPlan::Sort { input, exprs } => {
-                    execute_ordered_sort(input, exprs, ctx, false, *skip, end)?
-                }
+                PhysicalPlan::Sort {
+                    input: sort_in,
+                    exprs,
+                } => execute_ordered_sort(Some(input), sort_in, exprs, ctx, false, *skip, end)?,
                 PhysicalPlan::TopN {
-                    input,
+                    input: topn_in,
                     exprs,
                     fetch: top,
                 } => execute_ordered_topn(
                     input,
+                    topn_in,
                     exprs,
                     (*top).min(end.unwrap_or(usize::MAX)),
                     *skip,
@@ -1410,6 +1520,7 @@ fn execute_node_stream(
                 _ => unreachable!(),
             };
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             metrics.add_rows_out(out.num_rows() as u64);
             metrics.add_batches_out(out.num_batches() as u64);
             Ok((
@@ -1451,6 +1562,7 @@ fn execute_node_stream(
             schema,
             ..
         } => execute_cascading_rollup(
+            plan,
             input,
             group_exprs,
             aggr_exprs,
@@ -1470,6 +1582,7 @@ fn execute_node_stream(
             schema,
         } => execute_grouping(
             GroupingRequest {
+                plan: Some(plan),
                 input,
                 group_exprs: group_exprs.clone(),
                 aggr_exprs,
@@ -1488,22 +1601,25 @@ fn execute_node_stream(
             exprs,
             fetch,
         } => {
-            if let Some(grouped) = grouped_topk::GroupedTopK::plan(input, exprs, *fetch, ctx) {
+            if let Some(grouped) = grouped_topk::GroupedTopK::plan(plan, input, exprs, *fetch, ctx)
+            {
                 return grouped.execute(ctx);
             }
-            if let Some(result) = grouped_topk::rank_complete_groups(input, exprs, *fetch, ctx) {
+            if let Some(result) =
+                grouped_topk::rank_complete_groups(plan, input, exprs, *fetch, ctx)
+            {
                 return result;
             }
-            execute_ordered_topn(input, exprs, *fetch, 0, ctx)
+            execute_ordered_topn(plan, input, exprs, *fetch, 0, ctx)
         }
-        PhysicalPlan::Sort { input, exprs } => execute_sort_node(input, exprs, ctx),
-        PhysicalPlan::Distinct { input, partial } => execute_distinct(input, *partial, ctx),
+        PhysicalPlan::Sort { input, exprs } => execute_sort_node(plan, input, exprs, ctx),
+        PhysicalPlan::Distinct { input, partial } => execute_distinct(plan, input, *partial, ctx),
         PhysicalPlan::SetOperation {
             inputs,
             op,
             all,
             schema,
-        } => execute_set_operation(inputs, *op, *all, schema, ctx),
+        } => execute_set_operation(plan, inputs, *op, *all, schema, ctx),
         PhysicalPlan::Union { inputs, schema } => {
             filter_lineage::union(inputs, schema, &[], ctx, sink_summary)
         }
@@ -1512,6 +1628,7 @@ fn execute_node_stream(
             partitioning,
         } => {
             let metrics = OperatorMetrics::new_arc();
+            ctx.register_flow_plan(plan, &metrics);
             let t0 = Instant::now();
             let (in_batches, child_prof) = execute_node_stream(input, ctx, sink_summary)?;
             let rr = AtomicUsize::new(0);
@@ -1544,7 +1661,7 @@ fn execute_node_stream(
             ))
         }
         PhysicalPlan::Sink { input, spec } => {
-            let (batches, profile) = execute_sink_node(input, spec, ctx, sink_summary)?;
+            let (batches, profile) = execute_sink_node(plan, input, spec, ctx, sink_summary)?;
             buffer_profiled_batches(batches, profile, ctx, "SinkOutput")
         }
     }

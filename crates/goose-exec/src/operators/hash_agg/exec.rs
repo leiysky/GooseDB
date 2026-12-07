@@ -432,6 +432,9 @@ impl HashAggExec {
                 .push(Arc::new(Vector::new_constant(value, selected.len())));
         }
         batch.schema = self.output_schema.clone();
+        if crate::flow::is_active() {
+            self.metrics.add_output_bytes(batch.decoded_bytes() as u64);
+        }
         self.metrics.add_rows_out(batch.num_rows as u64);
         self.metrics.add_batches_out(1);
         out.push(batch)
@@ -1676,6 +1679,10 @@ impl HashAggExec {
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let t0 = Instant::now();
         let batches = self.finalize_batches(driver_states, num_drivers, batch_size)?;
+        if crate::flow::is_active() {
+            self.metrics
+                .add_output_bytes(batches.iter().map(|b| b.decoded_bytes() as u64).sum());
+        }
         self.metrics
             .add_rows_out(batches.iter().map(|b| b.num_rows as u64).sum());
         self.metrics.add_batches_out(batches.len() as u64);

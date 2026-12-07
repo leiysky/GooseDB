@@ -489,6 +489,7 @@ pub(super) fn build(
         unreachable!()
     };
     let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
     let start = Instant::now();
     let actual_rows = batches.num_rows();
     let within_ratio = actual_rows as u64 <= spec.witness_rows / 4;
