@@ -292,6 +292,23 @@ impl DistinctSketch {
         let register = &mut self.registers[h as usize & 1023];
         *register = (*register).max(((h >> 10).leading_zeros() - 10 + 1) as u8);
     }
+    fn merge(&mut self, other: &Self) {
+        if other.len <= 32 {
+            for &h in &other.exact[..other.len] {
+                self.add(h);
+            }
+            return;
+        }
+        if self.len <= 32 {
+            for i in 0..self.len {
+                self.update(self.exact[i]);
+            }
+            self.len = 33;
+        }
+        for (dst, &src) in self.registers.iter_mut().zip(&other.registers) {
+            *dst = (*dst).max(src);
+        }
+    }
     fn count(&self) -> usize {
         if self.len <= 32 {
             return self.len;
@@ -309,6 +326,103 @@ impl DistinctSketch {
             raw.ceil() as usize
         }
     }
+}
+
+fn sketch_int_domain(key: &FlatVector, narrow: bool, drivers: usize) -> Option<(i64, i64, usize)> {
+    let len = key.len();
+    let workers = MorselThreadPool::effective_workers(len, 8, drivers);
+    if workers <= 1 {
+        let mut sketch = DistinctSketch::new();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        let full = IntKeyChunk::new(IntKeySource::Flat(key), None, 0..len);
+        visit_int_chunk(&full, narrow, |v| {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sketch.add(goose_ir::hash::hash_u64(v as u64));
+            true
+        })?;
+        return Some((lo, hi, sketch.count()));
+    }
+    let chunk = len.div_ceil(workers);
+    let parts = MorselThreadPool::global().map(workers, workers, |w| {
+        let start = w * chunk;
+        let end = (start + chunk).min(len);
+        let mut sketch = DistinctSketch::new();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        if start < end {
+            let slice = IntKeyChunk::new(IntKeySource::Flat(key), None, start..end);
+            visit_int_chunk(&slice, narrow, |v| {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                sketch.add(goose_ir::hash::hash_u64(v as u64));
+                true
+            })?;
+        }
+        Some((lo, hi, sketch))
+    });
+    let mut sketch = DistinctSketch::new();
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    for part in parts {
+        let (p_lo, p_hi, p_sketch) = part?;
+        lo = lo.min(p_lo);
+        hi = hi.max(p_hi);
+        sketch.merge(&p_sketch);
+    }
+    Some((lo, hi, sketch.count()))
+}
+
+fn sketch_utf8_domain<'a>(
+    views: &'a [goose_vector::StringView],
+    buffers: &'a [goose_vector::StringBuffer],
+    nulls: Option<&goose_vector::Bitmap>,
+    drivers: usize,
+) -> (Option<&'a str>, Option<&'a str>, usize) {
+    let len = views.len();
+    let workers = MorselThreadPool::effective_workers(len, 16, drivers);
+    if workers <= 1 {
+        let mut sketch = DistinctSketch::new();
+        let mut min = None::<&str>;
+        let mut max = None::<&str>;
+        for (i, view) in views.iter().enumerate() {
+            if nulls.is_none_or(|b| b.is_set(i)) {
+                let v = view.as_str(buffers);
+                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
+                min = Some(min.map_or(v, |m| m.min(v)));
+                max = Some(max.map_or(v, |m| m.max(v)));
+            }
+        }
+        return (min, max, sketch.count());
+    }
+    let chunk = len.div_ceil(workers);
+    let parts = MorselThreadPool::global().map(workers, workers, |w| {
+        let start = w * chunk;
+        let end = (start + chunk).min(len);
+        let mut sketch = DistinctSketch::new();
+        let mut min = None::<&str>;
+        let mut max = None::<&str>;
+        for (offset, view) in views[start..end].iter().enumerate() {
+            if nulls.is_none_or(|b| b.is_set(start + offset)) {
+                let v = view.as_str(buffers);
+                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
+                min = Some(min.map_or(v, |m| m.min(v)));
+                max = Some(max.map_or(v, |m| m.max(v)));
+            }
+        }
+        (min, max, sketch)
+    });
+    let mut sketch = DistinctSketch::new();
+    let mut min = None::<&str>;
+    let mut max = None::<&str>;
+    for (p_min, p_max, p_sketch) in parts {
+        if let Some(v) = p_min {
+            min = Some(min.map_or(v, |m| m.min(v)));
+        }
+        if let Some(v) = p_max {
+            max = Some(max.map_or(v, |m| m.max(v)));
+        }
+        sketch.merge(&p_sketch);
+    }
+    (min, max, sketch.count())
 }
 
 impl HashJoinTable {
@@ -353,15 +467,8 @@ impl HashJoinTable {
                     .filter(|&i| nulls.as_ref().is_none_or(|b| b.is_set(i)))
                     .map(|i| views[i].as_str(buffers))
             };
-            let mut sketch = DistinctSketch::new();
-            let mut min = None::<&str>;
-            let mut max = None::<&str>;
-            for v in strings() {
-                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
-                min = Some(min.map_or(v, |m| m.min(v)));
-                max = Some(max.map_or(v, |m| m.max(v)));
-            }
-            let distinct = sketch.count();
+            let (min, max, distinct) =
+                sketch_utf8_domain(views, buffers, nulls.as_ref(), self.drivers);
             if distinct == 0 {
                 return Some(RuntimeFilter::empty(name));
             }
@@ -387,7 +494,6 @@ impl HashJoinTable {
             (DataType::Decimal(_, s), DataType::Decimal(_, t)) if s == t => {}
             _ => return None,
         }
-        let full = IntKeyChunk::new(IntKeySource::Flat(key), None, 0..key.len());
         let direct = (!matches!(key, FlatVector::Decimal128 { .. }))
             .then(|| table.direct_domain())
             .flatten()
@@ -397,15 +503,7 @@ impl HashJoinTable {
         let (lo, hi, distinct) = if let Some(d) = direct {
             d
         } else {
-            let mut sketch = DistinctSketch::new();
-            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-            visit_int_chunk(&full, narrow, |v| {
-                lo = lo.min(v);
-                hi = hi.max(v);
-                sketch.add(goose_ir::hash::hash_u64(v as u64));
-                true
-            })?;
-            (lo, hi, sketch.count())
+            sketch_int_domain(key, narrow, self.drivers)?
         };
         if lo > hi {
             return Some(RuntimeFilter::empty_for_type(name, target));
@@ -502,5 +600,85 @@ impl HashJoinTable {
         } else {
             (sel < super::RF_MAX_SELECTIVITY).then_some(range)
         }
+    }
+}
+
+#[cfg(test)]
+mod sketch_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_distinct_sketch_matches_sequential_exact_mixed_and_hll() {
+        for total_unique in [0usize, 1, 16, 32, 33, 64, 5_000] {
+            let hashes: Vec<u64> = (0..total_unique * 3)
+                .map(|i| goose_ir::hash::hash_u64((i % total_unique.max(1)) as u64))
+                .collect();
+            let mut seq = DistinctSketch::new();
+            for &h in &hashes {
+                seq.add(h);
+            }
+            for parts in [2usize, 3, 7] {
+                let mut merged = DistinctSketch::new();
+                let chunk = hashes.len().div_ceil(parts).max(1);
+                for slice in hashes.chunks(chunk) {
+                    let mut local = DistinctSketch::new();
+                    for &h in slice {
+                        local.add(h);
+                    }
+                    merged.merge(&local);
+                }
+                assert_eq!(
+                    merged.count(),
+                    seq.count(),
+                    "unique={total_unique} parts={parts}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_sketch_domains_match_serial_int_and_utf8() {
+        // Large Int64 vector (> 65,536 rows so effective_workers > 1) with NULLs and duplicates.
+        let n = 80_000usize;
+        let vals: Vec<i64> = (0..n).map(|i| ((i * 37) % 12_345) as i64 - 500).collect();
+        let nulls =
+            goose_vector::Bitmap::from_bools(&(0..n).map(|i| i % 13 != 0).collect::<Vec<_>>());
+        let key = FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(vals),
+            nulls: Some(nulls),
+        };
+        for narrow in [false, true] {
+            assert_eq!(
+                sketch_int_domain(&key, narrow, 4),
+                sketch_int_domain(&key, narrow, 1),
+                "narrow={narrow}"
+            );
+        }
+
+        // Large Utf8 vector (> 65,536 rows) with NULLs and duplicates.
+        let strs: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i % 11 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("k-{:05}", (i * 19) % 4_000))
+                }
+            })
+            .collect();
+        let utf8 = Vector::from_scalars(&DataType::Utf8, &strs)
+            .unwrap()
+            .to_flat();
+        let FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        } = &utf8
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            sketch_utf8_domain(views, buffers, nulls.as_ref(), 4),
+            sketch_utf8_domain(views, buffers, nulls.as_ref(), 1)
+        );
     }
 }
