@@ -14,10 +14,14 @@
 
 import type { Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme-without-fonts'
+import ArchDiagram from './components/ArchDiagram.vue'
 import Layout from './Layout.vue'
 import './style.css'
 
 export default {
   extends: DefaultTheme,
   Layout,
+  enhanceApp({ app }) {
+    app.component('ArchDiagram', ArchDiagram)
+  },
 } satisfies Theme

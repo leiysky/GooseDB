@@ -53,3 +53,17 @@ source: /contributing/doc-style
 ## 8. 重写时不丢信息
 - 每次重写附一份对照清单：原文每条事实 → 新位置（页面和小节），或标明「删除：理由」。
 - 删除只允许三种理由：与代码不符（附代码位置）、重复、属于历史。
+
+## 9. 架构图规范
+- `goosedb.org` 的结构化架构图统一定义在 `docs/.vitepress/diagrams/catalog.ts`，并在 Markdown 页面中通过全局组件 `<ArchDiagram id="..." />` 嵌入；不要在正文里手写像素坐标或内联 SVG。
+- 从 `docs/.vitepress/diagrams/types.ts` 的三种声明式布局中择一使用：
+  - `pipeline`：有序阶段流水线，支持阶段内并行子项与反馈回路。
+  - `layers`：纵向分层架构栈，支持分层标签、权重卡片与强约束边界分割线。
+  - `topology`：基于网格坐标 `(col, row)` 的区域分组、类型化节点与正交路由连线。
+- 每张图必须提供唯一的 kebab-case `id`、`title` 与无障碍 `description`，图中所有 crate 名称、算子与协议必须与代码一致。
+- 提交前运行校验与站点构建：
+
+```bash
+node docs/scripts/check-diagrams.mjs
+npm --prefix docs run build
+```

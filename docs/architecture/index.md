@@ -7,6 +7,8 @@ description: How GooseDB is built — crate boundaries, SQL front end, vectorize
 
 These pages explain how GooseDB is built, one topic per page. Start with [ARCHITECTURE.md](https://github.com/leiysky/GooseDB/blob/main/ARCHITECTURE.md) for the end-to-end data-flow diagram and the role of each crate; the pages below hold the details. Terms are defined in the [Glossary](/reference/glossary).
 
+<ArchDiagram id="query-lifecycle" />
+
 | Page | What it covers |
 | --- | --- |
 | [Crate boundaries](/architecture/crates) | Allowed dependencies, host access, library code rules. |

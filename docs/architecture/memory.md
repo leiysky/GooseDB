@@ -2,6 +2,8 @@
 
 Every query runs within a memory budget. Operators reserve memory before they allocate it. When a reservation is refused, an operator that supports spilling writes part of its state to disk and continues. This keeps a large query from taking down the process, and lets one worker run many queries at once.
 
+<ArchDiagram id="memory-and-spill" />
+
 ## Memory pools
 
 A memory pool (`MemoryPool`) tracks reserved bytes against a limit. Pools form a tree: a query pool sits under a worker pool, and a stage pool under a query pool.

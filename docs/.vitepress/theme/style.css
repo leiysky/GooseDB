@@ -1444,3 +1444,582 @@ body .VPLocalSearchBox .shell {
 .blog-tag-section {
   margin-top: 1.5rem;
 }
+
+/* =========================================================================
+ * Architecture Diagrams (ArchDiagram.vue)
+ * ========================================================================= */
+.arch-diagram-card {
+  margin: 22px 0;
+  border: var(--bw) solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+}
+
+.arch-diagram-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 18px;
+  padding: 12px 16px;
+  border-bottom: var(--bw) solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.arch-diagram-hd-main {
+  min-width: 0;
+}
+
+.arch-diagram-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.arch-diagram-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: var(--bw) solid var(--border);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--brand-text);
+  font: 800 10px/1.4 var(--font-mono);
+  letter-spacing: normal;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.arch-diagram-title {
+  color: var(--ink);
+  font: 800 14px/1.3 var(--font-display);
+  letter-spacing: normal;
+}
+
+.arch-diagram-sub {
+  margin: 3px 0 0 !important;
+  color: var(--ink-2);
+  font: 500 11.5px/1.4 var(--font-mono);
+  letter-spacing: normal;
+}
+
+.arch-diagram-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  color: var(--ink-2);
+  font: 600 11px/1.3 var(--font-mono);
+  letter-spacing: normal;
+}
+
+.arch-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.arch-legend-swatch {
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.arch-legend-swatch.is-solid {
+  width: 16px;
+  height: 2px;
+  background: var(--border);
+}
+
+.arch-legend-swatch.is-dashed {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--ink-muted);
+}
+
+.arch-legend-swatch.is-accent {
+  width: 16px;
+  height: 2px;
+  background: var(--brand-text);
+}
+
+.arch-legend-swatch.is-zone {
+  width: 12px;
+  height: 10px;
+  border: 1.5px dashed var(--border);
+  border-radius: 2px;
+  background: var(--surface-subtle);
+}
+
+.arch-legend-swatch.is-boundary {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--warn);
+}
+
+.arch-legend-swatch.is-box-accent {
+  width: 12px;
+  height: 10px;
+  border: 1.5px solid var(--brand-text);
+  border-radius: 2px;
+  background: var(--accent-soft);
+}
+
+.arch-legend-swatch.is-box-storage {
+  width: 12px;
+  height: 10px;
+  border: 1.5px solid var(--info);
+  border-radius: 2px;
+  background: var(--info-soft);
+}
+
+.arch-legend-swatch.is-box-warn {
+  width: 12px;
+  height: 10px;
+  border: 1.5px solid var(--warn);
+  border-radius: 2px;
+  background: var(--warn-soft);
+}
+
+.arch-diagram-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg);
+  padding: 6px;
+}
+
+.arch-diagram-svg {
+  display: block;
+  width: 100%;
+  min-width: 660px;
+  height: auto;
+  font-family: var(--font-sans);
+  letter-spacing: normal;
+}
+
+.arch-diagram-svg text {
+  letter-spacing: normal;
+}
+
+/* Arrowheads & Edges */
+.arch-arrow-fill-solid { fill: var(--border); }
+.arch-arrow-fill-dashed { fill: var(--ink-muted); }
+.arch-arrow-fill-accent { fill: var(--brand-text); }
+
+.arch-edge-path {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.arch-edge-path.style-solid {
+  stroke: var(--border);
+  stroke-width: 1.65;
+}
+
+.arch-edge-path.style-dashed {
+  stroke: var(--ink-muted);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+.arch-edge-path.style-accent {
+  stroke: var(--brand-text);
+  stroke-width: 2;
+}
+
+.arch-edge-label-bg {
+  fill: var(--surface);
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-edge-label.style-accent .arch-edge-label-bg {
+  stroke: var(--brand-text);
+}
+
+.arch-edge-label-text {
+  fill: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.arch-edge-label.style-accent .arch-edge-label-text {
+  fill: var(--brand-text);
+  font-weight: 700;
+}
+
+/* Topology Zones */
+.arch-zone-rect {
+  fill: var(--surface-subtle);
+  fill-opacity: 0.45;
+  stroke: var(--border);
+  stroke-width: 1.35;
+  stroke-dasharray: 5 4;
+}
+
+.arch-zone.tone-dashed .arch-zone-rect {
+  fill: var(--surface);
+  fill-opacity: 0.45;
+  stroke: var(--ink-muted);
+}
+
+.arch-zone.tone-accent .arch-zone-rect {
+  fill: var(--accent-soft);
+  fill-opacity: 0.45;
+  stroke: var(--brand-text);
+}
+
+.arch-zone.tone-warn .arch-zone-rect {
+  fill: var(--warn-soft);
+  fill-opacity: 0.45;
+  stroke: var(--warn);
+}
+
+.arch-zone-pill {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1.25;
+}
+
+.arch-zone-label {
+  fill: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.arch-zone-badge-bg {
+  fill: var(--surface-subtle);
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-zone-badge {
+  fill: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+/* Layer Bands */
+.arch-band-rect {
+  fill: var(--surface);
+  stroke: var(--border-soft);
+  stroke-width: 1.35;
+}
+
+.arch-band.tone-subtle .arch-band-rect {
+  fill: var(--surface-subtle);
+  fill-opacity: 0.55;
+}
+
+.arch-band.tone-accent .arch-band-rect {
+  fill: var(--accent-soft);
+  fill-opacity: 0.42;
+  stroke: var(--brand-text);
+  stroke-opacity: 0.5;
+}
+
+.arch-band.tone-dashed .arch-band-rect {
+  fill: transparent;
+  stroke: var(--ink-muted);
+  stroke-dasharray: 4 3;
+}
+
+.arch-band-sep {
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-band-title {
+  fill: var(--ink);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.arch-band-tag-bg {
+  fill: var(--surface);
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-band.tone-accent .arch-band-tag-bg {
+  stroke: var(--brand-text);
+}
+
+.arch-band-tag {
+  fill: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.arch-band.tone-accent .arch-band-tag {
+  fill: var(--brand-text);
+}
+
+/* Strict Boundary Dividers */
+.arch-divider-line {
+  stroke: var(--warn);
+  stroke-width: 1.6;
+  stroke-dasharray: 6 4;
+}
+
+.arch-divider-line-sub {
+  stroke: var(--warn);
+  stroke-width: 1;
+  stroke-opacity: 0.4;
+}
+
+.arch-divider.tone-accent .arch-divider-line,
+.arch-divider.tone-accent .arch-divider-line-sub {
+  stroke: var(--brand-text);
+}
+
+.arch-divider.tone-border .arch-divider-line,
+.arch-divider.tone-border .arch-divider-line-sub {
+  stroke: var(--border);
+}
+
+.arch-divider-pill {
+  fill: var(--surface);
+  stroke: var(--warn);
+  stroke-width: 1.5;
+}
+
+.arch-divider-text {
+  fill: var(--warn);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.arch-divider.tone-accent .arch-divider-pill {
+  stroke: var(--brand-text);
+}
+
+.arch-divider.tone-accent .arch-divider-text {
+  fill: var(--brand-text);
+}
+
+/* Boxes & Nodes */
+.arch-box-shadow {
+  fill: var(--shadow);
+  fill-opacity: 0.14;
+}
+
+html[data-palette="dark"] .arch-box-shadow,
+html.dark .arch-box-shadow {
+  fill-opacity: 0.45;
+}
+
+.arch-box-base {
+  fill: var(--surface);
+}
+
+.arch-box-rect {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+
+.arch-box.tone-subtle .arch-box-rect {
+  fill: var(--surface-subtle);
+  stroke: var(--border);
+}
+
+.arch-box.tone-accent .arch-box-rect {
+  fill: var(--accent-soft);
+  stroke: var(--brand-text);
+  stroke-width: 1.75;
+}
+
+.arch-box.tone-storage .arch-box-rect {
+  fill: var(--info-soft);
+  stroke: var(--info);
+  stroke-width: 1.6;
+}
+
+.arch-box.tone-info .arch-box-rect {
+  fill: var(--info-soft);
+  stroke: var(--info);
+  stroke-width: 1.5;
+}
+
+.arch-box.tone-warn .arch-box-rect {
+  fill: var(--warn-soft);
+  stroke: var(--warn);
+  stroke-width: 1.65;
+}
+
+.arch-box.tone-dashed .arch-box-rect {
+  fill: var(--surface);
+  stroke: var(--ink-muted);
+  stroke-width: 1.35;
+  stroke-dasharray: 4 3;
+}
+
+.arch-storage-glyph {
+  fill: none;
+  stroke: var(--info);
+  stroke-width: 1.35;
+}
+
+.arch-step-bg {
+  fill: var(--ink);
+}
+
+.arch-box.tone-accent .arch-step-bg {
+  fill: var(--accent);
+}
+
+.arch-step-text {
+  fill: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.arch-box.tone-accent .arch-step-text {
+  fill: var(--accent-ink);
+}
+
+.arch-box-title {
+  fill: var(--ink);
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 800;
+}
+
+.arch-tag-bg {
+  fill: var(--surface-subtle);
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-box.tone-accent .arch-tag-bg {
+  fill: var(--surface);
+  stroke: var(--brand-text);
+  stroke-opacity: 0.65;
+}
+
+.arch-box.tone-storage .arch-tag-bg,
+.arch-box.tone-info .arch-tag-bg {
+  fill: var(--surface);
+  stroke: var(--info);
+  stroke-opacity: 0.55;
+}
+
+.arch-box.tone-warn .arch-tag-bg {
+  fill: var(--surface);
+  stroke: var(--warn);
+  stroke-opacity: 0.65;
+}
+
+.arch-tag-text {
+  fill: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.arch-box.tone-accent .arch-tag-text {
+  fill: var(--brand-text);
+}
+
+.arch-box.tone-storage .arch-tag-text,
+.arch-box.tone-info .arch-tag-text {
+  fill: var(--info);
+}
+
+.arch-box.tone-warn .arch-tag-text {
+  fill: var(--warn);
+}
+
+.arch-box-detail {
+  fill: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.arch-item-dot {
+  fill: var(--brand-text);
+}
+
+.arch-box-item {
+  fill: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Pipeline parallel sub-boxes */
+.arch-subbox-rect {
+  fill: var(--surface);
+  stroke: var(--border-soft);
+  stroke-width: 1.25;
+}
+
+.arch-subbox-title {
+  fill: var(--ink);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.arch-subbox-detail {
+  fill: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+/* Optional callout */
+.arch-callout-rect {
+  fill: var(--surface);
+  stroke: var(--border-soft);
+  stroke-width: 1.25;
+}
+
+.arch-callout-text {
+  fill: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+
+/* Figure caption */
+.arch-diagram-cap {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  letter-spacing: normal;
+}
+
+.arch-diagram-missing {
+  margin: 16px 0;
+  padding: 12px 16px;
+  border: var(--bw) solid var(--err);
+  border-radius: var(--radius);
+  background: var(--err-soft);
+  color: var(--err);
+  font: 600 13px/1.4 var(--font-mono);
+}
+
+@media (max-width: 767px) {
+  .arch-diagram-hd {
+    padding: 10px 12px;
+  }
+  .arch-diagram-cap {
+    padding: 9px 12px;
+    font-size: 12px;
+  }
+}

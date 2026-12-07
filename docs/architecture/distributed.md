@@ -2,6 +2,8 @@
 
 A distributed query runs on a coordinator and a set of workers. The coordinator plans the query and splits the physical plan into *stages*: a stage is a part of the plan that runs on workers without moving rows between machines. Stages are connected by exchanges, which move rows between workers. Workers keep no state between queries, so any worker can run any stage and a failed stage can be retried elsewhere. The stage runtime lives in `goose-exec/src/distributed/`; the coordinator service is in `goose-control` (see [Coordinator service](coordinator.md)).
 
+<ArchDiagram id="distributed-cluster" />
+
 ## Stage graph
 
 The coordinator compiles the plan into a stage graph (`StageDag`). Each edge says what a stage waits for: its input data, a filter from another stage, or a decision made at run time.

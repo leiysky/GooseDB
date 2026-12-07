@@ -61,3 +61,18 @@ Applies to `README.md`, `ARCHITECTURE.md`, every page under `docs/`, and `CHANGE
 
 - When reorganizing or rewriting documentation, keep a mapping from every original fact to its new home (page and section), or record an explicit deletion reason.
 - Only three deletion reasons are allowed: contradicts the code (cite the file), duplicate, or historical narration.
+
+## 9. Architecture Diagrams
+
+- Structured diagrams on `goosedb.org` live in `docs/.vitepress/diagrams/catalog.ts` and render through the global `<ArchDiagram id="..." />` component. Do not hand-code pixel coordinates or raw inline SVG in Markdown pages.
+- Choose one of the three declarative layouts defined in `docs/.vitepress/diagrams/types.ts`:
+  - `pipeline` — ordered stage chains with optional parallel sub-items and a feedback loop.
+  - `layers` — vertical architectural stacks with named bands, weighted boxes, and strict boundary dividers.
+  - `topology` — grid-placed zones (`(col, row)` coordinates), typed nodes, and orthogonally routed connectors.
+- Every diagram must specify a unique kebab-case `id`, `title`, and accessible `description`, and every crate name, operator, or protocol must match the codebase.
+- Validate all diagram definitions and Markdown references before committing:
+
+```bash
+node docs/scripts/check-diagrams.mjs
+npm --prefix docs run build
+```

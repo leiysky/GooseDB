@@ -4,6 +4,8 @@ GooseDB is a Cargo workspace of 13 crates plus the `xtask` build helper. The spl
 
 The minimum supported Rust version is 1.98 (`rust-version` in the workspace `Cargo.toml`).
 
+<ArchDiagram id="crate-boundaries" />
+
 ## How the rules are enforced
 
 `cargo x lint` checks every crate's normal dependencies against a policy in `xtask/src/policy.rs`. A normal dependency is one that is not a dev- or build-dependency; only these shape the shipped code.
