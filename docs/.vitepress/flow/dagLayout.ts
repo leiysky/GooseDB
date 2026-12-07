@@ -389,6 +389,27 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         path = `M ${x1} ${y1} L ${x2} ${y2}`
         labelX = x1 + 6
         labelY = (y1 + y2) / 2
+      } else if (
+        isBuildEdge &&
+        src.col < dst.col &&
+        src.row < dst.row &&
+        !positionedNodes.some(
+          (n) =>
+            (n.row === src.row && n.col > src.col && n.col <= dst.col) ||
+            (n.col === dst.col && n.row >= src.row && n.row < dst.row),
+        )
+      ) {
+        // Build branch above-left with clear drop lane: exit right from src and enter dst's top center
+        // so it never collides with dst's horizontal probe input on the left edge.
+        orientation = 'curved'
+        const x1 = src.x + src.width
+        const y1 = src.y + src.height / 2
+        const x2 = dst.x + dst.width / 2
+        const y2 = dst.y
+        const midY = y1 + (y2 - y1) * 0.55
+        path = `M ${x1} ${y1} C ${x2} ${y1}, ${x2} ${midY}, ${x2} ${y2}`
+        labelX = x2 + 6
+        labelY = (y1 + y2) / 2
       } else {
         // Smooth cubic Bezier for bushy or multi-row connections.
         orientation = 'curved'

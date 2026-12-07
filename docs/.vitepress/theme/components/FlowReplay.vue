@@ -60,18 +60,23 @@ const arrowActiveId = `${svgUid}-arrow-active`
 const gapPatternId = `${svgUid}-gap-hatch`
 const nodeShadowId = `${svgUid}-node-shadow`
 
-const PRESETS: Record<PresetKey, { path: string; labelEn: string; labelZh: string; defaultT: number }> = {
+const PRESETS: Record<
+  PresetKey,
+  { path: string; labelEn: string; labelZh: string; queryLabel: string; defaultT: number }
+> = {
   q1: {
-    path: '/samples/flow/q1.mock.jsonl',
+    path: '/samples/flow/q1.real.jsonl',
     labelEn: 'TPC-H Q1',
     labelZh: 'TPC-H Q1',
-    defaultT: 1200,
+    queryLabel: 'TPC-H Q1 (SF100)',
+    defaultT: 1519,
   },
   q9: {
-    path: '/samples/flow/q9.mock.jsonl',
+    path: '/samples/flow/q9.real.jsonl',
     labelEn: 'TPC-H Q9',
     labelZh: 'TPC-H Q9',
-    defaultT: 2800,
+    queryLabel: 'TPC-H Q9 (SF100)',
+    defaultT: 13423,
   },
 }
 
@@ -138,6 +143,17 @@ function stepBy(deltaSteps: number) {
   if (!trace.value) return
   stopPlayback()
   const stepMs = trace.value.header.sample_ms
+  if (!cursorState.value.inGlobalGap && trace.value.timestamps.length > 0) {
+    const curIdx = cursorState.value.frameIndex
+    const nextIdx = curIdx + deltaSteps
+    if (nextIdx >= 0 && nextIdx < trace.value.timestamps.length) {
+      const dt = Math.abs(trace.value.timestamps[nextIdx] - trace.value.timestamps[curIdx])
+      if (dt <= stepMs * 1.5) {
+        currentTimeMs.value = trace.value.timestamps[nextIdx]
+        return
+      }
+    }
+  }
   const snapped = Math.round(currentTimeMs.value / stepMs) * stepMs
   const target = Math.max(trace.value.minT, Math.min(trace.value.maxT, snapped + deltaSteps * stepMs))
   currentTimeMs.value = target
@@ -285,11 +301,39 @@ function isOpCompleted(op: OperatorAggregateAtTime | null): boolean {
   return op.progress >= 0.999 && !op.active
 }
 
+const headerQueryLabel = computed(() => {
+  if (customFileName.value) return customFileName.value
+  if (trace.value?.header.query) return trace.value.header.query
+  if (activeSource.value !== 'custom') return PRESETS[activeSource.value].queryLabel
+  if (trace.value?.header.queryHash) return `query ${trace.value.header.queryHash.slice(0, 8)}`
+  return 'query'
+})
+
+function effectiveSingleInputRates(op: OperatorAggregateAtTime): {
+  bytesInPerS: number | null
+  rowsInPerS: number | null
+} {
+  let bytesInPerS = op.bytes_in_per_s
+  let rowsInPerS = op.rows_in_per_s
+  if (!trace.value || !currentFrame.value) return { bytesInPerS, rowsInPerS }
+  const planNode = trace.value.header.plan.find((n) => n.id === op.op)
+  if (!planNode || planNode.children.length !== 1) return { bytesInPerS, rowsInPerS }
+  const upstream = currentFrame.value.operators[planNode.children[0]]
+  if (!upstream) return { bytesInPerS, rowsInPerS }
+  if (bytesInPerS !== null && upstream.bytes_out_per_s !== null && bytesInPerS > upstream.bytes_out_per_s) {
+    bytesInPerS = upstream.bytes_out_per_s
+  }
+  if (rowsInPerS !== null && upstream.rows_out_per_s !== null && rowsInPerS > upstream.rows_out_per_s) {
+    rowsInPerS = upstream.rows_out_per_s
+  }
+  return { bytesInPerS, rowsInPerS }
+}
+
 function nodeRateLabel(op: OperatorAggregateAtTime | null): string {
   if (!op) return ''
   if (cursorState.value.inGlobalGap || op.has_gap) return isZh.value ? '采样缺口' : 'sample gap'
   const outRate = op.bytes_out_per_s
-  const inRate = op.bytes_in_per_s
+  const inRate = effectiveSingleInputRates(op).bytesInPerS
   if (outRate !== null && outRate >= 1000) {
     return formatByteRate(outRate)
   }
@@ -363,6 +407,13 @@ const inspectedSplitInputs = computed<{
   return { probe, builds }
 })
 
+const inspectedSingleInputRates = computed(() => {
+  if (!inspectedOp.value || cursorState.value.inGlobalGap) {
+    return { bytesInPerS: null as number | null, rowsInPerS: null as number | null }
+  }
+  return effectiveSingleInputRates(inspectedOp.value.op)
+})
+
 function toggleSelectOp(node: PositionedNode) {
   selectedOpId.value = selectedOpId.value === node.id ? null : node.id
 }
@@ -382,6 +433,8 @@ const workerCount = computed(() => trace.value?.header.workers.length ?? 0)
 
 const laneHeight = computed(() => {
   const n = workerCount.value
+  if (n <= 1) return 84
+  if (n <= 2) return 60
   if (n <= 4) return 44
   if (n <= 8) return 34
   return 26
@@ -667,7 +720,11 @@ const perWorkerPeakMem = computed(() => {
           </span>
         </div>
         <p v-if="trace" class="bench-sub">
-          <span>{{ customFileName || trace.header.query }}</span>
+          <span>{{ headerQueryLabel }}</span>
+          <template v-if="trace.header.commit">
+            <span>·</span>
+            <span>commit {{ trace.header.commit }}</span>
+          </template>
           <span>·</span>
           <span>{{ trace.header.format }}</span>
           <span>·</span>
@@ -676,7 +733,13 @@ const perWorkerPeakMem = computed(() => {
           </span>
           <span>·</span>
           <span>
-            {{ isZh ? `${trace.header.workers.length} 个 worker` : `${trace.header.workers.length} workers` }}
+            {{
+              isZh
+                ? `${trace.header.workers.length} 个 worker`
+                : trace.header.workers.length === 1
+                  ? '1 worker'
+                  : `${trace.header.workers.length} workers`
+            }}
           </span>
           <span>·</span>
           <span>{{ trace.header.sample_ms }} ms {{ isZh ? '采样' : 'cadence' }}</span>
@@ -818,13 +881,26 @@ const perWorkerPeakMem = computed(() => {
         <div class="bench-kpi">
           <dt>
             <span class="swatch swatch-mem" />
-            {{ isZh ? '内存占用 (Memory)' : 'Memory (mem_bytes)' }}
+            {{ isZh ? '内存预留（pool reserved）' : 'Memory (pool reserved)' }}
           </dt>
           <dd class="bench-kpi-val">
             <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_mem_bytes) }}</span>
           </dd>
           <dd class="bench-kpi-note">
-            {{ isZh ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem)}` : `per-worker peak ${formatBytes(perWorkerPeakMem)}` }}
+            <template v-if="!cursorState.inGlobalGap && currentFrame.total_prefetch_bytes > 0">
+              {{
+                isZh
+                  ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem)} · 预取 ${formatBytes(currentFrame.total_prefetch_bytes)} · 不含扫描缓冲与 RSS`
+                  : `per-worker peak ${formatBytes(perWorkerPeakMem)} · prefetch ${formatBytes(currentFrame.total_prefetch_bytes)} · excludes scan/RSS`
+              }}
+            </template>
+            <template v-else>
+              {{
+                isZh
+                  ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem)} · 不含扫描缓冲与 RSS`
+                  : `per-worker peak ${formatBytes(perWorkerPeakMem)} · excludes scan/RSS`
+              }}
+            </template>
           </dd>
         </div>
 
@@ -878,8 +954,8 @@ const perWorkerPeakMem = computed(() => {
           <dd class="bench-kpi-note">
             {{
               isZh
-                ? `${currentFrame.cpu_worker_count} worker 均值 CPU ${formatPercent(currentFrame.mean_cpu_busy)}（${trace.header.sample_ms} ms）· 扫描 ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
-                : `${currentFrame.cpu_worker_count}-worker mean CPU ${formatPercent(currentFrame.mean_cpu_busy)} (${trace.header.sample_ms} ms) · scan ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
+                ? `${currentFrame.cpu_worker_count === 1 ? '单 worker' : `${currentFrame.cpu_worker_count} worker 均值`} CPU ${formatPercent(currentFrame.mean_cpu_busy)}（${trace.header.sample_ms} ms）· 扫描 ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
+                : `${currentFrame.cpu_worker_count === 1 ? '1-worker' : `${currentFrame.cpu_worker_count}-worker mean`} CPU ${formatPercent(currentFrame.mean_cpu_busy)} (${trace.header.sample_ms} ms) · scan ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
             }}
           </dd>
         </div>
@@ -1156,8 +1232,8 @@ const perWorkerPeakMem = computed(() => {
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '瞬时入速' : 'In rate' }}
-                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_in_per_s) }}</strong>
-                  ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_in_per_s) }})
+                  <strong class="accent-num">{{ formatByteRate(inspectedSingleInputRates.bytesInPerS) }}</strong>
+                  ({{ formatRowRate(inspectedSingleInputRates.rowsInPerS) }})
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '瞬时出速' : 'Out rate' }}
@@ -1203,7 +1279,7 @@ const perWorkerPeakMem = computed(() => {
             <div class="bench-legend">
               <span class="legend-item">
                 <span class="swatch swatch-mem" />
-                {{ isZh ? '内存' : 'Memory' }}
+                {{ isZh ? '内存（pool）' : 'Memory (pool)' }}
               </span>
               <span class="legend-item">
                 <span class="swatch swatch-disk" />
@@ -1367,6 +1443,13 @@ const perWorkerPeakMem = computed(() => {
                   :x="SWIM_PAD_L + SWIM_PLOT_W + 10"
                   :y="lane.y + lane.h / 2 + 4"
                 >
+                  <title v-if="lane.sample && (lane.sample.prefetch_bytes ?? 0) > 0">
+                    {{
+                      isZh
+                        ? `内存预留 ${formatBytes(lane.sample.mem_bytes)} · 预取 ${formatBytes(lane.sample.prefetch_bytes ?? 0)} · CPU ${formatPercent(lane.sample.cpu_busy)}`
+                        : `Pool reserved ${formatBytes(lane.sample.mem_bytes)} · prefetch ${formatBytes(lane.sample.prefetch_bytes ?? 0)} · CPU ${formatPercent(lane.sample.cpu_busy)}`
+                    }}
+                  </title>
                   <template v-if="lane.inGap">
                     {{ isZh ? '采样缺口' : 'sample gap' }}
                   </template>
@@ -1400,10 +1483,10 @@ const perWorkerPeakMem = computed(() => {
       <footer class="bench-foot">
         <p class="bench-method">
           <template v-if="isZh">
-            格式 <code>goose-flow-v0</code>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入实测文件。
+            格式 <code>goose-flow-v0</code>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
           </template>
           <template v-else>
-            Format <code>goose-flow-v0</code>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect real runs.
+            Format <code>goose-flow-v0</code>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
           </template>
         </p>
       </footer>

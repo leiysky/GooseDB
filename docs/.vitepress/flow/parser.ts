@@ -23,8 +23,9 @@ export interface FlowPlanNode {
 export interface FlowHeader {
   format: string
   synthetic: boolean
-  query: string
+  query?: string
   queryHash?: string
+  commit?: string
   sample_ms: number
   workers: string[]
   plan: FlowPlanNode[]
@@ -48,6 +49,7 @@ export interface RawWorkerSample {
   mem_bytes: number
   disk_bytes: number
   s3_bytes_read: number
+  prefetch_bytes?: number
   cpu_busy: number
 }
 
@@ -87,6 +89,7 @@ export interface WorkerSamplePoint {
   mem_bytes: number
   disk_bytes: number
   s3_bytes_read: number
+  prefetch_bytes?: number
   cpu_busy: number
   // Derived S3 interval volume & rate (from adjacent non-gap sample)
   s3_interval_bytes: number
@@ -142,6 +145,7 @@ export interface FlowFrame {
   total_s3_bytes_read: number
   total_s3_interval_bytes: number
   total_s3_bytes_per_s: number | null
+  total_prefetch_bytes: number
   mean_cpu_busy: number
   cpu_worker_count: number
   peak_edge_bytes_per_s: number
@@ -235,13 +239,18 @@ function parseHeader(raw: unknown): FlowHeader {
   const header: FlowHeader = {
     format,
     synthetic: obj.synthetic === true,
-    query: typeof obj.query === 'string' && obj.query.length > 0 ? obj.query : 'query',
     sample_ms: sampleMs,
     workers,
     plan,
   }
+  if (typeof obj.query === 'string' && obj.query.length > 0) {
+    header.query = obj.query
+  }
   if (typeof obj.query_hash === 'string' && obj.query_hash.length > 0) {
     header.queryHash = obj.query_hash
+  }
+  if (typeof obj.commit === 'string' && obj.commit.length > 0) {
+    header.commit = obj.commit
   }
   return header
 }
@@ -301,7 +310,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     timestampSet.add(tMs)
 
     if (rec.op === null || rec.op === undefined) {
-      rawWorkers.push({
+      const sample: RawWorkerSample = {
         t_ms: tMs,
         worker,
         op: null,
@@ -309,7 +318,11 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
         disk_bytes: asNonNegative(rec.disk_bytes),
         s3_bytes_read: asNonNegative(rec.s3_bytes_read),
         cpu_busy: Math.max(0, Math.min(1, asFiniteNumber(rec.cpu_busy, 0))),
-      })
+      }
+      if (typeof rec.prefetch_bytes === 'number' && Number.isFinite(rec.prefetch_bytes)) {
+        sample.prefetch_bytes = asNonNegative(rec.prefetch_bytes)
+      }
+      rawWorkers.push(sample)
     } else if (typeof rec.op === 'string' && rec.op.length > 0) {
       rawOps.push({
         t_ms: tMs,
@@ -436,6 +449,9 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
         s3_bytes_per_s: s3BytesPerS,
         dt_ms: dtMs,
         after_gap: afterGap,
+      }
+      if (cur.prefetch_bytes !== undefined) {
+        point.prefetch_bytes = cur.prefetch_bytes
       }
       points.push(point)
       byTime.set(cur.t_ms, point)
@@ -686,6 +702,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     let totalDisk = 0
     let totalS3Read = 0
     let totalS3Interval = 0
+    let totalPrefetch = 0
     let sumS3Rate = 0
     let validS3Count = 0
     let sumCpu = 0
@@ -702,6 +719,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
         totalDisk += sample.disk_bytes
         totalS3Read += sample.s3_bytes_read
         totalS3Interval += sample.s3_interval_bytes
+        totalPrefetch += sample.prefetch_bytes ?? 0
         if (sample.s3_bytes_per_s !== null) {
           sumS3Rate += sample.s3_bytes_per_s
           validS3Count++
@@ -721,6 +739,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
       total_s3_bytes_read: totalS3Read,
       total_s3_interval_bytes: totalS3Interval,
       total_s3_bytes_per_s: validS3Count > 0 ? sumS3Rate : null,
+      total_prefetch_bytes: totalPrefetch,
       mean_cpu_busy: cpuCount > 0 ? sumCpu / cpuCount : 0,
       cpu_worker_count: cpuCount,
       peak_edge_bytes_per_s: peakEdgeBytesPerS,
