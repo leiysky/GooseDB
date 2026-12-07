@@ -415,17 +415,47 @@ pub(super) fn partial_agg_group_count(mut plan: &PhysicalPlan) -> Option<usize> 
     }
 }
 
-/// Returns true when the pipeline feeding `HashAgg(Final)` starts from a local
+#[derive(Clone, Copy)]
+enum PartialOrigin<'a> {
+    /// Column is provably equal to partial group key `origin`.
+    Direct(usize),
+    /// Column comes from a runtime-verified unique Inner join's build batch whose join key is
+    /// equal to partial group key `origin`. Proving this build column unique (all distinct,
+    /// `<= 1` NULL) makes it injective onto the build row and therefore determines `origin`.
+    BuildCol {
+        origin: usize,
+        table: &'a HashJoinTable,
+        phys_col: usize,
+        col_name: &'a str,
+    },
+}
+
+enum FinalAggUniqueBypass {
+    Direct,
+    BuildColProved {
+        cols: Vec<(String, usize)>,
+        check_ms: f64,
+    },
+    BuildColFallback {
+        reason: &'static str,
+        check_ms: f64,
+    },
+    NotEligible,
+}
+
+/// Checks whether the pipeline feeding `HashAgg(Final)` starts from a local
 /// `HashAgg(Partial)` whose group key remains a proven unique key of the final group columns
-/// after passing only through filters, projections, and runtime-verified unique inner joins.
-fn is_unique_final_agg_pipeline(
+/// after passing only through filters, projections, and runtime-verified unique inner joins
+/// (optionally proving uniqueness of a build-side natural key on `table.build_batch`).
+fn check_unique_final_agg_pipeline(
     input: &PhysicalPlan,
     source: &PipelineSource,
     steps: &[StreamStep],
     final_group_len: usize,
-) -> bool {
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<FinalAggUniqueBypass, ExecError> {
     let Some(partial_k) = partial_agg_group_count(input) else {
-        return false;
+        return Ok(FinalAggUniqueBypass::NotEligible);
     };
     let PipelineSource::Materialized {
         profile_kind,
@@ -433,16 +463,16 @@ fn is_unique_final_agg_pipeline(
         ..
     } = source
     else {
-        return false;
+        return Ok(FinalAggUniqueBypass::NotEligible);
     };
     if *profile_kind != Kind::HashAgg(AggProfile::Partial) || schema.len() < partial_k {
-        return false;
+        return Ok(FinalAggUniqueBypass::NotEligible);
     }
     let mut cur_schema = schema;
-    // Track every alias for each partial group key. A verified one-to-one join can
-    // expose either equal key, and a later projection can keep either copy.
-    let mut origins: Vec<_> = (0..schema.len())
-        .map(|i| (i < partial_k).then_some(i))
+    // Track every alias for each partial group key. A verified one-to-one inner join exposes
+    // the build join key directly and any other build column as a runtime-verifiable key.
+    let mut origins: Vec<Option<PartialOrigin<'_>>> = (0..schema.len())
+        .map(|i| (i < partial_k).then_some(PartialOrigin::Direct(i)))
         .collect();
     for step in steps {
         match step {
@@ -466,12 +496,16 @@ fn is_unique_final_agg_pipeline(
             } => {
                 let Some((build, probe)) = unique_inner_keys(table, probe_keys, probe_schema)
                 else {
-                    return false;
+                    return Ok(FinalAggUniqueBypass::NotEligible);
                 };
                 if output_projection.is_none() && table.right_col_map.is_some() {
-                    return false;
+                    return Ok(FinalAggUniqueBypass::NotEligible);
                 }
-                let equivalent = probe.and_then(|i| origins[i]);
+                let equivalent = probe.and_then(|i| match origins[i] {
+                    Some(PartialOrigin::Direct(o)) => Some(o),
+                    _ => None,
+                });
+                let build_selectable = table.build_batch.selection.is_none();
                 origins = (0..output_schema.len())
                     .map(|slot| {
                         let (left, right) = crate::planner::properties::join_input_slots(
@@ -481,21 +515,103 @@ fn is_unique_final_agg_pipeline(
                         );
                         match left {
                             Some(i) => origins[i],
-                            None if right == Some(build) => equivalent,
-                            _ => None,
+                            None if right == Some(build) => equivalent.map(PartialOrigin::Direct),
+                            None => {
+                                let origin = equivalent?;
+                                if !build_selectable {
+                                    return None;
+                                }
+                                let orig_right = right?;
+                                let phys_col = match &table.right_col_map {
+                                    Some(map) => *map.get(orig_right)?,
+                                    None => orig_right,
+                                };
+                                let field = table.build_batch.schema.fields.get(phys_col)?;
+                                table.build_batch.columns.get(phys_col)?;
+                                Some(PartialOrigin::BuildCol {
+                                    origin,
+                                    table: table.as_ref(),
+                                    phys_col,
+                                    col_name: field.name.as_str(),
+                                })
+                            }
                         }
                     })
                     .collect();
                 cur_schema = output_schema;
             }
-            _ => return false,
+            _ => return Ok(FinalAggUniqueBypass::NotEligible),
         }
     }
     let mut seen = vec![false; partial_k];
+    let mut build_candidates: Vec<Vec<(&HashJoinTable, usize, &str)>> = vec![Vec::new(); partial_k];
     for origin in origins.into_iter().take(final_group_len).flatten() {
-        seen[origin] = true;
+        match origin {
+            PartialOrigin::Direct(o) => seen[o] = true,
+            PartialOrigin::BuildCol {
+                origin,
+                table,
+                phys_col,
+                col_name,
+            } => {
+                let list = &mut build_candidates[origin];
+                if !list
+                    .iter()
+                    .any(|&(t, c, _)| std::ptr::eq(t, table) && c == phys_col)
+                {
+                    list.push((table, phys_col, col_name));
+                }
+            }
+        }
     }
-    seen.into_iter().all(|present| present)
+    if seen.iter().all(|&present| present) {
+        return Ok(FinalAggUniqueBypass::Direct);
+    }
+    for o in 0..partial_k {
+        if !seen[o] && build_candidates[o].is_empty() {
+            return Ok(FinalAggUniqueBypass::NotEligible);
+        }
+    }
+    let t0 = Instant::now();
+    let mut proved_cols = Vec::new();
+    let mut checked_any = false;
+    let mut last_fail = unique::BuildColUniqueCheck::Unsupported;
+    for o in 0..partial_k {
+        if seen[o] {
+            continue;
+        }
+        let mut proved = false;
+        for &(table, phys_col, col_name) in &build_candidates[o] {
+            let col = &table.build_batch.columns[phys_col];
+            let status = unique::verify_build_column_unique(col, table.build_batch.num_rows, ctx)?;
+            checked_any = true;
+            if status == unique::BuildColUniqueCheck::Unique {
+                proved_cols.push((col_name.to_string(), table.build_batch.num_rows));
+                proved = true;
+                break;
+            }
+            if status != unique::BuildColUniqueCheck::Unsupported
+                || last_fail == unique::BuildColUniqueCheck::Unsupported
+            {
+                last_fail = status;
+            }
+        }
+        if !proved {
+            let check_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if !checked_any {
+                return Ok(FinalAggUniqueBypass::NotEligible);
+            }
+            return Ok(FinalAggUniqueBypass::BuildColFallback {
+                reason: last_fail.fallback_reason(),
+                check_ms,
+            });
+        }
+    }
+    let check_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(FinalAggUniqueBypass::BuildColProved {
+        cols: proved_cols,
+        check_ms,
+    })
 }
 
 fn execute_raw_spill_grouping(
@@ -918,6 +1034,67 @@ pub(super) fn execute_grouping_filtered<'plan>(
             .then_some(())?;
         Some((fetch, order, order_slots(output_steps, req.schema, order)?))
     });
+    let metrics = OperatorMetrics::new_arc();
+    let mut unique_bypass_fallback: Option<String> = None;
+    if req.mode == HashAggMode::Final
+        && req.positional_input.is_none()
+        && req.default_groups.is_empty()
+    {
+        let raw_input_schema = req.input.schema();
+        let probe_exec = HashAggExec::new(
+            req.group_exprs.clone(),
+            req.aggr_exprs,
+            &raw_input_schema,
+            req.mode.clone(),
+            Arc::new(req.schema.clone()),
+            ctx.config.aggregate_partitions(),
+            Arc::clone(&metrics),
+        )?
+        .with_memory_pool(ctx.memory_pool.as_ref());
+        if probe_exec.can_finalize_unique_partial(&raw_input_schema) {
+            match check_unique_final_agg_pipeline(
+                req.input,
+                &source,
+                &steps,
+                probe_exec.group_exprs.len(),
+                ctx,
+            )? {
+                FinalAggUniqueBypass::Direct => {
+                    steps.push(StreamStep::UniqueGroup {
+                        agg: Arc::new(probe_exec),
+                        project: None,
+                        kind: agg_kind,
+                        name: format!("{} (unique-passthrough)", req.operator),
+                    });
+                    return Ok(GroupingOutput::Pipeline(source, steps));
+                }
+                FinalAggUniqueBypass::BuildColProved { cols, check_ms } => {
+                    let col_desc = cols
+                        .iter()
+                        .map(|(c, _)| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    let build_rows = cols.first().map_or(0, |(_, n)| *n);
+                    steps.push(StreamStep::UniqueGroup {
+                        agg: Arc::new(probe_exec),
+                        project: None,
+                        kind: agg_kind,
+                        name: format!(
+                            "{} [unique_bypass=proved, col={col_desc}, build_rows={build_rows}, check_ms={check_ms:.2}]",
+                            req.operator
+                        ),
+                    });
+                    return Ok(GroupingOutput::Pipeline(source, steps));
+                }
+                FinalAggUniqueBypass::BuildColFallback { reason, check_ms } => {
+                    unique_bypass_fallback = Some(format!(
+                        "unique_bypass=fallback({reason}), check_ms={check_ms:.2}"
+                    ));
+                }
+                FinalAggUniqueBypass::NotEligible => {}
+            }
+        }
+    }
     let mut dictionaries = Vec::new();
     let (eff_group_exprs, eff_input_schema, eff_agg_schema, deferred_fd) = if let Some(positional) =
         req.positional_input
@@ -952,7 +1129,6 @@ pub(super) fn execute_grouping_filtered<'plan>(
             }
         }
     };
-    let metrics = OperatorMetrics::new_arc();
     // A global result belongs to the Single exchange's first worker. A UNION
     // stage can also run this branch on workers with no input for that exchange.
     let nonowner_global = eff_group_exprs.is_empty()
@@ -969,50 +1145,39 @@ pub(super) fn execute_grouping_filtered<'plan>(
     )?
     .with_memory_pool(ctx.memory_pool.as_ref());
     agg_exec_inner.positional_groups = req.positional_input.is_some();
-    let candidate =
-        if deferred_fd.is_some() || !dictionaries.is_empty() || !req.default_groups.is_empty() {
-            None
-        } else if agg_exec_inner.can_finalize_unique_partial(&eff_input_schema)
-            && is_unique_final_agg_pipeline(
-                req.input,
-                &source,
-                &steps,
-                agg_exec_inner.group_exprs.len(),
-            )
-        {
-            Some(unique::Candidate::Partial)
-        } else if req.positional_input.is_none() {
-            unique::Candidate::new(
-                req.input,
-                req.aggr_exprs,
-                &agg_exec_inner,
-                &eff_input_schema,
-                ctx,
-            )
-        } else {
-            None
-        };
+    let candidate = if deferred_fd.is_some()
+        || !dictionaries.is_empty()
+        || !req.default_groups.is_empty()
+        || unique_bypass_fallback.is_some()
+    {
+        None
+    } else if req.positional_input.is_none() {
+        unique::Candidate::new(
+            req.input,
+            req.aggr_exprs,
+            &agg_exec_inner,
+            &eff_input_schema,
+            ctx,
+        )
+    } else {
+        None
+    };
     let mut source = source;
     if let Some(candidate) = candidate {
-        let proven = if matches!(candidate, unique::Candidate::Partial) {
-            true
-        } else {
-            let collected = run_decomposed_pipeline(
-                source,
-                std::mem::take(&mut steps),
-                false,
-                PipelineSinkKind::Collect,
-                ctx,
-            )?;
-            let GlobalSinkResult::Batches(input) = collected.sink_result else {
-                unreachable!()
-            };
-            let start = Instant::now();
-            let proven = candidate.proven(&input, ctx)?;
-            metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-            source = PipelineSource::replay(input, eff_input_schema.clone(), collected.profile);
-            proven
+        let collected = run_decomposed_pipeline(
+            source,
+            std::mem::take(&mut steps),
+            false,
+            PipelineSinkKind::Collect,
+            ctx,
+        )?;
+        let GlobalSinkResult::Batches(input) = collected.sink_result else {
+            unreachable!()
         };
+        let start = Instant::now();
+        let proven = candidate.proven(&input, ctx)?;
+        metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+        source = PipelineSource::replay(input, eff_input_schema.clone(), collected.profile);
         if proven {
             steps.push(StreamStep::UniqueGroup {
                 agg: Arc::new(agg_exec_inner),
@@ -1147,30 +1312,34 @@ pub(super) fn execute_grouping_filtered<'plan>(
         )?;
         out_batches = completed.finish()?;
     }
+    let mut operator_label = match &deferred_fd {
+        Some(_) if prefix.is_some() => format!(
+            "{} [deferred group keys, ranked rows={}]",
+            req.operator,
+            out_batches.num_rows()
+        ),
+        Some(fd) => format!(
+            "{} [deferred group keys={}]",
+            req.operator,
+            fd.group_slots.len() - fd.reduced_group_len
+        ),
+        None if !dictionaries.is_empty() => {
+            let desc = dictionaries
+                .iter()
+                .map(|d| d.description.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{} [{desc}]", req.operator)
+        }
+        None => req.operator,
+    };
+    if let Some(note) = unique_bypass_fallback {
+        operator_label.push_str(&format!(" [{note}]"));
+    }
     let node_prof = ExecutionProfileNode {
         kind: agg_kind,
         rf_meta: Default::default(),
-        operator: match &deferred_fd {
-            Some(_) if prefix.is_some() => format!(
-                "{} [deferred group keys, ranked rows={}]",
-                req.operator,
-                out_batches.num_rows()
-            ),
-            Some(fd) => format!(
-                "{} [deferred group keys={}]",
-                req.operator,
-                fd.group_slots.len() - fd.reduced_group_len
-            ),
-            None if !dictionaries.is_empty() => {
-                let desc = dictionaries
-                    .iter()
-                    .map(|d| d.description.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                format!("{} [{desc}]", req.operator)
-            }
-            None => req.operator,
-        },
+        operator: operator_label,
         metrics: metrics.snapshot(),
         children: vec![source_profile],
     };
