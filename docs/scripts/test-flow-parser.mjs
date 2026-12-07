@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import {
+  formatByteRate,
+  formatBytes,
+  formatCompactRows,
+  formatExactInt,
+  formatPercent,
+  formatRowRate,
+  formatSignedNumber,
+  formatTimeMs,
+  parseFlowJsonl,
+  resolveTimeCursor,
+} from '../.vitepress/flow/parser.ts'
+import {
+  computeEdgeStrokeWidth,
+  findOverlappingNodes,
+  layoutOperatorDag,
+  splitOperatorLabel,
+} from '../.vitepress/flow/dagLayout.ts'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const docsRoot = path.resolve(__dirname, '..')
+const samplesDir = path.join(docsRoot, 'public/samples/flow')
+
+function testSampleQ1() {
+  const text = readFileSync(path.join(samplesDir, 'q1.mock.jsonl'), 'utf8')
+  const trace = parseFlowJsonl(text)
+
+  assert.equal(trace.header.format, 'goose-flow-v0')
+  assert.equal(trace.header.synthetic, true)
+  assert.equal(trace.header.query, 'tpch-q1')
+  assert.equal(trace.header.sample_ms, 100)
+  assert.deepEqual(trace.header.workers, ['w0', 'w1', 'w2', 'w3'])
+  assert.equal(trace.header.plan.length, 5)
+  assert.equal(trace.timestamps.length, 29)
+  assert.equal(trace.minT, 0)
+  assert.equal(trace.maxT, 2800)
+  assert.equal(trace.globalGaps.length, 0)
+
+  // Verify raw cumulative values are preserved untouched AND exact adjacent rate math holds.
+  const n0w0 = trace.operatorSeries.n0.w0
+  assert.equal(n0w0[0].t_ms, 0)
+  assert.equal(n0w0[0].rows_out, 1420724)
+  assert.equal(n0w0[0].bytes_out, 68194787)
+  assert.equal(n0w0[0].bytes_out_per_s, null, 'first sample has no prior adjacent sample')
+
+  assert.equal(n0w0[1].t_ms, 100)
+  assert.equal(n0w0[1].rows_out, 2978068)
+  assert.equal(n0w0[1].bytes_out, 142947344)
+  const expectedRowsPerS = (2978068 - 1420724) / 0.1
+  const expectedBytesPerS = (142947344 - 68194787) / 0.1
+  assert.ok(Math.abs((n0w0[1].rows_out_per_s ?? 0) - expectedRowsPerS) < 1e-6)
+  assert.ok(Math.abs((n0w0[1].bytes_out_per_s ?? 0) - expectedBytesPerS) < 1e-6)
+
+  // Check mid-execution frame at t=1200ms
+  const cursor = resolveTimeCursor(trace, 1200)
+  assert.equal(cursor.inGlobalGap, false)
+  const frame1200 = trace.frames[cursor.frameIndex]
+  assert.equal(frame1200.t_ms, 1200)
+  assert.ok(frame1200.operators.n0.progress > 0.45 && frame1200.operators.n0.progress < 0.56)
+  assert.ok((frame1200.operators.n0.bytes_out_per_s ?? 0) > 2e9)
+  assert.equal(frame1200.operators.n3.progress, 0)
+
+  // Final frame should reach 100% progress even for tiny-row operators (n3, n4 fallback to bytes_out).
+  const lastFrame = trace.frames[trace.frames.length - 1]
+  for (const node of trace.header.plan) {
+    assert.equal(lastFrame.operators[node.id].progress, 1, `${node.id} reaches 100% at end`)
+  }
+
+  // Layout check for Q1
+  const layout = layoutOperatorDag(trace.header.plan)
+  assert.equal(layout.nodes.length, 5)
+  assert.equal(layout.edges.length, 4)
+  assert.deepEqual(findOverlappingNodes(layout, 16), [])
+  assert.equal(layout.pipelines.length, 2)
+}
+
+function testSampleQ9() {
+  const text = readFileSync(path.join(samplesDir, 'q9.mock.jsonl'), 'utf8')
+  const trace = parseFlowJsonl(text)
+
+  assert.equal(trace.header.format, 'goose-flow-v0')
+  assert.equal(trace.header.synthetic, true)
+  assert.equal(trace.header.query, 'tpch-q9')
+  assert.equal(trace.header.plan.length, 20)
+  assert.equal(trace.timestamps.length, 55)
+  assert.equal(trace.minT, 0)
+  assert.equal(trace.maxT, 5400)
+  assert.equal(trace.globalGaps.length, 0)
+
+  // Mid-execution t=2800ms: build pipelines p0..p4 done, probe pipeline p5 active, p6 waiting.
+  const cursor = resolveTimeCursor(trace, 2800)
+  const frame2800 = trace.frames[cursor.frameIndex]
+  assert.equal(frame2800.t_ms, 2800)
+  for (const buildOp of ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'n10']) {
+    assert.equal(frame2800.operators[buildOp].progress, 1, `build op ${buildOp} done at 2800ms`)
+  }
+  assert.ok(frame2800.operators.n11.active, 'lineitem scan active at 2800ms')
+  assert.ok(frame2800.operators.n12.progress > 0.3 && frame2800.operators.n12.progress < 0.45)
+  assert.equal(frame2800.operators.n18.progress, 0, 'final agg waiting at 2800ms')
+  assert.equal(frame2800.peak_edge_from, 'n17', 'peak directed edge at 2800ms is n17 -> n18')
+  assert.equal(frame2800.peak_edge_to, 'n18', 'peak directed edge target at 2800ms is n18')
+  assert.equal(frame2800.cpu_worker_count, 4, 'mean CPU covers all 4 reporting workers')
+
+  // Layout check for all 20 Q9 nodes — zero overlap with >= 16px margin, zero pipeline box overlap.
+  const layout = layoutOperatorDag(trace.header.plan)
+  assert.equal(layout.nodes.length, 20)
+  assert.equal(layout.edges.length, 19)
+  assert.deepEqual(findOverlappingNodes(layout, 16), [])
+  assert.equal(layout.pipelines.length, 7, 'all 7 Q9 pipelines form disjoint group boxes')
+
+  // Verify pipeline boxes themselves do not overlap.
+  for (let i = 0; i < layout.pipelines.length; i++) {
+    for (let j = i + 1; j < layout.pipelines.length; j++) {
+      const a = layout.pipelines[i]
+      const b = layout.pipelines[j]
+      const sepX = a.x + a.width <= b.x || b.x + b.width <= a.x
+      const sepY = a.y + a.height <= b.y || b.y + b.height <= a.y
+      assert.ok(sepX || sepY, `pipeline boxes P${a.pipeline} and P${b.pipeline} must not overlap`)
+    }
+  }
+}
+
+function testGapDetectionAndNoInterpolation() {
+  // Missing samples between t=200 and t=600 (Δt = 400ms > 1.5 * 100ms), plus synthetic: false, disk & S3 values.
+  const lines = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        synthetic: false,
+        query: 'real-s3-gap-test',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [
+          { id: 'n0', kind: 'ParquetScan', table: 'events', pipeline: 0, children: [] },
+          { id: 'n1', kind: 'Sort', pipeline: 0, children: ['n0'] },
+        ],
+      },
+    }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 1000, rows_out: 1000, bytes_in: 64000, bytes_out: 48000 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n1', kind: 'Sort', rows_in: 1000, rows_out: 0, bytes_in: 48000, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: null, mem_bytes: 100_000_000, disk_bytes: 0, s3_bytes_read: 50_000_000, cpu_busy: 0.8 }),
+
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 2000, rows_out: 2000, bytes_in: 128000, bytes_out: 96000 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: 'n1', kind: 'Sort', rows_in: 2000, rows_out: 0, bytes_in: 96000, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 100, worker: 'w0', op: null, mem_bytes: 140_000_000, disk_bytes: 20_000_000, s3_bytes_read: 90_000_000, cpu_busy: 0.9 }),
+
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 3000, rows_out: 3000, bytes_in: 192000, bytes_out: 144000 }),
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: 'n1', kind: 'Sort', rows_in: 3000, rows_out: 0, bytes_in: 144000, bytes_out: 0 }),
+    JSON.stringify({ t_ms: 200, worker: 'w0', op: null, mem_bytes: 160_000_000, disk_bytes: 40_000_000, s3_bytes_read: 130_000_000, cpu_busy: 0.95 }),
+
+    // GAP from 200ms to 600ms (dt = 400ms > 150ms)
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 7000, rows_out: 7000, bytes_in: 448000, bytes_out: 336000 }),
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: 'n1', kind: 'Sort', rows_in: 7000, rows_out: 7000, bytes_in: 336000, bytes_out: 336000 }),
+    JSON.stringify({ t_ms: 600, worker: 'w0', op: null, mem_bytes: 110_000_000, disk_bytes: 10_000_000, s3_bytes_read: 250_000_000, cpu_busy: 0.6 }),
+
+    JSON.stringify({ t_ms: 700, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 8000, rows_out: 8000, bytes_in: 512000, bytes_out: 384000 }),
+    JSON.stringify({ t_ms: 700, worker: 'w0', op: 'n1', kind: 'Sort', rows_in: 8000, rows_out: 8000, bytes_in: 384000, bytes_out: 384000 }),
+    JSON.stringify({ t_ms: 700, worker: 'w0', op: null, mem_bytes: 80_000_000, disk_bytes: 0, s3_bytes_read: 270_000_000, cpu_busy: 0.4 }),
+  ]
+
+  const trace = parseFlowJsonl(lines.join('\n'))
+  assert.equal(trace.header.synthetic, false, 'real trace must not be flagged synthetic')
+  assert.equal(trace.globalGaps.length, 1)
+  assert.deepEqual(trace.globalGaps[0], { startMs: 200, endMs: 600, durationMs: 400 })
+  assert.equal(trace.workerGaps.w0.length, 1)
+
+  // Verify rate at t=100ms is computed cleanly
+  const opSeries = trace.operatorSeries.n0.w0
+  assert.equal(opSeries[1].bytes_out_per_s, 480_000)
+  assert.equal(opSeries[1].rows_out_per_s, 10_000)
+
+  // Verify rate at t=600ms (immediately after gap) is NULL (never interpolated!)
+  assert.equal(opSeries[3].t_ms, 600)
+  assert.equal(opSeries[3].after_gap, true)
+  assert.equal(opSeries[3].bytes_out_per_s, null)
+  assert.equal(opSeries[3].rows_out_per_s, null)
+  // Raw cumulative counter still intact
+  assert.equal(opSeries[3].rows_out, 7000)
+  assert.equal(opSeries[3].bytes_out, 336000)
+
+  // Verify rate resumes cleanly at t=700ms
+  assert.equal(opSeries[4].t_ms, 700)
+  assert.equal(opSeries[4].after_gap, false)
+  assert.equal(opSeries[4].bytes_out_per_s, 480_000)
+
+  // Verify worker S3 delta & rate across gap
+  const wSeries = trace.workerSeries.w0
+  assert.equal(wSeries[1].s3_interval_bytes, 40_000_000)
+  assert.equal(wSeries[1].s3_bytes_per_s, 400_000_000)
+  assert.equal(wSeries[3].after_gap, true)
+  assert.equal(wSeries[3].s3_bytes_per_s, null)
+  assert.equal(wSeries[3].s3_bytes_read, 250_000_000, 'raw s3_bytes_read preserved')
+  assert.equal(wSeries[4].s3_interval_bytes, 20_000_000)
+  assert.equal(wSeries[4].s3_bytes_per_s, 200_000_000)
+
+  // Cursor inside gap detects gap explicitly
+  const midGap = resolveTimeCursor(trace, 400)
+  assert.equal(midGap.inGlobalGap, true)
+  assert.equal(midGap.gap?.startMs, 200)
+  assert.equal(midGap.gap?.endMs, 600)
+}
+
+function testOmittedSyntheticFlag() {
+  const text = [
+    JSON.stringify({
+      header: {
+        format: 'goose-flow-v0',
+        query: 'prod-q1',
+        sample_ms: 100,
+        workers: ['w0'],
+        plan: [{ id: 'n0', kind: 'ParquetScan', table: 't', pipeline: 0, children: [] }],
+      },
+    }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: 'n0', kind: 'ParquetScan', rows_in: 10, rows_out: 10, bytes_in: 100, bytes_out: 100 }),
+    JSON.stringify({ t_ms: 0, worker: 'w0', op: null, mem_bytes: 1024, disk_bytes: 0, s3_bytes_read: 0, cpu_busy: 0.2 }),
+  ].join('\n')
+  const trace = parseFlowJsonl(text)
+  assert.equal(trace.header.synthetic, false, 'omitted synthetic defaults to false')
+}
+
+function testBushyAndDiamondLayout() {
+  const bushyPlan = [
+    { id: 'n0', kind: 'ParquetScan', table: 'a', pipeline: 0, children: [] },
+    { id: 'n1', kind: 'ParquetScan', table: 'b', pipeline: 1, children: [] },
+    { id: 'n2', kind: 'HashJoin(ab)', pipeline: 0, children: ['n0', 'n1'] },
+    { id: 'n3', kind: 'ParquetScan', table: 'c', pipeline: 2, children: [] },
+    { id: 'n4', kind: 'ParquetScan', table: 'd', pipeline: 3, children: [] },
+    { id: 'n5', kind: 'HashJoin(cd)', pipeline: 2, children: ['n3', 'n4'] },
+    { id: 'n6', kind: 'HashJoin(abcd)', pipeline: 0, children: ['n2', 'n5'] },
+    { id: 'n7', kind: 'Sort', pipeline: 4, children: ['n6'] },
+  ]
+  const layout = layoutOperatorDag(bushyPlan)
+  assert.equal(layout.nodes.length, 8)
+  assert.deepEqual(findOverlappingNodes(layout, 12), [])
+}
+
+function testFormattersAndHelpers() {
+  // Real Unicode minus U+2212
+  assert.equal(formatSignedNumber(-100), '\u2212100')
+  assert.equal(formatExactInt(-12345), '\u221212,345')
+  assert.equal(formatTimeMs(-100), '\u2212100 ms')
+  assert.equal(formatTimeMs(1200), '1,200 ms')
+  assert.equal(formatBytes(0), '0 B')
+  assert.equal(formatBytes(1500), '1.5 KB')
+  assert.equal(formatBytes(219_944_981), '220 MB')
+  assert.equal(formatBytes(2_850_000_000), '2.85 GB')
+  assert.equal(formatByteRate(null), '—')
+  assert.equal(formatByteRate(0), '0 B/s')
+  assert.equal(formatByteRate(161_400_000), '161 MB/s')
+  assert.equal(formatCompactRows(151_215_711), '151M')
+  assert.equal(formatRowRate(59_420_000), '59.4M rows/s')
+  assert.equal(formatRowRate(null), '—')
+  assert.equal(formatPercent(0.376, 1), '37.6%')
+
+  assert.deepEqual(splitOperatorLabel('HashAggregate(partial)'), { title: 'HashAgg', subtitle: 'partial' })
+  assert.deepEqual(splitOperatorLabel('HashJoin(partsupp)'), { title: 'HashJoin', subtitle: 'partsupp' })
+  assert.deepEqual(splitOperatorLabel('ParquetScan', 'lineitem'), { title: 'ParquetScan', subtitle: 'lineitem' })
+
+  assert.equal(computeEdgeStrokeWidth(0, 0, 1e9, 1e6), 1.5)
+  assert.equal(computeEdgeStrokeWidth(null, null, 1e9, 1e6), 1.5)
+  assert.ok(computeEdgeStrokeWidth(1e9, 1e6, 1e9, 1e6) > computeEdgeStrokeWidth(1e8, 1e5, 1e9, 1e6))
+}
+
+testSampleQ1()
+testSampleQ9()
+testGapDetectionAndNoInterpolation()
+testOmittedSyntheticFlag()
+testBushyAndDiamondLayout()
+testFormattersAndHelpers()
+
+console.log('test-flow-parser: OK (Q1, Q9, gaps/no-interpolation, synthetic flag, bushy DAG, and formatters passed)')

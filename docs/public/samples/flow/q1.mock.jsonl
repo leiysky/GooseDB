@@ -1,0 +1,697 @@
+{"header": {"format": "goose-flow-v0", "synthetic": true, "query": "tpch-q1", "sample_ms": 100, "workers": ["w0", "w1", "w2", "w3"], "plan": [{"id": "n0", "kind": "ParquetScan", "table": "lineitem", "pipeline": 0, "children": []}, {"id": "n1", "kind": "Filter", "pipeline": 0, "children": ["n0"]}, {"id": "n2", "kind": "HashAggregate(partial)", "pipeline": 0, "children": ["n1"]}, {"id": "n3", "kind": "HashAggregate(final)", "pipeline": 1, "children": ["n2"]}, {"id": "n4", "kind": "Sort", "pipeline": 1, "children": ["n3"]}]}}
+{"t_ms": 0, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 1420724, "rows_out": 1420724, "bytes_in": 90926383, "bytes_out": 68194787}
+{"t_ms": 0, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 1342882, "rows_out": 1316024, "bytes_in": 85944456, "bytes_out": 63169175}
+{"t_ms": 0, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 1567920, "rows_out": 1, "bytes_in": 100346912, "bytes_out": 75}
+{"t_ms": 0, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w0", "op": null, "mem_bytes": 109738470, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 0, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 1516146, "rows_out": 1516146, "bytes_in": 97033401, "bytes_out": 72775051}
+{"t_ms": 0, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 1439560, "rows_out": 1410768, "bytes_in": 92131840, "bytes_out": 67716902}
+{"t_ms": 0, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 1301099, "rows_out": 1, "bytes_in": 83270369, "bytes_out": 62}
+{"t_ms": 0, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w1", "op": null, "mem_bytes": 120178457, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 0, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 1291873, "rows_out": 1291873, "bytes_in": 82679874, "bytes_out": 62009906}
+{"t_ms": 0, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 1470140, "rows_out": 1440737, "bytes_in": 94088995, "bytes_out": 69155411}
+{"t_ms": 0, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 1306434, "rows_out": 1, "bytes_in": 83611836, "bytes_out": 62}
+{"t_ms": 0, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w2", "op": null, "mem_bytes": 110177112, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 0, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 1466033, "rows_out": 1466033, "bytes_in": 93826152, "bytes_out": 70369614}
+{"t_ms": 0, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 1647083, "rows_out": 1614141, "bytes_in": 105413341, "bytes_out": 77478805}
+{"t_ms": 0, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 1330710, "rows_out": 1, "bytes_in": 85165496, "bytes_out": 63}
+{"t_ms": 0, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 0, "worker": "w3", "op": null, "mem_bytes": 113357735, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 100, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 2978068, "rows_out": 2978068, "bytes_in": 190596459, "bytes_out": 142947344}
+{"t_ms": 100, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 3044351, "rows_out": 2983463, "bytes_in": 194838473, "bytes_out": 143206277}
+{"t_ms": 100, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 3102616, "rows_out": 2, "bytes_in": 198567476, "bytes_out": 148}
+{"t_ms": 100, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w0", "op": null, "mem_bytes": 117520331, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 100, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 3230460, "rows_out": 3230460, "bytes_in": 206749548, "bytes_out": 155062161}
+{"t_ms": 100, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 2735522, "rows_out": 2680810, "bytes_in": 175073421, "bytes_out": 128678964}
+{"t_ms": 100, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 2962409, "rows_out": 2, "bytes_in": 189594260, "bytes_out": 141}
+{"t_ms": 100, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w1", "op": null, "mem_bytes": 114950622, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 100, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 2631787, "rows_out": 2631787, "bytes_in": 168434420, "bytes_out": 126325815}
+{"t_ms": 100, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 2798146, "rows_out": 2742183, "bytes_in": 179081411, "bytes_out": 131624837}
+{"t_ms": 100, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 2720250, "rows_out": 2, "bytes_in": 174096112, "bytes_out": 129}
+{"t_ms": 100, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w2", "op": null, "mem_bytes": 127587032, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 100, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 2822359, "rows_out": 2822359, "bytes_in": 180631071, "bytes_out": 135473303}
+{"t_ms": 100, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 3183803, "rows_out": 3120126, "bytes_in": 203763425, "bytes_out": 149766117}
+{"t_ms": 100, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 2893221, "rows_out": 2, "bytes_in": 185166203, "bytes_out": 138}
+{"t_ms": 100, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 100, "worker": "w3", "op": null, "mem_bytes": 116937541, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 200, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 4499553, "rows_out": 4499553, "bytes_in": 287971499, "bytes_out": 215978624}
+{"t_ms": 200, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 4347606, "rows_out": 4260652, "bytes_in": 278246795, "bytes_out": 204511394}
+{"t_ms": 200, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 4404436, "rows_out": 3, "bytes_in": 281883989, "bytes_out": 210}
+{"t_ms": 200, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w0", "op": null, "mem_bytes": 112943009, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 200, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 4811639, "rows_out": 4811639, "bytes_in": 307945067, "bytes_out": 230958800}
+{"t_ms": 200, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 4202938, "rows_out": 4118878, "bytes_in": 268988079, "bytes_out": 197706237}
+{"t_ms": 200, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 4378775, "rows_out": 3, "bytes_in": 280241698, "bytes_out": 208}
+{"t_ms": 200, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w1", "op": null, "mem_bytes": 122053484, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 200, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 4110719, "rows_out": 4110719, "bytes_in": 263086130, "bytes_out": 197314597}
+{"t_ms": 200, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 4208041, "rows_out": 4123880, "bytes_in": 269314700, "bytes_out": 197946304}
+{"t_ms": 200, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 4352720, "rows_out": 3, "bytes_in": 278574241, "bytes_out": 207}
+{"t_ms": 200, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w2", "op": null, "mem_bytes": 124775866, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 200, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 4207202, "rows_out": 4207202, "bytes_in": 269261050, "bytes_out": 201945787}
+{"t_ms": 200, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 4717293, "rows_out": 4622946, "bytes_in": 301906827, "bytes_out": 221901518}
+{"t_ms": 200, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 4404559, "rows_out": 3, "bytes_in": 281891862, "bytes_out": 210}
+{"t_ms": 200, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 200, "worker": "w3", "op": null, "mem_bytes": 129003299, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 300, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 6102803, "rows_out": 6102803, "bytes_in": 390579523, "bytes_out": 292934642}
+{"t_ms": 300, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 5752177, "rows_out": 5637132, "bytes_in": 368139402, "bytes_out": 270582460}
+{"t_ms": 300, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 6120514, "rows_out": 4, "bytes_in": 391713024, "bytes_out": 292}
+{"t_ms": 300, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w0", "op": null, "mem_bytes": 110833578, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 300, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 6274794, "rows_out": 6274794, "bytes_in": 401587004, "bytes_out": 301190252}
+{"t_ms": 300, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 5818651, "rows_out": 5702277, "bytes_in": 372393737, "bytes_out": 273709396}
+{"t_ms": 300, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 5722168, "rows_out": 4, "bytes_in": 366218852, "bytes_out": 272}
+{"t_ms": 300, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w1", "op": null, "mem_bytes": 119735114, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 300, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 5403362, "rows_out": 5403362, "bytes_in": 345815299, "bytes_out": 259361473}
+{"t_ms": 300, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 5783738, "rows_out": 5668063, "bytes_in": 370159316, "bytes_out": 272067097}
+{"t_ms": 300, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 5971776, "rows_out": 4, "bytes_in": 382193881, "bytes_out": 284}
+{"t_ms": 300, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w2", "op": null, "mem_bytes": 121752622, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 300, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 5876167, "rows_out": 5876167, "bytes_in": 376074810, "bytes_out": 282056107}
+{"t_ms": 300, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 6133479, "rows_out": 6010808, "bytes_in": 392542755, "bytes_out": 288518925}
+{"t_ms": 300, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 5992441, "rows_out": 4, "bytes_in": 383516368, "bytes_out": 286}
+{"t_ms": 300, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 300, "worker": "w3", "op": null, "mem_bytes": 122264877, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 400, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 7638755, "rows_out": 7638755, "bytes_in": 488880504, "bytes_out": 366660378}
+{"t_ms": 400, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 7232469, "rows_out": 7087818, "bytes_in": 462878115, "bytes_out": 340215414}
+{"t_ms": 400, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 7773499, "rows_out": 5, "bytes_in": 497504096, "bytes_out": 371}
+{"t_ms": 400, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w0", "op": null, "mem_bytes": 130672346, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 400, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 7763138, "rows_out": 7763138, "bytes_in": 496841036, "bytes_out": 372630776}
+{"t_ms": 400, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 7392519, "rows_out": 7244668, "bytes_in": 473121320, "bytes_out": 347744169}
+{"t_ms": 400, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 7024469, "rows_out": 5, "bytes_in": 449566131, "bytes_out": 334}
+{"t_ms": 400, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w1", "op": null, "mem_bytes": 124835808, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 400, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 6969569, "rows_out": 6969569, "bytes_in": 446052610, "bytes_out": 334539456}
+{"t_ms": 400, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 7505631, "rows_out": 7355518, "bytes_in": 480360479, "bytes_out": 353064951}
+{"t_ms": 400, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 7616642, "rows_out": 5, "bytes_in": 487465314, "bytes_out": 362}
+{"t_ms": 400, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w2", "op": null, "mem_bytes": 114830292, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 400, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 7324773, "rows_out": 7324773, "bytes_in": 468785603, "bytes_out": 351589202}
+{"t_ms": 400, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 7709372, "rows_out": 7555183, "bytes_in": 493399953, "bytes_out": 362648965}
+{"t_ms": 400, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 7277594, "rows_out": 5, "bytes_in": 465766180, "bytes_out": 347}
+{"t_ms": 400, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 400, "worker": "w3", "op": null, "mem_bytes": 119080686, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 500, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 8989376, "rows_out": 8989376, "bytes_in": 575320297, "bytes_out": 431490222}
+{"t_ms": 500, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 8560162, "rows_out": 8388957, "bytes_in": 547850473, "bytes_out": 402670097}
+{"t_ms": 500, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 9075028, "rows_out": 6, "bytes_in": 580801983, "bytes_out": 433}
+{"t_ms": 500, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w0", "op": null, "mem_bytes": 126437591, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 500, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 9096341, "rows_out": 9096341, "bytes_in": 582166034, "bytes_out": 436624524}
+{"t_ms": 500, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 8778945, "rows_out": 8603366, "bytes_in": 561852627, "bytes_out": 412961679}
+{"t_ms": 500, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 8475396, "rows_out": 6, "bytes_in": 542425482, "bytes_out": 403}
+{"t_ms": 500, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w1", "op": null, "mem_bytes": 128914127, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 500, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 8280830, "rows_out": 8280830, "bytes_in": 529973351, "bytes_out": 397480012}
+{"t_ms": 500, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 8982765, "rows_out": 8803109, "bytes_in": 574897076, "bytes_out": 422549349}
+{"t_ms": 500, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 9138889, "rows_out": 6, "bytes_in": 584889183, "bytes_out": 435}
+{"t_ms": 500, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w2", "op": null, "mem_bytes": 129201211, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 500, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 8968448, "rows_out": 8968448, "bytes_in": 573980862, "bytes_out": 430485646}
+{"t_ms": 500, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 9373165, "rows_out": 9185700, "bytes_in": 599882705, "bytes_out": 440913788}
+{"t_ms": 500, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 8677883, "rows_out": 6, "bytes_in": 555384706, "bytes_out": 414}
+{"t_ms": 500, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 500, "worker": "w3", "op": null, "mem_bytes": 117967116, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 600, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 10425823, "rows_out": 10425823, "bytes_in": 667252906, "bytes_out": 500439679}
+{"t_ms": 600, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 10233048, "rows_out": 10028386, "bytes_in": 654915226, "bytes_out": 481362690}
+{"t_ms": 600, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 10781007, "rows_out": 7, "bytes_in": 689984641, "bytes_out": 514}
+{"t_ms": 600, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w0", "op": null, "mem_bytes": 111622101, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 600, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 10450638, "rows_out": 10450638, "bytes_in": 668841104, "bytes_out": 501630826}
+{"t_ms": 600, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 10158325, "rows_out": 9955158, "bytes_in": 650132984, "bytes_out": 477847741}
+{"t_ms": 600, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 9855397, "rows_out": 7, "bytes_in": 630745561, "bytes_out": 469}
+{"t_ms": 600, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w1", "op": null, "mem_bytes": 119639105, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 600, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 9820935, "rows_out": 9820935, "bytes_in": 628540107, "bytes_out": 471405079}
+{"t_ms": 600, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 10376000, "rows_out": 10168480, "bytes_in": 664064178, "bytes_out": 488087169}
+{"t_ms": 600, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 10415731, "rows_out": 7, "bytes_in": 666607078, "bytes_out": 496}
+{"t_ms": 600, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w2", "op": null, "mem_bytes": 118054716, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 600, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 10409612, "rows_out": 10409612, "bytes_in": 666215364, "bytes_out": 499661523}
+{"t_ms": 600, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 10903018, "rows_out": 10684956, "bytes_in": 697793332, "bytes_out": 512878099}
+{"t_ms": 600, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 10381777, "rows_out": 7, "bytes_in": 664433926, "bytes_out": 495}
+{"t_ms": 600, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 600, "worker": "w3", "op": null, "mem_bytes": 124571847, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 700, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 11932794, "rows_out": 11932794, "bytes_in": 763699059, "bytes_out": 572774293}
+{"t_ms": 700, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 11785964, "rows_out": 11550244, "bytes_in": 754301897, "bytes_out": 554411893}
+{"t_ms": 700, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 12360297, "rows_out": 8, "bytes_in": 791059203, "bytes_out": 589}
+{"t_ms": 700, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w0", "op": null, "mem_bytes": 109295829, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 700, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 12130427, "rows_out": 12130427, "bytes_in": 776347654, "bytes_out": 582260739}
+{"t_ms": 700, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 11784311, "rows_out": 11548624, "bytes_in": 754196105, "bytes_out": 554334135}
+{"t_ms": 700, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 11523927, "rows_out": 8, "bytes_in": 737531540, "bytes_out": 549}
+{"t_ms": 700, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w1", "op": null, "mem_bytes": 127148954, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 700, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 11272505, "rows_out": 11272505, "bytes_in": 721440619, "bytes_out": 541080463}
+{"t_ms": 700, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 11830540, "rows_out": 11593929, "bytes_in": 757154768, "bytes_out": 556508752}
+{"t_ms": 700, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 11737322, "rows_out": 8, "bytes_in": 751188946, "bytes_out": 559}
+{"t_ms": 700, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w2", "op": null, "mem_bytes": 123222949, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 700, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 11712623, "rows_out": 11712623, "bytes_in": 749608101, "bytes_out": 562206075}
+{"t_ms": 700, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 12208324, "rows_out": 11964156, "bytes_in": 781332943, "bytes_out": 574279713}
+{"t_ms": 700, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 11750720, "rows_out": 8, "bytes_in": 752046305, "bytes_out": 560}
+{"t_ms": 700, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 700, "worker": "w3", "op": null, "mem_bytes": 111895276, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 800, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 13360818, "rows_out": 13360818, "bytes_in": 855092604, "bytes_out": 641319451}
+{"t_ms": 800, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 13084623, "rows_out": 12822929, "bytes_in": 837416074, "bytes_out": 615500813}
+{"t_ms": 800, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 13635401, "rows_out": 9, "bytes_in": 872665921, "bytes_out": 650}
+{"t_ms": 800, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w0", "op": null, "mem_bytes": 111630358, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 800, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 13451085, "rows_out": 13451085, "bytes_in": 860869827, "bytes_out": 645652369}
+{"t_ms": 800, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 13222935, "rows_out": 12958475, "bytes_in": 846268070, "bytes_out": 622007029}
+{"t_ms": 800, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 12810402, "rows_out": 9, "bytes_in": 819865965, "bytes_out": 610}
+{"t_ms": 800, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w1", "op": null, "mem_bytes": 128983977, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 800, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 12823836, "rows_out": 12823836, "bytes_in": 820725805, "bytes_out": 615544353}
+{"t_ms": 800, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 13172387, "rows_out": 12908939, "bytes_in": 843033021, "bytes_out": 619629268}
+{"t_ms": 800, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 13125837, "rows_out": 9, "bytes_in": 840053969, "bytes_out": 625}
+{"t_ms": 800, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w2", "op": null, "mem_bytes": 116337349, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 800, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 13151496, "rows_out": 13151496, "bytes_in": 841696008, "bytes_out": 631272005}
+{"t_ms": 800, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 13538603, "rows_out": 13267829, "bytes_in": 866470799, "bytes_out": 636856037}
+{"t_ms": 800, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 13407741, "rows_out": 9, "bytes_in": 858095688, "bytes_out": 639}
+{"t_ms": 800, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 800, "worker": "w3", "op": null, "mem_bytes": 131834465, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 900, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 14845513, "rows_out": 14845513, "bytes_in": 950113100, "bytes_out": 712584823}
+{"t_ms": 900, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 14577348, "rows_out": 14285800, "bytes_in": 932950512, "bytes_out": 685718625}
+{"t_ms": 900, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 14949049, "rows_out": 10, "bytes_in": 956739399, "bytes_out": 713}
+{"t_ms": 900, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w0", "op": null, "mem_bytes": 110452502, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 900, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 14880271, "rows_out": 14880271, "bytes_in": 952337739, "bytes_out": 714253303}
+{"t_ms": 900, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 14617075, "rows_out": 14324732, "bytes_in": 935493068, "bytes_out": 687587402}
+{"t_ms": 900, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 14458386, "rows_out": 10, "bytes_in": 925336999, "bytes_out": 689}
+{"t_ms": 900, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w1", "op": null, "mem_bytes": 111874526, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 900, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 14109229, "rows_out": 14109229, "bytes_in": 902990961, "bytes_out": 677243220}
+{"t_ms": 900, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 14875330, "rows_out": 14577823, "bytes_in": 952021405, "bytes_out": 699735730}
+{"t_ms": 900, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 14638552, "rows_out": 10, "bytes_in": 936867781, "bytes_out": 697}
+{"t_ms": 900, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w2", "op": null, "mem_bytes": 111518460, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 900, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 14670923, "rows_out": 14670923, "bytes_in": 938939373, "bytes_out": 704204529}
+{"t_ms": 900, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 14825772, "rows_out": 14529254, "bytes_in": 948849622, "bytes_out": 697404472}
+{"t_ms": 900, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 14920390, "rows_out": 10, "bytes_in": 954905239, "bytes_out": 711}
+{"t_ms": 900, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 900, "worker": "w3", "op": null, "mem_bytes": 131484029, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1000, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 16509009, "rows_out": 16509009, "bytes_in": 1056576860, "bytes_out": 792432643}
+{"t_ms": 1000, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 16165636, "rows_out": 15842322, "bytes_in": 1034600979, "bytes_out": 760431718}
+{"t_ms": 1000, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 16341550, "rows_out": 11, "bytes_in": 1045859516, "bytes_out": 779}
+{"t_ms": 1000, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w0", "op": null, "mem_bytes": 116800795, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1000, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 16230439, "rows_out": 16230439, "bytes_in": 1038748549, "bytes_out": 779061410}
+{"t_ms": 1000, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 16239447, "rows_out": 15914656, "bytes_in": 1039324879, "bytes_out": 763903783}
+{"t_ms": 1000, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 15973052, "rows_out": 11, "bytes_in": 1022275660, "bytes_out": 761}
+{"t_ms": 1000, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w1", "op": null, "mem_bytes": 126697317, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1000, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 15532578, "rows_out": 15532578, "bytes_in": 994085312, "bytes_out": 745563983}
+{"t_ms": 1000, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 16250698, "rows_out": 15925684, "bytes_in": 1040045005, "bytes_out": 764433076}
+{"t_ms": 1000, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 16278732, "rows_out": 11, "bytes_in": 1041839304, "bytes_out": 775}
+{"t_ms": 1000, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w2", "op": null, "mem_bytes": 131638225, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1000, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 16329605, "rows_out": 16329605, "bytes_in": 1045095082, "bytes_out": 783821311}
+{"t_ms": 1000, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 16463507, "rows_out": 16134234, "bytes_in": 1053664685, "bytes_out": 774443543}
+{"t_ms": 1000, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 16563639, "rows_out": 11, "bytes_in": 1060073227, "bytes_out": 789}
+{"t_ms": 1000, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1000, "worker": "w3", "op": null, "mem_bytes": 125756952, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1100, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 17886041, "rows_out": 17886041, "bytes_in": 1144706957, "bytes_out": 858530215}
+{"t_ms": 1100, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 17673573, "rows_out": 17320100, "bytes_in": 1131108974, "bytes_out": 831365094}
+{"t_ms": 1100, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 17776553, "rows_out": 12, "bytes_in": 1137699717, "bytes_out": 847}
+{"t_ms": 1100, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w0", "op": null, "mem_bytes": 108695523, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1100, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 17518010, "rows_out": 17518010, "bytes_in": 1121153136, "bytes_out": 840864850}
+{"t_ms": 1100, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 17640185, "rows_out": 17287379, "bytes_in": 1128972132, "bytes_out": 829794514}
+{"t_ms": 1100, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 17364680, "rows_out": 12, "bytes_in": 1111339881, "bytes_out": 827}
+{"t_ms": 1100, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w1", "op": null, "mem_bytes": 124620526, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1100, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 17238009, "rows_out": 17238009, "bytes_in": 1103232946, "bytes_out": 827424708}
+{"t_ms": 1100, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 17726950, "rows_out": 17372411, "bytes_in": 1134525162, "bytes_out": 833875991}
+{"t_ms": 1100, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 17975391, "rows_out": 12, "bytes_in": 1150425514, "bytes_out": 856}
+{"t_ms": 1100, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w2", "op": null, "mem_bytes": 131712913, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1100, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 18034355, "rows_out": 18034355, "bytes_in": 1154199100, "bytes_out": 865649324}
+{"t_ms": 1100, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 17902593, "rows_out": 17544538, "bytes_in": 1145766198, "bytes_out": 842138155}
+{"t_ms": 1100, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 17937847, "rows_out": 12, "bytes_in": 1148022541, "bytes_out": 854}
+{"t_ms": 1100, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1100, "worker": "w3", "op": null, "mem_bytes": 113444299, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1200, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 19249558, "rows_out": 19249558, "bytes_in": 1231972094, "bytes_out": 923979068}
+{"t_ms": 1200, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 19040541, "rows_out": 18659728, "bytes_in": 1218594926, "bytes_out": 895667269}
+{"t_ms": 1200, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 19332382, "rows_out": 13, "bytes_in": 1237272829, "bytes_out": 921}
+{"t_ms": 1200, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w0", "op": null, "mem_bytes": 129607400, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1200, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 19171205, "rows_out": 19171205, "bytes_in": 1226957679, "bytes_out": 920218257}
+{"t_ms": 1200, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 19130948, "rows_out": 18748326, "bytes_in": 1224380966, "bytes_out": 899920007}
+{"t_ms": 1200, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 18933520, "rows_out": 13, "bytes_in": 1211745648, "bytes_out": 902}
+{"t_ms": 1200, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w1", "op": null, "mem_bytes": 127191449, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1200, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 18551159, "rows_out": 18551159, "bytes_in": 1187274566, "bytes_out": 890455923}
+{"t_ms": 1200, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 19299213, "rows_out": 18913229, "bytes_in": 1235150028, "bytes_out": 907835268}
+{"t_ms": 1200, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 19659790, "rows_out": 13, "bytes_in": 1258227095, "bytes_out": 936}
+{"t_ms": 1200, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w2", "op": null, "mem_bytes": 126775269, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1200, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 19646918, "rows_out": 19646918, "bytes_in": 1257403145, "bytes_out": 943052357}
+{"t_ms": 1200, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 19392707, "rows_out": 19004850, "bytes_in": 1241133541, "bytes_out": 912233152}
+{"t_ms": 1200, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 19293181, "rows_out": 13, "bytes_in": 1234763966, "bytes_out": 919}
+{"t_ms": 1200, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1200, "worker": "w3", "op": null, "mem_bytes": 126939250, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1300, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 20674190, "rows_out": 20674190, "bytes_in": 1323148589, "bytes_out": 992361439}
+{"t_ms": 1300, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 20675911, "rows_out": 20262391, "bytes_in": 1323258644, "bytes_out": 972595102}
+{"t_ms": 1300, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 21044627, "rows_out": 14, "bytes_in": 1346856558, "bytes_out": 1003}
+{"t_ms": 1300, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w0", "op": null, "mem_bytes": 117500123, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1300, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 20626829, "rows_out": 20626829, "bytes_in": 1320117619, "bytes_out": 990088212}
+{"t_ms": 1300, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 20832006, "rows_out": 20415363, "bytes_in": 1333248719, "bytes_out": 979937806}
+{"t_ms": 1300, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 20534679, "rows_out": 14, "bytes_in": 1314219849, "bytes_out": 978}
+{"t_ms": 1300, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w1", "op": null, "mem_bytes": 112080087, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1300, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 19883326, "rows_out": 19883326, "bytes_in": 1272533270, "bytes_out": 954399951}
+{"t_ms": 1300, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 20642230, "rows_out": 20229386, "bytes_in": 1321103168, "bytes_out": 971010826}
+{"t_ms": 1300, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 21341973, "rows_out": 14, "bytes_in": 1365886835, "bytes_out": 1016}
+{"t_ms": 1300, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w2", "op": null, "mem_bytes": 127356047, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1300, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 20987696, "rows_out": 20987696, "bytes_in": 1343212965, "bytes_out": 1007409722}
+{"t_ms": 1300, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 21039636, "rows_out": 20618841, "bytes_in": 1346537042, "bytes_out": 989704725}
+{"t_ms": 1300, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 21009318, "rows_out": 14, "bytes_in": 1344596777, "bytes_out": 1001}
+{"t_ms": 1300, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1300, "worker": "w3", "op": null, "mem_bytes": 123774439, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1400, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 22106873, "rows_out": 22106873, "bytes_in": 1414840325, "bytes_out": 1061130241}
+{"t_ms": 1400, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 22197808, "rows_out": 21753850, "bytes_in": 1420660053, "bytes_out": 1044185137}
+{"t_ms": 1400, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 22378569, "rows_out": 15, "bytes_in": 1432228892, "bytes_out": 1067}
+{"t_ms": 1400, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w0", "op": null, "mem_bytes": 108341830, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1400, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 22338729, "rows_out": 22338729, "bytes_in": 1429679256, "bytes_out": 1072259439}
+{"t_ms": 1400, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 22399359, "rows_out": 21951369, "bytes_in": 1433559349, "bytes_out": 1053666119}
+{"t_ms": 1400, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 22046640, "rows_out": 15, "bytes_in": 1410985383, "bytes_out": 1050}
+{"t_ms": 1400, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w1", "op": null, "mem_bytes": 130406995, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1400, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 21353540, "rows_out": 21353540, "bytes_in": 1366626981, "bytes_out": 1024970234}
+{"t_ms": 1400, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 22309514, "rows_out": 21863324, "bytes_in": 1427809364, "bytes_out": 1049439880}
+{"t_ms": 1400, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 22988742, "rows_out": 15, "bytes_in": 1471280106, "bytes_out": 1095}
+{"t_ms": 1400, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w2", "op": null, "mem_bytes": 113065016, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1400, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 22376021, "rows_out": 22376021, "bytes_in": 1432065807, "bytes_out": 1074049353}
+{"t_ms": 1400, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 22446470, "rows_out": 21997539, "bytes_in": 1436574481, "bytes_out": 1055882243}
+{"t_ms": 1400, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 22392560, "rows_out": 15, "bytes_in": 1433124311, "bytes_out": 1067}
+{"t_ms": 1400, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1400, "worker": "w3", "op": null, "mem_bytes": 122074492, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1500, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 23498587, "rows_out": 23498587, "bytes_in": 1503910031, "bytes_out": 1127932520}
+{"t_ms": 1500, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 23661363, "rows_out": 23188134, "bytes_in": 1514327614, "bytes_out": 1113030794}
+{"t_ms": 1500, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 23712552, "rows_out": 16, "bytes_in": 1517603813, "bytes_out": 1131}
+{"t_ms": 1500, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w0", "op": null, "mem_bytes": 129840409, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1500, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 23772931, "rows_out": 23772931, "bytes_in": 1521468235, "bytes_out": 1141101173}
+{"t_ms": 1500, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 23880531, "rows_out": 23402917, "bytes_in": 1528354385, "bytes_out": 1123340470}
+{"t_ms": 1500, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 23584146, "rows_out": 16, "bytes_in": 1509385827, "bytes_out": 1123}
+{"t_ms": 1500, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w1", "op": null, "mem_bytes": 129703122, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1500, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 22817822, "rows_out": 22817822, "bytes_in": 1460341075, "bytes_out": 1095255804}
+{"t_ms": 1500, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 23997488, "rows_out": 23517538, "bytes_in": 1535839731, "bytes_out": 1128842199}
+{"t_ms": 1500, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 24489484, "rows_out": 16, "bytes_in": 1567327595, "bytes_out": 1167}
+{"t_ms": 1500, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w2", "op": null, "mem_bytes": 120763799, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1500, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 23886598, "rows_out": 23886598, "bytes_in": 1528742796, "bytes_out": 1146557095}
+{"t_ms": 1500, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 23729887, "rows_out": 23255287, "bytes_in": 1518713181, "bytes_out": 1116254187}
+{"t_ms": 1500, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 23865616, "rows_out": 16, "bytes_in": 1527399908, "bytes_out": 1137}
+{"t_ms": 1500, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1500, "worker": "w3", "op": null, "mem_bytes": 112394589, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1600, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 24775356, "rows_out": 24775356, "bytes_in": 1585623286, "bytes_out": 1189217461}
+{"t_ms": 1600, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 25295989, "rows_out": 24790068, "bytes_in": 1618943722, "bytes_out": 1189923634}
+{"t_ms": 1600, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 25065108, "rows_out": 17, "bytes_in": 1604167398, "bytes_out": 1195}
+{"t_ms": 1600, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w0", "op": null, "mem_bytes": 119363830, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1600, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 25374267, "rows_out": 25374267, "bytes_in": 1623953801, "bytes_out": 1217965347}
+{"t_ms": 1600, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 25405945, "rows_out": 24897822, "bytes_in": 1625980882, "bytes_out": 1195095946}
+{"t_ms": 1600, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 25005837, "rows_out": 17, "bytes_in": 1600374112, "bytes_out": 1191}
+{"t_ms": 1600, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w1", "op": null, "mem_bytes": 120440369, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1600, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 24342770, "rows_out": 24342770, "bytes_in": 1557937800, "bytes_out": 1168453348}
+{"t_ms": 1600, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 25625410, "rows_out": 25112902, "bytes_in": 1640026778, "bytes_out": 1205419678}
+{"t_ms": 1600, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 25812233, "rows_out": 17, "bytes_in": 1651983546, "bytes_out": 1230}
+{"t_ms": 1600, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w2", "op": null, "mem_bytes": 121447107, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1600, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 25273420, "rows_out": 25273420, "bytes_in": 1617499432, "bytes_out": 1213124572}
+{"t_ms": 1600, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 25129499, "rows_out": 24626907, "bytes_in": 1608288392, "bytes_out": 1182091967}
+{"t_ms": 1600, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 25488133, "rows_out": 17, "bytes_in": 1631241027, "bytes_out": 1214}
+{"t_ms": 1600, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1600, "worker": "w3", "op": null, "mem_bytes": 120185135, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1700, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 26303134, "rows_out": 26303134, "bytes_in": 1683401092, "bytes_out": 1262550815}
+{"t_ms": 1700, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 26912985, "rows_out": 26374724, "bytes_in": 1722431524, "bytes_out": 1265987168}
+{"t_ms": 1700, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 26750727, "rows_out": 18, "bytes_in": 1712047053, "bytes_out": 1275}
+{"t_ms": 1700, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w0", "op": null, "mem_bytes": 118637961, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1700, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 26924904, "rows_out": 26924904, "bytes_in": 1723194604, "bytes_out": 1292395949}
+{"t_ms": 1700, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 26908443, "rows_out": 26370270, "bytes_in": 1722140812, "bytes_out": 1265773494}
+{"t_ms": 1700, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 26511309, "rows_out": 18, "bytes_in": 1696724362, "bytes_out": 1263}
+{"t_ms": 1700, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w1", "op": null, "mem_bytes": 124625544, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1700, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 25821325, "rows_out": 25821325, "bytes_in": 1652565358, "bytes_out": 1239424017}
+{"t_ms": 1700, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 27140388, "rows_out": 26597580, "bytes_in": 1736985398, "bytes_out": 1276684264}
+{"t_ms": 1700, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 27302349, "rows_out": 18, "bytes_in": 1747350991, "bytes_out": 1301}
+{"t_ms": 1700, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w2", "op": null, "mem_bytes": 130596027, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1700, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 26863068, "rows_out": 26863068, "bytes_in": 1719236907, "bytes_out": 1289427678}
+{"t_ms": 1700, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 26798939, "rows_out": 26262959, "bytes_in": 1715132613, "bytes_out": 1260622470}
+{"t_ms": 1700, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 27187114, "rows_out": 18, "bytes_in": 1739975827, "bytes_out": 1295}
+{"t_ms": 1700, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1700, "worker": "w3", "op": null, "mem_bytes": 114230215, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1800, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 27829915, "rows_out": 27829915, "bytes_in": 1781115089, "bytes_out": 1335836313}
+{"t_ms": 1800, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 28612455, "rows_out": 28040204, "bytes_in": 1831197614, "bytes_out": 1345930244}
+{"t_ms": 1800, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 28403726, "rows_out": 19, "bytes_in": 1817839046, "bytes_out": 1354}
+{"t_ms": 1800, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w0", "op": null, "mem_bytes": 111291226, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1800, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 28254633, "rows_out": 28254633, "bytes_in": 1808297316, "bytes_out": 1356222983}
+{"t_ms": 1800, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 28382396, "rows_out": 27814744, "bytes_in": 1816473812, "bytes_out": 1335108249}
+{"t_ms": 1800, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 27818954, "rows_out": 19, "bytes_in": 1780413689, "bytes_out": 1325}
+{"t_ms": 1800, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w1", "op": null, "mem_bytes": 113775330, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1800, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 27129229, "rows_out": 27129229, "bytes_in": 1736271236, "bytes_out": 1302203425}
+{"t_ms": 1800, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 28716650, "rows_out": 28142317, "bytes_in": 1837866195, "bytes_out": 1350831650}
+{"t_ms": 1800, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 28930120, "rows_out": 19, "bytes_in": 1851528348, "bytes_out": 1379}
+{"t_ms": 1800, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w2", "op": null, "mem_bytes": 129528634, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1800, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 28207568, "rows_out": 28207568, "bytes_in": 1805284969, "bytes_out": 1353963725}
+{"t_ms": 1800, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 28396192, "rows_out": 27828267, "bytes_in": 1817356865, "bytes_out": 1335757295}
+{"t_ms": 1800, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 28759229, "rows_out": 19, "bytes_in": 1840591214, "bytes_out": 1370}
+{"t_ms": 1800, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1800, "worker": "w3", "op": null, "mem_bytes": 111431495, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1900, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 29502189, "rows_out": 29502189, "bytes_in": 1888140674, "bytes_out": 1416105502}
+{"t_ms": 1900, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 30322850, "rows_out": 29716391, "bytes_in": 1940662903, "bytes_out": 1426387231}
+{"t_ms": 1900, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 29777540, "rows_out": 20, "bytes_in": 1905763175, "bytes_out": 1419}
+{"t_ms": 1900, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w0", "op": null, "mem_bytes": 130860099, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1900, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 29708848, "rows_out": 29708848, "bytes_in": 1901367113, "bytes_out": 1426025331}
+{"t_ms": 1900, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 29876663, "rows_out": 29279126, "bytes_in": 1912106922, "bytes_out": 1405398585}
+{"t_ms": 1900, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 29539396, "rows_out": 20, "bytes_in": 1890521986, "bytes_out": 1407}
+{"t_ms": 1900, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w1", "op": null, "mem_bytes": 127978672, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1900, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 28476888, "rows_out": 28476888, "bytes_in": 1822521458, "bytes_out": 1366891091}
+{"t_ms": 1900, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 30185834, "rows_out": 29582118, "bytes_in": 1931894023, "bytes_out": 1419942103}
+{"t_ms": 1900, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 30437142, "rows_out": 20, "bytes_in": 1947977773, "bytes_out": 1451}
+{"t_ms": 1900, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w2", "op": null, "mem_bytes": 116138787, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 1900, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 29570653, "rows_out": 29570653, "bytes_in": 1892522415, "bytes_out": 1419391809}
+{"t_ms": 1900, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 29814528, "rows_out": 29218236, "bytes_in": 1908130401, "bytes_out": 1402475844}
+{"t_ms": 1900, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 30359196, "rows_out": 20, "bytes_in": 1942989158, "bytes_out": 1446}
+{"t_ms": 1900, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 1900, "worker": "w3", "op": null, "mem_bytes": 108467590, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2000, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 31026511, "rows_out": 31026511, "bytes_in": 1985697321, "bytes_out": 1489272987}
+{"t_ms": 2000, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 31796056, "rows_out": 31160133, "bytes_in": 2034948096, "bytes_out": 1495686848}
+{"t_ms": 2000, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 31060676, "rows_out": 21, "bytes_in": 1987883936, "bytes_out": 1480}
+{"t_ms": 2000, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w0", "op": null, "mem_bytes": 115955949, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2000, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 31264615, "rows_out": 31264615, "bytes_in": 2000936212, "bytes_out": 1500702155}
+{"t_ms": 2000, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 31382181, "rows_out": 30754533, "bytes_in": 2008460075, "bytes_out": 1476218153}
+{"t_ms": 2000, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 30843326, "rows_out": 21, "bytes_in": 1973973560, "bytes_out": 1469}
+{"t_ms": 2000, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w1", "op": null, "mem_bytes": 131641997, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2000, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 30106651, "rows_out": 30106651, "bytes_in": 1926826314, "bytes_out": 1445119733}
+{"t_ms": 2000, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 31898097, "rows_out": 31260135, "bytes_in": 2041478866, "bytes_out": 1500486963}
+{"t_ms": 2000, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 31759292, "rows_out": 21, "bytes_in": 2032595425, "bytes_out": 1514}
+{"t_ms": 2000, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w2", "op": null, "mem_bytes": 114373542, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2000, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 30863467, "rows_out": 30863467, "bytes_in": 1975262554, "bytes_out": 1481446913}
+{"t_ms": 2000, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 31440076, "rows_out": 30811273, "bytes_in": 2012165526, "bytes_out": 1478941661}
+{"t_ms": 2000, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 31755896, "rows_out": 21, "bytes_in": 2032378005, "bytes_out": 1513}
+{"t_ms": 2000, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2000, "worker": "w3", "op": null, "mem_bytes": 111109333, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2100, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 32491525, "rows_out": 32491525, "bytes_in": 2079458241, "bytes_out": 1559593677}
+{"t_ms": 2100, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 33481192, "rows_out": 32811566, "bytes_in": 2142796813, "bytes_out": 1574955655}
+{"t_ms": 2100, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 32704216, "rows_out": 22, "bytes_in": 2093070530, "bytes_out": 1558}
+{"t_ms": 2100, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w0", "op": null, "mem_bytes": 114206616, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2100, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 32606830, "rows_out": 32606830, "bytes_in": 2086838008, "bytes_out": 1565128502}
+{"t_ms": 2100, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 33070808, "rows_out": 32409387, "bytes_in": 2116532214, "bytes_out": 1555651175}
+{"t_ms": 2100, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 32375093, "rows_out": 22, "bytes_in": 2072006693, "bytes_out": 1542}
+{"t_ms": 2100, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w1", "op": null, "mem_bytes": 124810018, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2100, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 31421908, "rows_out": 31421908, "bytes_in": 2011002825, "bytes_out": 1508252116}
+{"t_ms": 2100, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 33198983, "rows_out": 32535004, "bytes_in": 2124735629, "bytes_out": 1561680684}
+{"t_ms": 2100, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 33343984, "rows_out": 22, "bytes_in": 2134015745, "bytes_out": 1590}
+{"t_ms": 2100, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w2", "op": null, "mem_bytes": 118207608, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2100, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 32171053, "rows_out": 32171053, "bytes_in": 2058948079, "bytes_out": 1544211057}
+{"t_ms": 2100, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 33137333, "rows_out": 32474585, "bytes_in": 2120789997, "bytes_out": 1558780647}
+{"t_ms": 2100, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 33316393, "rows_out": 22, "bytes_in": 2132249862, "bytes_out": 1587}
+{"t_ms": 2100, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2100, "worker": "w3", "op": null, "mem_bytes": 127239086, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2200, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 33804209, "rows_out": 33804209, "bytes_in": 2163470025, "bytes_out": 1622602515}
+{"t_ms": 2200, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 35141494, "rows_out": 34438662, "bytes_in": 2249056197, "bytes_out": 1653056302}
+{"t_ms": 2200, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 34009196, "rows_out": 23, "bytes_in": 2176589259, "bytes_out": 1620}
+{"t_ms": 2200, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w0", "op": null, "mem_bytes": 128706599, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2200, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 34086028, "rows_out": 34086028, "bytes_in": 2181506685, "bytes_out": 1636130010}
+{"t_ms": 2200, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 34498426, "rows_out": 33808452, "bytes_in": 2207899785, "bytes_out": 1622806339}
+{"t_ms": 2200, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 33898971, "rows_out": 23, "bytes_in": 2169534939, "bytes_out": 1615}
+{"t_ms": 2200, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w1", "op": null, "mem_bytes": 130240062, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2200, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 32817444, "rows_out": 32817444, "bytes_in": 2100317185, "bytes_out": 1575237886}
+{"t_ms": 2200, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 34532134, "rows_out": 33841492, "bytes_in": 2210057303, "bytes_out": 1624392114}
+{"t_ms": 2200, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 34856095, "rows_out": 23, "bytes_in": 2230790897, "bytes_out": 1662}
+{"t_ms": 2200, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w2", "op": null, "mem_bytes": 113722468, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2200, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 33495306, "rows_out": 33495306, "bytes_in": 2143700281, "bytes_out": 1607775208}
+{"t_ms": 2200, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 34484985, "rows_out": 33795284, "bytes_in": 2207039730, "bytes_out": 1622174201}
+{"t_ms": 2200, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 34614063, "rows_out": 23, "bytes_in": 2215300797, "bytes_out": 1649}
+{"t_ms": 2200, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2200, "worker": "w3", "op": null, "mem_bytes": 112842437, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2300, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 35219605, "rows_out": 35219605, "bytes_in": 2254055406, "bytes_out": 1690541550}
+{"t_ms": 2300, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 36553746, "rows_out": 35822669, "bytes_in": 2339440352, "bytes_out": 1719488656}
+{"t_ms": 2300, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 35625970, "rows_out": 24, "bytes_in": 2280062808, "bytes_out": 1697}
+{"t_ms": 2300, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w0", "op": null, "mem_bytes": 114959060, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2300, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 35586067, "rows_out": 35586067, "bytes_in": 2277509236, "bytes_out": 1708131923}
+{"t_ms": 2300, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 35853480, "rows_out": 35136405, "bytes_in": 2294623301, "bytes_out": 1686548123}
+{"t_ms": 2300, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 35330121, "rows_out": 24, "bytes_in": 2261128568, "bytes_out": 1683}
+{"t_ms": 2300, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w1", "op": null, "mem_bytes": 108435914, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2300, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 34205145, "rows_out": 34205145, "bytes_in": 2189130109, "bytes_out": 1641847579}
+{"t_ms": 2300, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 35814039, "rows_out": 35097759, "bytes_in": 2292099271, "bytes_out": 1684692960}
+{"t_ms": 2300, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 36460981, "rows_out": 24, "bytes_in": 2333503612, "bytes_out": 1739}
+{"t_ms": 2300, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w2", "op": null, "mem_bytes": 121225179, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2300, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 34855561, "rows_out": 34855561, "bytes_in": 2230756628, "bytes_out": 1673067468}
+{"t_ms": 2300, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 35973627, "rows_out": 35254153, "bytes_in": 2302312836, "bytes_out": 1692199934}
+{"t_ms": 2300, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 36309652, "rows_out": 24, "bytes_in": 2323818510, "bytes_out": 1730}
+{"t_ms": 2300, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2300, "worker": "w3", "op": null, "mem_bytes": 110550752, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2400, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 36863119, "rows_out": 36863119, "bytes_in": 2359240306, "bytes_out": 1769430225}
+{"t_ms": 2400, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 38023225, "rows_out": 37262759, "bytes_in": 2433487066, "bytes_out": 1788612991}
+{"t_ms": 2400, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 37123720, "rows_out": 25, "bytes_in": 2375918853, "bytes_out": 1768}
+{"t_ms": 2400, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w0", "op": null, "mem_bytes": 128030734, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2400, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 37037955, "rows_out": 37037955, "bytes_in": 2370430114, "bytes_out": 1777822582}
+{"t_ms": 2400, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 37356488, "rows_out": 36609353, "bytes_in": 2390815856, "bytes_out": 1757249651}
+{"t_ms": 2400, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 36914604, "rows_out": 25, "bytes_in": 2362535529, "bytes_out": 1759}
+{"t_ms": 2400, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w1", "op": null, "mem_bytes": 131578572, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2400, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 35634362, "rows_out": 35634362, "bytes_in": 2280600002, "bytes_out": 1710449998}
+{"t_ms": 2400, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 37463567, "rows_out": 36714297, "bytes_in": 2397669123, "bytes_out": 1762286801}
+{"t_ms": 2400, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38054007, "rows_out": 25, "bytes_in": 2435457303, "bytes_out": 1815}
+{"t_ms": 2400, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w2", "op": null, "mem_bytes": 123263446, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2400, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 36312674, "rows_out": 36312674, "bytes_in": 2324011922, "bytes_out": 1743008938}
+{"t_ms": 2400, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 37405025, "rows_out": 36656923, "bytes_in": 2393922338, "bytes_out": 1759532918}
+{"t_ms": 2400, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 37609126, "rows_out": 25, "bytes_in": 2406984899, "bytes_out": 1792}
+{"t_ms": 2400, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2400, "worker": "w3", "op": null, "mem_bytes": 111115645, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2500, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 38169944, "rows_out": 38169944, "bytes_in": 2442877123, "bytes_out": 1832157837}
+{"t_ms": 2500, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 39631625, "rows_out": 38838991, "bytes_in": 2536424674, "bytes_out": 1864272133}
+{"t_ms": 2500, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38513737, "rows_out": 26, "bytes_in": 2464879956, "bytes_out": 1834}
+{"t_ms": 2500, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w0", "op": null, "mem_bytes": 111917916, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2500, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 38350973, "rows_out": 38350973, "bytes_in": 2454463278, "bytes_out": 1840847455}
+{"t_ms": 2500, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 39010059, "rows_out": 38229852, "bytes_in": 2496644402, "bytes_out": 1835033632}
+{"t_ms": 2500, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38581346, "rows_out": 26, "bytes_in": 2469207018, "bytes_out": 1839}
+{"t_ms": 2500, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w1", "op": null, "mem_bytes": 124093039, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2500, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 37036231, "rows_out": 37036231, "bytes_in": 2370319680, "bytes_out": 1777739756}
+{"t_ms": 2500, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 38847562, "rows_out": 38070612, "bytes_in": 2486244855, "bytes_out": 1827389964}
+{"t_ms": 2500, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39460883, "rows_out": 26, "bytes_in": 2525497387, "bytes_out": 1882}
+{"t_ms": 2500, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w2", "op": null, "mem_bytes": 119026870, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2500, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 37658563, "rows_out": 37658563, "bytes_in": 2410148870, "bytes_out": 1807611649}
+{"t_ms": 2500, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 38880646, "rows_out": 38103031, "bytes_in": 2488362086, "bytes_out": 1828946133}
+{"t_ms": 2500, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39002585, "rows_out": 26, "bytes_in": 2496166299, "bytes_out": 1858}
+{"t_ms": 2500, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 0, "bytes_out": 0}
+{"t_ms": 2500, "worker": "w3", "op": null, "mem_bytes": 131082876, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.75}
+{"t_ms": 2600, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 38169944, "rows_out": 38169944, "bytes_in": 2442877123, "bytes_out": 1832157837}
+{"t_ms": 2600, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 39631625, "rows_out": 38838991, "bytes_in": 2536424674, "bytes_out": 1864272133}
+{"t_ms": 2600, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38513737, "rows_out": 26, "bytes_in": 2464879956, "bytes_out": 1834}
+{"t_ms": 2600, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 7, "bytes_out": 5}
+{"t_ms": 2600, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 6, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w0", "op": null, "mem_bytes": 1897778, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2600, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 38350973, "rows_out": 38350973, "bytes_in": 2454463278, "bytes_out": 1840847455}
+{"t_ms": 2600, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 39010059, "rows_out": 38229852, "bytes_in": 2496644402, "bytes_out": 1835033632}
+{"t_ms": 2600, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38581346, "rows_out": 26, "bytes_in": 2469207018, "bytes_out": 1839}
+{"t_ms": 2600, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 7, "bytes_out": 5}
+{"t_ms": 2600, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 6, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w1", "op": null, "mem_bytes": 1942633, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2600, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 37036231, "rows_out": 37036231, "bytes_in": 2370319680, "bytes_out": 1777739756}
+{"t_ms": 2600, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 38847562, "rows_out": 38070612, "bytes_in": 2486244855, "bytes_out": 1827389964}
+{"t_ms": 2600, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39460883, "rows_out": 26, "bytes_in": 2525497387, "bytes_out": 1882}
+{"t_ms": 2600, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 5, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 6, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w2", "op": null, "mem_bytes": 1989857, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2600, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 37658563, "rows_out": 37658563, "bytes_in": 2410148870, "bytes_out": 1807611649}
+{"t_ms": 2600, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 38880646, "rows_out": 38103031, "bytes_in": 2488362086, "bytes_out": 1828946133}
+{"t_ms": 2600, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39002585, "rows_out": 26, "bytes_in": 2496166299, "bytes_out": 1858}
+{"t_ms": 2600, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 6, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 5, "bytes_out": 4}
+{"t_ms": 2600, "worker": "w3", "op": null, "mem_bytes": 2001894, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2700, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 38169944, "rows_out": 38169944, "bytes_in": 2442877123, "bytes_out": 1832157837}
+{"t_ms": 2700, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 39631625, "rows_out": 38838991, "bytes_in": 2536424674, "bytes_out": 1864272133}
+{"t_ms": 2700, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38513737, "rows_out": 26, "bytes_in": 2464879956, "bytes_out": 1834}
+{"t_ms": 2700, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 12, "bytes_out": 9}
+{"t_ms": 2700, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2700, "worker": "w0", "op": null, "mem_bytes": 1835901, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2700, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 38350973, "rows_out": 38350973, "bytes_in": 2454463278, "bytes_out": 1840847455}
+{"t_ms": 2700, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 39010059, "rows_out": 38229852, "bytes_in": 2496644402, "bytes_out": 1835033632}
+{"t_ms": 2700, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38581346, "rows_out": 26, "bytes_in": 2469207018, "bytes_out": 1839}
+{"t_ms": 2700, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 13, "bytes_out": 9}
+{"t_ms": 2700, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2700, "worker": "w1", "op": null, "mem_bytes": 1808997, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2700, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 37036231, "rows_out": 37036231, "bytes_in": 2370319680, "bytes_out": 1777739756}
+{"t_ms": 2700, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 38847562, "rows_out": 38070612, "bytes_in": 2486244855, "bytes_out": 1827389964}
+{"t_ms": 2700, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39460883, "rows_out": 26, "bytes_in": 2525497387, "bytes_out": 1882}
+{"t_ms": 2700, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2700, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2700, "worker": "w2", "op": null, "mem_bytes": 2034233, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2700, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 37658563, "rows_out": 37658563, "bytes_in": 2410148870, "bytes_out": 1807611649}
+{"t_ms": 2700, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 38880646, "rows_out": 38103031, "bytes_in": 2488362086, "bytes_out": 1828946133}
+{"t_ms": 2700, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39002585, "rows_out": 26, "bytes_in": 2496166299, "bytes_out": 1858}
+{"t_ms": 2700, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 12, "bytes_out": 8}
+{"t_ms": 2700, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 9}
+{"t_ms": 2700, "worker": "w3", "op": null, "mem_bytes": 2063017, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.16}
+{"t_ms": 2800, "worker": "w0", "op": "n0", "kind": "ParquetScan", "rows_in": 38169944, "rows_out": 38169944, "bytes_in": 2442877123, "bytes_out": 1832157837}
+{"t_ms": 2800, "worker": "w0", "op": "n1", "kind": "Filter", "rows_in": 39631625, "rows_out": 38838991, "bytes_in": 2536424674, "bytes_out": 1864272133}
+{"t_ms": 2800, "worker": "w0", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38513737, "rows_out": 26, "bytes_in": 2464879956, "bytes_out": 1834}
+{"t_ms": 2800, "worker": "w0", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 12, "bytes_out": 9}
+{"t_ms": 2800, "worker": "w0", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2800, "worker": "w0", "op": null, "mem_bytes": 0, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.15}
+{"t_ms": 2800, "worker": "w1", "op": "n0", "kind": "ParquetScan", "rows_in": 38350973, "rows_out": 38350973, "bytes_in": 2454463278, "bytes_out": 1840847455}
+{"t_ms": 2800, "worker": "w1", "op": "n1", "kind": "Filter", "rows_in": 39010059, "rows_out": 38229852, "bytes_in": 2496644402, "bytes_out": 1835033632}
+{"t_ms": 2800, "worker": "w1", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 38581346, "rows_out": 26, "bytes_in": 2469207018, "bytes_out": 1839}
+{"t_ms": 2800, "worker": "w1", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 13, "bytes_out": 9}
+{"t_ms": 2800, "worker": "w1", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2800, "worker": "w1", "op": null, "mem_bytes": 0, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.15}
+{"t_ms": 2800, "worker": "w2", "op": "n0", "kind": "ParquetScan", "rows_in": 37036231, "rows_out": 37036231, "bytes_in": 2370319680, "bytes_out": 1777739756}
+{"t_ms": 2800, "worker": "w2", "op": "n1", "kind": "Filter", "rows_in": 38847562, "rows_out": 38070612, "bytes_in": 2486244855, "bytes_out": 1827389964}
+{"t_ms": 2800, "worker": "w2", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39460883, "rows_out": 26, "bytes_in": 2525497387, "bytes_out": 1882}
+{"t_ms": 2800, "worker": "w2", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2800, "worker": "w2", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 8}
+{"t_ms": 2800, "worker": "w2", "op": null, "mem_bytes": 0, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.15}
+{"t_ms": 2800, "worker": "w3", "op": "n0", "kind": "ParquetScan", "rows_in": 37658563, "rows_out": 37658563, "bytes_in": 2410148870, "bytes_out": 1807611649}
+{"t_ms": 2800, "worker": "w3", "op": "n1", "kind": "Filter", "rows_in": 38880646, "rows_out": 38103031, "bytes_in": 2488362086, "bytes_out": 1828946133}
+{"t_ms": 2800, "worker": "w3", "op": "n2", "kind": "HashAggregate(partial)", "rows_in": 39002585, "rows_out": 26, "bytes_in": 2496166299, "bytes_out": 1858}
+{"t_ms": 2800, "worker": "w3", "op": "n3", "kind": "HashAggregate(final)", "rows_in": 0, "rows_out": 0, "bytes_in": 12, "bytes_out": 8}
+{"t_ms": 2800, "worker": "w3", "op": "n4", "kind": "Sort", "rows_in": 0, "rows_out": 0, "bytes_in": 11, "bytes_out": 9}
+{"t_ms": 2800, "worker": "w3", "op": null, "mem_bytes": 0, "disk_bytes": 0, "s3_bytes_read": 0, "cpu_busy": 0.15}
