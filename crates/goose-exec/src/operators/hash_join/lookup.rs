@@ -14,6 +14,7 @@
 
 //! Shared equijoin and correlated-domain lookup. Chains retain original build
 //! row IDs so residual predicates and payload gathers see the same row.
+use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -25,10 +26,11 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::alloc_empty_atomic_buckets;
+use super::alloc_empty_buckets;
 use super::hash_bucket_count;
 use super::hash_u64;
 use super::EMPTY_BUCKET;
+use super::PARALLEL_INIT_MIN_ELEMS;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 
@@ -437,14 +439,30 @@ fn fill_chunks<T: Copy + Default + Send>(
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) -> Vec<T> {
     let _phase = goose_ir::timeline::phase("fill lookup arrays");
-    let mut out = vec![T::default(); rows];
-    if workers == 1 || rows == 0 {
+    if workers <= 1 || rows < PARALLEL_INIT_MIN_ELEMS {
+        let mut out = vec![T::default(); rows];
         fill(0, &mut out);
         return out;
     }
+    let mut out = Vec::<T>::with_capacity(rows);
     let size = rows.div_ceil(workers);
-    let parts = out.chunks_mut(size).map(Mutex::new).collect::<Vec<_>>();
-    MorselThreadPool::global().scope(parts.len(), &|i| fill(i * size, &mut parts[i].lock()));
+    let parts: Vec<_> = out.spare_capacity_mut()[..rows]
+        .chunks_mut(size)
+        .map(Mutex::new)
+        .collect();
+    MorselThreadPool::global().scope(parts.len(), &|i| {
+        let mut raw = parts[i].lock();
+        raw.fill(MaybeUninit::new(T::default()));
+        // SAFETY: Every element of `raw` was initialized to `T::default()` above.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<T>(), raw.len()) };
+        fill(i * size, slice);
+    });
+    // SAFETY: Every element in `0..rows` belongs to one disjoint chunk in `parts`
+    // and was initialized before `scope` returned.
+    unsafe {
+        out.set_len(rows);
+    }
     out
 }
 
@@ -462,29 +480,35 @@ fn build_direct<T: Copy + Sync + Into<i64>>(
     // actual inserts. Rebuild collision chains in row order if a key repeats.
     let mut heads = if workers > 1 && slots >= valid_rows && values.len() >= 65536 {
         let _phase = goose_ir::timeline::phase("scatter direct keys");
-        let heads = alloc_empty_atomic_buckets(slots);
-        let chunk = values.len().div_ceil(workers);
-        let inserted = MorselThreadPool::global().map(workers, workers, |worker| {
-            let start = worker * chunk;
-            let mut count = 0;
-            for (row, &value) in values.iter().enumerate().skip(start).take(chunk) {
-                if valid.is_none_or(|v| v.is_set(row)) {
-                    let slot = value.into().wrapping_sub(min) as usize;
-                    count += usize::from(
-                        heads[slot].swap(row as u32, Ordering::Relaxed) == EMPTY_BUCKET,
-                    );
+        let mut buckets = alloc_empty_buckets(slots, workers);
+        let inserted = {
+            let heads = AtomicU32::from_mut_slice(&mut buckets);
+            let chunk = values.len().div_ceil(workers);
+            MorselThreadPool::global().map(workers, workers, |worker| {
+                let start = worker * chunk;
+                let mut count = 0;
+                for (row, &value) in values.iter().enumerate().skip(start).take(chunk) {
+                    if valid.is_none_or(|v| v.is_set(row)) {
+                        let slot = value.into().wrapping_sub(min) as usize;
+                        count += usize::from(
+                            heads[slot].swap(row as u32, Ordering::Relaxed) == EMPTY_BUCKET,
+                        );
+                    }
                 }
-            }
-            count
-        });
-        let mut heads: Vec<_> = heads.into_iter().map(AtomicU32::into_inner).collect();
+                count
+            })
+        };
         if inserted.iter().sum::<usize>() == valid_rows {
-            return (heads, Vec::new(), valid_rows);
+            return (buckets, Vec::new(), valid_rows);
         }
-        heads.fill(EMPTY_BUCKET);
-        heads
+        let chunk = slots.div_ceil(workers);
+        let pieces: Vec<_> = buckets.chunks_mut(chunk).map(Mutex::new).collect();
+        MorselThreadPool::global().scope(pieces.len(), &|i| {
+            pieces[i].lock().fill(EMPTY_BUCKET);
+        });
+        buckets
     } else {
-        vec![EMPTY_BUCKET; slots]
+        alloc_empty_buckets(slots, workers)
     };
     let mut links = Vec::new();
     let mut distinct = 0;
@@ -515,44 +539,70 @@ fn build_sharded(
     slots: usize,
     workers: usize,
 ) -> (Vec<u32>, Vec<u32>) {
+    debug_assert!(slots.is_power_of_two() && u32::try_from(slots - 1).is_ok());
     let pool = MorselThreadPool::global();
     let chunk = rows.div_ceil(workers);
-    let width = slots.div_ceil(workers);
-    let shards = slots.div_ceil(width);
+    let shards = workers.next_power_of_two().min(slots);
+    let width = slots / shards;
+    let shard_shift = width.trailing_zeros();
+    let local_mask = width - 1;
     let partition_phase = goose_ir::timeline::phase("partition by bucket");
     let partitioned = pool.map(rows.div_ceil(chunk), workers, |task| {
         let start = task * chunk;
         let end = (start + chunk).min(rows);
-        let mut counts = vec![0; shards];
+        let len = end - start;
+        let mut counts = vec![0usize; shards];
+        let mut task_buckets = vec![0u32; len];
         let visit = |row| valid.is_none_or(|bitmap| bitmap.is_set(row));
-        for row in (start..end).filter(|&r| visit(r)) {
-            counts[storage.bucket(row, slots) / width] += 1;
+        for (offset, dst) in task_buckets.iter_mut().enumerate() {
+            let row = start + offset;
+            if visit(row) {
+                let bucket = storage.bucket(row, slots);
+                *dst = bucket as u32;
+                counts[bucket >> shard_shift] += 1;
+            }
         }
-        let mut parts: Vec<_> = counts.into_iter().map(Vec::with_capacity).collect();
-        for row in (start..end).filter(|&r| visit(r)) {
-            parts[storage.bucket(row, slots) / width].push(row as u32);
+        let mut parts: Vec<Vec<(u32, u32)>> = counts.into_iter().map(Vec::with_capacity).collect();
+        for (offset, &bucket) in task_buckets.iter().enumerate() {
+            let row = start + offset;
+            if visit(row) {
+                let b = bucket as usize;
+                parts[b >> shard_shift].push((row as u32, (b & local_mask) as u32));
+            }
         }
         parts
     });
     drop(partition_phase);
     let _phase = goose_ir::timeline::phase("link bucket chains");
-    let mut buckets = vec![EMPTY_BUCKET; slots];
-    let next = alloc_empty_atomic_buckets(rows);
-    let pieces: Vec<_> = buckets.chunks_mut(width).map(Mutex::new).collect();
-    pool.scope(shards, &|shard| {
-        let mut heads = pieces[shard].lock();
-        for task in &partitioned {
-            for &row in &task[shard] {
-                let slot = storage.bucket(row as usize, slots) - shard * width;
-                let previous = std::mem::replace(&mut heads[slot], row);
-                next[row as usize].store(previous, Ordering::Relaxed);
+    let mut buckets = Vec::<u32>::with_capacity(slots);
+    let mut next = alloc_empty_buckets(rows, workers);
+    {
+        let next_atomic = AtomicU32::from_mut_slice(&mut next);
+        let pieces: Vec<_> = buckets.spare_capacity_mut()[..slots]
+            .chunks_mut(width)
+            .map(Mutex::new)
+            .collect();
+        pool.map(shards, workers, |shard| {
+            let mut raw = pieces[shard].lock();
+            raw.fill(MaybeUninit::new(EMPTY_BUCKET));
+            // SAFETY: Every element in this shard's `width`-slot slice was initialized above.
+            let heads = unsafe {
+                std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u32>(), raw.len())
+            };
+            for task in &partitioned {
+                for &(row, local_slot) in &task[shard] {
+                    let previous = std::mem::replace(&mut heads[local_slot as usize], row);
+                    next_atomic[row as usize].store(previous, Ordering::Relaxed);
+                }
             }
-        }
-    });
-    (
-        buckets,
-        next.into_iter().map(AtomicU32::into_inner).collect(),
-    )
+        });
+    }
+    // SAFETY: `shards * width == slots`, so every element in `0..slots` was initialized
+    // by its owning shard before `scope` returned.
+    unsafe {
+        buckets.set_len(slots);
+    }
+    (buckets, next)
 }
 
 fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
@@ -806,10 +856,19 @@ impl Lookup {
         };
         let retained = cost(slots, packed_width);
         let shard_workers = workers.min(16);
-        let sharded = if rows > 131_072 && shard_workers > 1 && slots >= shard_workers {
-            let workspace = rows.saturating_mul(size_of::<u32>()).saturating_add(
-                shard_workers.pow(2) * (size_of::<Vec<u32>>() + size_of::<usize>()),
-            );
+        let sharded = if rows > 131_072
+            && shard_workers > 1
+            && slots >= shard_workers
+            && u32::try_from(slots - 1).is_ok()
+        {
+            let shards = shard_workers.next_power_of_two().min(slots);
+            let workspace = rows
+                .saturating_mul(size_of::<(u32, u32)>() + size_of::<u32>())
+                .saturating_add(
+                    shard_workers
+                        .saturating_mul(shards)
+                        .saturating_mul(size_of::<Vec<(u32, u32)>>() + size_of::<usize>()),
+                );
             match reserve(retained.saturating_add(workspace)) {
                 Ok(()) => true,
                 Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => false,
@@ -823,22 +882,21 @@ impl Lookup {
             reserve(retained)?;
             table
         } else {
-            let atomic_buckets = alloc_empty_atomic_buckets(slots);
-            let next = fill_chunks(rows, workers, |start, out| {
-                for (offset, link) in out.iter_mut().enumerate() {
-                    let row = start + offset;
-                    if valid.as_ref().is_some_and(|v| !v.is_set(row)) {
-                        *link = EMPTY_BUCKET;
-                    } else {
-                        let bucket = storage.bucket(row, slots);
-                        *link = atomic_buckets[bucket].swap(row as u32, Ordering::Relaxed);
+            let mut buckets = alloc_empty_buckets(slots, workers);
+            let next = {
+                let atomic_buckets = AtomicU32::from_mut_slice(&mut buckets);
+                fill_chunks(rows, workers, |start, out| {
+                    for (offset, link) in out.iter_mut().enumerate() {
+                        let row = start + offset;
+                        if valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+                            *link = EMPTY_BUCKET;
+                        } else {
+                            let bucket = storage.bucket(row, slots);
+                            *link = atomic_buckets[bucket].swap(row as u32, Ordering::Relaxed);
+                        }
                     }
-                }
-            });
-            let buckets = atomic_buckets
-                .into_iter()
-                .map(AtomicU32::into_inner)
-                .collect();
+                })
+            };
             (buckets, next)
         };
         Ok(Self {

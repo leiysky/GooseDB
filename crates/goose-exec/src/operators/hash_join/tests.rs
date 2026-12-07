@@ -1751,3 +1751,204 @@ fn failed_hash_index_build_returns_the_collector_charge() {
     drop(collector);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn parallel_direct_lookup_matches_single_worker_for_unique_duplicate_and_nullable_keys() {
+    let n = 70_000usize;
+    let probe_vals: Vec<ScalarValue> = (0..1024i64)
+        .map(|i| ScalarValue::Int64(i * 137))
+        .chain([ScalarValue::Int64(-1), ScalarValue::Null(DataType::Int64)])
+        .collect();
+    let probe_vec = Vector::from_scalars(&DataType::Int64, &probe_vals)
+        .unwrap()
+        .to_flat();
+
+    let cases: [(&str, Vec<ScalarValue>); 3] = [
+        (
+            "unique_sparse",
+            (0..n).map(|i| ScalarValue::Int64((i as i64) * 2)).collect(),
+        ),
+        (
+            "duplicate_fallback",
+            (0..n)
+                .map(|i| ScalarValue::Int64(((i % 35_000) as i64) * 2))
+                .collect(),
+        ),
+        (
+            "nullable_unique",
+            (0..n)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((i as i64) * 2)
+                    }
+                })
+                .collect(),
+        ),
+    ];
+
+    for (name, build_vals) in cases {
+        let build_flat = Vector::from_scalars(&DataType::Int64, &build_vals)
+            .unwrap()
+            .to_flat();
+        let seq = Lookup::build_with_budget(vec![build_flat.clone()], n, 1, 16 << 20).unwrap();
+        for workers in [3usize, 4] {
+            let par =
+                Lookup::build_with_budget(vec![build_flat.clone()], n, workers, 16 << 20).unwrap();
+            assert_eq!(
+                seq.unique_direct_info().is_some(),
+                par.unique_direct_info().is_some(),
+                "{name} workers={workers}"
+            );
+            let (mut a64, mut a128) = (Vec::new(), Vec::new());
+            let (mut b64, mut b128) = (Vec::new(), Vec::new());
+            let p_seq = seq.probe(
+                std::slice::from_ref(&probe_vec),
+                probe_vals.len(),
+                (&mut a64, &mut a128),
+            );
+            let p_par = par.probe(
+                std::slice::from_ref(&probe_vec),
+                probe_vals.len(),
+                (&mut b64, &mut b128),
+            );
+            for row in 0..probe_vals.len() {
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                p_seq.visit(row, |hit| {
+                    a.push(hit);
+                    true
+                });
+                p_par.visit(row, |hit| {
+                    b.push(hit);
+                    true
+                });
+                assert_eq!(a, b, "{name} workers={workers} row={row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_sharded_and_atomic_lookup_match_single_worker() {
+    let n = 135_000usize;
+    let k0_vals: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            if i % 97 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else if i % 19 == 0 {
+                ScalarValue::Int64(7)
+            } else {
+                ScalarValue::Int64((i % 25_000) as i64)
+            }
+        })
+        .collect();
+    let k1_vals: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            if i % 131 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else if i % 19 == 0 {
+                ScalarValue::Int64(42)
+            } else {
+                ScalarValue::Int64(((i * 3) % 10_000) as i64)
+            }
+        })
+        .collect();
+    let k0 = Vector::from_scalars(&DataType::Int64, &k0_vals)
+        .unwrap()
+        .to_flat();
+    let k1 = Vector::from_scalars(&DataType::Int64, &k1_vals)
+        .unwrap()
+        .to_flat();
+
+    let probe_k0 = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(7),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(999_999),
+            ScalarValue::Null(DataType::Int64),
+        ],
+    )
+    .unwrap()
+    .to_flat();
+    let probe_k1 = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(42),
+            ScalarValue::Int64(3),
+            ScalarValue::Int64(999_999),
+            ScalarValue::Int64(42),
+        ],
+    )
+    .unwrap()
+    .to_flat();
+    let probe_keys = [probe_k0, probe_k1];
+
+    let seq =
+        Lookup::build_reserved(vec![k0.clone(), k1.clone()], n, 1, 0, &[], |_| Ok(())).unwrap();
+    let (mut s64, mut s128) = (Vec::new(), Vec::new());
+    let p_seq = seq.probe(&probe_keys, 4, (&mut s64, &mut s128));
+    let expected: Vec<Vec<u32>> = (0..4)
+        .map(|row| {
+            let mut hits = Vec::new();
+            p_seq.visit(row, |hit| {
+                hits.push(hit);
+                true
+            });
+            hits
+        })
+        .collect();
+    assert!(!expected[0].is_empty());
+    assert!(!expected[1].is_empty());
+    assert!(expected[2].is_empty());
+    assert!(expected[3].is_empty());
+
+    // Sharded parallel path with both power-of-two and non-power-of-two driver counts.
+    for workers in [3usize, 4] {
+        let par =
+            Lookup::build_reserved(vec![k0.clone(), k1.clone()], n, workers, 0, &[], |_| Ok(()))
+                .unwrap();
+        let (mut p64, mut p128) = (Vec::new(), Vec::new());
+        let p_par = par.probe(&probe_keys, 4, (&mut p64, &mut p128));
+        for (row, exp) in expected.iter().enumerate() {
+            let mut got = Vec::new();
+            p_par.visit(row, |hit| {
+                got.push(hit);
+                true
+            });
+            assert_eq!(&got, exp, "sharded workers={workers} row={row}");
+        }
+    }
+
+    // Tight reserve callback denies the sharded workspace and exercises the parallel atomic
+    // fallback.
+    let mut retained_cap = None;
+    let atomic = Lookup::build_reserved(vec![k0, k1], n, 4, 0, &[], |bytes| {
+        if let Some(cap) = retained_cap {
+            if bytes > cap {
+                return Err(exn::Exn::new(ExecError::memory_limit_exceeded(
+                    "decline sharded workspace",
+                )));
+            }
+        } else {
+            retained_cap = Some(bytes);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (mut a64, mut a128) = (Vec::new(), Vec::new());
+    let p_atomic = atomic.probe(&probe_keys, 4, (&mut a64, &mut a128));
+    for (row, exp) in expected.iter().enumerate() {
+        let mut got = Vec::new();
+        p_atomic.visit(row, |hit| {
+            got.push(hit);
+            true
+        });
+        got.sort_unstable();
+        let mut exp_sorted = exp.clone();
+        exp_sorted.sort_unstable();
+        assert_eq!(got, exp_sorted, "atomic fallback row={row}");
+    }
+}

@@ -21,8 +21,8 @@ pub(crate) mod spill;
 #[cfg(test)]
 mod tests;
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
 pub(crate) use assemble::take_with_null_sentinel;
@@ -40,9 +40,11 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::pool::MorselThreadPool;
 
 pub(super) const EMPTY_BUCKET: u32 = u32::MAX;
 pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
+pub(super) const PARALLEL_INIT_MIN_ELEMS: usize = 65_536;
 pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
 pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
@@ -77,9 +79,27 @@ pub(super) fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
         .ok_or_else(|| exn::Exn::new(ExecError::overflow("Hash join bucket count overflow")))
 }
 
-pub(super) fn alloc_empty_atomic_buckets(len: usize) -> Vec<AtomicU32> {
-    let mut buckets = Vec::with_capacity(len);
-    buckets.resize_with(len, || AtomicU32::new(EMPTY_BUCKET));
+/// Allocate `len` bucket slots initialized to `EMPTY_BUCKET`. Large tables fill
+/// disjoint chunks across `workers` so page faults and writes run in parallel
+/// without single-threaded pre-zeroing.
+pub(super) fn alloc_empty_buckets(len: usize, workers: usize) -> Vec<u32> {
+    if workers <= 1 || len < PARALLEL_INIT_MIN_ELEMS {
+        return vec![EMPTY_BUCKET; len];
+    }
+    let mut buckets = Vec::<u32>::with_capacity(len);
+    let chunk = len.div_ceil(workers);
+    let pieces: Vec<_> = buckets.spare_capacity_mut()[..len]
+        .chunks_mut(chunk)
+        .map(Mutex::new)
+        .collect();
+    MorselThreadPool::global().scope(pieces.len(), &|i| {
+        pieces[i].lock().fill(MaybeUninit::new(EMPTY_BUCKET));
+    });
+    // SAFETY: Every element in `0..len` belongs to one disjoint chunk in `pieces`
+    // and was initialized to `EMPTY_BUCKET` before `scope` returned.
+    unsafe {
+        buckets.set_len(len);
+    }
     buckets
 }
 
