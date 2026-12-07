@@ -6,12 +6,13 @@ tags: [release, announcement, benchmarks]
 summary: >-
   GooseDB is an open-source analytical SQL engine written in Rust. It queries Parquet, Iceberg, CSV, JSONL, and .goose files in-process, from the CLI, or across stateless workers. Here is what works in 0.1 and what does not yet.
 translation: /zh/blog/2026/introducing-goosedb-0-1
+draft: true
 outline: deep
 ---
 
 # Introducing GooseDB 0.1
 
-GooseDB is an open-source analytical SQL engine written in Rust and licensed under Apache-2.0. It queries Parquet, Apache Iceberg (v1–v3), CSV/TSV, JSON Lines, and `.goose` working sets directly where they live — on local disk or on S3, GCS, Azure Blob Storage, and HTTP(S) — without requiring an ingest pipeline or an external catalog daemon.
+GooseDB is an open-source analytical SQL engine written in Rust and licensed under Apache-2.0. It queries Parquet, Apache Iceberg (v1–v3) [VERIFY], CSV/TSV, JSON Lines, and `.goose` working sets directly where they live — on local disk or on S3, GCS, Azure Blob Storage, and HTTP(S) [VERIFY] — without requiring an ingest pipeline or an external catalog daemon.
 
 Version 0.1 is the first public release. This post covers how GooseDB runs across modes, the execution guarantees built into the engine, our single-machine SF100 benchmark results against DuckDB 2.0.1, and the explicit trade-offs of v0.1.
 
@@ -21,7 +22,7 @@ GooseDB uses one SQL binder, one optimizer, and one vectorized operator library 
 
 - **CLI and REPL (`goose`, `goose sql`)**: Explore local files and object storage, persist working sets into `.goose` containers, inspect `EXPLAIN ANALYZE`, and capture offline HTML profiles with `goose profile`.
 - **Embedded library (`pygoose`, Rust `goose-dataframe`, C11 `goose.h`)**: Run queries in-process with zero Python runtime dependencies (`dependencies = []`) and stream results zero-copy via the Apache Arrow C Stream interface into PyArrow, Polars, or pandas.
-- **Stateless cluster (`goose serve` + `goose worker`)**: Expose a shared HTTP `/api/v1/jobs` gateway, Prometheus `/metrics`, and a self-contained offline Web Console. Workers hold no catalog state between queries, exchange shuffle partitions directly over TCP, and can scale to zero when idle.
+- **Stateless cluster (`goose serve` + `goose worker`)**: Expose a shared HTTP `/api/v1/jobs` gateway, Prometheus `/metrics`, and a self-contained offline Web Console. Workers hold no catalog state between queries, exchange shuffle partitions directly over TCP, and can scale to zero when idle [VERIFY].
 
 The same SQL logic test suite runs queries both in-process and distributed over TCP so local and cluster execution preserve the same SQL semantics.
 

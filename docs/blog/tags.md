@@ -33,6 +33,8 @@ const grouped = computed(() => {
 
 [← Back to Blog](/blog/)
 
+<p v-if="grouped.length === 0">No published posts yet.</p>
+
 <div v-for="group in grouped" :key="group.id" class="blog-tag-section">
   <h2 :id="group.id">#{{ group.label }}</h2>
   <ul>

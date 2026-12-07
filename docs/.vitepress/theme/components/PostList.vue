@@ -94,7 +94,15 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
       </div>
     </div>
 
-    <div v-if="visiblePosts.length === 0" class="blog-empty">
+    <div v-if="posts.length === 0" class="blog-empty">
+      {{
+        isZh
+          ? '暂未发布文章，欢迎订阅 RSS 接收后续发布与技术文章。'
+          : 'No published posts yet. Subscribe via RSS for release notes and engineering write-ups.'
+      }}
+    </div>
+
+    <div v-else-if="visiblePosts.length === 0" class="blog-empty">
       {{ isZh ? '暂无符合条件的文章。' : 'No posts match the selected tag.' }}
     </div>
 

@@ -33,6 +33,8 @@ const grouped = computed(() => {
 
 [← 返回博客](/zh/blog/)
 
+<p v-if="grouped.length === 0">暂未发布文章。</p>
+
 <div v-for="group in grouped" :key="group.id" class="blog-tag-section">
   <h2 :id="group.id">#{{ group.label }}</h2>
   <ul>

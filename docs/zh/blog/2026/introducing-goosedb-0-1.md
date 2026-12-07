@@ -6,12 +6,13 @@ tags: [release, announcement, benchmarks]
 summary: >-
   GooseDB 是使用 Rust 编写的开源分析型 SQL 引擎，可直接原地查询 Parquet、Iceberg、CSV、JSONL 与 .goose 文件，支持进程内嵌入、命令行与无状态集群。本文介绍 0.1 版本的能力、单机 SF100 跑分与当前边界。
 translation: /blog/2026/introducing-goosedb-0-1
+draft: true
 outline: deep
 ---
 
 # 发布 GooseDB 0.1
 
-GooseDB 是使用 Rust 编写、采用 Apache-2.0 协议的开源分析型 SQL 引擎。它直接查询放在原地的 Parquet、Apache Iceberg（v1–v3）、CSV/TSV、JSON Lines 和 `.goose` 工作集——无论文件位于本地磁盘还是 S3、GCS、Azure Blob Storage 或 HTTP(S)——不要求先做导入流程，也不需要常驻外部元数据服务。
+GooseDB 是使用 Rust 编写、采用 Apache-2.0 协议的开源分析型 SQL 引擎。它直接查询放在原地的 Parquet、Apache Iceberg（v1–v3）[VERIFY]、CSV/TSV、JSON Lines 和 `.goose` 工作集——无论文件位于本地磁盘还是 S3、GCS、Azure Blob Storage 或 HTTP(S) [VERIFY]——不要求先做导入流程，也不需要常驻外部元数据服务。
 
 0.1 是首个公开版本。本文介绍 GooseDB 的三种运行形态、资源预算与落盘设计、单机 SF100 对比 DuckDB 2.0.1 的基准测试结果，以及当前版本的明确边界。
 
@@ -21,7 +22,7 @@ GooseDB 在所有运行形态下共用同一套 SQL 绑定器、优化器与向�
 
 - **命令行与 REPL（`goose`、`goose sql`）**：直接探索本地与对象存储文件，用 `.goose` 保存工作集，通过 `EXPLAIN ANALYZE` 与 `goose profile` 导出离线 HTML 性能剖析报告。
 - **进程内嵌入（`pygoose`、Rust `goose-dataframe`、C11 `goose.h`）**：Python 包零第三方依赖（`dependencies = []`），结果通过 Apache Arrow C Stream 零拷贝流式传递给 PyArrow、Polars 或 pandas。
-- **无状态集群（`goose serve` + `goose worker`）**：提供 HTTP `/api/v1/jobs` 网关、Prometheus `/metrics` 与单文件离线 Web Console。Worker 在查询之间不保留状态，通过直连 TCP 交换 shuffle 分区，空闲时可缩到零。
+- **无状态集群（`goose serve` + `goose worker`）**：提供 HTTP `/api/v1/jobs` 网关、Prometheus `/metrics` 与单文件离线 Web Console。Worker 在查询之间不保留状态，通过直连 TCP 交换 shuffle 分区，空闲时可缩到零 [VERIFY]。
 
 同一套 SQL 正确性测试集会在本进程和跨 TCP 分布式两种模式下分别执行，保证语义一致。
 
