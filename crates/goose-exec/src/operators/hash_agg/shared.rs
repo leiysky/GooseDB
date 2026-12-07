@@ -1993,8 +1993,7 @@ where
         let entry_bytes = super::exec::est_agg_entry_bytes(params.key_types, params.specs);
         let mut seen_pieces = 0usize;
         let mut consumed_rows = 0usize;
-        let mut slots_extrapolated = false;
-        let mut payload_extrapolated = false;
+        let mut extrapolated = false;
         loop {
             if params.pool.is_some() {
                 let mut slabs = SharedSlabs::default();
@@ -2042,45 +2041,20 @@ where
                 piece_final_stage,
             )?;
             consumed_rows = consumed_rows.saturating_add(n);
-            let remaining = total_staged.saturating_sub(consumed_rows);
-            if !slots_extrapolated && (!piece_final_stage || seen_pieces >= 1) {
-                slots_extrapolated = true;
+            if !extrapolated && (!piece_final_stage || seen_pieces >= 1) {
+                extrapolated = true;
                 let extra = super::adaptive::estimate_remaining_groups(
                     tbl.num_groups - groups_before,
                     n,
-                    remaining,
+                    total_staged.saturating_sub(consumed_rows),
                 );
-                // Stage 1: speculatively pre-size only the lightweight slot directory
-                // (4 B/slot) to avoid intermediate rehashes on high-NDV streams.
-                let slot_extra = tbl
-                    .slot_target(extra)
-                    .saturating_sub(tbl.slots.len())
-                    .saturating_mul(size_of::<u32>());
-                if extra > 0 && (params.pool.is_none() || charge.try_grow(slot_extra).is_ok()) {
-                    tbl.reserve_slots_for_additional(extra);
-                }
-            }
-            if !payload_extrapolated
-                && seen_pieces >= 1
-                && remaining > 0
-                && consumed_rows.saturating_mul(4) >= total_staged
-            {
-                payload_extrapolated = true;
-                // Stage 2: once >= 25% of the partition has been probed across multiple
-                // drivers, reserve payload exact-sized for truly high-NDV streams (e.g.
-                // DS97, avoiding 2x Vec doubling overshoot) while skipping sorted/clustered
-                // inputs whose marginal growth has already dropped (e.g. DS39).
-                let extra = super::adaptive::estimate_remaining_groups(
-                    tbl.num_groups - groups_before,
-                    n,
-                    remaining,
-                );
+                // This is only a speculative capacity hint. Budget pressure can skip
+                // the hint and admit real pieces one at a time.
                 if extra > 0
                     && (params.pool.is_none()
                         || charge.try_grow(extra.saturating_mul(entry_bytes)).is_ok())
                 {
-                    tbl.reserve_slots_for_additional(extra);
-                    tbl.reserve_payload(extra);
+                    tbl.reserve_for_additional(extra);
                 }
             }
             seen_pieces += 1;

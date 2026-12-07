@@ -19,7 +19,6 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
-use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -389,26 +388,6 @@ fn merge_centered_i64(
     *m2 += b_m2 + weighted_product(dx, dx, weight);
     *mean += dx * right;
     *n = total;
-}
-
-/// Encodes one centered integer `STDDEV_SAMP` state into `Moments` binary wire layout
-/// without heap allocation (`48` bytes when empty, `68` bytes with `origin_x`).
-fn encode_centered_i64_moments(count: u64, origin: i64, mean: f64, m2: f64) -> ([u8; 68], usize) {
-    let mut buf = [0u8; 68];
-    if count == 0 {
-        return (buf, 48);
-    }
-    buf[0..8].copy_from_slice(&count.to_le_bytes());
-    buf[8..16].copy_from_slice(&mean.to_le_bytes());
-    // y (16..24) = 0.0
-    buf[24..32].copy_from_slice(&m2.to_le_bytes());
-    // yy (32..40) = 0.0, xy (40..48) = 0.0
-    buf[48] = 1; // version
-    buf[49] = 1; // origin_x present
-    buf[50] = 0; // origin_x scale = 0
-    buf[51..67].copy_from_slice(&i128::from(origin).to_le_bytes());
-    buf[67] = 0; // origin_y absent
-    (buf, 68)
 }
 
 impl NumericAcc {
@@ -1023,8 +1002,51 @@ impl NumericAcc {
                 }
                 Ok(3)
             }
-            Self::StddevCenteredInt { .. } => {
-                unreachable!("centered integer STDDEV_SAMP Final uses Binary moments path")
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } => {
+                let (
+                    FlatVector::Int64 { values: ns, .. },
+                    FlatVector::Int64 { values: orgs, .. },
+                    FlatVector::Float64 { values: ms, .. },
+                    FlatVector::Float64 { values: ss, .. },
+                ) = (flat(0)?, flat(1)?, flat(2)?, flat(3)?)
+                else {
+                    return Err(exn::Exn::new(ExecError::invalid_sql(
+                        "Invalid centered integer STDDEV partial state",
+                    )));
+                };
+                let (n_nulls, o_nulls, m_nulls, s_nulls) = (
+                    flat(0)?.nulls(),
+                    flat(1)?.nulls(),
+                    flat(2)?.nulls(),
+                    flat(3)?.nulls(),
+                );
+                for (g, r) in rows {
+                    if n_nulls.is_some_and(|b| !b.is_set(r))
+                        || o_nulls.is_some_and(|b| !b.is_set(r))
+                        || m_nulls.is_some_and(|b| !b.is_set(r))
+                        || s_nulls.is_some_and(|b| !b.is_set(r))
+                    {
+                        continue;
+                    }
+                    let count = u64::try_from(ns[r])
+                        .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
+                    merge_centered_i64(
+                        &mut counts[g],
+                        &mut origins[g],
+                        &mut means[g],
+                        &mut m2s[g],
+                        count,
+                        orgs[r],
+                        ms[r],
+                        ss[r],
+                    );
+                }
+                Ok(4)
             }
         }
     }
@@ -1216,18 +1238,15 @@ impl NumericAcc {
                 origins,
                 means,
                 m2s,
-            } if mode == HashAggMode::Partial => {
-                let mut builder =
-                    BinaryViewBuilder::with_capacity_and_bytes(range.len(), range.len() * 68);
-                for i in range {
-                    let (buf, len) =
-                        encode_centered_i64_moments(counts[i], origins[i], means[i], m2s[i]);
-                    builder
-                        .try_append(&buf[..len])
-                        .map_err(ExecError::from_vector)?;
-                }
-                vec![Arc::new(Vector::Flat(builder.finish()))]
-            }
+            } if mode == HashAggMode::Partial => vec![
+                count_col(&counts[range.clone()]),
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&origins[range.clone()]),
+                    nulls: None,
+                })),
+                doubles(&means[range.clone()], None),
+                doubles(&m2s[range], None),
+            ],
             Self::StddevCenteredInt { counts, m2s, .. } => {
                 let vals: Vec<_> = range
                     .clone()
@@ -1948,15 +1967,15 @@ mod tests {
             }
         }
 
-        // Partial Binary wire output must decode cleanly via Moments::decode and finalize
-        // identically.
+        // Partial 4-column flat output must finalize identically.
         let partial_out = acc.emit(0..5, &spec, HashAggMode::Partial).unwrap();
+        assert_eq!(partial_out.len(), 4);
         let finalized = spec.finalize_partial_column(&partial_out).unwrap();
         for g in 0..5 {
             assert_eq!(finalized.get_scalar(g), single_out[0].get_scalar(g));
         }
 
-        // Split two-partial merge via Moments::decode + Moments::merge must also match.
+        // Split two-partial merge via Final flat columns must match direct Moments::merge.
         let mut left = NumericAcc::new(&spec).unwrap();
         let mut right = NumericAcc::new(&spec).unwrap();
         left.push();
@@ -1983,21 +2002,43 @@ mod tests {
         right.update(&rv, [(0, 0), (0, 1)].into_iter());
         let lp = left.emit(0..1, &spec, HashAggMode::Partial).unwrap();
         let rp = right.emit(0..1, &spec, HashAggMode::Partial).unwrap();
-        let mut m_left = match lp[0].get_scalar(0) {
-            ScalarValue::Binary(b) => super::super::moments::Moments::decode(&b).unwrap(),
-            other => panic!("expected binary moments, got {other:?}"),
-        };
-        let m_right = match rp[0].get_scalar(0) {
-            ScalarValue::Binary(b) => super::super::moments::Moments::decode(&b).unwrap(),
-            other => panic!("expected binary moments, got {other:?}"),
-        };
+        let partial_schema = Schema::new(spec.partial_fields(0));
+        let final_spec =
+            AggSpec::from_final_expr(&expr, &partial_schema, 0, DataType::Float64).unwrap();
+        assert!(final_spec.has_int_centered_stddev_state());
+        let mut merged_final = NumericAcc::new(&final_spec).unwrap();
+        merged_final.push();
+        assert_eq!(
+            merged_final
+                .merge_partials(&lp, [(0, 0)].into_iter())
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            merged_final
+                .merge_partials(&rp, [(0, 0)].into_iter())
+                .unwrap(),
+            4
+        );
+        let final_out = merged_final
+            .emit(0..1, &final_spec, HashAggMode::Final)
+            .unwrap();
+        let mut m_left = super::super::moments::Moments::default();
+        let mut m_right = super::super::moments::Moments::default();
+        for v in [i64::MAX, i64::MAX - 2] {
+            let sv = ScalarValue::Int64(v);
+            assert!(m_left.add_values(&sv, &sv));
+        }
+        for v in [i64::MAX - 1, i64::MAX - 3] {
+            let sv = ScalarValue::Int64(v);
+            assert!(m_right.add_values(&sv, &sv));
+        }
         assert!(m_left.merge(&m_right));
         left.merge(0, &right, 0);
         let merged_out = left.emit(0..1, &spec, HashAggMode::Single).unwrap();
-        assert_eq!(
-            merged_out[0].get_scalar(0),
-            ScalarValue::Float64(m_left.finish(AggFunc::StddevSampCentered).unwrap())
-        );
+        let want = ScalarValue::Float64(m_left.finish(AggFunc::StddevSampCentered).unwrap());
+        assert_eq!(merged_out[0].get_scalar(0), want);
+        assert_eq!(final_out[0].get_scalar(0), want);
     }
 
     #[test]

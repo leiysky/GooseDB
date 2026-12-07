@@ -1285,10 +1285,13 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         (HashAggMode::Partial, true),
     ] {
         let stage_output = if mode == HashAggMode::Partial {
-            Arc::new(Schema::new(vec![
-                schema.field(0).clone(),
-                Field::new("moments", DataType::Binary, true),
-            ]))
+            let mut fields = vec![schema.field(0).clone()];
+            fields.extend(
+                AggSpec::from_expr(&expr, &schema)
+                    .unwrap()
+                    .partial_fields(0),
+            );
+            Arc::new(Schema::new(fields))
         } else {
             output.clone()
         };
@@ -1352,7 +1355,6 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
             for (index, batch) in batches.iter().enumerate() {
                 let state = &mut states[index % 2];
                 final_agg.ingest_batch(state, batch).unwrap();
-                assert!(!matches!(state, DriverAggState::Radix(_)));
             }
             batches = final_agg.finalize_parallel(states, 2, 1024).unwrap();
         }

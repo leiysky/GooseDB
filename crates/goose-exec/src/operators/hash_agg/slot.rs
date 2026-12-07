@@ -88,7 +88,7 @@ impl AggSpec {
                     && self.input_type.is_integer()
                     && self.extra_arg.is_none()
                     && self.order_by.is_empty()),
-            radix_stage_final: core,
+            radix_stage_final: core || self.has_int_centered_stddev_state(),
             unique_partial_direct_finalize: !self.distinct && (core || self.func.uses_moments()),
             needs_raw_spill: holistic || self.distinct,
             spillable_partial_state,
@@ -293,6 +293,16 @@ impl AggSpec {
         {
             exn::bail!(ExecError::invalid_sql("Invalid integer AVG partial state"));
         }
+        if spec.has_int_centered_stddev_state()
+            && (col_dt(0) != Some(&DataType::Int64)
+                || col_dt(1) != Some(&DataType::Int64)
+                || col_dt(2) != Some(&DataType::Float64)
+                || col_dt(3) != Some(&DataType::Float64))
+        {
+            exn::bail!(ExecError::invalid_sql(
+                "Invalid centered integer STDDEV partial state"
+            ));
+        }
         Ok(spec)
     }
 
@@ -374,6 +384,7 @@ impl AggSpec {
             }
             AggFunc::Avg => 2,
             AggFunc::StddevSamp => 3,
+            AggFunc::StddevSampCentered if self.has_int_centered_stddev_state() => 4,
             _ => self.func.partial_width(),
         }
     }
@@ -442,6 +453,12 @@ impl AggSpec {
                 Field::new(format!("__sum_lo_{idx}"), DataType::Int64, true),
                 Field::new(format!("__sum_hi_{idx}"), DataType::Int64, true),
             ],
+            AggFunc::StddevSampCentered if self.has_int_centered_stddev_state() => vec![
+                Field::new(format!("__stddev_n_{idx}"), DataType::Int64, false),
+                Field::new(format!("__stddev_org_{idx}"), DataType::Int64, false),
+                Field::new(format!("__stddev_mean_{idx}"), DataType::Float64, false),
+                Field::new(format!("__stddev_m2_{idx}"), DataType::Float64, false),
+            ],
             f if f.uses_moments() => vec![Field::new(self.name.clone(), DataType::Binary, false)],
             AggFunc::StddevSamp => vec![
                 Field::new(format!("__stddev_n_{idx}"), DataType::Int64, false),
@@ -501,6 +518,59 @@ impl AggSpec {
             return Ok(Arc::clone(&states[0]));
         }
         let columns: Vec<_> = states.iter().map(|s| s.to_flat()).collect();
+        if self.has_int_centered_stddev_state() {
+            let [FlatVector::Int64 {
+                values: counts,
+                nulls: n_nulls,
+            }, FlatVector::Int64 {
+                values: origins,
+                nulls: o_nulls,
+            }, FlatVector::Float64 {
+                values: means,
+                nulls: m_nulls,
+            }, FlatVector::Float64 {
+                values: m2s,
+                nulls: s_nulls,
+            }] = columns.as_slice()
+            else {
+                exn::bail!(ExecError::invalid_sql(
+                    "Invalid centered integer STDDEV partial state"
+                ));
+            };
+            let len = counts.len();
+            if origins.len() != len
+                || means.len() != len
+                || m2s.len() != len
+                || n_nulls.as_ref().is_some_and(|m| !m.all_set())
+                || o_nulls.as_ref().is_some_and(|m| !m.all_set())
+                || m_nulls.as_ref().is_some_and(|m| !m.all_set())
+                || s_nulls.as_ref().is_some_and(|m| !m.all_set())
+            {
+                exn::bail!(ExecError::invalid_sql(
+                    "Invalid centered integer STDDEV partial state"
+                ));
+            }
+            let mut values = MutableBuffer::with_capacity(len);
+            let mut valid = MutableBitmap::with_capacity(len);
+            let mut all_valid = true;
+            for (&n, &m2) in counts.iter().zip(m2s.iter()) {
+                if n < 0 {
+                    exn::bail!(ExecError::internal("Negative partial aggregate count"));
+                }
+                if n < 2 {
+                    valid.push(false);
+                    values.push(0.0);
+                    all_valid = false;
+                } else {
+                    valid.push(true);
+                    values.push((super::numeric::nonnegative_variance(m2) / (n - 1) as f64).sqrt());
+                }
+            }
+            return Ok(Arc::new(Vector::Flat(FlatVector::Float64 {
+                values: values.freeze(),
+                nulls: (!all_valid).then(|| valid.freeze()),
+            })));
+        }
         if self.func.uses_moments() {
             let [FlatVector::Binary {
                 views,

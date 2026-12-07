@@ -450,26 +450,80 @@ mod tests {
             order_by: vec![],
             data_type: DataType::Float64,
         };
-        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
-        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        // Decimal inputs use the Binary Moments wire path.
+        let dec_schema = Schema::new(vec![Field::new("v", DataType::Decimal(20, 0), true)]);
+        let dec_spec = AggSpec::from_expr(&expr, &dec_schema).unwrap();
         let mut moments = Moments::default();
         let mut states = vec![ScalarValue::Binary(moments.encode())];
-        for v in [(1_i64 << 54) + 1, (1_i64 << 54) + 3] {
-            let v = ScalarValue::Int64(v);
+        for v in [(1_i128 << 54) + 1, (1_i128 << 54) + 3] {
+            let v = ScalarValue::Decimal128(v, 20, 0);
             assert!(moments.add_values(&v, &v));
             states.push(ScalarValue::Binary(moments.encode()));
         }
-        let finish = |states: &[ScalarValue]| {
-            spec.finalize_partial_column(&[Arc::new(
+        let finish_bin = |states: &[ScalarValue]| {
+            dec_spec.finalize_partial_column(&[Arc::new(
                 Vector::from_scalars(&DataType::Binary, states).unwrap(),
             )])
         };
-        let result = finish(&states).unwrap();
+        let result = finish_bin(&states).unwrap();
         assert_eq!(result.get_scalar(0), ScalarValue::Null(DataType::Float64));
         assert_eq!(result.get_scalar(1), ScalarValue::Null(DataType::Float64));
         assert_eq!(result.get_scalar(2), ScalarValue::Float64(2.0_f64.sqrt()));
-        assert!(finish(&[ScalarValue::Null(DataType::Binary)]).is_err());
-        assert!(finish(&[ScalarValue::Binary(vec![0; 47])]).is_err());
+        assert!(finish_bin(&[ScalarValue::Null(DataType::Binary)]).is_err());
+        assert!(finish_bin(&[ScalarValue::Binary(vec![0; 47])]).is_err());
+
+        // Int64 inputs use the 4-column flat partial state path.
+        let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let int_spec = AggSpec::from_expr(&expr, &int_schema).unwrap();
+        let i64_col =
+            |vals: &[ScalarValue]| Arc::new(Vector::from_scalars(&DataType::Int64, vals).unwrap());
+        let f64_col = |vals: &[ScalarValue]| {
+            Arc::new(Vector::from_scalars(&DataType::Float64, vals).unwrap())
+        };
+        let flat_res = int_spec
+            .finalize_partial_column(&[
+                i64_col(&[
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                ]),
+                i64_col(&[
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64((1_i64 << 54) + 1),
+                    ScalarValue::Int64((1_i64 << 54) + 1),
+                ]),
+                f64_col(&[
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(1.0),
+                ]),
+                f64_col(&[
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(2.0),
+                ]),
+            ])
+            .unwrap();
+        assert_eq!(flat_res.get_scalar(0), ScalarValue::Null(DataType::Float64));
+        assert_eq!(flat_res.get_scalar(1), ScalarValue::Null(DataType::Float64));
+        assert_eq!(flat_res.get_scalar(2), ScalarValue::Float64(2.0_f64.sqrt()));
+        // Negative count or null state must be rejected.
+        assert!(int_spec
+            .finalize_partial_column(&[
+                i64_col(&[ScalarValue::Int64(-1)]),
+                i64_col(&[ScalarValue::Int64(0)]),
+                f64_col(&[ScalarValue::Float64(0.0)]),
+                f64_col(&[ScalarValue::Float64(0.0)]),
+            ])
+            .is_err());
+        assert!(int_spec
+            .finalize_partial_column(&[
+                i64_col(&[ScalarValue::Null(DataType::Int64)]),
+                i64_col(&[ScalarValue::Int64(0)]),
+                f64_col(&[ScalarValue::Float64(0.0)]),
+                f64_col(&[ScalarValue::Float64(0.0)]),
+            ])
+            .is_err());
     }
 
     #[test]
