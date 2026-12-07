@@ -17,6 +17,7 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::DataType;
@@ -198,6 +199,12 @@ enum Storage {
         max: i64,
         distinct: usize,
     },
+    IntBitset {
+        min: i64,
+        max: i64,
+        dt: DataType,
+        words: Arc<Vec<u64>>,
+    },
     DomainU64 {
         values: Vec<u64>,
         layout: NarrowDomain,
@@ -215,7 +222,9 @@ impl Storage {
             Self::DomainU64 { values, .. } => hash_u64(values[row]) as usize & (slots - 1),
             Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
             Self::Generic(hashes) => hashes[row] as usize & (slots - 1),
-            Self::All | Self::Empty | Self::Direct { .. } => unreachable!(),
+            Self::All | Self::Empty | Self::Direct { .. } | Self::IntBitset { .. } => {
+                unreachable!()
+            }
         }
     }
 }
@@ -920,6 +929,69 @@ impl Lookup {
         self.null_equals_null.get(idx) == Some(&true)
     }
 
+    pub(crate) fn from_int_bitset(
+        min: i64,
+        max: i64,
+        dt: DataType,
+        words: Arc<Vec<u64>>,
+        rows: usize,
+    ) -> Self {
+        Self {
+            keys: Vec::new(),
+            null_equals_null: Vec::new(),
+            storage: Storage::IntBitset {
+                min,
+                max,
+                dt,
+                words,
+            },
+            buckets: Vec::new(),
+            next: Vec::new(),
+            rows,
+            unique_single_int: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn empty_existence(rows: usize) -> Self {
+        Self {
+            keys: Vec::new(),
+            null_equals_null: Vec::new(),
+            storage: Storage::Empty,
+            buckets: Vec::new(),
+            next: Vec::new(),
+            rows,
+            unique_single_int: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn is_empty_storage(&self) -> bool {
+        matches!(self.storage, Storage::Empty)
+    }
+
+    pub(crate) fn int_bitset_info(&self) -> Option<(i64, u64, &[u64], DataType)> {
+        match &self.storage {
+            Storage::IntBitset {
+                min,
+                max,
+                dt,
+                words,
+            } => Some((*min, min.abs_diff(*max), words.as_slice(), dt.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn int_bitset_rf(&self) -> Option<(i64, i64, &DataType, &Arc<Vec<u64>>)> {
+        match &self.storage {
+            Storage::IntBitset {
+                min,
+                max,
+                dt,
+                words,
+            } => Some((*min, *max, dt, words)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
         match self.storage {
             Storage::Direct { min, .. } if self.next.is_empty() => {
@@ -1020,6 +1092,9 @@ impl Lookup {
         }
         let storage_bytes = match &self.storage {
             Storage::All | Storage::Empty | Storage::Direct { .. } => 0,
+            Storage::IntBitset { words, .. } => {
+                words.capacity().saturating_mul(std::mem::size_of::<u64>())
+            }
             Storage::DomainU64 { values, .. } => {
                 values.capacity().saturating_mul(std::mem::size_of::<u64>())
             }
@@ -1062,6 +1137,17 @@ impl Lookup {
                 .all(|(p, b)| p.data_type() == b.data_type());
         let compatible = exact
             || match &self.storage {
+                Storage::IntBitset { dt, .. } => {
+                    keys.len() == 1 && {
+                        let pt = keys[0].data_type();
+                        pt == *dt
+                            || matches!(
+                                (pt, dt),
+                                (DataType::Int32, DataType::Int64)
+                                    | (DataType::Int64, DataType::Int32)
+                            )
+                    }
+                }
                 Storage::DomainU64 {
                     layout: NarrowDomain::Decimal(_),
                     ..
@@ -1100,6 +1186,7 @@ impl Lookup {
             match &self.storage {
                 Storage::All | Storage::Empty => {}
                 Storage::Direct { .. }
+                | Storage::IntBitset { .. }
                 | Storage::DomainU64 {
                     layout: NarrowDomain::SingleInt,
                     ..
@@ -1194,7 +1281,18 @@ impl Probe<'_> {
                     equal_value_with_nulls(p, row, b, br, index.is_null_safe_key(idx))
                 })
         };
-        if !self.compatible || matches!(index.storage, Storage::All) {
+        if !self.compatible {
+            if matches!(index.storage, Storage::IntBitset { .. }) {
+                return;
+            }
+            for br in 0..index.rows {
+                if equal(br) && !visit(br as u32) {
+                    break;
+                }
+            }
+            return;
+        }
+        if matches!(index.storage, Storage::All) {
             for br in 0..index.rows {
                 if equal(br) && !visit(br as u32) {
                     break;
@@ -1213,6 +1311,18 @@ impl Probe<'_> {
                     cur = index.next[br];
                 }
             }};
+        }
+        if let Storage::IntBitset {
+            min, max, words, ..
+        } = &index.storage
+        {
+            let offset = self.narrow[row].wrapping_sub(*min as u64);
+            if offset <= min.abs_diff(*max)
+                && (words[(offset >> 6) as usize] & (1u64 << (offset & 63))) != 0
+            {
+                let _ = visit(0);
+            }
+            return;
         }
         let mask = index.buckets.len() - 1;
         match &index.storage {
@@ -1241,7 +1351,7 @@ impl Probe<'_> {
                 let h = self.narrow[row];
                 chain!(h as usize & mask, |br: usize| hashes[br] == h && equal(br));
             }
-            Storage::All | Storage::Empty => unreachable!(),
+            Storage::All | Storage::Empty | Storage::IntBitset { .. } => unreachable!(),
         }
     }
     pub(crate) fn contains(&self, row: usize) -> bool {

@@ -782,7 +782,11 @@ fn execute_single_partition(
     out_batches: &mut Emit<'_>,
 ) -> exn::Result<Option<JoinPartition>, ExecError> {
     let right_output_indices = if params.residual_filter.is_none() {
-        params.output_projection.as_ref().map(|(_, r)| r.as_slice())
+        if matches!(params.join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+            Some(&[][..])
+        } else {
+            params.output_projection.as_ref().map(|(_, r)| r.as_slice())
+        }
     } else {
         None
     };
