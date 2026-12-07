@@ -835,14 +835,49 @@ fn execute_standard_grouping(
         } else {
             agg_exec.finalize_parallel(states, ctx.config.num_drivers, ctx.config.batch_size)?
         };
-        drop(driver_reservations);
+        let num_drivers = ctx.config.num_drivers.max(1);
+        if driver_reservations.len() > 1 && num_drivers > 1 {
+            let _ = crate::operators::hash_agg::run_partition_merge_tasks(
+                driver_reservations,
+                num_drivers,
+                |reservation| {
+                    drop(reservation);
+                    Ok(Vec::<()>::new())
+                },
+            );
+        } else {
+            drop(driver_reservations);
+        }
         let mut buffer = SpillableBatchBuffer::new(
             ctx.memory_pool.clone(),
             ctx.spill_runtime.clone(),
             agg_exec.metrics.clone(),
             "HashAggOutput",
         );
-        buffer.extend(out)?;
+        if out.len() >= num_drivers && num_drivers > 1 && ctx.memory_pool.is_some() {
+            let out_pool = buffer.pool();
+            let out_label = buffer.label();
+            let allow_spill = buffer.has_spill_runtime();
+            let charged =
+                crate::operators::hash_agg::run_partition_merge_tasks(out, num_drivers, |batch| {
+                    let precharged = if batch.active_rows() > 0 {
+                        crate::spill_buffer::try_precharge_batch(
+                            &batch,
+                            out_pool.clone(),
+                            out_label,
+                            allow_spill,
+                        )?
+                    } else {
+                        None
+                    };
+                    Ok(vec![(batch, precharged)])
+                })?;
+            for (batch, precharged) in charged {
+                buffer.push_precharged(batch, precharged)?;
+            }
+        } else {
+            buffer.extend(out)?;
+        }
         buffer.finish()?
     };
     Ok((pipe_res.profile, out_batches, agg_exec))

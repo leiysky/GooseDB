@@ -23,6 +23,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::spill_buffer::charge_batch;
+use crate::spill_buffer::try_precharge_batch;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 pub(crate) fn prefix_chain(sets: &[Vec<Expr>], n: usize) -> bool {
@@ -144,6 +145,7 @@ pub(crate) fn execute(
         .collect::<Result<Vec<_>, _>>()
         .map_err(ExecError::from)?;
     let metrics = OperatorMetrics::new_arc();
+    let out_schema = Arc::new(schema.clone());
     let charge_partial = |batch: RowVector| {
         let charge = charge_batch(&batch, pool.cloned(), "CascadingRollupPartial", None)?;
         Ok::<_, exn::Exn<ExecError>>((batch, charge))
@@ -287,7 +289,20 @@ pub(crate) fn execute(
             // this level's output consume the combined states without evaluating raw arguments.
             agg.mode = HashAggMode::Partial;
             agg.output_schema = partial_schema.clone();
-            drop(batches);
+            if batches.len() >= count.saturating_mul(2) && count > 1 {
+                let chunk_size = batches.len().div_ceil(count);
+                let mut drop_chunks = Vec::with_capacity(count);
+                while !batches.is_empty() {
+                    let at = batches.len().saturating_sub(chunk_size);
+                    drop_chunks.push(batches.split_off(at));
+                }
+                let _ = run_partition_merge_tasks(drop_chunks, count, |chunk| {
+                    drop(chunk);
+                    Ok(Vec::<()>::new())
+                });
+            } else {
+                drop(batches);
+            }
             let batch_size = config.batch_size.max(1);
             let spill = spill_runtime
                 .filter(|_| agg.memory_limit().is_some() && agg.can_spill() && count > 1);
@@ -309,11 +324,24 @@ pub(crate) fn execute(
             } else {
                 let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
                 let partials = agg.finalize_parallel(states, count, batch_size)?;
-                drop(charges);
-                batches = partials
-                    .into_iter()
-                    .map(charge_partial)
-                    .collect::<Result<_, _>>()?;
+                if charges.len() > 1 && count > 1 {
+                    let _ = run_partition_merge_tasks(charges, count, |charge| {
+                        drop(charge);
+                        Ok(Vec::<()>::new())
+                    });
+                } else {
+                    drop(charges);
+                }
+                batches = if partials.len() >= count && count > 1 && pool.is_some() {
+                    run_partition_merge_tasks(partials, count, |batch| {
+                        Ok(vec![charge_partial(batch)?])
+                    })?
+                } else {
+                    partials
+                        .into_iter()
+                        .map(charge_partial)
+                        .collect::<Result<_, _>>()?
+                };
             }
         }
         let widths = specs
@@ -322,7 +350,7 @@ pub(crate) fn execute(
             .collect::<Vec<_>>();
         let emit = |b: &RowVector| -> exn::Result<RowVector, ExecError> {
             let mut next = 0;
-            let mut cols = Vec::with_capacity(schema.len());
+            let mut cols = Vec::with_capacity(out_schema.len());
             for e in &set[..n] {
                 cols.push(match e {
                     Expr::Column { .. } => {
@@ -335,7 +363,7 @@ pub(crate) fn execute(
             }
             if partial_result_types.is_some() {
                 cols.extend_from_slice(&b.columns[key_count..]);
-                return RowVector::new_with_rows(Arc::new(schema.clone()), cols, b.num_rows)
+                return RowVector::new_with_rows(Arc::clone(&out_schema), cols, b.num_rows)
                     .map_err(ExecError::from_vector);
             }
             let mut offset = key_count;
@@ -343,15 +371,37 @@ pub(crate) fn execute(
                 cols.push(spec.finalize_partial_column(&b.columns[offset..offset + width])?);
                 offset += width;
             }
-            RowVector::new_with_rows(Arc::new(schema.clone()), cols, b.num_rows)
+            RowVector::new_with_rows(Arc::clone(&out_schema), cols, b.num_rows)
                 .map_err(ExecError::from_vector)
         };
-        for window in batches.chunks(count) {
+        let out_pool = output.pool();
+        let out_label = output.label();
+        let out_allow_spill = output.has_spill_runtime();
+        let emit_window = if !output.is_spilling() && count > 1 {
+            count.saturating_mul(16).max(64)
+        } else {
+            count
+        };
+        for window in batches.chunks(emit_window) {
+            let precharge = !output.is_spilling();
             let emitted =
                 run_partition_merge_tasks(window.iter().collect(), count, |(batch, _)| {
-                    Ok(vec![emit(batch)?])
+                    let row_batch = emit(batch)?;
+                    let precharged = if precharge && row_batch.active_rows() > 0 {
+                        try_precharge_batch(
+                            &row_batch,
+                            out_pool.clone(),
+                            out_label,
+                            out_allow_spill,
+                        )?
+                    } else {
+                        None
+                    };
+                    Ok(vec![(row_batch, precharged)])
                 })?;
-            output.extend(emitted)?;
+            for (row_batch, precharged) in emitted {
+                output.push_precharged(row_batch, precharged)?;
+            }
         }
         input = (*partial_schema).clone();
     }

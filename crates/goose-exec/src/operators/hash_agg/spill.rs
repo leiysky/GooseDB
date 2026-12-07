@@ -250,6 +250,7 @@ impl AggSpillCoordinator {
             self.exec.metrics.clone(),
             "HashAggOutput",
         ));
+        let spilling = AtomicBool::new(false);
         let emit = |batch: RowVector| {
             check_cancelled(cancelled, parent_cancelled)?;
             self.exec.metrics.add_rows_out(batch.num_rows as u64);
@@ -259,7 +260,21 @@ impl AggSpillCoordinator {
                 None => Some(batch),
             };
             if let Some(batch) = batch {
-                buffer.lock().push(batch)?;
+                let precharged = if !spilling.load(Ordering::Relaxed) && batch.active_rows() > 0 {
+                    crate::spill_buffer::try_precharge_batch(
+                        &batch,
+                        pool.clone(),
+                        "HashAggOutput",
+                        true,
+                    )?
+                } else {
+                    None
+                };
+                let mut guard = buffer.lock();
+                guard.push_precharged(batch, precharged)?;
+                if guard.is_spilling() {
+                    spilling.store(true, Ordering::Relaxed);
+                }
             }
             Ok(None)
         };
@@ -271,7 +286,14 @@ impl AggSpillCoordinator {
             pool.as_ref(),
             Some(self),
         )?;
-        drop(charges);
+        if charges.len() > 1 && self.drivers > 1 {
+            let _ = super::adaptive::run_partition_merge_tasks(charges, self.drivers, |charge| {
+                drop(charge);
+                Ok(Vec::<()>::new())
+            });
+        } else {
+            drop(charges);
+        }
         let output = buffer.into_inner().finish()?;
         self.exec
             .metrics

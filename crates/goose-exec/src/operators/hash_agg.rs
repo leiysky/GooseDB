@@ -37,6 +37,7 @@ mod table;
 
 use std::sync::Arc;
 
+pub(crate) use adaptive::run_partition_merge_tasks;
 pub use adaptive::DriverAggState;
 use adaptive::*;
 #[cfg(test)]

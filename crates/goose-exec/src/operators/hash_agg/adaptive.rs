@@ -653,7 +653,7 @@ impl DriverAggState {
     }
 }
 
-pub(super) fn run_partition_merge_tasks<T, U, F>(
+pub(crate) fn run_partition_merge_tasks<T, U, F>(
     tasks: Vec<T>,
     num_drivers: usize,
     work: F,
