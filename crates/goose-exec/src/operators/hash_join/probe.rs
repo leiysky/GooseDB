@@ -77,6 +77,34 @@ trait MatchRows {
     fn visit(&self, row: usize, next: impl FnMut(u32) -> bool);
 }
 
+/// Engage 2-stage software prefetching once the hash directory exceeds L2 cache
+/// (131,072 u32 buckets = 512 KiB; combined with build keys + links >= 1.5 MiB).
+const PACKED_PREFETCH_MIN_BUCKETS: usize = 131_072;
+
+/// Number of probe rows overlapped per prefetch block. 64 slots hide full DRAM
+/// latency across bucket and build-key/link loads while keeping stack buffers in L1 (~1.75 KiB).
+const PACKED_PREFETCH_BLOCK: usize = 64;
+
+#[inline(always)]
+fn prefetch_ref<T>(elem: &T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `elem` is a valid shared reference to an in-bounds slice element.
+        // `_mm_prefetch` is an architectural cache-line hint with no memory side effects
+        // and cannot fault or alias mutably.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                std::ptr::from_ref(elem).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = elem;
+    }
+}
+
 struct PackedRows<'a> {
     build: &'a [u64],
     buckets: &'a [u32],
@@ -279,6 +307,191 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             (0..batch.num_rows).try_for_each(&mut emit_row)?;
         }
         Ok(identity)
+    }
+
+    fn probe_packed_u64(
+        &mut self,
+        packed: &PackedRows<'_>,
+        probe: &mut Vec<u32>,
+        build: &mut Vec<u32>,
+    ) -> exn::Result<bool, ExecError> {
+        macro_rules! emit_as {
+            ($kind:ident) => {
+                self.emit_packed_u64::<
+                    { matches!(JoinType::$kind, JoinType::Right | JoinType::Full) },
+                    { matches!(JoinType::$kind, JoinType::Left | JoinType::Full | JoinType::LeftAnti) },
+                    { matches!(JoinType::$kind, JoinType::LeftSemi) },
+                    { matches!(JoinType::$kind, JoinType::LeftAnti) },
+                    PACKED_PREFETCH_BLOCK,
+                >(packed, probe, build)
+            };
+        }
+        match self.table.join_type {
+            JoinType::Inner => emit_as!(Inner),
+            JoinType::Left => emit_as!(Left),
+            JoinType::Right => emit_as!(Right),
+            JoinType::Full => emit_as!(Full),
+            JoinType::LeftSemi => emit_as!(LeftSemi),
+            JoinType::LeftAnti => emit_as!(LeftAnti),
+            _ => unreachable!("cross and subquery joins have dedicated probes"),
+        }
+    }
+
+    fn emit_packed_u64<
+        const MARK: bool,
+        const UNMATCHED: bool,
+        const SEMI: bool,
+        const ANTI: bool,
+        const BLOCK: usize,
+    >(
+        &mut self,
+        packed: &PackedRows<'_>,
+        out_probe: &mut Vec<u32>,
+        out_build: &mut Vec<u32>,
+    ) -> exn::Result<bool, ExecError> {
+        let batch = self.probe;
+        let mut identity = batch.selection.is_none();
+        let mut rows_buf = [0usize; BLOCK];
+        if let Some(sel) = &batch.selection {
+            let mut count = 0usize;
+            for row in sel.iter_selected() {
+                rows_buf[count] = row;
+                count += 1;
+                if count == BLOCK {
+                    self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                        &rows_buf[..count],
+                        packed,
+                        out_probe,
+                        out_build,
+                        &mut identity,
+                    )?;
+                    count = 0;
+                }
+            }
+            if count > 0 {
+                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                    &rows_buf[..count],
+                    packed,
+                    out_probe,
+                    out_build,
+                    &mut identity,
+                )?;
+            }
+        } else {
+            let mut base = 0usize;
+            while base < batch.num_rows {
+                let count = (batch.num_rows - base).min(BLOCK);
+                for (k, slot) in rows_buf[..count].iter_mut().enumerate() {
+                    *slot = base + k;
+                }
+                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                    &rows_buf[..count],
+                    packed,
+                    out_probe,
+                    out_build,
+                    &mut identity,
+                )?;
+                base += count;
+            }
+        }
+        Ok(identity)
+    }
+
+    #[inline(always)]
+    fn process_packed_block<
+        const MARK: bool,
+        const UNMATCHED: bool,
+        const SEMI: bool,
+        const ANTI: bool,
+        const BLOCK: usize,
+    >(
+        &mut self,
+        rows: &[usize],
+        packed: &PackedRows<'_>,
+        out_probe: &mut Vec<u32>,
+        out_build: &mut Vec<u32>,
+        identity: &mut bool,
+    ) -> exn::Result<(), ExecError> {
+        let count = rows.len();
+        let mask = packed.buckets.len() - 1;
+        let mut keys_buf = [0u64; BLOCK];
+        let mut slots_buf = [usize::MAX; BLOCK];
+        let mut hits_buf = [EMPTY_BUCKET; BLOCK];
+
+        // Stage 1: hash probe keys and prefetch bucket directory entries in parallel.
+        if let Some(valid) = packed.valid {
+            for k in 0..count {
+                let row = rows[k];
+                if valid.is_set(row) {
+                    let key = packed.probe[row];
+                    let slot = hash_u64(key) as usize & mask;
+                    keys_buf[k] = key;
+                    slots_buf[k] = slot;
+                    prefetch_ref(&packed.buckets[slot]);
+                }
+            }
+        } else {
+            for k in 0..count {
+                let key = packed.probe[rows[k]];
+                let slot = hash_u64(key) as usize & mask;
+                keys_buf[k] = key;
+                slots_buf[k] = slot;
+                prefetch_ref(&packed.buckets[slot]);
+            }
+        }
+
+        // Stage 2: load bucket heads and prefetch build keys + chain links in parallel.
+        for k in 0..count {
+            let slot = slots_buf[k];
+            if slot != usize::MAX {
+                let hit = packed.buckets[slot];
+                hits_buf[k] = hit;
+                if hit != EMPTY_BUCKET {
+                    let i = hit as usize;
+                    prefetch_ref(&packed.build[i]);
+                    prefetch_ref(&packed.links[i]);
+                }
+            }
+        }
+
+        // Stage 3: walk chains and emit pairs in exact input row order.
+        for k in 0..count {
+            let row = rows[k];
+            let start = out_probe.len();
+            let mut matched = false;
+            let mut hit = hits_buf[k];
+            if hit != EMPTY_BUCKET {
+                let key = keys_buf[k];
+                loop {
+                    let i = hit as usize;
+                    if packed.build[i] == key {
+                        matched = true;
+                        if ANTI {
+                            break;
+                        }
+                        if MARK {
+                            let flag = &self.table.matched_build[i];
+                            if !flag.load(Ordering::Relaxed) {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        self.push_pair(row, hit, out_probe, out_build)?;
+                        if SEMI {
+                            break;
+                        }
+                    }
+                    hit = packed.links[i];
+                    if hit == EMPTY_BUCKET {
+                        break;
+                    }
+                }
+            }
+            if UNMATCHED && !matched {
+                self.push_pair(row, NULL_ROW_SENTINEL, out_probe, out_build)?;
+            }
+            *identity &= !self.flushed_any && out_probe.len() == start + 1;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -593,7 +806,11 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
+                if buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS {
+                    emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
+                } else {
+                    emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
+                }
             }
             _ => emitter.probe_matches(
                 &LookupRows {
@@ -911,5 +1128,356 @@ impl HashJoinTable {
         self.metrics
             .add_wall_ns((t0.elapsed().as_nanos() as u64).saturating_sub(downstream_ns));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::JoinType;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::MutableBitmap;
+
+    use super::*;
+    use crate::OperatorMetrics;
+
+    #[test]
+    fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection() {
+        let build_rows = 100_000usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int32, true),
+            Field::new("k2", DataType::Int32, true),
+        ]));
+        // Include duplicate keys (rows 0,1,2 share (10,20); rows 3,4 share (30,40)) and
+        // 100K unique rows so `buckets.len()` = 262,144 >= PACKED_PREFETCH_MIN_BUCKETS.
+        let mut bk1 = Vec::with_capacity(build_rows);
+        let mut bk2 = Vec::with_capacity(build_rows);
+        for i in 0..build_rows as i32 {
+            match i {
+                0..=2 => {
+                    bk1.push(10);
+                    bk2.push(20);
+                }
+                3..=4 => {
+                    bk1.push(30);
+                    bk2.push(40);
+                }
+                _ => {
+                    bk1.push(i + 100);
+                    bk2.push((i % 997) + 100);
+                }
+            }
+        }
+        let build_batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int32 {
+                    values: AlignedBuffer::from(bk1),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Int32 {
+                    values: AlignedBuffer::from(bk2),
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+
+        // Probe batch: mix of multi-match, single-match, miss, and NULL rows.
+        let probe_n = 128usize;
+        let mut pk1 = Vec::with_capacity(probe_n);
+        let mut pk2 = Vec::with_capacity(probe_n);
+        let mut pvalid = MutableBitmap::new_all_set(probe_n);
+        for r in 0..probe_n as i32 {
+            match r % 5 {
+                0 => {
+                    pk1.push(10);
+                    pk2.push(20);
+                }
+                1 => {
+                    pk1.push(30);
+                    pk2.push(40);
+                }
+                2 => {
+                    pk1.push(r + 500);
+                    pk2.push(((r + 400) % 997) + 100);
+                }
+                3 => {
+                    pk1.push(999_999);
+                    pk2.push(999_999);
+                }
+                _ => {
+                    pk1.push(10);
+                    pk2.push(20);
+                    pvalid.unset(r as usize);
+                }
+            }
+        }
+        let base_probe = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int32 {
+                    values: AlignedBuffer::from(pk1),
+                    nulls: Some(pvalid.freeze()),
+                })),
+                Arc::new(Vector::Flat(FlatVector::Int32 {
+                    values: AlignedBuffer::from(pk2),
+                    nulls: None,
+                })),
+            ],
+        )
+        .unwrap();
+
+        let mut sparse = MutableBitmap::new_all_unset(probe_n);
+        for r in (0..probe_n).step_by(3) {
+            sparse.set(r);
+        }
+        let sparse_probe = base_probe
+            .clone()
+            .with_selection(SelectivityVector::from_bitmap(sparse.freeze()));
+
+        let join_keys = vec![col("k1"), col("k2")];
+        let out_schema_both = Arc::new(Schema::new(vec![
+            Field::new("lk1", DataType::Int32, true),
+            Field::new("lk2", DataType::Int32, true),
+            Field::new("rk1", DataType::Int32, true),
+            Field::new("rk2", DataType::Int32, true),
+        ]));
+
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+        ] {
+            let out_schema = if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+                Arc::clone(&schema)
+            } else {
+                Arc::clone(&out_schema_both)
+            };
+            for (use_sel, probe_batch) in [(false, &base_probe), (true, &sparse_probe)] {
+                let table_pref = HashJoinTable::build(
+                    vec![build_batch.clone()],
+                    Arc::clone(&schema),
+                    &join_keys,
+                    join_type,
+                    None,
+                    OperatorMetrics::new_arc(),
+                )
+                .unwrap();
+                let table_ser = HashJoinTable::build(
+                    vec![build_batch.clone()],
+                    Arc::clone(&schema),
+                    &join_keys,
+                    join_type,
+                    None,
+                    OperatorMetrics::new_arc(),
+                )
+                .unwrap();
+                let index_pref = table_pref.index.as_ref().unwrap();
+                let (build_u64, buckets, links) = index_pref.hashed_u64_info().unwrap();
+                assert!(buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS);
+
+                let flat = vec![
+                    probe_batch.column(0).to_flat(),
+                    probe_batch.column(1).to_flat(),
+                ];
+                let mut h_buf = Vec::new();
+                let mut w_buf = Vec::new();
+                let probe_view =
+                    index_pref.probe(&flat, probe_batch.num_rows, (&mut h_buf, &mut w_buf));
+                let (probe_u64, valid) = probe_view.hashed_u64_slices().unwrap();
+                let packed = PackedRows {
+                    build: build_u64,
+                    buckets,
+                    links,
+                    probe: probe_u64,
+                    valid,
+                };
+
+                // Use chunk_limit = 13 (< BLOCK=32) to exercise mid-block flushes.
+                let spec = ProbeSpec {
+                    probe_keys: &join_keys,
+                    output_schema: &out_schema,
+                    output_projection: None,
+                    batch_size: 13,
+                    residual_filter: None,
+                };
+                let mut pref_batches = Vec::new();
+                let mut ser_batches = Vec::new();
+                let mut ep = ProbeEmitter::new(&table_pref, probe_batch, &spec, |b| {
+                    pref_batches.push(b);
+                    Ok(())
+                });
+                let mut es = ProbeEmitter::new(&table_ser, probe_batch, &spec, |b| {
+                    ser_batches.push(b);
+                    Ok(())
+                });
+                let (mut p1, mut b1) = (Vec::new(), Vec::new());
+                let (mut p2, mut b2) = (Vec::new(), Vec::new());
+                let id1 = ep.probe_packed_u64(&packed, &mut p1, &mut b1).unwrap();
+                let full1 = id1 && p1.len() == probe_batch.num_rows;
+                ep.flush(&mut p1, &mut b1, full1).unwrap();
+                let id2 = es.probe_matches(&packed, &mut p2, &mut b2).unwrap();
+                let full2 = id2 && p2.len() == probe_batch.num_rows;
+                es.flush(&mut p2, &mut b2, full2).unwrap();
+
+                assert_eq!(id1, id2, "join_type={join_type:?} use_sel={use_sel}");
+                let collect_rows = |batches: &[RowVector]| -> Vec<Vec<ScalarValue>> {
+                    let mut rows = Vec::new();
+                    for b in batches {
+                        let c = b.compact();
+                        for r in 0..c.num_rows {
+                            rows.push(
+                                (0..c.columns.len())
+                                    .map(|ci| c.column(ci).get_scalar(r))
+                                    .collect(),
+                            );
+                        }
+                    }
+                    rows
+                };
+                assert_eq!(
+                    collect_rows(&pref_batches),
+                    collect_rows(&ser_batches),
+                    "join_type={join_type:?} use_sel={use_sel}"
+                );
+                if matches!(join_type, JoinType::Right | JoinType::Full) {
+                    let m1: Vec<bool> = table_pref
+                        .matched_build
+                        .iter()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .collect();
+                    let m2: Vec<bool> = table_ser
+                        .matched_build
+                        .iter()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .collect();
+                    assert_eq!(m1, m2, "matched_build mismatch for {join_type:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode DS78/DS97 PackedRows software prefetch microbenchmark"]
+    fn packed_rows_prefetch_bench() {
+        const BUILD_N: usize = 20_000_000;
+        const PROBE_N: usize = 20_000_000;
+        let slots = (BUILD_N * 2).next_power_of_two();
+        let mask = slots - 1;
+        let mut build = Vec::with_capacity(BUILD_N);
+        let mut buckets = vec![EMPTY_BUCKET; slots];
+        let mut links = vec![EMPTY_BUCKET; BUILD_N];
+        for i in 0..BUILD_N as u64 {
+            let key = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i >> 7);
+            build.push(key);
+            let slot = hash_u64(key) as usize & mask;
+            links[i as usize] = buckets[slot];
+            buckets[slot] = i as u32;
+        }
+        // 99.98% miss keys (DS78 oid=8/16 & DS97 oid=6)
+        let probe_miss: Vec<u64> = (0..PROBE_N as u64)
+            .map(|i| {
+                if i % 5000 == 0 {
+                    build[(i as usize) % BUILD_N]
+                } else {
+                    (i + 1_000_000_000).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                }
+            })
+            .collect();
+        // 10% hit keys (DS78 oid=19/11/3 LeftAnti)
+        let probe_anti: Vec<u64> = (0..PROBE_N as u64)
+            .map(|i| {
+                if i % 10 == 0 {
+                    build[(i as usize * 7) % BUILD_N]
+                } else {
+                    (i + 2_000_000_000).wrapping_mul(0x94D0_49BB_1331_11EB)
+                }
+            })
+            .collect();
+
+        let bench_scalar = |keys: &[u64]| -> (f64, u64) {
+            let t0 = Instant::now();
+            let mut hits_cnt = 0u64;
+            for &key in keys {
+                let mut hit = buckets[hash_u64(key) as usize & mask];
+                while hit != EMPTY_BUCKET {
+                    let i = hit as usize;
+                    if build[i] == key {
+                        hits_cnt += 1;
+                        break;
+                    }
+                    hit = links[i];
+                }
+            }
+            (t0.elapsed().as_secs_f64() * 1e3, hits_cnt)
+        };
+
+        fn bench_pref<const B: usize>(
+            keys: &[u64],
+            build: &[u64],
+            buckets: &[u32],
+            links: &[u32],
+        ) -> (f64, u64) {
+            let mask = buckets.len() - 1;
+            let t0 = Instant::now();
+            let mut hits_cnt = 0u64;
+            let mut slots_buf = [0usize; B];
+            let mut hits_buf = [EMPTY_BUCKET; B];
+            let mut base = 0usize;
+            while base < keys.len() {
+                let count = (keys.len() - base).min(B);
+                let chunk = &keys[base..base + count];
+                for k in 0..count {
+                    let slot = hash_u64(chunk[k]) as usize & mask;
+                    slots_buf[k] = slot;
+                    prefetch_ref(&buckets[slot]);
+                }
+                for k in 0..count {
+                    let hit = buckets[slots_buf[k]];
+                    hits_buf[k] = hit;
+                    if hit != EMPTY_BUCKET {
+                        let i = hit as usize;
+                        prefetch_ref(&build[i]);
+                        prefetch_ref(&links[i]);
+                    }
+                }
+                for k in 0..count {
+                    let mut hit = hits_buf[k];
+                    let key = chunk[k];
+                    while hit != EMPTY_BUCKET {
+                        let i = hit as usize;
+                        if build[i] == key {
+                            hits_cnt += 1;
+                            break;
+                        }
+                        hit = links[i];
+                    }
+                }
+                base += count;
+            }
+            (t0.elapsed().as_secs_f64() * 1e3, hits_cnt)
+        }
+
+        for (name, keys) in [("99.98%_miss", &probe_miss), ("90%_miss_anti", &probe_anti)] {
+            let (ms_s, h_s) = bench_scalar(keys);
+            let (ms_32, h_32) = bench_pref::<32>(keys, &build, &buckets, &links);
+            let (ms_64, h_64) = bench_pref::<64>(keys, &build, &buckets, &links);
+            assert_eq!(h_s, h_32);
+            assert_eq!(h_s, h_64);
+            println!(
+                "{name:<14}: scalar={ms_s:7.1}ms | pref32={ms_32:7.1}ms ({:+.1}%) | pref64={ms_64:7.1}ms ({:+.1}%) | hits={h_s}",
+                (ms_32 - ms_s) / ms_s * 100.0,
+                (ms_64 - ms_s) / ms_s * 100.0,
+            );
+        }
     }
 }
