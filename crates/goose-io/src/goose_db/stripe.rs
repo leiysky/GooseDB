@@ -83,20 +83,38 @@ impl StripeSizing {
         if let Some(exact) = self.exact_rows {
             return rows == exact;
         }
-        rows == DEFAULT_MAX_STRIPE_ROWS
-            || (rows >= MIN_STRIPE_ROWS
-                && (total >= self.target_stripe_bytes
-                    || largest_column >= self.target_column_chunk_bytes)
-                && (rows < STRIPE_ALIGNMENT || rows.is_multiple_of(STRIPE_ALIGNMENT)))
+        if rows == DEFAULT_MAX_STRIPE_ROWS {
+            return true;
+        }
+        let byte_limit_hit =
+            total >= self.target_stripe_bytes || largest_column >= self.target_column_chunk_bytes;
+        if !byte_limit_hit {
+            return false;
+        }
+        rows >= MIN_STRIPE_ROWS
+            && (rows < STRIPE_ALIGNMENT || rows.is_multiple_of(STRIPE_ALIGNMENT))
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct StripeOptions {
     pub(super) profile: EncoderProfile,
     pub(super) codec: CodecChoice,
     pub(super) column_options: BTreeMap<String, (EncodingChoice, CodecChoice)>,
     pub(super) sizing: StripeSizing,
+    pub(super) page_rows: usize,
+}
+
+impl Default for StripeOptions {
+    fn default() -> Self {
+        Self {
+            profile: EncoderProfile::default(),
+            codec: CodecChoice::default(),
+            column_options: BTreeMap::new(),
+            sizing: StripeSizing::default(),
+            page_rows: super::paged::V2_PAGE_ROWS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +324,7 @@ pub(super) fn write_stripe(
                 encoding_choice,
                 codec_choice,
                 options.profile,
+                options.page_rows,
             )?;
             columns.push(ColumnChunkMeta {
                 uncompressed_len: res.uncompressed_len,
@@ -439,7 +458,7 @@ impl StripeDeltaCollector {
                     .get(idx)
                     .and_then(|o| o.as_ref())
                     .map(|h| h.regs.as_slice());
-                summary.record_stripe_col(col, regs);
+                summary.record_stripe_col(col, stripe.num_rows, regs);
             }
         }
         self.stripes.push(stripe);

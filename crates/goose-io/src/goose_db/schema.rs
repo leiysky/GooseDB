@@ -32,6 +32,8 @@ use crate::IoError;
 pub(super) const NANOS_PER_MICRO: i64 = 1_000;
 pub(super) const HLL_P: u32 = 10;
 pub(super) const HLL_REGISTERS: usize = 1 << HLL_P;
+/// Maximum byte length stored in stripe/table string or binary min/max bounds (matches `PGI1`).
+pub(super) const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
 pub(super) fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
@@ -48,26 +50,26 @@ pub(super) fn nanos_to_micros(nanos: i64) -> i64 {
     nanos.div_euclid(NANOS_PER_MICRO)
 }
 
-/// Canonical physical type chosen for an IR `DataType` on `.goose` v1 disk.
+/// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` v1 disk.
 #[inline]
 pub(super) fn physical_type_for_ir(dt: &DataType) -> fb::PhysicalType {
     match dt {
         DataType::Null => fb::PhysicalType::Null,
         DataType::Boolean => fb::PhysicalType::Boolean,
-        DataType::Int8 => fb::PhysicalType::Int8,
-        DataType::Int16 => fb::PhysicalType::Int16,
-        DataType::Int32 | DataType::Date32 => fb::PhysicalType::Int32,
-        DataType::Int64 | DataType::TimestampMicros => fb::PhysicalType::Int64,
-        DataType::UInt8 => fb::PhysicalType::UInt8,
-        DataType::UInt16 => fb::PhysicalType::UInt16,
-        DataType::UInt32 => fb::PhysicalType::UInt32,
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::Date32
+        | DataType::TimestampMicros => fb::PhysicalType::Int64,
         DataType::UInt64 => fb::PhysicalType::UInt64,
-        DataType::Float32 => fb::PhysicalType::Float32,
-        DataType::Float64 => fb::PhysicalType::Float64,
+        DataType::Float32 | DataType::Float64 => fb::PhysicalType::Float64,
         DataType::Decimal(p, _) if *p <= 18 => fb::PhysicalType::Int64,
         DataType::Decimal(_, _) => fb::PhysicalType::Int128,
-        DataType::Binary | DataType::Variant => fb::PhysicalType::Binary,
-        DataType::Utf8 => fb::PhysicalType::Utf8,
+        DataType::Binary | DataType::Utf8 | DataType::Variant => fb::PhysicalType::Binary,
     }
 }
 
@@ -84,18 +86,10 @@ fn plain_physical_into_ir(pt: fb::PhysicalType) -> Result<DataType, IoError> {
     Ok(match pt {
         fb::PhysicalType::Null => DataType::Null,
         fb::PhysicalType::Boolean => DataType::Boolean,
-        fb::PhysicalType::Int8 => DataType::Int8,
-        fb::PhysicalType::Int16 => DataType::Int16,
-        fb::PhysicalType::Int32 => DataType::Int32,
         fb::PhysicalType::Int64 => DataType::Int64,
-        fb::PhysicalType::UInt8 => DataType::UInt8,
-        fb::PhysicalType::UInt16 => DataType::UInt16,
-        fb::PhysicalType::UInt32 => DataType::UInt32,
         fb::PhysicalType::UInt64 => DataType::UInt64,
-        fb::PhysicalType::Float32 => DataType::Float32,
         fb::PhysicalType::Float64 => DataType::Float64,
         fb::PhysicalType::Binary => DataType::Binary,
-        fb::PhysicalType::Utf8 => DataType::Utf8,
         fb::PhysicalType::Int128 => exn::bail!(IoError::data_corruption(
             "Unsupported standalone Goose physical type Int128 without Decimal logical type"
         )),
@@ -109,6 +103,14 @@ fn plain_physical_into_ir(pt: fb::PhysicalType) -> Result<DataType, IoError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum GooseLogicalType {
     None,
+    Int {
+        bit_width: u8,
+        is_signed: bool,
+    },
+    Float {
+        bit_width: u8,
+    },
+    Utf8,
     Date,
     Timestamp {
         timezone: Option<String>,
@@ -159,6 +161,32 @@ impl GooseSchema {
             .map(|(idx, f)| {
                 let physical_type = physical_type_for_ir(&f.data_type);
                 let logical_type = match f.data_type {
+                    DataType::Int8 => GooseLogicalType::Int {
+                        bit_width: 8,
+                        is_signed: true,
+                    },
+                    DataType::Int16 => GooseLogicalType::Int {
+                        bit_width: 16,
+                        is_signed: true,
+                    },
+                    DataType::Int32 => GooseLogicalType::Int {
+                        bit_width: 32,
+                        is_signed: true,
+                    },
+                    DataType::UInt8 => GooseLogicalType::Int {
+                        bit_width: 8,
+                        is_signed: false,
+                    },
+                    DataType::UInt16 => GooseLogicalType::Int {
+                        bit_width: 16,
+                        is_signed: false,
+                    },
+                    DataType::UInt32 => GooseLogicalType::Int {
+                        bit_width: 32,
+                        is_signed: false,
+                    },
+                    DataType::Float32 => GooseLogicalType::Float { bit_width: 32 },
+                    DataType::Utf8 => GooseLogicalType::Utf8,
                     DataType::Date32 => GooseLogicalType::Date,
                     DataType::TimestampMicros => GooseLogicalType::Timestamp { timezone: None },
                     DataType::Decimal(precision, scale) => {
@@ -231,6 +259,24 @@ impl GooseField {
         let physical_type = field.physical_type();
         let logical_type = match field.logical_type_type() {
             fb::LogicalType::NONE => GooseLogicalType::None,
+            fb::LogicalType::LogicalInt => {
+                let li = field
+                    .logical_type_as_logical_int()
+                    .ok_or_else(|| IoError::data_corruption("Missing LogicalInt union table"))?;
+                GooseLogicalType::Int {
+                    bit_width: li.bit_width(),
+                    is_signed: li.is_signed(),
+                }
+            }
+            fb::LogicalType::LogicalFloat => {
+                let lf = field
+                    .logical_type_as_logical_float()
+                    .ok_or_else(|| IoError::data_corruption("Missing LogicalFloat union table"))?;
+                GooseLogicalType::Float {
+                    bit_width: lf.bit_width(),
+                }
+            }
+            fb::LogicalType::LogicalUtf8 => GooseLogicalType::Utf8,
             fb::LogicalType::LogicalDate => GooseLogicalType::Date,
             fb::LogicalType::LogicalTimestamp => {
                 let ts = field.logical_type_as_logical_timestamp().ok_or_else(|| {
@@ -310,10 +356,111 @@ impl GooseField {
     pub(super) fn to_ir(&self) -> Result<Field, IoError> {
         let dt = match &self.logical_type {
             GooseLogicalType::None => plain_physical_into_ir(self.physical_type)?,
-            GooseLogicalType::Date => {
-                if self.physical_type != fb::PhysicalType::Int32 {
+            GooseLogicalType::Int {
+                bit_width,
+                is_signed,
+            } => match (*bit_width, *is_signed) {
+                (8, true) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Int8 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::Int8
+                }
+                (16, true) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Int16 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::Int16
+                }
+                (32, true) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Int32 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::Int32
+                }
+                (64, true) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Int64 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::Int64
+                }
+                (8, false) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose UInt8 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::UInt8
+                }
+                (16, false) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose UInt16 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::UInt16
+                }
+                (32, false) => {
+                    if self.physical_type != fb::PhysicalType::Int64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose UInt32 logical type requires Int64 physical storage"
+                        ));
+                    }
+                    DataType::UInt32
+                }
+                (64, false) => {
+                    if self.physical_type != fb::PhysicalType::UInt64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose UInt64 logical type requires UInt64 physical storage"
+                        ));
+                    }
+                    DataType::UInt64
+                }
+                (w, s) => exn::bail!(IoError::data_corruption(format!(
+                    "Unsupported Goose LogicalInt width={w} signed={s}"
+                ))),
+            },
+            GooseLogicalType::Float { bit_width } => match *bit_width {
+                32 => {
+                    if self.physical_type != fb::PhysicalType::Float64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Float32 logical type requires Float64 physical storage"
+                        ));
+                    }
+                    DataType::Float32
+                }
+                64 => {
+                    if self.physical_type != fb::PhysicalType::Float64 {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose Float64 logical type requires Float64 physical storage"
+                        ));
+                    }
+                    DataType::Float64
+                }
+                w => exn::bail!(IoError::data_corruption(format!(
+                    "Unsupported Goose LogicalFloat width={w}"
+                ))),
+            },
+            GooseLogicalType::Utf8 => {
+                if self.physical_type != fb::PhysicalType::Binary {
                     exn::bail!(IoError::data_corruption(
-                        "Goose Date logical type requires Int32 physical storage"
+                        "Goose Utf8 logical type requires Binary physical storage"
+                    ));
+                }
+                DataType::Utf8
+            }
+            GooseLogicalType::Date => {
+                if self.physical_type != fb::PhysicalType::Int64 {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose Date logical type requires Int64 physical storage"
                     ));
                 }
                 DataType::Date32
@@ -376,6 +523,32 @@ impl GooseField {
         let name = fbb.create_string(&self.name);
         let (logical_type_type, logical_type) = match &self.logical_type {
             GooseLogicalType::None => (fb::LogicalType::NONE, None),
+            GooseLogicalType::Int {
+                bit_width,
+                is_signed,
+            } => {
+                let t = fb::LogicalInt::create(
+                    fbb,
+                    &fb::LogicalIntArgs {
+                        bit_width: *bit_width,
+                        is_signed: *is_signed,
+                    },
+                );
+                (fb::LogicalType::LogicalInt, Some(t.as_union_value()))
+            }
+            GooseLogicalType::Float { bit_width } => {
+                let t = fb::LogicalFloat::create(
+                    fbb,
+                    &fb::LogicalFloatArgs {
+                        bit_width: *bit_width,
+                    },
+                );
+                (fb::LogicalType::LogicalFloat, Some(t.as_union_value()))
+            }
+            GooseLogicalType::Utf8 => {
+                let t = fb::LogicalUtf8::create(fbb, &fb::LogicalUtf8Args {});
+                (fb::LogicalType::LogicalUtf8, Some(t.as_union_value()))
+            }
             GooseLogicalType::Date => {
                 let t = fb::LogicalDate::create(fbb, &fb::LogicalDateArgs {});
                 (fb::LogicalType::LogicalDate, Some(t.as_union_value()))
@@ -521,8 +694,29 @@ const SCALAR_BINARY: u8 = 13;
 const SCALAR_DATE32: u8 = 14;
 const SCALAR_TIMESTAMP_NANOS: u8 = 15;
 const SCALAR_DECIMAL128: u8 = 16;
+const SCALAR_UTF8_TRUNC_LOWER: u8 = 17;
+const SCALAR_BINARY_TRUNC_LOWER: u8 = 18;
+const SCALAR_UTF8_TRUNC_UPPER: u8 = 19;
+const SCALAR_BINARY_TRUNC_UPPER: u8 = 20;
 
-pub(super) fn encode_scalar(val: &ScalarValue) -> Result<Vec<u8>, IoError> {
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Encode a stripe/table min (`is_upper = false`) or max (`is_upper = true`) scalar bound.
+///
+/// Strings and binary values longer than [`MAX_SCALAR_BYTES_LEN`] (64 bytes) are truncated with an
+/// explicit tag matching `PGI1` rules: a truncated lower bound remains a sound inclusive lower
+/// bound, while a truncated upper bound decodes to `None` (skipping upper-bound pruning) so long
+/// text/JSON/log columns never bloat the FlatBuffers catalog.
+pub(super) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>, IoError> {
     let mut out = Vec::new();
     match val {
         ScalarValue::Boolean(v) => {
@@ -570,14 +764,35 @@ pub(super) fn encode_scalar(val: &ScalarValue) -> Result<Vec<u8>, IoError> {
             out.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         ScalarValue::Utf8(s) => {
-            out.reserve(1 + s.len());
-            out.push(SCALAR_UTF8);
-            out.extend_from_slice(s.as_bytes());
+            if s.len() <= MAX_SCALAR_BYTES_LEN {
+                out.reserve(1 + s.len());
+                out.push(SCALAR_UTF8);
+                out.extend_from_slice(s.as_bytes());
+            } else {
+                let prefix = truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN);
+                out.reserve(1 + prefix.len());
+                out.push(if is_upper {
+                    SCALAR_UTF8_TRUNC_UPPER
+                } else {
+                    SCALAR_UTF8_TRUNC_LOWER
+                });
+                out.extend_from_slice(prefix.as_bytes());
+            }
         }
         ScalarValue::Binary(b) => {
-            out.reserve(1 + b.len());
-            out.push(SCALAR_BINARY);
-            out.extend_from_slice(b);
+            if b.len() <= MAX_SCALAR_BYTES_LEN {
+                out.reserve(1 + b.len());
+                out.push(SCALAR_BINARY);
+                out.extend_from_slice(b);
+            } else {
+                out.reserve(1 + MAX_SCALAR_BYTES_LEN);
+                out.push(if is_upper {
+                    SCALAR_BINARY_TRUNC_UPPER
+                } else {
+                    SCALAR_BINARY_TRUNC_LOWER
+                });
+                out.extend_from_slice(&b[..MAX_SCALAR_BYTES_LEN]);
+            }
         }
         ScalarValue::Date32(v) => {
             out.push(SCALAR_DATE32);
@@ -602,9 +817,14 @@ pub(super) fn encode_scalar(val: &ScalarValue) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-/// Decode a compact binary scalar bound. Returns `Ok(None)` for empty slices or
-/// unknown future scalar tags (forward-compatible conservative stat degradation).
-pub(super) fn decode_scalar(bytes: &[u8]) -> Result<Option<ScalarValue>, IoError> {
+/// Decode a compact binary scalar bound (`is_upper = false` for min, `true` for max).
+///
+/// Returns `Ok(None)` for empty slices, truncated upper bounds, or unknown future scalar tags
+/// (forward-compatible conservative pruning degradation).
+pub(super) fn decode_scalar_bound(
+    bytes: &[u8],
+    is_upper: bool,
+) -> Result<Option<ScalarValue>, IoError> {
     let Some((&tag, rest)) = bytes.split_first() else {
         return Ok(None);
     };
@@ -683,6 +903,28 @@ pub(super) fn decode_scalar(bytes: &[u8]) -> Result<Option<ScalarValue>, IoError
             Some(ScalarValue::Utf8(s.to_owned()))
         }
         SCALAR_BINARY => Some(ScalarValue::Binary(rest.to_vec())),
+        SCALAR_UTF8_TRUNC_LOWER => {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
+            if is_upper {
+                None
+            } else {
+                Some(ScalarValue::Utf8(s.to_owned()))
+            }
+        }
+        SCALAR_BINARY_TRUNC_LOWER => {
+            if is_upper {
+                None
+            } else {
+                Some(ScalarValue::Binary(rest.to_vec()))
+            }
+        }
+        SCALAR_UTF8_TRUNC_UPPER => {
+            let _ = std::str::from_utf8(rest)
+                .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
+            None
+        }
+        SCALAR_BINARY_TRUNC_UPPER => None,
         SCALAR_DATE32 => {
             let b = expect_len(4)?;
             Some(ScalarValue::Date32(i32::from_le_bytes(

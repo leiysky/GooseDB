@@ -1253,6 +1253,7 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
                 target_stripe_bytes: Some(65536),
                 target_column_chunk_bytes: Some(32768),
                 stripe_rows: Some(4096),
+                page_rows: None,
             }
         );
         let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();

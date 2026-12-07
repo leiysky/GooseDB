@@ -33,13 +33,14 @@ use super::codec::ColumnCodec;
 use super::encoding::fixed_bytes;
 use super::encoding::ColumnEncoding;
 use super::paged::PagedColumnMeta;
-use super::schema::decode_scalar;
+use super::schema::decode_scalar_bound;
 use super::schema::encode_kv_map;
-use super::schema::encode_scalar;
+use super::schema::encode_scalar_bound;
 use super::schema::physical_type_compatible_with_ir;
 use super::schema::read_kv_map;
 use super::schema::GooseSchema;
 use super::schema::TableHll;
+use super::schema::MAX_SCALAR_BYTES_LEN;
 use super::stripe::BlockSpan;
 use super::stripe::ColumnChunkMeta;
 use super::stripe::ColumnLayout;
@@ -70,13 +71,6 @@ pub(super) fn catalog_verifier_opts() -> flatbuffers::VerifierOptions {
         max_apparent_size: 1 << 31,
         ignore_missing_null_terminator: false,
     }
-}
-
-/// Distinguishes torn/incomplete writes (eligible to fall back to the other root slot)
-/// from valid-CRC commits that are unsupported or structurally invalid (never rolled back).
-pub(super) enum CatalogAttemptError {
-    Fallback(exn::Exn<IoError>),
-    Fatal(exn::Exn<IoError>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,66 +117,65 @@ impl CatalogSegmentRef {
         )
     }
 
-    fn validate(self, before: u64) -> std::result::Result<(), CatalogAttemptError> {
+    fn validate(self, before: u64) -> Result<(), IoError> {
+        if self.offset < DATA_START
+            || self.uncompressed_len == 0
+            || self.uncompressed_len > MAX_CATALOG_BYTES as u64
+            || self.compressed_len == 0
+        {
+            exn::bail!(IoError::data_corruption(
+                "Invalid Goose catalog segment bounds"
+            ));
+        }
         let max_comp = match self.codec {
             CATALOG_CODEC_NONE => self.uncompressed_len,
             CATALOG_CODEC_LZ4 => {
                 lz4_flex::block::get_maximum_output_size(self.uncompressed_len as usize) as u64
             }
             other => {
-                return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                    IoError::data_corruption(format!("Unsupported Goose catalog codec {other}")),
+                exn::bail!(IoError::data_corruption(format!(
+                    "Unsupported Goose catalog codec {other}"
                 )));
             }
         };
-        if self.offset < DATA_START
-            || self.uncompressed_len == 0
-            || self.uncompressed_len > MAX_CATALOG_BYTES as u64
-            || self.compressed_len == 0
-            || self.compressed_len > max_comp
+        if self.compressed_len > max_comp
             || self
                 .offset
                 .checked_add(self.compressed_len)
                 .is_none_or(|end| end > before)
         {
-            return Err(CatalogAttemptError::Fallback(exn::Exn::new(
-                IoError::data_corruption("Invalid Goose catalog segment bounds"),
-            )));
+            exn::bail!(IoError::data_corruption(
+                "Invalid Goose catalog segment bounds"
+            ));
         }
         Ok(())
     }
 
-    fn decode(self, raw: Bytes) -> std::result::Result<VerifiedSegment, CatalogAttemptError> {
+    fn decode(self, raw: Bytes) -> Result<VerifiedSegment, IoError> {
         if raw.len() as u64 != self.compressed_len || crc32fast::hash(&raw) != self.crc32 {
-            return Err(CatalogAttemptError::Fallback(exn::Exn::new(
-                IoError::data_corruption("Invalid Goose catalog checksum"),
-            )));
+            exn::bail!(IoError::data_corruption("Invalid Goose catalog checksum"));
         }
         let fb_bytes = match self.codec {
             CATALOG_CODEC_NONE => {
                 if raw.len() as u64 != self.uncompressed_len {
-                    return Err(CatalogAttemptError::Fallback(exn::Exn::new(
-                        IoError::data_corruption("Invalid uncompressed Goose catalog length"),
-                    )));
+                    exn::bail!(IoError::data_corruption(
+                        "Invalid uncompressed Goose catalog length"
+                    ));
                 }
                 raw
             }
             CATALOG_CODEC_LZ4 => {
                 let mut dst = vec![0u8; self.uncompressed_len as usize];
-                ColumnCodec::Lz4
-                    .decompress(&raw, &mut dst)
-                    .map_err(CatalogAttemptError::Fallback)?;
+                ColumnCodec::Lz4.decompress(&raw, &mut dst)?;
                 Bytes::from(dst)
             }
             other => {
-                return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                    IoError::data_corruption(format!("Unsupported Goose catalog codec {other}")),
+                exn::bail!(IoError::data_corruption(format!(
+                    "Unsupported Goose catalog codec {other}"
                 )));
             }
         };
-        // From this point on the catalog CRC is valid; any FlatBuffers verification or
-        // version/schema error is fatal and must never roll back to an older generation.
-        VerifiedSegment::new(fb_bytes).map_err(CatalogAttemptError::Fatal)
+        VerifiedSegment::new(fb_bytes)
     }
 }
 
@@ -238,21 +231,26 @@ impl CatalogChain {
                 <= lz4_flex::block::get_maximum_output_size(MAX_CATALOG_BYTES) as u64
     }
 
-    fn charge(
-        &mut self,
-        segment: CatalogSegmentRef,
-    ) -> std::result::Result<(), CatalogAttemptError> {
+    fn charge(&mut self, segment: CatalogSegmentRef) -> Result<(), IoError> {
         self.compressed_bytes += segment.compressed_len;
         self.uncompressed_bytes += segment.uncompressed_len;
         let compressed_cap = lz4_flex::block::get_maximum_output_size(MAX_CATALOG_BYTES) as u64;
         if self.compressed_bytes > compressed_cap
             || self.uncompressed_bytes > MAX_CATALOG_BYTES as u64
         {
-            return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                IoError::data_corruption("Goose catalog chain exceeds its byte budget"),
-            )));
+            exn::bail!(IoError::data_corruption(
+                "Goose catalog chain exceeds its byte budget"
+            ));
         }
         Ok(())
+    }
+}
+
+fn scalar_exceeds_bound_len(v: &ScalarValue) -> bool {
+    match v {
+        ScalarValue::Utf8(s) => s.len() > MAX_SCALAR_BYTES_LEN,
+        ScalarValue::Binary(b) => b.len() > MAX_SCALAR_BYTES_LEN,
+        _ => false,
     }
 }
 
@@ -264,29 +262,71 @@ pub(super) struct MergedColumnSummary {
     pub(super) logical_bytes: u64,
     pub(super) min: Option<ScalarValue>,
     pub(super) max: Option<ScalarValue>,
+    /// True if any non-all-null stripe lacked a valid lower bound (e.g. NaN float / Variant).
+    pub(super) min_incomplete: bool,
+    /// True if any non-all-null stripe lacked a valid upper bound (e.g. NaN / Variant / >64B
+    /// string).
+    pub(super) max_incomplete: bool,
+    /// True if at least one non-null value exists across merged stripes.
+    pub(super) has_non_null: bool,
     pub(super) hll: Option<TableHll>,
     pub(super) exact_distinct: Option<u64>,
     pub(super) all_stripes_exact_const: bool,
+    pub(super) recorded_stripes: u32,
 }
 
 impl MergedColumnSummary {
-    fn from_fb(s: fb::TableColumnSummary<'_>, data_type: &DataType) -> Result<Self, IoError> {
+    fn recompute_exact_distinct(&mut self) {
+        self.exact_distinct = if !self.has_non_null {
+            Some(0)
+        } else if !self.min_incomplete && !self.max_incomplete {
+            match (&self.min, &self.max) {
+                (Some(lo), Some(hi))
+                    if !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+                        && !scalar_exceeds_bound_len(lo)
+                        && lo == hi =>
+                {
+                    Some(1)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.all_stripes_exact_const = self.exact_distinct.is_some();
+    }
+
+    fn from_fb(
+        s: fb::TableColumnSummary<'_>,
+        data_type: &DataType,
+        total_rows: u64,
+    ) -> Result<Self, IoError> {
+        let has_non_null = total_rows > s.null_count();
         let min = s
             .min_scalar()
-            .map(|v| decode_scalar(v.bytes()))
+            .map(|v| decode_scalar_bound(v.bytes(), false))
             .transpose()?
             .flatten();
         let max = s
             .max_scalar()
-            .map(|v| decode_scalar(v.bytes()))
+            .map(|v| decode_scalar_bound(v.bytes(), true))
             .transpose()?
             .flatten();
         validate_minmax_bounds(min.as_ref(), max.as_ref(), data_type)?;
+        let min_incomplete = has_non_null && min.is_none();
+        let max_incomplete = has_non_null && max.is_none();
         let hll = s
             .hll_registers()
             .and_then(|v| TableHll::from_registers(v.bytes()));
         let exact_distinct = match s.exact_distinct_kind() {
-            fb::DistinctKind::Exact => Some(s.exact_distinct_value()),
+            fb::DistinctKind::Exact => {
+                let v = s.exact_distinct_value();
+                if v == 0 && has_non_null {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
             _ => None,
         };
         Ok(Self {
@@ -295,33 +335,56 @@ impl MergedColumnSummary {
             logical_bytes: s.logical_bytes(),
             min,
             max,
+            min_incomplete,
+            max_incomplete,
+            has_non_null,
             hll,
             exact_distinct,
             all_stripes_exact_const: exact_distinct.is_some_and(|v| v <= 1),
+            recorded_stripes: if total_rows > 0 { 1 } else { 0 },
         })
     }
 
     pub(super) fn merge_from(&mut self, other: &Self) {
+        let self_was_empty =
+            !self.has_non_null && self.null_count == 0 && self.recorded_stripes == 0;
+        let other_was_empty =
+            !other.has_non_null && other.null_count == 0 && other.recorded_stripes == 0;
         self.null_count = self.null_count.saturating_add(other.null_count);
         self.storage_bytes = self.storage_bytes.saturating_add(other.storage_bytes);
         self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
-        match (&self.min, &other.min) {
-            (Some(a), Some(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
-                    self.min = Some(b.clone());
+        self.has_non_null |= other.has_non_null;
+        self.min_incomplete |= other.min_incomplete;
+        self.max_incomplete |= other.max_incomplete;
+        self.recorded_stripes = self.recorded_stripes.saturating_add(other.recorded_stripes);
+        if self.min_incomplete {
+            self.min = None;
+        } else {
+            match (&self.min, &other.min) {
+                (Some(a), Some(b)) => {
+                    if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
+                        self.min = Some(b.clone());
+                    }
                 }
+                (None, Some(b)) => self.min = Some(b.clone()),
+                _ => {}
             }
-            (None, Some(b)) => self.min = Some(b.clone()),
-            _ => {}
         }
-        match (&self.max, &other.max) {
-            (Some(a), Some(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
-                    self.max = Some(b.clone());
+        if self.max_incomplete {
+            self.max = None;
+        } else if other.max.as_ref().is_some_and(scalar_exceeds_bound_len) {
+            self.max_incomplete = true;
+            self.max = None;
+        } else {
+            match (&self.max, &other.max) {
+                (Some(a), Some(b)) => {
+                    if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
+                        self.max = Some(b.clone());
+                    }
                 }
+                (None, Some(b)) => self.max = Some(b.clone()),
+                _ => {}
             }
-            (None, Some(b)) => self.max = Some(b.clone()),
-            _ => {}
         }
         if let Some(other_hll) = &other.hll {
             match &mut self.hll {
@@ -329,39 +392,63 @@ impl MergedColumnSummary {
                 None => self.hll = Some(other_hll.clone()),
             }
         }
-        // Preserve exact distinct only if the combined table is still constant or all-null.
-        self.exact_distinct = match (&self.min, &self.max) {
-            (None, None) => Some(0),
-            (Some(lo), Some(hi))
-                if !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_)) && lo == hi =>
-            {
-                Some(1)
-            }
-            _ => None,
-        };
-        self.all_stripes_exact_const = self.exact_distinct.is_some();
+        if self_was_empty {
+            self.exact_distinct = other.exact_distinct;
+            self.all_stripes_exact_const = other.all_stripes_exact_const;
+        } else if !other_was_empty {
+            self.recompute_exact_distinct();
+        }
     }
 
-    pub(super) fn record_stripe_col(&mut self, col: &ColumnChunkMeta, hll_regs: Option<&[u8]>) {
+    pub(super) fn record_stripe_col(
+        &mut self,
+        col: &ColumnChunkMeta,
+        stripe_rows: u64,
+        hll_regs: Option<&[u8]>,
+    ) {
+        let first_stripe = self.recorded_stripes == 0;
+        self.recorded_stripes = self.recorded_stripes.saturating_add(1);
         self.null_count = self.null_count.saturating_add(col.null_count);
         self.storage_bytes = self.storage_bytes.saturating_add(col.storage_bytes());
         self.logical_bytes = self.logical_bytes.saturating_add(col.logical_bytes);
-        if let Some(b) = &col.min {
-            if self
-                .min
-                .as_ref()
-                .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_lt()))
-            {
-                self.min = Some(b.clone());
+        let stripe_has_non_null = stripe_rows > col.null_count;
+        self.has_non_null |= stripe_has_non_null;
+        if stripe_has_non_null {
+            match &col.min {
+                None => {
+                    self.min_incomplete = true;
+                    self.min = None;
+                }
+                Some(b) if !self.min_incomplete => {
+                    if self
+                        .min
+                        .as_ref()
+                        .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_lt()))
+                    {
+                        self.min = Some(b.clone());
+                    }
+                }
+                Some(_) => {}
             }
-        }
-        if let Some(b) = &col.max {
-            if self
-                .max
-                .as_ref()
-                .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_gt()))
-            {
-                self.max = Some(b.clone());
+            match &col.max {
+                None => {
+                    self.max_incomplete = true;
+                    self.max = None;
+                }
+                Some(b) if scalar_exceeds_bound_len(b) => {
+                    self.max_incomplete = true;
+                    self.max = None;
+                }
+                Some(b) if !self.max_incomplete => {
+                    if self
+                        .max
+                        .as_ref()
+                        .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_gt()))
+                    {
+                        self.max = Some(b.clone());
+                    }
+                }
+                Some(_) => {}
             }
         }
         if let Some(regs) = hll_regs {
@@ -370,16 +457,16 @@ impl MergedColumnSummary {
                 None => self.hll = TableHll::from_registers(regs),
             }
         }
-        self.exact_distinct = match (&self.min, &self.max) {
-            (None, None) => Some(0),
-            (Some(lo), Some(hi))
-                if !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_)) && lo == hi =>
-            {
-                Some(1)
+        if first_stripe {
+            if let Some(DistinctCount::Exact(v)) = col.distinct_count {
+                if v > 0 || !stripe_has_non_null {
+                    self.exact_distinct = Some(v);
+                    self.all_stripes_exact_const = v <= 1;
+                    return;
+                }
             }
-            _ => None,
-        };
-        self.all_stripes_exact_const = self.exact_distinct.is_some();
+        }
+        self.recompute_exact_distinct();
     }
 
     fn encode_fb<'a>(
@@ -387,26 +474,26 @@ impl MergedColumnSummary {
         fbb: &mut flatbuffers::FlatBufferBuilder<'a>,
     ) -> Result<flatbuffers::WIPOffset<fb::TableColumnSummary<'a>>, IoError> {
         let min_vec = match &self.min {
-            Some(v) => {
-                let b = encode_scalar(v)?;
+            Some(v) if !self.min_incomplete => {
+                let b = encode_scalar_bound(v, false)?;
                 if b.is_empty() {
                     None
                 } else {
                     Some(fbb.create_vector(&b))
                 }
             }
-            None => None,
+            _ => None,
         };
         let max_vec = match &self.max {
-            Some(v) => {
-                let b = encode_scalar(v)?;
+            Some(v) if !self.max_incomplete => {
+                let b = encode_scalar_bound(v, true)?;
                 if b.is_empty() {
                     None
                 } else {
                     Some(fbb.create_vector(&b))
                 }
             }
-            None => None,
+            _ => None,
         };
         let hll_vec = self
             .hll
@@ -433,7 +520,15 @@ impl MergedColumnSummary {
     }
 }
 
-/// Points to a contiguous vector of `fb::StripeMeta` inside a verified FlatBuffers segment.
+/// Table-level sort / clustering key descriptor (references `Field.id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SortKey {
+    pub(super) field_id: u32,
+    pub(super) descending: bool,
+    pub(super) nulls_first: bool,
+}
+
+/// Points to a `fb::StripeBatch` inside a verified FlatBuffers segment.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StripeRun {
     pub(super) seg_idx: usize,
@@ -452,6 +547,7 @@ pub(super) struct TableLocation {
     pub(super) ir_schema: Arc<Schema>,
     pub(super) options: GooseWriteOptions,
     pub(super) metadata: BTreeMap<String, String>,
+    pub(super) sort_keys: Vec<SortKey>,
     pub(super) next_stripe_id: u64,
     pub(super) total_rows: u64,
     pub(super) total_storage_bytes: u64,
@@ -485,7 +581,7 @@ impl CatalogView {
             .get(run.seg_idx)
             .ok_or_else(|| IoError::data_corruption("Invalid Goose catalog segment index"))?;
         let root = seg.root();
-        let stripes = if run.is_delta_op {
+        let batch = if run.is_delta_op {
             root.ops()
                 .and_then(|ops| (run.container_idx < ops.len()).then(|| ops.get(run.container_idx)))
                 .and_then(|op| {
@@ -497,14 +593,18 @@ impl CatalogView {
                 .and_then(|ts| (run.container_idx < ts.len()).then(|| ts.get(run.container_idx)))
                 .and_then(|t| t.stripes())
         }
-        .ok_or_else(|| IoError::data_corruption("Missing Goose stripe vector in catalog"))?;
-        if local_idx >= stripes.len() {
+        .ok_or_else(|| IoError::data_corruption("Missing Goose stripe batch in catalog"))?;
+        let num_stripes = batch.stripe_ids().map_or(0, |v| v.len());
+        if local_idx >= num_stripes {
             exn::bail!(IoError::data_corruption(
                 "Goose stripe index out of catalog bounds"
             ));
         }
         Ok(StripeView {
-            fb: stripes.get(local_idx),
+            batch,
+            num_stripes,
+            stripe_idx: local_idx,
+            num_columns: batch.num_columns() as usize,
             committed_end: run.committed_end,
         })
     }
@@ -532,6 +632,7 @@ impl CatalogView {
                     column_summaries: loc.column_summaries.clone(),
                     options: loc.options.clone(),
                     metadata: loc.metadata.clone(),
+                    sort_keys: loc.sort_keys.clone(),
                 },
             );
         }
@@ -573,39 +674,47 @@ impl<'a> TableView<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct StripeView<'a> {
-    fb: fb::StripeMeta<'a>,
+    batch: fb::StripeBatch<'a>,
+    num_stripes: usize,
+    stripe_idx: usize,
+    num_columns: usize,
     pub(super) committed_end: u64,
 }
 
 impl<'a> StripeView<'a> {
     #[inline]
     pub(super) fn stripe_id(&self) -> u64 {
-        self.fb.stripe_id()
+        self.batch
+            .stripe_ids()
+            .map_or(0, |v| v.get(self.stripe_idx))
     }
 
     #[inline]
     pub(super) fn num_rows(&self) -> u64 {
-        self.fb.num_rows()
+        self.batch
+            .stripe_rows()
+            .map_or(0, |v| v.get(self.stripe_idx))
     }
 
     #[inline]
     pub(super) fn num_columns(&self) -> usize {
-        self.fb.columns().map_or(0, |c| c.len())
+        self.num_columns
     }
 
     pub(super) fn column(&self, col_idx: usize) -> Result<ColumnChunkView<'a>, IoError> {
-        let cols = self
-            .fb
-            .columns()
-            .ok_or_else(|| IoError::data_corruption("Missing Goose stripe columns"))?;
-        if col_idx >= cols.len() {
+        if col_idx >= self.num_columns {
             exn::bail!(IoError::data_corruption(
                 "Goose column index out of stripe bounds"
             ));
         }
+        let chunk_idx = col_idx
+            .checked_mul(self.num_stripes)
+            .and_then(|v| v.checked_add(self.stripe_idx))
+            .ok_or_else(|| IoError::data_corruption("Goose chunk index overflow"))?;
         Ok(ColumnChunkView {
-            fb: cols.get(col_idx),
-            stripe_rows: self.fb.num_rows(),
+            batch: self.batch,
+            chunk_idx,
+            stripe_rows: self.num_rows(),
             committed_end: self.committed_end,
         })
     }
@@ -643,51 +752,162 @@ impl<'a> StripeView<'a> {
     }
 }
 
+fn find_indexed_span(
+    spans: Option<flatbuffers::Vector<'_, fb::IndexedBlockSpan>>,
+    chunk_idx: u32,
+) -> Option<BlockSpan> {
+    let vec = spans?;
+    let mut lo = 0usize;
+    let mut hi = vec.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = vec.get(mid);
+        match entry.chunk_idx().cmp(&chunk_idx) {
+            std::cmp::Ordering::Equal => return Some(BlockSpan::from_fb(entry.span())),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+fn find_indexed_blocks<'a>(
+    blocks: Option<
+        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::IndexedBlocksColumn<'a>>>,
+    >,
+    chunk_idx: u32,
+) -> Option<fb::IndexedBlocksColumn<'a>> {
+    let vec = blocks?;
+    let mut lo = 0usize;
+    let mut hi = vec.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = vec.get(mid);
+        match entry.chunk_idx().cmp(&chunk_idx) {
+            std::cmp::Ordering::Equal => return Some(entry),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+fn read_indexed_kv(
+    kvs: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::IndexedKeyValue<'_>>>>,
+    chunk_idx: u32,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(vec) = kvs else {
+        return map;
+    };
+    if vec.is_empty() {
+        return map;
+    }
+    let mut lo = 0usize;
+    let mut hi = vec.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if vec.get(mid).chunk_idx() < chunk_idx {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut i = lo;
+    while i < vec.len() {
+        let kv = vec.get(i);
+        if kv.chunk_idx() != chunk_idx {
+            break;
+        }
+        map.insert(kv.key().to_owned(), kv.value().to_owned());
+        i += 1;
+    }
+    map
+}
+
+fn pool_slice<'a>(
+    pool: Option<fb::PackedBytePool<'a>>,
+    chunk_idx: usize,
+) -> Result<Option<&'a [u8]>, IoError> {
+    let Some(pool) = pool else {
+        return Ok(None);
+    };
+    let (Some(offsets), Some(data)) = (pool.offsets(), pool.data()) else {
+        return Ok(None);
+    };
+    if chunk_idx + 1 >= offsets.len() {
+        exn::bail!(IoError::data_corruption(
+            "Goose scalar pool offset index out of bounds"
+        ));
+    }
+    let start = offsets.get(chunk_idx) as usize;
+    let end = offsets.get(chunk_idx + 1) as usize;
+    let bytes = data.bytes();
+    if start > end || end > bytes.len() {
+        exn::bail!(IoError::data_corruption(
+            "Goose scalar pool byte range out of bounds"
+        ));
+    }
+    Ok((start < end).then_some(&bytes[start..end]))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ColumnChunkView<'a> {
-    fb: fb::ColumnChunkMeta<'a>,
+    batch: fb::StripeBatch<'a>,
+    chunk_idx: usize,
     stripe_rows: u64,
     committed_end: u64,
 }
 
 impl<'a> ColumnChunkView<'a> {
     #[inline]
+    fn chunk_idx_u32(&self) -> u32 {
+        self.chunk_idx as u32
+    }
+
+    #[inline]
     pub(super) fn uncompressed_len(&self) -> u64 {
-        self.fb.uncompressed_len()
+        self.batch
+            .uncompressed_len()
+            .map_or(0, |v| v.get(self.chunk_idx))
     }
 
     #[inline]
     pub(super) fn logical_bytes(&self) -> u64 {
-        self.fb.logical_bytes()
+        self.batch
+            .logical_bytes()
+            .map_or(0, |v| v.get(self.chunk_idx))
     }
 
     #[inline]
     pub(super) fn null_count(&self) -> u64 {
-        self.fb.null_count()
+        self.batch.null_count().map_or(0, |v| v.get(self.chunk_idx))
     }
 
     #[inline]
     pub(super) fn distinct_count(&self) -> Option<DistinctCount> {
-        match self.fb.distinct_kind() {
-            fb::DistinctKind::Exact => Some(DistinctCount::Exact(self.fb.distinct_value())),
-            fb::DistinctKind::Approximate => {
-                Some(DistinctCount::Approximate(self.fb.distinct_value()))
-            }
+        let kind = self
+            .batch
+            .distinct_kind()
+            .map_or(0, |v| v.get(self.chunk_idx));
+        let val = self
+            .batch
+            .distinct_value()
+            .map_or(0, |v| v.get(self.chunk_idx));
+        match fb::DistinctKind(kind) {
+            fb::DistinctKind::Exact => Some(DistinctCount::Exact(val)),
+            fb::DistinctKind::Approximate => Some(DistinctCount::Approximate(val)),
             _ => None,
         }
     }
 
     pub(super) fn stats(&self) -> Result<ColumnStats, IoError> {
-        let min = self
-            .fb
-            .min_scalar()
-            .map(|v| decode_scalar(v.bytes()))
+        let min = pool_slice(self.batch.min_scalars(), self.chunk_idx)?
+            .map(|b| decode_scalar_bound(b, false))
             .transpose()?
             .flatten();
-        let max = self
-            .fb
-            .max_scalar()
-            .map(|v| decode_scalar(v.bytes()))
+        let max = pool_slice(self.batch.max_scalars(), self.chunk_idx)?
+            .map(|b| decode_scalar_bound(b, true))
             .transpose()?
             .flatten();
         Ok(ColumnStats {
@@ -698,74 +918,83 @@ impl<'a> ColumnChunkView<'a> {
     }
 
     pub(super) fn storage_bytes(&self) -> u64 {
-        match self.fb.layout_type() {
-            fb::ColumnLayout::PagedColumnMeta => {
-                if let Some(p) = self.fb.layout_as_paged_column_meta() {
-                    let mut total = p.data_len();
-                    if let Some(s) = p.page_index() {
-                        total = total.saturating_add(u64::from(s.compressed_len()));
-                    }
-                    if let Some(s) = p.dict() {
-                        total = total.saturating_add(u64::from(s.compressed_len()));
-                    }
-                    if let Some(s) = p.fsst() {
-                        total = total.saturating_add(u64::from(s.compressed_len()));
-                    }
-                    if let Some(s) = p.zstd_dict() {
-                        total = total.saturating_add(u64::from(s.compressed_len()));
-                    }
-                    total
-                } else {
-                    0
-                }
-            }
-            fb::ColumnLayout::BlocksColumnMeta => {
-                if let Some(b) = self.fb.layout_as_blocks_column_meta() {
-                    b.blocks().map_or(0, |vec| {
-                        (0..vec.len()).fold(0u64, |acc, i| {
-                            acc.saturating_add(u64::from(vec.get(i).compressed_len()))
-                        })
-                    })
-                } else {
-                    0
-                }
-            }
-            _ => 0,
+        let idx = self.chunk_idx_u32();
+        if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), idx) {
+            return b.blocks().map_or(0, |vec| {
+                (0..vec.len()).fold(0u64, |acc, i| {
+                    acc.saturating_add(u64::from(vec.get(i).compressed_len()))
+                })
+            });
         }
+        let mut total = self
+            .batch
+            .paged_data_len()
+            .map_or(0, |v| v.get(self.chunk_idx));
+        if let Some(pi) = self.batch.paged_page_index().map(|v| v.get(self.chunk_idx)) {
+            total = total.saturating_add(u64::from(pi.compressed_len()));
+        }
+        if let Some(s) = find_indexed_span(self.batch.dict_spans(), idx) {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
+        if let Some(s) = find_indexed_span(self.batch.fsst_spans(), idx) {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
+        if let Some(s) = find_indexed_span(self.batch.zstd_dict_spans(), idx) {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
+        total
     }
 
     pub(super) fn page_index_bytes(&self) -> u64 {
-        if self.fb.layout_type() == fb::ColumnLayout::PagedColumnMeta {
-            self.fb
-                .layout_as_paged_column_meta()
-                .and_then(|p| p.page_index())
-                .map_or(0, |s| u64::from(s.compressed_len()))
-        } else {
-            0
+        if find_indexed_blocks(self.batch.blocks_columns(), self.chunk_idx_u32()).is_some() {
+            return 0;
         }
+        self.batch
+            .paged_page_index()
+            .map_or(0, |v| u64::from(v.get(self.chunk_idx).compressed_len()))
     }
 
     pub(super) fn paged_meta(&self) -> Result<Option<PagedColumnMeta>, IoError> {
-        if self.fb.layout_type() != fb::ColumnLayout::PagedColumnMeta {
+        let idx = self.chunk_idx_u32();
+        if find_indexed_blocks(self.batch.blocks_columns(), idx).is_some() {
             return Ok(None);
         }
-        let p = self
-            .fb
-            .layout_as_paged_column_meta()
-            .ok_or_else(|| IoError::data_corruption("Missing PagedColumnMeta union payload"))?;
-        let page_index = p
-            .page_index()
-            .map(BlockSpan::from_fb)
-            .ok_or_else(|| IoError::data_corruption("Missing Goose page_index span"))?;
+        let data_offset = self
+            .batch
+            .paged_data_offset()
+            .ok_or_else(|| IoError::data_corruption("Missing Goose paged_data_offset array"))?
+            .get(self.chunk_idx);
+        let data_len = self
+            .batch
+            .paged_data_len()
+            .ok_or_else(|| IoError::data_corruption("Missing Goose paged_data_len array"))?
+            .get(self.chunk_idx);
+        let page_index = BlockSpan::from_fb(
+            self.batch
+                .paged_page_index()
+                .ok_or_else(|| IoError::data_corruption("Missing Goose paged_page_index array"))?
+                .get(self.chunk_idx),
+        );
+        let page_count = self
+            .batch
+            .paged_page_count()
+            .ok_or_else(|| IoError::data_corruption("Missing Goose paged_page_count array"))?
+            .get(self.chunk_idx);
+        let physical_type = fb::PhysicalType(
+            self.batch
+                .paged_physical_type()
+                .ok_or_else(|| IoError::data_corruption("Missing Goose paged_physical_type array"))?
+                .get(self.chunk_idx),
+        );
         let meta = PagedColumnMeta {
-            data_offset: p.data_offset(),
-            data_len: p.data_len(),
+            data_offset,
+            data_len,
             page_index,
-            dict: p.dict().map(BlockSpan::from_fb),
-            fsst: p.fsst().map(BlockSpan::from_fb),
-            zstd_dict: p.zstd_dict().map(BlockSpan::from_fb),
-            page_count: p.page_count(),
-            physical_type: p.physical_type(),
+            dict: find_indexed_span(self.batch.dict_spans(), idx),
+            fsst: find_indexed_span(self.batch.fsst_spans(), idx),
+            zstd_dict: find_indexed_span(self.batch.zstd_dict_spans(), idx),
+            page_count,
+            physical_type,
         };
         meta.validate(self.committed_end)?;
         Ok(Some(meta))
@@ -773,7 +1002,9 @@ impl<'a> ColumnChunkView<'a> {
 
     pub(super) fn validate_for_field(&self, field: &goose_ir::Field) -> Result<(), IoError> {
         let null_count = self.null_count();
-        if self.uncompressed_len() == 0
+        if self.stripe_rows == 0
+            || self.stripe_rows > MAX_STRIPE_ROWS as u64
+            || self.uncompressed_len() == 0
             || null_count > self.stripe_rows
             || (!field.nullable && null_count > 0)
         {
@@ -781,12 +1012,13 @@ impl<'a> ColumnChunkView<'a> {
                 "Invalid Goose column size or nullability"
             ));
         }
-        let minimum = fixed_bytes(&field.data_type, self.stripe_rows as usize)
-            + if null_count > 0 {
-                (self.stripe_rows as usize).div_ceil(8)
-            } else {
-                0
-            };
+        let stripe_rows_usize = self.stripe_rows as usize;
+        let null_bytes = if null_count > 0 {
+            stripe_rows_usize.div_ceil(8)
+        } else {
+            0
+        };
+        let minimum = fixed_bytes(&field.data_type, stripe_rows_usize).saturating_add(null_bytes);
         if self.logical_bytes() < minimum as u64 {
             exn::bail!(IoError::data_corruption(
                 "Invalid Goose logical column length"
@@ -794,77 +1026,58 @@ impl<'a> ColumnChunkView<'a> {
         }
         let st = self.stats()?;
         validate_minmax_bounds(st.min.as_ref(), st.max.as_ref(), &field.data_type)?;
-        match self.fb.layout_type() {
-            fb::ColumnLayout::PagedColumnMeta => {
-                let p = self.paged_meta()?.ok_or_else(|| {
-                    IoError::data_corruption("Missing PagedColumnMeta union payload")
-                })?;
-                if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
-                    exn::bail!(IoError::data_corruption(format!(
-                        "Incompatible Goose physical type {:?} for column '{}'",
-                        p.physical_type, field.name
-                    )));
-                }
+        if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), self.chunk_idx_u32()) {
+            let codec = ColumnCodec::from_u8(b.codec())?;
+            let encoding = ColumnEncoding::from_u8(b.encoding())?;
+            if !encoding.compatible(&field.data_type) {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Goose blocks encoding for column type"
+                ));
             }
-            fb::ColumnLayout::BlocksColumnMeta => {
-                let b = self.fb.layout_as_blocks_column_meta().ok_or_else(|| {
-                    IoError::data_corruption("Missing BlocksColumnMeta union payload")
-                })?;
-                let codec = ColumnCodec::from_u8(b.codec())?;
-                let encoding = ColumnEncoding::from_u8(b.encoding())?;
-                if !encoding.compatible(&field.data_type) {
-                    exn::bail!(IoError::data_corruption(
-                        "Invalid Goose blocks encoding for column type"
-                    ));
-                }
-                let blocks: Vec<BlockSpan> = b
-                    .blocks()
-                    .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
-                    .unwrap_or_default();
-                ColumnLayout::validate_blocks(
-                    codec,
-                    &blocks,
-                    self.uncompressed_len(),
-                    self.committed_end,
-                )?;
+            let blocks: Vec<BlockSpan> = b
+                .blocks()
+                .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
+                .unwrap_or_default();
+            ColumnLayout::validate_blocks(
+                codec,
+                &blocks,
+                self.uncompressed_len(),
+                self.committed_end,
+            )?;
+        } else {
+            let p = self.paged_meta()?.ok_or_else(|| {
+                IoError::data_corruption("Missing paged metadata for Goose column")
+            })?;
+            if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Incompatible Goose physical type {:?} for column '{}'",
+                    p.physical_type, field.name
+                )));
             }
-            other => exn::bail!(IoError::data_corruption(format!(
-                "Unsupported Goose column layout tag {}",
-                other.0
-            ))),
         }
         Ok(())
     }
 
     pub(super) fn to_owned_meta(self) -> Result<ColumnChunkMeta, IoError> {
         let st = self.stats()?;
-        let layout = match self.fb.layout_type() {
-            fb::ColumnLayout::PagedColumnMeta => {
-                let p = self.paged_meta()?.ok_or_else(|| {
-                    IoError::data_corruption("Missing PagedColumnMeta union payload")
-                })?;
-                ColumnLayout::Paged(p)
+        let idx = self.chunk_idx_u32();
+        let layout = if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), idx) {
+            let codec = ColumnCodec::from_u8(b.codec())?;
+            let encoding = ColumnEncoding::from_u8(b.encoding())?;
+            let blocks: Vec<BlockSpan> = b
+                .blocks()
+                .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
+                .unwrap_or_default();
+            ColumnLayout::Blocks {
+                codec,
+                encoding,
+                blocks,
             }
-            fb::ColumnLayout::BlocksColumnMeta => {
-                let b = self.fb.layout_as_blocks_column_meta().ok_or_else(|| {
-                    IoError::data_corruption("Missing BlocksColumnMeta union payload")
-                })?;
-                let codec = ColumnCodec::from_u8(b.codec())?;
-                let encoding = ColumnEncoding::from_u8(b.encoding())?;
-                let blocks: Vec<BlockSpan> = b
-                    .blocks()
-                    .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
-                    .unwrap_or_default();
-                ColumnLayout::Blocks {
-                    codec,
-                    encoding,
-                    blocks,
-                }
-            }
-            other => exn::bail!(IoError::data_corruption(format!(
-                "Unsupported Goose column layout tag {}",
-                other.0
-            ))),
+        } else {
+            let p = self.paged_meta()?.ok_or_else(|| {
+                IoError::data_corruption("Missing paged metadata for Goose column")
+            })?;
+            ColumnLayout::Paged(p)
         };
         Ok(ColumnChunkMeta {
             uncompressed_len: self.uncompressed_len(),
@@ -874,7 +1087,7 @@ impl<'a> ColumnChunkView<'a> {
             min: st.min,
             max: st.max,
             layout,
-            metadata: read_kv_map(self.fb.metadata()),
+            metadata: read_indexed_kv(self.batch.chunk_metadata(), idx),
         })
     }
 }
@@ -889,21 +1102,20 @@ pub(super) fn validate_minmax_bounds(
         ScalarValue::Float64(x) => x.is_nan(),
         _ => false,
     };
-    match (min, max) {
-        (Some(lo), Some(hi)) => {
-            if lo.data_type() != *data_type
-                || hi.data_type() != *data_type
-                || !lo.partial_cmp(hi).is_some_and(|o| o.is_le())
-                || is_nan(lo)
-                || is_nan(hi)
-            {
-                exn::bail!(IoError::data_corruption("Invalid Goose zone-map bounds"));
-            }
+    if let Some(lo) = min {
+        if lo.data_type() != *data_type || is_nan(lo) {
+            exn::bail!(IoError::data_corruption("Invalid Goose zone-map min bound"));
         }
-        (Some(_), None) | (None, Some(_)) => {
-            exn::bail!(IoError::data_corruption("Incomplete Goose zone-map bounds"));
+    }
+    if let Some(hi) = max {
+        if hi.data_type() != *data_type || is_nan(hi) {
+            exn::bail!(IoError::data_corruption("Invalid Goose zone-map max bound"));
         }
-        (None, None) => {}
+    }
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if !lo.partial_cmp(hi).is_some_and(|o| o.is_le()) {
+            exn::bail!(IoError::data_corruption("Invalid Goose zone-map bounds"));
+        }
     }
     Ok(())
 }
@@ -952,6 +1164,7 @@ fn parse_write_options_lenient(opts: Option<fb::TableWriteOptions<'_>>) -> Goose
             .has_stripe_rows()
             .then(|| usize::try_from(opts.stripe_rows()).ok())
             .flatten(),
+        page_rows: (opts.page_rows() > 0).then_some(opts.page_rows() as usize),
     }
 }
 
@@ -1002,8 +1215,154 @@ fn encode_write_options_fb<'a>(
             stripe_rows: opts.stripe_rows.map_or(0, |v| v as u64),
             has_stripe_rows: opts.stripe_rows.is_some(),
             column_options: col_opts,
+            page_rows: opts.page_rows.map_or(0, |v| v as u32),
         },
     ))
+}
+
+pub(super) fn validate_stripe_batch(
+    batch: fb::StripeBatch<'_>,
+    expected_cols: usize,
+) -> Result<usize, IoError> {
+    let s = batch.stripe_ids().map_or(0, |v| v.len());
+    let rows_vec = batch.stripe_rows();
+    if rows_vec.map_or(0, |v| v.len()) != s {
+        exn::bail!(IoError::data_corruption(
+            "Goose StripeBatch stripe_rows length mismatch"
+        ));
+    }
+    if s == 0 {
+        return Ok(0);
+    }
+    let c = batch.num_columns() as usize;
+    if c != expected_cols {
+        exn::bail!(IoError::data_corruption(
+            "Goose StripeBatch num_columns mismatch"
+        ));
+    }
+    let n = s
+        .checked_mul(c)
+        .ok_or_else(|| IoError::data_corruption("Goose StripeBatch chunk count overflow"))?;
+    if u32::try_from(n).is_err() {
+        exn::bail!(IoError::data_corruption(
+            "Goose StripeBatch chunk count exceeds u32"
+        ));
+    }
+    if let Some(rv) = rows_vec {
+        for i in 0..s {
+            let r = rv.get(i);
+            if r == 0 || r > MAX_STRIPE_ROWS as u64 {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Goose stripe row count in StripeBatch"
+                ));
+            }
+        }
+    }
+    let check_len = |got: usize, name: &str| -> Result<(), IoError> {
+        if got != n {
+            exn::bail!(IoError::data_corruption(format!(
+                "Goose StripeBatch {name} length {got} != {n}"
+            )));
+        }
+        Ok(())
+    };
+    check_len(
+        batch.uncompressed_len().map_or(0, |v| v.len()),
+        "uncompressed_len",
+    )?;
+    check_len(
+        batch.logical_bytes().map_or(0, |v| v.len()),
+        "logical_bytes",
+    )?;
+    check_len(batch.null_count().map_or(0, |v| v.len()), "null_count")?;
+    check_len(
+        batch.distinct_kind().map_or(0, |v| v.len()),
+        "distinct_kind",
+    )?;
+    check_len(
+        batch.distinct_value().map_or(0, |v| v.len()),
+        "distinct_value",
+    )?;
+    check_len(
+        batch.paged_data_offset().map_or(0, |v| v.len()),
+        "paged_data_offset",
+    )?;
+    check_len(
+        batch.paged_data_len().map_or(0, |v| v.len()),
+        "paged_data_len",
+    )?;
+    check_len(
+        batch.paged_page_index().map_or(0, |v| v.len()),
+        "paged_page_index",
+    )?;
+    check_len(
+        batch.paged_page_count().map_or(0, |v| v.len()),
+        "paged_page_count",
+    )?;
+    check_len(
+        batch.paged_physical_type().map_or(0, |v| v.len()),
+        "paged_physical_type",
+    )?;
+    for pool in [batch.min_scalars(), batch.max_scalars()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(offsets) = pool.offsets() else {
+            exn::bail!(IoError::data_corruption(
+                "Goose scalar pool missing offsets"
+            ));
+        };
+        if offsets.len() != n + 1 {
+            exn::bail!(IoError::data_corruption(
+                "Goose scalar pool offsets length mismatch"
+            ));
+        }
+    }
+    let check_sorted_spans =
+        |spans: Option<flatbuffers::Vector<'_, fb::IndexedBlockSpan>>| -> Result<(), IoError> {
+            if let Some(vec) = spans {
+                let mut prev: Option<u32> = None;
+                for i in 0..vec.len() {
+                    let idx = vec.get(i).chunk_idx();
+                    if idx as usize >= n || prev.is_some_and(|p| idx <= p) {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose StripeBatch sparse span indices out of order or range"
+                        ));
+                    }
+                    prev = Some(idx);
+                }
+            }
+            Ok(())
+        };
+    check_sorted_spans(batch.dict_spans())?;
+    check_sorted_spans(batch.fsst_spans())?;
+    check_sorted_spans(batch.zstd_dict_spans())?;
+    check_sorted_spans(batch.blob_spans())?;
+    if let Some(vec) = batch.blocks_columns() {
+        let mut prev: Option<u32> = None;
+        for i in 0..vec.len() {
+            let idx = vec.get(i).chunk_idx();
+            if idx as usize >= n || prev.is_some_and(|p| idx <= p) {
+                exn::bail!(IoError::data_corruption(
+                    "Goose StripeBatch blocks_columns indices out of order or range"
+                ));
+            }
+            prev = Some(idx);
+        }
+    }
+    if let Some(vec) = batch.chunk_metadata() {
+        let mut prev: Option<u32> = None;
+        for i in 0..vec.len() {
+            let idx = vec.get(i).chunk_idx();
+            if idx as usize >= n || prev.is_some_and(|p| idx < p) {
+                exn::bail!(IoError::data_corruption(
+                    "Goose StripeBatch chunk_metadata indices out of order or range"
+                ));
+            }
+            prev = Some(idx);
+        }
+    }
+    Ok(s)
 }
 
 // =============================================================================
@@ -1035,7 +1394,25 @@ fn parse_table_location(
         log::warn!("Ignoring unrecognized Goose write option hints on table '{name}': {err}");
     }
     let metadata = read_kv_map(entry.metadata());
-    let stripe_count = entry.stripes().map_or(0, |s| s.len());
+    let sort_keys = entry
+        .sort_keys()
+        .map(|sks| {
+            (0..sks.len())
+                .map(|i| {
+                    let sk = sks.get(i);
+                    SortKey {
+                        field_id: sk.field_id(),
+                        descending: sk.descending(),
+                        nulls_first: sk.nulls_first(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stripe_count = match entry.stripes() {
+        Some(batch) => validate_stripe_batch(batch, ir_schema.len())?,
+        None => 0,
+    };
     let mut column_summaries = Vec::with_capacity(ir_schema.len());
     if let Some(fb_sums) = entry.column_summaries() {
         if fb_sums.len() != ir_schema.len() {
@@ -1047,6 +1424,7 @@ fn parse_table_location(
             column_summaries.push(MergedColumnSummary::from_fb(
                 fb_sums.get(i),
                 &field.data_type,
+                entry.total_rows(),
             )?);
         }
     } else {
@@ -1069,6 +1447,7 @@ fn parse_table_location(
         ir_schema,
         options,
         metadata,
+        sort_keys,
         next_stripe_id: entry.next_stripe_id(),
         total_rows: entry.total_rows(),
         total_storage_bytes: entry.total_storage_bytes(),
@@ -1082,7 +1461,7 @@ pub(super) fn read_catalog(
     root: Root,
     file_len: u64,
     mut read: impl FnMut(CatalogSegmentRef) -> Result<Bytes, IoError>,
-) -> std::result::Result<CatalogRead, CatalogAttemptError> {
+) -> Result<CatalogRead, IoError> {
     let mut current = CatalogSegmentRef::from(root);
     let mut before = root.committed_len - ROOT_BYTES as u64;
     let mut chain = CatalogChain::default();
@@ -1090,7 +1469,7 @@ pub(super) fn read_catalog(
     let base_seg_idx = loop {
         current.validate(before)?;
         chain.charge(current)?;
-        let raw = read(current).map_err(CatalogAttemptError::Fallback)?;
+        let raw = read(current)?;
         let seg = current.decode(raw)?;
         let committed_end = current.offset;
         let seg_root = seg.root();
@@ -1113,17 +1492,13 @@ pub(super) fn read_catalog(
             before = current
                 .offset
                 .checked_sub(ROOT_BYTES as u64)
-                .ok_or_else(|| {
-                    CatalogAttemptError::Fatal(exn::Exn::new(IoError::data_corruption(
-                        "Invalid Goose catalog base offset",
-                    )))
-                })?;
+                .ok_or_else(|| IoError::data_corruption("Invalid Goose catalog base offset"))?;
             current = base;
             continue;
         }
-        return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-            IoError::data_corruption("Invalid Goose catalog delta chain"),
-        )));
+        exn::bail!(IoError::data_corruption(
+            "Invalid Goose catalog delta chain"
+        ));
     };
 
     let (base_seg, base_end) = &raw_segments[base_seg_idx];
@@ -1132,12 +1507,9 @@ pub(super) fn read_catalog(
     let mut tables = BTreeMap::new();
     if let Some(fb_tables) = base_root.tables() {
         for i in 0..fb_tables.len() {
-            let loc = parse_table_location(fb_tables.get(i), base_seg_idx, i, false, *base_end)
-                .map_err(CatalogAttemptError::Fatal)?;
+            let loc = parse_table_location(fb_tables.get(i), base_seg_idx, i, false, *base_end)?;
             if tables.insert(loc.name.clone(), loc).is_some() {
-                return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                    IoError::data_corruption("Duplicate Goose table in catalog"),
-                )));
+                exn::bail!(IoError::data_corruption("Duplicate Goose table in catalog"));
             }
         }
     }
@@ -1154,46 +1526,44 @@ pub(super) fn read_catalog(
             match op.kind() {
                 fb::DeltaOpKind::PutTable => {
                     let fb_table = op.table().ok_or_else(|| {
-                        CatalogAttemptError::Fatal(exn::Exn::new(IoError::data_corruption(
-                            "Goose PutTable delta missing table entry",
-                        )))
+                        IoError::data_corruption("Goose PutTable delta missing table entry")
                     })?;
-                    let loc = parse_table_location(fb_table, seg_idx, op_idx, true, *seg_end)
-                        .map_err(CatalogAttemptError::Fatal)?;
+                    let loc = parse_table_location(fb_table, seg_idx, op_idx, true, *seg_end)?;
                     tables.insert(loc.name.clone(), loc);
                 }
                 fb::DeltaOpKind::DropTable => {
                     let name = op.table_name();
                     if tables.remove(name).is_none() {
-                        return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                            IoError::data_corruption("Goose delta drops an unknown table"),
-                        )));
+                        exn::bail!(IoError::data_corruption(
+                            "Goose delta drops an unknown table"
+                        ));
                     }
                 }
                 fb::DeltaOpKind::AppendStripes => {
                     let name = op.table_name();
                     let table = tables.get_mut(name).ok_or_else(|| {
-                        CatalogAttemptError::Fatal(exn::Exn::new(IoError::data_corruption(
-                            "Goose delta appends stripes to an unknown table",
-                        )))
+                        IoError::data_corruption("Goose delta appends stripes to an unknown table")
                     })?;
-                    let added_stripes = op.stripes().map_or(0, |s| s.len());
-                    if let Some(fb_stripes) = op.stripes() {
-                        for j in 0..fb_stripes.len() {
-                            let st = fb_stripes.get(j);
-                            if st.stripe_id() != table.next_stripe_id {
-                                return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                                    IoError::data_corruption("Unexpected Goose delta stripe ID"),
-                                )));
+                    let added_stripes = match op.stripes() {
+                        Some(batch) => {
+                            let count = validate_stripe_batch(batch, table.ir_schema.len())?;
+                            if let Some(ids) = batch.stripe_ids() {
+                                for j in 0..count {
+                                    if ids.get(j) != table.next_stripe_id {
+                                        exn::bail!(IoError::data_corruption(
+                                            "Unexpected Goose delta stripe ID"
+                                        ));
+                                    }
+                                    table.next_stripe_id =
+                                        table.next_stripe_id.checked_add(1).ok_or_else(|| {
+                                            IoError::overflow("Goose stripe ID overflow")
+                                        })?;
+                                }
                             }
-                            table.next_stripe_id =
-                                table.next_stripe_id.checked_add(1).ok_or_else(|| {
-                                    CatalogAttemptError::Fatal(exn::Exn::new(IoError::overflow(
-                                        "Goose stripe ID overflow",
-                                    )))
-                                })?;
+                            count
                         }
-                    }
+                        None => 0,
+                    };
                     if added_stripes > 0 {
                         table.stripe_runs.push(StripeRun {
                             seg_idx,
@@ -1210,28 +1580,24 @@ pub(super) fn read_catalog(
                         .saturating_add(op.added_storage_bytes());
                     if let Some(delta_sums) = op.column_summaries() {
                         if delta_sums.len() != table.ir_schema.len() {
-                            return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                                IoError::data_corruption(
-                                    "Goose delta column summary length mismatch",
-                                ),
-                            )));
+                            exn::bail!(IoError::data_corruption(
+                                "Goose delta column summary length mismatch"
+                            ));
                         }
                         for (col_idx, field) in table.ir_schema.fields.iter().enumerate() {
                             let delta_sum = MergedColumnSummary::from_fb(
                                 delta_sums.get(col_idx),
                                 &field.data_type,
-                            )
-                            .map_err(CatalogAttemptError::Fatal)?;
+                                op.added_rows(),
+                            )?;
                             table.column_summaries[col_idx].merge_from(&delta_sum);
                         }
                     }
                 }
                 other => {
-                    return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                        IoError::data_corruption(format!(
-                            "Unsupported Goose catalog delta op kind {}",
-                            other.0
-                        )),
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Unsupported Goose catalog delta op kind {}",
+                        other.0
                     )));
                 }
             }
@@ -1272,6 +1638,7 @@ pub(super) struct OwnedTableEntry {
     pub(super) column_summaries: Vec<MergedColumnSummary>,
     pub(super) options: GooseWriteOptions,
     pub(super) metadata: BTreeMap<String, String>,
+    pub(super) sort_keys: Vec<SortKey>,
 }
 
 impl OwnedTableEntry {
@@ -1286,6 +1653,7 @@ impl OwnedTableEntry {
             column_summaries: vec![MergedColumnSummary::default(); schema.len()],
             options,
             metadata: BTreeMap::new(),
+            sort_keys: Vec::new(),
         }
     }
 
@@ -1307,7 +1675,7 @@ impl OwnedTableEntry {
                     .get(idx)
                     .and_then(|o| o.as_ref())
                     .map(|h| h.regs.as_slice());
-                summary.record_stripe_col(col, regs);
+                summary.record_stripe_col(col, stripe.num_rows, regs);
             }
         }
         self.stripes.push(stripe);
@@ -1356,118 +1724,206 @@ impl OwnedCatalog {
     }
 }
 
-fn encode_column_chunk_fb<'a>(
+fn encode_packed_pool<'a>(
     fbb: &mut flatbuffers::FlatBufferBuilder<'a>,
-    col: &ColumnChunkMeta,
-) -> Result<flatbuffers::WIPOffset<fb::ColumnChunkMeta<'a>>, IoError> {
-    let min_vec = match &col.min {
-        Some(v) => {
-            let b = encode_scalar(v)?;
-            if b.is_empty() {
-                None
-            } else {
-                Some(fbb.create_vector(&b))
-            }
-        }
-        None => None,
-    };
-    let max_vec = match &col.max {
-        Some(v) => {
-            let b = encode_scalar(v)?;
-            if b.is_empty() {
-                None
-            } else {
-                Some(fbb.create_vector(&b))
-            }
-        }
-        None => None,
-    };
-    let (distinct_kind, distinct_value) = match col.distinct_count {
-        Some(DistinctCount::Exact(v)) => (fb::DistinctKind::Exact, v),
-        Some(DistinctCount::Approximate(v)) => (fb::DistinctKind::Approximate, v),
-        None => (fb::DistinctKind::Unknown, 0),
-    };
-    let (layout_type, layout) = match &col.layout {
-        ColumnLayout::Paged(p) => {
-            let pi = p.page_index.to_fb();
-            let dict = p.dict.map(BlockSpan::to_fb);
-            let fsst = p.fsst.map(BlockSpan::to_fb);
-            let zstd_dict = p.zstd_dict.map(BlockSpan::to_fb);
-            let table = fb::PagedColumnMeta::create(
-                fbb,
-                &fb::PagedColumnMetaArgs {
-                    data_offset: p.data_offset,
-                    data_len: p.data_len,
-                    page_index: Some(&pi),
-                    dict: dict.as_ref(),
-                    fsst: fsst.as_ref(),
-                    zstd_dict: zstd_dict.as_ref(),
-                    page_count: p.page_count,
-                    physical_type: p.physical_type,
-                },
-            );
-            (
-                fb::ColumnLayout::PagedColumnMeta,
-                Some(table.as_union_value()),
-            )
-        }
-        ColumnLayout::Blocks {
-            codec,
-            encoding,
-            blocks,
-        } => {
-            let fb_blocks: Vec<fb::BlockSpan> =
-                blocks.iter().copied().map(BlockSpan::to_fb).collect();
-            let blocks_vec = fbb.create_vector(&fb_blocks);
-            let table = fb::BlocksColumnMeta::create(
-                fbb,
-                &fb::BlocksColumnMetaArgs {
-                    codec: codec.as_u8(),
-                    encoding: encoding.as_u8(),
-                    blocks: Some(blocks_vec),
-                },
-            );
-            (
-                fb::ColumnLayout::BlocksColumnMeta,
-                Some(table.as_union_value()),
-            )
-        }
-    };
-    let meta_vec = encode_kv_map(fbb, &col.metadata);
-    Ok(fb::ColumnChunkMeta::create(
+    offsets: &[u32],
+    data: &[u8],
+) -> Option<flatbuffers::WIPOffset<fb::PackedBytePool<'a>>> {
+    if data.is_empty() {
+        return None;
+    }
+    let off_vec = fbb.create_vector(offsets);
+    let data_vec = fbb.create_vector(data);
+    Some(fb::PackedBytePool::create(
         fbb,
-        &fb::ColumnChunkMetaArgs {
-            uncompressed_len: col.uncompressed_len,
-            logical_bytes: col.logical_bytes,
-            null_count: col.null_count,
-            distinct_kind,
-            distinct_value,
-            min_scalar: min_vec,
-            max_scalar: max_vec,
-            layout_type,
-            layout,
-            metadata: meta_vec,
+        &fb::PackedBytePoolArgs {
+            offsets: Some(off_vec),
+            data: Some(data_vec),
         },
     ))
 }
 
-fn encode_stripe_fb<'a>(
+fn encode_stripe_batch_fb<'a>(
     fbb: &mut flatbuffers::FlatBufferBuilder<'a>,
-    stripe: &StripeMeta,
-) -> Result<flatbuffers::WIPOffset<fb::StripeMeta<'a>>, IoError> {
-    let mut col_offs = Vec::with_capacity(stripe.columns.len());
-    for col in &stripe.columns {
-        col_offs.push(encode_column_chunk_fb(fbb, col)?);
+    num_columns: usize,
+    stripes: &[StripeMeta],
+) -> Result<Option<flatbuffers::WIPOffset<fb::StripeBatch<'a>>>, IoError> {
+    if stripes.is_empty() {
+        return Ok(None);
     }
-    let cols_vec = fbb.create_vector(&col_offs);
-    Ok(fb::StripeMeta::create(
+    let s = stripes.len();
+    let n = s
+        .checked_mul(num_columns)
+        .ok_or_else(|| IoError::overflow("Goose stripe chunk count overflow"))?;
+    if u32::try_from(n).is_err() {
+        exn::bail!(IoError::overflow("Goose stripe chunk count exceeds u32"));
+    }
+    let stripe_ids: Vec<u64> = stripes.iter().map(|st| st.stripe_id).collect();
+    let stripe_rows: Vec<u64> = stripes.iter().map(|st| st.num_rows).collect();
+
+    let mut uncompressed_len = Vec::with_capacity(n);
+    let mut logical_bytes = Vec::with_capacity(n);
+    let mut null_count = Vec::with_capacity(n);
+    let mut distinct_kind = Vec::with_capacity(n);
+    let mut distinct_value = Vec::with_capacity(n);
+    let mut paged_data_offset = Vec::with_capacity(n);
+    let mut paged_data_len = Vec::with_capacity(n);
+    let mut paged_page_index = Vec::with_capacity(n);
+    let mut paged_page_count = Vec::with_capacity(n);
+    let mut paged_physical_type = Vec::with_capacity(n);
+
+    let mut min_offsets = Vec::with_capacity(n + 1);
+    let mut min_data = Vec::new();
+    let mut max_offsets = Vec::with_capacity(n + 1);
+    let mut max_data = Vec::new();
+    min_offsets.push(0u32);
+    max_offsets.push(0u32);
+
+    let mut dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
+    let mut fsst_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
+    let mut zstd_dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
+    let mut blocks_columns = Vec::new();
+    let mut chunk_metadata = Vec::new();
+    let zero_span = fb::BlockSpan::new(0, 0, 0, 0, 0);
+
+    // Column-major order: `chunk_idx = col_idx * s + stripe_idx`.
+    for col_idx in 0..num_columns {
+        for (stripe_idx, stripe) in stripes.iter().enumerate() {
+            let chunk_idx = (col_idx * s + stripe_idx) as u32;
+            let col = stripe
+                .columns
+                .get(col_idx)
+                .ok_or_else(|| IoError::data_corruption("Goose stripe missing column chunk"))?;
+            uncompressed_len.push(col.uncompressed_len);
+            logical_bytes.push(col.logical_bytes);
+            null_count.push(col.null_count);
+            let (dk, dv) = match col.distinct_count {
+                Some(DistinctCount::Exact(v)) => (fb::DistinctKind::Exact.0, v),
+                Some(DistinctCount::Approximate(v)) => (fb::DistinctKind::Approximate.0, v),
+                None => (fb::DistinctKind::Unknown.0, 0),
+            };
+            distinct_kind.push(dk);
+            distinct_value.push(dv);
+
+            if let Some(v) = &col.min {
+                let b = encode_scalar_bound(v, false)?;
+                min_data.extend_from_slice(&b);
+            }
+            let min_off = u32::try_from(min_data.len())
+                .map_err(|_| IoError::overflow("Goose min_scalars pool exceeds 4 GiB"))?;
+            min_offsets.push(min_off);
+
+            if let Some(v) = &col.max {
+                let b = encode_scalar_bound(v, true)?;
+                max_data.extend_from_slice(&b);
+            }
+            let max_off = u32::try_from(max_data.len())
+                .map_err(|_| IoError::overflow("Goose max_scalars pool exceeds 4 GiB"))?;
+            max_offsets.push(max_off);
+
+            match &col.layout {
+                ColumnLayout::Paged(p) => {
+                    paged_data_offset.push(p.data_offset);
+                    paged_data_len.push(p.data_len);
+                    paged_page_index.push(p.page_index.to_fb());
+                    paged_page_count.push(p.page_count);
+                    paged_physical_type.push(p.physical_type.0);
+                    if let Some(d) = p.dict {
+                        dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &d.to_fb()));
+                    }
+                    if let Some(f) = p.fsst {
+                        fsst_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &f.to_fb()));
+                    }
+                    if let Some(z) = p.zstd_dict {
+                        zstd_dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &z.to_fb()));
+                    }
+                }
+                ColumnLayout::Blocks {
+                    codec,
+                    encoding,
+                    blocks,
+                } => {
+                    paged_data_offset.push(0);
+                    paged_data_len.push(0);
+                    paged_page_index.push(zero_span);
+                    paged_page_count.push(0);
+                    paged_physical_type.push(fb::PhysicalType::Null.0);
+                    let fb_blocks: Vec<fb::BlockSpan> =
+                        blocks.iter().copied().map(BlockSpan::to_fb).collect();
+                    let blocks_vec = fbb.create_vector(&fb_blocks);
+                    blocks_columns.push(fb::IndexedBlocksColumn::create(
+                        fbb,
+                        &fb::IndexedBlocksColumnArgs {
+                            chunk_idx,
+                            codec: codec.as_u8(),
+                            encoding: encoding.as_u8(),
+                            blocks: Some(blocks_vec),
+                        },
+                    ));
+                }
+            }
+            for (k, v) in &col.metadata {
+                let ko = fbb.create_string(k);
+                let vo = fbb.create_string(v);
+                chunk_metadata.push(fb::IndexedKeyValue::create(
+                    fbb,
+                    &fb::IndexedKeyValueArgs {
+                        chunk_idx,
+                        key: Some(ko),
+                        value: Some(vo),
+                    },
+                ));
+            }
+        }
+    }
+
+    let stripe_ids_v = fbb.create_vector(&stripe_ids);
+    let stripe_rows_v = fbb.create_vector(&stripe_rows);
+    let uncompressed_len_v = fbb.create_vector(&uncompressed_len);
+    let logical_bytes_v = fbb.create_vector(&logical_bytes);
+    let null_count_v = fbb.create_vector(&null_count);
+    let distinct_kind_v = fbb.create_vector(&distinct_kind);
+    let distinct_value_v = fbb.create_vector(&distinct_value);
+    let paged_data_offset_v = fbb.create_vector(&paged_data_offset);
+    let paged_data_len_v = fbb.create_vector(&paged_data_len);
+    let paged_page_index_v = fbb.create_vector(&paged_page_index);
+    let paged_page_count_v = fbb.create_vector(&paged_page_count);
+    let paged_physical_type_v = fbb.create_vector(&paged_physical_type);
+    let min_scalars = encode_packed_pool(fbb, &min_offsets, &min_data);
+    let max_scalars = encode_packed_pool(fbb, &max_offsets, &max_data);
+    let dict_spans_v = (!dict_spans.is_empty()).then(|| fbb.create_vector(&dict_spans));
+    let fsst_spans_v = (!fsst_spans.is_empty()).then(|| fbb.create_vector(&fsst_spans));
+    let zstd_dict_spans_v =
+        (!zstd_dict_spans.is_empty()).then(|| fbb.create_vector(&zstd_dict_spans));
+    let blocks_columns_v = (!blocks_columns.is_empty()).then(|| fbb.create_vector(&blocks_columns));
+    let chunk_metadata_v = (!chunk_metadata.is_empty()).then(|| fbb.create_vector(&chunk_metadata));
+
+    Ok(Some(fb::StripeBatch::create(
         fbb,
-        &fb::StripeMetaArgs {
-            stripe_id: stripe.stripe_id,
-            num_rows: stripe.num_rows,
-            columns: Some(cols_vec),
+        &fb::StripeBatchArgs {
+            num_columns: num_columns as u32,
+            stripe_ids: Some(stripe_ids_v),
+            stripe_rows: Some(stripe_rows_v),
+            uncompressed_len: Some(uncompressed_len_v),
+            logical_bytes: Some(logical_bytes_v),
+            null_count: Some(null_count_v),
+            distinct_kind: Some(distinct_kind_v),
+            distinct_value: Some(distinct_value_v),
+            paged_data_offset: Some(paged_data_offset_v),
+            paged_data_len: Some(paged_data_len_v),
+            paged_page_index: Some(paged_page_index_v),
+            paged_page_count: Some(paged_page_count_v),
+            paged_physical_type: Some(paged_physical_type_v),
+            min_scalars,
+            max_scalars,
+            dict_spans: dict_spans_v,
+            fsst_spans: fsst_spans_v,
+            zstd_dict_spans: zstd_dict_spans_v,
+            blob_spans: None,
+            blocks_columns: blocks_columns_v,
+            chunk_metadata: chunk_metadata_v,
         },
-    ))
+    )))
 }
 
 fn encode_table_fb<'a>(
@@ -1476,11 +1932,7 @@ fn encode_table_fb<'a>(
 ) -> Result<flatbuffers::WIPOffset<fb::TableEntry<'a>>, IoError> {
     let name = fbb.create_string(&table.name);
     let schema = table.schema.encode_fb(fbb);
-    let mut stripe_offs = Vec::with_capacity(table.stripes.len());
-    for s in &table.stripes {
-        stripe_offs.push(encode_stripe_fb(fbb, s)?);
-    }
-    let stripes_vec = fbb.create_vector(&stripe_offs);
+    let stripes = encode_stripe_batch_fb(fbb, table.schema.fields.len(), &table.stripes)?;
     let mut sum_offs = Vec::with_capacity(table.column_summaries.len());
     for sum in &table.column_summaries {
         sum_offs.push(sum.encode_fb(fbb)?);
@@ -1488,6 +1940,25 @@ fn encode_table_fb<'a>(
     let sums_vec = fbb.create_vector(&sum_offs);
     let options = encode_write_options_fb(fbb, &table.options);
     let metadata = encode_kv_map(fbb, &table.metadata);
+    let sort_keys = if table.sort_keys.is_empty() {
+        None
+    } else {
+        let sk_offs: Vec<_> = table
+            .sort_keys
+            .iter()
+            .map(|sk| {
+                fb::SortKey::create(
+                    fbb,
+                    &fb::SortKeyArgs {
+                        field_id: sk.field_id,
+                        descending: sk.descending,
+                        nulls_first: sk.nulls_first,
+                    },
+                )
+            })
+            .collect();
+        Some(fbb.create_vector(&sk_offs))
+    };
     Ok(fb::TableEntry::create(
         fbb,
         &fb::TableEntryArgs {
@@ -1496,10 +1967,11 @@ fn encode_table_fb<'a>(
             next_stripe_id: table.next_stripe_id,
             total_rows: table.total_rows,
             total_storage_bytes: table.total_storage_bytes,
-            stripes: Some(stripes_vec),
+            stripes,
             column_summaries: Some(sums_vec),
             options,
             metadata,
+            sort_keys,
         },
     ))
 }
@@ -1588,11 +2060,8 @@ pub(super) fn encode_delta_fb(
             added_storage_bytes,
         } => {
             let name = fbb.create_string(table_name);
-            let mut stripe_offs = Vec::with_capacity(stripes.len());
-            for s in stripes {
-                stripe_offs.push(encode_stripe_fb(&mut fbb, s)?);
-            }
-            let stripes_vec = fbb.create_vector(&stripe_offs);
+            let num_columns = delta_summaries.len();
+            let stripes_batch = encode_stripe_batch_fb(&mut fbb, num_columns, stripes)?;
             let mut sum_offs = Vec::with_capacity(delta_summaries.len());
             for sum in delta_summaries {
                 sum_offs.push(sum.encode_fb(&mut fbb)?);
@@ -1604,7 +2073,7 @@ pub(super) fn encode_delta_fb(
                     kind: fb::DeltaOpKind::AppendStripes,
                     table_name: Some(name),
                     table: None,
-                    stripes: Some(stripes_vec),
+                    stripes: stripes_batch,
                     column_summaries: Some(sums_vec),
                     added_rows,
                     added_storage_bytes,

@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Upgrade the native `.goose` v1 columnar format with 4,096-row paged columns, extensible `PGI1` per-page zone-map indexes, adaptive encodings (`ForBitPack`, `DeltaBitPack`, `DictBitPack`, `Rle`, `Constant`, pure-Rust `Fsst` with encoded-domain `Eq` and prefix `LIKE` pushdown), zero-copy FlatBuffers catalog metadata (`catalog.fbs`) with minimal physical types and Unix nanosecond timestamps, table-level merged 1024-register HLL summaries, and 80-byte superblocks with `incompat_features` / `ro_compat_features` guards that reject unsupported versions or features without rolling back to stale generations.
+- Upgrade the native `.goose` v1 columnar format with configurable row-aligned pages (default 4,096 rows), extensible `PGI1` per-page zone-map indexes with byte-capped `SubBlocks` (`<= 1 MiB`) for large binary/string values, adaptive encodings (`ForBitPack`, `DeltaBitPack`, `DictBitPack`, `Rle`, `Constant`, pure-Rust `Fsst` with encoded-domain `Eq` and prefix `LIKE` pushdown), zero-copy column-major SoA FlatBuffers catalog metadata (`catalog.fbs`) with 7 minimal 64-bit physical types, Unix nanosecond timestamps, optional `sort_keys`/`page_rows`, table-level merged 1024-register HLL summaries, 64 KiB gap-coalesced range reads, and 80-byte superblocks with `incompat_features` / `ro_compat_features` guards that reject unsupported versions, features, or corrupted catalogs without rolling back to stale generations.
 
 - Group repeated string labels from a unique inner-join build side by dictionary code. On 16 cores, single-process TPC-DS SF100 query 47 saved a median of 166 ms (7.0%) across three paired cold runs.
 

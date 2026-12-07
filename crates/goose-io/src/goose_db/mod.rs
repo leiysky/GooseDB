@@ -81,7 +81,6 @@ use catalog::compress_catalog_payload;
 use catalog::encode_delta_fb;
 use catalog::encode_snapshot_fb;
 use catalog::read_catalog;
-use catalog::CatalogAttemptError;
 use catalog::CatalogChain;
 use catalog::CatalogRead;
 use catalog::CatalogView;
@@ -99,11 +98,13 @@ use encoding::ColumnEncoding;
 use encoding::EncodingChoice;
 use fsst::FsstTable;
 use paged::decode_dict_vector;
+use paged::decode_sub_block_raw;
 use paged::decode_v2_page;
 use paged::eval_v2_page_predicates;
 use paged::page_pruned_by_predicates;
 use paged::precompute_dict_pred_mask;
 use paged::PageDecodeScratch;
+use paged::PageEncoding;
 use paged::PageIndex;
 use paged::PagedColumnMeta;
 use paged::V2PageDecompressor;
@@ -121,6 +122,14 @@ use stripe::READ_BATCH_ROWS;
 
 const MAGIC: &[u8; 8] = b"GOOSEDB1";
 pub(super) const VERSION: u16 = 1;
+/// Reserved incompatible feature bit for future out-of-line large-value blob regions
+/// (`StripeBatch.blob_spans`, e.g. single values `> 256 KiB`). Not yet emitted by this writer;
+/// older readers will reject files setting this bit cleanly instead of misreading page bytes.
+#[expect(
+    dead_code,
+    reason = "reserved v1 incompat feature bit for future out-of-line blobs"
+)]
+pub(super) const INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS: u64 = 1 << 0;
 /// Incompatible feature bits understood by this reader.
 ///
 /// Format evolution rule: any future catalog field, layout variant, or physical encoding
@@ -255,19 +264,24 @@ impl Root {
             uncompressed_len,
             catalog_crc32: u32_at(field + ROOT_FIELD_BYTES),
         };
-        let max_compressed = match root.catalog_codec {
-            CATALOG_CODEC_NONE => root.uncompressed_len,
-            CATALOG_CODEC_LZ4 => {
-                lz4_flex::block::get_maximum_output_size(root.uncompressed_len as usize) as u64
+        let uncomp_ok =
+            root.uncompressed_len > 0 && root.uncompressed_len <= MAX_CATALOG_BYTES as u64;
+        let max_compressed = if uncomp_ok {
+            match root.catalog_codec {
+                CATALOG_CODEC_NONE => root.uncompressed_len,
+                CATALOG_CODEC_LZ4 => {
+                    lz4_flex::block::get_maximum_output_size(root.uncompressed_len as usize) as u64
+                }
+                _ => 0,
             }
-            _ => 0,
+        } else {
+            0
         };
         let valid = root.generation > 0
             && root.committed_len >= DATA_START + ROOT_BYTES as u64
             && root.committed_len <= actual_len
             && root.catalog_offset >= DATA_START
-            && root.uncompressed_len > 0
-            && root.uncompressed_len <= MAX_CATALOG_BYTES as u64
+            && uncomp_ok
             && root.compressed_len > 0
             && root.compressed_len <= max_compressed
             && root
@@ -341,6 +355,9 @@ pub struct GooseWriteOptions {
     pub target_stripe_bytes: Option<u64>,
     pub target_column_chunk_bytes: Option<u64>,
     pub stripe_rows: Option<usize>,
+    /// Target rows per page (`None` = default 4,096); stored as advisory hint in
+    /// `TableWriteOptions`.
+    pub page_rows: Option<usize>,
 }
 
 impl GooseWriteOptions {
@@ -368,6 +385,7 @@ impl GooseWriteOptions {
             target_stripe_bytes: options.target_row_group_bytes,
             target_column_chunk_bytes: options.target_column_chunk_bytes,
             stripe_rows: options.row_group_rows,
+            page_rows: None,
         }
     }
 
@@ -450,11 +468,19 @@ impl GooseWriteOptions {
             };
             column_options.insert(name.clone(), (encoding, compression));
         }
+        let page_rows = match self.page_rows {
+            Some(n) if (1..=stripe::MAX_STRIPE_ROWS).contains(&n) => n,
+            Some(_) => exn::bail!(IoError::invalid_sql(
+                "Goose page_rows must be between 1 and 1048576"
+            )),
+            None => paged::V2_PAGE_ROWS,
+        };
         Ok(StripeOptions {
             profile: self.profile,
             codec,
             column_options,
             sizing,
+            page_rows,
         })
     }
 }
@@ -537,9 +563,8 @@ fn read_committed_catalog(
         root: Root,
         len: u64,
         read: &mut impl FnMut(u64, usize) -> Result<Bytes, IoError>,
-    ) -> std::result::Result<CatalogRead, CatalogAttemptError> {
-        let footer = read(root.committed_len - ROOT_BYTES as u64, ROOT_BYTES)
-            .map_err(CatalogAttemptError::Fallback)?;
+    ) -> Result<CatalogRead, IoError> {
+        let footer = read(root.committed_len - ROOT_BYTES as u64, ROOT_BYTES)?;
         let decoded = footer
             .as_ref()
             .try_into()
@@ -550,14 +575,10 @@ fn read_committed_catalog(
         match decoded {
             RootDecode::Valid(r) if r == root => {}
             RootDecode::Unsupported(msg) => {
-                return Err(CatalogAttemptError::Fatal(exn::Exn::new(
-                    IoError::data_corruption(msg),
-                )));
+                exn::bail!(IoError::data_corruption(msg));
             }
             _ => {
-                return Err(CatalogAttemptError::Fallback(exn::Exn::new(
-                    IoError::data_corruption("Invalid Goose committed footer"),
-                )));
+                exn::bail!(IoError::data_corruption("Invalid Goose committed footer"));
             }
         }
         read_catalog(root, len, |segment| {
@@ -568,22 +589,12 @@ fn read_committed_catalog(
     if let RootDecode::Unsupported(msg) = latest_decode {
         exn::bail!(IoError::data_corruption(msg));
     }
-    let latest = match latest_decode {
-        RootDecode::Valid(r) => Some(r),
-        _ => None,
-    };
-
-    if let Some(root) = latest {
-        match read_checked(root, len, &mut read) {
-            Ok(catalog) => return Ok(catalog),
-            Err(CatalogAttemptError::Fatal(error)) => return Err(error),
-            Err(CatalogAttemptError::Fallback(error))
-                if error.code != ErrorCode::DataCorruption =>
-            {
-                return Err(error);
-            }
-            Err(CatalogAttemptError::Fallback(_)) => {}
-        }
+    // Only an invalid root-slot CRC may fall back to another root slot. Once a root slot's own
+    // CRC passes, `publish_local` has already `sync_data`'d its catalog & footer; any subsequent
+    // footer/catalog CRC, bounds, decompression, or verification error is fatal and MUST NOT
+    // silently roll back to an older generation (which would risk truncating newer data on append).
+    if let RootDecode::Valid(root) = latest_decode {
+        return read_checked(root, len, &mut read);
     }
 
     let mut candidates = Vec::new();
@@ -600,7 +611,7 @@ fn read_committed_catalog(
                 Root::decode_checked(raw, HEADER, len)
             });
         match decoded {
-            RootDecode::Valid(root) if root.slot() == offset && Some(root) != latest => {
+            RootDecode::Valid(root) if root.slot() == offset => {
                 candidates.push(root);
             }
             RootDecode::Unsupported(msg) => {
@@ -610,17 +621,8 @@ fn read_committed_catalog(
         }
     }
     candidates.sort_by_key(|root| std::cmp::Reverse(root.generation));
-    for root in candidates {
-        match read_checked(root, len, &mut read) {
-            Ok(catalog) => return Ok(catalog),
-            Err(CatalogAttemptError::Fatal(error)) => return Err(error),
-            Err(CatalogAttemptError::Fallback(error))
-                if error.code != ErrorCode::DataCorruption =>
-            {
-                return Err(error);
-            }
-            Err(CatalogAttemptError::Fallback(_)) => {}
-        }
+    if let Some(root) = candidates.into_iter().next() {
+        return read_checked(root, len, &mut read);
     }
     exn::bail!(IoError::data_corruption(
         "No valid committed Goose superblock"
@@ -777,22 +779,36 @@ impl LocationReader {
         key: &str,
         ranges: &[(u64, usize)],
     ) -> Result<(Vec<Bytes>, u64), IoError> {
+        const COALESCE_MAX_GAP_BYTES: u64 = 64 << 10;
+        const COALESCE_MAX_RUN_BYTES: u64 = 16 << 20;
         if ranges.is_empty() {
             return Ok((Vec::new(), 0));
         }
         match self {
             Self::Local(file) => {
-                // Coalesce contiguous runs into a single `read_column_chunk` call.
+                // Sort range indices by file offset and coalesce gaps <= 64 KiB (up to 16 MiB)
+                // into a single `pread`, minimizing syscalls on selective page scans.
+                let mut order: Vec<usize> = (0..ranges.len()).collect();
+                order.sort_by_key(|&idx| (ranges[idx].0, ranges[idx].1));
                 let mut out = vec![Bytes::new(); ranges.len()];
                 let mut total_bytes = 0u64;
                 let mut i = 0usize;
-                while i < ranges.len() {
-                    let run_start = ranges[i].0;
-                    let mut run_end = run_start + ranges[i].1 as u64;
+                while i < order.len() {
+                    let first = ranges[order[i]];
+                    let run_start = first.0;
+                    let mut run_end = run_start.saturating_add(first.1 as u64);
                     let mut j = i + 1;
-                    while j < ranges.len() && ranges[j].0 == run_end {
-                        run_end += ranges[j].1 as u64;
-                        j += 1;
+                    while j < order.len() {
+                        let (off, len) = ranges[order[j]];
+                        let next_end = run_end.max(off.saturating_add(len as u64));
+                        if off <= run_end.saturating_add(COALESCE_MAX_GAP_BYTES)
+                            && next_end.saturating_sub(run_start) <= COALESCE_MAX_RUN_BYTES
+                        {
+                            run_end = next_end;
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
                     let run_len = (run_end - run_start) as usize;
                     let chunk = if run_len == 0 {
@@ -801,11 +817,10 @@ impl LocationReader {
                         total_bytes += run_len as u64;
                         file.read_column_chunk(run_start, run_len)?.data().clone()
                     };
-                    let mut rel = 0usize;
-                    for k in i..j {
-                        let l = ranges[k].1;
-                        out[k] = chunk.slice(rel..rel + l);
-                        rel += l;
+                    for &orig_idx in &order[i..j] {
+                        let (off, len) = ranges[orig_idx];
+                        let rel = (off - run_start) as usize;
+                        out[orig_idx] = chunk.slice(rel..rel + len);
                     }
                     i = j;
                 }
@@ -817,7 +832,7 @@ impl LocationReader {
                     .map(|&(off, len)| ByteRange::new(off, len))
                     .collect();
                 let opts = CoalesceOptions {
-                    max_gap_bytes: 0,
+                    max_gap_bytes: COALESCE_MAX_GAP_BYTES as usize,
                     ..Default::default()
                 };
                 let res = block_on_io(store.get_ranges_coalesced(key, &byte_ranges, opts))?;
@@ -1753,13 +1768,17 @@ impl GooseTableSource {
                 "Goose stage catalog schema does not match planned schema"
             ));
         }
-        let stripe_count = fb_table.stripes().map_or(0, |s| s.len());
+        let stripe_count = match fb_table.stripes() {
+            Some(batch) => catalog::validate_stripe_batch(batch, ir_schema.len())?,
+            None => 0,
+        };
         let loc = catalog::TableLocation {
             name: scan.table_name.clone(),
             schema: parsed_schema,
             ir_schema,
             options: GooseWriteOptions::default(),
             metadata: BTreeMap::new(),
+            sort_keys: Vec::new(),
             next_stripe_id: fb_table.next_stripe_id(),
             total_rows: fb_table.total_rows(),
             total_storage_bytes: fb_table.total_storage_bytes(),
@@ -2059,16 +2078,28 @@ impl GooseTableSource {
             s
         };
         let is_unfiltered = morsel.predicates.is_empty();
+        // If every predicate column uses `Blocks` layout while payload columns use `Paged`,
+        // include the first paged column's index so `page_row_starts` uses actual `PGI1` row
+        // counts rather than assuming a fixed page size.
+        let fallback_paged_col: Option<usize> = if !is_unfiltered
+            && !columns
+                .iter()
+                .enumerate()
+                .any(|(i, c)| pred_col_set[i] && paged_of(c).is_some())
+        {
+            columns.iter().position(|c| paged_of(c).is_some())
+        } else {
+            None
+        };
         for (i, chunk) in columns.iter().enumerate() {
             let Some(p) = paged_of(chunk) else {
                 continue;
             };
-            if !is_unfiltered && !pred_col_set[i] {
+            if !is_unfiltered && !pred_col_set[i] && fallback_paged_col != Some(i) {
                 continue;
             }
-            if let Some(contiguous_len) =
-                check_coalesce_whole(p).filter(|_| is_unfiltered || p.page_count == 1)
-            {
+            let allow_coalesce = is_unfiltered || (p.page_count == 1 && p.data_len <= (4 << 20));
+            if let Some(contiguous_len) = check_coalesce_whole(p).filter(|_| allow_coalesce) {
                 meta_ranges.push((p.data_offset, contiguous_len));
                 meta_slots.push((i, 4, None));
             } else {
@@ -2123,7 +2154,7 @@ impl GooseTableSource {
             }
         }
 
-        let mut page_count = 0usize;
+        let mut page_row_starts: Vec<(usize, usize)> = Vec::new();
         for (i, chunk) in columns.iter().enumerate() {
             if raw_idx[i].is_none() {
                 continue;
@@ -2133,11 +2164,25 @@ impl GooseTableSource {
                 let narrow_dec = p.is_narrow_decimal(&field.data_type);
                 let idx_bytes = raw_idx[i].as_ref().unwrap();
                 let index = PageIndex::decode(idx_bytes, p.page_count, p.data_len)?;
-                if page_count == 0 {
-                    page_count = index.pages.len();
-                } else if index.pages.len() != page_count {
+                if page_row_starts.is_empty() {
+                    let mut row_cursor = 0usize;
+                    page_row_starts.reserve(index.pages.len());
+                    for entry in &index.pages {
+                        page_row_starts.push((row_cursor, entry.num_rows as usize));
+                        row_cursor += entry.num_rows as usize;
+                    }
+                    if row_cursor != morsel.num_rows {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose page row counts do not sum to stripe num_rows"
+                        ));
+                    }
+                } else if index.pages.len() != page_row_starts.len()
+                    || index.pages.iter().zip(&page_row_starts).any(
+                        |(entry, &(_, expected_rows))| entry.num_rows as usize != expected_rows,
+                    )
+                {
                     exn::bail!(IoError::data_corruption(
-                        "Mismatched Goose page counts across columns"
+                        "Mismatched Goose page layout across columns"
                     ));
                 }
                 let dict = match &raw_dict[i] {
@@ -2159,31 +2204,7 @@ impl GooseTableSource {
                 });
             }
         }
-
-        let page_row_starts: Vec<(usize, usize)> =
-            if let Some(sample_meta) = col_metas.iter().flatten().next() {
-                let mut starts = Vec::with_capacity(page_count);
-                let mut row_cursor = 0usize;
-                for p in &sample_meta.index.pages {
-                    starts.push((row_cursor, p.num_rows as usize));
-                    row_cursor += p.num_rows as usize;
-                }
-                if row_cursor != morsel.num_rows {
-                    exn::bail!(IoError::data_corruption(
-                        "Goose page row counts do not sum to stripe num_rows"
-                    ));
-                }
-                starts
-            } else if morsel.num_rows == 0 {
-                return Ok(());
-            } else {
-                let mut starts = Vec::with_capacity(morsel.num_rows.div_ceil(paged::V2_PAGE_ROWS));
-                for start in (0..morsel.num_rows).step_by(paged::V2_PAGE_ROWS) {
-                    starts.push((start, (morsel.num_rows - start).min(paged::V2_PAGE_ROWS)));
-                }
-                page_count = starts.len();
-                starts
-            };
+        let page_count = page_row_starts.len();
         if page_count == 0 {
             return Ok(());
         }
@@ -2261,8 +2282,7 @@ impl GooseTableSource {
                 }
             }
 
-            for p_idx in 0..page_count {
-                let (row_start, p_rows) = page_row_starts[p_idx];
+            for (p_idx, &(row_start, p_rows)) in page_row_starts.iter().enumerate() {
                 let mut page_vecs: Vec<Option<Arc<goose_vector::Vector>>> = vec![None; col_count];
                 for i in 0..col_count {
                     if let Some(meta) = &mut col_metas[i] {
@@ -2274,11 +2294,15 @@ impl GooseTableSource {
                         if crc32fast::hash(slice) != entry.crc32 {
                             exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                         }
-                        let raw = meta.decomp.decompress(
-                            slice,
-                            entry.uncompressed_len as usize,
-                            entry.codec,
-                        )?;
+                        let raw = if entry.encoding == PageEncoding::SubBlocks {
+                            slice
+                        } else {
+                            meta.decomp.decompress(
+                                slice,
+                                entry.uncompressed_len as usize,
+                                entry.codec,
+                            )?
+                        };
                         let vec = decode_v2_page(
                             raw,
                             entry,
@@ -2381,11 +2405,15 @@ impl GooseTableSource {
                     if crc32fast::hash(&bytes) != entry.crc32 {
                         exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                     }
-                    let raw = meta.decomp.decompress(
-                        &bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec,
-                    )?;
+                    let raw = if entry.encoding == PageEncoding::SubBlocks {
+                        bytes.as_ref()
+                    } else {
+                        meta.decomp.decompress(
+                            &bytes,
+                            entry.uncompressed_len as usize,
+                            entry.codec,
+                        )?
+                    };
                     let (sel, opt_vec) = eval_v2_page_predicates(
                         raw,
                         entry,
@@ -2456,8 +2484,8 @@ impl GooseTableSource {
             if let Some(p) = paged_of(chunk) {
                 charge_col(chunk, &mut charged)?;
                 if col_metas[col_idx].is_none() {
-                    if let Some(contiguous_len) =
-                        check_coalesce_whole(p).filter(|_| coalesce_whole_payload)
+                    if let Some(contiguous_len) = check_coalesce_whole(p)
+                        .filter(|_| coalesce_whole_payload && p.data_len <= (4 << 20))
                     {
                         p_meta_ranges.push((p.data_offset, contiguous_len));
                         p_meta_slots.push((col_idx, 4, None));
@@ -2551,48 +2579,85 @@ impl GooseTableSource {
             }
         }
 
-        // Gather all non-prefetched payload page reads into ONE single coalesced batch call.
-        let mut payload_raw: Vec<Option<Vec<Bytes>>> = vec![None; col_count];
+        // Gather all non-prefetched payload page (or selective sub-block) reads into ONE
+        // coalesced batch call. For `PageEncoding::SubBlocks` pages with selective predicates,
+        // read ONLY the sub-block(s) intersecting surviving rows.
+        enum PayloadSlotData {
+            FullPage(Bytes),
+            SubBlocks(Vec<(usize, Bytes)>),
+        }
+        let mut payload_raw: Vec<Option<Vec<PayloadSlotData>>> =
+            (0..col_count).map(|_| None).collect();
         let mut all_p_ranges: Vec<(u64, usize)> = Vec::new();
-        let mut p_col_slices: Vec<(usize, usize)> = Vec::new();
+        // Per-slot plan: `(col_idx, slot_idx, optional_sub_block_idx)`
+        let mut range_targets: Vec<(usize, usize, Option<usize>)> = Vec::new();
         for &col_idx in &payload_cols {
             if let Some(meta) = &col_metas[col_idx] {
                 if let Some(pre) = &meta.prefetched_data {
-                    let slices: Vec<Bytes> = active_pages
+                    let slices: Vec<PayloadSlotData> = active_pages
                         .iter()
                         .map(|(p_idx, _, _)| {
                             let e = &meta.index.pages[*p_idx];
                             let s = e.rel_offset as usize;
-                            pre.slice(s..s + e.compressed_len as usize)
+                            PayloadSlotData::FullPage(pre.slice(s..s + e.compressed_len as usize))
                         })
                         .collect();
                     payload_raw[col_idx] = Some(slices);
                 } else {
                     let paged_meta = paged_of(&columns[col_idx]).unwrap();
-                    let start_idx = all_p_ranges.len();
-                    for (p_idx, _, _) in &active_pages {
+                    let mut slots = Vec::with_capacity(active_pages.len());
+                    for (slot, (p_idx, sel, _)) in active_pages.iter().enumerate() {
                         let e = &meta.index.pages[*p_idx];
-                        all_p_ranges.push((
-                            paged_meta.data_offset + u64::from(e.rel_offset),
-                            e.compressed_len as usize,
-                        ));
+                        let use_selective_sb = e.encoding == PageEncoding::SubBlocks
+                            && sel
+                                .as_ref()
+                                .is_some_and(|s| s.active_count() < e.num_rows as usize);
+                        if use_selective_sb {
+                            let s = sel.as_ref().unwrap();
+                            let mut sb_row_start = 0usize;
+                            for (sb_idx, sb) in e.sub_blocks.iter().enumerate() {
+                                let sb_rows = sb.num_rows as usize;
+                                let any_hit = (sb_row_start..sb_row_start + sb_rows)
+                                    .any(|r| s.is_selected(r));
+                                if any_hit {
+                                    all_p_ranges.push((
+                                        paged_meta.data_offset
+                                            + u64::from(e.rel_offset)
+                                            + u64::from(sb.rel_offset),
+                                        sb.compressed_len as usize,
+                                    ));
+                                    range_targets.push((col_idx, slot, Some(sb_idx)));
+                                }
+                                sb_row_start += sb_rows;
+                            }
+                            slots.push(PayloadSlotData::SubBlocks(Vec::new()));
+                        } else {
+                            all_p_ranges.push((
+                                paged_meta.data_offset + u64::from(e.rel_offset),
+                                e.compressed_len as usize,
+                            ));
+                            range_targets.push((col_idx, slot, None));
+                            slots.push(PayloadSlotData::FullPage(Bytes::new()));
+                        }
                     }
-                    p_col_slices.push((col_idx, start_idx));
+                    payload_raw[col_idx] = Some(slots);
                 }
             }
         }
         if !all_p_ranges.is_empty() {
-            let (mut all_bytes, read_bytes) = self
+            let (all_bytes, read_bytes) = self
                 .reader
                 .read_ranges_coalesced(&self.location, &all_p_ranges)?;
             self.scan_metrics
                 .bytes_read
                 .fetch_add(read_bytes, Ordering::Relaxed);
-            let n_active = active_pages.len();
-            for (col_idx, start_idx) in p_col_slices.into_iter().rev() {
-                let col_bytes = all_bytes.split_off(start_idx);
-                debug_assert_eq!(col_bytes.len(), n_active);
-                payload_raw[col_idx] = Some(col_bytes);
+            for ((col_idx, slot, sb_opt), bytes) in range_targets.into_iter().zip(all_bytes) {
+                let slots = payload_raw[col_idx].as_mut().unwrap();
+                match (&mut slots[slot], sb_opt) {
+                    (PayloadSlotData::FullPage(dst), None) => *dst = bytes,
+                    (PayloadSlotData::SubBlocks(vec), Some(sb_idx)) => vec.push((sb_idx, bytes)),
+                    _ => unreachable!("mismatched payload slot kind"),
+                }
             }
         }
 
@@ -2623,33 +2688,83 @@ impl GooseTableSource {
             for &col_idx in &payload_cols {
                 if let Some(meta) = &mut col_metas[col_idx] {
                     let entry = &meta.index.pages[p_idx];
-                    let bytes = &payload_raw[col_idx].as_ref().unwrap()[slot];
-                    if crc32fast::hash(bytes) != entry.crc32 {
-                        exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
-                    }
-                    let raw = meta.decomp.decompress(
-                        bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec,
-                    )?;
                     let field = morsel.schema.field(col_idx);
-                    let vec = decode_v2_page(
-                        raw,
-                        entry,
-                        field,
-                        meta.narrow_decimal_i64,
-                        meta.dict.as_ref(),
-                        meta.fsst.as_deref(),
-                        &mut scratch,
-                    )?;
-                    if !field.nullable
-                        && vec.may_have_nulls()
-                        && (0..entry.num_rows as usize).any(|r| vec.is_null(r))
-                    {
-                        exn::bail!(IoError::data_corruption(
-                            "Invalid null in a nonnullable Goose column"
-                        ));
-                    }
+                    let vec = match &payload_raw[col_idx].as_ref().unwrap()[slot] {
+                        PayloadSlotData::FullPage(bytes) => {
+                            if crc32fast::hash(bytes) != entry.crc32 {
+                                exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
+                            }
+                            let raw = if entry.encoding == PageEncoding::SubBlocks {
+                                bytes.as_ref()
+                            } else {
+                                meta.decomp.decompress(
+                                    bytes,
+                                    entry.uncompressed_len as usize,
+                                    entry.codec,
+                                )?
+                            };
+                            let vec = decode_v2_page(
+                                raw,
+                                entry,
+                                field,
+                                meta.narrow_decimal_i64,
+                                meta.dict.as_ref(),
+                                meta.fsst.as_deref(),
+                                &mut scratch,
+                            )?;
+                            if !field.nullable
+                                && vec.may_have_nulls()
+                                && (0..entry.num_rows as usize).any(|r| vec.is_null(r))
+                            {
+                                exn::bail!(IoError::data_corruption(
+                                    "Invalid null in a nonnullable Goose column"
+                                ));
+                            }
+                            vec
+                        }
+                        PayloadSlotData::SubBlocks(sb_bytes) => {
+                            let mut sb_iter = sb_bytes.iter().peekable();
+                            let mut parts = Vec::with_capacity(entry.sub_blocks.len());
+                            for (sb_idx, sb) in entry.sub_blocks.iter().enumerate() {
+                                if let Some((_, bytes)) =
+                                    sb_iter.next_if(|&&(idx, _)| idx == sb_idx)
+                                {
+                                    let part = decode_sub_block_raw(
+                                        bytes,
+                                        sb,
+                                        field,
+                                        &mut meta.decomp,
+                                        &mut scratch,
+                                    )?;
+                                    if !field.nullable
+                                        && part.may_have_nulls()
+                                        && (0..sb.num_rows as usize).any(|r| part.is_null(r))
+                                    {
+                                        exn::bail!(IoError::data_corruption(
+                                            "Invalid null in a nonnullable Goose column"
+                                        ));
+                                    }
+                                    parts.push(part);
+                                } else {
+                                    parts.push(goose_vector::Vector::Constant(
+                                        goose_vector::ConstantVector {
+                                            value: goose_ir::ScalarValue::Null(
+                                                field.data_type.clone(),
+                                            ),
+                                            len: sb.num_rows as usize,
+                                        },
+                                    ));
+                                }
+                            }
+                            if parts.len() == 1 {
+                                parts.pop().unwrap()
+                            } else {
+                                let refs: Vec<&goose_vector::Vector> = parts.iter().collect();
+                                goose_vector::Vector::concat(&field.data_type, &refs)
+                                    .map_err(IoError::from_vector)?
+                            }
+                        }
+                    };
                     decoded_cols[col_idx] = Some(Arc::new(vec));
                 } else {
                     let full = legacy_cols[col_idx].as_ref().unwrap();
@@ -3136,6 +3251,7 @@ impl TableSource for GooseTableSource {
             column_summaries: vec![MergedColumnSummary::default(); self.schema.len()],
             options: GooseWriteOptions::default(),
             metadata: BTreeMap::new(),
+            sort_keys: Vec::new(),
         };
         mini.tables.insert(self.table_name.clone(), entry);
         let catalog_fb = encode_snapshot_fb(&mini)?;

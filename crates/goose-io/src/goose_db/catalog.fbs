@@ -18,7 +18,10 @@
 /// `flatc --rust -o crates/goose-io/src/goose_db crates/goose-io/src/goose_db/catalog.fbs`
 ///
 /// Evolution rules:
-/// - Append new optional fields only; never reuse or reorder field IDs.
+/// - Append new optional fields to `table` definitions only; never reuse or reorder field IDs.
+/// - `BlockSpan`, `IndexedBlockSpan`, and `CatalogSegmentRef` are frozen fixed-size FlatBuffers
+///   `struct`s and cannot grow in place; any future attributes for them MUST be added to their
+///   enclosing `table` (`StripeBatch`, `IndexedBlocksColumn`, or `CatalogSegment`).
 /// - Any new field or variant that changes how existing page bytes are interpreted MUST
 ///   also set an `incompat_features` bit in the 80-byte file root so older readers reject
 ///   the file explicitly rather than misreading data.
@@ -27,27 +30,36 @@
 
 namespace goose.format;
 
-/// Minimal physical storage types on disk.
-/// Semantic types (Date, Timestamp, Decimal, Variant, Extension) layer on top via `LogicalType`.
+/// Minimal 64-bit physical storage types on disk (encodings compress narrow integer/float ranges).
+/// Narrow widths (`LogicalInt`, `LogicalFloat`) and semantic types (`LogicalUtf8`, `LogicalDate`,
+/// `LogicalTimestamp`, `LogicalDecimal`, `LogicalVariant`, `LogicalExtension`) layer on top via
+/// `LogicalType`.
 enum PhysicalType : ubyte {
   Null = 0,
   Boolean = 1,
-  Int8 = 2,
-  Int16 = 3,
-  Int32 = 4,
-  Int64 = 5,
-  UInt8 = 6,
-  UInt16 = 7,
-  UInt32 = 8,
-  UInt64 = 9,
-  Float32 = 10,
-  Float64 = 11,
-  Int128 = 12,
-  Binary = 13,
-  Utf8 = 14,
+  Int64 = 2,
+  UInt64 = 3,
+  Float64 = 4,
+  Int128 = 5,
+  Binary = 6,
 }
 
-/// Logical date: days since Unix epoch (physical: Int32).
+/// Logical narrow integer width over physical `Int64` (for 8/16/32-bit signed or unsigned;
+/// storage space is reclaimed by FOR/Delta/RLE/Dict bitpacking).
+table LogicalInt {
+  bit_width: ubyte;
+  is_signed: bool;
+}
+
+/// Logical narrow floating-point width over physical `Float64` (`bit_width = 32` for Float32).
+table LogicalFloat {
+  bit_width: ubyte;
+}
+
+/// Logical UTF-8 string over physical `Binary`.
+table LogicalUtf8 {}
+
+/// Logical date: days since Unix epoch (physical: Int64).
 table LogicalDate {}
 
 /// Logical timestamp: always Int64 Unix nanoseconds (no unit field).
@@ -90,6 +102,9 @@ table LogicalMap {
 }
 
 union LogicalType {
+  LogicalInt,
+  LogicalFloat,
+  LogicalUtf8,
   LogicalDate,
   LogicalTimestamp,
   LogicalDecimal,
@@ -139,28 +154,34 @@ struct CatalogSegmentRef {
   reserved1: uint16;
 }
 
-/// Paged column layout (v1 default): 4,096-row pages + PGI1 page index + optional stripe dictionaries.
-table PagedColumnMeta {
-  data_offset: uint64;
-  data_len: uint64;
-  page_index: BlockSpan;
-  dict: BlockSpan;
-  fsst: BlockSpan;
-  zstd_dict: BlockSpan;
-  page_count: uint32;
-  physical_type: PhysicalType = Null;
+/// Sparse `(chunk_idx, BlockSpan)` entry in a `StripeBatch` (sorted by `chunk_idx`).
+/// Frozen fixed-size FlatBuffers struct (32 bytes, 8-byte aligned).
+struct IndexedBlockSpan {
+  chunk_idx: uint32;
+  reserved: uint32;
+  span: BlockSpan;
 }
 
-/// Legacy block-stream column layout (used only when explicit Frame/ByteStreamSplit/Snappy is requested).
-table BlocksColumnMeta {
+/// Legacy block-stream column layout entry (only present for columns that explicitly request
+/// Frame/ByteStreamSplit/Snappy instead of the default `Paged` layout).
+table IndexedBlocksColumn {
+  chunk_idx: uint32;
   codec: ubyte;
   encoding: ubyte;
   blocks: [BlockSpan];
 }
 
-union ColumnLayout {
-  PagedColumnMeta,
-  BlocksColumnMeta,
+/// Sparse per-chunk KV metadata entry in a `StripeBatch`.
+table IndexedKeyValue {
+  chunk_idx: uint32;
+  key: string (required);
+  value: string (required);
+}
+
+/// Packed byte pool for per-chunk scalar bounds (`N` entries, `offsets.length == N + 1`).
+table PackedBytePool {
+  offsets: [uint32];
+  data: [ubyte];
 }
 
 enum DistinctKind : ubyte {
@@ -169,22 +190,49 @@ enum DistinctKind : ubyte {
   Approximate = 2,
 }
 
-table ColumnChunkMeta {
-  uncompressed_len: uint64;
-  logical_bytes: uint64;
-  null_count: uint64;
-  distinct_kind: DistinctKind = Unknown;
-  distinct_value: uint64;
-  min_scalar: [ubyte];
-  max_scalar: [ubyte];
-  layout: ColumnLayout;
-  metadata: [KeyValue];
+/// Column-major Structure-of-Arrays (SoA) batch of stripes.
+///
+/// For `S = stripe_ids.length` stripes and `C = num_columns` columns (`N = S * C` chunks),
+/// chunk `(stripe_idx, col_idx)` is stored at index `col_idx * S + stripe_idx`.
+/// Fixed-size scalar/struct vectors verify in O(1) FlatBuffers time and compress tightly with LZ4.
+table StripeBatch {
+  num_columns: uint32;
+  stripe_ids: [uint64];
+  stripe_rows: [uint64];
+
+  // Dense per-chunk metadata (length == S * C, column-major):
+  uncompressed_len: [uint64];
+  logical_bytes: [uint64];
+  null_count: [uint64];
+  distinct_kind: [ubyte];
+  distinct_value: [uint64];
+
+  // Dense default paged-layout metadata (length == S * C; zeroed for `blocks_columns` overrides):
+  paged_data_offset: [uint64];
+  paged_data_len: [uint64];
+  paged_page_index: [BlockSpan];
+  paged_page_count: [uint32];
+  paged_physical_type: [ubyte];
+
+  // Packed per-chunk scalar bounds (length `N + 1` offsets each when non-empty):
+  min_scalars: PackedBytePool;
+  max_scalars: PackedBytePool;
+
+  // Sparse side tables (sorted by `chunk_idx` for O(log k) lookup; empty on common columns):
+  dict_spans: [IndexedBlockSpan];
+  fsst_spans: [IndexedBlockSpan];
+  zstd_dict_spans: [IndexedBlockSpan];
+  /// Reserved for out-of-line large-value blob regions (guarded by `INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS`).
+  blob_spans: [IndexedBlockSpan];
+  blocks_columns: [IndexedBlocksColumn];
+  chunk_metadata: [IndexedKeyValue];
 }
 
-table StripeMeta {
-  stripe_id: uint64;
-  num_rows: uint64;
-  columns: [ColumnChunkMeta];
+/// Table-level sort / clustering key descriptor (references `Field.id`).
+table SortKey {
+  field_id: uint32;
+  descending: bool = false;
+  nulls_first: bool = false;
 }
 
 /// Pre-aggregated table-level column summary for O(1) planning and merged 1024-register HLL NDV.
@@ -217,6 +265,8 @@ table TableWriteOptions {
   stripe_rows: uint64;
   has_stripe_rows: bool = false;
   column_options: [ColumnWriteOption];
+  /// Target rows per page (`0` = default 4,096); readers always use actual `PGI1` page row counts.
+  page_rows: uint32 = 0;
 }
 
 table TableEntry {
@@ -225,10 +275,11 @@ table TableEntry {
   next_stripe_id: uint64;
   total_rows: uint64;
   total_storage_bytes: uint64;
-  stripes: [StripeMeta];
+  stripes: StripeBatch;
   column_summaries: [TableColumnSummary];
   options: TableWriteOptions;
   metadata: [KeyValue];
+  sort_keys: [SortKey];
 }
 
 enum DeltaOpKind : ubyte {
@@ -242,7 +293,7 @@ table CatalogDeltaOp {
   kind: DeltaOpKind = Unknown;
   table_name: string (required);
   table: TableEntry;
-  stripes: [StripeMeta];
+  stripes: StripeBatch;
   column_summaries: [TableColumnSummary];
   added_rows: uint64;
   added_storage_bytes: uint64;
