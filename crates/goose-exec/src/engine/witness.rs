@@ -852,6 +852,7 @@ struct WitnessScanInfo<'a> {
     spec: &'a goose_ir::TableScanSpec,
     key_col: usize,
     val_col: usize,
+    residual_filter: Option<goose_ir::Expr>,
     predicates: Vec<goose_ir::Expr>,
 }
 
@@ -861,6 +862,7 @@ fn extract_witness_scan<'a>(
     mut val_slot: usize,
 ) -> Option<WitnessScanInfo<'a>> {
     let mut predicates = Vec::new();
+    let mut residual_filter = None;
     if let PhysicalPlan::Project { input, exprs, .. } = plan {
         let input_schema = input.schema();
         if !exprs
@@ -878,6 +880,7 @@ fn extract_witness_scan<'a>(
         if !goose_function::expr_is_infallible(predicate, Some(&input_schema)) {
             return None;
         }
+        residual_filter = Some(predicate.clone());
         predicates.push(predicate.clone());
         plan = input;
     }
@@ -907,6 +910,7 @@ fn extract_witness_scan<'a>(
         spec,
         key_col,
         val_col,
+        residual_filter,
         predicates,
     })
 }
@@ -1026,6 +1030,7 @@ fn match_stacked_witness<'a>(
     let (
         base_spec,
         shared_filters,
+        shared_residual,
         cond_preds,
         unfiltered_val_col,
         filtered_val_col,
@@ -1034,6 +1039,7 @@ fn match_stacked_witness<'a>(
         (
             inner_scan.spec,
             Vec::new(),
+            None,
             inner_scan.predicates,
             outer_scan.val_col,
             inner_scan.val_col,
@@ -1050,6 +1056,7 @@ fn match_stacked_witness<'a>(
         (
             outer_scan.spec,
             Vec::new(),
+            None,
             outer_scan.predicates,
             inner_scan.val_col,
             outer_scan.val_col,
@@ -1062,10 +1069,14 @@ fn match_stacked_witness<'a>(
                 semi1: *outer_join_type == JoinType::LeftSemi,
             },
         )
-    } else if inner_scan.predicates == outer_scan.predicates {
+    } else if inner_scan.predicates == outer_scan.predicates
+        && inner_scan.spec.filters == outer_scan.spec.filters
+        && inner_scan.residual_filter == outer_scan.residual_filter
+    {
         (
             inner_scan.spec,
             inner_scan.spec.filters.clone(),
+            inner_scan.residual_filter,
             Vec::new(),
             inner_scan.val_col,
             outer_scan.val_col,
@@ -1084,7 +1095,7 @@ fn match_stacked_witness<'a>(
 
     let mut proj_cols = vec![inner_scan.key_col, unfiltered_val_col, filtered_val_col];
     let mut all_resolved = true;
-    for pred in &cond_preds {
+    for pred in cond_preds.iter().chain(shared_residual.iter()) {
         let _ = pred.any_expr(&mut |node| {
             if let goose_ir::Expr::Column {
                 id,
@@ -1120,9 +1131,15 @@ fn match_stacked_witness<'a>(
     fused_table_spec.key_set = None;
     fused_table_spec.limit = None;
     let cond_pred = cond_preds.into_iter().reduce(goose_ir::Expr::and);
-    let fused_scan = PhysicalPlan::Scan {
+    let mut fused_scan = PhysicalPlan::Scan {
         spec: fused_table_spec,
     };
+    if let Some(predicate) = shared_residual {
+        fused_scan = PhysicalPlan::Filter {
+            input: Box::new(fused_scan),
+            predicate,
+        };
+    }
     let witness_rows = inner_spec.witness_rows.max(outer_spec.witness_rows);
     let fused_spec = Spec {
         left_key: inner_spec.left_key,
@@ -1988,5 +2005,68 @@ mod tests {
             }
         }
         assert_eq!(tags, vec![100]);
+
+        // Shared residual PhysicalPlan::Filter on both stacked witnesses must be preserved
+        // (MemoryTableSource does not enforce spec.filters inside read_morsel).
+        // With flag > 0 on BOTH joins:
+        // - k=1 has no witness rows with flag > 0 -> Semi(wv != 10) is FALSE, Anti(wv != 10) is
+        //   TRUE.
+        // - k=2 has (2, 20, flag=1) -> Semi(wv != 10) is TRUE.
+        // Using LeftSemi(inner, flag > 0, !=) + LeftSemi(outer, flag > 0, !=) keeps ONLY k=2 (tag
+        // 101), whereas dropping the shared PhysicalPlan::Filter would also leak k=1 (tag
+        // 100).
+        let shared_inner = PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("cand32", cand_schema.clone()),
+            }),
+            right: Box::new(make_right(true)),
+            join_type: JoinType::LeftSemi,
+            on: vec![(col("ck"), col("wk"))],
+            null_equals_null: vec![false],
+            filter: Some(Expr::BinaryExpr {
+                left: Box::new(col("cv")),
+                op: BinaryOp::NotEq,
+                right: Box::new(col("wv")),
+                data_type: DataType::Boolean,
+            }),
+            output_projection: None,
+            build_side: BuildSide::Left(LeftBuild::Witness(spec)),
+            schema: cand_schema,
+        };
+        let shared_outer = PhysicalPlan::HashJoin {
+            left: Box::new(shared_inner),
+            right: Box::new(make_right(true)),
+            join_type: JoinType::LeftSemi,
+            on: vec![(col("ck"), col("wk"))],
+            null_equals_null: vec![false],
+            filter: Some(Expr::BinaryExpr {
+                left: Box::new(col("cv")),
+                op: BinaryOp::NotEq,
+                right: Box::new(col("wv")),
+                data_type: DataType::Boolean,
+            }),
+            output_projection: Some((vec![2], vec![])),
+            build_side: BuildSide::Left(LeftBuild::Witness(spec)),
+            schema: Schema::new(vec![Field::new("tag", DataType::Int32, false)]),
+        };
+        let shared_stacked = match_stacked_witness(&shared_outer, spec, &ctx).unwrap();
+        assert!(matches!(
+            shared_stacked.fused_scan,
+            PhysicalPlan::Filter { .. }
+        ));
+        let res = run_streaming_pipeline(&shared_outer, PipelineSinkKind::Collect, &ctx).unwrap();
+        let GlobalSinkResult::Batches(stream) = res.sink_result else {
+            panic!("expected batches");
+        };
+        let mut shared_tags = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in batch.active_indices() {
+                let ScalarValue::Int32(t) = batch.column(0).get_scalar(row) else {
+                    panic!("expected tag Int32");
+                };
+                shared_tags.push(t);
+            }
+        }
+        assert_eq!(shared_tags, vec![101]);
     }
 }
