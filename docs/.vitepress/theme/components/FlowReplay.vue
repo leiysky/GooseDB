@@ -682,7 +682,6 @@ function nodeTooltipText(node: PositionedNode): string {
   const pct = formatPercent(op.progress)
   const status = opStatusText(op)
   const split = splitInputsForOp(op)
-  const progressCue = isZh.value ? '底条 = 累计进度' : 'bar = cumulative progress'
   if (split) {
     const probeText = split.probe
       ? `Probe ${formatByteRate(cursorState.value.inGlobalGap ? null : split.probe.bytes_out_per_s)}`
@@ -691,12 +690,12 @@ function nodeTooltipText(node: PositionedNode): string {
       .map((b) => `Build(${b.op}) ${formatBytes(b.bytes_out)}`)
       .join(', ')
     const outText = `Out ${formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)}`
-    return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${probeText} · ${buildText} · ${outText} (${progressCue})`
+    return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${probeText} · ${buildText} · ${outText}`
   }
   const singleIn = effectiveSingleInputRates(op)
   const inText = `In ${formatByteRate(singleIn.bytesInPerS)}`
   const outText = `Out ${formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)}`
-  return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${inText} · ${outText} (${progressCue})`
+  return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${inText} · ${outText}`
 }
 
 const heroCallout = computed<{
@@ -1407,8 +1406,8 @@ const memoryKpiTooltip = computed(() => {
                 class="legend-item"
                 :title="
                   isZh
-                    ? '边宽映射上游瞬时字节流速；虚线表示 Build 侧输入；节点底条表示累计进度'
-                    : 'Edge width encodes upstream bytes/s; dashed lines mark build inputs; bottom bars track cumulative progress'
+                    ? '边宽映射上游瞬时字节流速；虚线表示 Build 侧输入'
+                    : 'Edge width encodes upstream bytes/s; dashed lines mark build inputs'
                 "
               >
                 <span class="flow-line-sample active" />
@@ -1534,7 +1533,7 @@ const memoryKpiTooltip = computed(() => {
                   </g>
                 </g>
 
-                <!-- Operator nodes (pure visual essentials: title, table/subtype, bottom progress bar) -->
+                <!-- Operator nodes (pure visual essentials: title + optional table/subtype) -->
                 <g class="dag-nodes">
                   <g
                     v-for="node in dagLayout.nodes"
@@ -1578,7 +1577,7 @@ const memoryKpiTooltip = computed(() => {
                     <text
                       class="dag-node-title"
                       :x="node.x + node.width / 2"
-                      :y="node.subtitle ? node.y + 20.5 : node.y + 26.5"
+                      :y="node.subtitle ? node.y + node.height / 2 - 3 : node.y + node.height / 2 + 4"
                       text-anchor="middle"
                     >
                       {{ node.title }}
@@ -1587,30 +1586,11 @@ const memoryKpiTooltip = computed(() => {
                       v-if="node.subtitle"
                       class="dag-node-sub"
                       :x="node.x + node.width / 2"
-                      :y="node.y + 33.5"
+                      :y="node.y + node.height / 2 + 11"
                       text-anchor="middle"
                     >
                       {{ node.subtitle }}
                     </text>
-
-                    <!-- Bottom embedded cumulative progress track -->
-                    <rect
-                      class="dag-prog-track"
-                      :x="node.x + 8"
-                      :y="node.y + node.height - 7.5"
-                      :width="node.width - 16"
-                      height="3.5"
-                      rx="1.75"
-                    />
-                    <rect
-                      v-if="(opState(node.id)?.progress ?? 0) > 0"
-                      class="dag-prog-fill"
-                      :x="node.x + 8"
-                      :y="node.y + node.height - 7.5"
-                      :width="Math.max(2, (node.width - 16) * (opState(node.id)?.progress ?? 0))"
-                      height="3.5"
-                      rx="1.75"
-                    />
                   </g>
                 </g>
 

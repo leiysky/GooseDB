@@ -146,7 +146,7 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
       width: 320,
       height: 120,
       nodeWidth: 128,
-      nodeHeight: 62,
+      nodeHeight: 46,
       nodes: [],
       edges: [],
       pipelines: [],
@@ -336,7 +336,7 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
   // Adaptive sizing: wide horizontal gaps so tabular edge rate pills fit cleanly above
   // active edges with zero overlap against adjacent operator cards.
   const nodeWidth = colCount <= 6 ? 138 : 102
-  const nodeHeight = 52
+  const nodeHeight = 46
   const gapX = colCount <= 6 ? 78 : 66
   const gapY = 36
   const padX = 24

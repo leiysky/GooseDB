@@ -18,6 +18,6 @@ import FlowReplay from '../../.vitepress/theme/components/FlowReplay.vue'
 
 ## 视图说明
 
-- **算子数据流 DAG**：主探测流水线从左向右流动，虚线 Build 流水线堆叠在对应 `HashJoin` 上方。边宽与边上标注直接展示上游瞬时流速（`bytes_out/s`），节点底条表示累计完成比例；悬停查看摘要，点击任意算子可展开每个 worker 的原始累计计数与瞬时速率。
+- **算子数据流 DAG**：主探测流水线从左向右流动，虚线 Build 流水线堆叠在对应 `HashJoin` 上方。边宽与边上标注直接展示上游瞬时流速（`bytes_out/s`）；悬停查看摘要，点击任意算子可展开每个 worker 的原始累计计数与瞬时速率。
 - **同步时间轴进度条**：单 worker 轨迹直接将存储层内存条形时间轴（透明度 = `cpu_busy`）嵌入播放进度条；加载多 worker 轨迹时会在 DAG 下方展开完整的多 worker 泳道。点击或拖动时间轴即可同步定位。
 - **缺口不插值与来源标识**：超过 `1.5 × sample_ms` 的采样空窗以斜线纹理渲染，缺口后首帧速率显示为 `—`。预置 Q1 / Q9 为 SF100 真实采样（`"synthetic": false`，commit `9045d839`）；加载 `"synthetic": true` 模拟文件时会自动显示 `SYNTHETIC` 警告横幅。

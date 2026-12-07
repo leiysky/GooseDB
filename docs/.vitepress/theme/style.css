@@ -2926,18 +2926,6 @@ html.dark .flow-widget {
   font: 500 9.5px/1 var(--font-mono);
 }
 
-.dag-prog-track {
-  fill: var(--flow-border-subtle);
-}
-
-.dag-prog-fill {
-  fill: var(--accent);
-}
-
-.dag-node.is-done .dag-prog-fill {
-  fill: var(--flow-edge-idle);
-}
-
 /* Lightweight floating hover tooltip on DAG canvas */
 .flow-hover-tip {
   position: absolute;
