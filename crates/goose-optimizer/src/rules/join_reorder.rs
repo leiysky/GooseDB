@@ -248,6 +248,11 @@ fn collect_inner_component_refs<'a>(
             }
             Some(remap)
         }
+        LogicalPlan::Filter { input, predicate } => {
+            let child = collect_inner_component_refs(input, leaves, raw_on, raw_filters)?;
+            raw_filters.push(rewrite_with_map(predicate, &child));
+            Some(child)
+        }
         LogicalPlan::Project {
             input,
             exprs,
@@ -826,17 +831,22 @@ impl JoinTree {
             refs.iter().all(|c| schema.index_of_key(c).is_some())
         });
         *filters = remaining;
-        (
-            LogicalPlan::Join {
-                left: Box::new(left),
-                right: Box::new(right),
-                join_type: JoinType::Inner,
-                on,
-                filter: combine_conjunction(ready),
-                schema,
+        let join = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Inner,
+            on,
+            filter: None,
+            schema,
+        };
+        let plan = match combine_conjunction(ready) {
+            Some(predicate) => LogicalPlan::Filter {
+                input: Box::new(join),
+                predicate,
             },
-            left_group,
-        )
+            None => join,
+        };
+        (plan, left_group)
     }
 }
 
@@ -2034,5 +2044,269 @@ mod tests {
             "Must never produce an unconstrained single-key M:N inv_item_sk = cs_item_sk join:\n{tree}"
         );
         insta::assert_snapshot!("cycle_closing_join", tree);
+    }
+
+    #[test]
+    fn reorders_inner_joins_across_intermediate_residual_filter() {
+        use goose_ir::lit;
+        use goose_ir::DataType;
+
+        use crate::test_utils::bound_field;
+        use crate::test_utils::bound_scan;
+        use crate::test_utils::inner_join;
+        use crate::test_utils::MockStats;
+
+        let stats = MockStats::rows([
+            ("store_sales", 14_400_000),
+            ("customer_demographics", 1_920_800),
+            ("date_dim", 73_049),
+        ])
+        .with_ndvs(vec![
+            ("store_sales", "ss_sold_date_sk", 1_823),
+            ("store_sales", "ss_cdemo_sk", 1_920_800),
+            ("customer_demographics", "cd_demo_sk", 1_920_800),
+            ("customer_demographics", "cd_marital_status", 5),
+            ("date_dim", "d_date_sk", 73_049),
+            ("date_dim", "d_year", 200),
+        ]);
+        let [ss_date, ss_cdemo, ss_price] = ["ss_sold_date_sk", "ss_cdemo_sk", "ss_sales_price"]
+            .map(|n| bound_field(n, DataType::Int32));
+        let [cd_sk, cd_status] =
+            ["cd_demo_sk", "cd_marital_status"].map(|n| bound_field(n, DataType::Int32));
+        let [d_sk, d_year] = ["d_date_sk", "d_year"].map(|n| bound_field(n, DataType::Int32));
+
+        let ss = bound_scan(
+            "store_sales",
+            &[&ss_date, &ss_cdemo, &ss_price],
+            vec![col_ref(&ss_price).gt(lit(50_i32))],
+        );
+        let cd = bound_scan(
+            "customer_demographics",
+            &[&cd_sk, &cd_status],
+            vec![col_ref(&cd_status).eq(lit(1_i32))],
+        );
+        let dd = bound_scan(
+            "date_dim",
+            &[&d_sk, &d_year],
+            vec![col_ref(&d_year).eq(lit(2001_i32))],
+        );
+
+        let residual = col_ref(&cd_status)
+            .eq(lit(1_i32))
+            .and(col_ref(&ss_price).lt(lit(150_i32)))
+            .or(col_ref(&cd_status)
+                .eq(lit(2_i32))
+                .and(col_ref(&ss_price).gt(lit(100_i32))));
+        let cd_ss = inner_join(cd, ss, vec![(col_ref(&cd_sk), col_ref(&ss_cdemo))]);
+        let filtered_cd_ss = LogicalPlan::Filter {
+            input: Box::new(cd_ss),
+            predicate: residual.clone(),
+        };
+        let root = inner_join(
+            dd,
+            filtered_cd_ss,
+            vec![(col_ref(&d_sk), col_ref(&ss_date))],
+        );
+        let orig_schema = root.schema();
+
+        let (reordered, changed) = JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+        assert!(changed);
+        assert_eq!(reordered.schema(), orig_schema);
+
+        // `date_dim` (tiny selective dimension) must move directly onto `store_sales` at the
+        // bottom, and the residual filter must sit as a `Filter` node (not `Join.filter`).
+        let tree = reordered.display_tree();
+        assert!(
+            tree.contains("d_date_sk = ss_sold_date_sk")
+                || tree.contains("ss_sold_date_sk = d_date_sk"),
+            "missing date join:\n{tree}"
+        );
+        let mut saw_filter_above_join = false;
+        let mut saw_join_filter = false;
+        let mut inner_date_join_found = false;
+        fn walk(
+            p: &LogicalPlan,
+            saw_filter_above_join: &mut bool,
+            saw_join_filter: &mut bool,
+            inner_date_join_found: &mut bool,
+        ) {
+            match p {
+                LogicalPlan::Filter { input, .. } => {
+                    if matches!(input.as_ref(), LogicalPlan::Join { .. }) {
+                        *saw_filter_above_join = true;
+                    }
+                    walk(
+                        input,
+                        saw_filter_above_join,
+                        saw_join_filter,
+                        inner_date_join_found,
+                    );
+                }
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    filter,
+                    ..
+                } => {
+                    if filter.is_some() {
+                        *saw_join_filter = true;
+                    }
+                    let l_tables = left.referenced_tables();
+                    let r_tables = right.referenced_tables();
+                    let has = |tables: &[String], name: &str| tables.iter().any(|t| t == name);
+                    if l_tables.len() == 1
+                        && r_tables.len() == 1
+                        && ((has(&l_tables, "store_sales") && has(&r_tables, "date_dim"))
+                            || (has(&r_tables, "store_sales") && has(&l_tables, "date_dim")))
+                    {
+                        *inner_date_join_found = true;
+                    }
+                    walk(
+                        left,
+                        saw_filter_above_join,
+                        saw_join_filter,
+                        inner_date_join_found,
+                    );
+                    walk(
+                        right,
+                        saw_filter_above_join,
+                        saw_join_filter,
+                        inner_date_join_found,
+                    );
+                }
+                LogicalPlan::Project { input, .. } => walk(
+                    input,
+                    saw_filter_above_join,
+                    saw_join_filter,
+                    inner_date_join_found,
+                ),
+                _ => {}
+            }
+        }
+        walk(
+            &reordered,
+            &mut saw_filter_above_join,
+            &mut saw_join_filter,
+            &mut inner_date_join_found,
+        );
+        assert!(
+            inner_date_join_found,
+            "date_dim must join store_sales directly at the bottom:\n{tree}"
+        );
+        assert!(
+            saw_filter_above_join && !saw_join_filter,
+            "residual must stay in Filter above Inner Join (Join.filter = None):\n{tree}"
+        );
+    }
+
+    #[test]
+    fn fallible_intermediate_filter_blocks_reordering_across_join() {
+        use goose_ir::lit;
+        use goose_ir::DataType;
+
+        use crate::test_utils::bound_field;
+        use crate::test_utils::bound_scan;
+        use crate::test_utils::inner_join;
+        use crate::test_utils::MockStats;
+
+        let stats = MockStats::rows([
+            ("store_sales", 14_400_000),
+            ("customer_demographics", 1_920_800),
+            ("date_dim", 73_049),
+        ]);
+        let [ss_date, ss_cdemo, ss_price] = ["ss_sold_date_sk", "ss_cdemo_sk", "ss_sales_price"]
+            .map(|n| bound_field(n, DataType::Int32));
+        let [cd_sk, cd_div] = ["cd_demo_sk", "cd_div"].map(|n| bound_field(n, DataType::Int32));
+        let [d_sk, d_year] = ["d_date_sk", "d_year"].map(|n| bound_field(n, DataType::Int32));
+
+        let ss = bound_scan("store_sales", &[&ss_date, &ss_cdemo, &ss_price], vec![]);
+        let cd = bound_scan("customer_demographics", &[&cd_sk, &cd_div], vec![]);
+        let dd = bound_scan(
+            "date_dim",
+            &[&d_sk, &d_year],
+            vec![col_ref(&d_year).eq(lit(2001_i32))],
+        );
+        let fallible_pred = Expr::BinaryExpr {
+            left: Box::new(col_ref(&ss_price)),
+            op: goose_ir::BinaryOp::IntDiv,
+            right: Box::new(col_ref(&cd_div)),
+            data_type: DataType::Int32,
+        }
+        .gt(lit(1_i32));
+        let cd_ss = inner_join(cd, ss, vec![(col_ref(&cd_sk), col_ref(&ss_cdemo))]);
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(cd_ss),
+            predicate: fallible_pred,
+        };
+        let root = inner_join(dd, filtered, vec![(col_ref(&d_sk), col_ref(&ss_date))]);
+
+        let (out, _) = JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+        // The fallible division filter must prevent `date_dim` from moving below `cd_ss`.
+        let LogicalPlan::Join { left, right, .. } = &out else {
+            panic!("expected top-level join, got:\n{}", out.display_tree());
+        };
+        let top_tables = (left.referenced_tables(), right.referenced_tables());
+        assert!(
+            (top_tables.0.len() == 1 && top_tables.0[0] == "date_dim")
+                || (top_tables.1.len() == 1 && top_tables.1[0] == "date_dim"),
+            "date_dim must remain at the top join when intermediate Filter is fallible:\n{}",
+            out.display_tree()
+        );
+    }
+
+    #[test]
+    fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
+        use goose_ir::lit;
+        use goose_ir::DataType;
+
+        use crate::test_utils::bound_field;
+        use crate::test_utils::bound_scan;
+        use crate::test_utils::inner_join;
+        use crate::test_utils::MockStats;
+
+        let stats = MockStats::rows([
+            ("store_sales", 10_000_000),
+            ("customer_demographics", 1_000_000),
+            ("date_dim", 73_049),
+        ])
+        .with_ndvs(vec![
+            ("store_sales", "ss_sold_date_sk", 1_823),
+            ("store_sales", "ss_cdemo_sk", 1_000_000),
+            ("customer_demographics", "cd_demo_sk", 1_000_000),
+            ("date_dim", "d_date_sk", 73_049),
+            ("date_dim", "d_year", 200),
+        ]);
+        let [ss_date, ss_cdemo, ss_price] = ["ss_sold_date_sk", "ss_cdemo_sk", "ss_sales_price"]
+            .map(|n| bound_field(n, DataType::Int32));
+        let [cd_sk, cd_status] =
+            ["cd_demo_sk", "cd_marital_status"].map(|n| bound_field(n, DataType::Int32));
+        let [d_sk, d_year] = ["d_date_sk", "d_year"].map(|n| bound_field(n, DataType::Int32));
+
+        let ss = bound_scan("store_sales", &[&ss_date, &ss_cdemo, &ss_price], vec![]);
+        let cd = bound_scan("customer_demographics", &[&cd_sk, &cd_status], vec![]);
+        let dd = bound_scan(
+            "date_dim",
+            &[&d_sk, &d_year],
+            vec![col_ref(&d_year).eq(lit(2001_i32))],
+        );
+        let cd_ss = inner_join(cd, ss, vec![(col_ref(&cd_sk), col_ref(&ss_cdemo))]);
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(cd_ss),
+            predicate: col_ref(&cd_status)
+                .eq(lit(1_i32))
+                .and(col_ref(&ss_price).lt(lit(150_i32))),
+        };
+        // Project drops `cd_status` and `ss_price` (both used by the inner Filter) and reorders.
+        let projected = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs: vec![col_ref(&ss_date)],
+            schema: Schema::new(vec![ss_date.clone()]),
+        };
+        let root = inner_join(dd, projected, vec![(col_ref(&d_sk), col_ref(&ss_date))]);
+        let orig_schema = root.schema();
+
+        let (reordered, changed) = JoinReorder::LOCAL.search(root, Some(&stats), None).unwrap();
+        assert!(changed);
+        assert_eq!(reordered.schema(), orig_schema);
     }
 }
