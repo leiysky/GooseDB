@@ -823,6 +823,14 @@ impl HashJoinTable {
         }
         let rf_memory_budget = rf_memory_budget_from_pool(memory_pool.as_ref());
         let max_direct_bytes = direct_memory_budget_from_pool(memory_pool.as_ref());
+        let flow_build_bytes = if crate::flow::is_active() {
+            batches
+                .iter()
+                .map(|b| b.decoded_bytes() as u64)
+                .sum::<u64>()
+        } else {
+            0
+        };
         let input_bytes = estimate_batches_bytes(&batches);
         let mut reservation = BuildCharge::new(memory_pool.clone(), input_charge, input_bytes)?;
         let compacted = {
@@ -852,8 +860,8 @@ impl HashJoinTable {
 
         if n == 0 || join_type == JoinType::Cross {
             let reservation = reservation.finish(payload_bytes)?;
-            if crate::flow::is_active() {
-                metrics.add_bytes_in(build_batch.decoded_bytes() as u64);
+            if flow_build_bytes != 0 {
+                metrics.add_bytes_in(flow_build_bytes);
             }
             metrics.add_rows_in(n as u64);
             metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
@@ -939,8 +947,8 @@ impl HashJoinTable {
             .saturating_add(matched_bytes)
             .saturating_add(index.as_ref().map_or(0, Lookup::approx_memory_bytes));
         let reservation = reservation.finish(total_table_bytes)?;
-        if crate::flow::is_active() {
-            metrics.add_bytes_in(build_batch.decoded_bytes() as u64);
+        if flow_build_bytes != 0 {
+            metrics.add_bytes_in(flow_build_bytes);
         }
         metrics.add_rows_in(n as u64);
         metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);

@@ -18,6 +18,22 @@
 //! (non-empty file path) are set in [`goose_ir::GlobalContext`]. When disabled, execution does not
 //! allocate a registry, does not spawn a sampling thread, and skips per-batch decoded-byte
 //! accounting.
+//!
+//! ## Field semantics (`goose-flow-v0`)
+//! - Operator rows (`op: "n0"`..): cumulative `rows_in`, `rows_out`, `bytes_in`, `bytes_out`
+//!   (decoded row-vector bytes; on `ParquetScan`, `bytes_in` reports compressed bytes scanned). For
+//!   every non-scan operator, terminal `rows_in == sum(child.rows_out)` and `bytes_in ==
+//!   sum(child.bytes_out)` (including pre-pruning build inputs on `HashJoin`).
+//! - Worker rows (`op: null`):
+//!   - `mem_bytes`: live query `MemoryPool` reserved bytes ("pool reserved": hash tables,
+//!     aggregation states, sort/exchange/spill buffers; excludes transient streaming scan/decode
+//!     working buffers and process RSS overhead).
+//!   - `disk_bytes`: live on-disk spill bytes (`SpillRuntime::live_bytes()`, decremented on file
+//!     drop).
+//!   - `s3_bytes_read`: cumulative object-store GET bytes read.
+//!   - `prefetch_bytes`: live buffered column-chunk bytes currently resident in prefetch queues.
+//!   - `cpu_busy`: fraction in `[0.0, 1.0]` over the sampling interval relative to worker CPU
+//!     capacity.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
