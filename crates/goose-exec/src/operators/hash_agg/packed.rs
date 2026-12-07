@@ -156,21 +156,23 @@ impl Layout {
         let max_bits = if types.len() >= 3 { 192 } else { 128 };
         let mut fields = Vec::with_capacity(types.len());
         let mut bits = 0u32;
+        let mut min_dynamic_bits = 0u32;
         for ty in types {
-            let width = match ty {
-                DataType::Boolean => 1,
-                DataType::Int8 | DataType::UInt8 => 8,
-                DataType::Int16 | DataType::UInt16 => 16,
-                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => 32,
-                DataType::Int64
-                | DataType::UInt64
-                | DataType::TimestampMicros
-                | DataType::Float64 => 64,
-                DataType::Decimal(..) => 128,
+            let (width, min_width) = match ty {
+                DataType::Boolean => (1, 1),
+                DataType::Int8 | DataType::UInt8 => (8, 8),
+                DataType::Int16 | DataType::UInt16 => (16, 16),
+                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => {
+                    (32, 32)
+                }
+                DataType::Int64 | DataType::TimestampMicros => (64, 8),
+                DataType::UInt64 | DataType::Float64 => (64, 64),
+                DataType::Decimal(..) => (128, 128),
                 _ => return None,
             };
             let offset = bits;
             bits += width;
+            min_dynamic_bits += min_width;
             let null_bit = Some(bits);
             bits += 1;
             if bits > max_bits {
@@ -183,6 +185,12 @@ impl Layout {
             });
         }
         if types.len() == 2 && bits > 64 {
+            return None;
+        }
+        // Only emit a >128-bit static layout when even dynamically narrowed non-null
+        // keys cannot fit in 128 bits (`Words::Large`). Otherwise defer to dynamic
+        // `Layout::new` so narrow `Int64` keys stay on the 128-bit `Words::Large` path.
+        if bits > 128 && min_dynamic_bits <= 128 {
             return None;
         }
         Some(Self { fields, bits })
@@ -951,7 +959,7 @@ mod tests {
             (vec![Int32, Date32], 64),
             (vec![Int32, Int64], 64),
             (vec![TimestampMicros, Float64], 128),
-            (vec![Int32, Float32, Int32, Date32], 192),
+            (vec![Int32, Float32, Int32, Date32], 128),
             (
                 vec![UInt8, UInt8, UInt16, UInt32, Int32, Int32, Int32, UInt16],
                 192,
@@ -1133,6 +1141,13 @@ mod tests {
         assert!(Layout::static_fixed(&[UInt8, Int32]).is_some());
         let types = [UInt8, UInt16, UInt8, Int32, Int32];
         assert!(Layout::static_fixed(&types).is_some());
+        // Narrowable Int64 schemas that exceed 128 static bits (e.g. DS57/DS47) must
+        // defer to dynamic `Layout::new` (`Words::Large`), while schemas whose minimum
+        // dynamic width still exceeds 128 bits qualify for 192-bit static `Words::Wide`.
+        assert!(Layout::static_fixed(&[UInt8, UInt16, UInt8, Int64, Int64]).is_none());
+        assert!(Layout::static_fixed(&[UInt8, UInt16, UInt8, UInt8, Int64, Int64]).is_none());
+        let wide_fixed = Layout::static_fixed(&[Int32, Int32, Int32, Int32, Int32]).unwrap();
+        assert!(wide_fixed.bits > 128 && wide_fixed.bits <= 192);
 
         // Same non-null row with nulls=None vs nulls=Some(mixed) vs Constant must hash identically.
         let batch_no_nulls = vec![
