@@ -22,7 +22,7 @@ export const STATIC_POSTS_EN: Post[] = [
     author: ['goosedb-team'],
     tags: ['performance', 'execution', 'storage'],
     summary:
-      'A five-version prefetch PR that looked like free overlap on paper, why 17 of 121 queries regressed in T2, and how NVMe page-cache behavior broke textbook assumptions.',
+      'A five-version prefetch PR that looked like free overlap on paper, why 17 queries regressed in a full 121-query re-check, and how NVMe page-cache behavior broke textbook assumptions.',
     translation: '/blog/prefetch/zh.html',
   },
   {
@@ -32,7 +32,7 @@ export const STATIC_POSTS_EN: Post[] = [
     author: ['goosedb-team'],
     tags: ['benchmarks', 'performance', 'engineering'],
     summary:
-      'Why textbook t-tests fall short on real benchmark hardware, and how GooseDB built its paired cold-cache T1/T2 regression gate and anchor checks.',
+      'Why a clean-looking speedup turned up 17 steady regressions in a full 121-query re-check: paired comparisons, heavy-tailed noise, multiple comparisons, machine drift, and the regression gate we built around them.',
     translation: '/blog/benchmark-faster/zh.html',
   },
   {
@@ -42,7 +42,7 @@ export const STATIC_POSTS_EN: Post[] = [
     author: ['goosedb-team'],
     tags: ['execution', 'engineering', 'performance'],
     summary:
-      'EXPLAIN ANALYZE gives totals, not the heartbeat. How we designed cumulative edge-flow sampling, measured its overhead, and read real TPC-H Q1 and Q9 traces.',
+      'EXPLAIN ANALYZE gives totals, not the heartbeat. How we designed cumulative edge-flow sampling, measured its overhead, and caught a real single-threaded bug in TPC-H Q9.',
     translation: '/blog/query-heart-monitor/zh.html',
   },
   {
@@ -65,7 +65,7 @@ export const STATIC_POSTS_ZH: Post[] = [
     author: ['goosedb-team'],
     tags: ['performance', 'execution', 'storage'],
     summary:
-      '一个改了五版后亲手关闭的预读 PR：教科书里稳赚不赔的后台预读，为什么在 121 道题的 T2 实测里让 17 道查询变慢，以及它违背了哪些默认前提。',
+      '一个改了五版后亲手关闭的预读 PR：教科书里稳赚不赔的后台预读，为什么在全量 121 题复测里让 17 道查询变慢，以及它违背了哪些默认前提。',
     translation: '/blog/prefetch/en.html',
   },
   {
@@ -75,7 +75,7 @@ export const STATIC_POSTS_ZH: Post[] = [
     author: ['goosedb-team'],
     tags: ['benchmarks', 'performance', 'engineering'],
     summary:
-      '为什么教科书里的均值与 t-test 在真实测试机上频频失灵，以及 GooseDB 如何通过冷页缓存配对、T1/T2 回退闸门与锚点校准判定真正的性能提升。',
+      '一次看起来很漂亮的提速，为什么在全量复测里冒出 17 个稳定回退：配对比较、长尾噪声、多重比较和机器漂移，以及我们据此定下的回退门槛。',
     translation: '/blog/benchmark-faster/en.html',
   },
   {
@@ -85,7 +85,7 @@ export const STATIC_POSTS_ZH: Post[] = [
     author: ['goosedb-team'],
     tags: ['execution', 'engineering', 'performance'],
     summary:
-      'EXPLAIN ANALYZE 只给出总面积，看不到执行过程中的脉搏：累计计数器采样格式的设计、采样开销实测，以及 TPC-H Q1/Q9 真实 trace 暴露出的意外现象。',
+      'EXPLAIN ANALYZE 只给出总面积，看不到执行过程中的脉搏：累计计数器采样格式的设计、采样开销实测，以及在真实 TPC-H Q1/Q9 trace 里顺手抓到一个单线程 bug。',
     translation: '/blog/query-heart-monitor/en.html',
   },
   {
