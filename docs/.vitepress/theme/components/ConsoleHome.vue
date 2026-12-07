@@ -81,14 +81,14 @@ const philosophies = computed(() =>
         {
           index: '02',
           title: '从笔记本到集群，是同一个引擎',
-          body: '命令行 `goose`、Python `pygoose`，以及 `goose serve` 加无状态 `goose worker` 共用同一套算子与 SQL 语义；测试集同时覆盖进程内执行和跨 TCP 分布式执行。Worker 在查询之间不保留状态，集群可按负载扩容或缩到零。',
+          body: '命令行 goose、Python pygoose，以及 goose serve 加无状态 goose worker 共用同一套算子与 SQL 语义；测试集同时覆盖进程内执行和跨 TCP 分布式执行。Worker 在查询之间不保留状态，集群可按负载扩容或缩到零。',
           link: '/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator 与无状态 Worker →',
         },
         {
           index: '03',
           title: '数据在哪，就在哪算',
-          body: '直接读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 `.goose` 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
+          body: '直接读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 .goose 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
           link: '/reference/formats/open-formats',
           linkText: '开放格式与表函数 →',
         },
@@ -123,23 +123,23 @@ const tradeoffs = computed(() =>
     ? [
         {
           term: '仍在 0.1 阶段',
-          detail: '`.goose` 文件格式与网络协议目前为第 1 版，1.0 前可能调整；Worker 协议变更时 coordinator 与 worker 需同步升级。',
+          detail: '.goose 文件格式与网络协议目前为第 1 版，1.0 前可能调整；Worker 协议变更时 coordinator 与 worker 需同步升级。',
         },
         {
           term: '分析型，非事务库',
-          detail: '不支持行级 `UPDATE` / `DELETE` / `MERGE` 与 `BEGIN`/`COMMIT`；更新数据通过 `INSERT OVERWRITE` 或 `CREATE OR REPLACE TABLE` 重写表或分区。',
+          detail: '不支持行级 UPDATE / DELETE / MERGE 与 BEGIN/COMMIT；更新数据通过 INSERT OVERWRITE 或 CREATE OR REPLACE TABLE 重写表或分区。',
         },
         {
           term: '部分常见 SQL 暂未覆盖',
-          detail: '尚无 `CREATE VIEW`、`CREATE SCHEMA`、`ALTER TABLE`、`TRUNCATE`、递归 CTE 与 `TIME` 类型；时间戳统一存 UTC 微秒，Decimal 最高 38 位。',
+          detail: '尚无 CREATE VIEW、CREATE SCHEMA、ALTER TABLE、TRUNCATE、递归 CTE 与 TIME 类型；时间戳统一存 UTC 微秒，Decimal 最高 38 位。',
         },
         {
           term: '格式与协议边界',
-          detail: '聚焦 Parquet、Iceberg、CSV/TSV、JSONL 与 `.goose`；暂不支持 Delta Lake、ORC、Avro，也没有 PostgreSQL 协议、JDBC 或 ODBC。',
+          detail: '聚焦 Parquet、Iceberg、CSV/TSV、JSONL 与 .goose；暂不支持 Delta Lake、ORC、Avro，也没有 PostgreSQL 协议、JDBC 或 ODBC。',
         },
         {
-          term: '`.goose` 为只追加工作集',
-          detail: '定位是本地工作集而非高频原地修改数据库；覆盖写后运行 `OPTIMIZE` 回收空间。',
+          term: '.goose 为只追加工作集',
+          detail: '定位是本地工作集而非高频原地修改数据库；覆盖写后运行 OPTIMIZE 回收空间。',
         },
         {
           term: '平台与集群状态',

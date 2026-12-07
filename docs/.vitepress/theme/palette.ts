@@ -13,27 +13,35 @@
 // limitations under the License.
 
 export const palettes = [
-  { id: 'paper', label: 'Paper' },
-  { id: 'slate', label: 'Slate' },
-  { id: 'dark', label: 'Dark' },
+  { id: 'light', label: 'Light', labelZh: '浅色' },
+  { id: 'dark', label: 'Dark', labelZh: '深色' },
 ] as const
 
 export type Palette = (typeof palettes)[number]['id']
 
 export const paletteKey = 'goose-docs-palette'
-export const defaultPalette: Palette = 'paper'
+export const defaultPalette: Palette = 'light'
 
 export function isPalette(value: string | undefined): value is Palette {
   return palettes.some(({ id }) => id === value)
 }
 
 // VitePress runs its own appearance script immediately after this one.
+// Defaults to OS prefers-color-scheme when no explicit choice is saved,
+// and migrates legacy 'paper'/'slate' values to 'light'.
 export const paletteInitScript = `(() => {
-  let palette = '${defaultPalette}'
+  let palette = 'light'
   try {
     const saved = localStorage.getItem('${paletteKey}')
-    if (${JSON.stringify(palettes.map(({ id }) => id))}.includes(saved)) palette = saved
-    localStorage.setItem('vitepress-theme-appearance', palette === 'dark' ? 'dark' : 'light')
+    if (saved === 'dark' || saved === 'light') {
+      palette = saved
+    } else if (saved === 'paper' || saved === 'slate') {
+      palette = 'light'
+      localStorage.setItem('${paletteKey}', 'light')
+    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      palette = 'dark'
+    }
+    localStorage.setItem('vitepress-theme-appearance', palette)
   } catch {}
   document.documentElement.dataset.palette = palette
   document.documentElement.classList.toggle('dark', palette === 'dark')
