@@ -1,93 +1,126 @@
 ---
 title: Reproduce Benchmarks
-description: Step-by-step instructions to build GooseDB, generate local Parquet datasets, and run reproducible query benchmarks.
+description: Step-by-step instructions and repository scripts to reproduce the paired GooseDB vs DuckDB 2.0.1 cold-cache SF100 benchmark chart.
 ---
 
 # Reproduce Benchmarks
 
-Every benchmark command in GooseDB runs from the repository without external services.
+Everything needed to reproduce the [SF100 comparison chart](/benchmarks/) between GooseDB and DuckDB `2.0.1` lives in `scripts/bench/` and runs locally without external services.
 
-## 1. Build in release mode
+## 1. Check out the measured revision and install both engines
 
-Requirements: Rust toolchain (MSRV 1.98.0 or stable) and Git.
+Requirements: Linux x86-64/arm64 (for `posix_fadvise` + `mincore` cold-cache verification), Rust toolchain (MSRV 1.98.0 or stable), and Python 3.10+.
 
 ```sh
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
-```
-
-If you want the exact revision measured in the [SF100 report](/benchmarks/):
-
-```sh
+# Exact commit measured in the 2026-12-07 chart:
 git checkout bb209dd6837ad37f624b035d080559b421209ad1
+
+# Build the GooseDB Python extension (`pygoose`) in release mode
+cargo build --release -p goose-dataframe
+pip install -e ./python
+
+# Install the exact DuckDB baseline version
+pip install duckdb==2.0.1
 ```
 
-## 2. Quick local smoke benchmark
+## 2. Generate local Zstandard Parquet datasets
 
-`cargo x bench` includes a deterministic 8-workload Parquet benchmark suite with built-in baseline comparison:
+Both engines read the exact same local Zstandard-compressed Parquet files.
 
-```sh
-# Fast check (~50k rows, 1 warmup, 3 timed runs)
-cargo x bench --quick
-
-# Full 8-workload run with saved JSON baseline
-cargo x bench --threads 16 --warmup 1 --iterations 5 \
-  --save-baseline ./baseline.json
-
-# Compare a later build against the saved baseline (fails on regression)
-cargo x bench --threads 16 --warmup 1 --iterations 5 \
-  --compare-baseline ./baseline.json
-```
-
-## 3. Generate local TPC-H Parquet data
-
-Use the built-in `tpchgen` generator (`cargo x tpchgen`) to write all eight TPC-H tables as Zstandard-compressed Parquet files:
+For TPC-H (8 tables, 22 queries), use the repository's built-in generator:
 
 ```sh
-# Generate SF1 for quick testing (~300 MB)
+# Quick smoke test at SF1 (~300 MB)
 cargo x tpchgen --sf 1 --out ./data/tpch-sf1
 
-# Generate SF100 (~30 GB on disk)
+# Full SF100 (~30 GB on disk)
 cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 ```
 
-You can query the generated files directly with the CLI or pass a query suite manifest to `cargo x bench`:
+For TPC-DS (24 tables, 99 queries), generate SF100 tables as Zstandard Parquet files (`<table>.parquet` or `<table>/*.parquet`) under `./data/tpcds-sf100` using standard `dsdgen` + Parquet conversion, and place the query SQL map (`{"Q01": "SELECT ...", ...}` or `{"DS01": "SELECT ...", ...}`) in a JSON file.
+
+## 3. Run the paired cold-cache comparison
+
+The paired benchmark harness lives in the repository:
+
+- `scripts/bench/paired_cold.py` — orchestrates alternating cold pairs in fresh isolated subprocesses.
+- `scripts/bench/cache_state.py` — evicts every input Parquet file from the Linux page cache via `posix_fadvise(POSIX_FADV_DONTNEED)` and asserts `0` resident bytes via `mincore()` (no root required).
+- `scripts/bench/check.py` — verifies row-by-row output parity (`abs_tol=1e-9, rel_tol=1e-10` for floating-point values) before accepting timings.
+
+### How each engine is configured
+
+Both engines run inside a fresh Python subprocess per query repetition under identical resource bounds:
+
+- **GooseDB (`pygoose`)**:
+  ```python
+  db = pygoose.connect(
+      workspace=f'mount data directory "{parquet_dir}"; use data',
+      num_threads=16,
+      memory_limit_bytes=96 << 30,
+  )
+  ```
+  After execution, `db.progress()["spilled_bytes"]` is asserted to equal `0`.
+- **DuckDB `2.0.1`**:
+  ```python
+  db = duckdb.connect(config={
+      "threads": 16,
+      "memory_limit": "96GiB",
+      "temp_directory": "",
+      "max_temp_directory_size": "0B",
+  })
+  for f in parquet_files:
+      db.read_parquet(str(f)).create_view(f.stem)
+  ```
+  DuckDB profiling (`system.total_bytes_spilled`) is enabled and asserted to equal `0`.
+
+### Running the exact 16-thread, 3-pair cold protocol
+
+On Linux, pin to 16 physical cores (matching our 16-core / 96 GiB / 0-swap host configuration):
 
 ```sh
-cargo run --release -p goose-cli -- "SELECT COUNT(*) FROM read_parquet('./data/tpch-sf1/lineitem/*.parquet')"
+taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
+  --parquet-dir ./data/tpch-sf100 \
+  --queries ./queries-tpch.json \
+  --threads 16 \
+  --memory-gib 96 \
+  --pairs 3 \
+  --duckdb-version 2.0.1 \
+  --out ./sf100-tpch-paired.json
 ```
 
-## 4. Run a pinned query suite manifest
+Repeat with `--parquet-dir ./data/tpcds-sf100 --queries ./queries-tpcds.json` for TPC-DS. Each query executes 3 alternating cold pairs (`goose → duck`, `duck → goose`, `goose → duck`), verifies `resident_input_bytes == 0` before every run, checks `spill_bytes == 0` on both engines, and validates exact row parity. Per-query wall time is the median of the 3 cold runs; suite totals sum those medians, and overall time/memory ratios are geometric means across queries.
 
-The nightly SF100 workflow (`.github/workflows/sf100.yml`) drives `cargo x bench --query-suite <MANIFEST.json>` against pre-generated Parquet or Iceberg tables:
+> If you run on macOS or a smaller laptop, adjust `--threads` and `--memory-gib` and pass `--allow-warm-cache` when Linux `mincore()` eviction is unavailable.
+
+## 4. Export raw results into the site chart JSON
+
+Convert the raw paired JSON into the compact dataset rendered by the homepage and `/benchmarks/` charts:
 
 ```sh
+python3 scripts/bench/export_site_json.py \
+  --input ./sf100-paired.json \
+  --date 2026-12-07 \
+  --output docs/.vitepress/data/sf100-bb209dd6.json
+```
+
+## 5. GooseDB-only nightly regression suite (`cargo x bench`)
+
+Separate from the 16-thread, 3-pair GooseDB vs DuckDB chart above, the repository includes `cargo x bench` for fast GooseDB-only regression checks:
+
+```sh
+# Fast 8-workload local smoke check (~50k rows, 1 warmup, 3 iterations)
+cargo x bench --quick
+
+# Nightly CI regression command (from .github/workflows/sf100.yml: 8 threads, 5 iterations)
 cargo x bench \
   --query-suite /path/to/sf100-manifest.json \
-  --threads 16 \
+  --threads 8 \
   --warmup 1 \
-  --iterations 3 \
+  --iterations 5 \
   --save-baseline ./sf100-current.json \
   --compare-baseline ./sf100-baseline.json
 ```
 
-Useful options from `cargo x bench --help`:
-
-| Flag | Purpose |
-| --- | --- |
-| `--threads <N>` | Execution driver threads (defaults to host parallelism) |
-| `--warmup <N>` | Warmup runs before timing |
-| `--iterations <N>` | Timed iterations per query |
-| `--filter <SUBSTR>` | Run only workloads or queries matching `SUBSTR` |
-| `--save-baseline <PATH>` | Export structured JSON report |
-| `--compare-baseline <PATH>` | Compare against a previous JSON report and fail on regression |
-
-## 5. Paired SF100 comparison protocol
-
-The [2026-12-07 SF100 comparison](/benchmarks/) against DuckDB `2.0.1` followed these rules to minimize cache and ordering bias:
-
-1. **Identical local Parquet inputs**: Both engines read the same 8 TPC-H and 24 TPC-DS SF100 Zstandard Parquet tables from local disk.
-2. **Same resource envelope**: 16 threads and 96 GiB host RAM; neither engine spilled (`spill_bytes = 0` on all 121 queries).
-3. **Alternating cold pairs**: Each query ran 3 paired repetitions alternating execution order (`goose → duck`, `duck → goose`, `goose → duck`). Page cache for all input files was evicted before each run (`resident_input_bytes = 0`).
-4. **Result verification**: Query outputs were checked for exact row and value parity on every run before timings were accepted.
-5. **Aggregation**: Each query's reported time is the median of its 3 cold runs; suite totals sum those medians, and ratios use geometric means across queries.
+Use `scripts/bench/paired_cold.py` (16 threads, 3 cold pairs) to reproduce the cross-engine chart on the homepage, and `cargo x bench` (8 threads, 5 warm iterations in CI) to catch single-engine regressions between commits.

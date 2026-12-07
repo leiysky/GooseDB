@@ -55,14 +55,18 @@ mount raw  directory "./events" { read_only = true }`,
   },
 ])
 
-const reproCode = `# 1. Quick 8-workload benchmark on deterministic local data
-cargo x bench --quick
+const reproCode = `# 1. Install both engines (GooseDB + exact DuckDB baseline)
+pip install duckdb==2.0.1 && cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 
-# 2. Generate local TPC-H Parquet (SF100) and run a pinned suite
-cargo x tpchgen --sf 100 --out ./data/tpch-sf100
-cargo x bench --query-suite ./manifest.json \\
-  --threads 16 --warmup 1 --iterations 3 \\
-  --save-baseline ./sf100-current.json`
+# 2. Run 3 alternating cold pairs (posix_fadvise + mincore, 0 spill, row parity)
+taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \\
+  --parquet-dir ./data/tpch-sf100 --queries ./queries.json \\
+  --threads 16 --memory-gib 96 --pairs 3 --duckdb-version 2.0.1 \\
+  --out ./sf100-paired.json
+
+# 3. Export raw paired report into the chart JSON above
+python3 scripts/bench/export_site_json.py \\
+  --input ./sf100-paired.json --output docs/.vitepress/data/sf100-bb209dd6.json`
 
 const philosophies = computed(() =>
   isZh.value
@@ -314,7 +318,7 @@ async function copyRepro() {
 
       <div class="card repro-card">
         <header class="card-hd">
-          <span class="card-title">cargo x tpchgen &amp;&amp; cargo x bench</span>
+          <span class="card-title">scripts/bench/paired_cold.py &amp;&amp; export_site_json.py</span>
           <button class="btn btn-sm" type="button" @click="copyRepro">
             {{ reproCopyStatus || (isZh ? '复制' : 'Copy') }}
           </button>
@@ -323,20 +327,20 @@ async function copyRepro() {
           <pre class="repro-code"><code>{{ reproCode }}</code></pre>
           <dl class="repro-facts">
             <div>
-              <dt>{{ isZh ? '数据规模' : 'Dataset' }}</dt>
-              <dd>TPC-H (22) + TPC-DS (99), SF100 Zstd Parquet</dd>
+              <dt>{{ isZh ? '数据与引擎' : 'Dataset & engines' }}</dt>
+              <dd>SF100 Zstd Parquet · <code>pygoose</code> vs <code>duckdb==2.0.1</code></dd>
             </div>
             <div>
-              <dt>{{ isZh ? '测试环境' : 'Machine' }}</dt>
-              <dd>16 threads · 96 GiB RAM · cold page cache</dd>
+              <dt>{{ isZh ? '硬件与隔离' : 'Machine & isolation' }}</dt>
+              <dd>16 physical cores (<code>taskset -c 0-30:2</code>) · 96 GiB · 0 swap</dd>
             </div>
             <div>
-              <dt>{{ isZh ? '配对协议' : 'Protocol' }}</dt>
-              <dd>3 alternating cold pairs/query · median · exact row parity</dd>
+              <dt>{{ isZh ? '冷启动配对' : 'Cold paired protocol' }}</dt>
+              <dd><code>posix_fadvise</code> + <code>mincore == 0</code> · 3 alternating pairs · 0 spill</dd>
             </div>
             <div>
-              <dt>{{ isZh ? '版本锚点' : 'Pinned versions' }}</dt>
-              <dd>GooseDB <code>bb209dd6</code> vs DuckDB <code>2.0.1</code></dd>
+              <dt>{{ isZh ? '图表数据锚点' : 'Chart snapshot' }}</dt>
+              <dd>GooseDB <code>bb209dd6</code> vs DuckDB <code>2.0.1</code> (2026-12-07)</dd>
             </div>
           </dl>
         </div>
