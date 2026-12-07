@@ -734,7 +734,7 @@ pub(super) fn feed_sink_with_bytes(
                 *deferred = Some(buffer);
             }
         }
-        DriverSink::Witness(index) => index.observe(&batch),
+        DriverSink::Witness(index) => index.observe(&batch)?,
         DriverSink::Collect(buffer) => buffer.push_with_charge(batch.compact(), donor)?,
         DriverSink::WindowInput(buffer, metrics, prefix) => {
             metrics.add_rows_in(batch.active_rows() as u64);
