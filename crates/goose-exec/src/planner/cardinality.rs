@@ -380,7 +380,7 @@ fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> 
     }
 }
 
-pub(super) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option<u64> {
+pub(crate) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option<u64> {
     match p {
         PhysicalPlan::Scan { spec } => {
             let table = catalog.get(&spec.table_name)?;
@@ -429,7 +429,7 @@ pub(super) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option
         _ => None,
     }
 }
-pub(super) fn bare(e: &Expr) -> Option<&str> {
+pub(crate) fn bare(e: &Expr) -> Option<&str> {
     match e {
         Expr::Alias { expr, .. } => bare(expr),
         Expr::Column { name, .. } => Some(name),

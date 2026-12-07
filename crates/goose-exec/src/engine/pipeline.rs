@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod scan_timer;
+mod union;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -3188,21 +3189,28 @@ pub(super) fn run_decomposed_pipeline_in_stage(
                 }
                 Ok(())
             };
-            let mut children = Vec::with_capacity(inputs.len());
-            let started = Instant::now();
-            for (idx, input) in inputs.iter().enumerate() {
-                if done() {
-                    break;
-                }
-                ctx.check_cancelled()?;
-                let push = |driver: usize,
-                            mut batch: RowVector,
-                            donor: Option<&mut MemoryReservation>| {
-                    let driver = driver % drivers;
-                    let mut slot = slots[driver].lock();
+            let stride = (drivers / inputs.len().max(1)).max(1);
+            let push_for_branch =
+                |branch_idx: usize,
+                 driver: usize,
+                 mut batch: RowVector,
+                 donor: Option<&mut MemoryReservation>| {
+                    let preferred = (driver + branch_idx * stride) % drivers;
+                    let mut acquired = slots[preferred].try_lock().map(|g| (preferred, g));
+                    if acquired.is_none() {
+                        for offset in 1..drivers {
+                            let idx = (preferred + offset) % drivers;
+                            if let Some(g) = slots[idx].try_lock() {
+                                acquired = Some((idx, g));
+                                break;
+                            }
+                        }
+                    }
+                    let (slot_idx, mut slot) =
+                        acquired.unwrap_or_else(|| (preferred, slots[preferred].lock()));
                     if slot.is_none() {
                         *slot = Some((
-                            build_driver_sink(&sink_kind, driver, drivers, ctx, &source_metrics)?,
+                            build_driver_sink(&sink_kind, slot_idx, drivers, ctx, &source_metrics)?,
                             steps
                                 .iter()
                                 .map(|_| JoinProbeScratch::default())
@@ -3218,33 +3226,97 @@ pub(super) fn run_decomposed_pipeline_in_stage(
                     }
                     apply_steps_and_feed(batch, &steps, scratches, sink, ctx)
                 };
-                let branch = PipelineSinkKind::Branch {
-                    push: &push,
-                    target: &sink_kind,
-                    done: &done,
-                    flush: &flush,
-                    ordered: drivers == 1,
-                };
-                let routed = filter_lineage::union_filters(input, &schema, &filters);
-                children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
-                if bounded && sink_kind.can_flush_memory() {
-                    let flush_between_branches = match sink_kind.target() {
-                        PipelineSinkKind::HashAggStreamingPartial(..) => true,
-                        PipelineSinkKind::HashAgg(_, Some(_)) => {
-                            inputs.get(idx + 1).is_some_and(|next| {
-                                !union_branch_is_streaming(next)
-                                    || ctx.memory_pool.as_ref().is_some_and(|pool| {
-                                        pool.reserved_bytes() > pool.limit_bytes() / 2
-                                    })
-                            })
-                        }
-                        _ => false,
+            let tight_flush_budget = bounded
+                && sink_kind.can_flush_memory()
+                && ctx.memory_pool.as_ref().is_some_and(|pool| {
+                    (pool.limit_bytes() as u64) < union::UNION_PARALLEL_EXTRA_BUDGET_BYTES * 4
+                });
+            let parallel_sink_ok = !has_limit
+                && !tight_flush_budget
+                && !matches!(
+                    sink_kind.target(),
+                    PipelineSinkKind::Pull(_)
+                        | PipelineSinkKind::GracePull(_)
+                        | PipelineSinkKind::Stream(_)
+                        | PipelineSinkKind::HashAggStreamingPartial(
+                            _,
+                            PartialSink::Pull(_) | PartialSink::Shuffle(_)
+                        )
+                );
+            let parallel_schedule = if parallel_sink_ok {
+                union::plan_union_schedule(inputs, drivers, ctx)
+            } else {
+                None
+            };
+            let started = Instant::now();
+            let children = if let Some(schedule) = parallel_schedule {
+                union::run_parallel_union_branches(
+                    schedule,
+                    bounded && sink_kind.can_flush_memory(),
+                    ctx,
+                    &done,
+                    &flush,
+                    &|idx, failed| {
+                        let input = &inputs[idx];
+                        let push =
+                            |driver: usize,
+                             batch: RowVector,
+                             donor: Option<&mut MemoryReservation>| {
+                                push_for_branch(idx, driver, batch, donor)
+                            };
+                        let branch_done =
+                            || done() || failed.load(std::sync::atomic::Ordering::Acquire);
+                        let branch = PipelineSinkKind::Branch {
+                            push: &push,
+                            target: &sink_kind,
+                            done: &branch_done,
+                            flush: &flush,
+                            ordered: false,
+                        };
+                        let routed = filter_lineage::union_filters(input, &schema, &filters);
+                        Ok(run_pipeline_with_filters(input, branch, ctx, routed)?.profile)
+                    },
+                )?
+            } else {
+                let mut children = Vec::with_capacity(inputs.len());
+                for (idx, input) in inputs.iter().enumerate() {
+                    if done() {
+                        break;
+                    }
+                    ctx.check_cancelled()?;
+                    let push =
+                        |driver: usize, batch: RowVector, donor: Option<&mut MemoryReservation>| {
+                            push_for_branch(idx, driver, batch, donor)
+                        };
+                    let branch = PipelineSinkKind::Branch {
+                        push: &push,
+                        target: &sink_kind,
+                        done: &done,
+                        flush: &flush,
+                        ordered: drivers == 1,
                     };
-                    if flush_between_branches {
-                        flush()?;
+                    let routed = filter_lineage::union_filters(input, &schema, &filters);
+                    children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
+                    if bounded && sink_kind.can_flush_memory() {
+                        let flush_between_branches = match sink_kind.target() {
+                            PipelineSinkKind::HashAggStreamingPartial(..) => true,
+                            PipelineSinkKind::HashAgg(_, Some(_)) => {
+                                inputs.get(idx + 1).is_some_and(|next| {
+                                    !union_branch_is_streaming(next)
+                                        || ctx.memory_pool.as_ref().is_some_and(|pool| {
+                                            pool.reserved_bytes() > pool.limit_bytes() / 2
+                                        })
+                                })
+                            }
+                            _ => false,
+                        };
+                        if flush_between_branches {
+                            flush()?;
+                        }
                     }
                 }
-            }
+                children
+            };
             source_profile.children = children;
             source_metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
             let mut sinks: Vec<_> = slots

@@ -106,6 +106,10 @@ pub(crate) struct ReplayableBatches {
 }
 
 impl ReplayableBatches {
+    pub(crate) fn num_rows(&self) -> usize {
+        self.rows
+    }
+
     pub(crate) fn reader(&self, schema: Arc<Schema>) -> BatchStream {
         BatchStream {
             segments: RwLock::new(

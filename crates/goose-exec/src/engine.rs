@@ -194,6 +194,13 @@ pub(crate) struct CteResults {
 }
 
 impl CteResults {
+    pub(super) fn materialized_rows(&self, id: u64) -> Option<u64> {
+        let cell = self.results.lock().get(&id).cloned()?;
+        cell.get()
+            .and_then(|res| res.as_ref().ok())
+            .map(|batches| batches.num_rows() as u64)
+    }
+
     fn register_root_ctes<'a>(
         &self,
         mut plan: &'a PhysicalPlan,
