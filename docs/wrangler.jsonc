@@ -1,7 +1,6 @@
 {
-  // Cloudflare Workers Static Assets configuration for goosedb.org
+  // Cloudflare Workers Static Assets configuration for goosedb.org (asset-only, zero Worker invocations).
   "name": "goosedb",
-  "main": "./worker.mjs",
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": true,
@@ -17,9 +16,7 @@
   },
   "assets": {
     "directory": ".vitepress/dist",
-    "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
-    "not_found_handling": "404-page",
-    "run_worker_first": true
+    "not_found_handling": "404-page"
   }
 }
