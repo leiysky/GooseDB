@@ -37,14 +37,15 @@ pub(in crate::engine) struct AggregateDriver {
 }
 
 impl AggregateDriver {
-    fn ingest(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    fn ingest(&mut self, batch: &RowVector, flow_bytes: Option<u64>) -> exn::Result<(), ExecError> {
         let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashAggregate",
             instance: Some(self.exec.metrics.profile_id()),
             rows: batch.active_rows(),
         });
         if crate::flow::is_active() {
-            self.exec.metrics.add_bytes_in(batch.decoded_bytes() as u64);
+            let bytes = flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
+            self.exec.metrics.add_bytes_in(bytes);
         }
         self.ingest_slice(batch, true)
     }
@@ -161,10 +162,14 @@ impl AggregateSink {
         }
     }
 
-    pub(in crate::engine) fn ingest(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    pub(in crate::engine) fn ingest(
+        &mut self,
+        batch: &RowVector,
+        flow_bytes: Option<u64>,
+    ) -> exn::Result<(), ExecError> {
         match self {
-            Self::Local(state) => state.ingest(batch),
-            Self::Spillable(state, _) => state.lock().ingest(batch),
+            Self::Local(state) => state.ingest(batch, flow_bytes),
+            Self::Spillable(state, _) => state.lock().ingest(batch, flow_bytes),
         }
     }
 
@@ -256,7 +261,7 @@ mod tests {
             .collect::<Vec<_>>();
         let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
         let input = RowVector::new(schema, vec![column]).unwrap();
-        sink.ingest(&input).unwrap();
+        sink.ingest(&input, None).unwrap();
         for cancel in [true, false] {
             let fail_scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
             let fail_writer = Arc::new(AggSpillCoordinator::new(
@@ -268,7 +273,7 @@ mod tests {
             ));
             let mut failed =
                 AggregateSink::new(exec.clone(), Some(fail_writer), Some(pool.clone()));
-            failed.ingest(&input).unwrap();
+            failed.ingest(&input, None).unwrap();
             let AggregateSink::Spillable(driver, _) = &failed else {
                 unreachable!()
             };
@@ -289,7 +294,7 @@ mod tests {
             };
             assert_eq!(driver.spill(&mut work).unwrap_err().code, expected);
             assert!(fail_scratch.bytes_spilled() > 0);
-            assert_eq!(failed.ingest(&input).unwrap_err().code, expected);
+            assert_eq!(failed.ingest(&input, None).unwrap_err().code, expected);
             assert!(failed.finish().is_err());
         }
         assert_eq!(scratch.bytes_spilled(), 0);

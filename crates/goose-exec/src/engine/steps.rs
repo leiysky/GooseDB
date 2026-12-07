@@ -363,7 +363,18 @@ pub(super) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
 }
 
 pub(super) fn apply_steps_and_feed(
+    batch: RowVector,
+    steps: &[StreamStep],
+    join_scratches: &mut [JoinProbeScratch],
+    sink: &mut DriverSink,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(), ExecError> {
+    apply_steps_and_feed_with_bytes(batch, None, steps, join_scratches, sink, ctx)
+}
+
+pub(super) fn apply_steps_and_feed_with_bytes(
     mut batch: RowVector,
+    mut in_bytes: Option<u64>,
     steps: &[StreamStep],
     join_scratches: &mut [JoinProbeScratch],
     sink: &mut DriverSink,
@@ -380,9 +391,10 @@ pub(super) fn apply_steps_and_feed(
             }
         });
         if track_flow_bytes {
-            step.profile_label()
-                .1
-                .add_bytes_in(batch.decoded_bytes() as u64);
+            let bytes = in_bytes
+                .take()
+                .unwrap_or_else(|| batch.decoded_bytes() as u64);
+            step.profile_label().1.add_bytes_in(bytes);
         }
         match step {
             StreamStep::UniqueGroup { agg, project, .. } => {
@@ -400,12 +412,15 @@ pub(super) fn apply_steps_and_feed(
             StreamStep::Unnest(op) => {
                 return op.process(batch, |out| {
                     ctx.check_cancelled()?;
-                    if track_flow_bytes {
-                        op.metrics.add_output_bytes(out.decoded_bytes() as u64);
-                    }
+                    let out_bytes = track_flow_bytes.then(|| {
+                        let b = out.decoded_bytes() as u64;
+                        op.metrics.add_output_bytes(b);
+                        b
+                    });
                     goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed(
+                    apply_steps_and_feed_with_bytes(
                         out,
+                        out_bytes,
                         &steps[idx + 1..],
                         &mut join_scratches[idx + 1..],
                         sink,
@@ -416,12 +431,15 @@ pub(super) fn apply_steps_and_feed(
             StreamStep::Expand(op) => {
                 return op.process(batch, |out| {
                     ctx.check_cancelled()?;
-                    if track_flow_bytes {
-                        op.metrics.add_output_bytes(out.decoded_bytes() as u64);
-                    }
+                    let out_bytes = track_flow_bytes.then(|| {
+                        let b = out.decoded_bytes() as u64;
+                        op.metrics.add_output_bytes(b);
+                        b
+                    });
                     goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed(
+                    apply_steps_and_feed_with_bytes(
                         out,
+                        out_bytes,
                         &steps[idx + 1..],
                         &mut join_scratches[idx + 1..],
                         sink,
@@ -483,11 +501,20 @@ pub(super) fn apply_steps_and_feed(
                 };
                 return table.probe_with_scratch(&batch, &spec, &mut cur_slice[0], |chunk| {
                     ctx.check_cancelled()?;
-                    if track_flow_bytes {
-                        table.metrics.add_output_bytes(chunk.decoded_bytes() as u64);
-                    }
+                    let out_bytes = track_flow_bytes.then(|| {
+                        let b = chunk.decoded_bytes() as u64;
+                        table.metrics.add_output_bytes(b);
+                        b
+                    });
                     goose_ir::timeline::output(|| (chunk.active_rows(), None));
-                    apply_steps_and_feed(chunk, &steps[idx + 1..], rest_scratches, sink, ctx)
+                    apply_steps_and_feed_with_bytes(
+                        chunk,
+                        out_bytes,
+                        &steps[idx + 1..],
+                        rest_scratches,
+                        sink,
+                        ctx,
+                    )
                 });
             }
             StreamStep::NotIn(join) => {
@@ -496,12 +523,15 @@ pub(super) fn apply_steps_and_feed(
                     let mut scratch =
                         MemoryReservation::new(ctx.memory_pool.clone(), "NOT IN probe");
                     if let Some(out) = join.filter(input, &mut scratch)? {
-                        if track_flow_bytes {
-                            join.metrics.add_output_bytes(out.decoded_bytes() as u64);
-                        }
+                        let out_bytes = track_flow_bytes.then(|| {
+                            let b = out.decoded_bytes() as u64;
+                            join.metrics.add_output_bytes(b);
+                            b
+                        });
                         goose_ir::timeline::output(|| (out.active_rows(), None));
-                        apply_steps_and_feed(
+                        apply_steps_and_feed_with_bytes(
                             out,
+                            out_bytes,
                             &steps[idx + 1..],
                             &mut join_scratches[idx + 1..],
                             sink,
@@ -526,12 +556,15 @@ pub(super) fn apply_steps_and_feed(
                 let Some(batch) = join.filter(batch) else {
                     return Ok(());
                 };
-                if track_flow_bytes {
-                    join.metrics.add_output_bytes(batch.decoded_bytes() as u64);
-                }
+                let out_bytes = track_flow_bytes.then(|| {
+                    let b = batch.decoded_bytes() as u64;
+                    join.metrics.add_output_bytes(b);
+                    b
+                });
                 goose_ir::timeline::output(|| (batch.active_rows(), None));
-                return apply_steps_and_feed(
+                return apply_steps_and_feed_with_bytes(
                     batch,
+                    out_bytes,
                     &steps[idx + 1..],
                     &mut join_scratches[idx + 1..],
                     sink,
@@ -604,18 +637,28 @@ pub(super) fn apply_steps_and_feed(
             },
         }
         if track_flow_bytes && !matches!(step, StreamStep::Filter { .. }) {
-            step.profile_label()
-                .1
-                .add_output_bytes(batch.decoded_bytes() as u64);
+            let bytes = batch.decoded_bytes() as u64;
+            step.profile_label().1.add_output_bytes(bytes);
+            in_bytes = Some(bytes);
         }
         goose_ir::timeline::output(|| (batch.active_rows(), None));
     }
-    feed_sink(sink, batch, None, ctx)
+    feed_sink_with_bytes(sink, batch, in_bytes, None, ctx)
 }
 
 pub(super) fn feed_sink(
     sink: &mut DriverSink,
     batch: RowVector,
+    donor: Option<&mut MemoryReservation>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(), ExecError> {
+    feed_sink_with_bytes(sink, batch, None, donor, ctx)
+}
+
+pub(super) fn feed_sink_with_bytes(
+    sink: &mut DriverSink,
+    batch: RowVector,
+    in_bytes: Option<u64>,
     donor: Option<&mut MemoryReservation>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
@@ -661,7 +704,7 @@ pub(super) fn feed_sink(
             _ => None,
         };
         if let Some(m) = sink_metrics {
-            m.add_bytes_in(batch.decoded_bytes() as u64);
+            m.add_bytes_in(in_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64));
         }
     }
     match sink {
@@ -695,7 +738,7 @@ pub(super) fn feed_sink(
             }
             buffer.push_with_charge(batch, donor)?;
         }
-        DriverSink::HashAgg(agg) => agg.ingest(&batch)?,
+        DriverSink::HashAgg(agg) => agg.ingest(&batch, in_bytes)?,
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
         DriverSink::GroupedTopK(state) => state.ingest(&batch)?,
         DriverSink::TopN(st, topn_m) => {

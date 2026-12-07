@@ -504,4 +504,62 @@ mod decoded_size_tests {
         ])));
         assert_eq!(selected.decoded_bytes(), 132);
     }
+
+    #[test]
+    fn hoisted_payload_bytes_matches_per_row_reference_across_nulls_dicts_and_selections() {
+        let len = 140usize;
+        let scalars: Vec<ScalarValue> = (0..len)
+            .map(|i| {
+                if i % 11 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else if i % 3 == 0 {
+                    ScalarValue::Utf8("short".into())
+                } else {
+                    ScalarValue::Utf8(format!("long-payload-string-{i:04}"))
+                }
+            })
+            .collect();
+        let flat_nullable = Vector::from_scalars(&DataType::Utf8, &scalars).unwrap();
+        let ref_sum = |v: &Vector, r: std::ops::Range<usize>, sel: Option<&SelectivityVector>| {
+            r.filter(|&i| sel.is_none_or(|s| s.is_selected(i)))
+                .map(|i| v.out_of_line_bytes(i))
+                .sum::<usize>()
+        };
+        for range in [0..len, 13..131, 64..128] {
+            let expected = ref_sum(&flat_nullable, range.clone(), None);
+            assert_eq!(
+                flat_nullable.payload_bytes_for(range.clone(), None, range.len()),
+                expected
+            );
+        }
+
+        let dict_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("inline".into()),
+                    ScalarValue::Utf8("out-of-line-entry-alpha".into()),
+                    ScalarValue::Utf8("out-of-line-entry-beta-123".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let indices: Vec<u32> = (0..len).map(|i| (i % 3) as u32).collect();
+        let dict_vec = Vector::Dictionary(crate::vector::DictionaryVector {
+            values: dict_vals,
+            indices: crate::buffer::AlignedBuffer::from_slice(&indices),
+            nulls: None,
+        });
+        let sel = SelectivityVector::from_bitmap(Bitmap::from_bools(
+            &(0..len).map(|i| i % 4 != 1).collect::<Vec<_>>(),
+        ));
+        assert_eq!(
+            dict_vec.payload_bytes_for(0..len, None, len),
+            ref_sum(&dict_vec, 0..len, None)
+        );
+        assert_eq!(
+            dict_vec.payload_bytes_for(0..len, Some(&sel), sel.active_count()),
+            ref_sum(&dict_vec, 0..len, Some(&sel))
+        );
+    }
 }

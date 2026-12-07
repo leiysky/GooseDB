@@ -2515,9 +2515,22 @@ fn run_table_source<'a>(
                 source_metrics.add_rows_out(batch.active_rows() as u64);
                 source_metrics.add_batches_out(1);
                 if steps.is_empty() {
-                    return super::steps::feed_sink(sink, batch, Some(&mut charge), ctx);
+                    return super::steps::feed_sink_with_bytes(
+                        sink,
+                        batch,
+                        Some(bytes as u64),
+                        Some(&mut charge),
+                        ctx,
+                    );
                 }
-                apply_steps_and_feed(batch, steps, scratches, sink, ctx)?;
+                super::steps::apply_steps_and_feed_with_bytes(
+                    batch,
+                    Some(bytes as u64),
+                    steps,
+                    scratches,
+                    sink,
+                    ctx,
+                )?;
                 Ok(())
             })();
             charge.shrink(charge.bytes());

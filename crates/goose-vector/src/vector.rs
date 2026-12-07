@@ -359,8 +359,119 @@ impl Vector {
         if !self.may_have_payload_over(0) {
             return 0;
         }
+        let eff_selection = selection.filter(|sel| !sel.is_all_selected());
+        if eff_selection.is_none() {
+            match self {
+                Self::Flat(FlatVector::Utf8 {
+                    views, nulls: None, ..
+                }) => {
+                    return views.as_slice()[range].iter().fold(0usize, |acc, v| {
+                        let n = if v.is_inline() { 0 } else { v.len as usize };
+                        acc.saturating_add(n)
+                    });
+                }
+                Self::Flat(FlatVector::Utf8 {
+                    views,
+                    nulls: Some(bm),
+                    ..
+                }) => {
+                    let slice = &views.as_slice()[range.clone()];
+                    let valid = bm.slice(range.start, range.len());
+                    let mut total = 0usize;
+                    for w in 0..valid.num_words() {
+                        let mut bits = valid.get_word(w);
+                        if bits == 0 {
+                            continue;
+                        }
+                        let base = w * 64;
+                        if bits == u64::MAX {
+                            for v in &slice[base..base + 64] {
+                                let n = if v.is_inline() { 0 } else { v.len as usize };
+                                total = total.saturating_add(n);
+                            }
+                        } else {
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let v = &slice[base + tz];
+                                let n = if v.is_inline() { 0 } else { v.len as usize };
+                                total = total.saturating_add(n);
+                            }
+                        }
+                    }
+                    return total;
+                }
+                Self::Flat(FlatVector::Binary {
+                    views, nulls: None, ..
+                }) => {
+                    return views.as_slice()[range].iter().fold(0usize, |acc, v| {
+                        let n = if v.0.is_inline() { 0 } else { v.0.len as usize };
+                        acc.saturating_add(n)
+                    });
+                }
+                Self::Flat(FlatVector::Variant {
+                    slices,
+                    nulls: None,
+                    ..
+                }) => {
+                    return slices.as_slice()[range]
+                        .iter()
+                        .fold(0usize, |acc, s| acc.saturating_add(s.len as usize));
+                }
+                Self::Dictionary(d) if d.nulls.is_none() => {
+                    if let Self::Flat(FlatVector::Utf8 {
+                        views, nulls: None, ..
+                    }) = d.values.as_ref()
+                    {
+                        let vs = views.as_slice();
+                        return d.indices.as_slice()[range]
+                            .iter()
+                            .fold(0usize, |acc, &idx| {
+                                let v = &vs[idx as usize];
+                                let n = if v.is_inline() { 0 } else { v.len as usize };
+                                acc.saturating_add(n)
+                            });
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(sel) = eff_selection {
+            if range.len() == self.len() {
+                match self {
+                    Self::Flat(FlatVector::Utf8 {
+                        views, nulls: None, ..
+                    }) => {
+                        let vs = views.as_slice();
+                        let mut total = 0usize;
+                        for row in sel.iter_selected() {
+                            let v = &vs[row];
+                            let n = if v.is_inline() { 0 } else { v.len as usize };
+                            total = total.saturating_add(n);
+                        }
+                        return total;
+                    }
+                    Self::Dictionary(d) if d.nulls.is_none() => {
+                        if let Self::Flat(FlatVector::Utf8 {
+                            views, nulls: None, ..
+                        }) = d.values.as_ref()
+                        {
+                            let vs = views.as_slice();
+                            let idx_slice = d.indices.as_slice();
+                            let mut total = 0usize;
+                            for row in sel.iter_selected() {
+                                let v = &vs[idx_slice[row] as usize];
+                                let n = if v.is_inline() { 0 } else { v.len as usize };
+                                total = total.saturating_add(n);
+                            }
+                            return total;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let add = |bytes: usize, row| bytes.saturating_add(self.out_of_line_bytes(row));
-        match selection {
+        match eff_selection {
             Some(sel) if range.len() == self.len() => sel.iter_selected().fold(0, add),
             Some(sel) => sel
                 .iter_selected()
