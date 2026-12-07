@@ -16,10 +16,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_ir::hash::TableMap;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::Bitmap;
 use goose_vector::BloomFilter;
@@ -29,6 +31,7 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
+use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 use goose_vector::EXACT_BITSET_MAX_SPAN;
@@ -52,6 +55,29 @@ use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
 type BuildKeyStats = exn::Result<Option<(Option<Arc<Vector>>, i64, i64, usize)>, ExecError>;
+
+fn partition_row_groups(
+    lens: &[usize],
+    total_rows: usize,
+    workers: usize,
+) -> Vec<(usize, usize, usize)> {
+    let target = total_rows.div_ceil(workers);
+    let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(workers);
+    let mut g_start = 0usize;
+    let mut g_rows = 0usize;
+    for (i, &len) in lens.iter().enumerate() {
+        g_rows += len;
+        if g_rows >= target && groups.len() + 1 < workers && i + 1 < lens.len() {
+            groups.push((g_start, i + 1, g_rows));
+            g_start = i + 1;
+            g_rows = 0;
+        }
+    }
+    if g_start < lens.len() {
+        groups.push((g_start, lens.len(), g_rows));
+    }
+    groups
+}
 
 fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     slices: &[&[T]],
@@ -77,21 +103,8 @@ fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     }
 
     // Partition slices into `workers` contiguous groups so each worker owns a disjoint `&mut [T]`.
-    let target = total_rows.div_ceil(workers);
-    let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(workers);
-    let mut g_start = 0usize;
-    let mut g_rows = 0usize;
-    for (i, s) in slices.iter().enumerate() {
-        g_rows += s.len();
-        if g_rows >= target && groups.len() + 1 < workers && i + 1 < slices.len() {
-            groups.push((g_start, i + 1, g_rows));
-            g_start = i + 1;
-            g_rows = 0;
-        }
-    }
-    if g_start < slices.len() {
-        groups.push((g_start, slices.len(), g_rows));
-    }
+    let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
+    let groups = partition_row_groups(&lens, total_rows, workers);
 
     let mut rem: &mut [T] = out.as_mut_slice();
     let mut dst_chunks: Vec<Mutex<&mut [T]>> = Vec::with_capacity(groups.len());
@@ -111,6 +124,290 @@ fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
         }
     });
     out
+}
+
+enum PreparedUtf8Chunk<'a> {
+    Flat {
+        views: &'a [StringView],
+        nulls: Option<&'a Bitmap>,
+        mapping: Vec<u32>,
+        identity: bool,
+    },
+    Dict {
+        values: &'a [StringView],
+        val_nulls: Option<&'a Bitmap>,
+        indices: &'a [u32],
+        dict_nulls: Option<&'a Bitmap>,
+        mapping: Vec<u32>,
+        identity: bool,
+    },
+    Const {
+        view: Option<StringView>,
+        len: usize,
+    },
+}
+
+/// Parallel concatenation for `DataType::Utf8` columns combining `Flat` (inline or out-of-line,
+/// nullable or non-null), `Dictionary(Flat(Utf8))`, and `Constant` inputs while preserving exact
+/// row order, bit-identical null bitmaps, and `StringBuffer` deduplication. Returns `Ok(None)` for
+/// rare shapes (nested dictionaries, empty-value dictionaries, or sparse >64 KiB dictionary slabs)
+/// so the caller falls back to `Vector::concat`.
+fn concat_utf8_parallel(
+    col_vecs: &[&Vector],
+    total_rows: usize,
+    drivers: usize,
+) -> exn::Result<Option<Vector>, ExecError> {
+    const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
+    let eff_drivers =
+        MorselThreadPool::effective_workers(total_rows, std::mem::size_of::<StringView>(), drivers);
+    let workers = eff_drivers.min(col_vecs.len()).max(1);
+    if workers <= 1 || total_rows == 0 {
+        return Ok(None);
+    }
+
+    let mut backing: Vec<StringBuffer> = Vec::new();
+    let mut known: TableMap<(usize, usize), u32> = TableMap::default();
+    let mut register_buffers =
+        |buffers: &[StringBuffer]| -> exn::Result<(Vec<u32>, bool), ExecError> {
+            let mut mapping = Vec::with_capacity(buffers.len());
+            let mut identity = true;
+            for (i, buf) in buffers.iter().enumerate() {
+                let id = match known.entry(buf.identity_key()) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let id = u32::try_from(backing.len()).map_err(|_| {
+                            ExecError::overflow(
+                                "Too many UTF-8 backing buffers during build concat",
+                            )
+                        })?;
+                        backing.push(buf.clone());
+                        *e.insert(id)
+                    }
+                };
+                if id as usize != i {
+                    identity = false;
+                }
+                mapping.push(id);
+            }
+            Ok((mapping, identity))
+        };
+
+    let mut prepared: Vec<PreparedUtf8Chunk<'_>> = Vec::with_capacity(col_vecs.len());
+    let mut lens: Vec<usize> = Vec::with_capacity(col_vecs.len());
+    for &v in col_vecs {
+        match v {
+            Vector::Flat(FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            }) => {
+                let (mapping, identity) = register_buffers(buffers)?;
+                lens.push(views.len());
+                prepared.push(PreparedUtf8Chunk::Flat {
+                    views: views.as_slice(),
+                    nulls: nulls.as_ref(),
+                    mapping,
+                    identity,
+                });
+            }
+            Vector::Dictionary(dict) => {
+                let Vector::Flat(FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls: val_nulls,
+                }) = dict.values.as_ref()
+                else {
+                    return Ok(None);
+                };
+                if !dict.indices.is_empty() && views.is_empty() {
+                    return Ok(None);
+                }
+                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+                if slab_bytes > SPARSE_DICT_SLAB_LIMIT && dict.indices.len() < views.len() {
+                    return Ok(None);
+                }
+                let (mapping, identity) = register_buffers(buffers)?;
+                lens.push(dict.indices.len());
+                prepared.push(PreparedUtf8Chunk::Dict {
+                    values: views.as_slice(),
+                    val_nulls: val_nulls.as_ref(),
+                    indices: dict.indices.as_slice(),
+                    dict_nulls: dict.nulls.as_ref(),
+                    mapping,
+                    identity,
+                });
+            }
+            Vector::Constant(cv) => {
+                let view = if cv.value.is_null() {
+                    None
+                } else if let ScalarValue::Utf8(s) = &cv.value {
+                    let bytes = s.as_bytes();
+                    if bytes.len() <= StringView::INLINE_MAX {
+                        Some(StringView::new_inline(bytes))
+                    } else {
+                        let buf = StringBuffer::from(bytes.to_vec());
+                        let (mapping, _) = register_buffers(std::slice::from_ref(&buf))?;
+                        Some(
+                            StringView::try_new_out_of_line(bytes, mapping[0], 0)
+                                .map_err(ExecError::from_vector)?,
+                        )
+                    }
+                } else {
+                    return Ok(None);
+                };
+                lens.push(cv.len);
+                prepared.push(PreparedUtf8Chunk::Const { view, len: cv.len });
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    let _phase = goose_ir::timeline::phase("parallel utf8 build copy");
+    let any_null = col_vecs.iter().any(|v| v.may_have_nulls());
+    let groups = partition_row_groups(&lens, total_rows, workers);
+
+    let mut out = MutableBuffer::<StringView>::zeroed(total_rows);
+    let mut rem: &mut [StringView] = out.as_mut_slice();
+    let mut dst_chunks: Vec<Mutex<&mut [StringView]>> = Vec::with_capacity(groups.len());
+    let mut null_chunks: Vec<Mutex<Option<Bitmap>>> = Vec::with_capacity(groups.len());
+    for &(_, _, rows) in &groups {
+        let (head, tail) = rem.split_at_mut(rows);
+        dst_chunks.push(Mutex::new(head));
+        null_chunks.push(Mutex::new(None));
+        rem = tail;
+    }
+
+    MorselThreadPool::global().scope(groups.len(), &|gid| {
+        let (s_start, s_end, rows) = groups[gid];
+        let mut dst = dst_chunks[gid].lock();
+        let mut local_nulls = any_null.then(|| MutableBitmap::with_capacity(rows));
+        let mut off = 0usize;
+        for chunk in &prepared[s_start..s_end] {
+            match chunk {
+                PreparedUtf8Chunk::Flat {
+                    views,
+                    nulls,
+                    mapping,
+                    identity,
+                } => {
+                    let n = views.len();
+                    if *identity {
+                        dst[off..off + n].copy_from_slice(views);
+                    } else {
+                        for (d, &v) in dst[off..off + n].iter_mut().zip(views.iter()) {
+                            let mut view = v;
+                            if !view.is_inline() {
+                                let (id, _) = view.out_of_line_loc();
+                                view.set_buf_idx(mapping[id as usize]);
+                            }
+                            *d = view;
+                        }
+                    }
+                    if let Some(nmb) = &mut local_nulls {
+                        nmb.append_range(*nulls, n);
+                    }
+                    off += n;
+                }
+                PreparedUtf8Chunk::Dict {
+                    values,
+                    val_nulls,
+                    indices,
+                    dict_nulls,
+                    mapping,
+                    identity,
+                } => {
+                    let n = indices.len();
+                    if dict_nulls.is_none() && val_nulls.is_none() {
+                        if *identity {
+                            for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
+                                *d = values[idx as usize];
+                            }
+                        } else {
+                            for (d, &idx) in dst[off..off + n].iter_mut().zip(indices.iter()) {
+                                let mut view = values[idx as usize];
+                                if !view.is_inline() {
+                                    let (id, _) = view.out_of_line_loc();
+                                    view.set_buf_idx(mapping[id as usize]);
+                                }
+                                *d = view;
+                            }
+                        }
+                        if let Some(nmb) = &mut local_nulls {
+                            nmb.append_range(None, n);
+                        }
+                    } else {
+                        for (r, (d, &idx)) in
+                            dst[off..off + n].iter_mut().zip(indices.iter()).enumerate()
+                        {
+                            let outer_valid = dict_nulls.is_none_or(|bm| bm.is_set(r));
+                            let valid =
+                                outer_valid && val_nulls.is_none_or(|bm| bm.is_set(idx as usize));
+                            if valid {
+                                let mut view = values[idx as usize];
+                                if !*identity && !view.is_inline() {
+                                    let (id, _) = view.out_of_line_loc();
+                                    view.set_buf_idx(mapping[id as usize]);
+                                }
+                                *d = view;
+                            } else {
+                                *d = StringView::default();
+                            }
+                            if let Some(nmb) = &mut local_nulls {
+                                nmb.push(valid);
+                            }
+                        }
+                    }
+                    off += n;
+                }
+                PreparedUtf8Chunk::Const { view, len } => {
+                    let n = *len;
+                    dst[off..off + n].fill(view.unwrap_or_default());
+                    if let Some(nmb) = &mut local_nulls {
+                        if view.is_some() {
+                            nmb.append_range(None, n);
+                        } else {
+                            let all_unset = Bitmap::new_all_unset(n);
+                            nmb.append_range(Some(&all_unset), n);
+                        }
+                    }
+                    off += n;
+                }
+            }
+        }
+        if let Some(nmb) = local_nulls {
+            *null_chunks[gid].lock() = Some(nmb.freeze());
+        }
+    });
+
+    let nulls = any_null.then(|| {
+        let mut out_nulls = MutableBitmap::with_capacity(total_rows);
+        for chunk in null_chunks {
+            if let Some(bm) = chunk.into_inner() {
+                out_nulls.append_range(Some(&bm), bm.len());
+            }
+        }
+        out_nulls.freeze()
+    });
+
+    Ok(Some(Vector::Flat(FlatVector::Utf8 {
+        views: out.freeze(),
+        buffers: Arc::new(backing),
+        nulls,
+    })))
+}
+
+fn supports_within_column_parallel(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int32
+            | DataType::Int64
+            | DataType::Date32
+            | DataType::TimestampMicros
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal(..)
+            | DataType::Utf8
+    )
 }
 
 fn concat_column_fast(
@@ -159,32 +456,8 @@ fn concat_column_fast(
             DataType::Float64 => primitive!(Float64),
             DataType::Decimal(p, s) => primitive!(Decimal128, precision = *p, scale = *s),
             DataType::Utf8 => {
-                // Fast parallel copy for inline-only non-null StringView columns (strings <= 12
-                // bytes).
-                let mut slices: Vec<&[StringView]> = Vec::with_capacity(col_vecs.len());
-                let mut all_inline = true;
-                for v in col_vecs {
-                    if let Vector::Flat(FlatVector::Utf8 {
-                        views,
-                        buffers,
-                        nulls: None,
-                    }) = v
-                    {
-                        if buffers.is_empty() {
-                            slices.push(views.as_slice());
-                            continue;
-                        }
-                    }
-                    all_inline = false;
-                    break;
-                }
-                if all_inline {
-                    let views = parallel_copy_slices(&slices, total_rows, drivers).freeze();
-                    return Ok(Vector::Flat(FlatVector::Utf8 {
-                        views,
-                        buffers: Arc::new(Vec::new()),
-                        nulls: None,
-                    }));
+                if let Some(vec) = concat_utf8_parallel(col_vecs, total_rows, drivers)? {
+                    return Ok(vec);
                 }
             }
             _ => {}
@@ -230,14 +503,21 @@ fn concat_projected_columns(
             .collect();
         concat_column_fast(dt, &inputs, total_rows, drivers).map(Arc::new)
     };
-    // Flat inputs already own their payloads. Build independent output columns
-    // together without multiplying dictionary-flattening workspaces.
-    let cols = if workers > 1
+    // Prefer full within-column parallelism across all `drivers` when there are enough batches and
+    // every column type supports `concat_column_fast` (saturating all cores even for 2-7 column
+    // tables with mixed Flat/Dictionary inputs without multiplying dictionary workspaces). Fall
+    // back to column-level parallelism for Flat-only tables with fewer batches than columns or
+    // unsupported types.
+    let all_within_parallel = (0..orig_cols.len())
+        .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
+    let use_column_parallel = workers > 1
+        && (!all_within_parallel || compacted.len() < workers)
         && compacted.iter().all(|b| {
             orig_cols
                 .iter()
                 .all(|&col| matches!(b.columns[col].as_ref(), Vector::Flat(_)))
-        }) {
+        });
+    let cols = if use_column_parallel {
         MorselThreadPool::global()
             .map(orig_cols.len(), workers, |slot| concat(slot, 1))
             .into_iter()
@@ -1004,5 +1284,251 @@ impl HashJoinTable {
             None,
             RF_DEFAULT_SELECTIVITY,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::Field;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::DictionaryVector;
+    use goose_vector::StringViewBuilder;
+
+    use super::*;
+
+    fn assert_vectors_bit_identical(actual: &Vector, expected: &Vector) {
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.data_type(), expected.data_type());
+        let (Vector::Flat(a_flat), Vector::Flat(e_flat)) = (actual, expected) else {
+            panic!("expected flat vectors");
+        };
+        match (a_flat.nulls(), e_flat.nulls()) {
+            (None, None) => {}
+            (Some(a_bm), Some(e_bm)) => {
+                assert_eq!(a_bm.len(), e_bm.len());
+                for i in 0..a_bm.len() {
+                    assert_eq!(
+                        a_bm.is_set(i),
+                        e_bm.is_set(i),
+                        "null bit mismatch at row {i}"
+                    );
+                }
+            }
+            (a, e) => panic!("null bitmap presence mismatch: actual={a:?}, expected={e:?}"),
+        }
+        for i in 0..actual.len() {
+            assert_eq!(
+                actual.get_scalar(i),
+                expected.get_scalar(i),
+                "scalar value mismatch at row {i}"
+            );
+        }
+    }
+
+    fn make_utf8_batch(rows: &[Option<&str>]) -> Vector {
+        let mut builder = StringViewBuilder::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                Some(s) => builder.append_str(s),
+                None => builder.append_null(),
+            }
+        }
+        Vector::Flat(builder.finish())
+    }
+
+    #[test]
+    fn parallel_utf8_build_copy_matches_serial_bit_for_bit_on_mixed_ool_dict_and_nulls() {
+        // Shared out-of-line dictionary values (including an inner NULL at code 2).
+        let dict_vals = Arc::new(make_utf8_batch(&[
+            Some("short"),
+            Some("dictionary_out_of_line_payload_alpha_0001"),
+            None,
+            Some("dictionary_out_of_line_payload_beta_0002"),
+            Some("x"),
+        ]));
+
+        // Build >40 batches totaling >120k rows with unaligned lengths so parallel bitmap stitching
+        // crosses arbitrary non-word bit offsets and exercises all workers.
+        let mut col_batches: Vec<Vector> = Vec::new();
+        let unaligned_lens = [
+            13usize, 67, 1, 257, 4093, 64, 129, 0, 311, 513, 4096, 1021, 77, 17, 4099, 2053,
+        ];
+        for cycle in 0..8usize {
+            for (k, &len) in unaligned_lens.iter().enumerate() {
+                let kind = (cycle * 7 + k) % 6;
+                let vec = match kind {
+                    // 0: Nullable Flat Utf8 mixing inline + out-of-line + NULLs.
+                    0 => {
+                        let mut builder = StringViewBuilder::with_capacity(len);
+                        for r in 0..len {
+                            if (r + k) % 7 == 0 {
+                                builder.append_null();
+                            } else if r % 3 == 0 {
+                                builder.append_str(&format!(
+                                    "flat_ool_cycle{cycle}_batch{k}_row{r:06}"
+                                ));
+                            } else {
+                                builder.append_str(&format!("in_{}", r % 99));
+                            }
+                        }
+                        Vector::Flat(builder.finish())
+                    }
+                    // 1: Non-null Flat Utf8 with out-of-line strings.
+                    1 => {
+                        let mut builder = StringViewBuilder::with_capacity(len);
+                        for r in 0..len {
+                            builder.append_str(&format!("nonnull_ool_c{cycle}_b{k}_r{r:06}"));
+                        }
+                        Vector::Flat(builder.finish())
+                    }
+                    // 2: Nullable Dictionary(Flat(Utf8)) with BOTH outer dict_nulls (and garbage
+                    //    index on null lanes!) and inner val_nulls (code 2).
+                    2 => {
+                        let mut idx = MutableBuffer::<u32>::with_capacity(len);
+                        let mut nmb = MutableBitmap::with_capacity(len);
+                        for r in 0..len {
+                            if (r + cycle) % 5 == 0 {
+                                // Intentionally write an out-of-bounds code on an outer-NULL lane
+                                // to verify NULL short-circuiting never reads `values[idx]`.
+                                idx.push(999_999);
+                                nmb.push(false);
+                            } else {
+                                idx.push(((r + k) % 5) as u32);
+                                nmb.push(true);
+                            }
+                        }
+                        Vector::Dictionary(DictionaryVector {
+                            values: Arc::clone(&dict_vals),
+                            indices: idx.freeze(),
+                            nulls: Some(nmb.freeze()),
+                        })
+                    }
+                    // 3: Non-null outer Dictionary referencing nullable values (inner NULL code 2).
+                    3 => {
+                        let mut idx = MutableBuffer::<u32>::with_capacity(len);
+                        for r in 0..len {
+                            idx.push(((r + cycle) % 5) as u32);
+                        }
+                        Vector::Dictionary(DictionaryVector {
+                            values: Arc::clone(&dict_vals),
+                            indices: idx.freeze(),
+                            nulls: None,
+                        })
+                    }
+                    // 4: Constant out-of-line Utf8.
+                    4 => Vector::new_constant(
+                        ScalarValue::Utf8(format!(
+                            "constant_out_of_line_string_cycle_{cycle}_batch_{k}"
+                        )),
+                        len,
+                    ),
+                    // 5: Constant NULL Utf8.
+                    _ => Vector::new_null(DataType::Utf8, len),
+                };
+                col_batches.push(vec);
+            }
+        }
+
+        let refs: Vec<&Vector> = col_batches.iter().collect();
+        let total_rows: usize = refs.iter().map(|v| v.len()).sum();
+        assert!(total_rows > 120_000);
+
+        let parallel = concat_utf8_parallel(&refs, total_rows, 16)
+            .expect("parallel utf8 concat")
+            .expect("parallel path should engage");
+        let serial = Vector::concat(&DataType::Utf8, &refs).expect("serial concat");
+        assert_vectors_bit_identical(&parallel, &serial);
+
+        // End-to-end `build_pruned_right_batch` comparison (drivers=16 vs drivers=1) with mixed
+        // Int32 + nullable out-of-line/dict Utf8 + non-null inline/dict Utf8 columns.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sk", DataType::Int32, false),
+            Field::new("mixed_utf8", DataType::Utf8, true),
+            Field::new("nonnull_utf8", DataType::Utf8, false),
+        ]));
+        let nonnull_dict_vals = Arc::new(make_utf8_batch(&[
+            Some("US"),
+            Some("CANADA_LONG_COUNTRY_NAME"),
+            Some("GERMANY_LONG_COUNTRY_NAME"),
+        ]));
+        let mut row_batches = Vec::new();
+        let mut next_sk = 0i32;
+        for (i, utf8_col) in col_batches.into_iter().enumerate() {
+            let n = utf8_col.len();
+            if n == 0 {
+                continue;
+            }
+            let sks: Vec<i32> = (next_sk..next_sk + n as i32).collect();
+            next_sk += n as i32;
+            let sk_vec = Arc::new(Vector::Flat(FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&sks),
+                nulls: None,
+            }));
+            let nn_vec = if i % 2 == 0 {
+                let idxs: Vec<u32> = (0..n).map(|r| ((r + i) % 3) as u32).collect();
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    values: Arc::clone(&nonnull_dict_vals),
+                    indices: AlignedBuffer::from_slice(&idxs),
+                    nulls: None,
+                }))
+            } else {
+                let mut b = StringViewBuilder::with_capacity(n);
+                for r in 0..n {
+                    b.append_str(&format!("country_long_val_{}_{}", i % 5, r % 7));
+                }
+                Arc::new(Vector::Flat(b.finish()))
+            };
+            row_batches.push(
+                RowVector::new_with_rows(
+                    Arc::clone(&schema),
+                    vec![sk_vec, Arc::new(utf8_col), nn_vec],
+                    n,
+                )
+                .expect("row batch"),
+            );
+        }
+
+        let (par_batch, _, par_rows) =
+            build_pruned_right_batch(&row_batches, &schema, None, 16).expect("parallel build");
+        let (ser_batch, _, ser_rows) =
+            build_pruned_right_batch(&row_batches, &schema, None, 1).expect("serial build");
+        assert_eq!(par_rows, ser_rows);
+        assert_eq!(par_batch.columns.len(), ser_batch.columns.len());
+        for col_idx in 0..par_batch.columns.len() {
+            assert_vectors_bit_identical(
+                par_batch.columns[col_idx].as_ref(),
+                ser_batch.columns[col_idx].as_ref(),
+            );
+        }
+        // Verify non-null column keeps `nulls == None` on both paths.
+        assert!(matches!(
+            par_batch.columns[2].as_ref(),
+            Vector::Flat(FlatVector::Utf8 { nulls: None, .. })
+        ));
+    }
+
+    #[test]
+    fn sparse_large_dict_slab_falls_back_to_repacking_concat() {
+        let mut b = StringViewBuilder::with_capacity(4_000);
+        for i in 0..4_000 {
+            b.append_str(&format!("very_long_sparse_dictionary_entry_{i:06}_padding"));
+        }
+        let dict_vals = Arc::new(Vector::Flat(b.finish()));
+        let make_sparse = || {
+            Vector::Dictionary(DictionaryVector {
+                values: Arc::clone(&dict_vals),
+                indices: AlignedBuffer::from_slice(&[0u32, 1, 2]),
+                nulls: None,
+            })
+        };
+        let batches: Vec<Vector> = (0..10_000).map(|_| make_sparse()).collect();
+        let refs: Vec<&Vector> = batches.iter().collect();
+        let total_rows: usize = refs.iter().map(|v| v.len()).sum();
+        assert!(
+            concat_utf8_parallel(&refs, total_rows, 16)
+                .expect("ok")
+                .is_none(),
+            "sparse >64 KiB dictionary slab must fall back to repacking concat"
+        );
     }
 }
