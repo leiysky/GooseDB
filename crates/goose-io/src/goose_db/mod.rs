@@ -103,7 +103,6 @@ use stripe::READ_BATCH_ROWS;
 
 const MAGIC: &[u8; 8] = b"GOOSEDB1";
 pub(super) const MIN_VERSION: u16 = 1;
-#[cfg(test)]
 pub(super) const VERSION_V1: u16 = 1;
 pub(super) const VERSION_V2: u16 = 2;
 pub(super) const VERSION: u16 = VERSION_V2;
@@ -680,8 +679,29 @@ fn read_committed_catalog(
     ))
 }
 
+fn resolve_committed_version(base_version: Option<u16>, catalog: &CatalogSnapshot) -> u16 {
+    let has_v2_stripe = catalog.tables.values().any(|t| {
+        t.stripes
+            .iter()
+            .any(|s| s.columns.iter().any(|c| c.paged.is_some()))
+    });
+    if has_v2_stripe {
+        return VERSION_V2;
+    }
+    let requested_v1 = !catalog.tables.is_empty()
+        && catalog
+            .tables
+            .values()
+            .all(|t| t.options.format_version == Some(VERSION_V1));
+    if requested_v1 {
+        return VERSION_V1;
+    }
+    base_version.unwrap_or(VERSION)
+}
+
 fn write_footer(
     out: &mut (impl Seek + Write),
+    version: u16,
     generation: u64,
     json: &[u8],
 ) -> Result<Root, IoError> {
@@ -694,7 +714,7 @@ fn write_footer(
         .checked_add(compressed.len() as u64 + ROOT_BYTES as u64)
         .ok_or_else(|| IoError::overflow("Goose file length overflow"))?;
     let root = Root {
-        version: VERSION,
+        version,
         generation,
         committed_len,
         catalog_offset,
@@ -1121,7 +1141,7 @@ impl GooseDb {
         name: &str,
         schema: &Schema,
     ) -> Result<(), IoError> {
-        Self::write_batches(path, name, schema, &[], SinkWriteMode::ErrorIfExists)
+        Self::write_batches(path, name, schema, &[], SinkWriteMode::ErrorIfExists, None)
     }
 
     /// Drops a local table by publishing a new catalog.
@@ -1178,13 +1198,28 @@ impl GooseDb {
     }
 
     /// Appends batches to a local table, creating it if absent.
+    ///
+    /// When appending to an existing v1 file without an explicit `format_version` override,
+    /// new stripes stay v1 so older v1 readers can still read the file.
     pub fn append_batches(
         path: impl AsRef<Path>,
         name: &str,
         schema: &Schema,
         batches: &[RowVector],
     ) -> Result<(), IoError> {
-        Self::write_batches(path, name, schema, batches, SinkWriteMode::Append)
+        Self::write_batches(path, name, schema, batches, SinkWriteMode::Append, None)
+    }
+
+    /// Appends batches to a local table with explicit write options (for example,
+    /// `GooseWriteOptions { format_version: Some(2), .. }` to explicitly upgrade a v1 file to v2).
+    pub fn append_batches_with_options(
+        path: impl AsRef<Path>,
+        name: &str,
+        schema: &Schema,
+        batches: &[RowVector],
+        options: Option<&GooseWriteOptions>,
+    ) -> Result<(), IoError> {
+        Self::write_batches(path, name, schema, batches, SinkWriteMode::Append, options)
     }
 
     fn write_batches(
@@ -1193,15 +1228,29 @@ impl GooseDb {
         schema: &Schema,
         batches: &[RowVector],
         mode: SinkWriteMode,
+        override_options: Option<&GooseWriteOptions>,
     ) -> Result<(), IoError> {
         let path = path.as_ref();
         let _lock = lock_sink_target(path)?;
-        edit_local_locked(
+        edit_local_locked_with_version(
             path,
             CatalogEdit::Write { table: name, mode },
-            |file, catalog| {
-                let table = catalog.table_mut(name, schema, mode, None)?;
-                let mut writer = StripeWriter::new(schema, table.options.prepare(schema)?);
+            |file, catalog, base_version| {
+                let table = catalog.table_mut(name, schema, mode, override_options)?;
+                let mut stripe_opts = table.options.prepare(schema)?;
+                if let Some(v) = override_options.and_then(|o| o.format_version) {
+                    if !(MIN_VERSION..=VERSION).contains(&v) {
+                        exn::bail!(IoError::invalid_sql(format!(
+                            "Unsupported Goose format_version {v} (supported: {MIN_VERSION}..={VERSION})"
+                        )));
+                    }
+                    stripe_opts.format_version = v;
+                } else if table.options.format_version.is_none() && base_version == Some(VERSION_V1)
+                {
+                    // Preserve v1 compatibility on default append to an existing v1 file.
+                    stripe_opts.format_version = VERSION_V1;
+                }
+                let mut writer = StripeWriter::new(schema, stripe_opts);
                 for batch in batches {
                     writer.push(file, table, batch)?;
                 }
@@ -1224,6 +1273,18 @@ fn edit_local_locked<T>(
     path: &Path,
     change: CatalogEdit<'_>,
     edit: impl FnOnce(&mut crate::local_io::AdmittedFile, &mut CatalogSnapshot) -> Result<T, IoError>,
+) -> Result<T, IoError> {
+    edit_local_locked_with_version(path, change, |file, catalog, _| edit(file, catalog))
+}
+
+fn edit_local_locked_with_version<T>(
+    path: &Path,
+    change: CatalogEdit<'_>,
+    edit: impl FnOnce(
+        &mut crate::local_io::AdmittedFile,
+        &mut CatalogSnapshot,
+        Option<u16>,
+    ) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
     let opened = OpenOptions::new().read(true).write(true).open(path);
     let (file, mut catalog, base, generation, end, staging) = match opened {
@@ -1268,12 +1329,14 @@ fn edit_local_locked<T>(
         }
         Err(e) => return Err(io_error(e).into()),
     };
+    let base_version = base.as_ref().map(|(root, _)| root.version);
     let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
     file.seek(SeekFrom::Start(end)).map_err(io_error)?;
     let base_stripes = change.base_stripes(&catalog);
-    let result = edit(&mut file, &mut catalog)?;
+    let result = edit(&mut file, &mut catalog, base_version)?;
+    let out_version = resolve_committed_version(base_version, &catalog);
     let payload = encode_catalog(&catalog, base, change, base_stripes)?;
-    publish_local(&mut file, generation, &payload)?;
+    publish_local(&mut file, out_version, generation, &payload)?;
     if let Some(staging) = staging {
         drop(file);
         staging.publish(path)?;
@@ -1284,10 +1347,11 @@ fn edit_local_locked<T>(
 
 fn publish_local(
     file: &mut crate::local_io::AdmittedFile,
+    version: u16,
     generation: u64,
     payload: &[u8],
 ) -> Result<Root, IoError> {
-    let root = write_footer(file, generation, payload)?;
+    let root = write_footer(file, version, generation, payload)?;
     file.with_device(0, |raw| {
         raw.sync_data().map_err(io_error)?;
         write_slot(raw, root).map_err(|e| (*e).clone())?;
@@ -1438,7 +1502,11 @@ fn compact_goose_db_locked(
         )?;
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS)?;
         stripes_before += morsels.len();
-        let mut writer = StripeWriter::new(&schema, table.options.prepare(&schema)?);
+        let mut stripe_opts = table.options.prepare(&schema)?;
+        if table.options.format_version.is_none() && db.root.version == VERSION_V1 {
+            stripe_opts.format_version = VERSION_V1;
+        }
+        let mut writer = StripeWriter::new(&schema, stripe_opts);
         for morsel in &morsels {
             let batch = src.read_stripe(morsel, usize::MAX)?;
             writer.push(&mut file, table, &batch)?;
@@ -1451,8 +1519,9 @@ fn compact_goose_db_locked(
         .generation
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Goose generation overflow"))?;
+    let out_version = resolve_committed_version(Some(db.root.version), &catalog);
     let payload = encode_catalog(&catalog, None, CatalogEdit::Create, None)?;
-    let root = publish_local(&mut file, generation, &payload)?;
+    let root = publish_local(&mut file, out_version, generation, &payload)?;
     file.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
     drop(file);
     let bytes_after = root.committed_len;
@@ -2908,8 +2977,9 @@ impl<W: Seek + Write> GooseFragment<W> {
         self.stripes.flush(&mut self.out, &mut self.table)?;
         let mut catalog = CatalogSnapshot::default();
         catalog.tables.insert(FRAGMENT_TABLE.into(), self.table);
+        let out_version = resolve_committed_version(None, &catalog);
         let payload = encode_catalog(&catalog, None, CatalogEdit::Create, None)?;
-        let root = write_footer(&mut self.out, 1, &payload)?;
+        let root = write_footer(&mut self.out, out_version, 1, &payload)?;
         write_slot(&mut self.out, root)?;
         self.out.flush().map_err(io_error)?;
         Ok((self.out, self.rows, root.committed_len))
@@ -3030,10 +3100,12 @@ fn edit_remote(
         out.set_position(DATA_START);
         (out, CatalogSnapshot::default(), None, 1)
     };
+    let base_version = base.as_ref().map(|(root, _)| root.version);
     let base_stripes = change.base_stripes(&catalog);
     edit(&mut out, &mut catalog)?;
+    let out_version = resolve_committed_version(base_version, &catalog);
     let payload = encode_catalog(&catalog, base, change, base_stripes)?;
-    let root = write_footer(&mut out, generation, &payload)?;
+    let root = write_footer(&mut out, out_version, generation, &payload)?;
     write_slot(&mut out, root)?;
     Ok(out.into_inner())
 }

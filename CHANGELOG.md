@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Upgrade the native `.goose` columnar format to version 2 with 4,096-row pages, compact binary per-page zone-map indexes, adaptive encodings (`ForBitPack`, `DeltaBitPack`, `DictBitPack`, `Rle`, `Constant`, pure-Rust `Fsst` with encoded-domain `Eq` and prefix `LIKE` pushdown), and explicit format versioning (`1..=2`, rejecting unknown versions with a clear error). Newly created `.goose` files default to v2; default appends and local compaction on existing v1 files preserve v1 so older binaries continue to read them, while explicit `format_version = 2` writes perform a one-way upgrade that preserves existing v1 stripes and cannot be opened by older v1-only readers.
+
 - Group repeated string labels from a unique inner-join build side by dictionary code. On 16 cores, single-process TPC-DS SF100 query 47 saved a median of 166 ms (7.0%) across three paired cold runs.
 
 - Log distributed scheduling, worker membership, fragment outcomes and recovery as JSON on service stderr.

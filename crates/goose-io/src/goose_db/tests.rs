@@ -1075,7 +1075,7 @@ fn catalog_rejects_a_checked_self_reference_and_uses_alternate_root() {
     .unwrap();
     // Publish a valid root and CRC whose catalog chain itself is invalid.
     let mut out = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut out, before.root.generation + 1, &payload).unwrap();
+    publish_local(&mut out, VERSION, before.root.generation + 1, &payload).unwrap();
     let recovered = inspect(&path);
     assert_eq!(recovered.root, before.root);
     assert_eq!(scan(&recovered.open_table("t", None).unwrap()), [original]);
@@ -1371,7 +1371,18 @@ fn compat_corpus_reads_v1_and_v2_and_rejects_unknown_version() {
         .sum();
     assert_eq!(matched, 64);
 
-    // 5. Frozen unknown-version fixture (VERSION = 99, valid magic & CRC32).
+    // 5. Frozen v1-upgraded-to-v2 fixture (original v1 stripes + explicitly appended v2 stripes).
+    let upgraded_path = fixture_dir.join("sample_v1_upgraded_v2.goose");
+    let db_upgraded = inspect(&upgraded_path);
+    assert_eq!(db_upgraded.format_version(), VERSION_V2);
+    assert!(db_upgraded.page_index_bytes() > 0);
+    let src_upgraded = db_upgraded.open_table("compat", Some("compat")).unwrap();
+    let got_upgraded = RowVector::concat(Arc::new(schema.clone()), &scan(&src_upgraded)).unwrap();
+    let doubled_expected =
+        RowVector::concat(Arc::new(schema), &[expected.clone(), expected]).unwrap();
+    assert_eq!(got_upgraded, doubled_expected);
+
+    // 6. Frozen unknown-version fixture (VERSION = 99, valid magic & CRC32).
     let v99_path = fixture_dir.join("sample_v99_unknown.goose");
     let err = GooseDb::inspect_location(&v99_path.to_string_lossy(), StorageCredentials::default())
         .err()
@@ -1385,21 +1396,54 @@ fn compat_corpus_reads_v1_and_v2_and_rejects_unknown_version() {
 }
 
 #[test]
-fn v1_file_append_upgrades_safely_and_preserves_old_v1_stripes() {
+fn v1_file_append_preserves_v1_by_default_and_explicit_v2_upgrades_safely() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
     let (schema, expected) = compat_corpus_schema_and_batch();
     let dir = TestDir::new();
-    let path = dir.0.join("upgraded.goose");
-    std::fs::copy(fixture_dir.join("sample_v1.goose"), &path).unwrap();
 
-    // Append a new v2 stripe onto the copied v1 file.
-    GooseDb::append_batches(&path, "compat", &schema, std::slice::from_ref(&expected)).unwrap();
-    let db = inspect(&path);
-    assert_eq!(db.format_version(), VERSION_V2);
-    let src = db.open_table("compat", Some("compat")).unwrap();
-    let got = RowVector::concat(Arc::new(schema.clone()), &scan(&src)).unwrap();
-    let doubled = RowVector::concat(Arc::new(schema), &[expected.clone(), expected]).unwrap();
-    assert_eq!(got, doubled);
+    // Default append to a v1 file preserves format version 1 so legacy v1 readers still work.
+    let v1_keep_path = dir.0.join("v1_keep.goose");
+    std::fs::copy(fixture_dir.join("sample_v1.goose"), &v1_keep_path).unwrap();
+    GooseDb::append_batches(
+        &v1_keep_path,
+        "compat",
+        &schema,
+        std::slice::from_ref(&expected),
+    )
+    .unwrap();
+    let db_v1 = inspect(&v1_keep_path);
+    assert_eq!(db_v1.format_version(), VERSION_V1);
+    assert_eq!(db_v1.page_index_bytes(), 0);
+    let src_v1 = db_v1.open_table("compat", Some("compat")).unwrap();
+    let got_v1 = RowVector::concat(Arc::new(schema.clone()), &scan(&src_v1)).unwrap();
+    let doubled = RowVector::concat(
+        Arc::new(schema.clone()),
+        &[expected.clone(), expected.clone()],
+    )
+    .unwrap();
+    assert_eq!(got_v1, doubled);
+
+    // Explicit `format_version: Some(2)` performs a one-way upgrade to v2 while preserving old v1
+    // stripes.
+    let upgraded_path = dir.0.join("upgraded.goose");
+    std::fs::copy(fixture_dir.join("sample_v1.goose"), &upgraded_path).unwrap();
+    GooseDb::append_batches_with_options(
+        &upgraded_path,
+        "compat",
+        &schema,
+        std::slice::from_ref(&expected),
+        Some(&GooseWriteOptions {
+            format_version: Some(VERSION_V2),
+            ..GooseWriteOptions::default()
+        }),
+    )
+    .unwrap();
+    let db_v2 = inspect(&upgraded_path);
+    assert_eq!(db_v2.format_version(), VERSION_V2);
+    assert!(db_v2.page_index_bytes() > 0);
+    let src_v2 = db_v2.open_table("compat", Some("compat")).unwrap();
+    let got_v2 = RowVector::concat(Arc::new(schema), &scan(&src_v2)).unwrap();
+    assert_eq!(got_v2, doubled);
 }
 
 #[test]
