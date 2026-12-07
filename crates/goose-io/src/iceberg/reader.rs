@@ -1625,7 +1625,7 @@ impl TableSource for IcebergTableSource {
             )));
         }
         enum PendingIcebergMorsel {
-            Parquet(ParquetMorsel, Option<Arc<PageScanPlan>>),
+            Parquet(Box<ParquetMorsel>, Option<Arc<PageScanPlan>>),
             Adapted(Box<IcebergAdaptedMorsel>),
         }
         let mut raw_morsels: Vec<PendingIcebergMorsel> = Vec::new();
@@ -1754,6 +1754,7 @@ impl TableSource for IcebergTableSource {
                             prefetch_ticket: None,
                         })
                     }),
+                    local_prefetch: None,
                 };
                 let mut cache = crate::parquet_variant::ArrowScanCache::default();
                 for (source, field) in column_sources.iter_mut().zip(&target_fields) {
@@ -1905,7 +1906,7 @@ impl TableSource for IcebergTableSource {
                         if use_fast_path {
                             morsel_slot_ids.push(slot_id_opt);
                             raw_morsels.push(PendingIcebergMorsel::Parquet(
-                                ParquetMorsel {
+                                Box::new(ParquetMorsel {
                                     file_key: resolved_key.clone(),
                                     row_group_idx: rg_idx,
                                     start_row_in_rg: start,
@@ -1934,7 +1935,8 @@ impl TableSource for IcebergTableSource {
                                             prefetch_ticket: None,
                                         })
                                     }),
-                                },
+                                    local_prefetch: None,
+                                }),
                                 pages.clone(),
                             ));
                         } else {
@@ -1987,7 +1989,7 @@ impl TableSource for IcebergTableSource {
             .into_iter()
             .map(|m| match m {
                 PendingIcebergMorsel::Parquet(pm, pages) => {
-                    crate::parquet_reader::indexed_morsel(pm, pages)
+                    crate::parquet_reader::indexed_morsel(*pm, pages)
                 }
                 PendingIcebergMorsel::Adapted(am) => IoMorsel::custom(*am),
             })

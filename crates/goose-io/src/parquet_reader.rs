@@ -43,12 +43,11 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
-use self::filter::collect_early_stages;
 pub(crate) use self::filter::collect_table_early_predicates;
 use self::filter::expr_only_uses_schema;
 pub(crate) use self::filter::parquet_supports_exact_filter;
 pub(crate) use self::filter::parquet_supports_exact_runtime_filter;
-use self::filter::select_prefetch_columns;
+use self::filter::PrefetchColumnSelector;
 use self::filter::SparseRowGroups;
 pub(crate) use self::local_snapshot::Snapshots;
 use self::metadata::align_file_schema;
@@ -79,6 +78,10 @@ use crate::glob_hive::discover_hive_partitions;
 use crate::glob_hive::expand_with_listed_sizes;
 use crate::glob_hive::ExpandedFile;
 use crate::glob_hive::HivePartitionSpec;
+use crate::local_prefetch::effective_local_prefetch_depth;
+use crate::local_prefetch::LocalPrefetchHub;
+use crate::local_prefetch::LocalRgPrefetchPlan;
+use crate::local_prefetch::MIN_LOCAL_PREFETCH_ROW_GROUPS;
 use crate::object_store::ObjectStore;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
@@ -1446,9 +1449,7 @@ pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: boo
 
 impl TableSource for ParquetTableSource {
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
-        if self.object_store.is_some() {
-            crate::parquet_reader::arm_parquet_prefetch(morsels);
-        }
+        crate::parquet_reader::arm_parquet_prefetch(morsels);
     }
 
     fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
@@ -1526,6 +1527,7 @@ impl TableSource for ParquetTableSource {
             let mut inner = m.clone();
             inner.start_row_in_rg = start;
             inner.num_rows = end - start;
+            inner.local_prefetch = None;
             indexed_morsel(inner, Some(pages.clone()))
         };
         Ok(Some((range(start, at), range(at, end))))
@@ -1978,10 +1980,22 @@ impl TableSource for ParquetTableSource {
         }
         let is_zero_col_unfiltered =
             proj_indices.is_empty() && filters.is_empty() && runtime_filters.is_empty();
-        let enable_prefetch = self.object_store.is_some()
-            && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
-            && !is_zero_col_unfiltered;
-        let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
+        let local_depth = if self.object_store.is_none() && !is_zero_col_unfiltered {
+            effective_local_prefetch_depth()
+        } else {
+            0
+        };
+        let enable_prefetch = !is_zero_col_unfiltered
+            && if self.object_store.is_some() {
+                self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+            } else {
+                local_depth > 0
+            };
+        let mut rg_plans = if self.object_store.is_some() {
+            PlannedPrefetch::Object(Vec::new())
+        } else {
+            PlannedPrefetch::Local(Vec::new())
+        };
         let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
 
@@ -2006,6 +2020,7 @@ impl TableSource for ParquetTableSource {
                     whole_groups,
                     file_prefetch: enable_prefetch
                         && cf.resident_object().is_none()
+                        && (self.object_store.is_some() || cf.pread.is_some())
                         && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
                 },
                 |rg| has_empty_rf || excludes(rg),
@@ -2015,7 +2030,7 @@ impl TableSource for ParquetTableSource {
             )?;
         }
 
-        Ok((self.finish_morsels(pending, rg_plans), stats))
+        Ok((self.finish_morsels(pending, rg_plans, local_depth), stats))
     }
 
     fn read_morsel(
@@ -2039,15 +2054,25 @@ impl TableSource for ParquetTableSource {
 
 /// A planned scan shares one prefetch hub across its row-group tickets.
 pub(crate) fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
-    let ticket = morsels.iter().find_map(|m| {
-        let parquet = m.downcast_custom::<ParquetMorsel>().or_else(|| {
+    for m in morsels {
+        let Some(parquet) = m.downcast_custom::<ParquetMorsel>().or_else(|| {
             m.downcast_custom::<PlannedParquetMorsel>()
                 .map(|planned| &planned.inner)
-        })?;
-        parquet.object_store.as_ref()?.prefetch_ticket.as_ref()
-    });
-    if let Some(ticket) = ticket {
-        ticket.arm();
+        }) else {
+            continue;
+        };
+        if let Some(ticket) = parquet
+            .object_store
+            .as_ref()
+            .and_then(|ctx| ctx.prefetch_ticket.as_ref())
+        {
+            ticket.arm();
+            return;
+        }
+        if let Some(ticket) = parquet.local_prefetch.as_ref() {
+            ticket.arm();
+            return;
+        }
     }
 }
 
@@ -2230,10 +2255,22 @@ impl ParquetTableSource {
             requested_columns(&self.physical_schema, &phys_proj, filters, runtime_filters);
         let missing_rejects =
             collect_table_early_predicates(&self.physical_schema, &phys_rfs, &phys_filters);
-        let enable_prefetch = self.object_store.is_some()
-            && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced;
+        let local_depth = if self.object_store.is_none() {
+            effective_local_prefetch_depth()
+        } else {
+            0
+        };
+        let enable_prefetch = if self.object_store.is_some() {
+            self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+        } else {
+            local_depth > 0
+        };
 
-        let mut rg_plans = Vec::new();
+        let mut rg_plans = if self.object_store.is_some() {
+            PlannedPrefetch::Object(Vec::new())
+        } else {
+            PlannedPrefetch::Local(Vec::new())
+        };
         let mut pending = Vec::new();
 
         for file_idx in 0..num_files {
@@ -2374,6 +2411,7 @@ impl ParquetTableSource {
                     whole_groups: false,
                     file_prefetch: enable_prefetch
                         && cf.resident_object().is_none()
+                        && (self.object_store.is_some() || cf.pread.is_some())
                         && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata)
                         && (!file_projection.is_empty()
                             || !scan_filters.is_empty()
@@ -2389,7 +2427,7 @@ impl ParquetTableSource {
             )?;
         }
 
-        Ok((self.finish_morsels(pending, rg_plans), stats))
+        Ok((self.finish_morsels(pending, rg_plans, local_depth), stats))
     }
 
     fn plan_cached_file_row_groups(
@@ -2398,12 +2436,20 @@ impl ParquetTableSource {
         plan: &FileRowGroupPlan<'_>,
         skip_rg: impl Fn(&[Option<ColumnStats>]) -> bool,
         stats: &mut ScanPlanStats,
-        rg_plans: &mut Vec<RgPrefetchPlan>,
+        rg_plans: &mut PlannedPrefetch,
         pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
     ) -> exn::Result<(), IoError> {
         let meta = cf.metadata.as_ref();
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
+        let prefetch_selector = plan.file_prefetch.then(|| {
+            PrefetchColumnSelector::new(
+                plan.projection,
+                plan.file_schema,
+                plan.runtime_filters,
+                plan.scan_filters,
+            )
+        });
 
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
@@ -2445,21 +2491,50 @@ impl ParquetTableSource {
             } else {
                 rg_rows.div_ceil(stride)
             };
-            let slot_id_opt = if plan.file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
-                let rg_plan = build_rg_prefetch_plan(
-                    cf,
-                    rg_meta,
-                    rg_rows,
-                    num_morsels_in_rg,
-                    plan.projection,
-                    plan.file_schema,
-                    plan.runtime_filters,
-                    plan.scan_filters,
-                    self.object_store_opts.coalesce,
-                )?;
-                let sid = rg_plans.len();
-                rg_plans.push(rg_plan);
-                Some(sid)
+            let slot_id_opt = if let (Some(selector), true, true) = (
+                prefetch_selector.as_ref(),
+                pages.is_none(),
+                num_morsels_in_rg > 0,
+            ) {
+                let prefetch_cols = selector.select_for_rg(rg_meta, &cf.rg_stats[rg_idx], rg_rows);
+                match rg_plans {
+                    PlannedPrefetch::Object(plans) => {
+                        let rg_plan = RgPrefetchPlan::from_column_indices(
+                            cf.key.clone(),
+                            cf.file_size,
+                            rg_meta,
+                            prefetch_cols.iter().copied().filter(|&column| {
+                                !selector.is_filter_col(column)
+                                    || morsel::dictionary_first_range(
+                                        rg_meta.column(column),
+                                        &plan.file_schema.field(column).data_type,
+                                        cf.file_size,
+                                        self.object_store_opts.coalesce,
+                                    )
+                                    .is_none()
+                            }),
+                            num_morsels_in_rg,
+                        )?;
+                        let sid = plans.len();
+                        plans.push(rg_plan);
+                        Some(sid)
+                    }
+                    PlannedPrefetch::Local(plans) => {
+                        if let Some(pread) = &cf.pread {
+                            let rg_plan = LocalRgPrefetchPlan::from_column_indices(
+                                pread.clone(),
+                                rg_meta,
+                                prefetch_cols.iter().copied(),
+                                num_morsels_in_rg,
+                            )?;
+                            let sid = plans.len();
+                            plans.push(rg_plan);
+                            Some(sid)
+                        } else {
+                            None
+                        }
+                    }
+                }
             } else {
                 None
             };
@@ -2496,6 +2571,7 @@ impl ParquetTableSource {
                         self.object_store.as_ref(),
                         &self.object_store_opts,
                     ),
+                    local_prefetch: None,
                 };
                 pending.push((
                     PlannedParquetMorsel {
@@ -2518,31 +2594,54 @@ impl ParquetTableSource {
     fn finish_morsels(
         &self,
         pending: Vec<(PlannedParquetMorsel, Option<usize>)>,
-        rg_plans: Vec<RgPrefetchPlan>,
+        rg_plans: PlannedPrefetch,
+        local_depth: usize,
     ) -> Vec<IoMorsel> {
-        let hub = (!rg_plans.is_empty()).then(|| {
-            let store = self
-                .object_store
-                .as_ref()
-                .expect("prefetch requires a store");
-            MorselPrefetchHub::new_deferred(
-                Arc::clone(store),
-                self.object_store_opts.clone(),
-                rg_plans,
-            )
-        });
-        pending
-            .into_iter()
-            .map(|(mut planned, slot)| {
-                if let (Some(ctx), Some(hub), Some(slot)) =
-                    (&mut planned.inner.object_store, &hub, slot)
-                {
-                    ctx.prefetch_ticket = Some(hub.new_ticket(slot));
-                }
-                wrap_planned_morsel(planned)
-            })
-            .collect()
+        match rg_plans {
+            PlannedPrefetch::Object(rg_plans) => {
+                let hub = (!rg_plans.is_empty()).then(|| {
+                    let store = self
+                        .object_store
+                        .as_ref()
+                        .expect("prefetch requires a store");
+                    MorselPrefetchHub::new_deferred(
+                        Arc::clone(store),
+                        self.object_store_opts.clone(),
+                        rg_plans,
+                    )
+                });
+                pending
+                    .into_iter()
+                    .map(|(mut planned, slot)| {
+                        if let (Some(ctx), Some(hub), Some(slot)) =
+                            (&mut planned.inner.object_store, &hub, slot)
+                        {
+                            ctx.prefetch_ticket = Some(hub.new_ticket(slot));
+                        }
+                        wrap_planned_morsel(planned)
+                    })
+                    .collect()
+            }
+            PlannedPrefetch::Local(local_plans) => {
+                let hub = (local_depth > 0 && local_plans.len() >= MIN_LOCAL_PREFETCH_ROW_GROUPS)
+                    .then(|| LocalPrefetchHub::new_deferred(local_plans, local_depth));
+                pending
+                    .into_iter()
+                    .map(|(mut planned, slot)| {
+                        if let (Some(hub), Some(slot)) = (&hub, slot) {
+                            planned.inner.local_prefetch = Some(hub.new_ticket(slot));
+                        }
+                        wrap_planned_morsel(planned)
+                    })
+                    .collect()
+            }
+        }
     }
+}
+
+enum PlannedPrefetch {
+    Object(Vec<RgPrefetchPlan>),
+    Local(Vec<LocalRgPrefetchPlan>),
 }
 
 // Charge each planned chunk once, including a column used solely inside an exact filter.
@@ -2577,48 +2676,6 @@ pub(super) fn requested_columns(
     indices.sort_unstable();
     indices.dedup();
     indices
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Prefetch planning computes stage selectivity across row-group metadata and projection"
-)]
-fn build_rg_prefetch_plan(
-    cf: &CachedParquetFile,
-    rg_meta: &RowGroupMetaData,
-    rg_rows: usize,
-    num_morsels_in_rg: usize,
-    proj_indices: &[usize],
-    physical_schema: &Schema,
-    runtime_filters: &[RuntimeFilter],
-    scan_filters: &[Expr],
-    coalesce: crate::object_store::CoalesceOptions,
-) -> exn::Result<RgPrefetchPlan, IoError> {
-    let stages = collect_early_stages(
-        proj_indices,
-        physical_schema,
-        rg_meta,
-        Some(cf.metadata.file_metadata()),
-        runtime_filters,
-        scan_filters,
-    );
-    let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
-    RgPrefetchPlan::from_column_indices(
-        cf.key.clone(),
-        cf.file_size,
-        rg_meta,
-        prefetch_col_idxs.into_iter().filter(|&column| {
-            !stages.iter().any(|stage| stage.col_idx == column)
-                || morsel::dictionary_first_range(
-                    rg_meta.column(column),
-                    &physical_schema.field(column).data_type,
-                    cf.file_size,
-                    coalesce,
-                )
-                .is_none()
-        }),
-        num_morsels_in_rg,
-    )
 }
 
 fn make_os_morsel_ctx(

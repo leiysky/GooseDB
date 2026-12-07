@@ -96,6 +96,7 @@ pub struct IoGlobalContext {
     pub weighted_io: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) devices: Arc<goose_vector::io_scheduler::DeviceQueues>,
     pub(crate) io_semaphore: Arc<Semaphore>,
+    pub(crate) local_prefetch_semaphore: Arc<Semaphore>,
     pub(crate) delegation_cache: crate::delegation::GrantCache,
     shared_http: OnceLock<Client>,
     confined_http: OnceLock<Client>,
@@ -111,16 +112,24 @@ pub struct IoGlobalContext {
 
 impl Default for IoGlobalContext {
     fn default() -> Self {
-        Self::from_scheduler(&goose_vector::io_scheduler::HostIoScheduler::default())
+        Self::from_scheduler(
+            &goose_vector::io_scheduler::HostIoScheduler::default(),
+            GlobalContext::current().available_parallelism(),
+        )
     }
 }
 impl IoGlobalContext {
     fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
             &host.extension_or_init(|_| goose_vector::io_scheduler::HostIoScheduler::default()),
+            host.available_parallelism(),
         )
     }
-    fn from_scheduler(scheduler: &goose_vector::io_scheduler::HostIoScheduler) -> Self {
+    fn from_scheduler(
+        scheduler: &goose_vector::io_scheduler::HostIoScheduler,
+        parallelism: usize,
+    ) -> Self {
+        let local_prefetch_cap = (parallelism / 2).clamp(2, 8);
         Self {
             io_runtime: OnceLock::new(),
             shuffle_metrics: Default::default(),
@@ -128,6 +137,7 @@ impl IoGlobalContext {
             shuffle_hedge: Arc::new(Semaphore::new(1)),
             weighted_io: scheduler.objects.clone(),
             io_semaphore: Arc::new(Semaphore::new(scheduler.object_capacity())),
+            local_prefetch_semaphore: Arc::new(Semaphore::new(local_prefetch_cap)),
             devices: scheduler.devices.clone(),
             delegation_cache: Default::default(),
             shared_http: OnceLock::new(),

@@ -813,6 +813,7 @@ fn push_unique_col(out: &mut Vec<usize>, col_idx: usize) {
 /// - If ultra-selective (`expected_surviving < 1.0`): prefetch only the prefix of filter stages
 ///   needed to drop expected surviving rows below `1.0`, withholding payload columns so zero-match
 ///   row groups never transfer payload bytes.
+#[cfg(test)]
 pub(super) fn select_prefetch_columns(
     proj_indices: &[usize],
     stages: &[FilterStage],
@@ -848,4 +849,278 @@ pub(super) fn select_prefetch_columns(
         }
     }
     cols
+}
+
+/// File-scoped precomputed filter metadata for O(1) per-RG prefetch column selection.
+///
+/// Hoists schema lookup, `scan_runtime_filters`, `EarlyPredicate` construction, and
+/// deduplicated column lists out of the per-row-group planning loop so `plan_morsels`
+/// never clones `RuntimeFilter`s (e.g. multi-million-bit `ExactBitset`s) or re-extracts
+/// Parquet RG statistics on every row group.
+pub(super) struct PrefetchColumnSelector {
+    all_cols: Vec<usize>,
+    filter_groups: Vec<(usize, DataType, Vec<EarlyPredicate>, i64)>,
+}
+
+impl PrefetchColumnSelector {
+    pub(super) fn new(
+        proj_indices: &[usize],
+        full_schema: &Schema,
+        runtime_filters: &[RuntimeFilter],
+        scan_filters: &[Expr],
+    ) -> Self {
+        let name_to_col_idx = build_name_to_col_idx(full_schema);
+        let mut grouped: HashMap<usize, Vec<EarlyPredicate>> = HashMap::new();
+        for_each_early_predicate(
+            scan_runtime_filters(runtime_filters),
+            scan_filters,
+            &name_to_col_idx,
+            |_| None,
+            |col_idx, pred| {
+                grouped.entry(col_idx).or_default().push(pred);
+            },
+        );
+        let mut filter_groups: Vec<(usize, DataType, Vec<EarlyPredicate>, i64)> = grouped
+            .into_iter()
+            .map(|(col_idx, preds)| {
+                let dt = full_schema.field(col_idx).data_type.clone();
+                let probe_words: i64 = preds.iter().map(pred_probe_words).sum();
+                (col_idx, dt, preds, probe_words)
+            })
+            .collect();
+        filter_groups.sort_unstable_by_key(|(col_idx, _, _, _)| *col_idx);
+
+        let mut all_cols = Vec::with_capacity(proj_indices.len() + filter_groups.len());
+        for &(col_idx, _, _, _) in &filter_groups {
+            push_unique_col(&mut all_cols, col_idx);
+        }
+        for &ci in proj_indices {
+            push_unique_col(&mut all_cols, ci);
+        }
+
+        Self {
+            all_cols,
+            filter_groups,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_filter_col(&self, col_idx: usize) -> bool {
+        self.filter_groups
+            .binary_search_by_key(&col_idx, |&(c, _, _, _)| c)
+            .is_ok()
+    }
+
+    /// Selects the columns to prefetch for one surviving row group using its already-cached
+    /// [`ColumnStats`]. On the common path (`filter_groups.is_empty()` or `E[surviving] >= 1.0`),
+    /// returns `Cow::Borrowed(&self.all_cols)` with zero heap allocations.
+    pub(super) fn select_for_rg<'a>(
+        &'a self,
+        rg_meta: &RowGroupMetaData,
+        rg_stats: &[Option<ColumnStats>],
+        rg_rows: usize,
+    ) -> std::borrow::Cow<'a, [usize]> {
+        if self.filter_groups.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.all_cols);
+        }
+        let mut combined_sel = 1.0f64;
+        for &(col_idx, ref dt, ref preds, _) in &self.filter_groups {
+            let column = rg_meta.column(col_idx);
+            let non_null = column.column_descr().max_def_level() == 0
+                || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
+            let col_stats = rg_stats.get(col_idx).and_then(Option::as_ref);
+            let all_tautology = preds
+                .iter()
+                .all(|p| is_rg_tautology(p, dt, non_null, col_stats));
+            if all_tautology {
+                continue;
+            }
+            combined_sel *= stage_rg_selectivity(preds, dt, non_null, col_stats);
+        }
+        if combined_sel * (rg_rows as f64) >= 1.0 {
+            return std::borrow::Cow::Borrowed(&self.all_cols);
+        }
+
+        // Ultra-selective regime (`E[surviving] < 1.0`): rank active filter stages by cost
+        // and prefetch only the prefix needed to drop `E[rows] < 1.0`.
+        let rg_rows_i64 = rg_meta.num_rows().max(0);
+        let mut ranked: Vec<(bool, u64, usize, f64)> = Vec::with_capacity(self.filter_groups.len());
+        for &(col_idx, ref dt, ref preds, probe_words) in &self.filter_groups {
+            let column = rg_meta.column(col_idx);
+            let non_null = column.column_descr().max_def_level() == 0
+                || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
+            let col_stats = rg_stats.get(col_idx).and_then(Option::as_ref);
+            if preds
+                .iter()
+                .all(|p| is_rg_tautology(p, dt, non_null, col_stats))
+            {
+                continue;
+            }
+            let est_sel = stage_rg_selectivity(preds, dt, non_null, col_stats);
+            let probe_bytes =
+                rg_rows_i64.saturating_mul(probe_words.saturating_mul(size_of::<u64>() as i64));
+            let work = (column.compressed_size().max(0) as f64)
+                + (column.uncompressed_size().max(0) as f64)
+                + (probe_bytes.max(0) as f64);
+            let reject = (1.0 - est_sel).max(0.0);
+            let cost = if reject > 0.0 {
+                work / reject
+            } else {
+                f64::INFINITY
+            };
+            ranked.push((est_sel > 0.0, cost.to_bits(), col_idx, est_sel));
+        }
+        if ranked.len() > 1 {
+            ranked.sort_unstable_by_key(|&(nonzero, cost_bits, col_idx, _)| {
+                (nonzero, cost_bits, col_idx)
+            });
+        }
+        let mut cols = Vec::with_capacity(ranked.len());
+        let mut running_expected = rg_rows as f64;
+        for (_, _, col_idx, est_sel) in ranked {
+            push_unique_col(&mut cols, col_idx);
+            running_expected *= est_sel;
+            if running_expected < 1.0 {
+                break;
+            }
+        }
+        std::borrow::Cow::Owned(cols)
+    }
+}
+
+#[cfg(test)]
+mod prefetch_selector_tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::schema::types::SchemaDescriptor;
+    use parquet::schema::types::Type;
+
+    use super::*;
+
+    fn test_rg_meta(num_cols: usize, num_rows: i64) -> RowGroupMetaData {
+        let fields: Vec<_> = (0..num_cols)
+            .map(|i| {
+                Arc::new(
+                    Type::primitive_type_builder(&format!("c{i}"), PhysicalType::INT64)
+                        .with_repetition(parquet::basic::Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let root = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(root));
+        let cols: Vec<_> = (0..num_cols)
+            .map(|i| {
+                ColumnChunkMetaData::builder(schema_descr.column(i))
+                    .set_data_page_offset((i * 100_000) as i64)
+                    .set_total_compressed_size(100_000)
+                    .set_total_uncompressed_size(200_000)
+                    .set_num_values(num_rows)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        RowGroupMetaData::builder(schema_descr)
+            .set_column_metadata(cols)
+            .set_num_rows(num_rows)
+            .set_total_byte_size((num_cols * 100_000) as i64)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn prefetch_column_selector_matches_stages_and_scales_across_5000_rgs() {
+        let schema = Schema::new(
+            (0..10)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+                .collect(),
+        );
+        let rg_rows = 122_880usize;
+        let rg_meta = test_rg_meta(10, rg_rows as i64);
+        let rg_stats: Vec<Option<ColumnStats>> = (0..10)
+            .map(|_| {
+                Some(ColumnStats {
+                    min: Some(ScalarValue::Int64(1)),
+                    max: Some(ScalarValue::Int64(10_000_000)),
+                    null_count: Some(0),
+                })
+            })
+            .collect();
+
+        // Medium-selectivity exact runtime filter (like Q09 l_partkey) + range filter:
+        // must prefetch all filter + projected columns without per-RG allocations.
+        let keys: Vec<i64> = (1..=50_000i64).map(|x| x * 20).collect();
+        let rf = RuntimeFilter::from_i64_keys("c1", &keys).with_selectivity(0.05);
+        let scan_filters = vec![col("c0").gte(lit(100i64))];
+        let proj = [0usize, 1, 2, 4, 5, 6];
+
+        let stages = collect_early_stages(
+            &proj,
+            &schema,
+            &rg_meta,
+            None,
+            std::slice::from_ref(&rf),
+            &scan_filters,
+        );
+        let expected_med = select_prefetch_columns(&proj, &stages, rg_rows);
+
+        let selector =
+            PrefetchColumnSelector::new(&proj, &schema, std::slice::from_ref(&rf), &scan_filters);
+        let got_med = selector.select_for_rg(&rg_meta, &rg_stats, rg_rows);
+        assert!(matches!(got_med, Cow::Borrowed(_)));
+        let mut got_sorted = got_med.to_vec();
+        got_sorted.sort_unstable();
+        let mut expected_sorted = expected_med.clone();
+        expected_sorted.sort_unstable();
+        assert_eq!(got_sorted, expected_sorted);
+
+        // 5,000-RG anti-regression check: precomputed selector must do O(1) work per RG
+        // without rebuilding HashMaps or cloning RuntimeFilters per RG.
+        let started = fastant::Instant::now();
+        let mut total_cols = 0usize;
+        for _ in 0..5_000 {
+            let cols = selector.select_for_rg(&rg_meta, &rg_stats, rg_rows);
+            total_cols += cols.len();
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(total_cols, 5_000 * expected_med.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "5,000-RG prefetch column selection took {elapsed:?}, expected < 100ms"
+        );
+
+        // Ultra-selective regime (E[surviving] < 1.0): must withhold payload columns and
+        // match `select_prefetch_columns` identically.
+        let ultra_rf = RuntimeFilter::from_i64_range("c1", 42, 42, 1e-7);
+        let ultra_stages = collect_early_stages(
+            &proj,
+            &schema,
+            &rg_meta,
+            None,
+            std::slice::from_ref(&ultra_rf),
+            &[],
+        );
+        let expected_ultra = select_prefetch_columns(&proj, &ultra_stages, rg_rows);
+        let ultra_selector =
+            PrefetchColumnSelector::new(&proj, &schema, std::slice::from_ref(&ultra_rf), &[]);
+        let got_ultra = ultra_selector.select_for_rg(&rg_meta, &rg_stats, rg_rows);
+        assert_eq!(got_ultra.as_ref(), expected_ultra.as_slice());
+        assert_eq!(got_ultra.as_ref(), &[1usize]);
+    }
 }

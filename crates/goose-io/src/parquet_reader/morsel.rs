@@ -54,6 +54,9 @@ use super::metadata::ScalarEncoding;
 use super::page_index::dictionary_bytes;
 use super::page_index::PageScanPlan;
 use crate::error::IoError;
+use crate::local_prefetch::local_prefetch_coalesce_options;
+use crate::local_prefetch::read_local_adjacent_payload_spans;
+use crate::local_prefetch::LocalPrefetchTicket;
 use crate::object_store::validate_range_batch;
 use crate::object_store::validate_range_len;
 use crate::object_store::ByteRange;
@@ -519,12 +522,18 @@ fn open_slice_column_reader(
     ))
 }
 
-struct TicketReleaseGuard<'a>(Option<&'a PrefetchMorselTicket>);
+struct TicketReleaseGuard<'a> {
+    object: Option<&'a PrefetchMorselTicket>,
+    local: Option<&'a LocalPrefetchTicket>,
+}
 
 impl Drop for TicketReleaseGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(t) = self.0 {
+        if let Some(t) = self.object {
+            t.release();
+        }
+        if let Some(t) = self.local {
             t.release();
         }
     }
@@ -534,6 +543,7 @@ enum ColumnInput<'a> {
     Local(
         &'a PreadFile,
         &'a mut dyn FnMut(usize) -> exn::Result<ColumnReader, IoError>,
+        Option<&'a HashMap<usize, ColumnChunkSlice>>,
     ),
     Object(
         &'a ObjectStoreMorselContext,
@@ -560,7 +570,13 @@ impl NativeColumns<'_> {
         let col = self.group.column(idx);
         let m = self.morsel;
         match &self.input {
-            ColumnInput::Local(file, _) => {
+            ColumnInput::Local(file, _, cached) => {
+                if let Some(slice) = cached
+                    .and_then(|map| map.get(&idx))
+                    .or_else(|| self.fetched.get(&idx))
+                {
+                    return Ok(slice.clone());
+                }
                 if let Some(slice) = sparse_column(
                     self.pages,
                     idx,
@@ -619,7 +635,17 @@ impl NativeColumns<'_> {
         fetched: Option<ColumnChunkSlice>,
     ) -> exn::Result<ColumnReader, IoError> {
         match &mut self.input {
-            ColumnInput::Local(_, open) => open(idx),
+            ColumnInput::Local(_, open, cached) => {
+                if let Some(chunk) = fetched.or_else(|| {
+                    cached
+                        .and_then(|m| m.get(&idx))
+                        .or_else(|| self.fetched.get(&idx))
+                        .cloned()
+                }) {
+                    return open_slice_column_reader(self.group, idx, chunk);
+                }
+                open(idx)
+            }
             ColumnInput::Object(ctx, cached) => {
                 let chunk = match fetched.or_else(|| {
                     cached
@@ -695,7 +721,7 @@ impl NativeColumns<'_> {
                 }
                 let range = page.bytes;
                 let slice = match &self.input {
-                    ColumnInput::Local(file, _) => {
+                    ColumnInput::Local(file, _, _) => {
                         file.read_column_chunk(range.start, range.len)?
                     }
                     ColumnInput::Object(ctx, prefetched) => {
@@ -758,60 +784,99 @@ impl NativeColumns<'_> {
         projection: &[usize],
         cached: &[Option<CachedFilterCol>],
     ) -> exn::Result<(), IoError> {
-        let ColumnInput::Object(os_ctx, prefetched) = self.input else {
+        if self.pages.is_some() {
             return Ok(());
-        };
-        if os_ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced && self.pages.is_none() {
-            let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
-            for (pos, &col_idx) in projection.iter().enumerate() {
-                if cached[pos].is_some() {
-                    continue;
+        }
+        match self.input {
+            ColumnInput::Local(file, _, prefetched) => {
+                let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
+                for (pos, &col_idx) in projection.iter().enumerate() {
+                    if cached[pos].is_some()
+                        || prefetched
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(&col_idx))
+                        || self.fetched.contains_key(&col_idx)
+                        || missing_cols.iter().any(|&(c, _, _)| c == col_idx)
+                    {
+                        continue;
+                    }
+                    let (c_start, c_len) = self.group.column(col_idx).byte_range();
+                    let c_len = usize::try_from(c_len).map_err(|_| {
+                        IoError::data_corruption("Parquet column chunk exceeds addressable size")
+                    })?;
+                    missing_cols.push((col_idx, c_start, c_len));
                 }
-                if prefetched
-                    .as_ref()
-                    .is_some_and(|m| m.contains_key(&col_idx))
-                {
-                    continue;
+                if missing_cols.len() >= 2 {
+                    let file_len = parquet::file::reader::Length::len(file);
+                    let spans = read_local_adjacent_payload_spans(
+                        file,
+                        &missing_cols,
+                        local_prefetch_coalesce_options(),
+                    )?;
+                    for (col_idx, c_start, bytes) in spans {
+                        self.fetched.insert(
+                            col_idx,
+                            ColumnChunkSlice::from_bytes(bytes, c_start, file_len),
+                        );
+                    }
                 }
-                if missing_cols.iter().any(|&(c, _, _)| c == col_idx) {
-                    continue;
-                }
-                let (c_start, c_len) = self.group.column(col_idx).byte_range();
-                let c_len = usize::try_from(c_len).map_err(|_| {
-                    IoError::data_corruption("Parquet column chunk exceeds addressable size")
-                })?;
-                missing_cols.push((col_idx, c_start, c_len));
+                Ok(())
             }
+            ColumnInput::Object(os_ctx, prefetched) => {
+                if os_ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced {
+                    let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
+                    for (pos, &col_idx) in projection.iter().enumerate() {
+                        if cached[pos].is_some() {
+                            continue;
+                        }
+                        if prefetched
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(&col_idx))
+                        {
+                            continue;
+                        }
+                        if missing_cols.iter().any(|&(c, _, _)| c == col_idx) {
+                            continue;
+                        }
+                        let (c_start, c_len) = self.group.column(col_idx).byte_range();
+                        let c_len = usize::try_from(c_len).map_err(|_| {
+                            IoError::data_corruption(
+                                "Parquet column chunk exceeds addressable size",
+                            )
+                        })?;
+                        missing_cols.push((col_idx, c_start, c_len));
+                    }
 
-            if !missing_cols.is_empty() {
-                let ranges: Vec<ByteRange> = missing_cols
-                    .iter()
-                    .map(|&(_, s, l)| ByteRange::new(s, l))
-                    .collect();
-                if ranges
-                    .iter()
-                    .any(|range| range.end().is_none_or(|end| end > os_ctx.file_len))
-                {
-                    return Err(exn::Exn::new(IoError::internal(
-                        "On-demand column chunk exceeds the object size",
-                    )));
+                    if !missing_cols.is_empty() {
+                        let ranges: Vec<ByteRange> = missing_cols
+                            .iter()
+                            .map(|&(_, s, l)| ByteRange::new(s, l))
+                            .collect();
+                        if ranges
+                            .iter()
+                            .any(|range| range.end().is_none_or(|end| end > os_ctx.file_len))
+                        {
+                            return Err(exn::Exn::new(IoError::internal(
+                                "On-demand column chunk exceeds the object size",
+                            )));
+                        }
+                        let buffers = fetch_object_ranges(
+                            os_ctx,
+                            &self.morsel.file_key,
+                            &ranges,
+                            os_ctx.opts.coalesce,
+                        )?;
+                        for (&(col_idx, c_start, _), bytes) in missing_cols.iter().zip(buffers) {
+                            self.fetched.insert(
+                                col_idx,
+                                ColumnChunkSlice::from_bytes(bytes, c_start, os_ctx.file_len),
+                            );
+                        }
+                    }
                 }
-                let buffers = fetch_object_ranges(
-                    os_ctx,
-                    &self.morsel.file_key,
-                    &ranges,
-                    os_ctx.opts.coalesce,
-                )?;
-                for (&(col_idx, c_start, _), bytes) in missing_cols.iter().zip(buffers) {
-                    self.fetched.insert(
-                        col_idx,
-                        ColumnChunkSlice::from_bytes(bytes, c_start, os_ctx.file_len),
-                    );
-                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 }
 
@@ -1108,6 +1173,9 @@ fn release_prefetch_ticket(morsel: &ParquetMorsel) {
     {
         t.release();
     }
+    if let Some(t) = morsel.local_prefetch.as_ref() {
+        t.release();
+    }
 }
 
 pub(crate) fn stream_parquet_morsel(
@@ -1233,12 +1301,13 @@ pub(crate) fn stream_planned_parquet_morsel(
         Ok::<_, exn::Exn<IoError>>(None)
     };
 
-    let _release_guard = TicketReleaseGuard(
-        morsel
+    let _release_guard = TicketReleaseGuard {
+        object: morsel
             .object_store
             .as_deref()
             .and_then(|ctx| ctx.prefetch_ticket.as_deref()),
-    );
+        local: morsel.local_prefetch.as_deref(),
+    };
     let mut owned_pread: Option<PreadFile> = None;
     let owned_reader: Option<Arc<SerializedFileReader<PreadFile>>> =
         if morsel.object_store.is_none() && morsel.cached_reader.is_none() {
@@ -1335,6 +1404,10 @@ pub(crate) fn stream_planned_parquet_morsel(
     }
 
     let file_reader = local_reader.expect("local morsel reader");
+    let local_prefetched = match &morsel.local_prefetch {
+        Some(ticket) => ticket.try_get_chunks()?,
+        None => None,
+    };
     if use_native {
         let pread_ref: &PreadFile = match (&morsel.pread_file, &owned_pread) {
             (Some(p), _) => p,
@@ -1361,7 +1434,7 @@ pub(crate) fn stream_planned_parquet_morsel(
         };
         if read_native_columns(
             NativeColumns {
-                input: ColumnInput::Local(pread_ref, &mut open),
+                input: ColumnInput::Local(pread_ref, &mut open, local_prefetched.as_deref()),
                 group: rg_meta,
                 pages,
                 morsel,
@@ -1386,6 +1459,12 @@ pub(crate) fn stream_planned_parquet_morsel(
     read_parquet_morsel_fallback(
         rg_reader.metadata(),
         |col_idx| {
+            if let Some(chunk) = local_prefetched
+                .as_ref()
+                .and_then(|chunks| chunks.get(&col_idx))
+            {
+                return open_slice_column_reader(rg_meta, col_idx, chunk.clone());
+            }
             rg_reader
                 .get_column_reader(col_idx)
                 .map_err(|error| crate::object_store::parquet_error_to_io(error).into())

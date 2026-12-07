@@ -36,6 +36,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
 
+use crate::local_prefetch::LocalPrefetchTicket;
 use crate::object_store::ObjectStore;
 use crate::pread::PreadFile;
 use crate::prefetch::ObjectStoreScanOptions;
@@ -214,6 +215,7 @@ pub struct ParquetMorsel {
     pub scan_filters: Arc<Vec<Expr>>,
     pub filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
     pub object_store: Option<Box<ObjectStoreMorselContext>>,
+    pub local_prefetch: Option<Arc<LocalPrefetchTicket>>,
 }
 
 impl fmt::Debug for ParquetMorsel {
@@ -234,6 +236,7 @@ impl fmt::Debug for ParquetMorsel {
                     .as_ref()
                     .is_some_and(|ctx| ctx.prefetch_ticket.is_some()),
             )
+            .field("has_local_prefetch", &self.local_prefetch.is_some())
             .field("num_runtime_filters", &self.runtime_filters.len())
             .field("num_scan_filters", &self.scan_filters.len())
             .finish()

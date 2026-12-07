@@ -47,6 +47,7 @@ pub mod http_client;
 pub mod iceberg;
 pub mod io_scheduler;
 mod local_io;
+pub mod local_prefetch;
 mod location;
 pub mod memory;
 pub mod mounts;
