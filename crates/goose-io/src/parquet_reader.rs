@@ -1089,10 +1089,12 @@ impl ParquetTableSource {
         let mut largest_group = 0;
         let mut proven_largest_group = 0;
         let mut endpoints = HashSet::<&ScalarValue>::new();
-        let mut previous_max: Option<&ScalarValue> = None;
-        // Nondecreasing integer ranges can share their boundary key. Subtract
-        // it once at each transition to retain a lower estimate for the union.
-        let mut shared_endpoints = Some(0_u64);
+        // Collect per-row-group `(min, max, logical_count)` intervals for exact
+        // weighted-interval-scheduling lower bound on distinct values (handles both
+        // unsorted row groups and partially-overlapping sliding windows such as
+        // `cs_ship_date_sk`).
+        let mut intervals: Vec<(&ScalarValue, &ScalarValue, u64)> = Vec::new();
+        let mut all_interval_bounds = true;
         let mut proven_null = false;
         let mut has_null = false;
         for file in &self.files {
@@ -1246,21 +1248,21 @@ impl ParquetTableSource {
                 {
                     endpoints.insert(v);
                 }
-                shared_endpoints = shared_endpoints.and_then(|shared| {
-                    let low = st.min.as_ref()?;
-                    let high = st.max.as_ref()?;
-                    if low.data_type().is_float() {
-                        return None;
+                if let (Some(low), Some(high), Some(w)) =
+                    (st.min.as_ref(), st.max.as_ref(), logical_count)
+                {
+                    if !low.data_type().is_float()
+                        && low
+                            .sql_partial_cmp(high)
+                            .is_some_and(|ord| ord != std::cmp::Ordering::Greater)
+                    {
+                        intervals.push((low, high, w));
+                    } else {
+                        all_interval_bounds = false;
                     }
-                    let last = previous_max.replace(high);
-                    match last.map(|v| low.sql_partial_cmp(v)) {
-                        None | Some(Some(std::cmp::Ordering::Greater)) => Some(shared),
-                        Some(Some(std::cmp::Ordering::Equal)) if integer(low).is_some() => {
-                            shared.checked_add(1)
-                        }
-                        _ => None,
-                    }
-                });
+                } else {
+                    all_interval_bounds = false;
+                }
                 largest_group = largest_group.max(logical_count.unwrap_or(0));
                 proven_largest_group = proven_largest_group.max(non_null_lower_count.unwrap_or(0));
                 logical_distinct_sum = logical_distinct_sum
@@ -1284,16 +1286,52 @@ impl ParquetTableSource {
         };
         let point_lower = largest_group.max(endpoints.len() as u64);
         let proven_non_null_lower = proven_largest_group.max(endpoints.len() as u64);
-        // A missing count leaves only the ceiling. For ordered ranges with
-        // complete counts, add every group and remove shared boundary values.
-        // Keep per-group NULL subtraction strictly for the exactness proof below
-        // so nullable sorted multi-row-group columns do not lose 1 distinct value
-        // per row group in their costing point estimate.
+        // Weighted interval scheduling over row-group `[min, max]` ranges proves a
+        // sound lower bound on the union NDV: any strictly disjoint chain (`hi_a < lo_b`)
+        // contributes its full distinct count, and integer ranges touching at one shared
+        // boundary (`hi_a == lo_b`) share at most that single value (`weight - 1`).
+        let interval_lower = (all_interval_bounds && !intervals.is_empty()).then(|| {
+            intervals.sort_by(|a, b| {
+                a.1.sql_partial_cmp(b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        a.0.sql_partial_cmp(b.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            let mut dp: Vec<u64> = Vec::with_capacity(intervals.len());
+            for (i, &(low, _high, weight)) in intervals.iter().enumerate() {
+                let prev = if i == 0 { 0 } else { dp[i - 1] };
+                // Largest j < i with intervals[j].max < low (strictly disjoint).
+                let strict_end = intervals[..i].partition_point(|iv| {
+                    iv.1.sql_partial_cmp(low) == Some(std::cmp::Ordering::Less)
+                });
+                let strict_val = if strict_end > 0 {
+                    dp[strict_end - 1].saturating_add(weight)
+                } else {
+                    weight
+                };
+                // Largest j < i with intervals[j].max <= low (touching at `low`, sharing <= 1).
+                let touch_val = if integer(low).is_some() {
+                    let touch_end = intervals[..i].partition_point(|iv| {
+                        iv.1.sql_partial_cmp(low)
+                            .is_some_and(|ord| ord != std::cmp::Ordering::Greater)
+                    });
+                    if touch_end > strict_end {
+                        dp[touch_end - 1].saturating_add(weight.saturating_sub(1))
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                dp.push(prev.max(strict_val).max(touch_val));
+            }
+            dp.last().copied().unwrap_or(0)
+        });
         let point = logical_distinct_sum
             .filter(|_| point_lower > 0 && !same_value)
-            .map(|sum| {
-                shared_endpoints.map_or(point_lower, |n| sum.saturating_sub(n).max(point_lower))
-            });
+            .map(|_| interval_lower.unwrap_or(point_lower).max(point_lower));
         let domain = |include_null: bool| {
             let limit = estimate
                 .saturating_add(u64::from(include_null && has_null))

@@ -1237,9 +1237,10 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
         })
     );
 
-    // 3. Partial endpoint witnessing: 3 dense row groups witness 6 endpoints
-    // ({1, 3, 4, 6, 7, 9}); the non-dense (1, 15) group with distinct_count=3
-    // does not witness 15 -> lower bound raises point to 6.
+    // 3. Partial disjoint intervals + non-dense superset: 3 disjoint dense row
+    // groups ([1,3], [4,6], [7,9], each with distinct_count=3) prove 3+3+3 = 9
+    // distinct values via weighted interval scheduling, while the non-dense
+    // (1, 15) group does not witness 15 -> stays Capped(9, 15).
     let partial = [(1, 3), (4, 6), (7, 9), (1, 15), (1, 3)]
         .into_iter()
         .map(|(min, max)| {
@@ -1253,9 +1254,87 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
     assert_eq!(
         partial_table.equi_join_distinct_estimate("k"),
         Some(Estimate::Capped {
+            point: 9,
+            point_source: Provenance::Distribution,
+            limit: 15,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3b. Partial endpoint witnessing on overlapping dense groups: every pair
+    // among [1,4], [2,5], [3,6] overlaps (weighted interval scheduling alone
+    // gets 4), while their dense endpoints witness 6 distinct values
+    // ({1, 2, 3, 4, 5, 6}) -> lower bound raises point to 6.
+    let partial_overlap = [(1, 4), (2, 5), (3, 6), (1, 15)]
+        .into_iter()
+        .map(|(min, max)| {
+            (
+                100,
+                Statistics::int32(Some(min), Some(max), Some(4), Some(0), false),
+            )
+        })
+        .collect();
+    let partial_overlap_table = build_source("message root { OPTIONAL INT32 k; }", partial_overlap);
+    assert_eq!(
+        partial_overlap_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
             point: 6,
             point_source: Provenance::Distribution,
             limit: 15,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3c. Sliding-window overlapping row groups (e.g. `cs_ship_date_sk` when
+    // table is sorted by `cs_sold_date_sk`, plus unsorted file order):
+    // [1,100], [50,150], [105,205], [160,260], [210,310] each with
+    // distinct_count=80. Disjoint chain [1,100], [105,205], [210,310] proves
+    // 240 distinct values regardless of row-group order.
+    let sliding = [(105, 205), (1, 100), (210, 310), (50, 150), (160, 260)]
+        .into_iter()
+        .map(|(min, max)| {
+            (
+                1000,
+                Statistics::int32(Some(min), Some(max), Some(80), Some(0), false),
+            )
+        })
+        .collect();
+    let sliding_table = build_source("message root { OPTIONAL INT32 k; }", sliding);
+    assert_eq!(
+        sliding_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 240,
+            point_source: Provenance::Distribution,
+            limit: 310,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3d. Touching integer boundaries out of order: [20,30], [1,10], [10,20],
+    // [10,10] (constant) with distinct_count 8, 8, 8, 1 -> touching chain
+    // shares at most 1 value at 10 and 1 at 20 -> 8 + 7 + 7 = 22.
+    let touching = [
+        (20, 30, 8),
+        (1, 10, 8),
+        (10, 20, 8),
+        (10, 10, 1),
+        (1, 30, 8),
+    ]
+    .into_iter()
+    .map(|(min, max, dc)| {
+        (
+            100,
+            Statistics::int32(Some(min), Some(max), Some(dc), Some(0), false),
+        )
+    })
+    .collect();
+    let touching_table = build_source("message root { OPTIONAL INT32 k; }", touching);
+    assert_eq!(
+        touching_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 22,
+            point_source: Provenance::Distribution,
+            limit: 30,
             limit_source: Provenance::ParquetFooter,
         })
     );
@@ -1410,38 +1489,40 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
 
     // 6. Truncated byte-array bounds (is_min_value_exact = false, is_max_value_exact = false)
     // must NOT be counted as witnessed distinct values, while exact byte-array
-    // bounds do witness their endpoints.
+    // bounds do witness their endpoints. Use mutually overlapping ranges so
+    // disjoint interval scheduling alone yields 2.
     use parquet::data_type::ByteArray;
     use parquet::data_type::FixedLenByteArray;
     use parquet::file::statistics::ValueStatistics;
-    let build_byte_array_table = |exact: bool| {
-        let groups: Vec<_> = [
-            ("k1a", "k1z"),
-            ("k2a", "k2z"),
-            ("k3a", "k3z"),
-            ("k1a", "k1z"),
-        ]
-        .into_iter()
-        .map(|(lo, hi)| {
-            (
-                100,
-                Statistics::ByteArray(
-                    ValueStatistics::new(
-                        Some(ByteArray::from(lo)),
-                        Some(ByteArray::from(hi)),
-                        Some(2),
-                        Some(0),
-                        false,
-                    )
-                    .with_min_is_exact(exact)
-                    .with_max_is_exact(exact),
-                ),
-            )
-        })
-        .collect();
+    let build_byte_array_table = |ranges: &[(&str, &str)], exact: bool| {
+        let groups: Vec<_> = ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                (
+                    100,
+                    Statistics::ByteArray(
+                        ValueStatistics::new(
+                            Some(ByteArray::from(lo)),
+                            Some(ByteArray::from(hi)),
+                            Some(2),
+                            Some(0),
+                            false,
+                        )
+                        .with_min_is_exact(exact)
+                        .with_max_is_exact(exact),
+                    ),
+                )
+            })
+            .collect();
         build_source("message root { OPTIONAL BINARY s (UTF8); }", groups)
     };
-    let truncated_table = build_byte_array_table(false);
+    let overlap_str_ranges = [
+        ("k1a", "k2z"),
+        ("k1b", "k3a"),
+        ("k2a", "k3z"),
+        ("k1a", "k2z"),
+    ];
+    let truncated_table = build_byte_array_table(&overlap_str_ranges, false);
     assert_eq!(
         truncated_table.column_stats("s").and_then(|c| c.min_value),
         Some(goose_ir::ScalarValue::Utf8("k1a".to_string()))
@@ -1455,13 +1536,44 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
             limit_source: Provenance::ParquetFooter,
         })
     );
-    let exact_str_table = build_byte_array_table(true);
+    let exact_str_table = build_byte_array_table(&overlap_str_ranges, true);
     assert_eq!(
         exact_str_table.equi_join_distinct_estimate("s"),
         Some(Estimate::Capped {
             point: 6,
             point_source: Provenance::Distribution,
             limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    // 6b. Strictly disjoint truncated byte-array bounds still prove disjointness
+    // (`hi_a < lo_b` implies `true_max_a < true_min_b`), whereas touching
+    // non-integer bounds (`hi_a == lo_b`) must NOT merge.
+    let disjoint_trunc = build_byte_array_table(
+        &[
+            ("k1a", "k1z"),
+            ("k2a", "k2z"),
+            ("k3a", "k3z"),
+            ("k1a", "k1z"),
+        ],
+        false,
+    );
+    assert_eq!(
+        disjoint_trunc.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 6,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    let touching_trunc = build_byte_array_table(&[("k1a", "k1z"), ("k1z", "k2z")], false);
+    assert_eq!(
+        touching_trunc.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 2,
+            point_source: Provenance::Distribution,
+            limit: 4,
             limit_source: Provenance::ParquetFooter,
         })
     );

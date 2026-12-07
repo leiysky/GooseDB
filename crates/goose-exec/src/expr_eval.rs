@@ -564,6 +564,49 @@ fn gather_try_result(
 }
 
 #[stacksafe]
+/// Returns `true` when evaluating `expr` through `eval_expr_with_active(..., active)`
+/// never triggers a runtime error on unselected rows.
+fn active_safe_arith_value(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+    match expr {
+        Expr::Column { .. } | Expr::Literal(_) => true,
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_arithmetic() => {
+            // `arith::eval_binary` masks unselected lanes to NULL before executing
+            // checked arithmetic, division, modulo, or decimal overflow checks.
+            active_safe_arith_value(left, schema) && active_safe_arith_value(right, schema)
+        }
+        _ => goose_function::expr_is_infallible(expr, Some(schema)),
+    }
+}
+
+/// Returns `true` when `filter_with` can evaluate `expr` directly on `active` without
+/// cloning and compacting the whole `RowVector` batch first.
+fn active_safe_filter_expr(expr: &Expr, schema: &goose_ir::Schema) -> bool {
+    match expr {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() || op.is_distinct_comparison() => {
+            let ty = |e: &Expr| e.data_type(schema).ok();
+            let untyped_null =
+                |e: &Expr| matches!(e, Expr::Literal(ScalarValue::Null(DataType::Null)));
+            let cmp_total = match (ty(left), ty(right)) {
+                (Some(a), Some(b)) => {
+                    a == b
+                        || (a.is_numeric() && b.is_numeric())
+                        || untyped_null(left)
+                        || untyped_null(right)
+                }
+                _ => false,
+            };
+            cmp_total
+                && active_safe_arith_value(left, schema)
+                && active_safe_arith_value(right, schema)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn filter_with<'a>(
     expr: &'a Expr,
     batch: &RowVector,
@@ -598,6 +641,7 @@ pub(crate) fn filter_with<'a>(
             }
         ) && act.active_count() < n
             && !goose_function::expr_is_infallible(expr, Some(&batch.schema))
+            && !active_safe_filter_expr(expr, &batch.schema)
         {
             let compact = batch.clone().with_selection(act.clone()).compact();
             let sub_sel = eval_filter_with_active(expr, &compact, None)?;
