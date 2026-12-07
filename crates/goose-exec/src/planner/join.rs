@@ -314,7 +314,29 @@ impl PhysicalPlanner<'_> {
                     .is_some_and(|(left, right)| left * 2.0 < right);
             let compact_groups =
                 join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, on);
-            if smaller_scan_build || should_flip_local_join(join_type, compact_groups, l_est, r_est)
+            // When an unfiltered right table scan is larger than the filtered/joined left
+            // subtree and the left payload is compact enough, flipping moves the large
+            // unfiltered scan onto the probe side (where it receives an exact runtime filter
+            // instead of materializing the full table into a hash table).
+            let build_mem =
+                |rows: f64, schema: &Schema| rows * (schema.nominal_row_bytes() as f64 + 24.0);
+            let smaller_subtree_vs_full_scan = join_type == JoinType::Inner
+                && filter.is_none()
+                && !compact_groups
+                && !matches!(left, LogicalPlan::Aggregate { .. })
+                && on.len() == 1
+                && matches!(
+                    &p_right,
+                    PhysicalPlan::Scan { spec } if spec.filters.is_empty()
+                )
+                && r_est.est_rows >= 1_000_000.0
+                && l_est.est_rows < r_est.est_rows
+                && l_est.est_rows < l_est.base_rows * 0.5
+                && build_mem(l_est.est_rows, &left.schema_ref())
+                    <= build_mem(r_est.est_rows, &right.schema_ref()) * 2.0;
+            if smaller_scan_build
+                || smaller_subtree_vs_full_scan
+                || should_flip_local_join(join_type, compact_groups, l_est, r_est)
             {
                 if let Some(flipped) = flip_join(
                     &p_left,

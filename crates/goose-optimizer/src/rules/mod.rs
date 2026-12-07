@@ -21,6 +21,7 @@ pub(crate) mod intersect_inputs;
 pub mod join_reorder;
 pub mod limit_pushdown;
 mod membership;
+pub(crate) mod narrow_join_project;
 mod outer;
 mod outer_aggregate;
 pub mod predicate_pushdown;

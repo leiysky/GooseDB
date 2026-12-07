@@ -32,6 +32,7 @@ use stacksafe::stacksafe;
 
 use crate::BinaryOp;
 use crate::Expr;
+use crate::ScalarFunc;
 use crate::ScalarValue;
 /// Logical table statistics exposed to the optimizer without binding `goose-ir`
 /// to storage or I/O implementations.
@@ -154,6 +155,28 @@ pub fn estimate_predicate_selectivity(expr: &Expr) -> f64 {
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => 0.33,
             _ => 0.50,
         },
+        Expr::ScalarFunction { func, args, .. }
+            if matches!(func, ScalarFunc::Like | ScalarFunc::Contains) =>
+        {
+            match func {
+                ScalarFunc::Contains => 0.20,
+                ScalarFunc::Like => match args.get(1) {
+                    Some(Expr::Literal(ScalarValue::Utf8(pat))) => {
+                        if !pat.is_empty() && pat.chars().all(|c| c == '%') {
+                            0.95
+                        } else if !pat.contains('%') && !pat.contains('_') {
+                            0.05
+                        } else if pat.starts_with('%') && pat.ends_with('%') && pat.len() > 2 {
+                            0.20
+                        } else {
+                            0.50
+                        }
+                    }
+                    _ => 0.50,
+                },
+                _ => unreachable!(),
+            }
+        }
         _ => 0.50,
     }
 }
@@ -204,12 +227,17 @@ pub fn estimate_join_cardinality_with_ndvs(
     filter: Option<&Expr>,
 ) -> CardinalityEstimate {
     use crate::JoinType;
-    // Use the most selective observed pair as the primary key domain. Additional
-    // equalities often correlate, so apply the same damped discount used in the cold estimate.
-    let known = key_ndvs
+    // Sort observed key NDV pairs from most selective to least selective. For
+    // multi-key equi-joins, combine distinct counts with exponential backoff
+    // (`d0 * d1^0.5 * d2^0.25 ...`) capped by each side's base row count so
+    // composite foreign-key joins (e.g. `(partkey, suppkey)`) do not explode
+    // while still respecting correlation on non-unique attributes.
+    let mut known_pairs: Vec<(f64, f64)> = key_ndvs
         .iter()
         .filter_map(|(left, right)| Some(((*left)? as f64, (*right)? as f64)))
-        .max_by(|(al, ar), (bl, br)| al.max(*ar).total_cmp(&bl.max(*br)));
+        .collect();
+    known_pairs.sort_by(|(al, ar), (bl, br)| br.max(*bl).total_cmp(&ar.max(*al)));
+    let known = known_pairs.first().copied();
     let unique_side = key_ndvs.iter().find_map(|(a, b)| match (a, b) {
         (Some(n), None) if *n as f64 >= 0.95 * l.base_rows => Some(l.base_rows),
         (None, Some(n)) if *n as f64 >= 0.95 * r.base_rows => Some(r.base_rows),
@@ -222,18 +250,59 @@ pub fn estimate_join_cardinality_with_ndvs(
             JoinType::Cross | JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn
         )
     {
-        let domain = known
+        fn damped_composite(ndvs: impl Iterator<Item = f64>, cap: f64) -> f64 {
+            let cap = cap.max(1.0);
+            let mut acc = 1.0_f64;
+            for (idx, d) in ndvs.enumerate() {
+                let d = d.max(1.0);
+                let factor = if idx == 0 {
+                    d
+                } else {
+                    d.powf(0.5_f64.powi(idx.min(4) as i32))
+                };
+                acc = (acc * factor).min(cap);
+            }
+            acc.max(1.0)
+        }
+        let single_max = known
             .map(|(nl, nr)| nl.max(nr))
             .or(unique_side)
             .unwrap_or(1.)
             .max(1.);
+        let (domain, coverage_denom, effective_nr, extra_keys) = if known_pairs.len() >= 2 {
+            let comp_l = damped_composite(known_pairs.iter().map(|(nl, _)| *nl), l.base_rows);
+            let comp_r = damped_composite(known_pairs.iter().map(|(_, nr)| *nr), r.base_rows);
+            let comp_domain = comp_l.min(comp_r);
+            if comp_domain > single_max {
+                (
+                    comp_domain,
+                    comp_l.max(comp_r),
+                    Some(comp_r),
+                    keys.saturating_sub(known_pairs.len()),
+                )
+            } else {
+                (
+                    single_max,
+                    single_max,
+                    known.map(|(_, nr)| nr),
+                    keys.saturating_sub(1),
+                )
+            }
+        } else {
+            (
+                single_max,
+                single_max,
+                known.map(|(_, nr)| nr),
+                keys.saturating_sub(1),
+            )
+        };
         let residual = filter.map_or(1.0, estimate_predicate_selectivity);
-        let coverage = known
-            .map_or((r.est_rows / r.base_rows.max(1.)).min(1.), |(_, nr)| {
-                nr.min(r.est_rows) / domain
+        let coverage = effective_nr
+            .map_or((r.est_rows / r.base_rows.max(1.)).min(1.), |nr| {
+                nr.min(r.est_rows) / coverage_denom
             })
             .clamp(0.0, 1.0);
-        let selectivity = extra_key_selectivity(keys.saturating_sub(1)) * residual;
+        let selectivity = extra_key_selectivity(extra_keys) * residual;
         let matched = l.est_rows * r.est_rows / domain * selectivity;
         let est_rows = match kind {
             JoinType::LeftSemi => l.est_rows * coverage * selectivity,
@@ -336,5 +405,74 @@ mod domain_tests {
         assert_eq!(rows(JoinType::Left, Some(&crate::lit(false))), 1000.);
         assert_eq!(estimate_group_count(150., &[Some(2), Some(3)]), 6.);
         assert_eq!(estimate_group_count(100., &[None]), 35.);
+    }
+
+    #[test]
+    fn composite_ndv_and_like_selectivity_preserve_left_anti_coverage() {
+        let like_expr = |pat: &str| Expr::ScalarFunction {
+            func: ScalarFunc::Like,
+            args: vec![crate::col("p_name"), crate::lit(pat)],
+            data_type: crate::DataType::Boolean,
+        };
+        assert_eq!(estimate_predicate_selectivity(&like_expr("%green%")), 0.20);
+        assert_eq!(estimate_predicate_selectivity(&like_expr("exact")), 0.05);
+        assert_eq!(estimate_predicate_selectivity(&like_expr("")), 0.05);
+        assert_eq!(estimate_predicate_selectivity(&like_expr("%")), 0.95);
+        assert_eq!(estimate_predicate_selectivity(&like_expr("Unknown%")), 0.50);
+        assert_eq!(
+            estimate_predicate_selectivity(&Expr::ScalarFunction {
+                func: ScalarFunc::Contains,
+                args: vec![crate::col("p_name"), crate::lit("green")],
+                data_type: crate::DataType::Boolean,
+            }),
+            0.20
+        );
+
+        // Composite FK -> PK Inner join: lineitem (30M) x filtered partsupp (0.8M / 4M)
+        // on (partkey: 1M/1M, suppkey: 50K/50K) uses composite PK domain 4M -> 6.0M.
+        let lineitem = CardinalityEstimate {
+            est_rows: 30_000_000.,
+            base_rows: 30_000_000.,
+        };
+        let partsupp_filtered = CardinalityEstimate {
+            est_rows: 800_000.,
+            base_rows: 4_000_000.,
+        };
+        let inner = estimate_join_cardinality_with_ndvs(
+            lineitem,
+            partsupp_filtered,
+            JoinType::Inner,
+            2,
+            &[
+                (Some(1_000_000), Some(1_000_000)),
+                (Some(50_000), Some(50_000)),
+            ],
+            None,
+        );
+        assert!((inner.est_rows - 6_000_000.).abs() < 1.0);
+
+        // Composite LeftAnti join: store_sales (288M) LeftAnti store_returns (28.8M)
+        // on (item: 204K, ticket: 24M/17M) must use max(comp_l, comp_r) = 288M for
+        // coverage (10% returned => ~90% survive), not min = 28.8M (which would give 0).
+        let store_sales = CardinalityEstimate {
+            est_rows: 288_000_000.,
+            base_rows: 288_000_000.,
+        };
+        let store_returns = CardinalityEstimate {
+            est_rows: 28_800_000.,
+            base_rows: 28_800_000.,
+        };
+        let anti = estimate_join_cardinality_with_ndvs(
+            store_sales,
+            store_returns,
+            JoinType::LeftAnti,
+            2,
+            &[
+                (Some(204_000), Some(204_000)),
+                (Some(24_000_000), Some(17_000_000)),
+            ],
+            None,
+        );
+        assert!((anti.est_rows - 259_200_000.).abs() < 1.0);
     }
 }
