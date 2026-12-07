@@ -26,9 +26,86 @@ use std::sync::Arc;
 
 use goose_ir::hash::TableMap;
 use goose_vector::RowVector;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
-pub(crate) type SharedSlabs = TableMap<(usize, usize), usize>;
+pub(crate) type SharedSlabs = TableMap<SlabKey, usize>;
+
+type SlabKey = (usize, usize);
+type AcquiredAndMissing = (Vec<SlabKey>, Vec<(SlabKey, usize)>);
+
+const SLAB_SHARDS: usize = 64;
+
+#[inline]
+fn try_inc_nonzero(refs: &AtomicUsize) -> bool {
+    let mut cur = refs.load(Ordering::Acquire);
+    while cur > 0 {
+        match refs.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+#[inline]
+fn try_dec_above_one(refs: &AtomicUsize) -> bool {
+    let mut cur = refs.load(Ordering::Acquire);
+    while cur > 1 {
+        match refs.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct SlabShard {
+    entries: RwLock<TableMap<(usize, usize), (AtomicUsize, usize)>>,
+}
+
+#[inline]
+fn slab_shard_idx(key: (usize, usize)) -> usize {
+    let mixed = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (key.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((mixed ^ (mixed >> 32)) as usize) & (SLAB_SHARDS - 1)
+}
+
+fn new_slab_shards() -> Box<[SlabShard; SLAB_SHARDS]> {
+    Box::new(std::array::from_fn(|_| SlabShard::default()))
+}
+
+fn group_by_shard<T: Copy>(
+    items: impl IntoIterator<Item = (usize, T)>,
+    cap: usize,
+) -> ([usize; SLAB_SHARDS + 1], Vec<T>) {
+    let mut raw = Vec::with_capacity(cap);
+    let mut counts = [0usize; SLAB_SHARDS];
+    for (s, item) in items {
+        counts[s] += 1;
+        raw.push((s, item));
+    }
+    let mut offsets = [0usize; SLAB_SHARDS + 1];
+    for s in 0..SLAB_SHARDS {
+        offsets[s + 1] = offsets[s] + counts[s];
+    }
+    let total = offsets[SLAB_SHARDS];
+    let mut grouped = Vec::with_capacity(total);
+    if total == 0 {
+        return (offsets, grouped);
+    }
+    let mut write_pos = [0usize; SLAB_SHARDS];
+    write_pos.copy_from_slice(&offsets[..SLAB_SHARDS]);
+    let first = raw[0].1;
+    grouped.resize(total, first);
+    for (s, item) in raw {
+        let idx = write_pos[s];
+        grouped[idx] = item;
+        write_pos[s] = idx + 1;
+    }
+    (offsets, grouped)
+}
 
 use crate::error::ExecError;
 use crate::spill_arbiter::SpillArbiter;
@@ -51,7 +128,7 @@ pub struct MemoryPool {
     parent: Option<Arc<MemoryPool>>,
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
-    slabs: Mutex<TableMap<(usize, usize), (usize, usize)>>,
+    slabs: Box<[SlabShard; SLAB_SHARDS]>,
 }
 
 impl MemoryPool {
@@ -67,7 +144,7 @@ impl MemoryPool {
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
-            slabs: Mutex::default(),
+            slabs: new_slab_shards(),
         })
     }
 
@@ -100,7 +177,7 @@ impl MemoryPool {
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
-            slabs: Mutex::default(),
+            slabs: new_slab_shards(),
         })
     }
 
@@ -215,6 +292,128 @@ impl MemoryPool {
             "MemoryPool underflow: released {bytes} bytes with only {prev} reserved"
         );
     }
+
+    fn try_acquire_existing_slabs(&self, slabs: &SharedSlabs) -> AcquiredAndMissing {
+        let mut acquired = Vec::with_capacity(slabs.len());
+        let mut missing = Vec::new();
+        if slabs.len() <= 8 {
+            for (&key, &bytes) in slabs {
+                let shard = &self.slabs[slab_shard_idx(key)];
+                let guard = shard.entries.read();
+                if let Some((refs, _)) = guard.get(&key) {
+                    if try_inc_nonzero(refs) {
+                        acquired.push(key);
+                        continue;
+                    }
+                }
+                missing.push((key, bytes));
+            }
+            return (acquired, missing);
+        }
+        let (offsets, grouped) = group_by_shard(
+            slabs
+                .iter()
+                .map(|(&key, &bytes)| (slab_shard_idx(key), (key, bytes))),
+            slabs.len(),
+        );
+        for s in 0..SLAB_SHARDS {
+            let slice = &grouped[offsets[s]..offsets[s + 1]];
+            if slice.is_empty() {
+                continue;
+            }
+            let guard = self.slabs[s].entries.read();
+            for &(key, bytes) in slice {
+                if let Some((refs, _)) = guard.get(&key) {
+                    if try_inc_nonzero(refs) {
+                        acquired.push(key);
+                        continue;
+                    }
+                }
+                missing.push((key, bytes));
+            }
+        }
+        (acquired, missing)
+    }
+
+    fn release_slab_keys(&self, keys: impl IntoIterator<Item = SlabKey>, count_hint: usize) {
+        if count_hint == 0 {
+            return;
+        }
+        if count_hint <= 8 {
+            for key in keys {
+                let shard = &self.slabs[slab_shard_idx(key)];
+                let released_fast = {
+                    let guard = shard.entries.read();
+                    guard
+                        .get(&key)
+                        .is_some_and(|(refs, _)| try_dec_above_one(refs))
+                };
+                if !released_fast {
+                    let mut guard = shard.entries.write();
+                    let remove_bytes = {
+                        let (refs, bytes) = guard.get(&key).expect("referenced slab");
+                        let prev = refs.fetch_sub(1, Ordering::AcqRel);
+                        debug_assert!(prev >= 1);
+                        (prev == 1).then_some(*bytes)
+                    };
+                    if let Some(bytes) = remove_bytes {
+                        guard.remove(&key);
+                        self.release(bytes);
+                    }
+                }
+            }
+            return;
+        }
+        let (offsets, grouped) = group_by_shard(
+            keys.into_iter().map(|key| (slab_shard_idx(key), key)),
+            count_hint,
+        );
+        let mut last_refs: Vec<(usize, SlabKey)> = Vec::new();
+        for s in 0..SLAB_SHARDS {
+            let slice = &grouped[offsets[s]..offsets[s + 1]];
+            if slice.is_empty() {
+                continue;
+            }
+            let guard = self.slabs[s].entries.read();
+            for &key in slice {
+                let ok = guard
+                    .get(&key)
+                    .is_some_and(|(refs, _)| try_dec_above_one(refs));
+                if !ok {
+                    last_refs.push((s, key));
+                }
+            }
+        }
+        let mut i = 0usize;
+        while i < last_refs.len() {
+            let s = last_refs[i].0;
+            let mut end = i + 1;
+            while end < last_refs.len() && last_refs[end].0 == s {
+                end += 1;
+            }
+            let mut guard = self.slabs[s].entries.write();
+            let mut freed = 0usize;
+            for &(_, key) in &last_refs[i..end] {
+                let remove_bytes = {
+                    let (refs, bytes) = guard.get(&key).expect("referenced slab");
+                    let prev = refs.fetch_sub(1, Ordering::AcqRel);
+                    debug_assert!(prev >= 1);
+                    (prev == 1).then_some(*bytes)
+                };
+                if let Some(bytes) = remove_bytes {
+                    guard.remove(&key);
+                    freed = freed.saturating_add(bytes);
+                }
+            }
+            self.release(freed);
+            i = end;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_slab_count(&self) -> usize {
+        self.slabs.iter().map(|s| s.entries.read().len()).sum()
+    }
 }
 
 impl Drop for MemoryPool {
@@ -260,15 +459,36 @@ impl MemoryReservation {
             .min(batches.iter().map(RowVector::exclusive_bytes).sum())
     }
 
+    pub(crate) fn slab_keys(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.slabs.keys().copied()
+    }
+
     /// Charge returned by dropping this reservation and any slabs it alone leases.
     pub(crate) fn releasable_charge(&self) -> usize {
         let Some(pool) = &self.pool else { return 0 };
-        let shared = pool.slabs.lock();
-        self.slabs
-            .keys()
-            .filter_map(|key| shared.get(key))
-            .filter(|(refs, _)| *refs == 1)
-            .fold(self.bytes, |total, (_, size)| total.saturating_add(*size))
+        if self.slabs.is_empty() {
+            return self.bytes;
+        }
+        let (offsets, grouped) = group_by_shard(
+            self.slabs.keys().map(|&key| (slab_shard_idx(key), key)),
+            self.slabs.len(),
+        );
+        let mut total = self.bytes;
+        for s in 0..SLAB_SHARDS {
+            let slice = &grouped[offsets[s]..offsets[s + 1]];
+            if slice.is_empty() {
+                continue;
+            }
+            let guard = pool.slabs[s].entries.read();
+            for &key in slice {
+                if let Some((refs, bytes)) = guard.get(&key) {
+                    if refs.load(Ordering::Acquire) == 1 {
+                        total = total.saturating_add(*bytes);
+                    }
+                }
+            }
+        }
+        total
     }
 
     pub(crate) fn pool(&self) -> Option<&Arc<MemoryPool>> {
@@ -290,36 +510,94 @@ impl MemoryReservation {
             return self.try_resize(private);
         }
         let pool = self.pool.as_ref().expect("metered state");
-        let mut shared = pool.slabs.lock();
-        let added = next
-            .iter()
-            .filter(|(key, _)| !shared.contains_key(key))
-            .map(|(_, bytes)| *bytes)
-            .fold(private.saturating_sub(self.bytes), usize::saturating_add);
-        let removed = self
+        // Fast path for `clear()` / `Drop`: release private bytes and drop slabs using shared read
+        // locks whenever another reservation still references them.
+        if next.is_empty() && private <= self.bytes {
+            let release_priv = self.bytes - private;
+            if release_priv > 0 {
+                pool.release(release_priv);
+                self.bytes = private;
+            }
+            let old = std::mem::take(&mut self.slabs);
+            let n = old.len();
+            pool.release_slab_keys(old.into_keys(), n);
+            return Ok(());
+        }
+
+        let removed_keys: Vec<(usize, usize)> = self
             .slabs
             .keys()
+            .copied()
             .filter(|key| !next.contains_key(key))
+            .collect();
+        let added_entries: Vec<((usize, usize), usize)> = next
+            .iter()
+            .filter(|(key, _)| !self.slabs.contains_key(*key))
+            .map(|(&key, &bytes)| (key, bytes))
+            .collect();
+
+        // Acquire write guards on all touched shards in strictly ascending shard order.
+        let mut shard_ids = Vec::with_capacity(removed_keys.len() + added_entries.len());
+        for &key in &removed_keys {
+            shard_ids.push(slab_shard_idx(key));
+        }
+        for &(key, _) in &added_entries {
+            shard_ids.push(slab_shard_idx(key));
+        }
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        let mut guards: Vec<_> = shard_ids
+            .iter()
+            .map(|&s| (s, pool.slabs[s].entries.write()))
+            .collect();
+
+        let added = added_entries
+            .iter()
+            .filter(|(key, _)| {
+                let s = slab_shard_idx(*key);
+                let pos = shard_ids.binary_search(&s).expect("locked shard");
+                !guards[pos].1.contains_key(key)
+            })
+            .map(|(_, bytes)| *bytes)
+            .fold(private.saturating_sub(self.bytes), usize::saturating_add);
+        let removed = removed_keys
+            .iter()
             .filter_map(|key| {
-                shared
+                let s = slab_shard_idx(*key);
+                let pos = shard_ids.binary_search(&s).expect("locked shard");
+                guards[pos]
+                    .1
                     .get(key)
-                    .filter(|(refs, _)| *refs == 1)
+                    .filter(|(refs, _)| refs.load(Ordering::Acquire) == 1)
                     .map(|(_, bytes)| *bytes)
             })
             .fold(self.bytes.saturating_sub(private), usize::saturating_add);
         // Reserve the net growth before publishing either refcount change.
         pool.try_reserve(added.saturating_sub(removed), self.label)?;
-        for key in self.slabs.keys().filter(|key| !next.contains_key(key)) {
-            let (refs, _) = shared.get_mut(key).expect("referenced slab");
-            *refs -= 1;
-            if *refs == 0 {
-                shared.remove(key);
+        for &key in &removed_keys {
+            let s = slab_shard_idx(key);
+            let pos = shard_ids.binary_search(&s).expect("locked shard");
+            let remove = {
+                let (refs, _) = guards[pos].1.get(&key).expect("referenced slab");
+                let prev = refs.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(prev >= 1);
+                prev == 1
+            };
+            if remove {
+                guards[pos].1.remove(&key);
             }
         }
-        for (&key, &bytes) in next.iter().filter(|(key, _)| !self.slabs.contains_key(key)) {
-            shared.entry(key).or_insert((0, bytes)).0 += 1;
+        for &(key, bytes) in &added_entries {
+            let s = slab_shard_idx(key);
+            let pos = shard_ids.binary_search(&s).expect("locked shard");
+            if let Some((refs, _)) = guards[pos].1.get(&key) {
+                refs.fetch_add(1, Ordering::AcqRel);
+            } else {
+                guards[pos].1.insert(key, (AtomicUsize::new(1), bytes));
+            }
         }
         pool.release(removed.saturating_sub(added));
+        drop(guards);
         self.bytes = private;
         self.slabs = next;
         Ok(())
@@ -337,25 +615,76 @@ impl MemoryReservation {
         let Some(pool) = &self.pool else {
             return Ok(());
         };
-        let mut shared = pool.slabs.lock();
-        let new_bytes = slabs
-            .iter()
-            .filter(|(key, _)| !shared.contains_key(key))
-            .fold(private, |sum, (_, bytes)| sum.saturating_add(*bytes));
-        let transfer = donor.as_ref().map_or(0, |donor| {
+        if let Some(donor) = &donor {
             debug_assert!(donor
                 .pool
                 .as_ref()
                 .is_some_and(|source| Arc::ptr_eq(pool, source)));
-            donor.bytes.min(new_bytes)
-        });
-        pool.try_reserve(new_bytes - transfer, self.label)?;
+        }
+        if slabs.is_empty() {
+            let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(private));
+            pool.try_reserve(private - transfer, self.label)?;
+            if let Some(donor) = donor {
+                donor.bytes -= transfer;
+            }
+            self.bytes = private;
+            return Ok(());
+        }
+
+        // Fast path: increment refcounts of already-tracked slabs under shared read locks.
+        let (acquired, missing) = pool.try_acquire_existing_slabs(&slabs);
+        if missing.is_empty() {
+            let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(private));
+            if let Err(err) = pool.try_reserve(private - transfer, self.label) {
+                let n = acquired.len();
+                pool.release_slab_keys(acquired, n);
+                return Err(err);
+            }
+            if let Some(donor) = donor {
+                donor.bytes -= transfer;
+            }
+            self.bytes = private;
+            self.slabs = slabs;
+            return Ok(());
+        }
+
+        // Slow path: acquire write locks only for shards containing new slabs, in ascending order.
+        let mut shard_ids: Vec<usize> = missing.iter().map(|&(k, _)| slab_shard_idx(k)).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        let mut guards: Vec<_> = shard_ids
+            .iter()
+            .map(|&s| (s, pool.slabs[s].entries.write()))
+            .collect();
+
+        let new_bytes = missing
+            .iter()
+            .filter(|(key, _)| {
+                let s = slab_shard_idx(*key);
+                let pos = shard_ids.binary_search(&s).expect("locked shard");
+                !guards[pos].1.contains_key(key)
+            })
+            .fold(private, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(new_bytes));
+        if let Err(err) = pool.try_reserve(new_bytes - transfer, self.label) {
+            drop(guards);
+            let n = acquired.len();
+            pool.release_slab_keys(acquired, n);
+            return Err(err);
+        }
         if let Some(donor) = donor {
             donor.bytes -= transfer;
         }
-        for (&key, &bytes) in &slabs {
-            shared.entry(key).or_insert((0, bytes)).0 += 1;
+        for &(key, bytes) in &missing {
+            let s = slab_shard_idx(key);
+            let pos = shard_ids.binary_search(&s).expect("locked shard");
+            if let Some((refs, _)) = guards[pos].1.get(&key) {
+                refs.fetch_add(1, Ordering::AcqRel);
+            } else {
+                guards[pos].1.insert(key, (AtomicUsize::new(1), bytes));
+            }
         }
+        drop(guards);
         self.bytes = private;
         self.slabs = slabs;
         Ok(())
@@ -603,5 +932,141 @@ mod tests {
         assert_eq!(pool.reserved_bytes(), 30);
         drop(donor);
         assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(pool.live_slab_count(), 0);
+    }
+
+    #[test]
+    fn sixteen_thread_shared_slab_push_pop_drop_returns_pool_counts_to_zero() {
+        let pool = MemoryPool::new(512 * 1024 * 1024);
+        // Simulate a materialized CTE holding 128 shared slabs while 16 consumers repeatedly
+        // push/pop/resize/drop overlapping shared and ephemeral slabs (forcing both shared
+        // read-lock fast paths and concurrent 1<->0 write-lock transitions).
+        let cte_slabs: SharedSlabs = (1usize..=128)
+            .map(|id| ((id * 64, 4096 + (id % 7) * 512), 4096 + (id % 7) * 512))
+            .collect();
+        let mut cte_anchor = MemoryReservation::new(Some(Arc::clone(&pool)), "cte_anchor");
+        cte_anchor
+            .charge_batch(1024, cte_slabs.clone(), None)
+            .unwrap();
+
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for tid in 0..16usize {
+                let pool = Arc::clone(&pool);
+                let cte_slabs = &cte_slabs;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mut retained: Vec<MemoryReservation> = Vec::with_capacity(8);
+                    for iter in 0..400usize {
+                        // Mix CTE-anchored slabs (fast path) with ephemeral slabs shared across
+                        // threads (racing 0->1 and 1->0 transitions across shards).
+                        let mut batch_slabs = SharedSlabs::default();
+                        let base = (tid * 13 + iter * 7) % 128;
+                        for j in 0..24usize {
+                            let id = ((base + j) % 128) + 1;
+                            let size = 4096 + (id % 7) * 512;
+                            batch_slabs.insert((id * 64, size), size);
+                        }
+                        for e in 0..6usize {
+                            let eid = 10_000 + ((iter + e + tid) % 32);
+                            let esize = 2048 + (eid % 5) * 256;
+                            batch_slabs.insert((eid * 64, esize), esize);
+                        }
+
+                        let mut donor = MemoryReservation::new(Some(Arc::clone(&pool)), "donor");
+                        donor.try_grow(512).unwrap();
+                        let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "collect");
+                        res.charge_batch(768, batch_slabs, Some(&mut donor))
+                            .unwrap();
+
+                        if iter % 5 == 0 {
+                            let _ = res.releasable_charge();
+                        }
+                        if iter % 4 == 0 {
+                            // Exercise multi-shard atomic `resize_state` replacing ephemeral slabs.
+                            let mut next = SharedSlabs::default();
+                            for (&k, &v) in cte_slabs.iter().take(16) {
+                                next.insert(k, v);
+                            }
+                            let eid = 20_000 + ((tid * 17 + iter) % 24);
+                            next.insert((eid * 64, 1024), 1024);
+                            res.resize_state(384, next).unwrap();
+                        }
+                        if iter % 7 == 0 {
+                            res.shrink_to(128, SharedSlabs::default());
+                        }
+                        retained.push(res);
+                        if retained.len() >= 6 {
+                            let popped = retained.swap_remove(iter % retained.len());
+                            drop(popped);
+                        }
+                        drop(donor);
+                    }
+                    drop(retained);
+                });
+            }
+        });
+
+        let expected_cte_bytes: usize = 1024 + cte_slabs.values().sum::<usize>();
+        assert_eq!(pool.reserved_bytes(), expected_cte_bytes);
+        assert_eq!(pool.live_slab_count(), cte_slabs.len());
+        drop(cte_anchor);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(pool.live_slab_count(), 0);
+    }
+
+    #[test]
+    fn sixteen_thread_tight_limit_rollback_stress_preserves_budget_and_zeros_out() {
+        let limit = 256 * 1024;
+        let pool = MemoryPool::new(limit);
+        let rejected = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(16);
+
+        std::thread::scope(|scope| {
+            for tid in 0..16usize {
+                let pool = Arc::clone(&pool);
+                let rejected = &rejected;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for iter in 0..300usize {
+                        let mut slabs = SharedSlabs::default();
+                        for j in 0..4usize {
+                            let id = 1 + ((tid * 5 + iter + j) % 24);
+                            let sz = 16 * 1024;
+                            slabs.insert((id * 128, sz), sz);
+                        }
+                        let mut donor = MemoryReservation::new(Some(Arc::clone(&pool)), "donor");
+                        let _ = donor.try_grow(4096);
+                        let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "tight");
+                        match res.charge_batch(8192, slabs, Some(&mut donor)) {
+                            Ok(()) => {
+                                let mut replacement = SharedSlabs::default();
+                                let rid = 100 + ((tid + iter) % 16);
+                                replacement.insert((rid * 128, 32 * 1024), 32 * 1024);
+                                if res.resize_state(12 * 1024, replacement).is_err() {
+                                    rejected.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(err) => {
+                                assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+                                rejected.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        drop(res);
+                        drop(donor);
+                    }
+                });
+            }
+        });
+
+        assert!(
+            rejected.load(Ordering::Relaxed) > 0,
+            "tight-limit stress test must exercise rollback paths"
+        );
+        assert!(pool.peak_bytes() <= limit);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(pool.live_slab_count(), 0);
     }
 }

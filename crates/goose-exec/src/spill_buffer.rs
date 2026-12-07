@@ -693,7 +693,7 @@ impl SpillableBatchBuffer {
                 .zip(self.soft_limit)
                 .is_none_or(|(live, cap)| live <= cap);
             let spill = if fits_soft_limit {
-                match reservation.charge_batch(private, slabs.clone(), donor) {
+                match reservation.charge_batch(private, slabs, donor) {
                     Ok(()) => false,
                     Err(err)
                         if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>
@@ -717,7 +717,7 @@ impl SpillableBatchBuffer {
             } else {
                 if let Some(live_bytes) = live_bytes {
                     self.memory_bytes = live_bytes;
-                    self.slabs.extend(slabs.into_keys());
+                    self.slabs.extend(reservation.slab_keys());
                 }
                 self.in_memory.push_back(BufferedBatch {
                     batch,
