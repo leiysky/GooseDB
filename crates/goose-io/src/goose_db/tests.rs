@@ -1787,7 +1787,8 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
     buf.extend_from_slice(&0u16.to_le_bytes()); // incompat_flags = 0
     buf.extend_from_slice(&7u16.to_le_bytes()); // compat_flags = 7 (ignored)
     buf.extend_from_slice(&1u32.to_le_bytes()); // page_count = 1
-                                                // Entry fixed 26 bytes + 4 extra bytes:
+
+    // Entry fixed 26 bytes + 4 extra bytes:
     buf.extend_from_slice(&0u32.to_le_bytes()); // rel_offset
     buf.extend_from_slice(&16u32.to_le_bytes()); // compressed_len
     buf.extend_from_slice(&16u32.to_le_bytes()); // uncompressed_len
@@ -1797,7 +1798,8 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
     buf.push(PageEncoding::Plain as u8);
     buf.push(PageCodec::None as u8);
     buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // future extra fixed field
-                                                      // Variable stats block: TLV1 (kind=99, len=5) + TLV2 (kind=1, len=4, unknown minmax tag=77)
+
+    // Variable stats block: TLV1 (kind=99, len=5) + TLV2 (kind=1, len=4, unknown tag=77)
     let stats_payload: Vec<u8> = vec![
         99, 5, 0, 1, 2, 3, 4, 5, // unknown stat_kind 99
         1, 4, 0, 77, 0xAA, 0xBB, 0xCC, // minmax with unknown tag 77 -> degrades to None
