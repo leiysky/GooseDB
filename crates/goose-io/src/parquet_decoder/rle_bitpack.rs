@@ -2596,6 +2596,7 @@ mod tests {
 
     #[test]
     fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
+        use goose_ir::ErrorCode;
         for (bw, dict_len) in [
             (1u8, 2usize),
             (2, 3),
@@ -2661,5 +2662,59 @@ mod tests {
         assert!(
             append_dense_dict_ids(&packed_full, 2, 64, 3, &all_rows, 0, 0, &mut out_full).is_err()
         );
+
+        // Truncated bit-packed runs for every specialized width (1, 2, 4, 6, 8, 12) must return
+        // DataCorruption from both `append_dense_dict_ids` and `visit_dict_range` (never panic or
+        // read OOB), while minimal unpadded tail runs of exact meaningful byte length succeed.
+        for (bw, dict_len) in [
+            (1u8, 2usize),
+            (2, 3),
+            (4, 11),
+            (6, 50),
+            (8, 200),
+            (12, 2500),
+        ] {
+            // 1. Exact 64-row run truncated by 1 byte and by half the payload.
+            let ids64: Vec<u32> = (0..64).map(|i| (i % dict_len) as u32).collect();
+            let mut full_run = Vec::new();
+            encode_bitpacked_run(&ids64, bw, &mut full_run);
+            let rows64: Vec<u32> = (0..64).map(|i| i as u32).collect();
+            for cut in [1usize, (4 * usize::from(bw)).min(full_run.len() - 1)] {
+                let trunc = &full_run[..full_run.len() - cut];
+                let mut out_t = MutableBuffer::with_capacity(64);
+                let err = append_dense_dict_ids(trunc, bw, 64, dict_len, &rows64, 0, 0, &mut out_t)
+                    .expect_err("truncated run must error in append_dense_dict_ids");
+                assert_eq!(err.code, ErrorCode::DataCorruption, "bw={bw} cut={cut}");
+                let err_v = visit_dict_range(trunc, bw, 64, 0, 64, dict_len, |_| {})
+                    .expect_err("truncated run must error in visit_dict_range");
+                assert_eq!(err_v.code, ErrorCode::DataCorruption, "bw={bw} cut={cut}");
+            }
+
+            // 2. Unpadded 35-row run (only meaningful bytes present, fewer than 5 full groups).
+            let ids35: Vec<u32> = (0..35).map(|i| ((i * 7 + 1) % dict_len) as u32).collect();
+            let mut run35 = Vec::new();
+            encode_bitpacked_run(&ids35, bw, &mut run35);
+            let header_len = run35.len() - 5 * usize::from(bw);
+            let min_bytes = (35 * usize::from(bw)).div_ceil(8);
+            let exact_tail = &run35[..header_len + min_bytes];
+            let rows35: Vec<u32> = (0..35).map(|i| i as u32).collect();
+            let mut out35 = MutableBuffer::with_capacity(35);
+            append_dense_dict_ids(exact_tail, bw, 35, dict_len, &rows35, 0, 0, &mut out35).unwrap();
+            assert_eq!(out35.as_slice(), ids35.as_slice(), "exact tail bw={bw}");
+            // Dropping 1 more byte below meaningful bits must fail cleanly.
+            let mut out35_bad = MutableBuffer::with_capacity(35);
+            let err35 = append_dense_dict_ids(
+                &exact_tail[..exact_tail.len() - 1],
+                bw,
+                35,
+                dict_len,
+                &rows35,
+                0,
+                0,
+                &mut out35_bad,
+            )
+            .expect_err("short tail must error");
+            assert_eq!(err35.code, ErrorCode::DataCorruption, "short tail bw={bw}");
+        }
     }
 }
