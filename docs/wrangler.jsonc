@@ -1,6 +1,9 @@
 {
   "name": "goosedb",
   "compatibility_date": "2026-12-01",
+  "build": {
+    "command": "npm run build"
+  },
   "assets": {
     "directory": ".vitepress/dist",
     "not_found_handling": "404-page"
