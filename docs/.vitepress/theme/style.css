@@ -1449,15 +1449,38 @@ body .VPLocalSearchBox .shell {
 }
 
 /* =========================================================================
- * Architecture Diagrams (ArchDiagram.vue)
+ * Architecture Diagrams (ArchDiagram.vue) — Figma / Linear Dot-Grid Aesthetic
  * ========================================================================= */
 .arch-diagram-card {
+  --arch-border: #d8dee7;
+  --arch-border-subtle: #e5e9f0;
+  --arch-canvas-bg: #f6f8fa;
+  --arch-canvas-dot: rgba(15, 23, 42, 0.13);
+  --arch-card-bg: #ffffff;
+  --arch-card-subtle: #f8fafc;
+  --arch-card-border: #d0d7e2;
+  --arch-edge: #94a3b8;
+  --arch-shadow-outer: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.06);
   margin: 22px 0;
-  border: var(--bw) solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
+  border: 1px solid var(--arch-border);
+  border-radius: 12px;
+  background: var(--arch-card-bg);
+  box-shadow: var(--arch-shadow-outer);
   overflow: hidden;
+  font-family: var(--font-sans);
+}
+
+html[data-palette="dark"] .arch-diagram-card,
+html.dark .arch-diagram-card {
+  --arch-border: #252c37;
+  --arch-border-subtle: #1e2530;
+  --arch-canvas-bg: #0d1016;
+  --arch-canvas-dot: rgba(255, 255, 255, 0.11);
+  --arch-card-bg: #151a22;
+  --arch-card-subtle: #19202a;
+  --arch-card-border: #2a3340;
+  --arch-edge: #525f73;
+  --arch-shadow-outer: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 26px rgba(0, 0, 0, 0.38);
 }
 
 .arch-diagram-hd {
@@ -1466,9 +1489,9 @@ body .VPLocalSearchBox .shell {
   align-items: center;
   justify-content: space-between;
   gap: 10px 18px;
-  padding: 12px 16px;
-  border-bottom: var(--bw) solid var(--border);
-  background: var(--surface-subtle);
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--arch-border-subtle);
+  background: var(--arch-card-bg);
 }
 
 .arch-diagram-hd-main {
@@ -1485,27 +1508,27 @@ body .VPLocalSearchBox .shell {
 .arch-diagram-badge {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border: var(--bw) solid var(--border);
-  border-radius: 3px;
-  background: var(--surface);
+  padding: 1px 7px;
+  border: 1px solid var(--arch-border);
+  border-radius: 5px;
+  background: var(--arch-canvas-bg);
   color: var(--brand-text);
-  font: 800 10px/1.4 var(--font-mono);
-  letter-spacing: normal;
+  font: 700 10px/1.45 var(--font-mono);
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   white-space: nowrap;
 }
 
 .arch-diagram-title {
   color: var(--ink);
-  font: 800 14px/1.3 var(--font-display);
+  font: 700 15px/1.3 var(--font-sans);
   letter-spacing: normal;
 }
 
 .arch-diagram-sub {
   margin: 3px 0 0 !important;
   color: var(--ink-muted);
-  font: 400 12px/1.45 var(--font-sans);
+  font: 400 12px/1.4 var(--font-sans);
   letter-spacing: normal;
 }
 
@@ -1533,65 +1556,71 @@ body .VPLocalSearchBox .shell {
 
 .arch-legend-swatch.is-solid {
   width: 16px;
-  height: 2px;
-  background: var(--border);
+  height: 1.5px;
+  border-radius: 1px;
+  background: var(--arch-edge);
 }
 
 .arch-legend-swatch.is-dashed {
   width: 16px;
   height: 0;
-  border-top: 2px dashed var(--ink-muted);
+  border-top: 1.5px dashed var(--arch-edge);
 }
 
 .arch-legend-swatch.is-accent {
   width: 16px;
   height: 2px;
+  border-radius: 1px;
   background: var(--brand-text);
 }
 
 .arch-legend-swatch.is-zone {
   width: 12px;
   height: 10px;
-  border: 1.5px dashed var(--border);
-  border-radius: 2px;
-  background: var(--surface-subtle);
+  border: 1px dashed var(--arch-card-border);
+  border-radius: 3px;
+  background: var(--arch-card-bg);
 }
 
 .arch-legend-swatch.is-boundary {
   width: 16px;
   height: 0;
-  border-top: 2px dashed var(--warn);
+  border-top: 1.5px dashed var(--warn);
 }
 
 .arch-legend-swatch.is-box-accent {
   width: 12px;
   height: 10px;
-  border: 1.5px solid var(--brand-text);
-  border-radius: 2px;
+  border: 1px solid var(--brand-text);
+  border-radius: 3px;
   background: var(--accent-soft);
 }
 
 .arch-legend-swatch.is-box-storage {
   width: 12px;
   height: 10px;
-  border: 1.5px solid var(--info);
-  border-radius: 2px;
+  border: 1px solid var(--info);
+  border-radius: 3px;
   background: var(--info-soft);
 }
 
 .arch-legend-swatch.is-box-warn {
   width: 12px;
   height: 10px;
-  border: 1.5px solid var(--warn);
-  border-radius: 2px;
+  border: 1px solid var(--warn);
+  border-radius: 3px;
   background: var(--warn-soft);
 }
 
+/* Figma / Linear 16px dot-grid canvas */
 .arch-diagram-scroll {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  background: var(--bg);
-  padding: 6px;
+  background-color: var(--arch-canvas-bg);
+  background-image: radial-gradient(circle, var(--arch-canvas-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+  background-position: 8px 8px;
+  padding: 12px;
 }
 
 .arch-diagram-svg {
@@ -1607,9 +1636,9 @@ body .VPLocalSearchBox .shell {
   letter-spacing: normal;
 }
 
-/* Arrowheads & Edges */
-.arch-arrow-fill-solid { fill: var(--border); }
-.arch-arrow-fill-dashed { fill: var(--ink-muted); }
+/* Arrowheads & Connectors */
+.arch-arrow-fill-solid { fill: var(--arch-edge); }
+.arch-arrow-fill-dashed { fill: var(--arch-edge); }
 .arch-arrow-fill-accent { fill: var(--brand-text); }
 
 .arch-edge-path {
@@ -1618,148 +1647,155 @@ body .VPLocalSearchBox .shell {
 }
 
 .arch-edge-path.style-solid {
-  stroke: var(--border);
-  stroke-width: 1.65;
+  stroke: var(--arch-edge);
+  stroke-width: 1.5;
 }
 
 .arch-edge-path.style-dashed {
-  stroke: var(--ink-muted);
+  stroke: var(--arch-edge);
   stroke-width: 1.5;
-  stroke-dasharray: 5 4;
+  stroke-dasharray: 4 3;
 }
 
 .arch-edge-path.style-accent {
   stroke: var(--brand-text);
-  stroke-width: 2;
+  stroke-width: 1.65;
 }
 
 .arch-edge-label-bg {
-  fill: var(--surface);
-  stroke: var(--border-soft);
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-border);
   stroke-width: 1;
 }
 
 .arch-edge-label.style-accent .arch-edge-label-bg {
   stroke: var(--brand-text);
+  stroke-opacity: 0.5;
 }
 
 .arch-edge-label-text {
   fill: var(--ink-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .arch-edge-label.style-accent .arch-edge-label-text {
   fill: var(--brand-text);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 /* Topology Zones */
 .arch-zone-rect {
-  fill: var(--surface-subtle);
-  fill-opacity: 0.45;
-  stroke: var(--border);
-  stroke-width: 1.35;
-  stroke-dasharray: 5 4;
+  fill: var(--arch-card-bg);
+  fill-opacity: 0.44;
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
 }
 
 .arch-zone.tone-dashed .arch-zone-rect {
-  fill: var(--surface);
-  fill-opacity: 0.45;
-  stroke: var(--ink-muted);
+  fill: var(--arch-card-bg);
+  fill-opacity: 0.32;
+  stroke: var(--arch-card-border);
 }
 
 .arch-zone.tone-accent .arch-zone-rect {
   fill: var(--accent-soft);
-  fill-opacity: 0.45;
+  fill-opacity: 0.3;
   stroke: var(--brand-text);
+  stroke-opacity: 0.45;
 }
 
 .arch-zone.tone-warn .arch-zone-rect {
   fill: var(--warn-soft);
-  fill-opacity: 0.45;
+  fill-opacity: 0.3;
   stroke: var(--warn);
+  stroke-opacity: 0.5;
 }
 
 .arch-zone-pill {
-  fill: var(--surface);
-  stroke: var(--border);
-  stroke-width: 1.25;
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
 }
 
 .arch-zone-label {
-  fill: var(--ink);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 800;
+  fill: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .arch-zone-badge-bg {
-  fill: var(--surface-subtle);
-  stroke: var(--border-soft);
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-border-subtle);
   stroke-width: 1;
 }
 
 .arch-zone-badge {
-  fill: var(--ink-2);
+  fill: var(--ink-muted);
   font-family: var(--font-mono);
   font-size: 9.5px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* Layer Bands */
 .arch-band-rect {
-  fill: var(--surface);
-  stroke: var(--border-soft);
-  stroke-width: 1.35;
+  fill: var(--arch-card-bg);
+  fill-opacity: 0.56;
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
 }
 
 .arch-band.tone-subtle .arch-band-rect {
-  fill: var(--surface-subtle);
-  fill-opacity: 0.55;
+  fill: var(--arch-card-bg);
+  fill-opacity: 0.44;
+  stroke: var(--arch-card-border);
 }
 
 .arch-band.tone-accent .arch-band-rect {
   fill: var(--accent-soft);
-  fill-opacity: 0.42;
+  fill-opacity: 0.3;
   stroke: var(--brand-text);
-  stroke-opacity: 0.5;
+  stroke-opacity: 0.42;
 }
 
 .arch-band.tone-dashed .arch-band-rect {
   fill: transparent;
-  stroke: var(--ink-muted);
+  stroke: var(--arch-card-border);
   stroke-dasharray: 4 3;
 }
 
 .arch-band-sep {
-  stroke: var(--border-soft);
+  stroke: var(--arch-border-subtle);
   stroke-width: 1;
 }
 
 .arch-band-title {
   fill: var(--ink);
-  font-family: var(--font-display);
+  font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 600;
 }
 
 .arch-band-tag-bg {
-  fill: var(--surface);
-  stroke: var(--border-soft);
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-border);
   stroke-width: 1;
 }
 
 .arch-band.tone-accent .arch-band-tag-bg {
   stroke: var(--brand-text);
+  stroke-opacity: 0.5;
 }
 
 .arch-band-tag {
-  fill: var(--ink-2);
+  fill: var(--ink-muted);
   font-family: var(--font-mono);
   font-size: 9px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .arch-band.tone-accent .arch-band-tag {
@@ -1769,37 +1805,29 @@ body .VPLocalSearchBox .shell {
 /* Strict Boundary Dividers */
 .arch-divider-line {
   stroke: var(--warn);
-  stroke-width: 1.6;
-  stroke-dasharray: 6 4;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
 }
 
-.arch-divider-line-sub {
-  stroke: var(--warn);
-  stroke-width: 1;
-  stroke-opacity: 0.4;
-}
-
-.arch-divider.tone-accent .arch-divider-line,
-.arch-divider.tone-accent .arch-divider-line-sub {
+.arch-divider.tone-accent .arch-divider-line {
   stroke: var(--brand-text);
 }
 
-.arch-divider.tone-border .arch-divider-line,
-.arch-divider.tone-border .arch-divider-line-sub {
-  stroke: var(--border);
+.arch-divider.tone-border .arch-divider-line {
+  stroke: var(--arch-edge);
 }
 
 .arch-divider-pill {
-  fill: var(--surface);
+  fill: var(--arch-card-bg);
   stroke: var(--warn);
-  stroke-width: 1.5;
+  stroke-width: 1;
 }
 
 .arch-divider-text {
   fill: var(--warn);
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 800;
+  font-size: 10px;
+  font-weight: 700;
 }
 
 .arch-divider.tone-accent .arch-divider-pill {
@@ -1810,125 +1838,140 @@ body .VPLocalSearchBox .shell {
   fill: var(--brand-text);
 }
 
-/* Boxes & Nodes */
-.arch-box-shadow {
-  fill: var(--shadow);
-  fill-opacity: 0.14;
-}
-
-html[data-palette="dark"] .arch-box-shadow,
-html.dark .arch-box-shadow {
-  fill-opacity: 0.45;
-}
-
+/* Cards & Nodes (1px thin border + soft SVG ambient shadow) */
 .arch-box-base {
-  fill: var(--surface);
+  fill: var(--arch-card-bg);
 }
 
 .arch-box-rect {
-  fill: var(--surface);
-  stroke: var(--border);
-  stroke-width: 1.5;
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
 }
 
 .arch-box.tone-subtle .arch-box-rect {
-  fill: var(--surface-subtle);
-  stroke: var(--border);
+  fill: var(--arch-card-subtle);
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
 }
 
 .arch-box.tone-accent .arch-box-rect {
   fill: var(--accent-soft);
+  fill-opacity: 0.65;
   stroke: var(--brand-text);
-  stroke-width: 1.75;
+  stroke-opacity: 0.72;
+  stroke-width: 1.2;
 }
 
 .arch-box.tone-storage .arch-box-rect {
   fill: var(--info-soft);
+  fill-opacity: 0.62;
   stroke: var(--info);
-  stroke-width: 1.6;
+  stroke-opacity: 0.68;
+  stroke-width: 1.2;
 }
 
 .arch-box.tone-info .arch-box-rect {
   fill: var(--info-soft);
+  fill-opacity: 0.55;
   stroke: var(--info);
-  stroke-width: 1.5;
+  stroke-opacity: 0.6;
+  stroke-width: 1;
 }
 
 .arch-box.tone-warn .arch-box-rect {
   fill: var(--warn-soft);
+  fill-opacity: 0.68;
   stroke: var(--warn);
-  stroke-width: 1.65;
+  stroke-opacity: 0.75;
+  stroke-width: 1.2;
 }
 
 .arch-box.tone-dashed .arch-box-rect {
-  fill: var(--surface);
-  stroke: var(--ink-muted);
-  stroke-width: 1.35;
+  fill: var(--arch-card-bg);
+  fill-opacity: 0.85;
+  stroke: var(--arch-card-border);
+  stroke-width: 1;
   stroke-dasharray: 4 3;
 }
 
 .arch-storage-glyph {
   fill: none;
   stroke: var(--info);
-  stroke-width: 1.35;
+  stroke-width: 1.2;
+  stroke-opacity: 0.85;
 }
 
 .arch-step-bg {
-  fill: var(--ink);
-}
-
-.arch-box.tone-accent .arch-step-bg {
-  fill: var(--accent);
-}
-
-.arch-step-text {
-  fill: var(--surface);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 800;
-}
-
-.arch-box.tone-accent .arch-step-text {
-  fill: var(--accent-ink);
-}
-
-.arch-box-title {
-  fill: var(--ink);
-  font-family: var(--font-display);
-  font-size: 13.5px;
-  font-weight: 800;
-}
-
-.arch-tag-bg {
-  fill: var(--surface-subtle);
-  stroke: var(--border-soft);
+  fill: var(--arch-canvas-bg);
+  stroke: var(--arch-card-border);
   stroke-width: 1;
 }
 
-.arch-box.tone-accent .arch-tag-bg {
-  fill: var(--surface);
+.arch-box.tone-accent .arch-step-bg {
+  fill: var(--arch-card-bg);
   stroke: var(--brand-text);
-  stroke-opacity: 0.65;
+  stroke-opacity: 0.45;
 }
 
-.arch-box.tone-storage .arch-tag-bg,
-.arch-box.tone-info .arch-tag-bg {
-  fill: var(--surface);
+.arch-box.tone-storage .arch-step-bg {
+  fill: var(--arch-card-bg);
   stroke: var(--info);
-  stroke-opacity: 0.55;
+  stroke-opacity: 0.45;
 }
 
-.arch-box.tone-warn .arch-tag-bg {
-  fill: var(--surface);
-  stroke: var(--warn);
-  stroke-opacity: 0.65;
-}
-
-.arch-tag-text {
+.arch-step-text {
   fill: var(--ink-2);
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
+}
+
+.arch-box.tone-accent .arch-step-text {
+  fill: var(--brand-text);
+}
+
+.arch-box.tone-storage .arch-step-text {
+  fill: var(--info);
+}
+
+.arch-box-title {
+  fill: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.arch-tag-bg {
+  fill: var(--arch-canvas-bg);
+  stroke: var(--arch-border-subtle);
+  stroke-width: 1;
+}
+
+.arch-box.tone-accent .arch-tag-bg {
+  fill: var(--arch-card-bg);
+  stroke: var(--brand-text);
+  stroke-opacity: 0.35;
+}
+
+.arch-box.tone-storage .arch-tag-bg,
+.arch-box.tone-info .arch-tag-bg {
+  fill: var(--arch-card-bg);
+  stroke: var(--info);
+  stroke-opacity: 0.35;
+}
+
+.arch-box.tone-warn .arch-tag-bg {
+  fill: var(--arch-card-bg);
+  stroke: var(--warn);
+  stroke-opacity: 0.4;
+}
+
+.arch-tag-text {
+  fill: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
 }
 
 .arch-box.tone-accent .arch-tag-text {
@@ -1945,10 +1988,10 @@ html.dark .arch-box-shadow {
 }
 
 .arch-box-detail {
-  fill: var(--ink-2);
+  fill: var(--ink-muted);
   font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 400;
 }
 
 .arch-item-dot {
@@ -1959,35 +2002,35 @@ html.dark .arch-box-shadow {
   fill: var(--ink-2);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 400;
 }
 
-/* Pipeline parallel sub-boxes */
+/* Pipeline parallel sub-cards */
 .arch-subbox-rect {
-  fill: var(--surface);
-  stroke: var(--border-soft);
-  stroke-width: 1.25;
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-border);
+  stroke-width: 1;
 }
 
 .arch-subbox-title {
   fill: var(--ink);
-  font-family: var(--font-display);
+  font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .arch-subbox-detail {
-  fill: var(--ink-2);
+  fill: var(--ink-muted);
   font-family: var(--font-sans);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: 400;
 }
 
 /* Optional callout */
 .arch-callout-rect {
-  fill: var(--surface);
-  stroke: var(--border-soft);
-  stroke-width: 1.25;
+  fill: var(--arch-card-bg);
+  stroke: var(--arch-border);
+  stroke-width: 1;
 }
 
 .arch-callout-text {
@@ -1998,20 +2041,19 @@ html.dark .arch-box-shadow {
 
 /* Figure caption */
 .arch-diagram-cap {
-  padding: 10px 16px;
-  border-top: 1px solid var(--border-soft);
-  background: var(--surface);
-  color: var(--ink-2);
-  font-size: 12.5px;
-  line-height: 1.55;
+  padding: 10px 18px;
+  border-top: 1px solid var(--arch-border-subtle);
+  background: var(--arch-card-bg);
+  color: var(--ink-muted);
+  font: 400 12px/1.5 var(--font-sans);
   letter-spacing: normal;
 }
 
 .arch-diagram-missing {
   margin: 16px 0;
   padding: 12px 16px;
-  border: var(--bw) solid var(--err);
-  border-radius: var(--radius);
+  border: 1px solid var(--err);
+  border-radius: 10px;
   background: var(--err-soft);
   color: var(--err);
   font: 600 13px/1.4 var(--font-mono);
@@ -2019,10 +2061,13 @@ html.dark .arch-box-shadow {
 
 @media (max-width: 767px) {
   .arch-diagram-hd {
-    padding: 10px 12px;
+    padding: 11px 14px;
+  }
+  .arch-diagram-scroll {
+    padding: 8px;
   }
   .arch-diagram-cap {
-    padding: 9px 12px;
-    font-size: 12px;
+    padding: 9px 14px;
+    font-size: 11.5px;
   }
 }

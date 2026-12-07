@@ -13,6 +13,7 @@ const layout = computed(() => (diagram.value ? computeDiagramLayout(diagram.valu
 const safeId = computed(() => props.id.replace(/[^A-Za-z0-9_-]/g, '-'))
 const titleElId = computed(() => `arch-diag-title-${safeId.value}`)
 const descElId = computed(() => `arch-diag-desc-${safeId.value}`)
+const cardShadowId = computed(() => `arch-card-shadow-${safeId.value}`)
 const markerSolidEnd = computed(() => `arch-arrow-solid-${safeId.value}`)
 const markerDashedEnd = computed(() => `arch-arrow-dashed-${safeId.value}`)
 const markerAccentEnd = computed(() => `arch-arrow-accent-${safeId.value}`)
@@ -64,98 +65,103 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
         <desc :id="descElId">{{ diagram.description }}</desc>
 
         <defs>
+          <filter :id="cardShadowId" x="-12%" y="-12%" width="124%" height="136%">
+            <feDropShadow dx="0" dy="1" stdDeviation="1.1" flood-color="#0f172a" flood-opacity="0.07" />
+            <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.05" />
+          </filter>
+
           <marker
             :id="markerSolidEnd"
-            viewBox="0 0 10 10"
-            refX="8.5"
-            refY="5"
-            markerWidth="6.5"
-            markerHeight="6.5"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6"
+            markerHeight="5.5"
+            refX="5.5"
+            refY="2.75"
             orient="auto"
           >
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" class="arch-arrow-fill-solid" />
+            <path d="M 0.5 0.6 L 5.5 2.75 L 0.5 4.9 z" class="arch-arrow-fill-solid" />
           </marker>
           <marker
             :id="markerDashedEnd"
-            viewBox="0 0 10 10"
-            refX="8.5"
-            refY="5"
-            markerWidth="6.5"
-            markerHeight="6.5"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6"
+            markerHeight="5.5"
+            refX="5.5"
+            refY="2.75"
             orient="auto"
           >
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" class="arch-arrow-fill-dashed" />
+            <path d="M 0.5 0.6 L 5.5 2.75 L 0.5 4.9 z" class="arch-arrow-fill-dashed" />
           </marker>
           <marker
             :id="markerAccentEnd"
-            viewBox="0 0 10 10"
-            refX="8.5"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6.5"
+            markerHeight="5.8"
+            refX="6"
+            refY="2.9"
             orient="auto"
           >
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" class="arch-arrow-fill-accent" />
+            <path d="M 0.5 0.6 L 6 2.9 L 0.5 5.2 z" class="arch-arrow-fill-accent" />
           </marker>
 
           <marker
             :id="markerSolidStart"
-            viewBox="0 0 10 10"
-            refX="1.5"
-            refY="5"
-            markerWidth="6.5"
-            markerHeight="6.5"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6"
+            markerHeight="5.5"
+            refX="0.5"
+            refY="2.75"
             orient="auto"
           >
-            <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" class="arch-arrow-fill-solid" />
+            <path d="M 5.5 0.6 L 0.5 2.75 L 5.5 4.9 z" class="arch-arrow-fill-solid" />
           </marker>
           <marker
             :id="markerDashedStart"
-            viewBox="0 0 10 10"
-            refX="1.5"
-            refY="5"
-            markerWidth="6.5"
-            markerHeight="6.5"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6"
+            markerHeight="5.5"
+            refX="0.5"
+            refY="2.75"
             orient="auto"
           >
-            <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" class="arch-arrow-fill-dashed" />
+            <path d="M 5.5 0.6 L 0.5 2.75 L 5.5 4.9 z" class="arch-arrow-fill-dashed" />
           </marker>
           <marker
             :id="markerAccentStart"
-            viewBox="0 0 10 10"
-            refX="1.5"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
+            markerUnits="userSpaceOnUse"
+            markerWidth="6.5"
+            markerHeight="5.8"
+            refX="0.5"
+            refY="2.9"
             orient="auto"
           >
-            <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" class="arch-arrow-fill-accent" />
+            <path d="M 6 0.6 L 0.5 2.9 L 6 5.2 z" class="arch-arrow-fill-accent" />
           </marker>
         </defs>
 
         <!-- 1. Topology Zone Containers (behind edges) -->
         <g class="arch-layer-zones">
           <g v-for="z in layout.zones" :key="z.id" :class="`arch-zone tone-${z.tone}`">
-            <rect :x="z.x" :y="z.y" :width="z.w" :height="z.h" rx="5" class="arch-zone-rect" />
+            <rect :x="z.x" :y="z.y" :width="z.w" :height="z.h" rx="10" class="arch-zone-rect" />
           </g>
         </g>
 
         <!-- 2. Layer Bands -->
         <g class="arch-layer-bands">
           <g v-for="band in layout.bands" :key="band.id" :class="`arch-band tone-${band.tone}`">
-            <rect :x="band.x" :y="band.y" :width="band.w" :height="band.h" rx="4" class="arch-band-rect" />
+            <rect :x="band.x" :y="band.y" :width="band.w" :height="band.h" rx="10" class="arch-band-rect" />
             <line
               :x1="band.x + band.labelW"
-              :y1="band.y"
+              :y1="band.y + 8"
               :x2="band.x + band.labelW"
-              :y2="band.y + band.h"
+              :y2="band.y + band.h - 8"
               class="arch-band-sep"
             />
             <g class="arch-band-label-group">
               <text
                 v-for="(line, li) in band.labelLines"
                 :key="li"
-                :x="band.x + 11"
+                :x="band.x + 12"
                 :y="
                   band.y +
                   (band.h - (band.labelLines.length * 15.5 + (band.tag ? 22 : 0))) / 2 +
@@ -168,7 +174,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
               </text>
               <template v-if="band.tag && band.tagW">
                 <rect
-                  :x="band.x + 11"
+                  :x="band.x + 12"
                   :y="
                     band.y +
                     (band.h - (band.labelLines.length * 15.5 + 22)) / 2 +
@@ -177,11 +183,11 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
                   "
                   :width="band.tagW"
                   height="17"
-                  rx="3"
+                  rx="4"
                   class="arch-band-tag-bg"
                 />
                 <text
-                  :x="band.x + 11 + band.tagW / 2"
+                  :x="band.x + 12 + band.tagW / 2"
                   :y="
                     band.y +
                     (band.h - (band.labelLines.length * 15.5 + 22)) / 2 +
@@ -201,8 +207,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
         <!-- 3. Strict Boundary Divider Lines (behind edges) -->
         <g class="arch-layer-dividers">
           <g v-for="(div, di) in layout.dividers" :key="di" :class="`arch-divider tone-${div.tone}`">
-            <line :x1="div.x1" :y1="div.y - 2" :x2="div.x2" :y2="div.y - 2" class="arch-divider-line" />
-            <line :x1="div.x1" :y1="div.y + 2" :x2="div.x2" :y2="div.y + 2" class="arch-divider-line-sub" />
+            <line :x1="div.x1" :y1="div.y" :x2="div.x2" :y2="div.y" class="arch-divider-line" />
           </g>
         </g>
 
@@ -220,33 +225,29 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
           />
         </g>
 
-        <!-- 5. Nodes / Stage Boxes -->
+        <!-- 5. Nodes / Stage Cards -->
         <g class="arch-layer-boxes">
           <g v-for="box in layout.boxes" :key="box.id" :class="`arch-box tone-${box.tone}`">
-            <!-- Flat crisp offset shadow (skipped for dashed boxes) -->
-            <rect
-              v-if="box.tone !== 'dashed'"
-              :x="box.x + 2.5"
-              :y="box.y + 2.5"
-              :width="box.w"
-              :height="box.h"
-              rx="4"
-              class="arch-box-shadow"
-            />
-            <!-- Opaque backing prevents shadow bleed-through on translucent soft tints -->
+            <!-- Opaque card backing with soft ambient drop shadow -->
             <rect
               v-if="box.tone !== 'dashed'"
               :x="box.x"
               :y="box.y"
               :width="box.w"
               :height="box.h"
-              rx="4"
+              rx="8"
               class="arch-box-base"
+              :filter="`url(#${cardShadowId})`"
             />
-            <rect :x="box.x" :y="box.y" :width="box.w" :height="box.h" rx="4" class="arch-box-rect" />
+            <rect :x="box.x" :y="box.y" :width="box.w" :height="box.h" rx="8" class="arch-box-rect" />
 
             <!-- Storage cylinder glyph in top-right corner -->
-            <g v-if="box.isStorage" :transform="`translate(${box.x + box.w - 23}, ${box.y + 9})`" class="arch-storage-glyph" aria-hidden="true">
+            <g
+              v-if="box.isStorage"
+              :transform="`translate(${box.x + box.w - 23}, ${box.y + 9})`"
+              class="arch-storage-glyph"
+              aria-hidden="true"
+            >
               <ellipse cx="7" cy="3" rx="6.5" ry="2.4" />
               <path d="M 0.5 3 L 0.5 12 C 0.5 13.4 3.4 14.4 7 14.4 C 10.6 14.4 13.5 13.4 13.5 12 L 13.5 3" />
               <path d="M 0.5 7.5 C 0.5 8.9 3.4 9.9 7 9.9 C 10.6 9.9 13.5 8.9 13.5 7.5" />
@@ -254,8 +255,8 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
 
             <!-- Pipeline step index badge -->
             <template v-if="box.step">
-              <rect :x="box.x + 12" :y="box.y + 11" width="26" height="19" rx="3" class="arch-step-bg" />
-              <text :x="box.x + 25" :y="box.y + 24" text-anchor="middle" class="arch-step-text">
+              <rect :x="box.x + 12" :y="box.y + 10" width="26" height="18" rx="5" class="arch-step-bg" />
+              <text :x="box.x + 25" :y="box.y + 22.5" text-anchor="middle" class="arch-step-text">
                 {{ box.step }}
               </text>
             </template>
@@ -265,7 +266,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
               v-for="(line, li) in box.titleLines"
               :key="`t-${li}`"
               :x="box.x + 12"
-              :y="box.titleY + 13 + li * 17.5"
+              :y="box.titleY + 12.5 + li * 17"
               class="arch-box-title"
             >
               {{ line }}
@@ -277,13 +278,13 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
                 :x="box.tagX"
                 :y="box.tagY"
                 :width="box.tagW"
-                height="19"
-                rx="3"
+                height="18"
+                rx="5"
                 class="arch-tag-bg"
               />
               <text
                 :x="box.tagX + box.tagW / 2"
-                :y="box.tagY + 13"
+                :y="box.tagY + 12.5"
                 text-anchor="middle"
                 class="arch-tag-text"
               >
@@ -291,12 +292,12 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
               </text>
             </template>
 
-            <!-- Detail description lines -->
+            <!-- Detail keyword lines -->
             <text
               v-for="(line, li) in box.detailLines"
               :key="`d-${li}`"
               :x="box.x + 12"
-              :y="box.detailY + 11.5 + li * 15.5"
+              :y="box.detailY + 11 + li * 15"
               class="arch-box-detail"
             >
               {{ line }}
@@ -318,12 +319,12 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
 
             <!-- Optional parallel sub-items (pipeline stages) -->
             <g v-for="(sb, si) in box.subBoxes" :key="`sb-${si}`" :class="`arch-subbox tone-${sb.tone}`">
-              <rect :x="sb.x" :y="sb.y" :width="sb.w" :height="sb.h" rx="3" class="arch-subbox-rect" />
+              <rect :x="sb.x" :y="sb.y" :width="sb.w" :height="sb.h" rx="6" class="arch-subbox-rect" />
               <text
                 v-for="(line, li) in sb.titleLines"
                 :key="`st-${li}`"
                 :x="sb.x + 9"
-                :y="sb.y + 18 + li * 15.5"
+                :y="sb.y + 16 + li * 14.5"
                 class="arch-subbox-title"
               >
                 {{ line }}
@@ -332,7 +333,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
                 v-for="(line, li) in sb.detailLines"
                 :key="`sd-${li}`"
                 :x="sb.x + 9"
-                :y="sb.y + 18 + sb.titleLines.length * 15.5 + 3 + li * 14.5"
+                :y="sb.y + 16 + sb.titleLines.length * 14.5 + 3 + li * 14"
                 class="arch-subbox-detail"
               >
                 {{ line }}
@@ -349,17 +350,19 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
               :y="z.y - 10"
               :width="z.labelW"
               height="20"
-              rx="3"
+              rx="5"
               class="arch-zone-pill"
             />
-            <text :x="z.x + 18" :y="z.y + 3.5" class="arch-zone-label">{{ z.label }}</text>
+            <text :x="z.x + 10 + z.labelW / 2" :y="z.y + 3.5" text-anchor="middle" class="arch-zone-label">
+              {{ z.label }}
+            </text>
             <template v-if="z.badge && z.badgeW">
               <rect
                 :x="z.x + z.w - z.badgeW - 10"
                 :y="z.y - 10"
                 :width="z.badgeW"
                 height="20"
-                rx="3"
+                rx="5"
                 class="arch-zone-badge-bg"
               />
               <text
@@ -373,8 +376,8 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
             </template>
           </g>
           <g v-for="(div, di) in layout.dividers" :key="`dp-${di}`" :class="`arch-divider tone-${div.tone}`">
-            <rect :x="div.pillX" :y="div.y - 12" :width="div.pillW" height="24" rx="3" class="arch-divider-pill" />
-            <text :x="div.pillX + div.pillW / 2" :y="div.y + 4" text-anchor="middle" class="arch-divider-text">
+            <rect :x="div.pillX" :y="div.y - 12" :width="div.pillW" height="24" rx="6" class="arch-divider-pill" />
+            <text :x="div.pillX + div.pillW / 2" :y="div.y + 3.5" text-anchor="middle" class="arch-divider-text">
               {{ div.label }}
             </text>
           </g>
@@ -399,7 +402,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
                 :y="edge.labelY"
                 :width="edge.labelW"
                 :height="edge.labelH"
-                rx="3"
+                rx="5"
                 class="arch-edge-label-bg"
               />
               <text
@@ -427,7 +430,7 @@ function markerStartUrl(style: 'solid' | 'dashed' | 'accent', bidirectional: boo
             :y="layout.callout.y"
             :width="layout.callout.w"
             :height="layout.callout.h"
-            rx="4"
+            rx="8"
             class="arch-callout-rect"
           />
           <text

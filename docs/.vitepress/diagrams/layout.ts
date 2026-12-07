@@ -203,13 +203,13 @@ function measureEdgePill(
   maxPillWidth: number,
   fontSize = 10,
 ): { lines: string[]; w: number; h: number } {
-  const padX = 12
+  const padX = 14
   const innerMax = Math.max(44, maxPillWidth - padX)
-  const lines = wrapText(label, innerMax, fontSize, { mono: true })
-  const maxLineW = Math.max(...lines.map((l) => measureText(l, fontSize, { mono: true })))
+  const lines = wrapText(label, innerMax, fontSize * 1.06)
+  const maxLineW = Math.max(...lines.map((l) => measureText(l, fontSize * 1.06)))
   const w = maxLineW + padX
   const lineH = 13
-  const h = lines.length === 1 ? 19 : 8 + lines.length * lineH
+  const h = lines.length === 1 ? 20 : 8 + lines.length * lineH
   return { lines, w, h }
 }
 
@@ -328,12 +328,12 @@ function pickLabelAnchor(pts: Pt[]): { x: number; y: number; horizontal: boolean
  * Node Content Measurement (shared across layouts)
  * ========================================================================= */
 
-const TITLE_FS = 13.5
-const TITLE_LH = 17.5
-const TAG_FS = 10.5
-const TAG_H = 19
-const DETAIL_FS = 11.5
-const DETAIL_LH = 15.5
+const TITLE_FS = 13
+const TITLE_LH = 17
+const TAG_FS = 10
+const TAG_H = 18
+const DETAIL_FS = 11
+const DETAIL_LH = 15
 const ITEM_FS = 11
 const ITEM_LH = 15
 
@@ -364,12 +364,12 @@ function measureBoxContent(opts: {
   minH?: number
 }): MeasuredNodeLayout {
   const padX = 12
-  const padTop = 11
-  const padBottom = 11
+  const padTop = 10
+  const padBottom = 10
   const innerW = Math.max(60, opts.w - padX * 2)
   let cursorY = padTop
 
-  const stepBadgeW = opts.step ? Math.max(24, measureText(opts.step, 10.5, { mono: true }) + 10) : 0
+  const stepBadgeW = opts.step ? Math.max(24, measureText(opts.step, 10, { mono: true }) + 10) : 0
   const storageIconReserve = opts.isStorage ? 22 : 0
   const tagW = opts.tag ? measureText(opts.tag, TAG_FS, { mono: true }) + 12 : 0
   let tagInHeader = false
@@ -382,7 +382,7 @@ function measureBoxContent(opts: {
       tagX = opts.w - padX - storageIconReserve - tagW
       tagY = cursorY
     }
-    cursorY += TAG_H + 7
+    cursorY += TAG_H + 6
   }
 
   const titleMaxW = innerW - (!opts.step ? storageIconReserve : 0)
@@ -398,7 +398,7 @@ function measureBoxContent(opts: {
   }
 
   const detailLines = opts.detail ? wrapText(opts.detail, innerW, DETAIL_FS) : []
-  const detailY = cursorY + (detailLines.length > 0 ? 6 : 0)
+  const detailY = cursorY + (detailLines.length > 0 ? 5 : 0)
   if (detailLines.length > 0) {
     cursorY = detailY + detailLines.length * DETAIL_LH
   }
@@ -416,18 +416,18 @@ function measureBoxContent(opts: {
 
   const subBoxes: RenderedSubBox[] = []
   if (opts.subItems && opts.subItems.length > 0) {
-    cursorY += 8
+    cursorY += 7
     const subPadX = 9
-    const subPadY = 7
+    const subPadY = 6
     const subInnerW = Math.max(40, innerW - subPadX * 2)
     for (let i = 0; i < opts.subItems.length; i++) {
       const si = opts.subItems[i]
-      const sTitleLines = wrapText(si.title, subInnerW, 12, { bold: true })
-      const sDetailLines = si.detail ? wrapText(si.detail, subInnerW, 11) : []
+      const sTitleLines = wrapText(si.title, subInnerW, 11.5, { bold: true })
+      const sDetailLines = si.detail ? wrapText(si.detail, subInnerW, 10.5) : []
       const sh =
         subPadY * 2 +
-        sTitleLines.length * 15.5 +
-        (sDetailLines.length > 0 ? 3 + sDetailLines.length * 14.5 : 0)
+        sTitleLines.length * 14.5 +
+        (sDetailLines.length > 0 ? 3 + sDetailLines.length * 14 : 0)
       subBoxes.push({
         x: padX,
         y: cursorY,
@@ -437,11 +437,11 @@ function measureBoxContent(opts: {
         detailLines: sDetailLines,
         tone: si.tone ?? 'subtle',
       })
-      cursorY += sh + (i < opts.subItems.length - 1 ? 7 : 0)
+      cursorY += sh + (i < opts.subItems.length - 1 ? 6 : 0)
     }
   }
 
-  const totalH = Math.max(opts.minH ?? 68, Math.ceil(cursorY + padBottom))
+  const totalH = Math.max(opts.minH ?? 54, Math.ceil(cursorY + padBottom))
   return {
     h: totalH,
     titleLines,
@@ -498,8 +498,8 @@ function finalizeBox(
 function layoutPipeline(def: PipelineDiagramDef): ComputedDiagram {
   const PAD_X = 20
   const PAD_Y = 20
-  const STAGE_GAP_X = 34
-  const ROW_GAP_Y = 44
+  const STAGE_GAP_X = 32
+  const ROW_GAP_Y = 40
   const CANVAS_W = 840
 
   const cols = Math.max(1, Math.min(def.columns ?? 4, def.stages.length))
@@ -516,7 +516,7 @@ function layoutPipeline(def: PipelineDiagramDef): ComputedDiagram {
       detail: stage.detail,
       subItems: stage.subItems,
       isStorage: stage.tone === 'storage',
-      minH: 88,
+      minH: 72,
     })
     return { stage, step, measured }
   })
@@ -647,9 +647,9 @@ function layoutLayers(def: LayersDiagramDef): ComputedDiagram {
   const PAD_Y = 20
   const BAND_LABEL_W = 104
   const BAND_PAD_X = 12
-  const BAND_PAD_Y = 12
-  const LAYER_GAP_Y = 26
-  const DIVIDER_GAP_Y = 56
+  const BAND_PAD_Y = 10
+  const LAYER_GAP_Y = 22
+  const DIVIDER_GAP_Y = 50
 
   const boxLoc = new Map<string, { layerIdx: number; boxIdx: number }>()
   def.layers.forEach((layer, layerIdx) => {
@@ -733,14 +733,14 @@ function layoutLayers(def: LayersDiagramDef): ComputedDiagram {
         tag: b.tag,
         detail: b.detail,
         isStorage: b.tone === 'storage',
-        minH: 60,
+        minH: 52,
       })
       return { def: b, w, measured }
     })
 
     const labelLines = wrapText(layer.label, BAND_LABEL_W - 18, 12, { bold: true })
-    const labelBlockH = labelLines.length * 16 + (layer.tag ? 24 : 0) + 16
-    const maxBoxH = Math.max(...measuredBoxes.map((m) => m.measured.h), 58)
+    const labelBlockH = labelLines.length * 16 + (layer.tag ? 22 : 0) + 14
+    const maxBoxH = Math.max(...measuredBoxes.map((m) => m.measured.h), 52)
     const bandH = Math.max(maxBoxH + BAND_PAD_Y * 2, labelBlockH)
     const boxY = curY + (bandH - maxBoxH) / 2
 
@@ -778,7 +778,7 @@ function layoutLayers(def: LayersDiagramDef): ComputedDiagram {
     const div = dividerAfter.get(layer.id)
     if (div) {
       const divY = curY + DIVIDER_GAP_Y / 2
-      const pillW = Math.min(bandW - 16, measureText(div.label, 10.5, { mono: true }) + 24)
+      const pillW = Math.min(bandW - 16, measureText(div.label, 10, { mono: true }) + 22)
       dividers.push({
         y: divY,
         x1: bandX,
@@ -1058,7 +1058,7 @@ function layoutTopology(def: TopologyDiagramDef): ComputedDiagram {
   })
 
   const BASE_COL_GAP = hasHorizLabeledEdge ? 88 : 54
-  const BASE_ROW_GAP = 64
+  const BASE_ROW_GAP = 56
 
   const colGaps: number[] = []
   for (let c = 0; c < cols - 1; c++) {
@@ -1109,12 +1109,12 @@ function layoutTopology(def: TopologyDiagramDef): ComputedDiagram {
       detail: node.detail,
       items: node.items,
       isStorage: node.tone === 'storage',
-      minH: 82,
+      minH: 62,
     })
     return { node, cs, rs, w, measured }
   })
 
-  const rowH: number[] = Array(rows).fill(82)
+  const rowH: number[] = Array(rows).fill(62)
   for (const m of measuredNodes) {
     if (m.rs === 1) {
       rowH[m.node.row] = Math.max(rowH[m.node.row], m.measured.h)
@@ -1170,8 +1170,8 @@ function layoutTopology(def: TopologyDiagramDef): ComputedDiagram {
     const zy = rowY[z.row] - ZONE_HEADER_H
     const zw = spanWidth(z.col, z.colSpan) + ZONE_PAD_X * 2
     const zh = spanHeight(z.row, z.rowSpan) + ZONE_HEADER_H + ZONE_PAD_BOTTOM
-    const labelW = measureText(z.label, 10, { mono: true }) + 16
-    const rawBadgeW = z.badge ? measureText(z.badge, 9.5, { mono: true }) + 12 : undefined
+    const labelW = measureText(z.label, 10, { bold: true }) + 18
+    const rawBadgeW = z.badge ? measureText(z.badge, 9.5, { mono: true }) + 14 : undefined
     // Omit zone badge only if zone is too narrow to hold both pills cleanly
     const fitsBadge = rawBadgeW !== undefined && labelW + rawBadgeW + 30 <= zw
     return {
