@@ -172,6 +172,8 @@ export interface ParsedFlowTrace {
   frames: FlowFrame[]
   /** Global maxima for stable cross-frame / cross-worker scaling. */
   maxWorkerTotalBytes: number
+  maxDiskBytes: number
+  maxS3Bytes: number
   maxEdgeBytesPerS: number
   maxEdgeRowsPerS: number
   /** Final cumulative operator totals across all workers. */
@@ -383,6 +385,8 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
   const workerGaps: Record<string, SampleGap[]> = {}
   const workerByTime = new Map<string, Map<number, WorkerSamplePoint>>()
   let maxWorkerTotalBytes = 0
+  let maxDiskBytes = 0
+  let maxS3Bytes = 0
 
   for (const w of workerList) {
     const list = (rawWorkerByWorker.get(w) ?? []).sort((a, b) => a.t_ms - b.t_ms)
@@ -459,6 +463,15 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
       const stacked = point.mem_bytes + point.disk_bytes + point.s3_interval_bytes
       if (stacked > maxWorkerTotalBytes) {
         maxWorkerTotalBytes = stacked
+      }
+      if (point.disk_bytes > maxDiskBytes) {
+        maxDiskBytes = point.disk_bytes
+      }
+      if (point.s3_bytes_read > maxS3Bytes) {
+        maxS3Bytes = point.s3_bytes_read
+      }
+      if (point.s3_interval_bytes > maxS3Bytes) {
+        maxS3Bytes = point.s3_interval_bytes
       }
     }
 
@@ -761,10 +774,49 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     operatorSeries,
     frames,
     maxWorkerTotalBytes,
+    maxDiskBytes,
+    maxS3Bytes,
     maxEdgeBytesPerS,
     maxEdgeRowsPerS,
     operatorFinals,
   }
+}
+
+/**
+ * Resolves display input rates for an operator at a given frame:
+ * - For leaf scan operators (`children.length === 0`), input byte counters often stay
+ *   fixed at the compressed file size (`bytes_in_per_s === 0`) rather than streaming
+ *   instantaneously; return `null` so the UI displays `—` instead of a misleading `0 B/s`.
+ * - For single-input operators, clamp lock-free mid-frame snapshot rates to the
+ *   upstream child's output rate so instantaneous input never exceeds upstream output.
+ */
+export function resolveOperatorInputRates(
+  op: OperatorAggregateAtTime,
+  plan: FlowPlanNode[],
+  frame: FlowFrame,
+): { bytesInPerS: number | null; rowsInPerS: number | null } {
+  let bytesInPerS = op.bytes_in_per_s
+  let rowsInPerS = op.rows_in_per_s
+  const planNode = plan.find((n) => n.id === op.op)
+  if (!planNode) return { bytesInPerS, rowsInPerS }
+  if (planNode.children.length === 0) {
+    if (bytesInPerS !== null && bytesInPerS === 0) {
+      bytesInPerS = null
+    }
+    return { bytesInPerS, rowsInPerS }
+  }
+  if (planNode.children.length === 1) {
+    const upstream = frame.operators[planNode.children[0]]
+    if (upstream) {
+      if (bytesInPerS !== null && upstream.bytes_out_per_s !== null && bytesInPerS > upstream.bytes_out_per_s) {
+        bytesInPerS = upstream.bytes_out_per_s
+      }
+      if (rowsInPerS !== null && upstream.rows_out_per_s !== null && rowsInPerS > upstream.rows_out_per_s) {
+        rowsInPerS = upstream.rows_out_per_s
+      }
+    }
+  }
+  return { bytesInPerS, rowsInPerS }
 }
 
 /**

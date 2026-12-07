@@ -32,6 +32,7 @@ import {
   formatRowRate,
   formatTimeMs,
   parseFlowJsonl,
+  resolveOperatorInputRates,
   resolveTimeCursor,
   type FlowFrame,
   type OperatorAggregateAtTime,
@@ -57,8 +58,13 @@ const isZh = computed(() => props.lang === 'zh')
 const svgUid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
 const arrowIdleId = `${svgUid}-arrow-idle`
 const arrowActiveId = `${svgUid}-arrow-active`
+const arrowCalloutId = `${svgUid}-arrow-callout`
 const gapPatternId = `${svgUid}-gap-hatch`
+const inlineGapPatternId = `${svgUid}-inline-gap-hatch`
 const nodeShadowId = `${svgUid}-node-shadow`
+
+const REAL_Q1_HASH = 'c408818053fac6b2'
+const REAL_Q9_HASH = '8175b3ed4b294be0'
 
 const PRESETS: Record<
   PresetKey,
@@ -95,7 +101,9 @@ const hoveredOpId = ref<string | null>(null)
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const swimlaneSvgRef = ref<SVGSVGElement | null>(null)
+const inlineTimelineSvgRef = ref<SVGSVGElement | null>(null)
 const isScrubbing = ref<boolean>(false)
+const scrubTarget = ref<'swim' | 'inline'>('swim')
 
 let rafId: number | null = null
 let lastRafTs = 0
@@ -265,7 +273,7 @@ onBeforeUnmount(() => {
 })
 
 // ============================================================================
-// Derived frame, DAG layout, and operator inspector state
+// Derived frame, DAG layout, editorial takeaway, and operator inspector state
 // ============================================================================
 
 const cursorState = computed(() => {
@@ -292,6 +300,8 @@ const activePipelines = computed<Set<number>>(() => {
   return set
 })
 
+const hasActivePipeline = computed(() => activePipelines.value.size > 0)
+
 function opState(opId: string): OperatorAggregateAtTime | null {
   return currentFrame.value?.operators[opId] ?? null
 }
@@ -299,6 +309,15 @@ function opState(opId: string): OperatorAggregateAtTime | null {
 function isOpCompleted(op: OperatorAggregateAtTime | null): boolean {
   if (!op) return false
   return op.progress >= 0.999 && !op.active
+}
+
+function opStatusText(op: OperatorAggregateAtTime | null): string {
+  if (!op) return ''
+  if (cursorState.value.inGlobalGap || op.has_gap) return isZh.value ? '采样缺口' : 'sample gap'
+  if (op.active) return isZh.value ? '活跃' : 'active'
+  if (isOpCompleted(op)) return isZh.value ? '已完成' : 'done'
+  if (op.progress > 0) return isZh.value ? '进行中' : 'in progress'
+  return isZh.value ? '等待中' : 'waiting'
 }
 
 const headerQueryLabel = computed(() => {
@@ -309,43 +328,87 @@ const headerQueryLabel = computed(() => {
   return 'query'
 })
 
+const hasDiskActivity = computed(() => (trace.value?.maxDiskBytes ?? 0) > 0)
+const hasS3Activity = computed(() => (trace.value?.maxS3Bytes ?? 0) > 0)
+const kpiCount = computed(() => 2 + (hasDiskActivity.value ? 1 : 0) + (hasS3Activity.value ? 1 : 0))
+
+const isRealQ9 = computed(
+  () =>
+    trace.value?.header.queryHash === REAL_Q9_HASH ||
+    (activeSource.value === 'q9' && trace.value?.header.synthetic === false),
+)
+
+const isRealQ1 = computed(
+  () =>
+    trace.value?.header.queryHash === REAL_Q1_HASH ||
+    (activeSource.value === 'q1' && trace.value?.header.synthetic === false),
+)
+
+const headlineTakeaway = computed<string>(() => {
+  if (!trace.value || !currentFrame.value) return ''
+  if (cursorState.value.inGlobalGap) {
+    return isZh.value
+      ? '采样缺口 — 瞬时速率暂停，不做插值。'
+      : 'Sample gap — instantaneous rates paused without interpolation.'
+  }
+  const f = currentFrame.value
+  if (isRealQ9.value && f.peak_edge_from === 'n9' && f.peak_edge_to === 'n10') {
+    const startRate = formatByteRate(f.operators.n6?.bytes_out_per_s ?? null)
+    const peakRate = formatByteRate(f.operators.n9?.bytes_out_per_s ?? null)
+    const endRate = formatByteRate(f.operators.n11?.bytes_out_per_s ?? null)
+    return isZh.value
+      ? `Join lineitem 将数据流从 ${startRate} 放大到 ${peakRate}，随后 Project 收缩至 ${endRate}。`
+      : `Joining lineitem expands flow from ${startRate} to ${peakRate}; Project shrinks it to ${endRate}.`
+  }
+  if (isRealQ1.value && f.peak_edge_from === 'n0' && f.peak_edge_to === 'n1') {
+    const scanRate = formatByteRate(f.operators.n0?.bytes_out_per_s ?? null)
+    return isZh.value
+      ? `ParquetScan 以 ${scanRate} 解码，HashAgg 全部吞并归约。`
+      : `ParquetScan decodes at ${scanRate} and HashAgg absorbs it all.`
+  }
+  if (f.peak_edge_from && f.peak_edge_to && f.peak_edge_bytes_per_s > 0) {
+    const rate = formatByteRate(f.peak_edge_bytes_per_s)
+    return isZh.value
+      ? `峰值流速 ${rate}（${f.peak_edge_from} → ${f.peak_edge_to}）。`
+      : `Peak flow ${rate} on ${f.peak_edge_from} → ${f.peak_edge_to}.`
+  }
+  const ops = Object.values(f.operators)
+  if (ops.length > 0 && ops.every((o) => o.progress >= 0.999)) {
+    return isZh.value ? '查询执行完毕 — 所有算子已收尾。' : 'Query complete — all operators finished.'
+  }
+  return isZh.value ? '等待算子数据流启动。' : 'Waiting for active operator dataflow.'
+})
+
 function effectiveSingleInputRates(op: OperatorAggregateAtTime): {
   bytesInPerS: number | null
   rowsInPerS: number | null
 } {
-  let bytesInPerS = op.bytes_in_per_s
-  let rowsInPerS = op.rows_in_per_s
-  if (!trace.value || !currentFrame.value) return { bytesInPerS, rowsInPerS }
-  const planNode = trace.value.header.plan.find((n) => n.id === op.op)
-  if (!planNode || planNode.children.length !== 1) return { bytesInPerS, rowsInPerS }
-  const upstream = currentFrame.value.operators[planNode.children[0]]
-  if (!upstream) return { bytesInPerS, rowsInPerS }
-  if (bytesInPerS !== null && upstream.bytes_out_per_s !== null && bytesInPerS > upstream.bytes_out_per_s) {
-    bytesInPerS = upstream.bytes_out_per_s
+  if (!trace.value || !currentFrame.value || cursorState.value.inGlobalGap) {
+    return { bytesInPerS: null, rowsInPerS: null }
   }
-  if (rowsInPerS !== null && upstream.rows_out_per_s !== null && rowsInPerS > upstream.rows_out_per_s) {
-    rowsInPerS = upstream.rows_out_per_s
-  }
-  return { bytesInPerS, rowsInPerS }
+  return resolveOperatorInputRates(op, trace.value.header.plan, currentFrame.value)
 }
 
-function nodeRateLabel(op: OperatorAggregateAtTime | null): string {
-  if (!op) return ''
-  if (cursorState.value.inGlobalGap || op.has_gap) return isZh.value ? '采样缺口' : 'sample gap'
-  const outRate = op.bytes_out_per_s
-  const inRate = effectiveSingleInputRates(op).bytesInPerS
-  if (outRate !== null && outRate >= 1000) {
-    return formatByteRate(outRate)
-  }
-  if (inRate !== null && inRate >= 1000) {
-    return `in ${formatByteRate(inRate)}`
-  }
-  if (op.rows_out_per_s !== null && op.rows_out_per_s >= 1) {
-    return formatRowRate(op.rows_out_per_s)
-  }
-  if (op.progress >= 0.999) return isZh.value ? '已完成' : 'done'
-  if (op.progress > 0) return isZh.value ? '活跃' : 'active'
-  return isZh.value ? '等待中' : 'waiting'
+function splitInputsForOp(op: OperatorAggregateAtTime): {
+  probe: OperatorAggregateAtTime | null
+  builds: OperatorAggregateAtTime[]
+} | null {
+  if (!trace.value || !currentFrame.value) return null
+  const planNode = trace.value.header.plan.find((n) => n.id === op.op)
+  if (!planNode || planNode.children.length < 2) return null
+
+  const childOps = planNode.children
+    .map((id) => currentFrame.value!.operators[id])
+    .filter((c): c is OperatorAggregateAtTime => Boolean(c))
+  if (childOps.length < 2) return null
+
+  const probe: OperatorAggregateAtTime | null =
+    childOps.find((c) => c.pipeline === op.pipeline && !c.kind.toLowerCase().includes('build')) ??
+    childOps.find((c) => !c.kind.toLowerCase().includes('build')) ??
+    childOps[0]
+  const builds = childOps.filter((c) => c.op !== probe?.op)
+  if (builds.length === 0) return null
+  return { probe, builds }
 }
 
 function edgeMetrics(edge: PositionedEdge) {
@@ -357,69 +420,165 @@ function edgeMetrics(edge: PositionedEdge) {
   const width = active && trace.value
     ? computeEdgeStrokeWidth(bytesPerS, rowsPerS, trace.value.maxEdgeBytesPerS, trace.value.maxEdgeRowsPerS)
     : 1.5
-  return { active, width, bytesPerS, rowsPerS }
-}
-
-const inspectedOp = computed<{ op: OperatorAggregateAtTime; mode: 'pinned' | 'hover' | 'auto' } | null>(() => {
-  if (!currentFrame.value) return null
-  if (hoveredOpId.value && currentFrame.value.operators[hoveredOpId.value]) {
-    return { op: currentFrame.value.operators[hoveredOpId.value], mode: 'hover' }
-  }
-  if (selectedOpId.value && currentFrame.value.operators[selectedOpId.value]) {
-    return { op: currentFrame.value.operators[selectedOpId.value], mode: 'pinned' }
-  }
-  // Auto-select the busiest active operator at the current timestamp (or first scan).
-  const ops = Object.values(currentFrame.value.operators)
-  let best: OperatorAggregateAtTime | null = null
-  let bestScore = -1
-  for (const op of ops) {
-    const score = Math.max(op.bytes_out_per_s ?? 0, op.bytes_in_per_s ?? 0)
-    if (score > bestScore) {
-      bestScore = score
-      best = op
+  const isPeak =
+    active &&
+    currentFrame.value?.peak_edge_from === edge.from &&
+    currentFrame.value?.peak_edge_to === edge.to
+  let rateLabel = ''
+  if (active) {
+    if (bytesPerS !== null && bytesPerS >= 1000) {
+      rateLabel = formatByteRate(bytesPerS)
+    } else if (rowsPerS !== null && rowsPerS >= 1) {
+      rateLabel = formatRowRate(rowsPerS)
     }
   }
-  if (!best && ops.length > 0) best = ops[0]
-  return best ? { op: best, mode: 'auto' } : null
-})
+  return { active, width, bytesPerS, rowsPerS, isPeak, rateLabel }
+}
 
-const inspectedSplitInputs = computed<{
-  probe: OperatorAggregateAtTime | null
-  builds: OperatorAggregateAtTime[]
-} | null>(() => {
-  if (!inspectedOp.value || !trace.value || !currentFrame.value) return null
-  const op = inspectedOp.value.op
-  const planNode = trace.value.header.plan.find((n) => n.id === op.op)
-  if (!planNode || planNode.children.length < 2) return null
-
-  const childOps = planNode.children
-    .map((id) => currentFrame.value!.operators[id])
-    .filter((c): c is OperatorAggregateAtTime => Boolean(c))
-  if (childOps.length < 2) return null
-
-  // Probe input shares the join's pipeline (or first non-build child); build inputs come from HashBuild / other pipelines.
-  let probe: OperatorAggregateAtTime | null =
-    childOps.find((c) => c.pipeline === op.pipeline && !c.kind.toLowerCase().includes('build')) ??
-    childOps.find((c) => !c.kind.toLowerCase().includes('build')) ??
-    childOps[0]
-  const builds = childOps.filter((c) => c.op !== probe?.op)
-  if (builds.length === 0) return null
-  return { probe, builds }
-})
-
-const inspectedSingleInputRates = computed(() => {
-  if (!inspectedOp.value || cursorState.value.inGlobalGap) {
-    return { bytesInPerS: null as number | null, rowsInPerS: null as number | null }
+function edgeTooltipText(edge: PositionedEdge): string {
+  const m = edgeMetrics(edge)
+  const kindText = edge.isBuildEdge
+    ? isZh.value
+      ? 'Build 侧输入（虚线）'
+      : 'build input (dashed)'
+    : isZh.value
+      ? '主数据流边'
+      : 'dataflow edge'
+  if (m.active) {
+    return `${edge.from} → ${edge.to} · ${kindText} · ${formatByteRate(m.bytesPerS)} (${formatRowRate(m.rowsPerS)})`
   }
-  return effectiveSingleInputRates(inspectedOp.value.op)
+  return `${edge.from} → ${edge.to} · ${kindText}`
+}
+
+function nodeTooltipText(node: PositionedNode): string {
+  const op = opState(node.id)
+  if (!op) return `${node.id} · P${node.pipeline} · ${node.kind}`
+  const pct = formatPercent(op.progress)
+  const status = opStatusText(op)
+  const split = splitInputsForOp(op)
+  const progressCue = isZh.value ? '底条 = 累计进度' : 'bar = cumulative progress'
+  if (split) {
+    const probeText = split.probe
+      ? `Probe ${formatByteRate(cursorState.value.inGlobalGap ? null : split.probe.bytes_out_per_s)}`
+      : ''
+    const buildText = split.builds
+      .map((b) => `Build(${b.op}) ${formatBytes(b.bytes_out)}`)
+      .join(', ')
+    const outText = `Out ${formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)}`
+    return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${probeText} · ${buildText} · ${outText} (${progressCue})`
+  }
+  const singleIn = effectiveSingleInputRates(op)
+  const inText = `In ${formatByteRate(singleIn.bytesInPerS)}`
+  const outText = `Out ${formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)}`
+  return `${node.id} · P${node.pipeline} · ${pct} · ${status} · ${inText} · ${outText} (${progressCue})`
+}
+
+const heroCallout = computed<{
+  edge: PositionedEdge
+  tipY: number
+  pillX: number
+  pillY: number
+  pillW: number
+  label: string
+} | null>(() => {
+  if (!trace.value || !currentFrame.value || cursorState.value.inGlobalGap) return null
+  const f = currentFrame.value
+  if (!f.peak_edge_from || !f.peak_edge_to || f.peak_edge_bytes_per_s <= 0) return null
+  const edge = dagLayout.value.edges.find((e) => e.from === f.peak_edge_from && e.to === f.peak_edge_to)
+  if (!edge || edge.orientation !== 'horizontal') return null
+
+  const cardBottom = edge.midY + dagLayout.value.nodeHeight / 2
+  // Ensure space directly underneath this horizontal edge is unobstructed by lower nodes.
+  const blockedBelow = dagLayout.value.nodes.some(
+    (n) => n.y >= cardBottom - 2 && n.x < edge.midX + 60 && n.x + n.width > edge.midX - 60,
+  )
+  if (blockedBelow) return null
+
+  const m = edgeMetrics(edge)
+  const rateText = formatByteRate(f.peak_edge_bytes_per_s)
+  let label = isZh.value ? `峰值 · ${rateText}` : `Peak · ${rateText}`
+  if (isRealQ9.value && edge.from === 'n9' && edge.to === 'n10') {
+    const baseRate = f.operators.n6?.bytes_out_per_s ?? 0
+    if (baseRate > 0) {
+      const mult = Math.round(f.peak_edge_bytes_per_s / baseRate)
+      if (mult >= 2) {
+        label = isZh.value ? `峰值 · ${rateText} (${mult}×)` : `Peak · ${rateText} (${mult}×)`
+      }
+    }
+  }
+  const pillW = Math.max(96, Math.round(label.length * 6.4 + 20))
+  const halfW = pillW / 2
+  const pillX = Math.max(halfW + 8, Math.min(dagLayout.value.width - halfW - 8, edge.midX))
+  const pillY = cardBottom + 21
+  const tipY = edge.midY + m.width / 2 + 4
+  return { edge, tipY, pillX, pillY, pillW, label }
+})
+
+// Click-to-open operator detail drawer (hidden by default until a node is clicked)
+const selectedOp = computed<OperatorAggregateAtTime | null>(() => {
+  if (!currentFrame.value || !selectedOpId.value) return null
+  return currentFrame.value.operators[selectedOpId.value] ?? null
+})
+
+const selectedSplitInputs = computed(() => {
+  if (!selectedOp.value) return null
+  return splitInputsForOp(selectedOp.value)
+})
+
+const selectedSingleInputRates = computed(() => {
+  if (!selectedOp.value) return { bytesInPerS: null as number | null, rowsInPerS: null as number | null }
+  return effectiveSingleInputRates(selectedOp.value)
+})
+
+// Lightweight hover tooltip (floating over canvas, no layout shift)
+const hoveredNodeData = computed<{
+  node: PositionedNode
+  op: OperatorAggregateAtTime
+  leftPct: number
+  topPct: number
+  placeBelow: boolean
+  summary: string
+} | null>(() => {
+  if (!hoveredOpId.value || !currentFrame.value) return null
+  const node = dagLayout.value.nodes.find((n) => n.id === hoveredOpId.value)
+  const op = currentFrame.value.operators[hoveredOpId.value]
+  if (!node || !op) return null
+
+  const rawLeft = ((node.x + node.width / 2) / dagLayout.value.width) * 100
+  const leftPct = Math.max(12, Math.min(88, rawLeft))
+  const placeBelow = node.row === 0 && dagLayout.value.height > 180
+  const topPct = placeBelow
+    ? ((node.y + node.height + 6) / dagLayout.value.height) * 100
+    : ((node.y - 6) / dagLayout.value.height) * 100
+
+  const split = splitInputsForOp(op)
+  let summary = ''
+  if (split) {
+    const probeR = split.probe
+      ? formatByteRate(cursorState.value.inGlobalGap ? null : split.probe.bytes_out_per_s)
+      : '—'
+    const outR = formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)
+    summary = isZh.value ? `Probe ${probeR} → 输出 ${outR}` : `Probe ${probeR} → Out ${outR}`
+  } else {
+    const singleIn = effectiveSingleInputRates(op)
+    const inR = formatByteRate(singleIn.bytesInPerS)
+    const outR = formatByteRate(cursorState.value.inGlobalGap ? null : op.bytes_out_per_s)
+    summary = isZh.value ? `入 ${inR} · 出 ${outR}` : `In ${inR} · Out ${outR}`
+  }
+
+  return { node, op, leftPct, topPct, placeBelow, summary }
 })
 
 function toggleSelectOp(node: PositionedNode) {
   selectedOpId.value = selectedOpId.value === node.id ? null : node.id
 }
 
+function closeSelectedOp() {
+  selectedOpId.value = null
+}
+
 // ============================================================================
-// Worker Storage-Tier Swimlane Geometry & Scrubbing
+// Worker Storage-Tier Timeline (Inline Single-Worker Scrubber + Multi-Worker Swimlane)
 // ============================================================================
 
 const SWIM_W = 1140
@@ -429,7 +588,17 @@ const SWIM_PAD_T = 34
 const SWIM_PAD_B = 14
 const SWIM_PLOT_W = SWIM_W - SWIM_PAD_L - SWIM_PAD_R
 
+const INLINE_W = 540
+const INLINE_H = 48
+const INLINE_PAD_L = 8
+const INLINE_PAD_R = 8
+const INLINE_PAD_T = 17
+const INLINE_PAD_B = 3
+const INLINE_PLOT_W = INLINE_W - INLINE_PAD_L - INLINE_PAD_R
+const INLINE_BAR_H = INLINE_H - INLINE_PAD_T - INLINE_PAD_B
+
 const workerCount = computed(() => trace.value?.header.workers.length ?? 0)
+const isSingleWorker = computed(() => workerCount.value === 1)
 
 const laneHeight = computed(() => {
   const n = workerCount.value
@@ -454,10 +623,18 @@ const timeDomainEnd = computed(() => {
 
 const timeDomainStart = computed(() => trace.value?.minT ?? 0)
 
-function xForTime(tMs: number): number {
+function mapTimeToX(tMs: number, padL: number, plotW: number): number {
   const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
   const clamped = Math.max(timeDomainStart.value, Math.min(timeDomainEnd.value, tMs))
-  return SWIM_PAD_L + ((clamped - timeDomainStart.value) / span) * SWIM_PLOT_W
+  return padL + ((clamped - timeDomainStart.value) / span) * plotW
+}
+
+function xForTime(tMs: number): number {
+  return mapTimeToX(tMs, SWIM_PAD_L, SWIM_PLOT_W)
+}
+
+function inlineXForTime(tMs: number): number {
+  return mapTimeToX(tMs, INLINE_PAD_L, INLINE_PLOT_W)
 }
 
 function niceByteCeiling(maxBytes: number): number {
@@ -480,25 +657,27 @@ function niceByteCeiling(maxBytes: number): number {
 
 const workerByteScale = computed(() => niceByteCeiling(trace.value?.maxWorkerTotalBytes ?? 0))
 
-const timeTicks = computed<number[]>(() => {
+function computeTimeTicks(targetTicks: number, endSnapFactor = 0.45): number[] {
   if (!trace.value) return []
   const start = trace.value.minT
   const end = trace.value.maxT
   const span = end - start
   if (span <= 0) return [start]
-  const targetTicks = 6
   const rawStep = span / targetTicks
-  const niceSteps = [100, 200, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000]
+  const niceSteps = [100, 200, 250, 500, 1000, 2000, 3000, 4000, 5000, 10000, 30000, 60000]
   const step = niceSteps.find((s) => s >= rawStep) ?? Math.ceil(rawStep / 1000) * 1000
   const ticks: number[] = []
   for (let t = start; t <= end; t += step) {
     ticks.push(t)
   }
-  if (ticks[ticks.length - 1] !== end && end - ticks[ticks.length - 1] > step * 0.45) {
+  if (ticks[ticks.length - 1] !== end && end - ticks[ticks.length - 1] > step * endSnapFactor) {
     ticks.push(end)
   }
   return ticks
-})
+}
+
+const timeTicks = computed<number[]>(() => computeTimeTicks(6, 0.45))
+const inlineTimeTicks = computed<number[]>(() => computeTimeTicks(4, 0.72))
 
 interface StackedBucketRects {
   key: string
@@ -517,27 +696,32 @@ interface StackedBucketRects {
   point: WorkerSamplePoint
 }
 
-function buildWorkerBuckets(worker: string, laneY: number, laneH: number): StackedBucketRects[] {
+function buildWorkerBucketsForGeometry(
+  worker: string,
+  laneY: number,
+  laneH: number,
+  padL: number,
+  plotW: number,
+  padV: number,
+): StackedBucketRects[] {
   if (!trace.value) return []
   const series = trace.value.workerSeries[worker] ?? []
   const sampleMs = trace.value.header.sample_ms
   const scale = workerByteScale.value
-  const padV = 3
   const innerH = Math.max(8, laneH - padV * 2)
   const baselineY = laneY + laneH - padV
 
   return series.map((pt) => {
-    const x1 = xForTime(pt.t_ms)
-    const x2 = xForTime(pt.t_ms + sampleMs)
-    const rawW = Math.max(1.5, x2 - x1)
-    const inset = rawW >= 8 ? 1 : 0.3
+    const x1 = mapTimeToX(pt.t_ms, padL, plotW)
+    const x2 = mapTimeToX(pt.t_ms + sampleMs, padL, plotW)
+    const rawW = Math.max(1.4, x2 - x1)
+    const inset = rawW >= 8 ? 1 : 0.25
     const w = Math.max(1, rawW - inset)
 
     const memH = pt.mem_bytes > 0 ? Math.max(1.5, (pt.mem_bytes / scale) * innerH) : 0
     const diskH = pt.disk_bytes > 0 ? Math.max(1.5, (pt.disk_bytes / scale) * innerH) : 0
     const s3H = pt.s3_interval_bytes > 0 ? Math.max(1.5, (pt.s3_interval_bytes / scale) * innerH) : 0
 
-    // Clamp stacked height to innerH
     const totalH = memH + diskH + s3H
     const clampScale = totalH > innerH ? innerH / totalH : 1
     const cMemH = memH * clampScale
@@ -571,7 +755,11 @@ function buildWorkerBuckets(worker: string, laneY: number, laneH: number): Stack
   })
 }
 
-function buildWorkerGapRects(worker: string): Array<{ key: string; x: number; w: number; gap: SampleGap }> {
+function buildWorkerGapRectsForGeometry(
+  worker: string,
+  padL: number,
+  plotW: number,
+): Array<{ key: string; x: number; w: number; gap: SampleGap }> {
   if (!trace.value) return []
   const sampleMs = trace.value.header.sample_ms
   const gaps = trace.value.workerGaps[worker] ?? []
@@ -580,8 +768,8 @@ function buildWorkerGapRects(worker: string): Array<{ key: string; x: number; w:
       const start = gap.startMs + sampleMs
       const end = gap.endMs
       if (end <= start) return null
-      const x = xForTime(start)
-      const w = Math.max(2, xForTime(end) - x)
+      const x = mapTimeToX(start, padL, plotW)
+      const w = Math.max(2, mapTimeToX(end, padL, plotW) - x)
       return { key: `${worker}-gap-${gap.startMs}-${gap.endMs}`, x, w, gap }
     })
     .filter((item): item is { key: string; x: number; w: number; gap: SampleGap } => item !== null)
@@ -593,8 +781,8 @@ const workerLanes = computed(() => {
   const gap = laneGap.value
   return trace.value.header.workers.map((worker, idx) => {
     const y = SWIM_PAD_T + idx * (h + gap)
-    const buckets = buildWorkerBuckets(worker, y, h)
-    const gapRects = buildWorkerGapRects(worker)
+    const buckets = buildWorkerBucketsForGeometry(worker, y, h, SWIM_PAD_L, SWIM_PLOT_W, 3)
+    const gapRects = buildWorkerGapRectsForGeometry(worker, SWIM_PAD_L, SWIM_PLOT_W)
     const cur = currentFrame.value?.workers[worker] ?? null
     const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
     const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
@@ -613,39 +801,69 @@ const workerLanes = computed(() => {
   })
 })
 
+const inlineWorkerTrack = computed(() => {
+  if (!trace.value || !isSingleWorker.value) return null
+  const worker = trace.value.header.workers[0]
+  const buckets = buildWorkerBucketsForGeometry(
+    worker,
+    INLINE_PAD_T,
+    INLINE_BAR_H,
+    INLINE_PAD_L,
+    INLINE_PLOT_W,
+    2,
+  )
+  const gapRects = buildWorkerGapRectsForGeometry(worker, INLINE_PAD_L, INLINE_PLOT_W)
+  const cur = currentFrame.value?.workers[worker] ?? null
+  const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
+  const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
+  const totalBytes = sample ? sample.mem_bytes + sample.disk_bytes + sample.s3_interval_bytes : 0
+  return { worker, buckets, gapRects, sample, inGap, totalBytes }
+})
+
 const playheadX = computed(() => {
   if (!trace.value) return SWIM_PAD_L
-  // Position playhead at the center of the current sample bucket (clamped to plot bounds).
   const halfBucket = trace.value.header.sample_ms * 0.5
   return xForTime(Math.min(timeDomainEnd.value, currentTimeMs.value + halfBucket))
 })
 
-function scrubFromPointer(event: PointerEvent) {
-  if (!trace.value || !swimlaneSvgRef.value) return
-  const rect = swimlaneSvgRef.value.getBoundingClientRect()
+const inlinePlayheadX = computed(() => {
+  if (!trace.value) return INLINE_PAD_L
+  const halfBucket = trace.value.header.sample_ms * 0.5
+  return inlineXForTime(Math.min(timeDomainEnd.value, currentTimeMs.value + halfBucket))
+})
+
+function scrubFromPointer(event: PointerEvent, mode: 'swim' | 'inline') {
+  if (!trace.value) return
+  const svgEl = mode === 'inline' ? inlineTimelineSvgRef.value : swimlaneSvgRef.value
+  if (!svgEl) return
+  const rect = svgEl.getBoundingClientRect()
   if (rect.width <= 0) return
-  const svgX = ((event.clientX - rect.left) / rect.width) * SWIM_W
-  const rel = Math.max(0, Math.min(1, (svgX - SWIM_PAD_L) / SWIM_PLOT_W))
+  const viewW = mode === 'inline' ? INLINE_W : SWIM_W
+  const padL = mode === 'inline' ? INLINE_PAD_L : SWIM_PAD_L
+  const plotW = mode === 'inline' ? INLINE_PLOT_W : SWIM_PLOT_W
+  const svgX = ((event.clientX - rect.left) / rect.width) * viewW
+  const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW))
   const span = Math.max(1, timeDomainEnd.value - timeDomainStart.value)
   const rawT = timeDomainStart.value + rel * span - trace.value.header.sample_ms * 0.5
   const clamped = Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT))
   currentTimeMs.value = Math.round(clamped)
 }
 
-function onSwimPointerDown(event: PointerEvent) {
+function onTrackPointerDown(event: PointerEvent, mode: 'swim' | 'inline') {
   if (!trace.value) return
   stopPlayback()
   isScrubbing.value = true
+  scrubTarget.value = mode
   ;(event.currentTarget as Element).setPointerCapture(event.pointerId)
-  scrubFromPointer(event)
+  scrubFromPointer(event, mode)
 }
 
-function onSwimPointerMove(event: PointerEvent) {
+function onTrackPointerMove(event: PointerEvent) {
   if (!isScrubbing.value) return
-  scrubFromPointer(event)
+  scrubFromPointer(event, scrubTarget.value)
 }
 
-function onSwimPointerUp(event: PointerEvent) {
+function onTrackPointerUp(event: PointerEvent) {
   if (!isScrubbing.value) return
   isScrubbing.value = false
   try {
@@ -672,6 +890,8 @@ function onKeyDown(event: KeyboardEvent) {
   } else if (event.key === 'ArrowRight') {
     event.preventDefault()
     stepBy(1)
+  } else if (event.key === 'Escape' && selectedOpId.value) {
+    selectedOpId.value = null
   }
 }
 
@@ -695,6 +915,27 @@ const perWorkerPeakMem = computed(() => {
   }
   return peak
 })
+
+const peakEdgeKpiTooltip = computed(() => {
+  if (!trace.value || !currentFrame.value) return ''
+  const f = currentFrame.value
+  return isZh.value
+    ? `${f.cpu_worker_count === 1 ? '单 worker' : `${f.cpu_worker_count} worker 均值`} CPU ${formatPercent(f.mean_cpu_busy)}（${trace.value.header.sample_ms} ms）· 扫描 ${formatByteRate(f.total_scan_bytes_per_s)}`
+    : `${f.cpu_worker_count === 1 ? '1-worker' : `${f.cpu_worker_count}-worker mean`} CPU ${formatPercent(f.mean_cpu_busy)} (${trace.value.header.sample_ms} ms) · scan ${formatByteRate(f.total_scan_bytes_per_s)}`
+})
+
+const memoryKpiTooltip = computed(() => {
+  if (!trace.value || !currentFrame.value) return ''
+  const f = currentFrame.value
+  if (!cursorState.value.inGlobalGap && f.total_prefetch_bytes > 0) {
+    return isZh.value
+      ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem.value)} · 预取 ${formatBytes(f.total_prefetch_bytes)} · MemoryPool 预留字节，不含扫描缓冲与进程 RSS`
+      : `Per-worker peak ${formatBytes(perWorkerPeakMem.value)} · prefetch ${formatBytes(f.total_prefetch_bytes)} · MemoryPool reservations, excludes scan buffers and process RSS`
+  }
+  return isZh.value
+    ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem.value)} · MemoryPool 预留字节，不含扫描缓冲与进程 RSS`
+    : `Per-worker peak ${formatBytes(perWorkerPeakMem.value)} · MemoryPool reservations, excludes scan buffers and process RSS`
+})
 </script>
 
 <template>
@@ -713,7 +954,7 @@ const perWorkerPeakMem = computed(() => {
       <div class="flow-hd-title">
         <div class="flow-title-row">
           <h2 class="card-title">
-            {{ isZh ? '执行数据流与 Worker 泳道回放' : 'Execution Dataflow & Worker Replay' }}
+            {{ isZh ? '执行数据流' : 'Execution Dataflow' }}
           </h2>
           <span v-if="trace && !trace.header.synthetic" class="pill accent">
             {{ isZh ? '实测采样' : 'Real trace' }}
@@ -721,16 +962,8 @@ const perWorkerPeakMem = computed(() => {
         </div>
         <p v-if="trace" class="bench-sub">
           <span>{{ headerQueryLabel }}</span>
-          <template v-if="trace.header.commit">
-            <span>·</span>
-            <span>commit {{ trace.header.commit }}</span>
-          </template>
           <span>·</span>
-          <span>{{ trace.header.format }}</span>
-          <span>·</span>
-          <span>
-            {{ isZh ? `${trace.header.plan.length} 个算子` : `${trace.header.plan.length} ops` }}
-          </span>
+          <span>{{ isZh ? `${trace.header.plan.length} 个算子` : `${trace.header.plan.length} ops` }}</span>
           <span>·</span>
           <span>
             {{
@@ -742,10 +975,10 @@ const perWorkerPeakMem = computed(() => {
             }}
           </span>
           <span>·</span>
-          <span>{{ trace.header.sample_ms }} ms {{ isZh ? '采样' : 'cadence' }}</span>
+          <span>{{ trace.header.sample_ms }} ms</span>
         </p>
         <p v-else class="bench-sub">
-          {{ isZh ? '正在加载 goose-flow-v0 采样数据…' : 'Loading goose-flow-v0 sample trace…' }}
+          {{ isZh ? '正在加载采样数据…' : 'Loading sample trace…' }}
         </p>
       </div>
 
@@ -811,389 +1044,389 @@ const perWorkerPeakMem = computed(() => {
     </div>
 
     <template v-if="trace && currentFrame">
-      <!-- Shared Playback Controls -->
-      <div class="flow-controls">
-        <div class="flow-btn-group">
-          <button
-            type="button"
-            class="flow-ctrl-btn flow-ctrl-primary"
-            :aria-label="isPlaying ? (isZh ? '暂停' : 'Pause') : (isZh ? '播放' : 'Play')"
-            @click="togglePlay"
-          >
-            <svg v-if="!isPlaying" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
-              <path d="M3 2.2v9.6L11.5 7 3 2.2z" fill="currentColor" />
-            </svg>
-            <svg v-else viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
-              <rect x="2.6" y="2.2" width="3.1" height="9.6" rx="0.6" fill="currentColor" />
-              <rect x="8.3" y="2.2" width="3.1" height="9.6" rx="0.6" fill="currentColor" />
-            </svg>
-            <span>{{ isPlaying ? (isZh ? '暂停' : 'Pause') : (isZh ? '播放' : 'Play') }}</span>
-          </button>
-
-          <button type="button" class="flow-ctrl-btn" @click="stepBy(-1)">
-            {{ stepLabelBack }}
-          </button>
-          <button type="button" class="flow-ctrl-btn" @click="stepBy(1)">
-            {{ stepLabelFwd }}
-          </button>
-        </div>
-
-        <div class="flow-scrubber-wrap">
-          <input
-            type="range"
-            class="flow-range"
-            :min="trace.minT"
-            :max="trace.maxT"
-            :step="trace.header.sample_ms"
-            :value="Math.round(currentTimeMs)"
-            :aria-label="isZh ? '回放时间轴' : 'Playback timeline cursor'"
-            @input="onSliderInput"
-          />
-        </div>
-
-        <div class="flow-controls-right">
-          <div class="flow-speed-group" role="group" :aria-label="isZh ? '播放倍速' : 'Playback speed'">
-            <button
-              v-for="s in [0.5, 1, 2]"
-              :key="s"
-              type="button"
-              class="flow-speed-btn"
-              :class="{ active: speed === s }"
-              @click="setSpeed(s)"
-            >
-              {{ s }}×
-            </button>
-          </div>
-
-          <div class="flow-time-readout">
-            <span class="flow-time-cur">{{ formatTimeMs(currentTimeMs) }}</span>
-            <span class="flow-time-sep">/</span>
-            <span class="flow-time-max">{{ formatTimeMs(trace.maxT) }}</span>
-            <span v-if="cursorState.inGlobalGap" class="flow-gap-chip">
-              {{ isZh ? '缺口' : 'GAP' }}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Aggregate KPI Summary Strip -->
-      <dl class="bench-kpis flow-kpis">
+      <!-- Compact 2-KPI Strip (Peak edge flow + Memory by default; Disk/S3 only when > 0) -->
+      <dl class="bench-kpis flow-kpis" :style="{ '--kpi-cols': String(kpiCount) }">
         <div class="bench-kpi">
-          <dt>
-            <span class="swatch swatch-mem" />
-            {{ isZh ? '内存预留（pool reserved）' : 'Memory (pool reserved)' }}
-          </dt>
-          <dd class="bench-kpi-val">
-            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_mem_bytes) }}</span>
-          </dd>
-          <dd class="bench-kpi-note">
-            <template v-if="!cursorState.inGlobalGap && currentFrame.total_prefetch_bytes > 0">
-              {{
-                isZh
-                  ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem)} · 预取 ${formatBytes(currentFrame.total_prefetch_bytes)} · 不含扫描缓冲与 RSS`
-                  : `per-worker peak ${formatBytes(perWorkerPeakMem)} · prefetch ${formatBytes(currentFrame.total_prefetch_bytes)} · excludes scan/RSS`
-              }}
-            </template>
-            <template v-else>
-              {{
-                isZh
-                  ? `单 worker 峰值 ${formatBytes(perWorkerPeakMem)} · 不含扫描缓冲与 RSS`
-                  : `per-worker peak ${formatBytes(perWorkerPeakMem)} · excludes scan/RSS`
-              }}
-            </template>
-          </dd>
-        </div>
-
-        <div class="bench-kpi">
-          <dt>
-            <span class="swatch swatch-disk" />
-            {{ isZh ? '本地盘 / 落盘 (Disk)' : 'Local disk / spill' }}
-          </dt>
-          <dd class="bench-kpi-val">
-            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_disk_bytes) }}</span>
-          </dd>
-          <dd class="bench-kpi-note">
-            {{ isZh ? '当前在盘活跃字节' : 'active bytes on disk' }}
-          </dd>
-        </div>
-
-        <div class="bench-kpi">
-          <dt>
-            <span class="swatch swatch-s3" />
-            {{ isZh ? 'S3 对象存储读取' : 'S3 / object store' }}
-          </dt>
-          <dd class="bench-kpi-val">
-            <span>
-              {{ cursorState.inGlobalGap ? '—' : formatByteRate(currentFrame.total_s3_bytes_per_s) }}
-            </span>
-          </dd>
-          <dd class="bench-kpi-note">
-            {{ isZh ? `累计 ${formatBytes(currentFrame.total_s3_bytes_read)}` : `cumul. ${formatBytes(currentFrame.total_s3_bytes_read)}` }}
-          </dd>
-        </div>
-
-        <div class="bench-kpi">
-          <dt>
+          <dt :title="peakEdgeKpiTooltip">
             <span class="swatch swatch-goose" />
-            <template v-if="!cursorState.inGlobalGap && currentFrame.peak_edge_from && currentFrame.peak_edge_to">
-              {{
-                isZh
-                  ? `最大边流量（${currentFrame.peak_edge_from} → ${currentFrame.peak_edge_to}）`
-                  : `Peak edge flow (${currentFrame.peak_edge_from} → ${currentFrame.peak_edge_to})`
-              }}
-            </template>
-            <template v-else>
-              {{ isZh ? '最大边流量' : 'Peak edge flow' }}
-            </template>
+            <span>{{ isZh ? '最大边流量' : 'Peak edge flow' }}</span>
+            <span
+              v-if="!cursorState.inGlobalGap && currentFrame.peak_edge_from && currentFrame.peak_edge_to"
+              class="flow-kpi-edge"
+            >
+              {{ currentFrame.peak_edge_from }} → {{ currentFrame.peak_edge_to }}
+            </span>
+            <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
           </dt>
           <dd class="bench-kpi-val">
             <span class="accent-num">
               {{ cursorState.inGlobalGap ? '—' : formatByteRate(currentFrame.peak_edge_bytes_per_s) }}
             </span>
           </dd>
-          <dd class="bench-kpi-note">
-            {{
+        </div>
+
+        <div class="bench-kpi">
+          <dt :title="memoryKpiTooltip">
+            <span class="swatch swatch-mem" />
+            <span>{{ isZh ? '内存预留（pool reserved）' : 'Memory (pool reserved)' }}</span>
+            <span class="flow-kpi-info" :title="memoryKpiTooltip" aria-hidden="true">?</span>
+          </dt>
+          <dd class="bench-kpi-val">
+            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_mem_bytes) }}</span>
+          </dd>
+        </div>
+
+        <div v-if="hasDiskActivity" class="bench-kpi">
+          <dt :title="isZh ? '当前在盘活跃字节' : 'Active bytes currently on local disk / spill'">
+            <span class="swatch swatch-disk" />
+            <span>{{ isZh ? '本地盘 / 落盘' : 'Local disk / spill' }}</span>
+            <span
+              class="flow-kpi-info"
+              :title="isZh ? '当前在盘活跃字节' : 'Active bytes currently on local disk / spill'"
+              aria-hidden="true"
+            >?</span>
+          </dt>
+          <dd class="bench-kpi-val">
+            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_disk_bytes) }}</span>
+          </dd>
+        </div>
+
+        <div v-if="hasS3Activity" class="bench-kpi">
+          <dt
+            :title="
               isZh
-                ? `${currentFrame.cpu_worker_count === 1 ? '单 worker' : `${currentFrame.cpu_worker_count} worker 均值`} CPU ${formatPercent(currentFrame.mean_cpu_busy)}（${trace.header.sample_ms} ms）· 扫描 ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
-                : `${currentFrame.cpu_worker_count === 1 ? '1-worker' : `${currentFrame.cpu_worker_count}-worker mean`} CPU ${formatPercent(currentFrame.mean_cpu_busy)} (${trace.header.sample_ms} ms) · scan ${formatByteRate(currentFrame.total_scan_bytes_per_s)}`
-            }}
+                ? `累计读取 ${formatBytes(currentFrame.total_s3_bytes_read)}`
+                : `Cumulative read ${formatBytes(currentFrame.total_s3_bytes_read)}`
+            "
+          >
+            <span class="swatch swatch-s3" />
+            <span>{{ isZh ? 'S3 对象存储' : 'S3 / object store' }}</span>
+            <span
+              class="flow-kpi-info"
+              :title="
+                isZh
+                  ? `累计读取 ${formatBytes(currentFrame.total_s3_bytes_read)}`
+                  : `Cumulative read ${formatBytes(currentFrame.total_s3_bytes_read)}`
+              "
+              aria-hidden="true"
+            >?</span>
+          </dt>
+          <dd class="bench-kpi-val">
+            <span>
+              {{ cursorState.inGlobalGap ? '—' : formatByteRate(currentFrame.total_s3_bytes_per_s) }}
+            </span>
           </dd>
         </div>
       </dl>
 
-      <!-- Main Body: Top DAG + Bottom Worker Swimlane -->
+      <!-- Hero Body: DAG Stage (+ Multi-worker Swimlane only when workers > 1) -->
       <div class="bench-body flow-body">
-        <!-- Top Panel: Operator DAG -->
-        <div class="flow-panel">
-          <div class="panel-hd panel-hd-wrap">
-            <h3>
-              {{
-                isZh
-                  ? `算子数据流 DAG（${trace.header.plan.length} 个算子 · ${dagLayout.pipelines.length} 条流水线）`
-                  : `Operator Dataflow DAG (${trace.header.plan.length} ops · ${dagLayout.pipelines.length} pipelines)`
-              }}
-            </h3>
+        <!-- Hero Operator DAG Stage -->
+        <div class="flow-panel flow-dag-panel">
+          <div class="flow-stage-hd">
+            <p class="flow-takeaway">{{ headlineTakeaway }}</p>
             <div class="bench-legend">
-              <span class="legend-item">
+              <span
+                class="legend-item"
+                :title="
+                  isZh
+                    ? '边宽映射上游瞬时字节流速；虚线表示 Build 侧输入；节点底条表示累计进度'
+                    : 'Edge width encodes upstream bytes/s; dashed lines mark build inputs; bottom bars track cumulative progress'
+                "
+              >
                 <span class="flow-line-sample active" />
-                {{ isZh ? '边宽 = 当前字节吞吐' : 'Edge width = bytes/s' }}
-              </span>
-              <span class="legend-item">
-                <span class="flow-line-sample build" />
-                {{ isZh ? '虚线 = Build 侧输入' : 'Dashed = build edge' }}
-              </span>
-              <span class="legend-item">
-                <span class="flow-prog-sample" />
-                {{ isZh ? '底条 = 累计进度' : 'Bar = cumulative progress' }}
+                {{ isZh ? '边宽 = 字节流速' : 'Edge width = bytes/s' }}
               </span>
             </div>
           </div>
 
           <div class="flow-svg-wrap flow-dag-canvas">
-            <svg
-              class="flow-dag-svg"
-              :viewBox="`0 0 ${dagLayout.width} ${dagLayout.height}`"
-              role="img"
-              :aria-label="isZh ? '算子执行 DAG 图' : 'Query execution operator DAG'"
-            >
-              <defs>
-                <filter :id="nodeShadowId" x="-12%" y="-12%" width="124%" height="136%">
-                  <feDropShadow dx="0" dy="1" stdDeviation="1.1" flood-color="#0f172a" flood-opacity="0.07" />
-                  <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.05" />
-                </filter>
-                <marker
-                  :id="arrowIdleId"
-                  markerUnits="userSpaceOnUse"
-                  markerWidth="6"
-                  markerHeight="5.5"
-                  refX="5.5"
-                  refY="2.75"
-                  orient="auto"
-                >
-                  <path d="M0.5,0.6 L5.5,2.75 L0.5,4.9 z" class="dag-arrow-idle" />
-                </marker>
-                <marker
-                  :id="arrowActiveId"
-                  markerUnits="userSpaceOnUse"
-                  markerWidth="7"
-                  markerHeight="6"
-                  refX="6.2"
-                  refY="3"
-                  orient="auto"
-                >
-                  <path d="M0.5,0.6 L6.2,3 L0.5,5.4 z" class="dag-arrow-active" />
-                </marker>
-              </defs>
+            <div class="flow-dag-stage-inner">
+              <svg
+                class="flow-dag-svg"
+                :viewBox="`0 0 ${dagLayout.width} ${dagLayout.height}`"
+                role="img"
+                :aria-label="isZh ? '算子执行 DAG 图' : 'Query execution operator DAG'"
+              >
+                <defs>
+                  <filter :id="nodeShadowId" x="-14%" y="-14%" width="128%" height="142%">
+                    <feDropShadow dx="0" dy="1" stdDeviation="1.1" flood-color="#0f172a" flood-opacity="0.06" />
+                    <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.045" />
+                  </filter>
+                  <marker
+                    :id="arrowIdleId"
+                    markerUnits="userSpaceOnUse"
+                    markerWidth="6"
+                    markerHeight="5.5"
+                    refX="5.5"
+                    refY="2.75"
+                    orient="auto"
+                  >
+                    <path d="M0.5,0.6 L5.5,2.75 L0.5,4.9 z" class="dag-arrow-idle" />
+                  </marker>
+                  <marker
+                    :id="arrowActiveId"
+                    markerUnits="userSpaceOnUse"
+                    markerWidth="7"
+                    markerHeight="6"
+                    refX="6.2"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0.5,0.6 L6.2,3 L0.5,5.4 z" class="dag-arrow-active" />
+                  </marker>
+                  <marker
+                    :id="arrowCalloutId"
+                    markerUnits="userSpaceOnUse"
+                    markerWidth="6.5"
+                    markerHeight="6"
+                    refX="5.5"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0.5,0.7 L5.8,3 L0.5,5.3 z" class="dag-arrow-callout" />
+                  </marker>
+                </defs>
 
-              <!-- Pipeline group containers -->
-              <g class="dag-pipelines">
-                <g
-                  v-for="p in dagLayout.pipelines"
-                  :key="`pipe-${p.pipeline}`"
-                  :class="{ 'pipe-active': activePipelines.has(p.pipeline) }"
-                >
+                <!-- Pipeline group containers -->
+                <g class="dag-pipelines">
+                  <g
+                    v-for="p in dagLayout.pipelines"
+                    :key="`pipe-${p.pipeline}`"
+                    class="dag-pipe-group"
+                    :class="{
+                      'pipe-active': activePipelines.has(p.pipeline),
+                      'pipe-dimmed': hasActivePipeline && !activePipelines.has(p.pipeline),
+                    }"
+                  >
+                    <rect
+                      class="dag-pipe-box"
+                      :x="p.x"
+                      :y="p.y"
+                      :width="p.width"
+                      :height="p.height"
+                      rx="10"
+                    />
+                    <text class="dag-pipe-label" :x="p.labelX" :y="p.labelY">
+                      P{{ p.pipeline }}
+                    </text>
+                  </g>
+                </g>
+
+                <!-- Edges (base + dynamic flow stroke + subtle glow on thick/peak edges) -->
+                <g class="dag-edges">
+                  <g
+                    v-for="edge in dagLayout.edges"
+                    :key="edge.id"
+                    class="dag-edge-group"
+                    :class="{ 'edge-dimmed': hasActivePipeline && !edgeMetrics(edge).active }"
+                  >
+                    <title>{{ edgeTooltipText(edge) }}</title>
+                    <path
+                      class="dag-edge-base"
+                      :class="{ 'is-build': edge.isBuildEdge }"
+                      :d="edge.path"
+                      :marker-end="edgeMetrics(edge).active ? undefined : `url(#${arrowIdleId})`"
+                    />
+                    <path
+                      v-if="edgeMetrics(edge).active && (edgeMetrics(edge).isPeak || edgeMetrics(edge).width >= 3.2)"
+                      class="dag-edge-glow"
+                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
+                      :d="edge.path"
+                      :stroke-width="edgeMetrics(edge).width + (edgeMetrics(edge).isPeak ? 6 : 4)"
+                    />
+                    <path
+                      v-if="edgeMetrics(edge).active"
+                      class="dag-edge-flow"
+                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
+                      :d="edge.path"
+                      :stroke-width="edgeMetrics(edge).width"
+                      :marker-end="`url(#${arrowActiveId})`"
+                    />
+                    <path
+                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 3.2"
+                      class="dag-edge-pulse"
+                      :d="edge.path"
+                    />
+                  </g>
+                </g>
+
+                <!-- Operator nodes (pure visual essentials: title, table/subtype, bottom progress bar) -->
+                <g class="dag-nodes">
+                  <g
+                    v-for="node in dagLayout.nodes"
+                    :key="node.id"
+                    class="dag-node"
+                    :class="{
+                      'is-active': Boolean(opState(node.id)?.active) && !cursorState.inGlobalGap,
+                      'is-done': isOpCompleted(opState(node.id)),
+                      'is-idle': (opState(node.id)?.progress ?? 0) === 0 && !opState(node.id)?.active,
+                      'is-dimmed':
+                        hasActivePipeline &&
+                        !opState(node.id)?.active &&
+                        selectedOpId !== node.id &&
+                        hoveredOpId !== node.id,
+                      'is-selected': selectedOpId === node.id,
+                      'is-hovered': hoveredOpId === node.id,
+                    }"
+                    tabindex="0"
+                    role="button"
+                    :aria-pressed="selectedOpId === node.id"
+                    :aria-label="nodeTooltipText(node)"
+                    @mouseenter="hoveredOpId = node.id"
+                    @mouseleave="hoveredOpId = null"
+                    @focus="hoveredOpId = node.id"
+                    @blur="hoveredOpId = null"
+                    @click="toggleSelectOp(node)"
+                    @keydown.enter.prevent="toggleSelectOp(node)"
+                  >
+                    <title>{{ nodeTooltipText(node) }}</title>
+                    <rect
+                      class="dag-node-bg"
+                      :x="node.x"
+                      :y="node.y"
+                      :width="node.width"
+                      :height="node.height"
+                      rx="8"
+                      :filter="`url(#${nodeShadowId})`"
+                    />
+
+                    <!-- Operator title + optional table/subtype -->
+                    <text
+                      class="dag-node-title"
+                      :x="node.x + node.width / 2"
+                      :y="node.subtitle ? node.y + 20.5 : node.y + 26.5"
+                      text-anchor="middle"
+                    >
+                      {{ node.title }}
+                    </text>
+                    <text
+                      v-if="node.subtitle"
+                      class="dag-node-sub"
+                      :x="node.x + node.width / 2"
+                      :y="node.y + 33.5"
+                      text-anchor="middle"
+                    >
+                      {{ node.subtitle }}
+                    </text>
+
+                    <!-- Bottom embedded cumulative progress track -->
+                    <rect
+                      class="dag-prog-track"
+                      :x="node.x + 8"
+                      :y="node.y + node.height - 7.5"
+                      :width="node.width - 16"
+                      height="3.5"
+                      rx="1.75"
+                    />
+                    <rect
+                      v-if="(opState(node.id)?.progress ?? 0) > 0"
+                      class="dag-prog-fill"
+                      :x="node.x + 8"
+                      :y="node.y + node.height - 7.5"
+                      :width="Math.max(2, (node.width - 16) * (opState(node.id)?.progress ?? 0))"
+                      height="3.5"
+                      rx="1.75"
+                    />
+                  </g>
+                </g>
+
+                <!-- Crisp tabular rate labels directly above active edges -->
+                <g class="dag-edge-labels" pointer-events="none">
+                  <template v-for="edge in dagLayout.edges" :key="`lbl-${edge.id}`">
+                    <text
+                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).rateLabel"
+                      class="dag-edge-rate"
+                      :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
+                      :x="edge.labelX"
+                      :y="edge.labelY"
+                      :text-anchor="edge.orientation === 'horizontal' ? 'middle' : 'start'"
+                    >
+                      {{ edgeMetrics(edge).rateLabel }}
+                    </text>
+                  </template>
+                </g>
+
+                <!-- Subtle editorial callout arrow pointing directly at the hero thick edge -->
+                <g v-if="heroCallout" class="dag-hero-callout" pointer-events="none">
+                  <line
+                    class="dag-callout-line"
+                    :x1="heroCallout.edge.midX"
+                    :y1="heroCallout.pillY - 1"
+                    :x2="heroCallout.edge.midX"
+                    :y2="heroCallout.tipY"
+                    :marker-end="`url(#${arrowCalloutId})`"
+                  />
                   <rect
-                    class="dag-pipe-box"
-                    :x="p.x"
-                    :y="p.y"
-                    :width="p.width"
-                    :height="p.height"
+                    class="dag-callout-pill"
+                    :x="heroCallout.pillX - heroCallout.pillW / 2"
+                    :y="heroCallout.pillY"
+                    :width="heroCallout.pillW"
+                    height="20"
                     rx="10"
                   />
-                  <text class="dag-pipe-label" :x="p.labelX" :y="p.labelY">
-                    P{{ p.pipeline }}
+                  <text
+                    class="dag-callout-text"
+                    :x="heroCallout.pillX"
+                    :y="heroCallout.pillY + 13.5"
+                    text-anchor="middle"
+                  >
+                    {{ heroCallout.label }}
                   </text>
                 </g>
-              </g>
+              </svg>
 
-              <!-- Edges (base + dynamic flow stroke) -->
-              <g class="dag-edges">
-                <g v-for="edge in dagLayout.edges" :key="edge.id">
-                  <path
-                    class="dag-edge-base"
-                    :class="{ 'is-build': edge.isBuildEdge }"
-                    :d="edge.path"
-                    :marker-end="edgeMetrics(edge).active ? undefined : `url(#${arrowIdleId})`"
-                  />
-                  <path
-                    v-if="edgeMetrics(edge).active"
-                    class="dag-edge-flow"
-                    :d="edge.path"
-                    :stroke-width="edgeMetrics(edge).width"
-                    :marker-end="`url(#${arrowActiveId})`"
-                  />
-                  <path
-                    v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 3.8"
-                    class="dag-edge-pulse"
-                    :d="edge.path"
-                  />
-                </g>
-              </g>
-
-              <!-- Operator nodes -->
-              <g class="dag-nodes">
-                <g
-                  v-for="node in dagLayout.nodes"
-                  :key="node.id"
-                  class="dag-node"
-                  :class="{
-                    'is-active': Boolean(opState(node.id)?.active) && !cursorState.inGlobalGap,
-                    'is-done': isOpCompleted(opState(node.id)),
-                    'is-idle': (opState(node.id)?.progress ?? 0) === 0 && !opState(node.id)?.active,
-                    'is-selected': selectedOpId === node.id,
-                    'is-hovered': hoveredOpId === node.id,
-                  }"
-                  tabindex="0"
-                  role="button"
-                  :aria-pressed="selectedOpId === node.id"
-                  :aria-label="`${node.id} ${node.kind} ${node.table ?? ''} ${formatPercent(opState(node.id)?.progress ?? 0)}`"
-                  @mouseenter="hoveredOpId = node.id"
-                  @mouseleave="hoveredOpId = null"
-                  @focus="hoveredOpId = node.id"
-                  @blur="hoveredOpId = null"
-                  @click="toggleSelectOp(node)"
-                  @keydown.enter.prevent="toggleSelectOp(node)"
-                >
-                  <rect
-                    class="dag-node-bg"
-                    :x="node.x"
-                    :y="node.y"
-                    :width="node.width"
-                    :height="node.height"
-                    rx="8"
-                    :filter="`url(#${nodeShadowId})`"
-                  />
-
-                  <!-- Top row: id + pipeline chip + progress % -->
-                  <text class="dag-node-id" :x="node.x + 7" :y="node.y + 13">
-                    {{ node.id }}
-                  </text>
-                  <text class="dag-node-pipe" :x="node.x + 30" :y="node.y + 13">
-                    p{{ node.pipeline }}
-                  </text>
-                  <text
-                    class="dag-node-pct"
-                    :x="node.x + node.width - 7"
-                    :y="node.y + 13"
-                    text-anchor="end"
-                  >
-                    {{ formatPercent(opState(node.id)?.progress ?? 0) }}
-                  </text>
-
-                  <!-- Operator title + optional subtitle -->
-                  <text
-                    class="dag-node-title"
-                    :x="node.x + 7"
-                    :y="node.subtitle ? node.y + 28 : node.y + 33"
-                  >
-                    {{ node.title }}
-                  </text>
-                  <text
-                    v-if="node.subtitle"
-                    class="dag-node-sub"
-                    :x="node.x + 7"
-                    :y="node.y + 40"
-                  >
-                    {{ node.subtitle }}
-                  </text>
-
-                  <!-- Instantaneous throughput or status -->
-                  <text class="dag-node-rate" :x="node.x + 7" :y="node.y + 52">
-                    {{ nodeRateLabel(opState(node.id)) }}
-                  </text>
-
-                  <!-- Bottom embedded progress track -->
-                  <rect
-                    class="dag-prog-track"
-                    :x="node.x + 6"
-                    :y="node.y + node.height - 6.5"
-                    :width="node.width - 12"
-                    height="3.5"
-                    rx="1.5"
-                  />
-                  <rect
-                    v-if="(opState(node.id)?.progress ?? 0) > 0"
-                    class="dag-prog-fill"
-                    :x="node.x + 6"
-                    :y="node.y + node.height - 6.5"
-                    :width="Math.max(2, (node.width - 12) * (opState(node.id)?.progress ?? 0))"
-                    height="3.5"
-                    rx="1.5"
-                  />
-                </g>
-              </g>
-            </svg>
+              <!-- Lightweight floating hover tooltip (no canvas clutter at rest) -->
+              <div
+                v-if="hoveredNodeData"
+                class="flow-hover-tip"
+                :class="{ 'is-below': hoveredNodeData.placeBelow }"
+                :style="{
+                  left: `${hoveredNodeData.leftPct}%`,
+                  top: `${hoveredNodeData.topPct}%`,
+                }"
+                role="tooltip"
+              >
+                <div class="flow-hover-tip-hd">
+                  <span class="flow-hover-tip-id">{{ hoveredNodeData.node.id }}</span>
+                  <span>P{{ hoveredNodeData.node.pipeline }}</span>
+                  <span>·</span>
+                  <span>{{ formatPercent(hoveredNodeData.op.progress) }}</span>
+                  <span>·</span>
+                  <span>{{ opStatusText(hoveredNodeData.op) }}</span>
+                </div>
+                <div class="flow-hover-tip-rates">{{ hoveredNodeData.summary }}</div>
+              </div>
+            </div>
           </div>
 
-          <!-- Operator Inspector Readout Bar (Raw Cumulative + Instantaneous Rates per Worker) -->
-          <div v-if="inspectedOp" class="flow-readout">
+          <!-- Click-to-Open Operator Detail Drawer (hidden by default until a node is clicked) -->
+          <div v-if="selectedOp" class="flow-readout">
             <div class="flow-readout-top">
-              <span class="readout-id">{{ inspectedOp.op.op }}</span>
-              <strong class="flow-readout-kind">{{ inspectedOp.op.kind }}</strong>
-              <span v-if="inspectedOp.op.table" class="flow-readout-tag">{{ inspectedOp.op.table }}</span>
-              <span class="flow-readout-tag">P{{ inspectedOp.op.pipeline }}</span>
-              <span class="flow-readout-mode">
-                <template v-if="inspectedOp.mode === 'pinned'">
-                  {{ isZh ? '已固定 · 再次点击取消' : 'Pinned · click to unpin' }}
-                </template>
-                <template v-else-if="inspectedOp.mode === 'hover'">
-                  {{ isZh ? '悬停预览 · 点击固定' : 'Hover · click to pin' }}
-                </template>
-                <template v-else>
-                  {{ isZh ? '当前最活跃 · 点击任意算子固定' : 'Most active · click any node to pin' }}
-                </template>
-              </span>
+              <span class="readout-id">{{ selectedOp.op }}</span>
+              <strong class="flow-readout-kind">{{ selectedOp.kind }}</strong>
+              <span v-if="selectedOp.table" class="flow-readout-tag">{{ selectedOp.table }}</span>
+              <span class="flow-readout-tag">P{{ selectedOp.pipeline }}</span>
+              <span class="flow-readout-tag">{{ formatPercent(selectedOp.progress) }} · {{ opStatusText(selectedOp) }}</span>
+              <button
+                type="button"
+                class="flow-readout-close"
+                :aria-label="isZh ? '关闭算子详情' : 'Close operator details'"
+                @click="closeSelectedOp"
+              >
+                ×
+              </button>
             </div>
 
             <div class="flow-readout-metrics">
-              <template v-if="inspectedSplitInputs">
-                <span v-if="inspectedSplitInputs.probe" class="readout-metric">
-                  {{ isZh ? `Probe 输入 (${inspectedSplitInputs.probe.op})` : `Probe in (${inspectedSplitInputs.probe.op})` }}
-                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedSplitInputs.probe.bytes_out_per_s) }}</strong>
-                  ({{ formatExactInt(inspectedSplitInputs.probe.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(inspectedSplitInputs.probe.bytes_out) }})
+              <template v-if="selectedSplitInputs">
+                <span v-if="selectedSplitInputs.probe" class="readout-metric">
+                  {{ isZh ? `Probe 输入 (${selectedSplitInputs.probe.op})` : `Probe in (${selectedSplitInputs.probe.op})` }}
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : selectedSplitInputs.probe.bytes_out_per_s) }}</strong>
+                  ({{ formatExactInt(selectedSplitInputs.probe.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(selectedSplitInputs.probe.bytes_out) }})
                 </span>
                 <span
-                  v-for="b in inspectedSplitInputs.builds"
+                  v-for="b in selectedSplitInputs.builds"
                   :key="b.op"
                   class="readout-metric"
                 >
@@ -1213,32 +1446,32 @@ const perWorkerPeakMem = computed(() => {
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '输出' : 'Out' }}
-                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_out_per_s) }}</strong>
-                  ({{ formatExactInt(inspectedOp.op.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(inspectedOp.op.bytes_out) }})
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : selectedOp.bytes_out_per_s) }}</strong>
+                  ({{ formatExactInt(selectedOp.rows_out) }} {{ isZh ? '行' : 'rows' }}, {{ formatBytes(selectedOp.bytes_out) }})
                 </span>
               </template>
               <template v-else>
                 <span class="readout-metric">
                   {{ isZh ? '累计输入' : 'Cumul. in' }}
-                  <strong>{{ formatExactInt(inspectedOp.op.rows_in) }}</strong>
+                  <strong>{{ formatExactInt(selectedOp.rows_in) }}</strong>
                   {{ isZh ? '行' : 'rows' }}
-                  ({{ formatBytes(inspectedOp.op.bytes_in) }})
+                  ({{ formatBytes(selectedOp.bytes_in) }})
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '累计输出' : 'Cumul. out' }}
-                  <strong>{{ formatExactInt(inspectedOp.op.rows_out) }}</strong>
+                  <strong>{{ formatExactInt(selectedOp.rows_out) }}</strong>
                   {{ isZh ? '行' : 'rows' }}
-                  ({{ formatBytes(inspectedOp.op.bytes_out) }})
+                  ({{ formatBytes(selectedOp.bytes_out) }})
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '瞬时入速' : 'In rate' }}
-                  <strong class="accent-num">{{ formatByteRate(inspectedSingleInputRates.bytesInPerS) }}</strong>
-                  ({{ formatRowRate(inspectedSingleInputRates.rowsInPerS) }})
+                  <strong class="accent-num">{{ formatByteRate(selectedSingleInputRates.bytesInPerS) }}</strong>
+                  ({{ formatRowRate(selectedSingleInputRates.rowsInPerS) }})
                 </span>
                 <span class="readout-metric">
                   {{ isZh ? '瞬时出速' : 'Out rate' }}
-                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : inspectedOp.op.bytes_out_per_s) }}</strong>
-                  ({{ formatRowRate(cursorState.inGlobalGap ? null : inspectedOp.op.rows_out_per_s) }})
+                  <strong class="accent-num">{{ formatByteRate(cursorState.inGlobalGap ? null : selectedOp.bytes_out_per_s) }}</strong>
+                  ({{ formatRowRate(cursorState.inGlobalGap ? null : selectedOp.rows_out_per_s) }})
                 </span>
               </template>
             </div>
@@ -1250,15 +1483,15 @@ const perWorkerPeakMem = computed(() => {
                 class="flow-worker-chip"
               >
                 <span class="flow-w-name">{{ w }}</span>
-                <template v-if="!cursorState.inGlobalGap && inspectedOp.op.by_worker[w]">
+                <template v-if="!cursorState.inGlobalGap && selectedOp.by_worker[w]">
                   <span class="flow-w-dir">{{ isZh ? '输出' : 'out' }}</span>
-                  <span>{{ formatCompactRows(inspectedOp.op.by_worker[w]!.rows_out) }} {{ isZh ? '行' : 'rows' }}</span>
+                  <span>{{ formatCompactRows(selectedOp.by_worker[w]!.rows_out) }} {{ isZh ? '行' : 'rows' }}</span>
                   <span class="flow-w-sep">·</span>
                   <strong class="flow-w-rate">
                     {{
-                      inspectedOp.op.by_worker[w]!.after_gap
+                      selectedOp.by_worker[w]!.after_gap
                         ? (isZh ? '缺口' : 'gap')
-                        : formatByteRate(inspectedOp.op.by_worker[w]!.bytes_out_per_s)
+                        : formatByteRate(selectedOp.by_worker[w]!.bytes_out_per_s)
                     }}
                   </strong>
                 </template>
@@ -1270,8 +1503,8 @@ const perWorkerPeakMem = computed(() => {
           </div>
         </div>
 
-        <!-- Bottom Panel: Worker Storage-Tier Swimlane -->
-        <div class="flow-panel">
+        <!-- Multi-Worker Storage-Tier Swimlane (ONLY rendered when workers.length > 1) -->
+        <div v-if="!isSingleWorker" class="flow-panel">
           <div class="panel-hd panel-hd-wrap">
             <h3>
               {{ isZh ? 'Worker 存储层泳道（拖动或点击以定位时间轴）' : 'Worker Storage-Tier Swimlane (click or drag to scrub)' }}
@@ -1281,15 +1514,15 @@ const perWorkerPeakMem = computed(() => {
                 <span class="swatch swatch-mem" />
                 {{ isZh ? '内存（pool）' : 'Memory (pool)' }}
               </span>
-              <span class="legend-item">
+              <span v-if="hasDiskActivity" class="legend-item">
                 <span class="swatch swatch-disk" />
                 {{ isZh ? '本地盘 / 落盘' : 'Local disk' }}
               </span>
-              <span class="legend-item">
+              <span v-if="hasS3Activity" class="legend-item">
                 <span class="swatch swatch-s3" />
                 {{ isZh ? 'S3 读取' : 'S3 read' }}
               </span>
-              <span class="legend-item">
+              <span v-if="trace.globalGaps.length > 0" class="legend-item">
                 <span class="swatch swatch-gap" />
                 {{ isZh ? '采样缺口' : 'Sample gap' }}
               </span>
@@ -1310,10 +1543,10 @@ const perWorkerPeakMem = computed(() => {
               :viewBox="`0 0 ${SWIM_W} ${swimHeight}`"
               role="application"
               :aria-label="isZh ? 'Worker 存储层时间轴泳道' : 'Worker storage-tier timeline swimlane'"
-              @pointerdown="onSwimPointerDown"
-              @pointermove="onSwimPointerMove"
-              @pointerup="onSwimPointerUp"
-              @pointercancel="onSwimPointerUp"
+              @pointerdown="onTrackPointerDown($event, 'swim')"
+              @pointermove="onTrackPointerMove"
+              @pointerup="onTrackPointerUp"
+              @pointercancel="onTrackPointerUp"
             >
               <defs>
                 <pattern
@@ -1351,7 +1584,6 @@ const perWorkerPeakMem = computed(() => {
 
               <!-- Worker Lanes -->
               <g v-for="lane in workerLanes" :key="lane.worker" class="swim-lane">
-                <!-- Left worker label -->
                 <text
                   class="swim-worker-label"
                   :x="SWIM_PAD_L - 10"
@@ -1361,7 +1593,6 @@ const perWorkerPeakMem = computed(() => {
                   {{ lane.worker }}
                 </text>
 
-                <!-- Lane backdrop -->
                 <rect
                   class="swim-lane-bg"
                   :x="SWIM_PAD_L"
@@ -1371,7 +1602,6 @@ const perWorkerPeakMem = computed(() => {
                   rx="3"
                 />
 
-                <!-- 50% horizontal guide -->
                 <line
                   class="swim-mid-guide"
                   :x1="SWIM_PAD_L"
@@ -1380,7 +1610,6 @@ const perWorkerPeakMem = computed(() => {
                   :y2="lane.y + lane.h / 2"
                 />
 
-                <!-- Hatched missing-sample gaps (ScopeView Principle 6: never interpolate) -->
                 <rect
                   v-for="g in lane.gapRects"
                   :key="g.key"
@@ -1396,7 +1625,6 @@ const perWorkerPeakMem = computed(() => {
                   </title>
                 </rect>
 
-                <!-- Stacked storage-tier blocks (Memory -> Disk -> S3) -->
                 <g v-for="b in lane.buckets" :key="b.key">
                   <rect
                     v-if="b.memH > 0"
@@ -1437,7 +1665,6 @@ const perWorkerPeakMem = computed(() => {
                   />
                 </g>
 
-                <!-- Right-side live worker readout at playhead -->
                 <text
                   class="swim-worker-val"
                   :x="SWIM_PAD_L + SWIM_PLOT_W + 10"
@@ -1460,7 +1687,6 @@ const perWorkerPeakMem = computed(() => {
                 </text>
               </g>
 
-              <!-- Synchronized Playhead Scrubber -->
               <g class="swim-playhead" pointer-events="none">
                 <line
                   class="playhead-line"
@@ -1479,16 +1705,241 @@ const perWorkerPeakMem = computed(() => {
         </div>
       </div>
 
-      <!-- Footer -->
-      <footer class="bench-foot">
-        <p class="bench-method">
-          <template v-if="isZh">
-            格式 <code>goose-flow-v0</code>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
-          </template>
-          <template v-else>
-            Format <code>goose-flow-v0</code>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
-          </template>
-        </p>
+      <!-- Shared Playback Controls (with embedded single-worker storage-tier timeline when workers === 1) -->
+      <div class="flow-controls" :class="{ 'is-single-worker': isSingleWorker }">
+        <div class="flow-btn-group">
+          <button
+            type="button"
+            class="flow-ctrl-btn flow-ctrl-primary"
+            :aria-label="isPlaying ? (isZh ? '暂停' : 'Pause') : (isZh ? '播放' : 'Play')"
+            @click="togglePlay"
+          >
+            <svg v-if="!isPlaying" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+              <path d="M3 2.2v9.6L11.5 7 3 2.2z" fill="currentColor" />
+            </svg>
+            <svg v-else viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+              <rect x="2.6" y="2.2" width="3.1" height="9.6" rx="0.6" fill="currentColor" />
+              <rect x="8.3" y="2.2" width="3.1" height="9.6" rx="0.6" fill="currentColor" />
+            </svg>
+            <span>{{ isPlaying ? (isZh ? '暂停' : 'Pause') : (isZh ? '播放' : 'Play') }}</span>
+          </button>
+
+          <button type="button" class="flow-ctrl-btn" @click="stepBy(-1)">
+            {{ stepLabelBack }}
+          </button>
+          <button type="button" class="flow-ctrl-btn" @click="stepBy(1)">
+            {{ stepLabelFwd }}
+          </button>
+        </div>
+
+        <!-- Single-worker mode: storage-tier bar timeline IS the scrubber track -->
+        <div v-if="isSingleWorker && inlineWorkerTrack" class="flow-inline-scrubber">
+          <svg
+            ref="inlineTimelineSvgRef"
+            class="flow-inline-svg"
+            :viewBox="`0 0 ${INLINE_W} ${INLINE_H}`"
+            role="slider"
+            :aria-label="isZh ? '回放与存储层时间轴' : 'Playback and worker memory timeline'"
+            :aria-valuemin="trace.minT"
+            :aria-valuemax="trace.maxT"
+            :aria-valuenow="Math.round(currentTimeMs)"
+            @pointerdown="onTrackPointerDown($event, 'inline')"
+            @pointermove="onTrackPointerMove"
+            @pointerup="onTrackPointerUp"
+            @pointercancel="onTrackPointerUp"
+          >
+            <title>
+              {{
+                isZh
+                  ? `${inlineWorkerTrack.worker} 存储层时间轴（纵轴 0 – ${formatBytes(workerByteScale)} · 透明度 = CPU 忙度 · 点击或拖动定位）`
+                  : `${inlineWorkerTrack.worker} storage-tier timeline (0 – ${formatBytes(workerByteScale)} · opacity = CPU busy · click or drag to scrub)`
+              }}
+            </title>
+            <defs>
+              <pattern
+                :id="inlineGapPatternId"
+                patternUnits="userSpaceOnUse"
+                width="6"
+                height="6"
+                patternTransform="rotate(45)"
+              >
+                <rect width="6" height="6" class="gap-pattern-bg" />
+                <line x1="0" y1="0" x2="0" y2="6" class="gap-pattern-stripe" stroke-width="1.8" />
+              </pattern>
+            </defs>
+
+            <!-- Time ticks along top of compact scrubber track -->
+            <g class="inline-grid">
+              <template v-for="(t, i) in inlineTimeTicks" :key="`itick-${t}`">
+                <line
+                  class="inline-grid-line"
+                  :x1="inlineXForTime(t)"
+                  :y1="INLINE_PAD_T"
+                  :x2="inlineXForTime(t)"
+                  :y2="INLINE_H - INLINE_PAD_B"
+                />
+                <text
+                  class="inline-axis-label"
+                  :x="inlineXForTime(t)"
+                  :y="8.5"
+                  :text-anchor="i === 0 ? 'start' : i === inlineTimeTicks.length - 1 && t === trace.maxT ? 'end' : 'middle'"
+                >
+                  {{ formatTimeMs(t) }}
+                </text>
+              </template>
+            </g>
+
+            <!-- Track backdrop -->
+            <rect
+              class="swim-lane-bg"
+              :x="INLINE_PAD_L"
+              :y="INLINE_PAD_T"
+              :width="INLINE_PLOT_W"
+              :height="INLINE_BAR_H"
+              rx="4"
+            />
+
+            <!-- Hatched gaps (never interpolated) -->
+            <rect
+              v-for="g in inlineWorkerTrack.gapRects"
+              :key="g.key"
+              :x="g.x"
+              :y="INLINE_PAD_T + 1"
+              :width="g.w"
+              :height="INLINE_BAR_H - 2"
+              :fill="`url(#${inlineGapPatternId})`"
+              class="swim-gap-rect"
+            />
+
+            <!-- Stacked memory/disk/S3 bars with CPU opacity -->
+            <g v-for="b in inlineWorkerTrack.buckets" :key="b.key">
+              <rect
+                v-if="b.memH > 0"
+                class="tier-mem"
+                :x="b.x"
+                :y="b.memY"
+                :width="b.w"
+                :height="b.memH"
+                :fill-opacity="b.opacity"
+              />
+              <rect
+                v-if="b.diskH > 0"
+                class="tier-disk"
+                :x="b.x"
+                :y="b.diskY"
+                :width="b.w"
+                :height="b.diskH"
+                :fill-opacity="b.opacity"
+              />
+              <rect
+                v-if="b.s3H > 0"
+                class="tier-s3"
+                :x="b.x"
+                :y="b.s3Y"
+                :width="b.w"
+                :height="b.s3H"
+                :fill-opacity="b.opacity"
+              />
+              <line
+                v-if="b.hasData"
+                :x1="b.x"
+                :y1="b.capY"
+                :x2="b.x + b.w"
+                :y2="b.capY"
+                :stroke="b.capColor"
+                stroke-width="1.2"
+                stroke-opacity="0.95"
+              />
+            </g>
+
+            <!-- Playhead indicator -->
+            <g class="swim-playhead" pointer-events="none">
+              <line
+                class="playhead-line"
+                :x1="inlinePlayheadX"
+                :y1="INLINE_PAD_T - 2"
+                :x2="inlinePlayheadX"
+                :y2="INLINE_H - INLINE_PAD_B + 1"
+              />
+              <polygon
+                class="playhead-head"
+                :points="`${inlinePlayheadX - 4},${INLINE_PAD_T - 6} ${inlinePlayheadX + 4},${INLINE_PAD_T - 6} ${inlinePlayheadX},${INLINE_PAD_T - 1}`"
+              />
+            </g>
+          </svg>
+
+          <!-- Live single-worker readout inside the scrubber bar -->
+          <div
+            class="flow-inline-readout"
+            :title="
+              isZh
+                ? `${inlineWorkerTrack.worker} · 蓝色 = 内存预留（pool） · 透明度 = CPU 忙度`
+                : `${inlineWorkerTrack.worker} · Blue = memory (pool) · opacity = CPU busy`
+            "
+          >
+            <span class="swatch swatch-mem" />
+            <template v-if="inlineWorkerTrack.inGap">
+              <span>{{ isZh ? '采样缺口' : 'sample gap' }}</span>
+            </template>
+            <template v-else-if="inlineWorkerTrack.sample">
+              <span>{{ formatBytes(inlineWorkerTrack.totalBytes) }} · {{ formatPercent(inlineWorkerTrack.sample.cpu_busy) }} CPU</span>
+            </template>
+            <template v-else>—</template>
+          </div>
+        </div>
+
+        <!-- Multi-worker mode: classic range slider synced with the multi-worker swimlane above -->
+        <div v-else class="flow-scrubber-wrap">
+          <input
+            type="range"
+            class="flow-range"
+            :min="trace.minT"
+            :max="trace.maxT"
+            :step="trace.header.sample_ms"
+            :value="Math.round(currentTimeMs)"
+            :aria-label="isZh ? '回放时间轴' : 'Playback timeline cursor'"
+            @input="onSliderInput"
+          />
+        </div>
+
+        <div class="flow-controls-right">
+          <div class="flow-speed-group" role="group" :aria-label="isZh ? '播放倍速' : 'Playback speed'">
+            <button
+              v-for="s in [0.5, 1, 2]"
+              :key="s"
+              type="button"
+              class="flow-speed-btn"
+              :class="{ active: speed === s }"
+              @click="setSpeed(s)"
+            >
+              {{ s }}×
+            </button>
+          </div>
+
+          <div class="flow-time-readout">
+            <span class="flow-time-cur">{{ formatTimeMs(currentTimeMs) }}</span>
+            <span class="flow-time-sep">/</span>
+            <span class="flow-time-max">{{ formatTimeMs(trace.maxT) }}</span>
+            <span v-if="cursorState.inGlobalGap" class="flow-gap-chip">
+              {{ isZh ? '缺口' : 'GAP' }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quiet collapsed-by-default methodology footer -->
+      <footer class="bench-foot flow-foot">
+        <details class="flow-about">
+          <summary>{{ isZh ? '关于采样数据' : 'About the data' }}</summary>
+          <p class="bench-method">
+            <template v-if="isZh">
+              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
+            </template>
+            <template v-else>
+              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
+            </template>
+          </p>
+        </details>
       </footer>
     </template>
   </section>

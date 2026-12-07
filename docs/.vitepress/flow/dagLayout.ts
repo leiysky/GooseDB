@@ -37,6 +37,8 @@ export interface PositionedEdge {
   isBuildEdge: boolean
   orientation: 'horizontal' | 'vertical' | 'curved'
   path: string
+  midX: number
+  midY: number
   labelX: number
   labelY: number
 }
@@ -87,7 +89,7 @@ export function computeEdgeStrokeWidth(
 ): number {
   const MIN_IDLE = 1.5
   const MIN_ACTIVE = 1.5
-  const MAX_ACTIVE = 8.8
+  const MAX_ACTIVE = 10.0
 
   let ratio = 0
   if (bytesPerS !== null && bytesPerS > 0 && maxBytesPerS > 0) {
@@ -315,14 +317,15 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
   const colCount = maxCol - minCol + 1
   const rowCount = maxRow - minRow + 1
 
-  // Adaptive sizing: generous horizontal gap so edge stroke width differences remain unmistakable.
-  const nodeWidth = colCount <= 6 ? 142 : 112
-  const nodeHeight = 64
-  const gapX = colCount <= 6 ? 44 : 44
-  const gapY = 34
+  // Adaptive sizing: wide horizontal gaps so tabular edge rate pills fit cleanly above
+  // active edges with zero overlap against adjacent operator cards.
+  const nodeWidth = colCount <= 6 ? 138 : 102
+  const nodeHeight = 52
+  const gapX = colCount <= 6 ? 78 : 66
+  const gapY = 36
   const padX = 24
-  const padTop = 30
-  const padBottom = 22
+  const padTop = 28
+  const padBottom = 52
 
   const width = padX * 2 + colCount * nodeWidth + Math.max(0, colCount - 1) * gapX
   const height = padTop + padBottom + rowCount * nodeHeight + Math.max(0, rowCount - 1) * gapY
@@ -366,6 +369,8 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
 
       let orientation: PositionedEdge['orientation'] = 'curved'
       let path = ''
+      let midX = 0
+      let midY = 0
       let labelX = 0
       let labelY = 0
 
@@ -377,8 +382,10 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         const x2 = dst.x
         const y2 = dst.y + dst.height / 2
         path = `M ${x1} ${y1} L ${x2} ${y2}`
-        labelX = (x1 + x2) / 2
-        labelY = y1 - 8
+        midX = (x1 + x2) / 2
+        midY = y1
+        labelX = midX
+        labelY = y1 - 13.5
       } else if (src.col === dst.col && src.row < dst.row) {
         // Vertical build-chain flow top -> down.
         orientation = 'vertical'
@@ -387,8 +394,10 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         const x2 = dst.x + dst.width / 2
         const y2 = dst.y
         path = `M ${x1} ${y1} L ${x2} ${y2}`
-        labelX = x1 + 6
-        labelY = (y1 + y2) / 2
+        midX = x1
+        midY = (y1 + y2) / 2
+        labelX = x1 + 8
+        labelY = midY + 3
       } else if (
         isBuildEdge &&
         src.col < dst.col &&
@@ -406,10 +415,12 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         const y1 = src.y + src.height / 2
         const x2 = dst.x + dst.width / 2
         const y2 = dst.y
-        const midY = y1 + (y2 - y1) * 0.55
-        path = `M ${x1} ${y1} C ${x2} ${y1}, ${x2} ${midY}, ${x2} ${y2}`
-        labelX = x2 + 6
-        labelY = (y1 + y2) / 2
+        const ctrlMidY = y1 + (y2 - y1) * 0.55
+        path = `M ${x1} ${y1} C ${x2} ${y1}, ${x2} ${ctrlMidY}, ${x2} ${y2}`
+        midX = x2
+        midY = (y1 + y2) / 2
+        labelX = x2 + 8
+        labelY = midY + 3
       } else {
         // Smooth cubic Bezier for bushy or multi-row connections.
         orientation = 'curved'
@@ -419,8 +430,10 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         const y2 = dst.y + dst.height / 2
         const dx = Math.max(24, Math.abs(x2 - x1) * 0.45)
         path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-        labelX = (x1 + x2) / 2
-        labelY = (y1 + y2) / 2 - 6
+        midX = (x1 + x2) / 2
+        midY = (y1 + y2) / 2
+        labelX = midX
+        labelY = midY - 10
       }
 
       edges.push({
@@ -430,6 +443,8 @@ export function layoutOperatorDag(plan: FlowPlanNode[]): DagLayoutResult {
         isBuildEdge,
         orientation,
         path,
+        midX,
+        midY,
         labelX,
         labelY,
       })

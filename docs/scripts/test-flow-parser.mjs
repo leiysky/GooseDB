@@ -28,6 +28,7 @@ import {
   formatSignedNumber,
   formatTimeMs,
   parseFlowJsonl,
+  resolveOperatorInputRates,
   resolveTimeCursor,
 } from '../.vitepress/flow/parser.ts'
 import {
@@ -83,6 +84,8 @@ function testRealSampleQ1() {
   assert.equal(trace.minT, 0)
   assert.equal(trace.maxT, 3238)
   assert.equal(trace.globalGaps.length, 0)
+  assert.equal(trace.maxDiskBytes, 0, 'real Q1 has no disk spill')
+  assert.equal(trace.maxS3Bytes, 0, 'real Q1 has no S3 reads')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
   // Mid-execution frame at t=1519ms
@@ -94,6 +97,12 @@ function testRealSampleQ1() {
   assert.equal(frame.peak_edge_from, 'n0')
   assert.equal(frame.peak_edge_to, 'n1')
   assert.equal(frame.cpu_worker_count, 1)
+
+  // Leaf scan n0 reports static compressed file size in bytes_in -> display In rate as '—', not '0 B/s'
+  const n0InRates = resolveOperatorInputRates(frame.operators.n0, trace.header.plan, frame)
+  assert.equal(n0InRates.bytesInPerS, null, 'leaf scan n0 hides 0 B/s input byte rate')
+  assert.equal(formatByteRate(n0InRates.bytesInPerS), '—')
+  assert.ok((n0InRates.rowsInPerS ?? 0) > 1e8, 'leaf scan n0 still reports row input rate')
 
   // Exact row & byte conservation at final frame
   assertExactConservationAtFinalFrame(trace)
@@ -124,6 +133,8 @@ function testRealSampleQ9() {
   assert.equal(trace.minT, 0)
   assert.equal(trace.maxT, 14597)
   assert.equal(trace.globalGaps.length, 0)
+  assert.equal(trace.maxDiskBytes, 0, 'real Q9 has no disk spill')
+  assert.equal(trace.maxS3Bytes, 0, 'real Q9 has no S3 reads')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
   // Mid-probe frame at t=13423ms: build pipelines done, P5 probe spine streaming
@@ -154,6 +165,9 @@ function testRealSampleQ9() {
   assert.equal(layout.pipelines.length, 7, 'all 7 real Q9 pipelines form disjoint group boxes')
   assertDisjointPipelines(layout)
   const n8 = layout.nodes.find((n) => n.id === 'n8')
+  const n9 = layout.nodes.find((n) => n.id === 'n9')
+  const n10 = layout.nodes.find((n) => n.id === 'n10')
+  assert.ok(n10.x - (n9.x + n9.width) >= 60, 'horizontal gap between Q9 cards fits edge rate labels cleanly')
   const buildEdgeN4N8 = layout.edges.find((e) => e.id === 'n4->n8')
   assert.ok(buildEdgeN4N8 && buildEdgeN4N8.isBuildEdge, 'n4->n8 is marked as build edge')
   assert.ok(
@@ -293,6 +307,8 @@ function testGapDetectionAndNoInterpolation() {
 
   const trace = parseFlowJsonl(lines.join('\n'))
   assert.equal(trace.header.synthetic, false, 'real trace must not be flagged synthetic')
+  assert.ok(trace.maxDiskBytes > 0, 'disk spill activity detected for conditional KPI')
+  assert.ok(trace.maxS3Bytes > 0, 'S3 read activity detected for conditional KPI')
   assert.equal(trace.globalGaps.length, 1)
   assert.deepEqual(trace.globalGaps[0], { startMs: 200, endMs: 600, durationMs: 400 })
   assert.equal(trace.workerGaps.w0.length, 1)
