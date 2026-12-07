@@ -2275,6 +2275,59 @@ html[data-palette="dark"] {
   align-items: center;
   gap: 6px;
 }
+.result-filter-logic-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+  letter-spacing: 0.01em;
+  margin-left: 2px;
+}
+.result-sort-pill + .result-filter-logic-label {
+  margin-left: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-soft);
+}
+.result-filter-and {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-faint);
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.result-view-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-top: 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.result-view-error-icon {
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+.result-view-error-text {
+  flex: 1;
+  min-width: 0;
+}
+.result-view-error-reset {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  color: var(--ink);
+}
 .result-filter-pill {
   display: inline-flex;
   align-items: center;

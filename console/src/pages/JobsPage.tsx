@@ -429,7 +429,7 @@ export function JobsPage({
                             previewData.rows.map((r, rIdx) => (
                               <tr key={rIdx}>
                                 {r.map((cell, cIdx) => {
-                                  const f = formatCell(cell);
+                                  const f = formatCell(cell, activeJob.schema[cIdx]?.data_type);
                                   return (
                                     <td key={cIdx} className={`mono ${f.kind === "num" ? "num" : ""}`}>
                                       {f.kind === "null" ? <span className="italic opacity-60">NULL</span> : f.text}

@@ -1,7 +1,17 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, BarChart2, Filter, Loader2, RotateCcw, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BarChart2,
+  Filter,
+  Loader2,
+  RotateCcw,
+  X,
+} from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../api";
-import { fmtMs, fmtNum, formatCell } from "../lib/format";
+import { fmtMs, fmtNum, formatCell, isNumericDataType } from "../lib/format";
 import { rowsToMarkdown, rowsToTsv } from "../lib/sql";
 import type {
   FieldDto,
@@ -59,7 +69,7 @@ function isUnaryOp(op: ResultFilterOp): boolean {
 
 function columnTypeMeta(rawType: string): TypeMeta {
   const label = rawType.toLowerCase();
-  if (/^(u?int|bigint|smallint|tinyint|hugeint|float|double|real|decimal|numeric)/.test(label)) {
+  if (isNumericDataType(rawType)) {
     return { glyph: "123", label, numeric: true };
   }
   if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) {
@@ -165,7 +175,7 @@ export function ResultGrid({
   const [hScroll, setHScroll] = useState({ canLeft: false, canRight: false, overflows: false });
   const [page, setPage] = useState<{ key: string; offset: number; rows: unknown[][] } | null>(null);
   const [error, setError] = useState("");
-  const [viewError, setViewError] = useState("");
+  const [viewErrorState, setViewErrorState] = useState<{ key: string; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [retry, setRetry] = useState(0);
   const [inspect, setInspect] = useState<number | null>(null);
@@ -203,7 +213,7 @@ export function ResultGrid({
     setDraftOp("eq");
     setDraftValue("");
     setViewTotal(null);
-    setViewError("");
+    setViewErrorState(null);
     setClientFallback(false);
     setInspect(null);
     setInspectFilter("");
@@ -241,11 +251,12 @@ export function ResultGrid({
 
   const hasServerView = activeView !== null;
   const viewKey = useMemo(() => (activeView ? JSON.stringify(activeView) : "base"), [activeView]);
+  const viewError = viewErrorState && viewErrorState.key === viewKey ? viewErrorState.message : "";
 
   // Keep parent informed so Export downloads the active sorted/filtered full result.
   useEffect(() => {
-    onViewChange?.(clientFallback ? null : activeView);
-  }, [activeView, clientFallback, onViewChange]);
+    onViewChange?.(clientFallback || viewError ? null : activeView);
+  }, [activeView, clientFallback, viewError, onViewChange]);
 
   useEffect(() => {
     return () => onViewChange?.(null);
@@ -335,6 +346,10 @@ export function ResultGrid({
       setLoading(false);
       return;
     }
+    if (hasServerView && viewErrorState && viewErrorState.key === viewKey) {
+      setLoading(false);
+      return;
+    }
     if (fetchLimit <= 0) return;
 
     const controller = new AbortController();
@@ -342,7 +357,7 @@ export function ResultGrid({
     setLoading(true);
 
     if (!hasServerView) {
-      setViewError("");
+      setViewErrorState(null);
       setViewTotal(null);
       api
         .jobResultRows(job.job_id, offset, fetchLimit, controller.signal)
@@ -363,7 +378,7 @@ export function ResultGrid({
         .jobResultView(job.job_id, offset, fetchLimit, activeView, controller.signal)
         .then((data) => {
           if (!controller.signal.aborted) {
-            setViewError("");
+            setViewErrorState(null);
             setViewTotal(data.total_rows ?? data.row_count);
             setPage({ key: viewKey, offset, rows: data.rows });
             setLoading(false);
@@ -372,8 +387,8 @@ export function ResultGrid({
         .catch((err) => {
           if (controller.signal.aborted) return;
           setLoading(false);
-          if (err instanceof ApiError && err.status === 400) {
-            setViewError(err.message);
+          if (err instanceof ApiError && (err.status === 400 || err.status === 413 || err.status === 422)) {
+            setViewErrorState({ key: viewKey, message: err.message });
             return;
           }
           if (
@@ -382,14 +397,14 @@ export function ResultGrid({
           ) {
             // Offline / static profile or older server without POST /results: degrade cleanly.
             setClientFallback(true);
-            setViewError("");
+            setViewErrorState(null);
             return;
           }
           setError(String(err.message ?? err));
         });
     }
     return () => controller.abort();
-  }, [job.job_id, sourceTotal, viewKey, hasServerView, clientFallback, offset, fetchLimit, retry]);
+  }, [job.job_id, sourceTotal, viewKey, hasServerView, clientFallback, viewErrorState, offset, fetchLimit, retry]);
 
   const ready =
     page !== null &&
@@ -477,6 +492,7 @@ export function ResultGrid({
       return;
     }
     setCell(null);
+    setViewErrorState(null);
     resetScrollTop();
     setServerSort((prev) => {
       if (!prev || prev.index !== colIndex) return { index: colIndex, direction: "asc" };
@@ -501,14 +517,14 @@ export function ResultGrid({
     };
     setActiveFilters((prev) => [...prev, next]);
     setDraftValue("");
-    setViewError("");
+    setViewErrorState(null);
     setCell(null);
     resetScrollTop();
   };
 
   const handleRemoveFilter = (id: string) => {
     setActiveFilters((prev) => prev.filter((f) => f.id !== id));
-    setViewError("");
+    setViewErrorState(null);
     setCell(null);
     resetScrollTop();
   };
@@ -517,7 +533,7 @@ export function ResultGrid({
     setActiveFilters([]);
     setServerSort(null);
     setViewTotal(null);
-    setViewError("");
+    setViewErrorState(null);
     setClientFallback(false);
     setCell(null);
     resetScrollTop();
@@ -543,6 +559,9 @@ export function ResultGrid({
   const summaryStatusText = (() => {
     if (error) return "Could not load rows";
     if (!sourceTotal) return "0 rows";
+    if (viewError) {
+      return `Rows ${fmtNum(displayFirst)}–${fmtNum(displayLast)} of ${fmtNum(sourceTotal)} · View not applied`;
+    }
     if (!ready && shown.length === 0 && !isFiltered) return "Loading rows…";
     if (inspect !== null && page) {
       return `Inspecting rows ${fmtNum(offset + 1)}–${fmtNum(offset + page.rows.length)} of ${fmtNum(total)}`;
@@ -682,6 +701,7 @@ export function ResultGrid({
                     aria-label={`Clear sort on ${job.schema[serverSort.index].name}`}
                     onClick={() => {
                       setServerSort(null);
+                      setViewErrorState(null);
                       resetScrollTop();
                     }}
                   >
@@ -689,22 +709,32 @@ export function ResultGrid({
                   </button>
                 </span>
               )}
-              {activeFilters.map((f) => {
+              {activeFilters.length > 0 && (
+                <span className="result-filter-logic-label">All of:</span>
+              )}
+              {activeFilters.map((f, idx) => {
                 const colName = job.schema[f.columnIndex]?.name ?? `#${f.columnIndex + 1}`;
                 return (
-                  <span key={f.id} className="result-filter-pill" role="listitem">
-                    <span className="result-pill-col">{colName}</span>
-                    <span className="result-pill-op">{opLabel(f.op)}</span>
-                    {!isUnaryOp(f.op) && <strong className="result-pill-val">{f.value}</strong>}
-                    <button
-                      type="button"
-                      className="result-pill-remove"
-                      aria-label={`Remove filter ${colName} ${opLabel(f.op)}`}
-                      onClick={() => handleRemoveFilter(f.id)}
-                    >
-                      <X size={11} />
-                    </button>
-                  </span>
+                  <Fragment key={f.id}>
+                    {idx > 0 && (
+                      <span className="result-filter-and" aria-hidden="true">
+                        AND
+                      </span>
+                    )}
+                    <span className="result-filter-pill" role="listitem">
+                      <span className="result-pill-col">{colName}</span>
+                      <span className="result-pill-op">{opLabel(f.op)}</span>
+                      {!isUnaryOp(f.op) && <strong className="result-pill-val">{f.value}</strong>}
+                      <button
+                        type="button"
+                        className="result-pill-remove"
+                        aria-label={`Remove filter ${colName} ${opLabel(f.op)}`}
+                        onClick={() => handleRemoveFilter(f.id)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  </Fragment>
                 );
               })}
             </div>
@@ -732,8 +762,12 @@ export function ResultGrid({
       )}
 
       {viewError && (
-        <div className="query-error" role="alert">
-          {viewError}
+        <div className="query-error result-view-error" role="alert">
+          <AlertTriangle size={14} className="result-view-error-icon" aria-hidden="true" />
+          <span className="result-view-error-text">{viewError}</span>
+          <button type="button" className="soft-btn result-view-error-reset" onClick={handleClearView}>
+            Reset view
+          </button>
         </div>
       )}
 
@@ -873,11 +907,13 @@ export function ResultGrid({
                       {fmtNum(index + 1)}
                     </th>
                     {row.map((value, i) => {
-                      const f = formatCell(value);
+                      const meta = colMeta[i];
+                      const f = formatCell(value, job.schema[i]?.data_type);
+                      const isNumericCell = meta?.numeric || f.kind === "num";
                       return (
                         <td
                           key={i}
-                          className={f.kind === "num" ? "numeric" : ""}
+                          className={isNumericCell ? "numeric" : ""}
                           onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
                           onDoubleClick={() =>
                             navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
@@ -907,8 +943,8 @@ export function ResultGrid({
             schema={job.schema}
             rows={sample.map((r) => r.row)}
             offset={page?.offset ?? 0}
-            totalRows={total}
-            filters={clientFallback ? undefined : filterSpecs}
+            totalRows={viewError ? sourceTotal : total}
+            filters={clientFallback || viewError ? undefined : filterSpecs}
             onClose={() => setShowColumns(false)}
           />
         )}

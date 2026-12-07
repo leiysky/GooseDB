@@ -193,7 +193,10 @@ impl Results {
             inline_limit: inline,
             total_limit: total,
             cache: Mutex::default(),
-            views: Mutex::new(super::view::ViewCache::new(16, view_limit)),
+            views: Mutex::new(super::view::ViewCache::new(
+                super::view::MAX_VIEW_CACHE_ENTRIES,
+                view_limit,
+            )),
         }
     }
     pub(super) fn writer(&self, id: u64, schema: &Schema, force: bool) -> ResultWriter {

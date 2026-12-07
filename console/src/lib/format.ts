@@ -211,10 +211,48 @@ export function tokenizeSql(src: string): TokenSpan[] {
   return spans;
 }
 
-export function formatCell(val: unknown): { text: string; kind: "null" | "bool" | "json" | "num" | "str" } {
+export function isNumericDataType(rawType: string | null | undefined): boolean {
+  if (!rawType) return false;
+  const label = rawType.trim().toLowerCase();
+  return /^(u?(int(\d+|eger)?|tinyint|smallint|bigint|hugeint)|float(\d+)?|double|real|decimal(\d+)?|numeric)(\b|\(|$)/.test(
+    label,
+  );
+}
+
+const PLAIN_NUMERIC_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
+const SCI_OR_SPECIAL_NUMERIC_RE = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+|NaN|[+-]?Infinity)$/;
+
+export function formatNumericText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = PLAIN_NUMERIC_RE.exec(trimmed);
+  if (match) {
+    const [, sign, intPart, fracPart] = match;
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    const isZero = /^0+$/.test(intPart) && (!fracPart || /^0+$/.test(fracPart));
+    const cleanSign = sign === "-" && !isZero ? "-" : "";
+    return fracPart !== undefined ? `${cleanSign}${grouped}.${fracPart}` : `${cleanSign}${grouped}`;
+  }
+  if (SCI_OR_SPECIAL_NUMERIC_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+export function formatCell(
+  val: unknown,
+  dataType?: string,
+): { text: string; kind: "null" | "bool" | "json" | "num" | "str" } {
   if (val === null || val === undefined) return { text: "NULL", kind: "null" };
   if (typeof val === "boolean") return { text: val ? "true" : "false", kind: "bool" };
-  if (typeof val === "number") return { text: Number.isInteger(val) ? val.toLocaleString() : String(val), kind: "num" };
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return { text: String(val), kind: "num" };
+    return { text: formatNumericText(String(val)) ?? String(val), kind: "num" };
+  }
+  if (typeof val === "string" && isNumericDataType(dataType)) {
+    const formatted = formatNumericText(val);
+    if (formatted !== null) return { text: formatted, kind: "num" };
+  }
   if (typeof val === "object") return { text: JSON.stringify(val), kind: "json" };
   return { text: String(val), kind: "str" };
 }

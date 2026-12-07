@@ -906,5 +906,123 @@ async fn job_results_server_side_full_result_sort_and_filter_across_pages() {
     assert_eq!(spill_body["total_rows"], 13);
     assert_eq!(spill_body["rows"][0][0], 249);
 
+    // 11. Run > MAX_VIEW_CACHE_ENTRIES (20) distinct views on the Parquet-spilled job to exercise
+    //     LRU eviction cleanly.
+    for threshold in 1..=20 {
+        let resp = http_post_json(
+            &format!("{base}/api/v1/jobs/{spill_id}/results"),
+            &json!({
+                "offset": 0,
+                "limit": 3,
+                "sort": { "column": "k", "direction": "asc" },
+                "filters": [
+                    { "column": "k", "op": "gte", "value": threshold.to_string() }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["total_rows"], 251 - threshold);
+        assert_eq!(body["rows"][0][0], threshold);
+    }
+
     http_server.stop().await;
+}
+
+#[tokio::test]
+async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() {
+    // 1. Row-limit guardrail: max_input_rows = 50 on a 100-row result returns crisp HTTP 400.
+    let control_rows = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(64)),
+            JobOptions {
+                max_input_rows: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let srv_rows = crate::common::TestHttpServer::start(control_rows).await;
+    let base_rows = srv_rows.url();
+
+    let submit = http_post_json(
+        &format!("{base_rows}/api/v1/jobs"),
+        &json!({
+            "sql": "SELECT CAST(i AS INT) AS id FROM range(1, 101) AS t(i)",
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submit.status, 200);
+    let job_id = serde_json::from_slice::<Value>(&submit.body).unwrap()["job_id"]
+        .as_u64()
+        .unwrap();
+
+    let over_rows = http_post_json(
+        &format!("{base_rows}/api/v1/jobs/{job_id}/results"),
+        &json!({
+            "offset": 0,
+            "limit": 10,
+            "sort": { "column": "id", "direction": "desc" },
+            "filters": []
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(over_rows.status, 400);
+    let err_body: Value = serde_json::from_slice(&over_rows.body).unwrap();
+    let msg = err_body["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("100 rows") && msg.contains("50 rows"),
+        "expected row count and limit in error: {msg}"
+    );
+    srv_rows.stop().await;
+
+    // 2. Byte-limit guardrail: max_input_bytes = 64 on a 100-row result returns crisp HTTP 400.
+    let control_bytes = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(64)),
+            JobOptions {
+                max_input_bytes: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let srv_bytes = crate::common::TestHttpServer::start(control_bytes).await;
+    let base_bytes = srv_bytes.url();
+
+    let submit_b = http_post_json(
+        &format!("{base_bytes}/api/v1/jobs"),
+        &json!({
+            "sql": "SELECT CAST(i AS INT) AS id, 'payload_' || CAST(i AS VARCHAR) AS txt FROM range(1, 101) AS t(i)",
+            "wait_ms": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submit_b.status, 200);
+    let job_id_b = serde_json::from_slice::<Value>(&submit_b.body).unwrap()["job_id"]
+        .as_u64()
+        .unwrap();
+
+    let over_bytes = http_post_json(
+        &format!("{base_bytes}/api/v1/jobs/{job_id_b}/results"),
+        &json!({
+            "offset": 0,
+            "limit": 10,
+            "filters": [{ "column": "id", "op": "gt", "value": "10" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(over_bytes.status, 400);
+    let err_b: Value = serde_json::from_slice(&over_bytes.body).unwrap();
+    let msg_b = err_b["error"].as_str().unwrap_or("");
+    assert!(
+        msg_b.contains("byte limit (64 bytes)"),
+        "expected byte limit in error: {msg_b}"
+    );
+    srv_bytes.stop().await;
 }

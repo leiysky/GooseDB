@@ -1,7 +1,7 @@
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { fmtNum } from "../lib/format";
+import { fmtNum, formatNumericText, isNumericDataType } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
 import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse, ResultFilterSpec } from "../types";
 
@@ -11,7 +11,7 @@ interface NormalizedColStat extends ColumnQuickStats {
 
 function typeGlyph(rawType: string): string {
   const label = rawType.toLowerCase();
-  if (/^(u?int|bigint|smallint|tinyint|hugeint|float|double|real|decimal|numeric)/.test(label)) return "123";
+  if (isNumericDataType(rawType)) return "123";
   if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
   if (/^bool/.test(label)) return "T/F";
   if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
@@ -24,11 +24,7 @@ function fmtEdge(n: number): string {
 }
 
 function fmtBound(raw: string): string {
-  if (/^-?\d+$/.test(raw)) {
-    const n = Number(raw);
-    if (Number.isSafeInteger(n)) return fmtNum(n);
-  }
-  return raw;
+  return formatNumericText(raw) ?? raw;
 }
 
 function dtoToStat(dto: ColumnStatsDto): NormalizedColStat {
