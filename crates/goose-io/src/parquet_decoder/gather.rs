@@ -67,6 +67,507 @@ macro_rules! dispatch_sink {
 
 /// Helper to push a slice of active rows from raw fixed-width PLAIN or raw fixed-width
 /// RLE_DICTIONARY directly into a `TypedSink`.
+/// Batched writer into `MutableBuffer<i128>` for single-pass integer-backed DECIMAL gather.
+struct DecimalSink {
+    out: MutableBuffer<i128>,
+    stage: [i128; 64],
+    stage_len: usize,
+    precision: u8,
+    scale: i8,
+}
+
+impl DecimalSink {
+    fn with_capacity(cap: usize, precision: u8, scale: i8) -> Self {
+        Self {
+            out: MutableBuffer::with_capacity(cap),
+            stage: [0; 64],
+            stage_len: 0,
+            precision,
+            scale,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: i128) {
+        self.stage[self.stage_len] = v;
+        self.stage_len += 1;
+        if self.stage_len == 64 {
+            self.out.extend_from_slice(&self.stage);
+            self.stage_len = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn extend_slice(&mut self, slice: &[i128]) {
+        if self.stage_len > 0 {
+            self.out.extend_from_slice(&self.stage[..self.stage_len]);
+            self.stage_len = 0;
+        }
+        self.out.extend_from_slice(slice);
+    }
+
+    fn len(&self) -> usize {
+        self.out.len() + self.stage_len
+    }
+
+    fn finish(mut self) -> Vector {
+        if self.stage_len > 0 {
+            self.out.extend_from_slice(&self.stage[..self.stage_len]);
+            self.stage_len = 0;
+        }
+        Vector::Flat(FlatVector::Decimal128 {
+            values: self.out.freeze(),
+            precision: self.precision,
+            scale: self.scale,
+            nulls: None,
+        })
+    }
+}
+
+fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
+    if let Some(s) = sink.take() {
+        if s.len() > 0 {
+            plain_pieces.push(s.finish());
+        }
+    }
+}
+
+trait RawDecimalInt: Copy {
+    const SIZE: usize;
+    const SAFE_PRECISION: u8;
+    fn read_at(buf: &[u8], idx: usize) -> Self;
+    fn unsigned_abs_u64(self) -> u64;
+    fn to_i128(self) -> i128;
+}
+
+impl RawDecimalInt for i64 {
+    const SIZE: usize = 8;
+    const SAFE_PRECISION: u8 = 19;
+    #[inline(always)]
+    fn read_at(buf: &[u8], idx: usize) -> Self {
+        let off = idx * 8;
+        i64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+    #[inline(always)]
+    fn unsigned_abs_u64(self) -> u64 {
+        self.unsigned_abs()
+    }
+    #[inline(always)]
+    fn to_i128(self) -> i128 {
+        i128::from(self)
+    }
+}
+
+impl RawDecimalInt for i32 {
+    const SIZE: usize = 4;
+    const SAFE_PRECISION: u8 = 10;
+    #[inline(always)]
+    fn read_at(buf: &[u8], idx: usize) -> Self {
+        let off = idx * 4;
+        i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+    #[inline(always)]
+    fn unsigned_abs_u64(self) -> u64 {
+        u64::from(self.unsigned_abs())
+    }
+    #[inline(always)]
+    fn to_i128(self) -> i128 {
+        i128::from(self)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Streaming high-survival dictionary gather shares page bounds and output sink"
+)]
+fn gather_rle_raw_dict_dense_selected<T: FixedLe>(
+    raw_dict_buf: &[u8],
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    mut rows: &[u32],
+    sink: &mut BufferedSink<T>,
+) -> exn::Result<(), IoError> {
+    let dict_len = raw_dict_buf.len() / T::SIZE;
+    let physical = |row: u32| morsel_start + row as usize - page_row_base;
+    let mut at = 0usize;
+    let mut tmp = [T::default(); 32];
+    visit_dict_range(
+        rle_data,
+        bit_width,
+        non_null_count,
+        0,
+        non_null_count,
+        dict_len,
+        |block| match block {
+            IdBlock::Repeated(id, len) => {
+                let kept = rows.partition_point(|&row| physical(row) < at + len);
+                if kept > 0 {
+                    let v = T::read_at(raw_dict_buf, id as usize);
+                    for _ in 0..kept {
+                        sink.push(v);
+                    }
+                    rows = &rows[kept..];
+                }
+                at += len;
+            }
+            IdBlock::Values(ids) => {
+                let end = at + ids.len();
+                if rows
+                    .get(ids.len() - 1)
+                    .is_some_and(|&r| physical(r) == end - 1)
+                {
+                    for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
+                        *dst = T::read_at(raw_dict_buf, id as usize);
+                    }
+                    sink.extend_slice(&tmp[..ids.len()]);
+                    rows = &rows[ids.len()..];
+                } else if ids.len() >= 16 {
+                    let mut chunk_at = at;
+                    for chunk in ids.chunks(8) {
+                        let chunk_end = chunk_at + chunk.len();
+                        if rows
+                            .get(chunk.len() - 1)
+                            .is_some_and(|&r| physical(r) == chunk_end - 1)
+                        {
+                            for (dst, &id) in tmp[..chunk.len()].iter_mut().zip(chunk) {
+                                *dst = T::read_at(raw_dict_buf, id as usize);
+                            }
+                            sink.extend_slice(&tmp[..chunk.len()]);
+                            rows = &rows[chunk.len()..];
+                        } else {
+                            while let Some((&row, rest)) = rows.split_first() {
+                                let index = physical(row);
+                                if index >= chunk_end {
+                                    break;
+                                }
+                                sink.push(T::read_at(
+                                    raw_dict_buf,
+                                    chunk[index - chunk_at] as usize,
+                                ));
+                                rows = rest;
+                            }
+                        }
+                        chunk_at = chunk_end;
+                    }
+                } else {
+                    while let Some((&row, rest)) = rows.split_first() {
+                        let index = physical(row);
+                        if index >= end {
+                            break;
+                        }
+                        sink.push(T::read_at(raw_dict_buf, ids[index - at] as usize));
+                        rows = rest;
+                    }
+                }
+                at = end;
+            }
+        },
+    )?;
+    if !rows.is_empty() {
+        exn::bail!(IoError::data_corruption(
+            "Parquet selection exceeds page row count"
+        ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused decimal dictionary gather shares page bounds and scratch buffers"
+)]
+fn gather_rle_raw_decimal_page(
+    raw_dict_buf: &[u8],
+    is_i64: bool,
+    precision: u8,
+    scale: i8,
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    local_start: usize,
+    local_end: usize,
+    act_slice: Option<&[u32]>,
+    rle_buf: &mut Vec<u32>,
+    sink: &mut DecimalSink,
+) -> exn::Result<(), IoError> {
+    if is_i64 {
+        if (i64::SAFE_PRECISION..=38).contains(&precision) {
+            gather_rle_raw_decimal_typed::<i64, false>(
+                raw_dict_buf,
+                precision,
+                scale,
+                rle_data,
+                bit_width,
+                non_null_count,
+                morsel_start,
+                page_row_base,
+                local_start,
+                local_end,
+                act_slice,
+                rle_buf,
+                sink,
+            )
+        } else {
+            gather_rle_raw_decimal_typed::<i64, true>(
+                raw_dict_buf,
+                precision,
+                scale,
+                rle_data,
+                bit_width,
+                non_null_count,
+                morsel_start,
+                page_row_base,
+                local_start,
+                local_end,
+                act_slice,
+                rle_buf,
+                sink,
+            )
+        }
+    } else if (i32::SAFE_PRECISION..=38).contains(&precision) {
+        gather_rle_raw_decimal_typed::<i32, false>(
+            raw_dict_buf,
+            precision,
+            scale,
+            rle_data,
+            bit_width,
+            non_null_count,
+            morsel_start,
+            page_row_base,
+            local_start,
+            local_end,
+            act_slice,
+            rle_buf,
+            sink,
+        )
+    } else {
+        gather_rle_raw_decimal_typed::<i32, true>(
+            raw_dict_buf,
+            precision,
+            scale,
+            rle_data,
+            bit_width,
+            non_null_count,
+            morsel_start,
+            page_row_base,
+            local_start,
+            local_end,
+            act_slice,
+            rle_buf,
+            sink,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused decimal dictionary gather shares page bounds and scratch buffers"
+)]
+fn gather_rle_raw_decimal_typed<T: RawDecimalInt, const CHECK_PREC: bool>(
+    raw_dict_buf: &[u8],
+    precision: u8,
+    scale: i8,
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    local_start: usize,
+    local_end: usize,
+    act_slice: Option<&[u32]>,
+    rle_buf: &mut Vec<u32>,
+    sink: &mut DecimalSink,
+) -> exn::Result<(), IoError> {
+    let dict_len = raw_dict_buf.len() / T::SIZE;
+    let limit: u64 = if !CHECK_PREC {
+        u64::MAX
+    } else if precision == 0 || precision > 38 {
+        0
+    } else {
+        10u64.pow(u32::from(precision))
+    };
+    let mut bad = 0u64;
+    let mut tmp = [0i128; 32];
+
+    if let Some(act) = act_slice.filter(|rows| rows.len() != non_null_count) {
+        if act.is_empty() {
+            return Ok(());
+        }
+        if act.len().saturating_mul(4) < non_null_count {
+            visit_rle_sparse(
+                rle_data,
+                bit_width,
+                non_null_count,
+                morsel_start,
+                page_row_base,
+                act,
+                dict_len,
+                |_m_row, dict_id| {
+                    let raw = T::read_at(raw_dict_buf, dict_id as usize);
+                    if CHECK_PREC {
+                        bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                    }
+                    sink.push(raw.to_i128());
+                },
+            )?;
+        } else if act.len() >= non_null_count - non_null_count / 4 {
+            let physical = |row: u32| morsel_start + row as usize - page_row_base;
+            let mut rows = act;
+            let mut at = 0usize;
+            visit_dict_range(
+                rle_data,
+                bit_width,
+                non_null_count,
+                0,
+                non_null_count,
+                dict_len,
+                |block| match block {
+                    IdBlock::Repeated(id, len) => {
+                        let kept = rows.partition_point(|&row| physical(row) < at + len);
+                        if kept > 0 {
+                            let raw = T::read_at(raw_dict_buf, id as usize);
+                            if CHECK_PREC {
+                                bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                            }
+                            let v = raw.to_i128();
+                            for _ in 0..kept {
+                                sink.push(v);
+                            }
+                            rows = &rows[kept..];
+                        }
+                        at += len;
+                    }
+                    IdBlock::Values(ids) => {
+                        let end = at + ids.len();
+                        if rows
+                            .get(ids.len() - 1)
+                            .is_some_and(|&r| physical(r) == end - 1)
+                        {
+                            for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
+                                let raw = T::read_at(raw_dict_buf, id as usize);
+                                if CHECK_PREC {
+                                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                                }
+                                *dst = raw.to_i128();
+                            }
+                            sink.extend_slice(&tmp[..ids.len()]);
+                            rows = &rows[ids.len()..];
+                        } else if ids.len() >= 16 {
+                            let mut chunk_at = at;
+                            for chunk in ids.chunks(8) {
+                                let chunk_end = chunk_at + chunk.len();
+                                if rows
+                                    .get(chunk.len() - 1)
+                                    .is_some_and(|&r| physical(r) == chunk_end - 1)
+                                {
+                                    for (dst, &id) in tmp[..chunk.len()].iter_mut().zip(chunk) {
+                                        let raw = T::read_at(raw_dict_buf, id as usize);
+                                        if CHECK_PREC {
+                                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                                        }
+                                        *dst = raw.to_i128();
+                                    }
+                                    sink.extend_slice(&tmp[..chunk.len()]);
+                                    rows = &rows[chunk.len()..];
+                                } else {
+                                    while let Some((&row, rest)) = rows.split_first() {
+                                        let index = physical(row);
+                                        if index >= chunk_end {
+                                            break;
+                                        }
+                                        let raw = T::read_at(
+                                            raw_dict_buf,
+                                            chunk[index - chunk_at] as usize,
+                                        );
+                                        if CHECK_PREC {
+                                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                                        }
+                                        sink.push(raw.to_i128());
+                                        rows = rest;
+                                    }
+                                }
+                                chunk_at = chunk_end;
+                            }
+                        } else {
+                            while let Some((&row, rest)) = rows.split_first() {
+                                let index = physical(row);
+                                if index >= end {
+                                    break;
+                                }
+                                let raw = T::read_at(raw_dict_buf, ids[index - at] as usize);
+                                if CHECK_PREC {
+                                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                                }
+                                sink.push(raw.to_i128());
+                                rows = rest;
+                            }
+                        }
+                        at = end;
+                    }
+                },
+            )?;
+            if !rows.is_empty() {
+                exn::bail!(IoError::data_corruption(
+                    "Parquet selection exceeds page row count"
+                ));
+            }
+        } else {
+            decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
+            for &m_row in act {
+                let p_row = (morsel_start + m_row as usize) - page_row_base;
+                let raw = T::read_at(raw_dict_buf, rle_buf[p_row] as usize);
+                if CHECK_PREC {
+                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                }
+                sink.push(raw.to_i128());
+            }
+        }
+    } else {
+        visit_dict_range(
+            rle_data,
+            bit_width,
+            non_null_count,
+            local_start,
+            local_end,
+            dict_len,
+            |block| match block {
+                IdBlock::Repeated(id, len) => {
+                    let raw = T::read_at(raw_dict_buf, id as usize);
+                    if CHECK_PREC {
+                        bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                    }
+                    let v = raw.to_i128();
+                    for _ in 0..len {
+                        sink.push(v);
+                    }
+                }
+                IdBlock::Values(ids) => {
+                    for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
+                        let raw = T::read_at(raw_dict_buf, id as usize);
+                        if CHECK_PREC {
+                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
+                        }
+                        *dst = raw.to_i128();
+                    }
+                    sink.extend_slice(&tmp[..ids.len()]);
+                }
+            },
+        )?;
+    }
+    if bad != 0 {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Parquet DECIMAL({precision},{scale}) coefficient overflow"
+        ))));
+    }
+    Ok(())
+}
+
+/// Decodes a dictionary-encoded numeric column chunk page into `sink`, avoiding
+/// full-page `rle_buf` materialization for both sparse and high-survival selections.
 #[expect(
     clippy::too_many_arguments,
     reason = "The decoder passes the row window and parallel output buffers explicitly"
@@ -117,6 +618,17 @@ fn gather_rle_raw_dict_page_typed(
                     |_m_row, dict_id| {
                         sink.push(T::read_at(raw_dict_buf, dict_id as usize));
                     },
+                )?;
+            } else if act.len() >= non_null_count - non_null_count / 4 {
+                gather_rle_raw_dict_dense_selected(
+                    raw_dict_buf,
+                    rle_data,
+                    bit_width,
+                    non_null_count,
+                    morsel_start,
+                    page_row_base,
+                    act,
+                    sink,
                 )?;
             } else {
                 decode_dict_ids(
@@ -475,6 +987,7 @@ fn gather_payload_column_from_chunk(
 
     let mut dict_state = GatherDictState::None;
     let mut typed_sink: Option<TypedSink> = None;
+    let mut decimal_sink: Option<DecimalSink> = None;
     let mut gathered_dict_ids = MutableBuffer::<u32>::new();
     let mut null_flags: Option<MutableBitmap> = None;
     let mut emitted_so_far = 0usize;
@@ -516,12 +1029,6 @@ fn gather_payload_column_from_chunk(
                     .map(|v| decimal::widen(v, p, s))
                     .transpose()
                 };
-                if let Some((storage, precision, scale)) = &decimal {
-                    if pd.num_values > expected_out / 4 {
-                        drop(scratch_guard);
-                        return gather_integer(storage.clone(), *precision, *scale);
-                    }
-                }
                 let dict_slice = decompress_raw_page(
                     compression,
                     pd.compressed,
@@ -540,9 +1047,27 @@ fn gather_payload_column_from_chunk(
                         dt,
                     )?);
                 } else if let Some((storage, precision, scale)) = decimal {
-                    // Widen each distinct coefficient once. If an unused entry exceeds
-                    // precision, the physical path still validates just the selected values.
-                    if let Ok(values) = decimal::plain(dict_slice, nv, col_meta, precision, scale) {
+                    if nv > expected_out / 4 {
+                        // Large integer-backed decimal dictionary (e.g. TPC-H l_extendedprice):
+                        // keep the raw i32/i64 dictionary and widen directly into Decimal128 in
+                        // one pass instead of building an intermediate Int64 vector + widen pass.
+                        let raw = validate_raw_fixed_dict(
+                            pd.compressed,
+                            dict_slice,
+                            nv,
+                            compression,
+                            &storage,
+                        )?;
+                        let is_i64 = storage == DataType::Int64;
+                        dict_state = GatherDictState::RawDecimalInt {
+                            raw,
+                            is_i64,
+                            precision,
+                            scale,
+                        };
+                    } else if let Ok(values) =
+                        decimal::plain(dict_slice, nv, col_meta, precision, scale)
+                    {
                         dict_state = GatherDictState::Decoded(
                             DictionaryValues::Vector(Arc::new(values)),
                             nv,
@@ -635,6 +1160,7 @@ fn gather_payload_column_from_chunk(
                             emitted_so_far = sink.len();
                         } else {
                             flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
+                            flush_decimal_sink(&mut decimal_sink, &mut plain_pieces);
                             let selected = page.active;
                             let sparse_valid = match (&parsed.valid_bm, selected) {
                                 (Some(valid), Some(rows))
@@ -743,6 +1269,142 @@ fn gather_payload_column_from_chunk(
                         let count = page.active.map_or(local_end - local_start, <[u32]>::len);
                         emitted_so_far += count;
                         plain_pieces.push(Vector::new_null(dt.clone(), count));
+                    }
+                    GatherDictState::RawDecimalInt {
+                        raw,
+                        is_i64,
+                        precision,
+                        scale,
+                    } => {
+                        let raw_buf = raw.as_slice(&scratch.dict_buf);
+                        let storage_dt = if *is_i64 {
+                            DataType::Int64
+                        } else {
+                            DataType::Int32
+                        };
+                        if parsed.valid_bm.is_none()
+                            && plain_pieces.is_empty()
+                            && null_flags.is_none()
+                        {
+                            let sink = decimal_sink.get_or_insert_with(|| {
+                                DecimalSink::with_capacity(expected_out, *precision, *scale)
+                            });
+                            gather_rle_raw_decimal_page(
+                                raw_buf,
+                                *is_i64,
+                                *precision,
+                                *scale,
+                                rle_data,
+                                bit_width,
+                                parsed.non_null_count,
+                                morsel_start,
+                                page_row_base,
+                                local_start,
+                                local_end,
+                                page.active,
+                                &mut scratch.rle_buf,
+                                sink,
+                            )?;
+                            emitted_so_far = sink.len();
+                        } else {
+                            flush_decimal_sink(&mut decimal_sink, &mut plain_pieces);
+                            let selected = page.active;
+                            let elem_size = if *is_i64 { 8 } else { 4 };
+                            let sparse_valid = match (&parsed.valid_bm, selected) {
+                                (Some(valid), Some(rows))
+                                    if rows.len().saturating_mul(8) < parsed.non_null_count =>
+                                {
+                                    Some(sparse_nullable_ids(
+                                        valid,
+                                        rows,
+                                        morsel_start,
+                                        page_row_base,
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        raw_buf.len() / elem_size,
+                                        &mut scratch.val_idx_scratch,
+                                        &mut scratch.rle_buf,
+                                    )?)
+                                }
+                                _ => {
+                                    decode_dict_ids(
+                                        rle_data,
+                                        bit_width,
+                                        parsed.non_null_count,
+                                        raw_buf.len() / elem_size,
+                                        &mut scratch.rle_buf,
+                                    )?;
+                                    None
+                                }
+                            };
+                            if let Some(valid) = &parsed.valid_bm {
+                                let len = selected.map_or(local_end - local_start, <[u32]>::len);
+                                macro_rules! materialize_dec {
+                                    ($ty:ty) => {
+                                        match (&sparse_valid, selected) {
+                                            (Some(v), _) => dense_nullable_dictionary::<$ty>(
+                                                raw_buf,
+                                                &scratch.rle_buf,
+                                                v,
+                                                0,
+                                                len,
+                                                &storage_dt,
+                                            ),
+                                            (_, Some(rows)) => selected_nullable_dictionary::<$ty>(
+                                                raw_buf,
+                                                &scratch.rle_buf,
+                                                valid,
+                                                rows,
+                                                morsel_start,
+                                                page_row_base,
+                                                &storage_dt,
+                                                &mut scratch.val_idx_scratch,
+                                            ),
+                                            (_, None) => dense_nullable_dictionary::<$ty>(
+                                                raw_buf,
+                                                &scratch.rle_buf,
+                                                valid,
+                                                local_start,
+                                                len,
+                                                &storage_dt,
+                                            ),
+                                        }
+                                    };
+                                }
+                                let int_piece = if *is_i64 {
+                                    materialize_dec!(i64)
+                                } else {
+                                    materialize_dec!(i32)
+                                };
+                                let piece = decimal::widen(int_piece, *precision, *scale)?;
+                                emitted_so_far += len;
+                                plain_pieces.push(piece);
+                                continue;
+                            }
+                            let len = selected.map_or(local_end - local_start, <[u32]>::len);
+                            let mut seg_sink = DecimalSink::with_capacity(len, *precision, *scale);
+                            gather_rle_raw_decimal_page(
+                                raw_buf,
+                                *is_i64,
+                                *precision,
+                                *scale,
+                                rle_data,
+                                bit_width,
+                                parsed.non_null_count,
+                                morsel_start,
+                                page_row_base,
+                                local_start,
+                                local_end,
+                                selected,
+                                &mut scratch.rle_buf,
+                                &mut seg_sink,
+                            )?;
+                            if seg_sink.len() > 0 {
+                                emitted_so_far += seg_sink.len();
+                                plain_pieces.push(seg_sink.finish());
+                            }
+                        }
                     }
                     GatherDictState::Decoded(_, dict_len) => {
                         let selected = page
@@ -913,6 +1575,7 @@ fn gather_payload_column_from_chunk(
                     emitted_so_far = sink.len();
                 } else {
                     flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
+                    flush_decimal_sink(&mut decimal_sink, &mut plain_pieces);
                     if !gathered_dict_ids.is_empty() {
                         if let GatherDictState::Decoded(dv, _) = &dict_state {
                             let taken = dv.take(&gathered_dict_ids, dt, &scratch.dict_buf)?;
@@ -1003,6 +1666,9 @@ fn gather_payload_column_from_chunk(
     if let Some(sink) = typed_sink {
         return Ok(Some(sink.finish(None, dt)));
     }
+    if let Some(sink) = decimal_sink {
+        return Ok(Some(sink.finish()));
+    }
 
     if !gathered_dict_ids.is_empty() {
         let GatherDictState::Decoded(dv, _) = dict_state else {
@@ -1019,4 +1685,196 @@ fn gather_payload_column_from_chunk(
     }
 
     Ok(Some(concat_pieces(plain_pieces, dt)?))
+}
+
+#[cfg(test)]
+mod raw_decimal_tests {
+    use super::*;
+
+    fn encode_rle_bitpacked(ids: &[u32], bw: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let groups = ids.len().div_ceil(8);
+        let mut header = ((groups as u32) << 1) | 1;
+        loop {
+            let mut byte = (header & 0x7F) as u8;
+            header >>= 7;
+            if header != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if header == 0 {
+                break;
+            }
+        }
+        let mut bit_buf = 0u64;
+        let mut bits = 0u32;
+        for g in 0..groups {
+            for j in 0..8 {
+                let v = ids.get(g * 8 + j).copied().unwrap_or(0);
+                bit_buf |= u64::from(v) << bits;
+                bits += u32::from(bw);
+                while bits >= 8 {
+                    out.push(bit_buf as u8);
+                    bit_buf >>= 8;
+                    bits -= 8;
+                }
+            }
+        }
+        if bits > 0 {
+            out.push(bit_buf as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
+        // i64 dict with 4 entries; entry 3 overflows DECIMAL(5, 2) (limit 100_000).
+        let dict_vals: [i64; 4] = [-99_999, 0, 42_500, 100_000];
+        let raw_i64: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let count = 100usize;
+        let ids: Vec<u32> = (0..count)
+            .map(|i| if i == 50 { 3 } else { (i % 3) as u32 })
+            .collect();
+        let rle = encode_rle_bitpacked(&ids, 2);
+        let mut rle_buf = Vec::new();
+
+        // 1. Dense selection excluding overflowing row 50 must succeed and match exact i128 values.
+        let dense_rows: Vec<u32> = (0..count).filter(|&i| i != 50).map(|i| i as u32).collect();
+        let mut sink = DecimalSink::with_capacity(dense_rows.len(), 5, 2);
+        gather_rle_raw_decimal_page(
+            &raw_i64,
+            true,
+            5,
+            2,
+            &rle,
+            2,
+            count,
+            0,
+            0,
+            0,
+            count,
+            Some(&dense_rows),
+            &mut rle_buf,
+            &mut sink,
+        )
+        .unwrap();
+        let vec = sink.finish();
+        assert_eq!(vec.len(), dense_rows.len());
+        for (pos, &row) in dense_rows.iter().enumerate() {
+            assert_eq!(
+                vec.get_scalar(pos),
+                ScalarValue::Decimal128(i128::from(dict_vals[ids[row as usize] as usize]), 5, 2)
+            );
+        }
+
+        // 2. Sparse selection (< 25%) excluding row 50 succeeds; including row 50 errors.
+        let sparse_ok = vec![0u32, 7, 22, 99];
+        let mut sink_ok = DecimalSink::with_capacity(sparse_ok.len(), 5, 2);
+        gather_rle_raw_decimal_page(
+            &raw_i64,
+            true,
+            5,
+            2,
+            &rle,
+            2,
+            count,
+            0,
+            0,
+            0,
+            count,
+            Some(&sparse_ok),
+            &mut rle_buf,
+            &mut sink_ok,
+        )
+        .unwrap();
+        let v_ok = sink_ok.finish();
+        for (pos, &row) in sparse_ok.iter().enumerate() {
+            assert_eq!(
+                v_ok.get_scalar(pos),
+                ScalarValue::Decimal128(i128::from(dict_vals[ids[row as usize] as usize]), 5, 2)
+            );
+        }
+
+        let sparse_bad = vec![0u32, 50, 99];
+        let mut sink_bad = DecimalSink::with_capacity(sparse_bad.len(), 5, 2);
+        assert!(gather_rle_raw_decimal_page(
+            &raw_i64,
+            true,
+            5,
+            2,
+            &rle,
+            2,
+            count,
+            0,
+            0,
+            0,
+            count,
+            Some(&sparse_bad),
+            &mut rle_buf,
+            &mut sink_bad,
+        )
+        .is_err());
+
+        // 3. Safe precision (precision >= 19 for i64, >= 10 for i32) accepts full physical range.
+        let extreme_i64 = [i64::MIN, 0, i64::MAX];
+        let raw_ext: Vec<u8> = extreme_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rle_ext = encode_rle_bitpacked(&[0, 1, 2], 2);
+        let mut sink_ext = DecimalSink::with_capacity(3, 19, 0);
+        gather_rle_raw_decimal_page(
+            &raw_ext,
+            true,
+            19,
+            0,
+            &rle_ext,
+            2,
+            3,
+            0,
+            0,
+            0,
+            3,
+            None,
+            &mut rle_buf,
+            &mut sink_ext,
+        )
+        .unwrap();
+        let v_ext = sink_ext.finish();
+        for (i, &v) in extreme_i64.iter().enumerate() {
+            assert_eq!(
+                v_ext.get_scalar(i),
+                ScalarValue::Decimal128(i128::from(v), 19, 0)
+            );
+        }
+
+        // 4. i32-backed decimal with medium selection (~50%) and precision check.
+        let i32_vals: [i32; 3] = [-999, 0, 999];
+        let raw_i32: Vec<u8> = i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i32_ids: Vec<u32> = (0..64).map(|i| (i % 3) as u32).collect();
+        let rle_i32 = encode_rle_bitpacked(&i32_ids, 2);
+        let med_rows: Vec<u32> = (0..64).step_by(2).map(|i| i as u32).collect();
+        let mut sink_i32 = DecimalSink::with_capacity(med_rows.len(), 3, 1);
+        gather_rle_raw_decimal_page(
+            &raw_i32,
+            false,
+            3,
+            1,
+            &rle_i32,
+            2,
+            64,
+            0,
+            0,
+            0,
+            64,
+            Some(&med_rows),
+            &mut rle_buf,
+            &mut sink_i32,
+        )
+        .unwrap();
+        let v_i32 = sink_i32.finish();
+        for (pos, &row) in med_rows.iter().enumerate() {
+            assert_eq!(
+                v_i32.get_scalar(pos),
+                ScalarValue::Decimal128(i128::from(i32_vals[i32_ids[row as usize] as usize]), 3, 1)
+            );
+        }
+    }
 }

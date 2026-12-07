@@ -325,6 +325,26 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
     /// Panics if an index is outside the source slice.
     #[inline]
     pub fn from_take(src: &[T], indices: &[u32]) -> Self {
+        // For compact dictionaries (<= 64 entries), validate the maximum index once
+        // (vectorizable max reduction) and gather from a power-of-two stack LUT so
+        // the inner loop has zero per-element bounds checks and stays L1-resident.
+        if indices.len() >= 32 && !src.is_empty() && src.len() <= 64 {
+            let max = indices.iter().copied().max().unwrap_or(0) as usize;
+            assert!(
+                max < src.len(),
+                "index out of bounds: the len is {} but the index is {}",
+                src.len(),
+                max
+            );
+            if src.len() <= 16 {
+                let mut lut = [T::default(); 16];
+                lut[..src.len()].copy_from_slice(src);
+                return Self::from_fn(indices.len(), |i| lut[(indices[i] as usize) & 15]);
+            }
+            let mut lut = [T::default(); 64];
+            lut[..src.len()].copy_from_slice(src);
+            return Self::from_fn(indices.len(), |i| lut[(indices[i] as usize) & 63]);
+        }
         Self::from_fn(indices.len(), |i| src[indices[i] as usize])
     }
 
@@ -748,5 +768,23 @@ mod tests {
         assert_eq!(buffer.as_slice(), &["", ""]);
         buffer.resize(5, "new");
         assert_eq!(buffer.freeze().as_slice(), &["", "", "new", "new", "new"]);
+    }
+
+    #[test]
+    fn from_take_small_dict_lut_matches_scalar_and_checks_bounds() {
+        for dict_len in [1usize, 2, 3, 11, 16, 17, 50, 64, 65] {
+            let dict: Vec<i128> = (0..dict_len).map(|i| (i as i128) * 100 - 500).collect();
+            let indices: Vec<u32> = (0..129).map(|i| ((i * 7 + 3) % dict_len) as u32).collect();
+            let out = AlignedBuffer::from_take(&dict, &indices);
+            let expected: Vec<i128> = indices.iter().map(|&idx| dict[idx as usize]).collect();
+            assert_eq!(out.as_slice(), expected.as_slice(), "dict_len={dict_len}");
+
+            let mut oob = indices.clone();
+            oob[64] = dict_len as u32;
+            assert!(
+                std::panic::catch_unwind(|| AlignedBuffer::from_take(&dict, &oob)).is_err(),
+                "expected OOB panic for dict_len={dict_len}"
+            );
+        }
     }
 }

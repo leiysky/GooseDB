@@ -184,6 +184,86 @@ macro_rules! dispatch_bw {
     };
 }
 
+/// Unpacks 32 `BW`-bit values from `src` (which MUST have `src.len() >= 4 * BW`).
+/// Uses single wide register loads for common narrow widths (`1, 2, 4, 6, 8`) to avoid
+/// per-8-row `load_word` bounds checks on hot dictionary pages.
+#[inline(always)]
+fn unpack32_full<const BW: usize>(src: &[u8]) -> [u32; 32] {
+    match BW {
+        1 => {
+            let w = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            std::array::from_fn(|i| (w >> i) & 1)
+        }
+        2 => {
+            let w = u64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            std::array::from_fn(|i| ((w >> (i * 2)) as u32) & 3)
+        }
+        4 => {
+            let lo = u64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            let hi = u64::from_le_bytes([
+                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+            ]);
+            std::array::from_fn(|i| {
+                let w = if i < 16 { lo } else { hi };
+                ((w >> ((i & 15) * 4)) as u32) & 0xF
+            })
+        }
+        6 => {
+            let w0 = u64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                src[6], src[7], src[8], src[9], src[10], src[11], src[12], src[13],
+            ]);
+            let w2 = u64::from_le_bytes([
+                src[12], src[13], src[14], src[15], src[16], src[17], src[18], src[19],
+            ]);
+            let w3 =
+                u64::from_le_bytes([src[18], src[19], src[20], src[21], src[22], src[23], 0, 0]);
+            std::array::from_fn(|i| {
+                let w = match i >> 3 {
+                    0 => w0,
+                    1 => w1,
+                    2 => w2,
+                    _ => w3,
+                };
+                ((w >> ((i & 7) * 6)) as u32) & 0x3F
+            })
+        }
+        8 => std::array::from_fn(|i| u32::from(src[i])),
+        12 => {
+            // 32 × 12-bit = 48 bytes; unpack 2 values per 3 bytes (16 pairs) via u32 loads.
+            let mut out = [0u32; 32];
+            for g in 0..4 {
+                let off = g * 12;
+                let lo = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                let hi = u32::from_le_bytes(src[off + 8..off + 12].try_into().unwrap());
+                let base = g * 8;
+                out[base] = (lo as u32) & 0xFFF;
+                out[base + 1] = ((lo >> 12) as u32) & 0xFFF;
+                out[base + 2] = ((lo >> 24) as u32) & 0xFFF;
+                out[base + 3] = ((lo >> 36) as u32) & 0xFFF;
+                out[base + 4] = ((lo >> 48) as u32) & 0xFFF;
+                out[base + 5] = (((lo >> 60) as u32) | (hi << 4)) & 0xFFF;
+                out[base + 6] = (hi >> 8) & 0xFFF;
+                out[base + 7] = (hi >> 20) & 0xFFF;
+            }
+            out
+        }
+        _ => {
+            let mut out = [0u32; 32];
+            for i in 0..4 {
+                out[i * 8..(i + 1) * 8].copy_from_slice(&unpack8_const::<BW>(&src[i * BW..]));
+            }
+            out
+        }
+    }
+}
+
 /// Deliver up to 32 codes at a time over `start..end` within a bit-packed run.
 /// Tail padding never contributes a value.
 fn visit_packed_range<const BW: usize>(
@@ -222,9 +302,8 @@ fn visit_packed_range<const BW: usize>(
         blocks_end = g;
     }
     while g < blocks_end {
-        let bytes = &src[g * BW..];
-        let groups: [[u32; 8]; 4] = std::array::from_fn(|i| unpack8_const::<BW>(&bytes[i * BW..]));
-        emit(groups.as_flattened())?;
+        let vals = unpack32_full::<BW>(&src[g * BW..(g + 4) * BW]);
+        emit(&vals)?;
         g += 4;
     }
     while g < full_end {
@@ -413,6 +492,157 @@ pub fn decode_rle_hybrid_u32(
     })
 }
 
+#[inline(always)]
+fn slice_max_u32(vals: &[u32]) -> u32 {
+    let mut m = 0u32;
+    for &v in vals {
+        if v > m {
+            m = v;
+        }
+    }
+    m
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Packed-run dense gather operates directly on morsel selection bounds"
+)]
+fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
+    bytes: &[u8],
+    len: usize,
+    dict_len: usize,
+    at: &mut usize,
+    rows: &mut &[u32],
+    first_row: usize,
+    page_base: usize,
+    out: &mut MutableBuffer<u32>,
+) -> exn::Result<(), IoError> {
+    let physical = |row: u32| first_row + row as usize - page_base;
+    let unpack_group = |group: usize| -> [u32; 8] {
+        let tail = &bytes[group * BW..];
+        if tail.len() >= BW {
+            unpack8_const::<BW>(tail)
+        } else {
+            let mut padded = [0u8; BW];
+            padded[..tail.len()].copy_from_slice(tail);
+            unpack8_const::<BW>(&padded)
+        }
+    };
+
+    let full_groups = len / 8;
+    let mut blocks_end = (full_groups / 4) * 4;
+    if blocks_end * BW > bytes.len() {
+        blocks_end = 0;
+    }
+    let mut g = 0usize;
+    let mut run_max = 0u32;
+    let mut bw2_has_three = 0u64;
+
+    while g < blocks_end {
+        let end = *at + 32;
+        let block_bytes = &bytes[g * BW..(g + 4) * BW];
+        if rows.len() >= 32 && physical(rows[31]) == end - 1 {
+            if CHECK && BW == 2 && dict_len == 3 {
+                let w = u64::from_le_bytes(block_bytes.try_into().unwrap());
+                bw2_has_three |= w & (w >> 1) & 0x5555_5555_5555_5555;
+                let vals: [u32; 32] = std::array::from_fn(|i| ((w >> (i * 2)) as u32) & 3);
+                out.extend_from_slice(&vals);
+            } else {
+                let vals = unpack32_full::<BW>(block_bytes);
+                if CHECK {
+                    run_max = run_max.max(slice_max_u32(&vals));
+                }
+                out.extend_from_slice(&vals);
+            }
+            *rows = &rows[32..];
+            *at = end;
+        } else {
+            // Block contains >= 1 filtered-out row. Still validate all 32 logical codes
+            // when CHECK is true, but skip writing unselected 8-row groups.
+            if CHECK && BW == 2 && dict_len == 3 {
+                let w = u64::from_le_bytes(block_bytes.try_into().unwrap());
+                bw2_has_three |= w & (w >> 1) & 0x5555_5555_5555_5555;
+            }
+            let vals = unpack32_full::<BW>(block_bytes);
+            if CHECK && !(BW == 2 && dict_len == 3) {
+                run_max = run_max.max(slice_max_u32(&vals));
+            }
+            let mut chunk_at = *at;
+            for chunk in vals.as_chunks::<8>().0 {
+                let chunk_end = chunk_at + 8;
+                if rows.len() >= 8 && physical(rows[7]) == chunk_end - 1 {
+                    out.extend_from_slice(chunk);
+                    *rows = &rows[8..];
+                } else {
+                    while let Some((&row, rest)) = rows.split_first() {
+                        let index = physical(row);
+                        if index >= chunk_end {
+                            break;
+                        }
+                        out.push(chunk[index - chunk_at]);
+                        *rows = rest;
+                    }
+                }
+                chunk_at = chunk_end;
+            }
+            *at = end;
+        }
+        g += 4;
+    }
+
+    while g < full_groups {
+        let vals = unpack_group(g);
+        if CHECK {
+            run_max = run_max.max(slice_max_u32(&vals));
+        }
+        let end = *at + 8;
+        if rows.len() >= 8 && physical(rows[7]) == end - 1 {
+            out.extend_from_slice(&vals);
+            *rows = &rows[8..];
+        } else {
+            while let Some((&row, rest)) = rows.split_first() {
+                let index = physical(row);
+                if index >= end {
+                    break;
+                }
+                out.push(vals[index - *at]);
+                *rows = rest;
+            }
+        }
+        *at = end;
+        g += 1;
+    }
+
+    let rem = len % 8;
+    if rem != 0 {
+        let vals = unpack_group(full_groups);
+        let slice = &vals[..rem];
+        if CHECK {
+            run_max = run_max.max(slice_max_u32(slice));
+        }
+        let end = *at + rem;
+        while let Some((&row, rest)) = rows.split_first() {
+            let index = physical(row);
+            if index >= end {
+                break;
+            }
+            out.push(slice[index - *at]);
+            *rows = rest;
+        }
+        *at = end;
+    }
+
+    if CHECK {
+        if bw2_has_three != 0 {
+            return Err(err_dict_id_oob(3, dict_len));
+        }
+        if len > 0 {
+            check_dict_id(run_max, dict_len)?;
+        }
+    }
+    Ok(())
+}
+
 /// Decode high-survival pages directly into the selected result. A fully kept
 /// group takes one contiguous append. Only groups containing a hole gather by row.
 #[expect(
@@ -429,61 +659,38 @@ pub(super) fn append_dense_dict_ids(
     page_base: usize,
     out: &mut MutableBuffer<u32>,
 ) -> exn::Result<(), IoError> {
+    out.reserve(rows.len());
     let physical = |row: u32| first_row + row as usize - page_base;
-    let mut at = 0;
-    visit_dict_range(data, bit_width, count, 0, count, dict_len, |block| {
-        match block {
-            IdBlock::Repeated(id, len) => {
+    let needs_check = bit_width <= 32 && (1_u64 << bit_width) > dict_len as u64;
+    let mut at = 0usize;
+    visit_hybrid_runs(data, bit_width, count, |run, len| {
+        match run {
+            HybridRun::Repeated(id) => {
+                if needs_check {
+                    check_dict_id(id, dict_len)?;
+                }
                 let kept = rows.partition_point(|&row| physical(row) < at + len);
                 out.resize(out.len() + kept, id);
                 rows = &rows[kept..];
                 at += len;
             }
-            IdBlock::Values(ids) => {
-                let end = at + ids.len();
-                // Remaining rows are strictly increasing and start at or after `at`.
-                // If the nth row is the block's last, all n rows must be selected.
-                if rows
-                    .get(ids.len() - 1)
-                    .is_some_and(|&r| physical(r) == end - 1)
-                {
-                    out.extend_from_slice(ids);
-                    rows = &rows[ids.len()..];
-                } else if ids.len() >= 16 {
-                    let mut chunk_at = at;
-                    for chunk in ids.chunks(8) {
-                        let chunk_end = chunk_at + chunk.len();
-                        if rows
-                            .get(chunk.len() - 1)
-                            .is_some_and(|&r| physical(r) == chunk_end - 1)
-                        {
-                            out.extend_from_slice(chunk);
-                            rows = &rows[chunk.len()..];
-                        } else {
-                            while let Some((&row, rest)) = rows.split_first() {
-                                let index = physical(row);
-                                if index >= chunk_end {
-                                    break;
-                                }
-                                out.push(chunk[index - chunk_at]);
-                                rows = rest;
-                            }
-                        }
-                        chunk_at = chunk_end;
-                    }
+            HybridRun::Packed(bytes) => {
+                if needs_check {
+                    dispatch_bw!(bit_width, |BW| {
+                        append_dense_packed_run::<BW, true>(
+                            bytes, len, dict_len, &mut at, &mut rows, first_row, page_base, out,
+                        )
+                    })?;
                 } else {
-                    while let Some((&row, rest)) = rows.split_first() {
-                        let index = physical(row);
-                        if index >= end {
-                            break;
-                        }
-                        out.push(ids[index - at]);
-                        rows = rest;
-                    }
+                    dispatch_bw!(bit_width, |BW| {
+                        append_dense_packed_run::<BW, false>(
+                            bytes, len, dict_len, &mut at, &mut rows, first_row, page_base, out,
+                        )
+                    })?;
                 }
-                at = end;
             }
         }
+        Ok(true)
     })?;
     if !rows.is_empty() {
         exn::bail!(IoError::data_corruption(
@@ -2385,5 +2592,74 @@ mod tests {
             .map(|i| expected_ids[i])
             .collect();
         assert_eq!(out.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
+        for (bw, dict_len) in [
+            (1u8, 2usize),
+            (2, 3),
+            (4, 9),
+            (4, 11),
+            (6, 50),
+            (8, 200),
+            (12, 2500),
+        ] {
+            let count = 141usize;
+            let expected_ids: Vec<u32> = (0..count)
+                .map(|i| ((i * 13 + 5) % dict_len) as u32)
+                .collect();
+            let mut packed = Vec::new();
+            encode_bitpacked_run(&expected_ids, bw, &mut packed);
+
+            // Mix full 32-row contiguous blocks, single-row holes, and partial tail.
+            let holes = [33usize, 70, 140];
+            let rows: Vec<u32> = (0..count)
+                .filter(|i| !holes.contains(i))
+                .map(|i| i as u32)
+                .collect();
+            let mut out = MutableBuffer::with_capacity(rows.len());
+            append_dense_dict_ids(&packed, bw, count, dict_len, &rows, 0, 0, &mut out).unwrap();
+            let expected: Vec<u32> = (0..count)
+                .filter(|i| !holes.contains(i))
+                .map(|i| expected_ids[i])
+                .collect();
+            assert_eq!(
+                out.as_slice(),
+                expected.as_slice(),
+                "bw={bw} dict={dict_len}"
+            );
+
+            // Verify unpack32_full matches unpack8_const for all 32 values.
+            if count >= 32 {
+                let mut ref32 = Vec::new();
+                visit_dict_range(&packed, bw, count, 0, 32, dict_len, |b| match b {
+                    IdBlock::Values(v) => ref32.extend_from_slice(v),
+                    IdBlock::Repeated(id, n) => ref32.extend(std::iter::repeat_n(id, n)),
+                })
+                .unwrap();
+                assert_eq!(ref32.as_slice(), &expected_ids[..32], "unpack32 bw={bw}");
+            }
+        }
+
+        // BW=2 with dict_len=3 must reject code 3 even on a filtered-out row.
+        let mut bad_ids = vec![0u32; 64];
+        bad_ids[35] = 3; // inside block 1, which has a hole at row 35
+        let mut packed = Vec::new();
+        encode_bitpacked_run(&bad_ids, 2, &mut packed);
+        let rows: Vec<u32> = (0..64).filter(|&i| i != 35).map(|i| i as u32).collect();
+        let mut out = MutableBuffer::with_capacity(rows.len());
+        assert!(append_dense_dict_ids(&packed, 2, 64, 3, &rows, 0, 0, &mut out).is_err());
+
+        // Also reject code 3 inside a fully kept 32-row contiguous block.
+        let mut bad_full = vec![1u32; 64];
+        bad_full[12] = 3;
+        let mut packed_full = Vec::new();
+        encode_bitpacked_run(&bad_full, 2, &mut packed_full);
+        let all_rows: Vec<u32> = (0..64).map(|i| i as u32).collect();
+        let mut out_full = MutableBuffer::with_capacity(64);
+        assert!(
+            append_dense_dict_ids(&packed_full, 2, 64, 3, &all_rows, 0, 0, &mut out_full).is_err()
+        );
     }
 }
