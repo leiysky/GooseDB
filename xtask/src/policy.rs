@@ -114,6 +114,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "exn",
             "fastant",
             "fastrace",
+            "libc",
             "log",
             "parking_lot",
             "serde",

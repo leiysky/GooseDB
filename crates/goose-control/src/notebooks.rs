@@ -2094,6 +2094,26 @@ mod tests {
             403
         );
 
+        // 4b. Even when local socket is 0.0.0.0 (wildcard bind), arbitrary external Host is
+        // rejected (matches_socket only allows exact IP literal match or loopback aliases).
+        let wildcard_rebind = make_req(
+            "PUT",
+            "/api/v1/notebooks/chain.goose.sql",
+            &[
+                ("host", "attacker.example:8080"),
+                ("origin", "http://attacker.example:8080"),
+                ("sec-fetch-site", "same-origin"),
+                ("content-type", "application/json"),
+            ],
+            body.clone(),
+        );
+        assert_eq!(
+            route_request(wildcard_rebind, ([0, 0, 0, 0], 8080).into(), &control)
+                .await
+                .status,
+            403
+        );
+
         // 5. Traversal, backslash, absolute path, and Windows reserved names -> 400.
         for bad in [
             "/api/v1/notebooks/..%2Fescape.goose.sql",
