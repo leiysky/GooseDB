@@ -535,6 +535,8 @@ impl PageIndex {
                 .ok_or_else(|| IoError::data_corruption("Truncated Goose page stats block"))?;
             let mut min_max = PageMinMax::None;
             let mut sub_blocks = Vec::new();
+            let mut seen_minmax = false;
+            let mut seen_sub_blocks = false;
             let mut spos = pos;
             while spos < stats_end {
                 let hdr_end = spos
@@ -554,8 +556,20 @@ impl PageIndex {
                         IoError::data_corruption("Truncated Goose page stat TLV payload")
                     })?;
                 if stat_kind == STAT_KIND_MINMAX {
+                    if seen_minmax {
+                        exn::bail!(IoError::data_corruption(
+                            "Duplicate Goose page min/max TLV record"
+                        ));
+                    }
+                    seen_minmax = true;
                     min_max = PageMinMax::decode_payload(&src[hdr_end..payload_end])?;
                 } else if stat_kind == STAT_KIND_SUB_BLOCKS {
+                    if seen_sub_blocks {
+                        exn::bail!(IoError::data_corruption(
+                            "Duplicate Goose page sub-blocks TLV record"
+                        ));
+                    }
+                    seen_sub_blocks = true;
                     let sb_slice = &src[hdr_end..payload_end];
                     if sb_slice.len() < 2 {
                         exn::bail!(IoError::data_corruption("Truncated Goose sub-blocks TLV"));
@@ -607,27 +621,47 @@ impl PageIndex {
                 exn::bail!(IoError::data_corruption("Invalid Goose page entry bounds"));
             }
             if encoding == PageEncoding::SubBlocks {
-                if sub_blocks.is_empty() {
+                const MAX_SUB_BLOCKS_TOTAL_UNCOMPRESSED: u64 =
+                    2 * (MAX_PAGE_UNCOMPRESSED_BYTES as u64);
+                if incompat_flags & PAGE_INDEX_INCOMPAT_SUB_BLOCKS == 0 || sub_blocks.is_empty() {
                     exn::bail!(IoError::data_corruption(
-                        "SubBlocks page missing sub-block metadata"
+                        "SubBlocks page missing required incompat flag or sub-block metadata"
                     ));
                 }
+                let mut expected_off = 0u64;
                 let mut total_sb_rows = 0u64;
+                let mut total_sb_uncomp = 0u64;
                 for sb in &sub_blocks {
                     if sb.num_rows == 0
+                        || sb.compressed_len == 0
+                        || sb.uncompressed_len == 0
                         || sb.uncompressed_len > MAX_PAGE_UNCOMPRESSED_BYTES
-                        || u64::from(sb.rel_offset)
-                            .checked_add(u64::from(sb.compressed_len))
-                            .is_none_or(|e| e > u64::from(compressed_len))
+                        || u64::from(sb.rel_offset) != expected_off
                     {
                         exn::bail!(IoError::data_corruption(
                             "Invalid Goose sub-block entry bounds"
                         ));
                     }
+                    expected_off = expected_off
+                        .checked_add(u64::from(sb.compressed_len))
+                        .filter(|&e| e <= u64::from(compressed_len))
+                        .ok_or_else(|| {
+                            IoError::data_corruption("Invalid Goose sub-block byte span")
+                        })?;
                     total_sb_rows += u64::from(sb.num_rows);
+                    total_sb_uncomp =
+                        total_sb_uncomp.saturating_add(u64::from(sb.uncompressed_len));
+                    if total_sb_uncomp > MAX_SUB_BLOCKS_TOTAL_UNCOMPRESSED {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose sub-blocks total uncompressed size exceeds limit"
+                        ));
+                    }
                 }
-                if total_sb_rows != u64::from(num_rows) {
-                    exn::bail!(IoError::data_corruption("Goose sub-block row sum mismatch"));
+                if expected_off != u64::from(compressed_len) || total_sb_rows != u64::from(num_rows)
+                {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose sub-block byte coverage or row sum mismatch"
+                    ));
                 }
             } else if !sub_blocks.is_empty() {
                 exn::bail!(IoError::data_corruption(

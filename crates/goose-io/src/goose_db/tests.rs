@@ -1136,6 +1136,91 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
             .err()
             .expect("valid-CRC invalid catalog must fail, never roll back");
     assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 3. Truncating a file shorter than the newest valid-CRC root's `committed_len` MUST fail
+    //    fatally on open and append, leaving file length untouched (never rolling back to gen 1).
+    let path_trunc = dir.0.join("truncated-gen2.goose");
+    GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &first.schema,
+        std::slice::from_ref(&first),
+    )
+    .unwrap();
+    GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .unwrap();
+    let trunc_len = std::fs::metadata(&path_trunc).unwrap().len() - 16;
+    OpenOptions::new()
+        .write(true)
+        .open(&path_trunc)
+        .unwrap()
+        .set_len(trunc_len)
+        .unwrap();
+    let open_err =
+        GooseDb::inspect_location(&path_trunc.to_string_lossy(), StorageCredentials::default())
+            .err()
+            .expect("truncated gen 2 file must fail, never roll back");
+    assert_eq!(open_err.code, ErrorCode::DataCorruption);
+    let append_err = GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .expect_err("append onto truncated gen 2 file must fail, never truncate to gen 1");
+    assert_eq!(append_err.code, ErrorCode::DataCorruption);
+    assert_eq!(std::fs::metadata(&path_trunc).unwrap().len(), trunc_len);
+
+    // 4. Writing a valid-CRC root into the wrong header slot MUST fail fatally on open and append,
+    //    leaving file length untouched.
+    let path_wrong_slot = dir.0.join("wrong-slot.goose");
+    GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &first.schema,
+        std::slice::from_ref(&first),
+    )
+    .unwrap();
+    GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .unwrap();
+    let ws_gen2 = inspect(&path_wrong_slot).root;
+    let ws_len = std::fs::metadata(&path_wrong_slot).unwrap().len();
+    let mut ws_raw = std::fs::read(&path_wrong_slot).unwrap();
+    let right_slot = ws_gen2.slot() as usize;
+    let wrong_slot = if right_slot == 0 { ROOT_BYTES } else { 0 };
+    // Put gen 2's valid-CRC header bytes into the wrong slot and zero out the right slot + tail.
+    let gen2_hdr = ws_gen2.encode(HEADER);
+    ws_raw[wrong_slot..wrong_slot + ROOT_BYTES].copy_from_slice(&gen2_hdr);
+    ws_raw[right_slot..right_slot + ROOT_BYTES].fill(0);
+    let tail_pos = ws_raw.len() - ROOT_BYTES;
+    ws_raw[tail_pos..].fill(0);
+    std::fs::write(&path_wrong_slot, &ws_raw).unwrap();
+    let open_err = GooseDb::inspect_location(
+        &path_wrong_slot.to_string_lossy(),
+        StorageCredentials::default(),
+    )
+    .err()
+    .expect("valid-CRC root in wrong header slot must fail fatally");
+    assert_eq!(open_err.code, ErrorCode::DataCorruption);
+    let append_err = GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .expect_err("append onto wrong-slot root must fail without truncating");
+    assert_eq!(append_err.code, ErrorCode::DataCorruption);
+    assert_eq!(std::fs::metadata(&path_wrong_slot).unwrap().len(), ws_len);
 }
 
 #[test]
@@ -2387,10 +2472,10 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows()
         catalog_crc32: 0,
     };
     let encoded = bad_root.encode(HEADER);
-    assert_eq!(
+    assert!(matches!(
         Root::decode_checked(&encoded, HEADER, bad_root.committed_len),
-        RootDecode::Invalid
-    );
+        RootDecode::Unsupported(_)
+    ));
 
     // 2. Overlapping stripes expose their true overlapping bounds so grouping/ranges detects
     //    overlap and falls back cleanly instead of assuming disjointness.
@@ -2542,7 +2627,243 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
         ));
     }
     let got = scan(&reopened.open_table("all_types", None).unwrap());
-    assert_eq!(got, [data]);
+    assert_eq!(got, std::slice::from_ref(&data));
+
+    // Compaction must preserve `sort_keys`, `schema`, and `metadata`.
+    let report = compact_goose_db(&path, false).unwrap();
+    assert_eq!(report.tables, 1);
+    let after_compact = inspect(&path);
+    assert_eq!(
+        after_compact.catalog.tables["all_types"].sort_keys,
+        vec![SortKey {
+            field_id: 4,
+            descending: false,
+            nulls_first: false
+        }]
+    );
+    assert_eq!(
+        scan(&after_compact.open_table("all_types", None).unwrap()),
+        [data]
+    );
+}
+
+#[test]
+fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_stripes() {
+    use super::catalog_generated::goose::format as fb;
+    use super::paged::PageCodec;
+    use super::paged::PageEncoding;
+    use super::paged::PageEntry;
+    use super::paged::PageMinMax;
+    use super::paged::SubBlockEntry;
+
+    // 1. SubBlocks with aliased/overlapping offsets must be rejected by PageIndex::decode.
+    let aliased = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 32,
+            uncompressed_len: 64,
+            crc32: 0,
+            num_rows: 4,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![
+                SubBlockEntry {
+                    rel_offset: 0,
+                    compressed_len: 32,
+                    uncompressed_len: 32,
+                    crc32: 0,
+                    num_rows: 2,
+                    codec: PageCodec::None,
+                },
+                SubBlockEntry {
+                    rel_offset: 0, // overlaps sub-block 0!
+                    compressed_len: 32,
+                    uncompressed_len: 32,
+                    crc32: 0,
+                    num_rows: 2,
+                    codec: PageCodec::None,
+                },
+            ],
+        }],
+    };
+    let err = PageIndex::decode(&aliased.encode(), 1, 32).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 2. SubBlocks exceeding total uncompressed cap (> 128 MiB) must be rejected.
+    let oom_bomb = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 96,
+            uncompressed_len: u32::MAX,
+            crc32: 0,
+            num_rows: 3,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![
+                SubBlockEntry {
+                    rel_offset: 0,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+                SubBlockEntry {
+                    rel_offset: 32,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+                SubBlockEntry {
+                    rel_offset: 64,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+            ],
+        }],
+    };
+    let err = PageIndex::decode(&oom_bomb.encode(), 1, 96).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 3. Duplicate STAT_KIND_SUB_BLOCKS TLV record must be rejected.
+    let valid_sb = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 16,
+            uncompressed_len: 16,
+            crc32: 0,
+            num_rows: 2,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![SubBlockEntry {
+                rel_offset: 0,
+                compressed_len: 16,
+                uncompressed_len: 16,
+                crc32: 0,
+                num_rows: 2,
+                codec: PageCodec::None,
+            }],
+        }],
+    }
+    .encode();
+    let stats_len_off = 16 + 26;
+    let orig_tlv = &valid_sb[stats_len_off + 2..];
+    let mut dup_sb = valid_sb[..stats_len_off].to_vec();
+    dup_sb.extend_from_slice(&((orig_tlv.len() * 2) as u16).to_le_bytes());
+    dup_sb.extend_from_slice(orig_tlv);
+    dup_sb.extend_from_slice(orig_tlv);
+    let err = PageIndex::decode(&dup_sb, 1, 16).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 4. A PutTable delta op carrying both `table` and sibling `stripes` must fail on open.
+    let dir = TestDir::new();
+    let path = dir.0.join("put_table_sibling.goose");
+    let first = ints(&[1, 2]);
+    GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
+    let base = inspect(&path).root;
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let tname = fbb.create_string("t");
+    let fname = fbb.create_string("x");
+    let f = fb::Field::create(
+        &mut fbb,
+        &fb::FieldArgs {
+            id: 1,
+            name: Some(fname),
+            physical_type: fb::PhysicalType::Int64,
+            logical_type_type: fb::LogicalType::NONE,
+            logical_type: None,
+            nullable: false,
+            metadata: None,
+        },
+    );
+    let fields_v = fbb.create_vector(&[f]);
+    let schema_fb = fb::Schema::create(
+        &mut fbb,
+        &fb::SchemaArgs {
+            fields: Some(fields_v),
+            metadata: None,
+        },
+    );
+    let tbl_fb = fb::TableEntry::create(
+        &mut fbb,
+        &fb::TableEntryArgs {
+            name: Some(tname),
+            schema: Some(schema_fb),
+            next_stripe_id: 0,
+            total_rows: 0,
+            total_storage_bytes: 0,
+            stripes: None,
+            column_summaries: None,
+            options: None,
+            metadata: None,
+            sort_keys: None,
+        },
+    );
+    let bad_batch = fb::StripeBatch::create(
+        &mut fbb,
+        &fb::StripeBatchArgs {
+            num_columns: 1,
+            ..Default::default()
+        },
+    );
+    let tname2 = fbb.create_string("t");
+    let op = fb::CatalogDeltaOp::create(
+        &mut fbb,
+        &fb::CatalogDeltaOpArgs {
+            kind: fb::DeltaOpKind::PutTable,
+            table_name: Some(tname2),
+            table: Some(tbl_fb),
+            stripes: Some(bad_batch),
+            column_summaries: None,
+            added_rows: 0,
+            added_storage_bytes: 0,
+        },
+    );
+    let ops_v = fbb.create_vector(&[op]);
+    let base_ref = fb::CatalogSegmentRef::new(
+        base.catalog_offset,
+        base.compressed_len,
+        base.uncompressed_len,
+        base.catalog_crc32,
+        base.catalog_codec,
+        0,
+        0,
+    );
+    let seg = fb::CatalogSegment::create(
+        &mut fbb,
+        &fb::CatalogSegmentArgs {
+            version: VERSION,
+            metadata: None,
+            tables: None,
+            base: Some(&base_ref),
+            ops: Some(ops_v),
+        },
+    );
+    fb::finish_catalog_segment_buffer(&mut fbb, seg);
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, base.generation + 1, fbb.finished_data()).unwrap();
+    drop(admitted);
+    let err = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .expect("PutTable delta with sibling stripes must be rejected");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
 }
 
 #[test]

@@ -301,6 +301,11 @@ impl MergedColumnSummary {
         data_type: &DataType,
         total_rows: u64,
     ) -> Result<Self, IoError> {
+        if s.null_count() > total_rows {
+            exn::bail!(IoError::data_corruption(
+                "Goose table column summary null_count exceeds total_rows"
+            ));
+        }
         let has_non_null = total_rows > s.null_count();
         let min = s
             .min_scalar()
@@ -584,9 +589,10 @@ impl CatalogView {
         let batch = if run.is_delta_op {
             root.ops()
                 .and_then(|ops| (run.container_idx < ops.len()).then(|| ops.get(run.container_idx)))
-                .and_then(|op| {
-                    op.stripes()
-                        .or_else(|| op.table().and_then(|t| t.stripes()))
+                .and_then(|op| match op.kind() {
+                    fb::DeltaOpKind::PutTable => op.table().and_then(|t| t.stripes()),
+                    fb::DeltaOpKind::AppendStripes => op.stripes(),
+                    _ => None,
                 })
         } else {
             root.tables()
@@ -1427,6 +1433,14 @@ fn parse_table_location(
                 entry.total_rows(),
             )?);
         }
+    } else if entry.total_rows() > 0 {
+        column_summaries.resize_with(ir_schema.len(), || MergedColumnSummary {
+            min_incomplete: true,
+            max_incomplete: true,
+            has_non_null: true,
+            recorded_stripes: 1,
+            ..Default::default()
+        });
     } else {
         column_summaries.resize_with(ir_schema.len(), MergedColumnSummary::default);
     }
@@ -1525,6 +1539,11 @@ pub(super) fn read_catalog(
             let op = ops.get(op_idx);
             match op.kind() {
                 fb::DeltaOpKind::PutTable => {
+                    if op.stripes().is_some() {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose PutTable delta must not carry sibling stripes"
+                        ));
+                    }
                     let fb_table = op.table().ok_or_else(|| {
                         IoError::data_corruption("Goose PutTable delta missing table entry")
                     })?;
@@ -1532,6 +1551,11 @@ pub(super) fn read_catalog(
                     tables.insert(loc.name.clone(), loc);
                 }
                 fb::DeltaOpKind::DropTable => {
+                    if op.table().is_some() || op.stripes().is_some() {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose DropTable delta must not carry table or stripes"
+                        ));
+                    }
                     let name = op.table_name();
                     if tables.remove(name).is_none() {
                         exn::bail!(IoError::data_corruption(
@@ -1540,6 +1564,11 @@ pub(super) fn read_catalog(
                     }
                 }
                 fb::DeltaOpKind::AppendStripes => {
+                    if op.table().is_some() {
+                        exn::bail!(IoError::data_corruption(
+                            "Goose AppendStripes delta must not carry sibling table"
+                        ));
+                    }
                     let name = op.table_name();
                     let table = tables.get_mut(name).ok_or_else(|| {
                         IoError::data_corruption("Goose delta appends stripes to an unknown table")
@@ -1591,6 +1620,16 @@ pub(super) fn read_catalog(
                                 op.added_rows(),
                             )?;
                             table.column_summaries[col_idx].merge_from(&delta_sum);
+                        }
+                    } else if op.added_rows() > 0 {
+                        for sum in &mut table.column_summaries {
+                            sum.has_non_null = true;
+                            sum.min_incomplete = true;
+                            sum.max_incomplete = true;
+                            sum.min = None;
+                            sum.max = None;
+                            sum.recorded_stripes = sum.recorded_stripes.saturating_add(1);
+                            sum.recompute_exact_distinct();
                         }
                     }
                 }

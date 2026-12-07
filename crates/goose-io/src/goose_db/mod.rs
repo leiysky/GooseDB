@@ -292,7 +292,10 @@ impl Root {
         if valid {
             RootDecode::Valid(root)
         } else {
-            RootDecode::Invalid
+            // Magic and root CRC32 both passed, so this root was genuinely written rather than
+            // torn/uninitialized; bounds mismatch (e.g. truncated file) MUST be fatal, never fall
+            // back.
+            RootDecode::Unsupported("Corrupted or truncated Goose root bounds".into())
         }
     }
 
@@ -549,7 +552,9 @@ fn root_from_tail(tail: &[u8], len: u64) -> RootDecode {
     };
     match Root::decode_checked(footer, FOOTER, len) {
         RootDecode::Valid(root) if root.committed_len == len => RootDecode::Valid(root),
-        RootDecode::Valid(_) => RootDecode::Invalid,
+        RootDecode::Valid(_) => RootDecode::Unsupported(
+            "Goose tail footer committed_len does not match file length".into(),
+        ),
         other => other,
     }
 }
@@ -614,10 +619,15 @@ fn read_committed_catalog(
             RootDecode::Valid(root) if root.slot() == offset => {
                 candidates.push(root);
             }
+            RootDecode::Valid(_) => {
+                exn::bail!(IoError::data_corruption(
+                    "Goose root placed in wrong header slot"
+                ));
+            }
             RootDecode::Unsupported(msg) => {
                 exn::bail!(IoError::data_corruption(msg));
             }
-            _ => {}
+            RootDecode::Invalid => {}
         }
     }
     candidates.sort_by_key(|root| std::cmp::Reverse(root.generation));
@@ -773,7 +783,8 @@ impl LocationReader {
         }
     }
 
-    /// Reads multiple byte ranges, coalescing strictly adjacent ranges into single I/O calls.
+    /// Reads multiple byte ranges, coalescing ranges separated by <= 64 KiB gaps (up to 16 MiB)
+    /// into single I/O calls.
     fn read_ranges_coalesced(
         &self,
         key: &str,
@@ -1592,6 +1603,7 @@ fn compact_goose_db_locked(
         if let Some(loc) = db.catalog.tables.get(&name) {
             table.metadata = loc.metadata.clone();
             table.schema = loc.schema.clone();
+            table.sort_keys = loc.sort_keys.clone();
         }
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS)?;
         stripes_before += morsels.len();
