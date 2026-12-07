@@ -172,6 +172,7 @@ export interface ParsedFlowTrace {
   frames: FlowFrame[]
   /** Global maxima for stable cross-frame / cross-worker scaling. */
   maxWorkerTotalBytes: number
+  maxMemoryBytes: number
   maxDiskBytes: number
   maxS3Bytes: number
   maxEdgeBytesPerS: number
@@ -599,6 +600,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
   }
 
   // Build pre-indexed frames for O(1) timeline scrubbing.
+  let maxMemoryBytes = 0
   let maxEdgeBytesPerS = 0
   let maxEdgeRowsPerS = 0
   const frames: FlowFrame[] = timestamps.map((tMs, index) => {
@@ -742,6 +744,10 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
       }
     }
 
+    if (totalMem > maxMemoryBytes) {
+      maxMemoryBytes = totalMem
+    }
+
     return {
       t_ms: tMs,
       index,
@@ -774,6 +780,7 @@ export function parseFlowJsonl(text: string): ParsedFlowTrace {
     operatorSeries,
     frames,
     maxWorkerTotalBytes,
+    maxMemoryBytes,
     maxDiskBytes,
     maxS3Bytes,
     maxEdgeBytesPerS,

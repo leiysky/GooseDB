@@ -18,6 +18,7 @@ import { withBase } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import {
   computeEdgeStrokeWidth,
+  formatOperatorLabel,
   layoutOperatorDag,
   type DagLayoutResult,
   type PositionedEdge,
@@ -344,6 +345,32 @@ const isRealQ1 = computed(
     (activeSource.value === 'q1' && trace.value?.header.synthetic === false),
 )
 
+function opLabelById(opId: string): string {
+  const planNode = trace.value?.header.plan.find((n) => n.id === opId)
+  if (!planNode) return opId
+  return formatOperatorLabel(planNode.kind, planNode.table)
+}
+
+const peakEdgeLabel = computed<string>(() => {
+  const f = currentFrame.value
+  if (!f || cursorState.value.inGlobalGap || !f.peak_edge_from || !f.peak_edge_to) return ''
+  return `${opLabelById(f.peak_edge_from)} → ${opLabelById(f.peak_edge_to)}`
+})
+
+function incomingProbeOp(opId: string): OperatorAggregateAtTime | null {
+  if (!trace.value || !currentFrame.value) return null
+  const planNode = trace.value.header.plan.find((n) => n.id === opId)
+  if (!planNode || planNode.children.length === 0) return null
+  if (planNode.children.length === 1) {
+    return currentFrame.value.operators[planNode.children[0]] ?? null
+  }
+  const op = currentFrame.value.operators[opId]
+  if (!op) return null
+  const split = splitInputsForOp(op)
+  if (split?.probe) return split.probe
+  return currentFrame.value.operators[planNode.children[0]] ?? null
+}
+
 const headlineTakeaway = computed<string>(() => {
   if (!trace.value || !currentFrame.value) return ''
   if (cursorState.value.inGlobalGap) {
@@ -353,12 +380,21 @@ const headlineTakeaway = computed<string>(() => {
   }
   const f = currentFrame.value
   if (isRealQ9.value && f.peak_edge_from === 'n9' && f.peak_edge_to === 'n10') {
-    const startRate = formatByteRate(f.operators.n6?.bytes_out_per_s ?? null)
-    const peakRate = formatByteRate(f.operators.n9?.bytes_out_per_s ?? null)
+    const probeIn = incomingProbeOp('n9')
+    const inBytesPerS = probeIn?.bytes_out_per_s ?? f.operators.n8?.bytes_out_per_s ?? null
+    const peakBytesPerS = f.operators.n9?.bytes_out_per_s ?? null
+    const startRate = formatByteRate(inBytesPerS)
+    const peakRate = formatByteRate(peakBytesPerS)
     const endRate = formatByteRate(f.operators.n11?.bytes_out_per_s ?? null)
+    const mult =
+      inBytesPerS !== null && inBytesPerS > 0 && peakBytesPerS !== null && peakBytesPerS > 0
+        ? Math.round(peakBytesPerS / inBytesPerS)
+        : 0
+    const multEn = mult >= 2 ? ` (~${mult}×)` : ''
+    const multZh = mult >= 2 ? `（约 ${mult}×）` : ''
     return isZh.value
-      ? `Join lineitem 将数据流从 ${startRate} 放大到 ${peakRate}，随后 Project 收缩至 ${endRate}。`
-      : `Joining lineitem expands flow from ${startRate} to ${peakRate}; Project shrinks it to ${endRate}.`
+      ? `关联 lineitem 使数据流从 ${startRate} 扩增到 ${peakRate}${multZh}，Project 投影后收窄到 ${endRate}。`
+      : `Joining lineitem expands flow from ${startRate} to ${peakRate}${multEn}; Project shrinks it to ${endRate}.`
   }
   if (isRealQ1.value && f.peak_edge_from === 'n0' && f.peak_edge_to === 'n1') {
     const scanRate = formatByteRate(f.operators.n0?.bytes_out_per_s ?? null)
@@ -368,9 +404,10 @@ const headlineTakeaway = computed<string>(() => {
   }
   if (f.peak_edge_from && f.peak_edge_to && f.peak_edge_bytes_per_s > 0) {
     const rate = formatByteRate(f.peak_edge_bytes_per_s)
+    const edgeName = peakEdgeLabel.value || `${f.peak_edge_from} → ${f.peak_edge_to}`
     return isZh.value
-      ? `峰值流速 ${rate}（${f.peak_edge_from} → ${f.peak_edge_to}）。`
-      : `Peak flow ${rate} on ${f.peak_edge_from} → ${f.peak_edge_to}.`
+      ? `峰值流速 ${rate}（${edgeName}）。`
+      : `Peak flow ${rate} on ${edgeName}.`
   }
   const ops = Object.values(f.operators)
   if (ops.length > 0 && ops.every((o) => o.progress >= 0.999)) {
@@ -411,6 +448,26 @@ function splitInputsForOp(op: OperatorAggregateAtTime): {
   return { probe, builds }
 }
 
+const frameActivePeak = computed(() => {
+  const f = currentFrame.value
+  if (!f || cursorState.value.inGlobalGap) {
+    return { bytesPerS: 0, rowsPerS: 0 }
+  }
+  let maxRows = 0
+  if (trace.value) {
+    for (const dst of trace.value.header.plan) {
+      for (const srcId of dst.children) {
+        const r = f.operators[srcId]?.rows_out_per_s ?? 0
+        if (r > maxRows) maxRows = r
+      }
+    }
+  }
+  return {
+    bytesPerS: f.peak_edge_bytes_per_s,
+    rowsPerS: maxRows,
+  }
+})
+
 function edgeMetrics(edge: PositionedEdge) {
   const src = opState(edge.from)
   const inGap = cursorState.value.inGlobalGap || Boolean(src?.has_gap)
@@ -418,7 +475,13 @@ function edgeMetrics(edge: PositionedEdge) {
   const rowsPerS = inGap ? null : (src?.rows_out_per_s ?? null)
   const active = !inGap && ((bytesPerS !== null && bytesPerS > 0) || (rowsPerS !== null && rowsPerS > 0))
   const width = active && trace.value
-    ? computeEdgeStrokeWidth(bytesPerS, rowsPerS, trace.value.maxEdgeBytesPerS, trace.value.maxEdgeRowsPerS)
+    ? computeEdgeStrokeWidth(
+        bytesPerS,
+        rowsPerS,
+        trace.value.maxEdgeBytesPerS,
+        trace.value.maxEdgeRowsPerS,
+        frameActivePeak.value,
+      )
     : 1.5
   const isPeak =
     active &&
@@ -433,6 +496,13 @@ function edgeMetrics(edge: PositionedEdge) {
     }
   }
   return { active, width, bytesPerS, rowsPerS, isPeak, rateLabel }
+}
+
+function edgeLabelY(edge: PositionedEdge): number {
+  if (edge.orientation !== 'horizontal') return edge.labelY
+  const m = edgeMetrics(edge)
+  const clearance = m.active ? Math.max(13.5, m.width / 2 + 9) : 13.5
+  return edge.midY - clearance
 }
 
 function edgeTooltipText(edge: PositionedEdge): string {
@@ -497,13 +567,12 @@ const heroCallout = computed<{
   const m = edgeMetrics(edge)
   const rateText = formatByteRate(f.peak_edge_bytes_per_s)
   let label = isZh.value ? `峰值 · ${rateText}` : `Peak · ${rateText}`
-  if (isRealQ9.value && edge.from === 'n9' && edge.to === 'n10') {
-    const baseRate = f.operators.n6?.bytes_out_per_s ?? 0
-    if (baseRate > 0) {
-      const mult = Math.round(f.peak_edge_bytes_per_s / baseRate)
-      if (mult >= 2) {
-        label = isZh.value ? `峰值 · ${rateText} (${mult}×)` : `Peak · ${rateText} (${mult}×)`
-      }
+  const probeIn = incomingProbeOp(edge.from)
+  const baseRate = probeIn?.bytes_out_per_s ?? 0
+  if (baseRate > 0) {
+    const mult = Math.round(f.peak_edge_bytes_per_s / baseRate)
+    if (mult >= 2) {
+      label = isZh.value ? `峰值 · ${rateText} (${mult}×)` : `Peak · ${rateText} (${mult}×)`
     }
   }
   const pillW = Math.max(96, Math.round(label.length * 6.4 + 20))
@@ -1051,10 +1120,10 @@ const memoryKpiTooltip = computed(() => {
             <span class="swatch swatch-goose" />
             <span>{{ isZh ? '最大边流量' : 'Peak edge flow' }}</span>
             <span
-              v-if="!cursorState.inGlobalGap && currentFrame.peak_edge_from && currentFrame.peak_edge_to"
+              v-if="peakEdgeLabel"
               class="flow-kpi-edge"
             >
-              {{ currentFrame.peak_edge_from }} → {{ currentFrame.peak_edge_to }}
+              {{ peakEdgeLabel }}
             </span>
             <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
           </dt>
@@ -1068,7 +1137,10 @@ const memoryKpiTooltip = computed(() => {
         <div class="bench-kpi">
           <dt :title="memoryKpiTooltip">
             <span class="swatch swatch-mem" />
-            <span>{{ isZh ? '内存预留（pool reserved）' : 'Memory (pool reserved)' }}</span>
+            <span>{{ isZh ? '当前帧内存' : 'Memory at cursor' }}</span>
+            <span v-if="trace.maxMemoryBytes > 0" class="flow-kpi-mem-peak">
+              {{ isZh ? `峰值 ${formatBytes(trace.maxMemoryBytes)}` : `peak ${formatBytes(trace.maxMemoryBytes)}` }}
+            </span>
             <span class="flow-kpi-info" :title="memoryKpiTooltip" aria-hidden="true">?</span>
           </dt>
           <dd class="bench-kpi-val">
@@ -1229,7 +1301,7 @@ const memoryKpiTooltip = computed(() => {
                       :marker-end="edgeMetrics(edge).active ? undefined : `url(#${arrowIdleId})`"
                     />
                     <path
-                      v-if="edgeMetrics(edge).active && (edgeMetrics(edge).isPeak || edgeMetrics(edge).width >= 3.2)"
+                      v-if="edgeMetrics(edge).active && (edgeMetrics(edge).isPeak || edgeMetrics(edge).width >= 4.5)"
                       class="dag-edge-glow"
                       :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
                       :d="edge.path"
@@ -1241,10 +1313,10 @@ const memoryKpiTooltip = computed(() => {
                       :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
                       :d="edge.path"
                       :stroke-width="edgeMetrics(edge).width"
-                      :marker-end="`url(#${arrowActiveId})`"
+                      :marker-end="edgeMetrics(edge).width < 6.5 ? `url(#${arrowActiveId})` : undefined"
                     />
                     <path
-                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 3.2"
+                      v-if="edgeMetrics(edge).active && edgeMetrics(edge).width >= 4.5"
                       class="dag-edge-pulse"
                       :d="edge.path"
                     />
@@ -1339,7 +1411,7 @@ const memoryKpiTooltip = computed(() => {
                       class="dag-edge-rate"
                       :class="{ 'is-peak': edgeMetrics(edge).isPeak }"
                       :x="edge.labelX"
-                      :y="edge.labelY"
+                      :y="edgeLabelY(edge)"
                       :text-anchor="edge.orientation === 'horizontal' ? 'middle' : 'start'"
                     >
                       {{ edgeMetrics(edge).rateLabel }}

@@ -77,32 +77,48 @@ export function splitOperatorLabel(kind: string, table?: string): { title: strin
 }
 
 /**
+ * Formats a concise human-readable operator label, e.g.
+ * `ParquetScan(lineitem)`, `HashJoin(orders)`, or `HashAgg`.
+ */
+export function formatOperatorLabel(kind: string, table?: string): string {
+  const { title, subtitle } = splitOperatorLabel(kind, table)
+  return subtitle ? `${title}(${subtitle})` : title
+}
+
+/**
  * Computes stroke width for an active or idle edge from instantaneous rate.
- * Uses sqrt scaling so both moderate (e.g. 160 MB/s) and high (e.g. 2.8 GB/s)
- * flows remain visually distinguishable without flattening mid-tier edges.
+ * When `frameMax` is provided and material (>= 5% of the trace peak), normalizes
+ * against the active frame's peak so multi-stage queries (e.g., a probe phase
+ * following a faster build scan) preserve clear visual contrast across active
+ * edges while keeping tiny tail flows thin.
  */
 export function computeEdgeStrokeWidth(
   bytesPerS: number | null,
   rowsPerS: number | null,
   maxBytesPerS: number,
   maxRowsPerS: number,
+  frameMax?: { bytesPerS?: number; rowsPerS?: number },
 ): number {
   const MIN_IDLE = 1.5
-  const MIN_ACTIVE = 1.5
-  const MAX_ACTIVE = 10.0
+  const MIN_ACTIVE = 1.75
+  const MAX_ACTIVE = 13.5
 
   let ratio = 0
   if (bytesPerS !== null && bytesPerS > 0 && maxBytesPerS > 0) {
-    ratio = Math.min(1, bytesPerS / maxBytesPerS)
+    const framePeak = frameMax?.bytesPerS ?? 0
+    const refMax = framePeak > 0 ? Math.max(framePeak, maxBytesPerS * 0.05) : maxBytesPerS
+    ratio = Math.min(1, bytesPerS / refMax)
   } else if (rowsPerS !== null && rowsPerS > 0 && maxRowsPerS > 0) {
-    ratio = Math.min(1, rowsPerS / maxRowsPerS)
+    const framePeak = frameMax?.rowsPerS ?? 0
+    const refMax = framePeak > 0 ? Math.max(framePeak, maxRowsPerS * 0.05) : maxRowsPerS
+    ratio = Math.min(1, rowsPerS / refMax)
   } else {
     return MIN_IDLE
   }
 
-  // Logarithmic compression makes 10x-20x throughput drops (e.g., 2.87 GB/s vs 161 MB/s)
-  // immediately visible while preserving a crisp minimum width for low-rate edges.
-  const norm = Math.log10(1 + 9 * ratio)
+  // Power scaling (gamma = 0.8) gives strong visual separation from thin (~2.8px)
+  // low-rate edges through medium (~7.6px) to thick (~13.5px) peak edges.
+  const norm = Math.pow(ratio, 0.8)
   return Number((MIN_ACTIVE + norm * (MAX_ACTIVE - MIN_ACTIVE)).toFixed(2))
 }
 

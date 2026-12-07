@@ -34,6 +34,7 @@ import {
 import {
   computeEdgeStrokeWidth,
   findOverlappingNodes,
+  formatOperatorLabel,
   layoutOperatorDag,
   splitOperatorLabel,
 } from '../.vitepress/flow/dagLayout.ts'
@@ -86,6 +87,7 @@ function testRealSampleQ1() {
   assert.equal(trace.globalGaps.length, 0)
   assert.equal(trace.maxDiskBytes, 0, 'real Q1 has no disk spill')
   assert.equal(trace.maxS3Bytes, 0, 'real Q1 has no S3 reads')
+  assert.equal(trace.maxMemoryBytes, 4227200, 'real Q1 peak memory across frames')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
   // Mid-execution frame at t=1519ms
@@ -135,6 +137,7 @@ function testRealSampleQ9() {
   assert.equal(trace.globalGaps.length, 0)
   assert.equal(trace.maxDiskBytes, 0, 'real Q9 has no disk spill')
   assert.equal(trace.maxS3Bytes, 0, 'real Q9 has no S3 reads')
+  assert.equal(trace.maxMemoryBytes, 10645764391, 'real Q9 peak memory across frames (10.6 GB)')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
   // Mid-probe frame at t=13423ms: build pipelines done, P5 probe spine streaming
@@ -407,10 +410,21 @@ function testFormattersAndHelpers() {
   assert.deepEqual(splitOperatorLabel('HashAggregate(partial)'), { title: 'HashAgg', subtitle: 'partial' })
   assert.deepEqual(splitOperatorLabel('HashJoin(partsupp)'), { title: 'HashJoin', subtitle: 'partsupp' })
   assert.deepEqual(splitOperatorLabel('ParquetScan', 'lineitem'), { title: 'ParquetScan', subtitle: 'lineitem' })
+  assert.equal(formatOperatorLabel('ParquetScan', 'lineitem'), 'ParquetScan(lineitem)')
+  assert.equal(formatOperatorLabel('HashAggregate'), 'HashAgg')
+  assert.equal(formatOperatorLabel('HashJoin(lineitem)'), 'HashJoin(lineitem)')
+  assert.equal(formatOperatorLabel('HashJoin(orders)'), 'HashJoin(orders)')
 
   assert.equal(computeEdgeStrokeWidth(0, 0, 1e9, 1e6), 1.5)
   assert.equal(computeEdgeStrokeWidth(null, null, 1e9, 1e6), 1.5)
   assert.ok(computeEdgeStrokeWidth(1e9, 1e6, 1e9, 1e6) > computeEdgeStrokeWidth(1e8, 1e5, 1e9, 1e6))
+  // Active-frame scaling on Q9 probe spine (52.3 MB/s .. 464 MB/s .. 1.11 GB/s, global max 5.92 GB/s)
+  const wLow = computeEdgeStrokeWidth(52.3e6, 1e5, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
+  const wMid = computeEdgeStrokeWidth(464e6, 1e6, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
+  const wPeak = computeEdgeStrokeWidth(1.11e9, 2e6, 5.92e9, 1e7, { bytesPerS: 1.11e9 })
+  assert.ok(wLow >= 2.0 && wLow <= 3.5, `52.3 MB/s width (${wLow}) stays thin`)
+  assert.ok(wMid >= 6.5 && wMid <= 9.5, `464 MB/s width (${wMid}) sits clearly in mid-range`)
+  assert.ok(wPeak >= 12.5 && wPeak <= 13.5, `1.11 GB/s peak width (${wPeak}) is clearly thick`)
 }
 
 testRealSampleQ1()

@@ -2054,6 +2054,8 @@ html.dark .arch-box-shadow {
   --flow-card-bg: #ffffff;
   --flow-card-border: #d0d7e2;
   --flow-edge-idle: #94a3b8;
+  --flow-mem-soft: rgba(65, 139, 230, 0.12);
+  --flow-mem-text: #1d5fb8;
   --flow-shadow-outer: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.06);
   --flow-shadow-ctrl: 0 1px 2px rgba(15, 23, 42, 0.05);
   container-type: inline-size;
@@ -2076,6 +2078,8 @@ html.dark .flow-widget {
   --flow-card-bg: #151a22;
   --flow-card-border: #2a3340;
   --flow-edge-idle: #525f73;
+  --flow-mem-soft: rgba(73, 147, 238, 0.16);
+  --flow-mem-text: #7cb6fa;
   --flow-shadow-outer: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 26px rgba(0, 0, 0, 0.38);
   --flow-shadow-ctrl: 0 1px 2px rgba(0, 0, 0, 0.28);
 }
@@ -2139,12 +2143,26 @@ html.dark .flow-widget {
   background: var(--accent-soft);
   color: var(--brand-text);
   font: 600 10.5px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.flow-kpi-mem-peak {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--flow-mem-soft);
+  color: var(--flow-mem-text);
+  font: 600 10.5px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .flow-kpi-info {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 14px;
   height: 14px;
   border-radius: 999px;
@@ -2530,9 +2548,10 @@ html.dark .flow-widget {
 }
 
 .flow-kpis dt {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
 }
 
 .swatch-mem { background: var(--flow-mem); }
