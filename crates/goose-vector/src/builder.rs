@@ -357,6 +357,7 @@ macro_rules! columns {
                         }
                     }};
                 }
+                let hint = rows.size_hint().0;
                 match (&mut self.storage, src) {
                     (Storage::Null, _) => self.len += rows.count(),
                     (Storage::Boolean(b), FlatVector::Boolean { values, .. }) => {
@@ -364,6 +365,7 @@ macro_rules! columns {
                     }
                     $(
                         (Storage::$kind(b), FlatVector::$kind { values, .. }) => {
+                            b.reserve(hint);
                             fixed!(b, values.as_slice(), |v: &[$ty], r: usize| v[r])
                         }
                     )+
@@ -376,6 +378,7 @@ macro_rules! columns {
                             ..
                         },
                     ) if p == precision && s == scale => {
+                        b.reserve(hint);
                         fixed!(b, values.as_slice(), |v: &[i128], r: usize| v[r])
                     }
                     (Storage::Utf8(b), FlatVector::Utf8 { views, buffers, .. }) => {
@@ -541,6 +544,49 @@ mod tests {
             {
                 assert_eq!(&out.get_scalar(row), expected);
             }
+        }
+    }
+
+    #[test]
+    fn append_rows_reserves_from_iterator_hint_and_preserves_nulls() {
+        let mut int_builder = ColumnBuilder::with_capacity(&DataType::Int32, 0);
+        let int_src = FlatVector::Int32 {
+            values: crate::AlignedBuffer::from_slice(&[10, 20, 30, 40]),
+            nulls: Some(crate::Bitmap::from_bools(&[true, false, true, true])),
+        };
+        let rows: Vec<usize> = (0..100).map(|i| i % 4).collect();
+        int_builder
+            .append_rows(&int_src, rows.iter().copied())
+            .unwrap();
+        // A single reserve(100) sets capacity directly to 100 rather than doubling
+        // 8->16->32->64->128.
+        let Storage::Int32(buf) = &int_builder.storage else {
+            unreachable!()
+        };
+        assert_eq!(buf.capacity(), 100);
+        let int_col = int_builder.finish();
+        assert_eq!(int_col.len(), 100);
+        for (i, &r) in rows.iter().enumerate() {
+            assert_eq!(int_col.get_scalar(i), int_src.get_scalar(r));
+        }
+
+        let mut dec_builder = ColumnBuilder::with_capacity(&DataType::Decimal(20, 0), 0);
+        let dec_src = FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[-5, 0, 42, 999]),
+            precision: 20,
+            scale: 0,
+            nulls: None,
+        };
+        dec_builder
+            .append_rows(&dec_src, rows.iter().copied())
+            .unwrap();
+        let Storage::Decimal(dec_buf, ..) = &dec_builder.storage else {
+            unreachable!()
+        };
+        assert_eq!(dec_buf.capacity(), 100);
+        let dec_col = dec_builder.finish();
+        for (i, &r) in rows.iter().enumerate() {
+            assert_eq!(dec_col.get_scalar(i), dec_src.get_scalar(r));
         }
     }
 }
