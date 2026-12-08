@@ -1770,12 +1770,13 @@ fn decompose_for_sink<'plan>(
                         "candidate build fallback: insufficient headroom",
                     );
                 }
-                // An enclosing join can publish filters while its build runs
-                // below. Leave those filters on the ordinary grouped pipeline.
+                // An enclosing join that may itself publish selective filters while
+                // its build runs below stays on the ordinary grouped pipeline. Plain
+                // unfiltered dimension lookups (e.g. `nation` in TPC-H Q10) or
+                // left outer joins do not emit selective filters onto the probe side
+                // and should not block a grouped-probe membership filter.
                 let nested_grouped = *join_type == JoinType::Inner
-                    && rev_nodes
-                        .iter()
-                        .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
+                    && rev_nodes.iter().any(|node| enclosing_join_may_filter(node));
                 if admitted && !nested_grouped {
                     preserved_build = Some(build);
                     break;
@@ -3512,6 +3513,40 @@ pub(super) fn run_decomposed_pipeline_in_stage(
     })
 }
 
+fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {
+    loop {
+        match plan {
+            PhysicalPlan::Scan { spec } => {
+                return spec.filters.is_empty() && spec.key_set.is_none() && spec.limit.is_none();
+            }
+            PhysicalPlan::ExchangeSource {
+                has_filter_or_reduction,
+                ..
+            } => return !*has_filter_or_reduction,
+            PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::Exchange { input, .. } => plan = input,
+            _ => return false,
+        }
+    }
+}
+
+fn enclosing_join_may_filter(node: &PhysicalPlan) -> bool {
+    let PhysicalPlan::HashJoin {
+        right,
+        join_type,
+        filter,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    if *join_type == JoinType::Left {
+        return false;
+    }
+    *join_type != JoinType::Inner || filter.is_some() || !is_unfiltered_scan_side(right)
+}
+
 #[cfg(test)]
 mod affinity_tests {
     use goose_ir::DataType;
@@ -4167,6 +4202,277 @@ mod affinity_tests {
             build_pipeline_out(&res.profile),
             (n + 1) as u64,
             "full outer join must not forward advisory RF to build side"
+        );
+    }
+
+    #[test]
+    fn nested_grouped_membership_allows_unfiltered_enclosing_lookup_and_guards_selective() {
+        use goose_io::MemoryTableSource;
+        use goose_ir::col;
+        use goose_ir::BinaryOp;
+        use goose_ir::TableScanSpec;
+
+        use crate::engine::HashMap;
+        use crate::planner::BuildSide;
+        use crate::planner::LeftBuild;
+
+        let fact_schema = Arc::new(Schema::new(vec![Field::new(
+            "f_ck",
+            DataType::Int64,
+            false,
+        )]));
+        let cust_schema = Arc::new(Schema::new(vec![
+            Field::new("c_ck", DataType::Int64, false),
+            Field::new("c_nk", DataType::Int64, false),
+        ]));
+        let nat_schema = Arc::new(Schema::new(vec![
+            Field::new("n_nk", DataType::Int64, false),
+            Field::new("n_tag", DataType::Int64, false),
+        ]));
+
+        // 100 matching customers out of 2,000 total so the grouped-probe membership
+        // ratio (100 <= 2000 / 2) triggers filtering when admitted.
+        let fact_batch = RowVector::new(
+            fact_schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..100i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let cust_batch = RowVector::new(
+            cust_schema.clone(),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..2000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..2000i64)
+                            .map(|i| ScalarValue::Int64(i % 5))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let nat_batch = RowVector::new(
+            nat_schema.clone(),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..5i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(10..15i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let empty_nat_batch = RowVector::new(
+            nat_schema.clone(),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &[]).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &[]).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "fact".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "fact",
+                (*fact_schema).clone(),
+                vec![fact_batch],
+            )),
+        );
+        catalog.insert(
+            "cust".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "cust",
+                (*cust_schema).clone(),
+                vec![cust_batch],
+            )),
+        );
+        catalog.insert(
+            "nat".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "nat",
+                (*nat_schema).clone(),
+                vec![nat_batch],
+            )),
+        );
+        catalog.insert(
+            "empty_nat".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "empty_nat",
+                (*nat_schema).clone(),
+                vec![empty_nat_batch],
+            )),
+        );
+
+        let inner_schema = Schema::new(vec![
+            Field::new("f_ck", DataType::Int64, false),
+            Field::new("c_ck", DataType::Int64, false),
+            Field::new("c_nk", DataType::Int64, false),
+        ]);
+        let outer_schema = Schema::new(vec![
+            Field::new("f_ck", DataType::Int64, false),
+            Field::new("c_ck", DataType::Int64, false),
+            Field::new("c_nk", DataType::Int64, false),
+            Field::new("n_nk", DataType::Int64, false),
+            Field::new("n_tag", DataType::Int64, false),
+        ]);
+
+        let make_plan = |nat_plan: PhysicalPlan, outer_filter: Option<Expr>| {
+            let inner = PhysicalPlan::HashJoin {
+                build_side: BuildSide::Left(LeftBuild::Membership {
+                    keys: vec![(0, "c_ck".to_string())],
+                    base: 2000,
+                    replay_bytes: 1024,
+                }),
+                left: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("fact", (*fact_schema).clone()),
+                }),
+                right: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("cust", (*cust_schema).clone()),
+                }),
+                join_type: JoinType::Inner,
+                on: vec![(col("f_ck"), col("c_ck"))],
+                filter: None,
+                null_equals_null: Vec::new(),
+                output_projection: None,
+                schema: inner_schema.clone(),
+            };
+            PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(inner),
+                right: Box::new(nat_plan),
+                join_type: JoinType::Inner,
+                on: vec![(col("c_nk"), col("n_nk"))],
+                filter: outer_filter,
+                null_equals_null: Vec::new(),
+                output_projection: None,
+                schema: outer_schema.clone(),
+            }
+        };
+
+        let cfg = ExecutionConfig::default().with_num_drivers(2);
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+
+        // 1. Plain unfiltered dimension lookup above eager grouped-probe join:
+        // membership filter is admitted and filters the inner build scan.
+        let plan_unfiltered = make_plan(
+            PhysicalPlan::Scan {
+                spec: TableScanSpec::new("nat", (*nat_schema).clone()),
+            },
+            None,
+        );
+        let (out, prof) = execute_node(&plan_unfiltered, &ctx, &mut None).unwrap();
+        assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 100);
+        let prof_text = format!("{prof:?}");
+        assert!(
+            prof_text.contains("build scan filtered=true"),
+            "unfiltered enclosing lookup should admit inner membership filter: {prof_text}"
+        );
+
+        // 2. Empty unfiltered lookup table still produces exact 0-row result.
+        let plan_empty = make_plan(
+            PhysicalPlan::Scan {
+                spec: TableScanSpec::new("empty_nat", (*nat_schema).clone()),
+            },
+            None,
+        );
+        let (out_empty, _) = execute_node(&plan_empty, &ctx, &mut None).unwrap();
+        assert_eq!(
+            out_empty.iter().map(RowVector::active_rows).sum::<usize>(),
+            0
+        );
+
+        // 3. Selective enclosing join (Filter over right scan, or scan with pushed
+        // filters/limit) keeps nested_grouped=true so its selective filter stays
+        // on the ordinary pipeline.
+        let pred_nk0 = Expr::BinaryExpr {
+            left: Box::new(col("n_nk")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+            data_type: DataType::Boolean,
+        };
+        let plan_filtered = make_plan(
+            PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("nat", (*nat_schema).clone()),
+                }),
+                predicate: pred_nk0.clone(),
+            },
+            None,
+        );
+        let (out_filtered, prof_filtered) = execute_node(&plan_filtered, &ctx, &mut None).unwrap();
+        assert_eq!(
+            out_filtered
+                .iter()
+                .map(RowVector::active_rows)
+                .sum::<usize>(),
+            20
+        );
+        let prof_filtered_text = format!("{prof_filtered:?}");
+        assert!(
+            !prof_filtered_text.contains("build scan filtered="),
+            "filtered enclosing join must keep nested_grouped guard: {prof_filtered_text}"
+        );
+
+        let mut scan_with_filter = TableScanSpec::new("nat", (*nat_schema).clone());
+        scan_with_filter.filters.push(pred_nk0);
+        assert!(enclosing_join_may_filter(&make_plan(
+            PhysicalPlan::Scan {
+                spec: scan_with_filter,
+            },
+            None
+        )));
+        let mut scan_with_limit = TableScanSpec::new("nat", (*nat_schema).clone());
+        scan_with_limit.limit = Some(1);
+        assert!(enclosing_join_may_filter(&make_plan(
+            PhysicalPlan::Scan {
+                spec: scan_with_limit,
+            },
+            None
+        )));
+
+        // 4. Enclosing join with non-equi filter also keeps nested_grouped=true.
+        let plan_join_filter = make_plan(
+            PhysicalPlan::Scan {
+                spec: TableScanSpec::new("nat", (*nat_schema).clone()),
+            },
+            Some(Expr::BinaryExpr {
+                left: Box::new(col("n_tag")),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Literal(ScalarValue::Int64(10))),
+                data_type: DataType::Boolean,
+            }),
+        );
+        let (out_jf, prof_jf) = execute_node(&plan_join_filter, &ctx, &mut None).unwrap();
+        assert_eq!(out_jf.iter().map(RowVector::active_rows).sum::<usize>(), 20);
+        let prof_jf_text = format!("{prof_jf:?}");
+        assert!(
+            !prof_jf_text.contains("build scan filtered="),
+            "enclosing join with filter must keep nested_grouped guard: {prof_jf_text}"
         );
     }
 }
