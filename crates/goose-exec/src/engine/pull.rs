@@ -123,7 +123,7 @@ impl PullSlotPermit<'_> {
         if self.sink.cancelled.load(Ordering::Acquire) {
             return Err(ExecError::cancelled("Result stream was cancelled").into());
         }
-        if let PullTarget::Output { sink, .. } = &self.sink.target {
+        if let PullTarget::Output(sink) = &self.sink.target {
             return deliver_root_chunks(batch.0, sink)
                 .inspect_err(|e| self.sink.slot.fail((**e).clone()));
         }
@@ -292,10 +292,7 @@ fn deliver_root_chunks(batch: RowVector, output: &RootOutput) -> exn::Result<(),
 #[derive(Clone)]
 enum PullTarget {
     Channel(mpsc::SyncSender<PullItem>),
-    Output {
-        sink: RootOutput,
-        abort: Arc<AtomicBool>,
-    },
+    Output(RootOutput),
 }
 
 #[derive(Clone)]
@@ -303,6 +300,10 @@ pub(super) struct PhysicalPullSink {
     target: PullTarget,
     pool: Arc<MemoryPool>,
     cancelled: Arc<AtomicBool>,
+    /// Set by `cancel_producer` on a driver error to retire sibling drivers without
+    /// marking the caller's stream/job cancelled (so `PhysicalPlanStream::next`
+    /// surfaces the real producer error rather than `Cancelled`).
+    abort: Arc<AtomicBool>,
     schema_override: Option<Arc<Schema>>,
     send_gate: Arc<Mutex<()>>,
     slot: Arc<PullSlot>,
@@ -315,13 +316,10 @@ impl PhysicalPullSink {
         cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            // A driver error aborts sibling pulls without marking the caller's job cancelled.
-            target: PullTarget::Output {
-                sink: output,
-                abort: Arc::default(),
-            },
+            target: PullTarget::Output(output),
             pool,
             cancelled,
+            abort: Arc::default(),
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::new(PullSlot::new()),
@@ -397,19 +395,11 @@ impl PhysicalPullSink {
     }
 
     pub(super) fn producer_aborted(&self) -> bool {
-        match &self.target {
-            PullTarget::Channel(_) => &self.cancelled,
-            PullTarget::Output { abort, .. } => abort,
-        }
-        .load(Ordering::Acquire)
+        self.abort.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn cancel_producer(&self) {
-        match &self.target {
-            PullTarget::Channel(_) => &self.cancelled,
-            PullTarget::Output { abort, .. } => abort,
-        }
-        .store(true, Ordering::Release);
+        self.abort.store(true, Ordering::Release);
         self.slot.close();
     }
 
@@ -418,6 +408,7 @@ impl PhysicalPullSink {
             target: self.target.clone(),
             pool: Arc::clone(&self.pool),
             cancelled: Arc::clone(&self.cancelled),
+            abort: Arc::clone(&self.abort),
             schema_override: self.schema_override.clone().or(Some(schema)),
             send_gate: Arc::clone(&self.send_gate),
             slot: Arc::clone(&self.slot),
@@ -704,6 +695,7 @@ impl LocalStreamContext {
                 target: PullTarget::Channel(sender.clone()),
                 pool,
                 cancelled: Arc::clone(&cancelled),
+                abort: Arc::default(),
                 schema_override: None,
                 send_gate: Arc::new(Mutex::new(())),
                 slot: Arc::clone(&slot),
@@ -841,6 +833,7 @@ mod tests {
             target: PullTarget::Channel(sender),
             pool: MemoryPool::new(1 << 20),
             cancelled: Arc::clone(&cancelled),
+            abort: Arc::default(),
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::clone(&slot),
