@@ -93,6 +93,28 @@ fn is_hash(p: &P) -> bool {
     )
 }
 
+/// A post-aggregate `HAVING` filter (`Filter` above `HashAgg(Final)`) has selectivity
+/// that static predicate heuristics cannot predict from base table histograms.
+fn is_filtered_final_agg(mut plan: &P) -> bool {
+    let mut saw_filter = false;
+    loop {
+        match plan {
+            P::Filter { input, .. } => {
+                saw_filter = true;
+                plan = input;
+            }
+            P::Project { input, .. } => {
+                plan = input;
+            }
+            P::HashAgg {
+                mode: crate::HashAggMode::Final,
+                ..
+            } => return saw_filter,
+            _ => return false,
+        }
+    }
+}
+
 enum Producer {
     Left { preserved: bool },
     Right { promote: bool },
@@ -143,18 +165,27 @@ fn selective(
         let insufficient =
             source_rows * 2. >= target_rows || volume < budget * env.worker_addrs.len() as f64;
         if insufficient {
-            // Decide publication using the completed nested probe, without
-            // blocking the compiler on a worker stage.
-            if !(existing
+            // Decide publication using the completed nested probe or a HAVING-filtered
+            // final aggregate, without blocking the compiler on a worker stage.
+            let filtered_final_agg = matches!(side, Producer::Right { .. })
                 && volume >= budget
-                && matches!(&**peer,P::Scan{spec} if spec.filters.is_empty() && spec.limit.is_none())
+                && is_filtered_final_agg(producer);
+            if filtered_final_agg {
+                // Static selectivity on aggregate outputs (e.g. HAVING SUM(x) > C) is
+                // uncalibrated, and the pre-dispatch `observed_limit` check cannot see
+                // post-HAVING output rows. Always publish its key summary and let AQE
+                // promote to broadcast when the surviving group count is small.
+            } else if existing
+                && volume >= budget
+                && matches!(&**peer, P::Scan { spec } if spec.filters.is_empty() && spec.limit.is_none())
                 && crate::engine::plan_base_rows(producer, catalog)
                     .is_some_and(|r| r as f64 <= target_rows * 8.)
-                && matches!(&*producer,P::Exchange{input,..} if matches!(&**input,P::HashJoin{left,right,join_type:JoinType::Inner,..} if is_hash(left) && crate::engine::plan_has_filter_or_reduction(right))))
+                && matches!(&*producer, P::Exchange { input, .. } if matches!(&**input, P::HashJoin { left, right, join_type: JoinType::Inner, .. } if is_hash(left) && crate::engine::plan_has_filter_or_reduction(right)))
             {
+                observed_limit = Some(target_rows / 2.);
+            } else {
                 return None;
             }
-            observed_limit = Some(target_rows / 2.);
         }
         if !crate::engine::plan_has_filter_or_reduction(producer) {
             return None;

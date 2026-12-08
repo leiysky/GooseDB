@@ -2542,31 +2542,48 @@ fn execute_grouping_filtered_inner<'plan>(
         }
         _ => None,
     };
-    if let Some(filter) = final_filter {
-        if steps.is_empty()
-            && agg_exec_inner.mode == HashAggMode::Single
-            && !agg_exec_inner.positional_groups
+    if steps.is_empty() && !agg_exec_inner.positional_groups {
+        if let Some(filter) = final_filter {
+            if agg_exec_inner.mode == HashAggMode::Single {
+                if let Some((out, node, filter_metrics)) = ranges::try_execute(
+                    &source,
+                    &agg_exec_inner,
+                    req.aggr_exprs,
+                    Some(filter),
+                    &req.operator,
+                    ctx,
+                )? {
+                    let StreamStep::Filter { mut op, name } = output_steps.remove(0) else {
+                        unreachable!()
+                    };
+                    op.metrics = filter_metrics.expect("filter metrics");
+                    let filter = StreamStep::Filter {
+                        op,
+                        name: format!("{name} [final groups]"),
+                    };
+                    return Ok(GroupingOutput::Complete(
+                        out,
+                        super::steps::step_profile_node(&filter, node),
+                    ));
+                }
+            }
+        } else if agg_exec_inner.mode == HashAggMode::Partial
+            && ctx.worker_shard.is_some()
+            && !use_raw_spill
+            && req.default_groups.is_empty()
+            && keep_dictionaries.is_none()
+            && dictionaries.is_empty()
+            && deferred_fd.is_none()
         {
-            if let Some((out, node, filter_metrics)) = ranges::try_execute(
+            if let Some((out, node, _)) = ranges::try_execute(
                 &source,
                 &agg_exec_inner,
                 req.aggr_exprs,
-                filter,
+                None,
                 &req.operator,
                 ctx,
             )? {
-                let StreamStep::Filter { mut op, name } = output_steps.remove(0) else {
-                    unreachable!()
-                };
-                op.metrics = filter_metrics;
-                let filter = StreamStep::Filter {
-                    op,
-                    name: format!("{name} [final groups]"),
-                };
-                return Ok(GroupingOutput::Complete(
-                    out,
-                    super::steps::step_profile_node(&filter, node),
-                ));
+                return Ok(GroupingOutput::Complete(out, node));
             }
         }
     }

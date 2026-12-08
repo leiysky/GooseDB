@@ -926,28 +926,22 @@ fn execute_cascading_rollup(
             aggr_exprs: child_aggs,
             mode: child_mode @ (HashAggMode::Partial | HashAggMode::Single),
             schema: child_schema,
-        } if level0_grouped
-            && ctx.worker_shard.is_none()
-            && child_defaults.is_empty()
-            && !matches!(mode, HashAggMode::RollupPartial(_)) =>
-        {
-            grouping::execute_grouping_keep_dicts(
-                GroupingRequest {
-                    plan: Some(input.as_ref()),
-                    input: child_in,
-                    group_exprs: child_groups.clone(),
-                    aggr_exprs: child_aggs,
-                    mode: child_mode.clone(),
-                    schema: child_schema,
-                    default_groups: child_defaults,
-                    default_key_positions,
-                    operator: format!("HashAggExec ({child_mode:?})"),
-                    needed_output_cols: None,
-                    positional_input: None,
-                },
-                ctx,
-            )?
-        }
+        } if level0_grouped && child_defaults.is_empty() => grouping::execute_grouping_keep_dicts(
+            GroupingRequest {
+                plan: Some(input.as_ref()),
+                input: child_in,
+                group_exprs: child_groups.clone(),
+                aggr_exprs: child_aggs,
+                mode: child_mode.clone(),
+                schema: child_schema,
+                default_groups: child_defaults,
+                default_key_positions,
+                operator: format!("HashAggExec ({child_mode:?})"),
+                needed_output_cols: None,
+                positional_input: None,
+            },
+            ctx,
+        )?,
         _ => {
             let (s, p) = execute_node_stream(input, ctx, sink_summary)?;
             (s, p, Vec::new())

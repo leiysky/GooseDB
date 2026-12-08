@@ -660,7 +660,6 @@ pub(super) fn prepare(
 ) -> Vec<GroupDictionary> {
     if !matches!(req.mode, HashAggMode::Single | HashAggMode::Partial)
         || !req.default_groups.is_empty()
-        || ctx.worker_shard.is_some()
         || !req
             .schema
             .fields

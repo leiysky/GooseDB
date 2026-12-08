@@ -124,7 +124,7 @@ const HASH_PARTITIONS_PER_DRIVER: usize = 4;
 const MIN_DEFAULT_HASH_PARTITIONS: usize = 16;
 const MAX_DEFAULT_HASH_PARTITIONS: usize = 256;
 // Planning and adaptive join selection start with the same broadcast byte budget.
-const DEFAULT_BROADCAST_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_BROADCAST_BYTES: u64 = 32 * 1024 * 1024;
 /// Default worker shuffle inbox/retention pool ceiling when no explicit stage memory limit or
 /// container memory envelope overrides it.
 pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;

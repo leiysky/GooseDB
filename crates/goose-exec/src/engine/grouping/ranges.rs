@@ -97,13 +97,17 @@ impl Ownership<'_> {
     }
 }
 
-type RangeOutput = (BatchStream, ExecutionProfileNode, Arc<OperatorMetrics>);
+type RangeOutput = (
+    BatchStream,
+    ExecutionProfileNode,
+    Option<Arc<OperatorMetrics>>,
+);
 
 pub(super) fn try_execute(
     source: &PipelineSource,
     agg: &HashAggExec,
     expressions: &[Expr],
-    filter: &FilterOp,
+    filter: Option<&FilterOp>,
     name: &str,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Option<RangeOutput>, ExecError> {
@@ -127,9 +131,15 @@ pub(super) fn try_execute(
         return Ok(None);
     };
     // Retry is local to the already planned, replayable scan, with no stage leases
-    // or volatile arguments. A cross-worker final group cannot be proven here.
-    if ctx.worker_shard.is_some()
-        || ctx.stage_split_policy.is_some()
+    // or volatile arguments. A cross-worker final group cannot be proven here for
+    // Single mode, whereas Partial mode only aggregates this worker's fixed morsels
+    // and relies on the downstream Final merge for any cross-worker boundary keys.
+    let worker_disallowed = match agg.mode {
+        HashAggMode::Single => ctx.worker_shard.is_some() || ctx.stage_split_policy.is_some(),
+        HashAggMode::Partial => filter.is_some(),
+        _ => true,
+    };
+    if worker_disallowed
         || !matches!(
             output_schema.field(slot).data_type,
             DataType::Int32 | DataType::Int64
@@ -176,7 +186,7 @@ pub(super) fn try_execute(
             agg.group_exprs.clone(),
             expressions,
             output_schema,
-            HashAggMode::Single,
+            agg.mode.clone(),
             agg.output_schema.clone(),
             1,
             OperatorMetrics::new_arc(),
@@ -184,11 +194,11 @@ pub(super) fn try_execute(
         .with_memory_pool(ctx.memory_pool.as_ref()),
     );
     let scan_metrics = OperatorMetrics::new_arc();
-    let filter = FilterOp {
+    let filter = filter.map(|filter| FilterOp {
         predicate: filter.predicate.clone(),
         compaction_threshold: filter.compaction_threshold,
         metrics: OperatorMetrics::new_arc(),
-    };
+    });
     let config = ctx.config.clone().with_num_drivers(1);
     let single = ExecutionContext {
         config: &config,
@@ -220,7 +230,7 @@ pub(super) fn try_execute(
             local.clone(),
             source,
             vec![],
-            Some(&filter),
+            filter.as_ref(),
             Some(&owner),
             false,
             &single,
@@ -253,8 +263,12 @@ pub(super) fn try_execute(
         metrics: scan,
         children: vec![],
     };
+    let profile_kind = match agg.mode {
+        HashAggMode::Partial => AggProfile::Partial,
+        _ => AggProfile::Single,
+    };
     let node = ExecutionProfileNode {
-        kind: Kind::HashAgg(AggProfile::Single),
+        kind: Kind::HashAgg(profile_kind),
         rf_meta: Default::default(),
         operator: format!("{name} [disjoint key ranges={}]", domains.len()),
         metrics: local.metrics.snapshot(),
@@ -263,6 +277,6 @@ pub(super) fn try_execute(
     Ok(Some((
         BatchStream::concat(chunks.into_iter().flatten()),
         node,
-        filter.metrics,
+        filter.map(|f| f.metrics),
     )))
 }

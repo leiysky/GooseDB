@@ -792,31 +792,46 @@ impl StageDag {
                             .map_err(|e| DistributedError::new(e.code, e.message.clone()))?;
                     }
                 }
-                let promoted =
-                    if let Some(i) = stage.promote_from {
-                        let eid = ids[i];
-                        let limit = env
-                            .config
-                            .aqe_broadcast_join_threshold_bytes
-                            .min(env.replication_budget());
-                        let small =
-                            limit > 0
-                                && env.stages.completed_exchanges.lock().get(&eid).is_some_and(
-                                    |ce| {
-                                        ce.total_bytes
-                                            .saturating_add(ce.total_rows.saturating_mul(20))
-                                            <= limit
-                                    },
-                                );
-                        if small {
-                            super::aqe::promote_exchange_to_broadcast(eid, env)?;
-                            env.stages.replicated.lock().insert(eid);
-                            layouts.promoted(eid);
-                        }
-                        small
-                    } else {
-                        false
-                    };
+                let promoted = if let Some(i) = stage.promote_from {
+                    let eid = ids[i];
+                    let limit = env
+                        .config
+                        .aqe_broadcast_join_threshold_bytes
+                        .min(env.replication_budget());
+                    let small = limit > 0
+                        && env
+                            .stages
+                            .completed_exchanges
+                            .lock()
+                            .get(&eid)
+                            .is_some_and(|ce| {
+                                let build_est = ce
+                                    .total_bytes
+                                    .saturating_add(ce.total_rows.saturating_mul(20));
+                                let probe_bytes =
+                                    crate::engine::estimated_filter_rows(&plan, env.stages.catalog)
+                                        .map(|rows| {
+                                            (rows * plan.schema().nominal_row_bytes() as f64).ceil()
+                                                as u64
+                                        });
+                                build_est <= limit
+                                    && aqe_broadcast_worthwhile(
+                                        ce.total_bytes,
+                                        build_est,
+                                        limit,
+                                        env.worker_addrs.len(),
+                                        probe_bytes,
+                                    )
+                            });
+                    if small {
+                        super::aqe::promote_exchange_to_broadcast(eid, env)?;
+                        env.stages.replicated.lock().insert(eid);
+                        layouts.promoted(eid);
+                    }
+                    small
+                } else {
+                    false
+                };
                 if promoted {
                     return Ok(Output::Inline(plan));
                 }
@@ -980,9 +995,79 @@ impl StageDag {
     }
 }
 
+/// Checks whether replicating a completed hash exchange to all workers is
+/// cheaper than hash-repartitioning the probe stage. Tiny builds (at most
+/// `limit / 8`) always promote to eliminate the probe exchange barrier;
+/// larger builds must not exceed the estimated probe volume in fan-out wire
+/// traffic (`build_wire_bytes * (workers - 1) <= probe_bytes`).
+fn aqe_broadcast_worthwhile(
+    build_wire_bytes: u64,
+    build_est_bytes: u64,
+    limit: u64,
+    workers: usize,
+    probe_bytes: Option<u64>,
+) -> bool {
+    if workers <= 1 || build_est_bytes <= limit / 8 {
+        return true;
+    }
+    let bcast_transfer = build_wire_bytes.saturating_mul((workers - 1) as u64);
+    let Some(probe_bytes) = probe_bytes else {
+        return true;
+    };
+    bcast_transfer <= probe_bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aqe_broadcast_worthwhile_guards_medium_build_fanout_against_probe() {
+        let limit = 32 * 1024 * 1024;
+        // Tiny builds (<= limit / 8) always promote to eliminate the probe exchange barrier.
+        assert!(aqe_broadcast_worthwhile(
+            512 * 1024,
+            1024 * 1024,
+            limit,
+            8,
+            Some(2 * 1024 * 1024)
+        ));
+        // A 13 MiB build fanned out across 8 workers (91 MiB wire) must not promote
+        // over a 32 MiB probe, whereas 2 workers (13 MiB <= 32 MiB) or a 256 MiB probe does.
+        let build_wire = 13 * 1024 * 1024;
+        let build_est = 20 * 1024 * 1024;
+        assert!(!aqe_broadcast_worthwhile(
+            build_wire,
+            build_est,
+            limit,
+            8,
+            Some(32 * 1024 * 1024)
+        ));
+        assert!(aqe_broadcast_worthwhile(
+            build_wire,
+            build_est,
+            limit,
+            2,
+            Some(32 * 1024 * 1024)
+        ));
+        assert!(aqe_broadcast_worthwhile(
+            build_wire,
+            build_est,
+            limit,
+            8,
+            Some(256 * 1024 * 1024)
+        ));
+        assert!(aqe_broadcast_worthwhile(
+            build_wire,
+            build_est,
+            limit,
+            1,
+            Some(1024)
+        ));
+        assert!(aqe_broadcast_worthwhile(
+            build_wire, build_est, limit, 8, None
+        ));
+    }
 
     #[test]
     fn alternate_build_keeps_its_committed_filter_boundary() {

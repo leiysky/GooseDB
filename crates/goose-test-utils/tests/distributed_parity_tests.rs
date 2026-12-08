@@ -2276,3 +2276,241 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     );
     assert_eq!(scanned, 2);
 }
+
+#[test]
+fn having_filtered_final_agg_publishes_rf_and_matches_local_on_tcp() {
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    // Set the per-worker stage budget so `orders` (60,000 rows, ~960 KiB) satisfies
+    // `volume >= budget` while `volume < budget * 4`, exercising the HAVING-filtered
+    // final aggregate escape hatch for cross-stage RF publication and AQE broadcast.
+    cfg.aqe_target_stage_bytes_per_worker = 512 * 1024;
+    cfg.broadcast_threshold_bytes = 0;
+
+    let orders_schema = Schema::new(vec![
+        Field::new("o_orderkey", DataType::Int64, false),
+        Field::new("o_val", DataType::Int64, false),
+    ]);
+    let lineitem_schema = Schema::new(vec![
+        Field::new("l_orderkey", DataType::Int64, false),
+        Field::new("l_qty", DataType::Int64, false),
+    ]);
+
+    let n_orders = 60_000i64;
+    let o_keys: Vec<_> = (1..=n_orders).map(ScalarValue::Int64).collect();
+    let o_vals: Vec<_> = (1..=n_orders).map(|k| ScalarValue::Int64(k * 10)).collect();
+
+    let mut l_keys = Vec::with_capacity((n_orders * 2) as usize);
+    let mut l_qtys = Vec::with_capacity((n_orders * 2) as usize);
+    for pass in 0..2 {
+        for k in 1..=n_orders {
+            l_keys.push(ScalarValue::Int64(k));
+            l_qtys.push(ScalarValue::Int64(if k <= 5 { 200 + pass } else { 1 }));
+        }
+    }
+
+    let mut local = SessionContext::with_config(cfg.clone());
+    local.register_memory(
+        "orders",
+        orders_schema.clone(),
+        vec![row_batch(&orders_schema, &[o_keys, o_vals])],
+    );
+    local.register_memory(
+        "lineitem",
+        lineitem_schema.clone(),
+        vec![row_batch(&lineitem_schema, &[l_keys, l_qtys])],
+    );
+
+    let sql = "SELECT o.o_orderkey, o.o_val, s.sq \
+               FROM orders o \
+               JOIN (SELECT l_orderkey, SUM(l_qty) AS sq FROM lineitem GROUP BY l_orderkey HAVING SUM(l_qty) > 300) s \
+                 ON o.o_orderkey = s.l_orderkey \
+               ORDER BY o.o_orderkey";
+    let expected = collect_formatted(&local, sql);
+    assert_eq!(expected.len(), 5);
+
+    let workers = TestWorkerCluster::start(4, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+    let (batches, profile) = tcp
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let schema = batches[0].schema.clone();
+    let actual = format_rows(concat_batches_to_rows(schema, &batches).unwrap());
+    assert_eq!(actual, expected);
+
+    fn find_orders_scan(node: &goose_exec::ExecutionProfileNode) -> Option<String> {
+        if node.operator.contains("ScanExec (orders)") {
+            return Some(node.operator.clone());
+        }
+        node.children.iter().find_map(find_orders_scan)
+    }
+    fn find_orders_rf(node: &goose_exec::ExecutionProfileNode) -> Option<u64> {
+        if node.operator.contains("RuntimeFilterExec ([o_orderkey])") {
+            return Some(node.metrics.rows_out);
+        }
+        node.children.iter().find_map(find_orders_rf)
+    }
+    let op = profile
+        .root
+        .as_ref()
+        .and_then(find_orders_scan)
+        .or_else(|| {
+            profile
+                .exchange_profiles
+                .values()
+                .find_map(find_orders_scan)
+        })
+        .expect("orders scan in distributed profile");
+    assert!(
+        op.contains("o_orderkey"),
+        "expected o_orderkey RF on orders scan from HAVING build, got: {op}"
+    );
+    let rf_rows_out = profile
+        .root
+        .as_ref()
+        .and_then(find_orders_rf)
+        .or_else(|| profile.exchange_profiles.values().find_map(find_orders_rf))
+        .expect("o_orderkey RuntimeFilterExec in distributed profile");
+    assert_eq!(
+        rf_rows_out,
+        5,
+        "expected HAVING RF to prune orders to 5 rows, got {rf_rows_out}\n{}",
+        profile.format_tree()
+    );
+    // The tiny post-HAVING exchange must be AQE-promoted to broadcast, inlining `orders`
+    // directly into the join stage (so the profile contains only 3 exchanges, not 4).
+    assert_eq!(
+        profile.exchange_profiles.len(),
+        3,
+        "expected AQE broadcast promotion to eliminate orders shuffle exchange\n{}",
+        profile.format_tree()
+    );
+}
+
+#[test]
+fn distributed_partial_hash_agg_uses_disjoint_key_ranges_on_worker_shards() {
+    let dir = TestDir::new("dist_disjoint_key_ranges");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mut paths = Vec::new();
+    for file_idx in 0..16i64 {
+        let base = file_idx * 500;
+        let mut ks = Vec::with_capacity(1_000);
+        let mut vs = Vec::with_capacity(1_000);
+        for offset in 0..500i64 {
+            let k = base + offset;
+            ks.push(ScalarValue::Int64(k));
+            vs.push(ScalarValue::Int64(k % 17));
+            ks.push(ScalarValue::Int64(k));
+            vs.push(ScalarValue::Int64(3));
+        }
+        let batch = row_batch(&schema, &[ks, vs]);
+        let path = dir.join(format!("part_{file_idx:02}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 1_000).unwrap();
+        paths.push(path);
+    }
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg);
+    local.register_parquet("t", paths).unwrap();
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+
+    let sql = "SELECT k, SUM(v), COUNT(*) FROM t GROUP BY k ORDER BY k";
+    let expected = collect_formatted(&local, sql);
+    assert_eq!(expected.len(), 8_000);
+
+    let (batches, profile) = tcp
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let out_schema = batches[0].schema.clone();
+    let actual = format_rows(concat_batches_to_rows(out_schema, &batches).unwrap());
+    assert_eq!(actual, expected);
+
+    fn has_disjoint_partial(node: &goose_exec::ExecutionProfileNode) -> bool {
+        if node.operator.contains("HashAggExec (Partial)")
+            && node.operator.contains("[disjoint key ranges=")
+        {
+            return true;
+        }
+        node.children.iter().any(has_disjoint_partial)
+    }
+    let found = profile.root.as_ref().is_some_and(has_disjoint_partial)
+        || profile.exchange_profiles.values().any(has_disjoint_partial);
+    assert!(
+        found,
+        "expected distributed HashAggExec (Partial) to use [disjoint key ranges=...]\n{}",
+        profile.format_tree()
+    );
+}
+
+#[test]
+fn distributed_rollup_partial_matches_local_with_dictionary_build_keys() {
+    let dim_schema = Schema::new(vec![
+        Field::new("item_sk", DataType::Int64, false),
+        Field::new("brand", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("product", DataType::Utf8, false),
+    ]);
+    let fact_schema = Schema::new(vec![
+        Field::new("item_sk", DataType::Int64, false),
+        Field::new("amount", DataType::Int64, false),
+    ]);
+
+    let n_dim = 200usize;
+    let dim_sk: Vec<_> = (0..n_dim).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let dim_brand: Vec<_> = (0..n_dim)
+        .map(|i| ScalarValue::Utf8(format!("brand_label_{:02}", i % 10)))
+        .collect();
+    let dim_cat: Vec<_> = (0..n_dim)
+        .map(|i| ScalarValue::Utf8(format!("category_label_{:02}", i % 5)))
+        .collect();
+    let dim_prod: Vec<_> = (0..n_dim)
+        .map(|i| ScalarValue::Utf8(format!("product_long_description_{i:04}")))
+        .collect();
+
+    let n_fact = 40_000usize;
+    let fact_sk: Vec<_> = (0..n_fact)
+        .map(|i| ScalarValue::Int64((i % n_dim) as i64))
+        .collect();
+    let fact_amt: Vec<_> = (0..n_fact)
+        .map(|i| ScalarValue::Int64((i % 97) as i64))
+        .collect();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    let mut local = SessionContext::with_config(cfg.clone());
+    local.register_memory(
+        "dim",
+        dim_schema.clone(),
+        vec![row_batch(
+            &dim_schema,
+            &[dim_sk, dim_brand, dim_cat, dim_prod],
+        )],
+    );
+    local.register_memory(
+        "fact",
+        fact_schema.clone(),
+        vec![row_batch(&fact_schema, &[fact_sk, fact_amt])],
+    );
+
+    let sql = "SELECT d.brand, d.category, d.product, SUM(f.amount), COUNT(*) \
+               FROM fact f \
+               JOIN dim d ON f.item_sk = d.item_sk \
+               GROUP BY ROLLUP(d.brand, d.category, d.product) \
+               ORDER BY d.brand NULLS LAST, d.category NULLS LAST, d.product NULLS LAST";
+    let expected = collect_formatted(&local, sql);
+    assert!(expected.len() > n_dim);
+
+    let workers = TestWorkerCluster::start(4, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+    let actual = collect_formatted(&tcp, sql);
+    assert_eq!(actual, expected);
+}
