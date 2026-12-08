@@ -1248,11 +1248,12 @@ fn worker_memory_limit_exceeded_triggers_2x_oom_retry() {
         .unwrap();
 
     // Stage 0 streams statelessly to HashShuffle(k); Stage 1 Sort+Window runs on 1
-    // worker with all 80,000 rows (~26.8 MiB > 18 MiB, triggering 2x OOM retry), then splits
-    // 32/32 across 64 shuffle buckets (~40,000 rows/worker, ~13.4 MiB < 18 MiB) on 2 workers.
+    // worker with all 80,000 rows (~15 MiB > ~12.5 MiB effective budget at 15 MiB limit,
+    // triggering 2x OOM retry), then splits 32/32 across 64 shuffle buckets (~40,000
+    // rows/worker, ~9.9 MiB < ~12.5 MiB) on 2 workers.
     let worker_cfg = ExecutionConfig::default()
         .with_num_drivers(1)
-        .with_memory_limit_bytes(Some(18 * 1024 * 1024));
+        .with_memory_limit_bytes(Some(15 * 1024 * 1024));
     let mut w1 = local_worker(worker_cfg.clone());
     let mut w2 = local_worker(worker_cfg);
     control
