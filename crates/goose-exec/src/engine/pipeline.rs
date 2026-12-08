@@ -737,12 +737,14 @@ fn sibling_filters(
     built: &[Option<BuiltJoin>],
     spec: &filter_lineage::JoinFilterSpec,
     scan: Option<&Schema>,
+    incoming: &[RuntimeFilter],
     ctx: &ExecutionContext<'_>,
 ) -> Vec<RuntimeFilter> {
     let Some(scan) = scan else { return Vec::new() };
     let PhysicalPlan::HashJoin {
         right,
         on,
+        null_equals_null,
         join_type: JoinType::Inner | JoinType::LeftSemi,
         ..
     } = nodes[spec.rev_idx]
@@ -758,6 +760,9 @@ fn sibling_filters(
     }
     let mut filters = Vec::new();
     for (i, name) in &spec.keys {
+        if null_equals_null.get(*i) == Some(&true) {
+            continue;
+        }
         let Some(slot) = filter_lineage::column_index(&on[*i].1, &schema) else {
             continue;
         };
@@ -771,6 +776,15 @@ fn sibling_filters(
         let Some(dest) = filter_lineage::sibling_column(right, slot, ctx) else {
             continue;
         };
+        for rf in incoming.iter().filter(|rf| {
+            rf.is_advisory()
+                && &rf.column_name == name
+                && rf.estimated_selectivity < RF_MAX_SELECTIVITY
+        }) {
+            let mut routed = rf.clone().advisory();
+            routed.column_name.clone_from(&dest);
+            filters.push(routed);
+        }
         for (node, built) in nodes[..spec.rev_idx].iter().zip(built) {
             if !matches!(
                 node,
@@ -846,6 +860,7 @@ fn build_one_join(
     scan_proj_schema: Option<&Schema>,
     scan_table_source: Option<&Arc<dyn TableSource>>,
     mut build_filters: Vec<RuntimeFilter>,
+    release_redundant_keys: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BuiltJoin, ExecError> {
     let keys = &spec.keys;
@@ -992,7 +1007,7 @@ fn build_one_join(
             build_keys: build_keys.clone(),
         }))
     };
-    let (build_batches, right_prof, grace_writers, mut input_charge) =
+    let (mut build_batches, right_prof, grace_writers, mut input_charge) =
         if let Some(spill_rt) = grace_spill_rt {
             let collector = Arc::new(
                 GraceBuildCollector::new(
@@ -1064,15 +1079,27 @@ fn build_one_join(
         }
     }
 
+    let build_rows: usize = build_batches.iter().map(RowVector::active_rows).sum();
+    // Retain a fallback copy of `build_batches` only when Grace spill is armed on a
+    // bounded memory pool (the only case where `build_with_input_charge` can return
+    // `MemoryLimitExceeded` and spill). Otherwise move `build_batches` directly so
+    // `build_with_input_charge` frees raw input buffers before allocating the lookup table.
+    let retain_for_grace =
+        grace_writers.is_some() && build_pool.as_ref().is_some_and(|pool| pool.is_bounded());
+    let build_input = if retain_for_grace {
+        build_batches.clone()
+    } else {
+        std::mem::take(&mut build_batches)
+    };
     let build_result = {
         let _flow_op = crate::flow::enter_op(&join_metrics);
         let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashJoinBuild",
             instance: Some(join_metrics.profile_id()),
-            rows: build_batches.iter().map(RowVector::active_rows).sum(),
+            rows: build_rows,
         });
         HashJoinTable::build_with_input_charge(
-            build_batches.clone(),
+            build_input,
             Arc::new(right_schema),
             &build_keys,
             *join_type,
@@ -1084,14 +1111,16 @@ fn build_one_join(
             null_equals_null,
         )
     };
-    let ht = match build_result {
+    let mut ht = match build_result {
         Ok(table) => {
             drop(build_batches);
             drop(input_charge);
-            Arc::new(table)
+            table
         }
         Err(err)
-            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded && grace_writers.is_some() =>
+            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+                && grace_writers.is_some()
+                && retain_for_grace =>
         {
             let writers = grace_writers.expect("grace writers present");
             for batch in build_batches {
@@ -1107,8 +1136,19 @@ fn build_one_join(
         let _flow_op = crate::flow::enter_op(&join_metrics);
         collect_join_advisory_filters(&ht, right, on.len() > 1, spec, scan_proj_schema, ctx)
     };
+    // Free redundant build key vectors immediately whenever no adjacent join's
+    // `preceding_build_key` pass will later build a runtime filter from `table.keys`.
+    if release_redundant_keys {
+        if let Ok(probe_types) = probe_keys
+            .iter()
+            .map(|e| e.data_type(&left_schema))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            ht.release_redundant_keys(&probe_types);
+        }
+    }
     Ok(BuiltJoin::Full {
-        table: ht,
+        table: Arc::new(ht),
         right_profile: right_prof,
         filters,
     })
@@ -1170,6 +1210,7 @@ pub(super) fn join_materialized_probe<'plan>(
         None,
         None,
         filters.unwrap_or_default(),
+        true,
         ctx,
     )?;
     attach_built_join(node, built, source, &mut Vec::new(), filtered, ctx)
@@ -1821,18 +1862,33 @@ fn decompose_for_sink<'plan>(
             large_joins.push(spec);
         }
     }
+    let keep_keys_for_preceding = |rev_idx: usize| {
+        ctx.spill_runtime.is_none()
+            && rev_idx > 0
+            && filter_lineage::preceding_build_key(rev_nodes[rev_idx - 1], rev_nodes[rev_idx], ctx)
+                .is_some()
+    };
     if !small_joins.is_empty() {
         let built = run_driver_tasks(
             small_joins.len(),
             "Missing parallel join build outcome",
             |j| {
                 let spec = small_joins[j];
+                let filters = sibling_filters(
+                    &rev_nodes,
+                    &[],
+                    spec,
+                    scan_proj_schema.as_ref(),
+                    &runtime_filters,
+                    ctx,
+                );
                 build_one_join(
                     rev_nodes[spec.rev_idx],
                     spec,
                     scan_proj_schema.as_ref(),
                     scan_table_source,
-                    vec![],
+                    filters,
+                    !keep_keys_for_preceding(spec.rev_idx),
                     ctx,
                 )
             },
@@ -1846,8 +1902,14 @@ fn decompose_for_sink<'plan>(
     let build = |spec: &filter_lineage::JoinFilterSpec,
                  completed: &[Option<BuiltJoin>],
                  extra: Option<RuntimeFilter>| {
-        let mut filters =
-            sibling_filters(&rev_nodes, completed, spec, scan_proj_schema.as_ref(), ctx);
+        let mut filters = sibling_filters(
+            &rev_nodes,
+            completed,
+            spec,
+            scan_proj_schema.as_ref(),
+            &runtime_filters,
+            ctx,
+        );
         filters.extend(extra);
         build_one_join(
             rev_nodes[spec.rev_idx],
@@ -1855,6 +1917,7 @@ fn decompose_for_sink<'plan>(
             scan_proj_schema.as_ref(),
             scan_table_source,
             filters,
+            !keep_keys_for_preceding(spec.rev_idx),
             ctx,
         )
     };
@@ -1901,6 +1964,30 @@ fn decompose_for_sink<'plan>(
             }
         }
         built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
+    }
+    for (rev_idx, built) in built_joins.iter_mut().enumerate() {
+        if let Some(BuiltJoin::Full { table, .. }) = built {
+            if let Some(ht) = Arc::get_mut(table) {
+                if let PhysicalPlan::HashJoin {
+                    left, right, on, ..
+                } = rev_nodes[rev_idx]
+                {
+                    let left_schema = left.schema();
+                    let right_schema = right.schema();
+                    if let Ok(probe_types) = on
+                        .iter()
+                        .map(|(l, r)| {
+                            coerce_join_key(l, &left_schema, r, &right_schema)
+                                .0
+                                .data_type(&left_schema)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                    {
+                        ht.release_redundant_keys(&probe_types);
+                    }
+                }
+            }
+        }
     }
 
     // If any join in the spine overflowed into Grace Hash Join, execute the highest spilled join
@@ -1956,7 +2043,7 @@ fn decompose_for_sink<'plan>(
             }
             let built = match retained {
                 Some(join) => join,
-                None => build_one_join(node, &Default::default(), None, None, vec![], ctx)?,
+                None => build_one_join(node, &Default::default(), None, None, vec![], true, ctx)?,
             };
             let (next, step) = attach_built_join(node, built, source, &mut tail_steps, None, ctx)?;
             source = next;
@@ -3520,7 +3607,7 @@ mod affinity_tests {
                 )));
             ctx.cte_results = Some(&cache);
             let BuiltJoin::Full { table, .. } =
-                build_one_join(&join, &Default::default(), None, None, vec![], &ctx).unwrap()
+                build_one_join(&join, &Default::default(), None, None, vec![], true, &ctx).unwrap()
             else {
                 panic!("small build should stay resident");
             };
@@ -3920,5 +4007,166 @@ mod affinity_tests {
         let mut actual_full = collect_pairs(&full_plan, 4, false, false);
         actual_full.sort_unstable();
         assert_eq!(actual_full, expected_full);
+    }
+
+    #[test]
+    fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
+        use std::collections::HashMap;
+
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::JoinType;
+        use goose_ir::ScalarValue;
+        use goose_ir::Schema;
+        use goose_ir::TableScanSpec;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::RowVector;
+        use goose_vector::Vector;
+
+        let probe_schema = Schema::new(vec![
+            Field::new("pk", DataType::Int64, true),
+            Field::new("pv", DataType::Int64, false),
+        ]);
+        let build_schema = Schema::new(vec![
+            Field::new("bk", DataType::Int64, true),
+            Field::new("bv", DataType::Int64, false),
+        ]);
+        let n = 500i64;
+        let mut p_keys: Vec<ScalarValue> = (0..n).map(ScalarValue::Int64).collect();
+        p_keys.push(ScalarValue::Null(DataType::Int64));
+        let p_vals: Vec<ScalarValue> = (0..=n).map(ScalarValue::Int64).collect();
+        let mut b_keys: Vec<ScalarValue> = (0..n).map(ScalarValue::Int64).collect();
+        b_keys.push(ScalarValue::Null(DataType::Int64));
+        let b_vals: Vec<ScalarValue> = (0..=n).map(|i| ScalarValue::Int64(i * 10)).collect();
+
+        let probe_batch = RowVector::new(
+            Arc::new(probe_schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &p_keys).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let build_batch = RowVector::new(
+            Arc::new(build_schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &b_keys).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &b_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "probe_t".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "probe_t",
+                probe_schema.clone(),
+                vec![probe_batch],
+            )),
+        );
+        catalog.insert(
+            "build_t".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "build_t",
+                build_schema.clone(),
+                vec![build_batch],
+            )),
+        );
+
+        let make_join = |join_type: JoinType, null_safe: bool| {
+            let mut fields = probe_schema.fields.clone();
+            fields.extend(build_schema.fields.clone());
+            PhysicalPlan::HashJoin {
+                left: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("probe_t", probe_schema.clone()),
+                }),
+                right: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("build_t", build_schema.clone()),
+                }),
+                join_type,
+                on: vec![(goose_ir::col("pk"), goose_ir::col("bk"))],
+                null_equals_null: vec![null_safe],
+                filter: None,
+                output_projection: None,
+                build_side: crate::planner::BuildSide::Right,
+                schema: Schema::new(fields),
+            }
+        };
+
+        let build_pipeline_out = |node: &ExecutionProfileNode| -> u64 {
+            fn find_join(node: &ExecutionProfileNode) -> Option<&ExecutionProfileNode> {
+                if node.operator.starts_with("HashJoin") {
+                    return Some(node);
+                }
+                for child in &node.children {
+                    if let Some(found) = find_join(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            let join = find_join(node).expect("missing HashJoin profile");
+            join.children
+                .get(1)
+                .expect("missing HashJoin build child profile")
+                .metrics
+                .rows_out
+        };
+
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_morsel_size(64);
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let incoming = vec![RuntimeFilter::from_i64_range("pk", 10, 19, 0.02).advisory()];
+
+        // 1. Inner join: incoming advisory RF forwards to build_t, pruning its build input to 10
+        //    rows.
+        let inner_plan = make_join(JoinType::Inner, false);
+        let res = run_pipeline_with_filters(
+            &inner_plan,
+            PipelineSinkKind::Collect,
+            &ctx,
+            incoming.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            build_pipeline_out(&res.profile),
+            10,
+            "inner build side should be pruned by forwarded advisory RF"
+        );
+        let GlobalSinkResult::Batches(stream) = res.sink_result else {
+            panic!("expected batches");
+        };
+        let mut out_rows = 0usize;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            out_rows += batch.active_rows();
+        }
+        assert_eq!(out_rows, 10);
+
+        // 2. Null-safe Inner join (IS NOT DISTINCT FROM): must NOT forward non-null advisory RF.
+        let null_safe_plan = make_join(JoinType::Inner, true);
+        let res = run_pipeline_with_filters(
+            &null_safe_plan,
+            PipelineSinkKind::Collect,
+            &ctx,
+            incoming.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            build_pipeline_out(&res.profile),
+            (n + 1) as u64,
+            "null-safe join must not forward advisory RF to build side"
+        );
+
+        // 3. Full outer join: must NOT forward advisory RF to build side (unmatched build rows
+        //    stay).
+        let full_plan = make_join(JoinType::Full, false);
+        let res = run_pipeline_with_filters(&full_plan, PipelineSinkKind::Collect, &ctx, incoming)
+            .unwrap();
+        assert_eq!(
+            build_pipeline_out(&res.profile),
+            (n + 1) as u64,
+            "full outer join must not forward advisory RF to build side"
+        );
     }
 }

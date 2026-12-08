@@ -1952,3 +1952,313 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         assert_eq!(got, exp_sorted, "atomic fallback row={row}");
     }
 }
+
+#[test]
+fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() {
+    let n = 2048usize;
+    let pool = MemoryPool::new(64 * 1024 * 1024);
+
+    // 1. Direct (dense unique single Int64 key)
+    let direct_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let direct_batch = RowVector::new(
+        direct_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..n as i64)
+                        .map(|i| ScalarValue::Int64(i * 10))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut direct_ht = HashJoinTable::build_with_input_charge(
+        vec![direct_batch],
+        direct_schema,
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(direct_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .unique_direct_info()
+        .is_some());
+    let before = direct_ht.pool_charge();
+    direct_ht.release_redundant_keys(&[DataType::Int32]);
+    assert!(direct_ht.pool_charge() < before);
+    assert!(direct_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .unique_direct_info()
+        .is_some());
+    // Cross-type Int32 probe against Int64 Direct lookup still works after releasing keys.
+    let probe_i32 = [Vector::from_scalars(
+        &DataType::Int32,
+        &[ScalarValue::Int32(7), ScalarValue::Int32(9999)],
+    )
+    .unwrap()
+    .to_flat()];
+    let (mut p64, mut p128) = (Vec::new(), Vec::new());
+    let probe = direct_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .probe(&probe_i32, 2, (&mut p64, &mut p128));
+    let mut hits0 = Vec::new();
+    probe.visit(0, |h| {
+        hits0.push(h);
+        true
+    });
+    let mut hits1 = Vec::new();
+    probe.visit(1, |h| {
+        hits1.push(h);
+        true
+    });
+    assert_eq!(hits0, vec![7]);
+    assert!(hits1.is_empty());
+    drop(direct_ht);
+
+    // 2. DomainU128 (wide multi-key Int64 + Int64)
+    let wide_schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int64, false),
+        Field::new("k1", DataType::Int64, false),
+    ]));
+    let wide_batch = RowVector::new(
+        wide_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..n as i64)
+                        .map(|i| ScalarValue::Int64(i * 1_000_000_000_000))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..n as i64)
+                        .map(|i| ScalarValue::Int64(i * 1_000_000_000_000 + 3))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut wide_ht = HashJoinTable::build_with_input_charge(
+        vec![wide_batch],
+        wide_schema,
+        &[col("k0"), col("k1")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    let before = wide_ht.pool_charge();
+    wide_ht.release_redundant_keys(&[DataType::Int64, DataType::Int64]);
+    assert!(wide_ht.pool_charge() < before);
+    let pk0 = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42_000_000_000_000)])
+        .unwrap()
+        .to_flat();
+    let pk1 = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42_000_000_000_003)])
+        .unwrap()
+        .to_flat();
+    let wide_probe = [pk0, pk1];
+    let probe = wide_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .probe(&wide_probe, 1, (&mut p64, &mut p128));
+    let mut wide_hits = Vec::new();
+    probe.visit(0, |h| {
+        wide_hits.push(h);
+        true
+    });
+    assert_eq!(wide_hits, vec![42]);
+    drop(wide_ht);
+
+    // 3. DomainU64 ShortUtf8 frees redundant keys; Generic (>16B Utf8) retains keys and charge.
+    let utf8_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let short_utf8_batch = RowVector::new(
+        utf8_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..64)
+                    .map(|i| ScalarValue::Utf8(format!("key_{i}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let mut short_ht = HashJoinTable::build_with_input_charge(
+        vec![short_utf8_batch],
+        utf8_schema.clone(),
+        &[col("s")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    let before = short_ht.pool_charge();
+    short_ht.release_redundant_keys(&[DataType::Utf8]);
+    assert!(short_ht.pool_charge() < before);
+    let ps_short =
+        Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("key_19".to_string())])
+            .unwrap()
+            .to_flat();
+    let short_probe = [ps_short];
+    let probe = short_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .probe(&short_probe, 1, (&mut p64, &mut p128));
+    let mut short_hits = Vec::new();
+    probe.visit(0, |h| {
+        short_hits.push(h);
+        true
+    });
+    assert_eq!(short_hits, vec![19]);
+    drop(short_ht);
+
+    let long_utf8_batch = RowVector::new(
+        utf8_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..64)
+                    .map(|i| ScalarValue::Utf8(format!("long_generic_key_value_{i:016}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let mut utf8_ht = HashJoinTable::build_with_input_charge(
+        vec![long_utf8_batch],
+        utf8_schema,
+        &[col("s")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    let before = utf8_ht.pool_charge();
+    utf8_ht.release_redundant_keys(&[DataType::Utf8]);
+    assert_eq!(utf8_ht.pool_charge(), before);
+    let ps = Vector::from_scalars(
+        &DataType::Utf8,
+        &[ScalarValue::Utf8(format!(
+            "long_generic_key_value_{:016}",
+            19
+        ))],
+    )
+    .unwrap()
+    .to_flat();
+    let utf8_probe = [ps];
+    let probe = utf8_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .probe(&utf8_probe, 1, (&mut p64, &mut p128));
+    let mut utf8_hits = Vec::new();
+    probe.visit(0, |h| {
+        utf8_hits.push(h);
+        true
+    });
+    assert_eq!(utf8_hits, vec![19]);
+    drop(utf8_ht);
+
+    // 4. Incompatible probe type (Int64 probe against Float64 DomainU64 Scalar build)
+    // must retain keys so the linear cross-type fallback compares actual values.
+    let f64_schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+    let f64_batch = RowVector::new(
+        f64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[ScalarValue::Float64(1.0), ScalarValue::Float64(3.0)],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let mut f64_ht = HashJoinTable::build_with_input_charge(
+        vec![f64_batch],
+        f64_schema,
+        &[col("f")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+        Some(pool.clone()),
+        None,
+        &[],
+    )
+    .unwrap();
+    let before = f64_ht.pool_charge();
+    f64_ht.release_redundant_keys(&[DataType::Int64]);
+    assert_eq!(f64_ht.pool_charge(), before);
+    let probe_i64 = [Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+    )
+    .unwrap()
+    .to_flat()];
+    let probe = f64_ht
+        .index
+        .as_ref()
+        .unwrap()
+        .probe(&probe_i64, 2, (&mut p64, &mut p128));
+    let mut hits0 = Vec::new();
+    probe.visit(0, |h| {
+        hits0.push(h);
+        true
+    });
+    let mut hits1 = Vec::new();
+    probe.visit(1, |h| {
+        hits1.push(h);
+        true
+    });
+    assert_eq!(hits0, vec![0]);
+    assert!(hits1.is_empty());
+    drop(f64_ht);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

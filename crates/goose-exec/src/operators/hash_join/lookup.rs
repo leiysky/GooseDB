@@ -222,6 +222,7 @@ impl Storage {
 
 pub(crate) struct Lookup {
     pub keys: Vec<FlatVector>,
+    key_types: Vec<DataType>,
     null_equals_null: Vec<bool>,
     storage: Storage,
     buckets: Vec<u32>,
@@ -659,9 +660,11 @@ impl Lookup {
                 "Null-safe join key flags do not match the key count"
             ));
         }
+        let key_types: Vec<DataType> = keys.iter().map(FlatVector::data_type).collect();
         if keys.is_empty() {
             return Ok(Self {
                 keys,
+                key_types,
                 null_equals_null: Vec::new(),
                 storage: Storage::All,
                 buckets: vec![],
@@ -700,6 +703,7 @@ impl Lookup {
             let Some((min, max, valid_cnt)) = single_stats else {
                 return Ok(Self {
                     keys,
+                    key_types,
                     null_equals_null: null_equals_null.to_vec(),
                     storage: Storage::Empty,
                     buckets: Vec::new(),
@@ -741,6 +745,7 @@ impl Lookup {
                         }
                         return Ok(Self {
                             keys,
+                            key_types,
                             null_equals_null: null_equals_null.to_vec(),
                             storage: Storage::Direct { min, max, distinct },
                             buckets,
@@ -765,6 +770,7 @@ impl Lookup {
                 None => {
                     return Ok(Self {
                         keys,
+                        key_types,
                         null_equals_null: Vec::new(),
                         storage: Storage::Empty,
                         buckets: vec![],
@@ -907,6 +913,7 @@ impl Lookup {
         };
         Ok(Self {
             keys,
+            key_types,
             null_equals_null: null_equals_null.to_vec(),
             storage,
             rows,
@@ -916,6 +923,69 @@ impl Lookup {
         })
     }
 
+    fn probe_types_compatible(&self, len: usize, probe_type: impl Fn(usize) -> DataType) -> bool {
+        let exact =
+            len == self.key_types.len() && (0..len).all(|i| probe_type(i) == self.key_types[i]);
+        exact
+            || match &self.storage {
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Decimal(_),
+                    ..
+                } => len == 1 && matches!(probe_type(0), DataType::Decimal(..)),
+                Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
+                    len == self.key_types.len()
+                        && (0..len).all(|i| {
+                            let pt = probe_type(i);
+                            let bt = &self.key_types[i];
+                            pt == *bt
+                                || matches!(
+                                    (&pt, bt),
+                                    (DataType::Int32, DataType::Int64)
+                                        | (DataType::Int64, DataType::Int32)
+                                )
+                        })
+                }
+                Storage::Generic(_) => {
+                    len == self.key_types.len()
+                        && (0..len).all(|i| {
+                            let pt = probe_type(i);
+                            let bt = &self.key_types[i];
+                            pt == *bt
+                                || matches!(
+                                    (&pt, bt),
+                                    (DataType::Int32, DataType::Int64)
+                                        | (DataType::Int64, DataType::Int32)
+                                        | (DataType::Decimal(..), DataType::Decimal(..))
+                                )
+                        })
+                }
+                Storage::All | Storage::Empty => false,
+            }
+    }
+
+    /// Drops retained raw build key vectors when probing with `probe_types` never
+    /// reads `self.keys` (`Storage::Empty`, or `Direct`/`DomainU64`/`DomainU128`
+    /// with compatible probe types). Callers must invoke this only after any
+    /// runtime-filter construction on this table has finished.
+    pub(crate) fn release_redundant_keys(&mut self, probe_types: &[DataType]) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        let safe = match &self.storage {
+            Storage::Empty => true,
+            Storage::All | Storage::Generic(_) => false,
+            Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
+                self.probe_types_compatible(probe_types.len(), |i| probe_types[i].clone())
+            }
+        };
+        if !safe {
+            return false;
+        }
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+        true
+    }
+
     pub(crate) fn is_null_safe_key(&self, idx: usize) -> bool {
         self.null_equals_null.get(idx) == Some(&true)
     }
@@ -923,7 +993,7 @@ impl Lookup {
     pub(crate) fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
         match self.storage {
             Storage::Direct { min, .. } if self.next.is_empty() => {
-                Some((min as u64, &self.buckets, self.keys[0].data_type()))
+                Some((min as u64, &self.buckets, self.key_types[0].clone()))
             }
             _ => None,
         }
@@ -937,7 +1007,7 @@ impl Lookup {
             | Storage::DomainU64 {
                 layout: NarrowDomain::SingleInt,
                 ..
-            } => Some(self.keys[0].data_type()),
+            } => Some(self.key_types[0].clone()),
             _ => None,
         }
     }
@@ -1004,7 +1074,7 @@ impl Lookup {
     }
 
     pub(crate) fn is_all_null_single_int(&self) -> bool {
-        self.keys.len() == 1 && matches!(self.storage, Storage::Empty)
+        self.key_types.len() == 1 && matches!(self.storage, Storage::Empty)
     }
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {
@@ -1055,46 +1125,7 @@ impl Lookup {
         rows: usize,
         scratch: (&'a mut Vec<u64>, &'a mut Vec<u128>),
     ) -> Probe<'a> {
-        let exact = keys.len() == self.keys.len()
-            && keys
-                .iter()
-                .zip(&self.keys)
-                .all(|(p, b)| p.data_type() == b.data_type());
-        let compatible = exact
-            || match &self.storage {
-                Storage::DomainU64 {
-                    layout: NarrowDomain::Decimal(_),
-                    ..
-                } => {
-                    matches!(keys, [FlatVector::Decimal128 { .. }])
-                }
-                Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
-                    keys.len() == self.keys.len()
-                        && keys.iter().zip(&self.keys).all(|(p, b)| {
-                            let (pt, bt) = (p.data_type(), b.data_type());
-                            pt == bt
-                                || matches!(
-                                    (pt, bt),
-                                    (DataType::Int32, DataType::Int64)
-                                        | (DataType::Int64, DataType::Int32)
-                                )
-                        })
-                }
-                Storage::Generic(_) => {
-                    keys.len() == self.keys.len()
-                        && keys.iter().zip(&self.keys).all(|(p, b)| {
-                            let (pt, bt) = (p.data_type(), b.data_type());
-                            pt == bt
-                                || matches!(
-                                    (pt, bt),
-                                    (DataType::Int32, DataType::Int64)
-                                        | (DataType::Int64, DataType::Int32)
-                                        | (DataType::Decimal(..), DataType::Decimal(..))
-                                )
-                        })
-                }
-                Storage::All | Storage::Empty => false,
-            };
+        let compatible = self.probe_types_compatible(keys.len(), |i| keys[i].data_type());
         let mut probe_valid = validity(keys, &self.null_equals_null);
         if compatible {
             match &self.storage {
@@ -1186,6 +1217,11 @@ impl Probe<'_> {
             return;
         }
         let equal = |br: usize| {
+            debug_assert_eq!(
+                self.keys.len(),
+                index.keys.len(),
+                "Lookup::keys required for Generic/All/incompatible probe fallback"
+            );
             self.keys
                 .iter()
                 .zip(&index.keys)
