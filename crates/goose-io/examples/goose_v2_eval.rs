@@ -1062,7 +1062,7 @@ fn scan_parallel_checksum(
     threads: usize,
 ) -> EvalResult<(u64, u64, ScanPlanStats)> {
     let (morsels, plan_stats) = source
-        .plan_morsels(projection, filters, 65_536)
+        .plan_morsels_for_drivers(projection, filters, &[], 65_536, threads.max(1))
         .map_err(|e| format!("{e}"))?;
     let workers = threads.max(1).min(morsels.len().max(1));
     if workers <= 1 {

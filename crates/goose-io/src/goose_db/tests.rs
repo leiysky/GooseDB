@@ -3494,6 +3494,186 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
 }
 
 #[test]
+fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("sub_stripe.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    // 65,536 rows = 1 stripe of 16 aligned 4,096-row pages.
+    let rows = 65_536usize;
+    let keys: Vec<i64> = (0..rows as i64).collect();
+    let mut tags = StringViewBuilder::with_capacity(rows);
+    for i in 0..rows {
+        tags.try_append_str(&format!("row-payload-{i:06}-alpha"))
+            .unwrap();
+    }
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&keys),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(tags.finish())),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "items", &schema, std::slice::from_ref(&batch)).unwrap();
+
+    let db = inspect(&path);
+    // 1. Unfiltered 8-driver scan splits the 16-page stripe across drivers with exact rows &
+    //    non-double-counted `total_pages`, and suppresses `replayable_integer_bounds`.
+    let src_1 = db.open_table("items", Some("items")).unwrap();
+    let (m1, _) = src_1
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .unwrap();
+    assert_eq!(m1.len(), 1);
+    assert!(src_1.replayable_integer_bounds(&m1[0], 0).is_some());
+
+    let src_1_unfiltered = db.open_table("items", Some("items")).unwrap();
+    let (m1_u, _) = src_1_unfiltered
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .unwrap();
+    for m in &m1_u {
+        let _ = src_1_unfiltered.read_morsel(m, READ_BATCH_ROWS).unwrap();
+    }
+    let bytes_1_unfiltered = src_1_unfiltered.scan_metrics().bytes_read;
+
+    let src_8 = db.open_table("items", Some("items")).unwrap();
+    let (m8, _) = src_8
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
+        .unwrap();
+    assert!(
+        m8.len() >= 8,
+        "expected sub-stripe splitting for 8 drivers, got {} morsels",
+        m8.len()
+    );
+    for m in &m8 {
+        assert!(
+            src_8.replayable_integer_bounds(m, 0).is_none(),
+            "sub-stripe morsels must not report overlapping stripe integer bounds"
+        );
+    }
+    let mut got_keys = Vec::with_capacity(rows);
+    let mut got_len_sum = 0usize;
+    for m in &m8 {
+        for b in src_8.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_keys.push(v);
+                }
+                if let ScalarValue::Utf8(s) = b.column(1).get_scalar(r) {
+                    got_len_sum += s.len();
+                }
+            }
+        }
+    }
+    assert_eq!(got_keys, keys);
+    assert_eq!(got_len_sum, rows * "row-payload-000000-alpha".len());
+    assert_eq!(src_8.scan_metrics().total_pages, 16);
+    assert!(
+        src_8.scan_metrics().bytes_read <= bytes_1_unfiltered,
+        "sub-stripe morsels must share stripe metadata without I/O amplification: 8d={} > 1d={}",
+        src_8.scan_metrics().bytes_read,
+        bytes_1_unfiltered
+    );
+
+    // 2. Filtered range scan (`k < 10_000`) splits and preserves exact rows & pruned_pages.
+    let range_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(10_000))),
+        data_type: DataType::Boolean,
+    };
+    let src_f1 = db.open_table("items", Some("items")).unwrap();
+    let (mf1, _) = src_f1
+        .plan_morsels_for_drivers(
+            None,
+            std::slice::from_ref(&range_pred),
+            &[],
+            READ_BATCH_ROWS,
+            1,
+        )
+        .unwrap();
+    let mut rows_f1 = 0usize;
+    for m in &mf1 {
+        for b in src_f1.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            rows_f1 += b.active_rows();
+        }
+    }
+    let src_f8 = db.open_table("items", Some("items")).unwrap();
+    let (mf8, _) = src_f8
+        .plan_morsels_for_drivers(
+            None,
+            std::slice::from_ref(&range_pred),
+            &[],
+            READ_BATCH_ROWS,
+            8,
+        )
+        .unwrap();
+    assert!(mf8.len() >= 8);
+    let mut got_f8 = Vec::new();
+    for m in &mf8 {
+        for b in src_f8.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_f8.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(rows_f1, 10_000);
+    assert_eq!(got_f8, (0..10_000i64).collect::<Vec<_>>());
+    assert_eq!(src_f8.scan_metrics().total_pages, 16);
+    assert_eq!(
+        src_f8.scan_metrics().pruned_pages,
+        src_f1.scan_metrics().pruned_pages
+    );
+    assert!(
+        src_f8.scan_metrics().bytes_read <= src_f1.scan_metrics().bytes_read,
+        "filtered sub-stripe morsels must not amplify metadata reads: 8d={} > 1d={}",
+        src_f8.scan_metrics().bytes_read,
+        src_f1.scan_metrics().bytes_read
+    );
+
+    // 3. Single-stripe equality point lookup stays 1 morsel even with 8 drivers.
+    let eq_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(12_345))),
+        data_type: DataType::Boolean,
+    };
+    let src_eq = db.open_table("items", Some("items")).unwrap();
+    let (meq, _) = src_eq
+        .plan_morsels_for_drivers(None, &[eq_pred], &[], READ_BATCH_ROWS, 8)
+        .unwrap();
+    assert_eq!(
+        meq.len(),
+        1,
+        "single-stripe equality point lookup should not multiply metadata reads across drivers"
+    );
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
