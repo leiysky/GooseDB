@@ -26,6 +26,8 @@ mod sample;
 mod sample_options;
 mod scan;
 mod scope;
+#[cfg(test)]
+mod test_support;
 
 pub use catalog::parse_context_sql;
 pub use catalog::ContextOptions;

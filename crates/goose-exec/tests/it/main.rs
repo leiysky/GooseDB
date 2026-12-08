@@ -17,6 +17,7 @@ mod distributed_and_exchange;
 mod hash_agg_edge_cases;
 mod heterogeneous_workers;
 mod memory_pool;
+mod narrow_types;
 mod operators_and_rf;
 mod parallel_sink;
 mod tests_wire_codec;

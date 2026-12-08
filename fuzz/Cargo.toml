@@ -1,0 +1,87 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Coverage-guided fuzz targets for untrusted decoder and parser boundaries. This crate is its own
+# workspace so the engine workspace never builds it or resolves its dependencies; run it with
+# `cargo fuzz` from this directory (see README.md).
+
+[package]
+edition = "2021"
+license = "Apache-2.0"
+name = "goose-fuzz"
+publish = false
+version = "0.0.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+asyncband = { version = "0.8", features = ["shutdown"] }
+goose-control = { path = "../crates/goose-control" }
+goose-test-utils = { path = "../crates/goose-test-utils" }
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = [
+  "io-util",
+  "net",
+  "rt-multi-thread",
+  "time",
+] }
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_variant"
+path = "fuzz_targets/fuzz_variant.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_goose_v2"
+path = "fuzz_targets/fuzz_goose_v2.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_wire_codec"
+path = "fuzz_targets/fuzz_wire_codec.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_http_parser"
+path = "fuzz_targets/fuzz_http_parser.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_sql_parser"
+path = "fuzz_targets/fuzz_sql_parser.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fuzz_arrow_ffi"
+path = "fuzz_targets/fuzz_arrow_ffi.rs"
+test = false

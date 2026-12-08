@@ -1,0 +1,229 @@
+# DESCRIBE reports the name, type, nullability and partition flag of each column.
+
+statement ok
+CREATE TEMP TABLE describe_types (id BIGINT NOT NULL, tiny TINYINT, small SMALLINT, utiny UTINYINT, usmall USMALLINT, uint UINTEGER NOT NULL, ubig UBIGINT, r REAL, f DOUBLE, price DECIMAL(10,2) NOT NULL, label VARCHAR, flag BOOLEAN, d DATE, ts TIMESTAMP, raw BLOB, doc VARIANT)
+
+query TTTT
+DESCRIBE describe_types
+----
+id INT64 false false
+tiny INT8 true false
+small INT16 true false
+utiny UINT8 true false
+usmall UINT16 true false
+uint UINT32 false false
+ubig UINT64 true false
+r FLOAT32 true false
+f FLOAT64 true false
+price DECIMAL(10,2) false false
+label UTF8 true false
+flag BOOLEAN true false
+d DATE true false
+ts TIMESTAMP true false
+raw BINARY true false
+doc VARIANT true false
+
+query_schema
+DESCRIBE describe_types
+----
+column_name:Utf8:notnull
+data_type:Utf8:notnull
+nullable:Boolean:notnull
+partition_key:Boolean:notnull
+
+# A quoted name keeps its case, and an unquoted name folds to lower case. DESC, DESCRIBE TABLE,
+# SHOW COLUMNS and SHOW FIELDS are the same statement.
+
+statement ok
+CREATE TEMP TABLE "DescribeCase" ("Mixed" INT, plain VARCHAR NOT NULL)
+
+query TTTT
+DESCRIBE "DescribeCase"
+----
+Mixed INT32 true false
+plain UTF8 false false
+
+query TTTT
+DESC TABLE "DescribeCase"
+----
+Mixed INT32 true false
+plain UTF8 false false
+
+query TTTT
+SHOW COLUMNS FROM "DescribeCase"
+----
+Mixed INT32 true false
+plain UTF8 false false
+
+query TTTT
+SHOW FIELDS IN "DescribeCase"
+----
+Mixed INT32 true false
+plain UTF8 false false
+
+statement ok
+CREATE TEMP TABLE Describe_Folded (Value BIGINT)
+
+query TTTT
+DESCRIBE DESCRIBE_FOLDED
+----
+value INT64 true false
+
+query TTTT
+DESCRIBE "describe_folded"
+----
+value INT64 true false
+
+statement error TableNotFound
+DESCRIBE "Describe_Folded"
+
+# An unquoted name that spells an existing table exactly resolves to it before folding.
+
+query TTTT
+DESCRIBE DescribeCase
+----
+Mixed INT32 true false
+plain UTF8 false false
+
+statement error TableNotFound
+DESCRIBE describecase
+
+statement error TableNotFound
+DESCRIBE describe_missing
+
+# A table created from a query records the query's output types and nullability.
+
+statement ok
+CREATE TEMP TABLE describe_derived AS SELECT id, id + 1 AS next_id, CAST(NULL AS DATE) AS no_day, CAST(tiny AS INT) AS widened, utiny + usmall AS unsigned_sum, label || '!' AS shout FROM describe_types
+
+query TTTT
+DESCRIBE describe_derived
+----
+id INT64 false false
+next_id INT64 false false
+no_day DATE true false
+widened INT32 true false
+unsigned_sum UINT16 true false
+shout UTF8 true false
+
+# DESCRIBE accepts a table name or a quoted location, not a query. The result shape of a query
+# is available without creating a table.
+
+statement error InvalidSql
+DESCRIBE SELECT 1
+
+statement error InvalidSql
+DESCRIBE (SELECT id FROM describe_types)
+
+query_schema
+SELECT id, id + 1 AS next_id, CAST(NULL AS DATE) AS no_day, CAST(tiny AS INT) AS widened, utiny + usmall AS unsigned_sum, label || '!' AS shout FROM describe_types
+----
+id:Int64:notnull
+next_id:Int64:notnull
+no_day:Date32:null
+widened:Int32:null
+unsigned_sum:UInt16:null
+shout:Utf8:null
+
+# Views are not supported. Every form is rejected without creating anything.
+
+statement error InvalidSql Unsupported SQL statement: CREATE
+CREATE VIEW describe_view AS SELECT id FROM describe_types
+
+statement error InvalidSql Unsupported SQL statement: CREATE
+CREATE OR REPLACE VIEW describe_view AS SELECT id FROM describe_types
+
+statement error InvalidSql Unsupported SQL statement: CREATE
+CREATE TEMP VIEW describe_view AS SELECT id FROM describe_types
+
+statement error InvalidSql Unsupported SQL statement: CREATE
+CREATE VIEW describe_types AS SELECT 1 AS id
+
+statement error TableNotFound
+DESCRIBE describe_view
+
+statement error TableNotFound
+SELECT * FROM describe_view
+
+statement error InvalidSql
+DROP VIEW describe_view
+
+# The rejected view over an existing table name left the table unchanged.
+
+query I
+SELECT COUNT(*) FROM describe_types
+----
+0
+
+# Recursive CTEs are not supported. Each recursive form fails cleanly during binding.
+
+statement error InvalidSql Recursive CTEs are not supported
+WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT n FROM counter
+
+statement error InvalidSql Recursive CTEs are not supported
+WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT COUNT(*), SUM(n) FROM counter
+
+statement error InvalidSql Recursive CTEs are not supported
+WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM reach r JOIN (VALUES (1, 2), (2, 3)) e(src, dst) ON e.src = r.node) SELECT node FROM reach
+
+statement error InvalidSql Recursive CTEs are not supported
+SELECT * FROM (WITH RECURSIVE one AS (SELECT 1 AS n) SELECT n FROM one) q
+
+# Without RECURSIVE, a definition does not see itself.
+
+statement error TableNotFound
+WITH counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT n FROM counter
+
+# Fixed-depth traversals unroll into chained definitions. UNION removes the repeated node 4,
+# UNION ALL keeps every path.
+
+statement ok
+CREATE TEMP TABLE cte_edges AS SELECT * FROM (VALUES (1, 2), (2, 3), (3, 4), (2, 4), (4, 4)) e(src, dst)
+
+query I rowsort
+WITH hop1 AS (SELECT dst AS node FROM cte_edges WHERE src = 1),
+hop2 AS (SELECT e.dst AS node FROM hop1 h JOIN cte_edges e ON e.src = h.node),
+hop3 AS (SELECT e.dst AS node FROM hop2 h JOIN cte_edges e ON e.src = h.node)
+SELECT node FROM hop1 UNION SELECT node FROM hop2 UNION SELECT node FROM hop3
+----
+2
+3
+4
+
+query II
+WITH hop1 AS (SELECT dst AS node FROM cte_edges WHERE src = 1),
+hop2 AS (SELECT e.dst AS node FROM hop1 h JOIN cte_edges e ON e.src = h.node),
+hop3 AS (SELECT e.dst AS node FROM hop2 h JOIN cte_edges e ON e.src = h.node)
+SELECT COUNT(*), COUNT(DISTINCT node) FROM (SELECT node FROM hop1 UNION ALL SELECT node FROM hop2 UNION ALL SELECT node FROM hop3) paths
+----
+5 3
+
+# A bounded counting sequence, aggregated in the outer query.
+
+query IIII
+WITH seq AS (SELECT i FROM range(1, 6) t(i)) SELECT COUNT(*), MIN(i), MAX(i), SUM(i) FROM seq
+----
+5 1 5 15
+
+# One definition referenced twice, with an aggregate over it in the outer query.
+
+query IIR
+WITH fanout AS (SELECT src, COUNT(*) AS n FROM cte_edges GROUP BY src)
+SELECT COUNT(*), MAX(n), AVG(n) FROM fanout WHERE n >= (SELECT MIN(n) FROM fanout)
+----
+4 2 1.2500
+
+statement ok
+DROP TABLE describe_types
+
+statement ok
+DROP TABLE "DescribeCase"
+
+statement ok
+DROP TABLE describe_folded
+
+statement ok
+DROP TABLE describe_derived
+
+statement ok
+DROP TABLE cte_edges

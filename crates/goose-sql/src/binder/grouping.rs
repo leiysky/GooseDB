@@ -465,3 +465,258 @@ impl Grouping {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::ErrorCode;
+
+    use super::*;
+    use crate::binder::test_support::bind;
+    use crate::binder::test_support::bind_error;
+    use crate::binder::test_support::find_plan;
+
+    /// For each expanded grouping set, which of the first `keys` grouping expressions it keeps.
+    /// Also returns the default rows the aggregate emits for empty grouping sets.
+    fn grouping_sets(sql: &str, keys: usize) -> (Vec<Vec<bool>>, Vec<Vec<ScalarValue>>) {
+        let plan = bind(sql);
+        let Some(LogicalPlan::Expand { projections, .. }) =
+            find_plan(&plan, &|p| matches!(p, LogicalPlan::Expand { .. }))
+        else {
+            panic!("{sql}: no Expand in {plan:?}");
+        };
+        let Some(LogicalPlan::Aggregate { default_groups, .. }) =
+            find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
+        else {
+            panic!("{sql}: no Aggregate");
+        };
+        let sets = projections
+            .iter()
+            .enumerate()
+            .map(|(index, projection)| {
+                // Each projection carries its own set number after the keys.
+                assert_eq!(
+                    projection[keys],
+                    Expr::Literal(ScalarValue::Int64(index as i64)),
+                    "{sql}"
+                );
+                projection[..keys]
+                    .iter()
+                    .map(|e| !matches!(e, Expr::Literal(ScalarValue::Null(_))))
+                    .collect()
+            })
+            .collect();
+        (sets, default_groups.clone())
+    }
+
+    #[test]
+    fn product_concatenates_sets_without_repeating_keys() {
+        assert_eq!(
+            product(vec![vec![0], vec![1]], vec![vec![1], vec![2], vec![]]).unwrap(),
+            [
+                vec![0, 1],
+                vec![0, 2],
+                vec![0],
+                vec![1],
+                vec![1, 2],
+                vec![1]
+            ]
+        );
+        assert_eq!(
+            product(vec![vec![]], vec![]).unwrap(),
+            Vec::<Vec<usize>>::new()
+        );
+        checked_count(MAX_SETS).unwrap();
+        let error = checked_count(MAX_SETS + 1).unwrap_err();
+        assert_eq!(
+            error.message,
+            "GROUP BY exceeds the limit of 4096 grouping sets"
+        );
+        assert!(product(vec![vec![0]; 65], vec![vec![1]; 64]).is_err());
+    }
+
+    #[test]
+    fn rollup_cube_and_grouping_sets_expand_in_declaration_order() {
+        let (t, f) = (true, false);
+        for (sql, keys, expected, defaults) in [
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY ROLLUP(a, b)",
+                2,
+                vec![vec![t, t], vec![t, f], vec![f, f]],
+                1,
+            ),
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY CUBE(a, b)",
+                2,
+                vec![vec![t, t], vec![f, t], vec![t, f], vec![f, f]],
+                1,
+            ),
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY GROUPING SETS ((a, b), (a), ())",
+                2,
+                vec![vec![t, t], vec![t, f], vec![f, f]],
+                1,
+            ),
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY a, ROLLUP(b)",
+                2,
+                vec![vec![t, t], vec![t, f]],
+                0,
+            ),
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY ROLLUP(a), ROLLUP(b)",
+                2,
+                vec![vec![t, t], vec![t, f], vec![f, t], vec![f, f]],
+                1,
+            ),
+            // Repeated expressions share one key and repeated sets are kept.
+            (
+                "SELECT a, COUNT(*) FROM t GROUP BY GROUPING SETS ((a), (a, a), (A))",
+                1,
+                vec![vec![t], vec![t], vec![t]],
+                0,
+            ),
+            // A ROLLUP written inside GROUPING SETS contributes all of its levels.
+            (
+                "SELECT a, b, c, COUNT(*) FROM t GROUP BY GROUPING SETS (ROLLUP(a, b), (c))",
+                3,
+                vec![vec![t, t, f], vec![t, f, f], vec![f, f, f], vec![f, f, t]],
+                1,
+            ),
+            ("SELECT COUNT(*) FROM t GROUP BY ()", 0, vec![vec![]], 1),
+        ] {
+            let (sets, default_groups) = grouping_sets(sql, keys);
+            assert_eq!(sets, expected, "{sql}");
+            assert_eq!(default_groups.len(), defaults, "{sql}");
+            for row in &default_groups {
+                // Keys of an empty set are typed NULLs followed by the set number.
+                assert_eq!(row.len(), keys + 1, "{sql}");
+                assert!(row[..keys].iter().all(ScalarValue::is_null), "{sql}");
+            }
+        }
+        let (_, defaults) = grouping_sets("SELECT a, b FROM t GROUP BY ROLLUP(a, b)", 2);
+        assert_eq!(
+            defaults,
+            [vec![
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Int64(2),
+            ]]
+        );
+    }
+
+    #[test]
+    fn plain_group_by_and_ordinals_need_no_expansion() {
+        let plan = bind("SELECT b, a + 1 AS n, COUNT(*) FROM t GROUP BY 2, b");
+        assert!(find_plan(&plan, &|p| matches!(p, LogicalPlan::Expand { .. })).is_none());
+        let Some(LogicalPlan::Aggregate { group_exprs, .. }) =
+            find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
+        else {
+            panic!("{plan:?}");
+        };
+        assert_eq!(group_exprs.len(), 2);
+        assert_eq!(group_exprs[0].get_type(), DataType::Int64);
+        assert_eq!(group_exprs[1].get_type(), DataType::Utf8);
+        let (sets, _) = grouping_sets("SELECT b, COUNT(*) FROM t GROUP BY ROLLUP(1)", 1);
+        assert_eq!(sets, [vec![true], vec![false]]);
+    }
+
+    #[test]
+    fn a_full_twelve_column_cube_is_the_largest_accepted() {
+        let cube = |n: usize| {
+            (0..n)
+                .map(|i| format!("a + {i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (sets, defaults) = grouping_sets(
+            &format!("SELECT COUNT(*) FROM t GROUP BY CUBE({})", cube(12)),
+            12,
+        );
+        assert_eq!((sets.len(), defaults.len()), (4096, 1));
+        let error = bind_error(&format!(
+            "SELECT COUNT(*) FROM t GROUP BY CUBE({})",
+            cube(13)
+        ));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                ErrorCode::InvalidSql,
+                "CUBE exceeds the limit of 4096 grouping sets"
+            )
+        );
+    }
+
+    #[test]
+    fn grouping_masks_flag_the_keys_each_set_rolls_up() {
+        let plan = bind("SELECT a, b, GROUPING(a, b) AS g FROM t GROUP BY ROLLUP(a, b)");
+        let mut masks = None;
+        plan.any_expr(&mut |e| {
+            if let Expr::Case {
+                when_then,
+                else_expr: Some(default),
+                ..
+            } = e
+            {
+                masks = Some((when_then.clone(), (**default).clone()));
+                return true;
+            }
+            false
+        });
+        let (when_then, default) = masks.expect("GROUPING over ROLLUP maps set numbers to masks");
+        // Sets (a, b), (a) and () give masks 0b00, 0b01 and 0b11; the last is the default.
+        assert_eq!(
+            when_then,
+            [(lit(0_i64), lit(0_i64)), (lit(1_i64), lit(1_i64))]
+        );
+        assert_eq!(default, lit(3_i64));
+        // Without grouping sets GROUPING is constant zero.
+        let schema = bind("SELECT a, GROUPING(a) AS g FROM t GROUP BY a").schema();
+        assert_eq!(schema.field(1).data_type, DataType::Int64);
+    }
+
+    #[test]
+    fn invalid_group_by_clauses_report_stable_errors() {
+        let wide = |n: usize| {
+            (0..n)
+                .map(|i| format!("a + {i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (sql, message) in [
+            (
+                format!(
+                    "SELECT COUNT(*) FROM t GROUP BY CUBE({}), CUBE({})",
+                    wide(7),
+                    wide(6)
+                ),
+                "GROUP BY exceeds the limit of 4096 grouping sets",
+            ),
+            (
+                "SELECT a, b FROM t GROUP BY 3".to_owned(),
+                "GROUP BY ordinal is outside the SELECT list",
+            ),
+            (
+                "SELECT a FROM t GROUP BY 0".to_owned(),
+                "GROUP BY ordinal is outside the SELECT list",
+            ),
+            (
+                "SELECT COUNT(*) FROM t GROUP BY COUNT(*)".to_owned(),
+                "GROUP BY cannot contain GROUPING, aggregate or window functions",
+            ),
+            (
+                "SELECT COUNT(*) FROM t GROUP BY ROLLUP(CUBE(a))".to_owned(),
+                "Nested alternatives inside a ROLLUP or CUBE element are not supported",
+            ),
+        ] {
+            let error = bind_error(&sql);
+            assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}: {error:?}");
+            assert_eq!(error.message, message, "{sql}");
+        }
+        let error = bind_error("SELECT GROUPING(a) FROM t");
+        assert_eq!(error.code, ErrorCode::InvalidSql);
+        assert!(error.message.contains("GROUPING"), "{error:?}");
+        let error = bind_error("SELECT a, GROUPING(c) FROM t GROUP BY ROLLUP(a)");
+        assert_eq!(error.code, ErrorCode::InvalidSql);
+        assert!(error.message.contains("GROUPING"), "{error:?}");
+    }
+}

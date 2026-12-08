@@ -1033,4 +1033,96 @@ mod scalar_json_tests {
         let stop = Vector::new_constant(ScalarValue::Int64(i64::MAX), 1);
         assert!(eval_series(&[&start, &stop], None, 1, true).is_ok());
     }
+
+    /// Runs one series row; `Ok(None)` is a NULL row.
+    fn series(
+        args: &[ScalarValue],
+        inclusive: bool,
+    ) -> Result<Option<Vec<i64>>, goose_ir::ErrorCode> {
+        let vectors: Vec<Vector> = args
+            .iter()
+            .map(|value| Vector::new_constant(value.clone(), 1))
+            .collect();
+        let refs: Vec<&Vector> = vectors.iter().collect();
+        let out = eval_series(&refs, None, 1, inclusive).map_err(|err| err.code)?;
+        Ok(out.variant_at(0).map(|value| {
+            let VariantRef::Array(items) = value else {
+                panic!("expected an array, got {value:?}");
+            };
+            items
+                .iter()
+                .map(|item| match item {
+                    VariantRef::Int(v) => v,
+                    other => panic!("expected an integer, got {other:?}"),
+                })
+                .collect()
+        }))
+    }
+
+    #[test]
+    fn series_steps_cover_empty_negative_and_boundary_ranges() {
+        let int = ScalarValue::Int64;
+        let (min, max) = (i64::MIN, i64::MAX);
+        // (arguments, GENERATE_SERIES result, RANGE result)
+        let cases: [(Vec<ScalarValue>, Vec<i64>, Vec<i64>); 11] = [
+            (vec![int(1), int(5)], vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4]),
+            (
+                vec![int(1), int(10), int(3)],
+                vec![1, 4, 7, 10],
+                vec![1, 4, 7],
+            ),
+            (vec![int(1), int(9), int(3)], vec![1, 4, 7], vec![1, 4, 7]),
+            (vec![int(5), int(1), int(-2)], vec![5, 3, 1], vec![5, 3]),
+            (vec![int(5), int(5)], vec![5], vec![]),
+            (vec![int(5), int(1)], vec![], vec![]),
+            (vec![int(1), int(5), int(-1)], vec![], vec![]),
+            (
+                vec![int(min), int(min + 2)],
+                vec![min, min + 1, min + 2],
+                vec![min, min + 1],
+            ),
+            (
+                vec![int(max - 2), int(max), int(2)],
+                vec![max - 2, max],
+                vec![max - 2],
+            ),
+            (
+                vec![int(min), int(max), int(max)],
+                vec![min, -1, max - 1],
+                vec![min, -1, max - 1],
+            ),
+            (
+                vec![int(max), int(min), int(min)],
+                vec![max, -1],
+                vec![max, -1],
+            ),
+        ];
+        for (args, inclusive, exclusive) in cases {
+            assert_eq!(series(&args, true), Ok(Some(inclusive)), "{args:?}");
+            assert_eq!(series(&args, false), Ok(Some(exclusive)), "{args:?}");
+        }
+        // Mixed integer widths and signedness share one exact domain.
+        assert_eq!(
+            series(&[ScalarValue::Int8(-2), ScalarValue::UInt64(2)], true),
+            Ok(Some(vec![-2, -1, 0, 1, 2]))
+        );
+        // A NULL argument yields a NULL row rather than an empty array.
+        assert_eq!(
+            series(&[int(1), ScalarValue::Null(DataType::Int64)], true),
+            Ok(None)
+        );
+        for inclusive in [true, false] {
+            assert_eq!(
+                series(&[int(1), int(1), int(0)], inclusive),
+                Err(goose_ir::ErrorCode::InvalidSql)
+            );
+            for args in [vec![int(0), int(max)], vec![int(min), int(max), int(1)]] {
+                assert_eq!(
+                    series(&args, inclusive),
+                    Err(goose_ir::ErrorCode::Overflow),
+                    "{args:?}"
+                );
+            }
+        }
+    }
 }

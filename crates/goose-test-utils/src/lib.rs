@@ -18,6 +18,7 @@
 pub mod data_gen;
 pub mod error;
 pub mod fixtures;
+pub mod fuzz;
 pub mod oracle;
 pub mod slt;
 pub mod sql_fixture;

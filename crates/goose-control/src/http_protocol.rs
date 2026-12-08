@@ -719,4 +719,106 @@ mod tests {
         assert!(host.matches_origin("https://service.example"));
         assert!(!host.matches_origin("http://service.example"));
     }
+
+    /// Seeded byte mutations of well-formed requests: every input must either parse into a
+    /// request that satisfies the framing invariants or fail with a client error, without
+    /// panicking or waiting for bytes after the peer closes.
+    #[tokio::test]
+    async fn mutated_requests_parse_or_fail_cleanly() {
+        const SEEDS: [&[u8]; 4] = [
+            b"GET /api/v1/jobs?limit=5&q=%41+b&flag HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\n\r\n",
+            b"POST /api/v1/jobs HTTP/1.1\r\nHost: [::1]:9000\r\nAuthorization: Bearer t\r\nContent-Length: 11\r\n\r\n{\"sql\":\"1\"}",
+            b"PUT /a%2Fb%zz HTTP/1.0\r\nOrigin: http://example.com\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+            b"DELETE /metrics HTTP/1.1\r\nHost: goose.internal.\r\nExpect: 100-continue\r\nX-Goose-Tenant: t\r\nContent-Length: 2\r\n\r\nok",
+        ];
+        const CASES: usize = 1500;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // SplitMix64, so each case is reproducible from its index.
+        let mut state = 0x4854_5450_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) as usize
+        };
+        for case in 0..CASES {
+            let mut input = SEEDS[case % SEEDS.len()].to_vec();
+            for _ in 0..1 + next() % 4 {
+                let at = next() % (input.len() + 1);
+                match next() % 6 {
+                    0 if at < input.len() => input[at] ^= 1 << (next() % 8),
+                    1 if at < input.len() => {
+                        let bytes = b"\r\n :%\0\x7f\xff?=&[";
+                        input[at] = bytes[next() % bytes.len()];
+                    }
+                    2 => input.truncate(at),
+                    3 if at < input.len() => {
+                        let end = (at + 1 + next() % 8).min(input.len());
+                        input.drain(at..end);
+                    }
+                    4 => {
+                        let header: &[u8] = [
+                            b"Host: a\r\n".as_slice(),
+                            b"Content-Length: 99999999999999999999\r\n",
+                            b"Transfer-Encoding: chunked\r\n",
+                            b"Content-Length: 3\r\n",
+                        ][next() % 4];
+                        input.splice(at..at, header.iter().copied());
+                    }
+                    _ => input.insert(at, next() as u8),
+                }
+            }
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            client.write_all(&input).await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_http_request(&mut server, &mut Vec::new(), |_| false),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("case {case} waited after EOF: {input:?}"));
+            match result {
+                Ok(Some(request)) => {
+                    assert!(
+                        !request.method.is_empty()
+                            && request.method.bytes().all(is_header_name_byte)
+                            && !request.method.bytes().any(|b| b.is_ascii_lowercase()),
+                        "case {case}: {input:?}"
+                    );
+                    assert!(request.headers.keys().all(|key| !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|b| is_header_name_byte(b) && !b.is_ascii_uppercase())));
+                    let declared = request
+                        .headers
+                        .get("content-length")
+                        .map_or(0, |len| len.parse::<usize>().unwrap());
+                    assert_eq!(request.body.len(), declared, "case {case}: {input:?}");
+                    assert!(!request.headers.contains_key("transfer-encoding"));
+                }
+                Ok(None) => assert!(input.is_empty(), "case {case}: {input:?}"),
+                Err(error) => {
+                    assert!(
+                        matches!(error.http_status(), 400 | 413 | 431),
+                        "case {case}: {error}"
+                    );
+                }
+            }
+            if let Some(host) = host_header(&input) {
+                if let Some(authority) = Authority::parse(host) {
+                    let _ = authority.matches_socket(addr);
+                    let _ = authority.matches_origin(&format!("http://{host}"));
+                }
+            }
+        }
+    }
+
+    fn host_header(input: &[u8]) -> Option<&str> {
+        let text = std::str::from_utf8(input).ok()?;
+        text.split("\r\n")
+            .find_map(|line| line.strip_prefix("Host: "))
+    }
 }

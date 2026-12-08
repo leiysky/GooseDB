@@ -348,3 +348,244 @@ pub(super) fn build_output_scope(
     }
     BindScope { cols }
 }
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col_with_id;
+    use goose_ir::lit;
+    use goose_ir::ErrorCode;
+
+    use super::*;
+
+    fn unquoted(value: &str) -> IdentRef<'_> {
+        IdentRef {
+            value,
+            quoted: false,
+        }
+    }
+
+    fn quoted(value: &str) -> IdentRef<'_> {
+        IdentRef {
+            value,
+            quoted: true,
+        }
+    }
+
+    fn table_scope(qualifier: &str, fields: &[(&str, DataType)]) -> BindScope {
+        let schema = Schema::new(
+            fields
+                .iter()
+                .map(|(name, data_type)| {
+                    Field::new(*name, data_type.clone(), true).with_id(next_column_id())
+                })
+                .collect(),
+        );
+        BindScope::from_schema(Some(qualifier.to_owned()), &schema)
+    }
+
+    /// `t(a, b)` joined with `u(a, c)`.
+    fn joined_scope() -> BindScope {
+        let mut scope = table_scope("t", &[("a", DataType::Int64), ("b", DataType::Utf8)]);
+        let right = table_scope("u", &[("a", DataType::Int32), ("c", DataType::Float64)]);
+        scope.cols.extend(right.cols);
+        scope
+    }
+
+    #[test]
+    fn identifiers_fold_case_only_when_unquoted() {
+        assert!(unquoted("Total").matches("total"));
+        assert!(unquoted("total").matches("TOTAL"));
+        assert!(quoted("Total").matches("Total"));
+        assert!(!quoted("Total").matches("total"));
+
+        let name = ast::ObjectName(vec![
+            ast::Ident::new("Sales"),
+            ast::Ident::with_quote('"', "MixedCase"),
+            ast::Ident::new("TBL"),
+        ]);
+        assert_eq!(fold_unquoted_parts(&name), "sales.MixedCase.tbl");
+        let parts = ident_parts(&name);
+        assert_eq!(
+            parts
+                .iter()
+                .map(|p| (p.value, p.quoted))
+                .collect::<Vec<_>>(),
+            [("Sales", false), ("MixedCase", true), ("TBL", false)]
+        );
+    }
+
+    #[test]
+    fn resolve_distinguishes_ambiguous_qualified_and_unique_names() {
+        let scope = joined_scope();
+        let error = scope.resolve(None, unquoted("A")).unwrap_err();
+        assert!(matches!(&error, ResolveError::Ambiguous(m) if m.contains("'A'")));
+        assert_eq!(error.into_sql_error().code, ErrorCode::AmbiguousColumn);
+
+        let right = scope
+            .resolve(Some(&[unquoted("U")]), unquoted("a"))
+            .unwrap();
+        assert_eq!(right.qualifier().as_deref(), Some("u"));
+        assert_eq!(right.data_type, DataType::Int32);
+        let unique = scope.resolve(None, unquoted("C")).unwrap();
+        assert_eq!(unique.qualifier().as_deref(), Some("u"));
+        assert_eq!(unique.orig_name, "c");
+
+        // A quoted qualifier keeps its case.
+        let error = scope
+            .resolve(Some(&[quoted("U")]), unquoted("a"))
+            .unwrap_err();
+        assert!(matches!(error, ResolveError::NotFound(_)));
+        // A qualified-only column needs its qualifier, so the bare name becomes unique.
+        let mut scope = joined_scope();
+        scope.cols[0].qualified_only = true;
+        assert_eq!(
+            scope.resolve(None, unquoted("a")).unwrap().qualifier(),
+            Some("u".to_owned())
+        );
+        assert_eq!(
+            scope
+                .resolve(Some(&[unquoted("t")]), unquoted("a"))
+                .unwrap()
+                .data_type,
+            DataType::Int64
+        );
+    }
+
+    #[test]
+    fn missing_columns_list_visible_names_and_suggest_close_matches() {
+        let scope = joined_scope();
+        let error = scope.resolve(None, unquoted("bb")).unwrap_err();
+        let ResolveError::NotFound(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            message,
+            "Column 'bb' not found in scope [t.a, t.b, u.a, u.c]. Did you mean 't.b'?"
+        );
+        assert_eq!(error.into_sql_error().code, ErrorCode::InvalidSql);
+
+        // Suggestions only consider columns under the supplied qualifier.
+        let ResolveError::NotFound(message) = scope
+            .resolve(Some(&[unquoted("u")]), unquoted("bb"))
+            .unwrap_err()
+        else {
+            panic!("expected a missing column");
+        };
+        assert!(message.starts_with("Column 'u.bb' not found"), "{message}");
+        assert!(!message.contains("Did you mean"), "{message}");
+
+        // Hidden scan columns resolve but are not advertised.
+        let schema = Schema::new(vec![
+            Field::new("shown", DataType::Int64, false),
+            Field::new("secret", DataType::Int64, false),
+        ]);
+        let scope = BindScope::from_scan_schema(None, &schema, 1);
+        assert!(scope.resolve(None, unquoted("secret")).unwrap().hidden);
+        let ResolveError::NotFound(message) = scope.resolve(None, unquoted("nope")).unwrap_err()
+        else {
+            panic!("expected a missing column");
+        };
+        assert_eq!(message, "Column 'nope' not found in scope [shown]");
+    }
+
+    #[test]
+    fn qualifier_suffixes_match_trailing_parts_only_when_enabled() {
+        let mut scope = table_scope("tbl", &[("x", DataType::Int64)]);
+        scope.cols[0].qualifier_parts = vec!["cat".into(), "sch".into(), "tbl".into()];
+        let full = [unquoted("cat"), unquoted("sch"), unquoted("tbl")];
+        assert!(scope.resolve(Some(&full), unquoted("x")).is_ok());
+        assert!(scope.resolve(Some(&full[2..]), unquoted("x")).is_err());
+
+        scope.cols[0].qualifier_suffixes = true;
+        assert!(scope.resolve(Some(&full[2..]), unquoted("x")).is_ok());
+        assert!(scope.resolve(Some(&full[1..]), unquoted("X")).is_ok());
+        assert!(scope
+            .resolve(Some(&[unquoted("other"), unquoted("tbl")]), unquoted("x"))
+            .is_err());
+        // A longer qualifier than the stored one never matches.
+        let longer = [
+            unquoted("db"),
+            unquoted("cat"),
+            unquoted("sch"),
+            unquoted("tbl"),
+        ];
+        assert!(scope.resolve(Some(&longer), unquoted("x")).is_err());
+        assert_eq!(scope.cols[0].qualifier().as_deref(), Some("cat.sch.tbl"));
+    }
+
+    #[test]
+    fn name_distance_allows_one_edit_for_short_names_and_two_otherwise() {
+        assert_eq!(name_distance("abc", "abe"), Some(1));
+        assert_eq!(name_distance("abc", "ab"), Some(1));
+        // Identical names, ignoring case, are not suggestions.
+        assert_eq!(name_distance("Price", "PRICE"), None);
+        assert_eq!(name_distance("abc", "axy"), None);
+        // An adjacent transposition costs one edit.
+        assert_eq!(name_distance("vwxyz", "vwyxz"), Some(1));
+        assert_eq!(name_distance("vwxyzab", "vxyzb"), Some(2));
+        assert_eq!(name_distance("vwxyzab", "vwab"), None);
+        let long = "a".repeat(129);
+        assert_eq!(name_distance(&long, &long[1..]), None);
+    }
+
+    #[test]
+    fn suggest_name_prefers_direct_matches_over_qualified_suffixes() {
+        assert_eq!(
+            suggest_name("kvstor", ["kvstore", "orders"]),
+            Some("kvstore")
+        );
+        assert_eq!(suggest_name("orders", ["orders"]), None);
+        assert_eq!(
+            suggest_name("data", ["s3://data", "dat/a", "C:\\data"]),
+            None
+        );
+        assert_eq!(suggest_name("Orders", ["db.orders"]), Some("db.orders"));
+        assert_eq!(suggest_name("vwyxz", ["sales.vwxyz"]), Some("sales.vwxyz"));
+        assert_eq!(suggest_name("vwyxz", ["sales.vwxyz", "vwxz"]), Some("vwxz"));
+        assert_eq!(suggest_name("zzz", ["sales.orders"]), None);
+    }
+
+    #[test]
+    fn project_ids_reuse_bound_inputs_once_and_stamp_fresh_ids_otherwise() {
+        let input = next_column_id();
+        let exprs = [
+            col_with_id(input, None, "a", DataType::Int64),
+            col_with_id(input, None, "a", DataType::Int64),
+            lit(1i64),
+            goose_ir::col("unbound"),
+        ];
+        let mut fields: Vec<_> = (0..exprs.len())
+            .map(|i| Field::new(format!("f{i}"), DataType::Int64, false))
+            .collect();
+        assign_project_ids(&exprs, &mut fields);
+        let ids: Vec<ColumnId> = fields.iter().map(Field::column_id).collect();
+        assert_eq!(ids[0], input);
+        assert!(ids.iter().all(|id| id.is_bound()));
+        let unique: HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    }
+
+    #[test]
+    fn output_scope_keeps_qualifiers_of_passthrough_columns() {
+        let from = joined_scope();
+        let t_b = &from.cols[1];
+        let exprs = vec![
+            col_with_id(t_b.id, None, "b", DataType::Utf8),
+            goose_ir::col("c"),
+            lit(1i64).alias("one"),
+        ];
+        let out_schema = Schema::new(vec![
+            Field::new("b", DataType::Utf8, true).with_id(next_column_id()),
+            Field::new("c", DataType::Float64, false).with_id(next_column_id()),
+            Field::new("one", DataType::Int64, false).with_id(next_column_id()),
+        ]);
+        let scope = build_output_scope(&out_schema, &exprs, &from);
+        assert_eq!(scope.cols[0].qualifier().as_deref(), Some("t"));
+        assert_eq!(scope.cols[1].qualifier().as_deref(), Some("u"));
+        assert_eq!(scope.cols[2].qualifier(), None);
+        assert!(!scope.cols[1].nullable);
+        assert_eq!(scope.cols[0].id, out_schema.field(0).column_id());
+        assert_ne!(scope.cols[0].id, t_b.id);
+        assert_eq!(scope.schema().field(2).name, "one");
+    }
+}

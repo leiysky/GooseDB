@@ -235,6 +235,15 @@ Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 carg
 
 The reference evaluator and execution engine share the bound plan, so a type inference or implicit cast error introduced during binding can affect both results equally.
 
+### Fuzzing untrusted input
+
+`fuzz/` holds coverage-guided targets for the `Variant`, `.goose`, distributed wire, HTTP, SQL,
+and Arrow C Data Interface decoders. It is a separate Cargo workspace that needs nightly
+`cargo-fuzz`. The workspace tests also replay each target's seeds and a fixed set of
+mutations (`cargo test -p goose-test-utils --test fuzz_smoke`). When you change a decoder or
+parser, run its target for a few minutes. Add a seeded regression test for any crash it
+finds. See [fuzz/README.md](fuzz/README.md).
+
 ### Optimizer plan snapshots
 
 SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot

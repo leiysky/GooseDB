@@ -33,6 +33,8 @@ use goose_ir::UnaryOp;
 
 use crate::TestUtilError;
 
+mod scalar_ref;
+
 thread_local! {
     static ORACLE_CTES: std::cell::RefCell<HashMap<u64, Vec<Vec<ScalarValue>>>> =
         std::cell::RefCell::new(HashMap::new());
@@ -1482,10 +1484,11 @@ fn scalar_round(
         unreachable!("numeric ROUND input");
     };
     let magnitude = value.abs();
-    let result = if digits < -308 {
-        0.0
-    } else if digits > 308 || !value.is_finite() {
+    // NaN and infinities round to themselves at every precision.
+    let result = if digits > 308 || !value.is_finite() {
         magnitude
+    } else if digits < -308 {
+        0.0
     } else {
         let factor = 10f64.powi(digits.unsigned_abs() as i32);
         let scaled = if digits >= 0 {
@@ -1531,7 +1534,7 @@ fn scalar_kernel_function(
         func,
         Upper | Lower | Length | OctetLength | StartsWith | EndsWith | Contains
     ) {
-        return Ok(None);
+        return scalar_ref::reference_scalar(func, values, target);
     }
     if values.iter().any(ScalarValue::is_null) {
         return Ok(Some(ScalarValue::Null(target.clone())));
@@ -1640,12 +1643,14 @@ fn eval_expr(
         }
         Expr::Literal(sv) => Ok(sv.clone()),
         Expr::Alias { expr, .. } => eval_expr(ctx, expr, schema, row),
-        Expr::Cast { expr, data_type } => eval_expr(ctx, expr, schema, row)?
-            .cast_to(data_type)
-            .map_err(TestUtilError::from_ir),
-        Expr::TryCast { expr, data_type } => Ok(eval_expr(ctx, expr, schema, row)?
-            .cast_to(data_type)
-            .unwrap_or_else(|_| ScalarValue::Null(data_type.clone()))),
+        Expr::Cast { expr, data_type } => {
+            scalar_ref::cast(&eval_expr(ctx, expr, schema, row)?, data_type)
+        }
+        Expr::TryCast { expr, data_type } => Ok(scalar_ref::cast(
+            &eval_expr(ctx, expr, schema, row)?,
+            data_type,
+        )
+        .unwrap_or_else(|_| ScalarValue::Null(data_type.clone()))),
         Expr::Try(inner) => {
             let data_type = inner.data_type(schema).map_err(TestUtilError::from_ir)?;
             match eval_expr(ctx, inner, schema, row) {
