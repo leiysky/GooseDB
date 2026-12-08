@@ -2514,3 +2514,75 @@ fn distributed_rollup_partial_matches_local_with_dictionary_build_keys() {
     let actual = collect_formatted(&tcp, sql);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn shuffle_wire_compression_policy_toggles_lz4_and_preserves_parity() {
+    goose_io::ensure_wire_chunk_compression();
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    // Highly compressible repeated text so LZ4 strictly shrinks wire bytes when enabled.
+    let n = 40_000usize;
+    let ks: Vec<_> = (0..n)
+        .map(|i| ScalarValue::Int64((i % 2_000) as i64))
+        .collect();
+    let tags: Vec<_> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(format!(
+                "compressible_repeated_payload_segment_{:02}_aaaaaaaaaaaaaaaaaaaa",
+                i % 8
+            ))
+        })
+        .collect();
+    let vs: Vec<_> = (0..n)
+        .map(|i| ScalarValue::Int64((i % 97) as i64))
+        .collect();
+
+    let mut base_cfg = ExecutionConfig::default().with_num_drivers(2);
+    base_cfg.pipeline_overlap_enabled = false;
+    let mut local = SessionContext::with_config(base_cfg.clone());
+    local.register_memory(
+        "t",
+        schema.clone(),
+        vec![row_batch(&schema, &[ks, tags, vs])],
+    );
+
+    let sql = "SELECT k, tag, SUM(v), COUNT(*) FROM t GROUP BY k, tag ORDER BY k, tag";
+    let expected = collect_formatted(&local, sql);
+
+    let workers = TestWorkerCluster::start(2, &base_cfg);
+    let run_with_policy = |policy: goose_exec::ShuffleWireCompression| {
+        let mut cfg = base_cfg.clone();
+        cfg.shuffle_wire_compression = policy;
+        cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses()[..2].to_vec(),
+        });
+        let mut ctx = SessionContext::with_config(cfg);
+        for (name, source) in local.catalog() {
+            ctx.register_table(name, source.clone());
+        }
+        let (batches, profile) = ctx
+            .fixture_query(sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let out_schema = batches[0].schema.clone();
+        let actual = format_rows(concat_batches_to_rows(out_schema, &batches).unwrap());
+        assert_eq!(actual, expected);
+        let tree = profile.format_tree();
+        (tree, profile)
+    };
+
+    let (always_tree, _) = run_with_policy(goose_exec::ShuffleWireCompression::Always);
+    let (never_tree, _) = run_with_policy(goose_exec::ShuffleWireCompression::Never);
+    assert!(
+        always_tree.contains("compress_cpu_ns="),
+        "expected Always policy to compress shuffle frames on loopback:\n{always_tree}"
+    );
+    assert!(
+        !never_tree.contains("compress_cpu_ns="),
+        "expected Never policy to skip LZ4 wire compression:\n{never_tree}"
+    );
+}

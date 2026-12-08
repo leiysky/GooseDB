@@ -350,6 +350,28 @@ impl From<ShuffleModeArg> for goose_exec::ShuffleMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum ShuffleCompressionArg {
+    Auto,
+    #[value(alias = "on")]
+    #[serde(alias = "on")]
+    Always,
+    #[value(alias = "off")]
+    #[serde(alias = "off")]
+    Never,
+}
+
+impl From<ShuffleCompressionArg> for goose_exec::ShuffleWireCompression {
+    fn from(value: ShuffleCompressionArg) -> Self {
+        match value {
+            ShuffleCompressionArg::Auto => goose_exec::ShuffleWireCompression::Auto,
+            ShuffleCompressionArg::Always => goose_exec::ShuffleWireCompression::Always,
+            ShuffleCompressionArg::Never => goose_exec::ShuffleWireCompression::Never,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ProvisionerKind {
     Manual,
     Webhook,
@@ -636,6 +658,10 @@ pub struct ServeArgs {
     /// Distributed shuffle transfer strategy (default: auto)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_mode: Option<ShuffleModeArg>,
+    /// Inter-worker TCP shuffle wire compression policy: auto, always/on, or never/off
+    /// (default: auto; env: GOOSE_SHUFFLE_COMPRESSION)
+    #[arg(help_heading = "Execution & Output", long, value_enum)]
+    pub shuffle_compression: Option<ShuffleCompressionArg>,
     /// Optional object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`)
     #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
     pub shuffle_uri: Option<String>,

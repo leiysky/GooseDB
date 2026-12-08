@@ -30,6 +30,7 @@ use serde::Serialize;
 use serde::Serializer;
 
 use crate::cli::ProvisionerKind;
+use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
 use crate::error::CliError;
 
@@ -293,6 +294,7 @@ pub struct ServerSection {
     pub scratch_dir: Option<PathBuf>,
     pub auto_compact: Option<bool>,
     pub shuffle_mode: Option<ShuffleModeArg>,
+    pub shuffle_compression: Option<ShuffleCompressionArg>,
     pub shuffle_uri: Option<String>,
     pub default_timeout_secs: Option<u64>,
     pub default_max_scan: Option<ByteSize>,

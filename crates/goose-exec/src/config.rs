@@ -33,6 +33,20 @@ pub enum ShuffleMode {
     ObjectStore,
 }
 
+/// Wire-frame compression policy for inter-worker TCP shuffle exchanges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShuffleWireCompression {
+    /// Compress remote TCP exchanges and object-store shuffle; skip loopback
+    /// and same-host endpoints.
+    #[default]
+    Auto,
+    /// Always compress multi-worker TCP and object-store shuffle frames.
+    Always,
+    /// Skip LZ4 wire compression for direct/retained TCP shuffle frames on
+    /// high-bandwidth or same-AZ links; object-store shuffle remains compressed.
+    Never,
+}
+
 /// Coordinator-selected inputs to split enumeration, shared by every stage participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSplitPolicy {
@@ -109,6 +123,7 @@ pub struct ExecutionConfig {
     pub execution_mode: ExecutionMode,
     pub stage_execution_mode: StageExecutionMode,
     pub shuffle_mode: ShuffleMode,
+    pub shuffle_wire_compression: ShuffleWireCompression,
     pub shuffle_uri: Option<String>,
     pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
     /// Optional hex hash of the query SQL text (used in execution flow sampling headers without
@@ -160,6 +175,7 @@ impl Default for ExecutionConfig {
             execution_mode: ExecutionMode::Local,
             stage_execution_mode: StageExecutionMode::Auto,
             shuffle_mode: ShuffleMode::Auto,
+            shuffle_wire_compression: ShuffleWireCompression::Auto,
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
             query_hash: None,

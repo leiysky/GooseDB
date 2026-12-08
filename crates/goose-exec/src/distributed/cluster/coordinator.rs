@@ -1894,12 +1894,49 @@ impl Coordinator {
     }
 }
 
+fn parse_canonical_ip(addr: &str) -> Option<std::net::IpAddr> {
+    addr.parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|socket| socket.ip().to_canonical())
+}
+
 fn loopback_endpoints(addrs: &[String]) -> bool {
     !addrs.is_empty()
-        && addrs.iter().all(|addr| {
-            addr.parse::<std::net::SocketAddr>()
-                .is_ok_and(|socket| socket.ip().to_canonical().is_loopback())
-        })
+        && addrs
+            .iter()
+            .all(|addr| parse_canonical_ip(addr).is_some_and(|ip| ip.is_loopback()))
+}
+
+fn same_host_endpoints(sources: &[String], targets: &[String]) -> bool {
+    if sources.is_empty() || targets.is_empty() {
+        return false;
+    }
+    if loopback_endpoints(sources) && loopback_endpoints(targets) {
+        return true;
+    }
+    let Some(first) = parse_canonical_ip(&sources[0]) else {
+        return false;
+    };
+    sources
+        .iter()
+        .chain(targets.iter())
+        .all(|addr| parse_canonical_ip(addr) == Some(first))
+}
+
+fn should_compress_wire(
+    policy: crate::ShuffleWireCompression,
+    object_store: bool,
+    worker_addrs: &[String],
+    target_addrs: &[String],
+) -> bool {
+    match policy {
+        crate::ShuffleWireCompression::Auto => {
+            object_store
+                || target_addrs.len() > 1 && !same_host_endpoints(worker_addrs, target_addrs)
+        }
+        crate::ShuffleWireCompression::Always => object_store || target_addrs.len() > 1,
+        crate::ShuffleWireCompression::Never => object_store,
+    }
 }
 
 fn build_outgoing_exchange(
@@ -1916,9 +1953,12 @@ fn build_outgoing_exchange(
             1
         };
     let object_store = env.shuffle_spec.cloned();
-    let compress_wire = object_store.is_some()
-        || target_addrs.len() > 1
-            && !(loopback_endpoints(env.worker_addrs) && loopback_endpoints(&target_addrs));
+    let compress_wire = should_compress_wire(
+        env.config.shuffle_wire_compression,
+        object_store.is_some(),
+        env.worker_addrs,
+        &target_addrs,
+    );
     let mut out = OutgoingExchange::for_targets(
         eid,
         part,
@@ -2062,3 +2102,97 @@ mod layout_test_workers;
 #[cfg(test)]
 #[path = "layout_execution_tests.rs"]
 mod layout_property_execution;
+
+#[cfg(test)]
+mod wire_compression_tests {
+    use super::*;
+    use crate::ShuffleWireCompression;
+
+    #[test]
+    fn should_compress_wire_respects_policy_same_host_and_object_store() {
+        let loopback = vec!["127.0.0.1:9001".to_string(), "[::1]:9002".to_string()];
+        let same_lan_ip = vec!["10.0.1.5:9001".to_string(), "10.0.1.5:9002".to_string()];
+        let multi_lan_ip = vec!["10.0.1.5:9001".to_string(), "10.0.1.6:9002".to_string()];
+        let hostnames = vec!["worker-0:9001".to_string(), "worker-1:9002".to_string()];
+        let single_target = vec!["10.0.1.5:9001".to_string()];
+
+        // Auto skips loopback and same-host IP pairs, compresses cross-host and object store.
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Auto,
+            false,
+            &loopback,
+            &loopback
+        ));
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Auto,
+            false,
+            &same_lan_ip,
+            &same_lan_ip
+        ));
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Auto,
+            false,
+            &multi_lan_ip,
+            &multi_lan_ip
+        ));
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Auto,
+            false,
+            &hostnames,
+            &hostnames
+        ));
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Auto,
+            false,
+            &multi_lan_ip,
+            &single_target
+        ));
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Auto,
+            true,
+            &loopback,
+            &single_target
+        ));
+
+        // Always compresses multi-target TCP even on loopback.
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Always,
+            false,
+            &loopback,
+            &loopback
+        ));
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Always,
+            false,
+            &multi_lan_ip,
+            &single_target
+        ));
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Always,
+            true,
+            &loopback,
+            &single_target
+        ));
+
+        // Never disables inter-worker TCP compression across hosts, while keeping object store
+        // compressed.
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Never,
+            false,
+            &multi_lan_ip,
+            &multi_lan_ip
+        ));
+        assert!(!should_compress_wire(
+            ShuffleWireCompression::Never,
+            false,
+            &hostnames,
+            &hostnames
+        ));
+        assert!(should_compress_wire(
+            ShuffleWireCompression::Never,
+            true,
+            &multi_lan_ip,
+            &multi_lan_ip
+        ));
+    }
+}
