@@ -144,10 +144,29 @@ fn checked_decimal_product(a: i128, b: i128) -> Option<i128> {
 /// Upper bound on absolute coefficients. Sign normalization maps a negative
 /// coefficient to its magnitude minus one, including at the signed minimum.
 pub fn decimal_magnitude_bound(values: &[i128]) -> u128 {
-    values
-        .iter()
-        .fold(0u128, |bits, &x| bits | (x ^ (x >> 127)) as u128)
-        + 1
+    let mut lo0 = 0u64;
+    let mut hi0 = 0u64;
+    let mut lo1 = 0u64;
+    let mut hi1 = 0u64;
+    let (chunks, rem) = values.as_chunks::<2>();
+    for &[x0, x1] in chunks {
+        let h0 = (x0 >> 64) as i64;
+        let s0 = (h0 >> 63) as u64;
+        lo0 |= (x0 as u64) ^ s0;
+        hi0 |= (h0 as u64) ^ s0;
+
+        let h1 = (x1 >> 64) as i64;
+        let s1 = (h1 >> 63) as u64;
+        lo1 |= (x1 as u64) ^ s1;
+        hi1 |= (h1 as u64) ^ s1;
+    }
+    for &x in rem {
+        let h = (x >> 64) as i64;
+        let s = (h >> 63) as u64;
+        lo0 |= (x as u64) ^ s;
+        hi0 |= (h as u64) ^ s;
+    }
+    (u128::from(lo0 | lo1) | (u128::from(hi0 | hi1) << 64)).saturating_add(1)
 }
 
 /// Evaluate a dense exact product with a literal addition or subtraction on one
@@ -220,34 +239,74 @@ pub fn try_adjusted_decimal_product_selected(
     let constant = goose_ir::decimal::rescale(constant, cs, *is).ok()?;
     let inner_limit = 10u128.pow((*ip).into());
     let limit = 10u128.pow((*p).into());
-    let narrow = input.len() >= 32 && {
-        let adjusted = decimal_magnitude_bound(input).saturating_add(constant.unsigned_abs());
-        let f = decimal_magnitude_bound(factor);
-        f <= i64::MAX as u128
-            && adjusted <= i64::MAX as u128
-            && adjusted < inner_limit
-            && f * adjusted <= i64::MAX as u128
-            && f * adjusted < limit
-    };
-    fn narrow_products(
+    // Single-pass optimistic narrow i64 multiply + exact magnitude proof: avoids two
+    // extra full-array scans of `factor` and `input` before the multiply loop.
+    fn try_narrow_products_single_pass(
         factor: &[i128],
         input: &[i128],
+        constant_abs: u128,
+        inner_limit: u128,
+        limit: u128,
         adjust: impl Fn(i64) -> i64,
-    ) -> crate::AlignedBuffer<i128> {
-        crate::AlignedBuffer::from_fn(input.len(), |i| {
-            i128::from((factor[i] as i64) * adjust(input[i] as i64))
-        })
+    ) -> Option<crate::AlignedBuffer<i128>> {
+        let mut f_lo = 0u64;
+        let mut f_hi = 0u64;
+        let mut x_lo = 0u64;
+        let mut x_hi = 0u64;
+        let out = crate::AlignedBuffer::from_fn(input.len(), |i| {
+            let f = factor[i];
+            let fh = (f >> 64) as i64;
+            let fs = (fh >> 63) as u64;
+            f_lo |= (f as u64) ^ fs;
+            f_hi |= (fh as u64) ^ fs;
+
+            let x = input[i];
+            let xh = (x >> 64) as i64;
+            let xs = (xh >> 63) as u64;
+            x_lo |= (x as u64) ^ xs;
+            x_hi |= (xh as u64) ^ xs;
+
+            i128::from((f as i64).wrapping_mul(adjust(x as i64)))
+        });
+        let f_bound = (u128::from(f_lo) | (u128::from(f_hi) << 64)).saturating_add(1);
+        let adj_bound = (u128::from(x_lo) | (u128::from(x_hi) << 64))
+            .saturating_add(1)
+            .saturating_add(constant_abs);
+        let ok = f_bound <= i64::MAX as u128
+            && adj_bound <= i64::MAX as u128
+            && adj_bound < inner_limit
+            && f_bound.saturating_mul(adj_bound) <= i64::MAX as u128
+            && f_bound.saturating_mul(adj_bound) < limit;
+        ok.then_some(out)
     }
-    let values = if narrow {
-        let k = constant as i64;
-        match adjustment {
-            (BinaryOp::Add, _) => narrow_products(factor, input, |x| x + k),
-            (BinaryOp::Sub, false) => narrow_products(factor, input, |x| x - k),
-            (BinaryOp::Sub, true) => narrow_products(factor, input, |x| k - x),
-            _ => return None,
-        }
+    let fast = if input.len() >= 32 {
+        i64::try_from(constant).ok().and_then(|k| {
+            let cabs = constant.unsigned_abs();
+            match adjustment {
+                (BinaryOp::Add, _) => {
+                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
+                        x.wrapping_add(k)
+                    })
+                }
+                (BinaryOp::Sub, false) => {
+                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
+                        x.wrapping_sub(k)
+                    })
+                }
+                (BinaryOp::Sub, true) => {
+                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
+                        k.wrapping_sub(x)
+                    })
+                }
+                _ => None,
+            }
+        })
     } else {
-        crate::AlignedBuffer::try_from_fn(input.len(), |i| {
+        None
+    };
+    let values = match fast {
+        Some(out) => out,
+        None => crate::AlignedBuffer::try_from_fn(input.len(), |i| {
             if active.is_some_and(|mask| !mask.is_set(i)) {
                 return Some(0);
             }
@@ -260,7 +319,7 @@ pub fn try_adjusted_decimal_product_selected(
             }
             .filter(|x| x.unsigned_abs() < inner_limit)?;
             checked_decimal_product(factor[i], adjusted).filter(|x| x.unsigned_abs() < limit)
-        })?
+        })?,
     };
     Some(Vector::Flat(FlatVector::Decimal128 {
         values,
@@ -1532,5 +1591,92 @@ mod overflow_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adjusted_decimal_product_single_pass_matches_checked_and_falls_back() {
+        let mk_dec = |vals: Vec<i128>, precision: u8, scale: i8, nulls: Option<Bitmap>| {
+            Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from(vals),
+                precision,
+                scale,
+                nulls,
+            })
+        };
+        let n = 64usize;
+        let factors: Vec<i128> = (0..n).map(|i| (i as i128 - 20) * 123_456).collect();
+        let inputs: Vec<i128> = (0..n).map(|i| (i as i128 % 11) - 5).collect();
+        let factor_vec = mk_dec(factors.clone(), 15, 2, None);
+        let input_vec = mk_dec(inputs.clone(), 15, 2, None);
+        let lit = ScalarValue::Decimal128(100, 15, 2);
+        let inter = DataType::Decimal(16, 2);
+        let out_dt = DataType::Decimal(31, 4);
+
+        for (op, left_lit) in [
+            (BinaryOp::Add, false),
+            (BinaryOp::Sub, false),
+            (BinaryOp::Sub, true),
+        ] {
+            let got = try_adjusted_decimal_product_selected(
+                &factor_vec,
+                &input_vec,
+                &lit,
+                (op, left_lit),
+                &inter,
+                &out_dt,
+                None,
+            )
+            .expect("narrow values must take single-pass fast path");
+            for i in 0..n {
+                let adj = match (op, left_lit) {
+                    (BinaryOp::Add, _) => inputs[i] + 100,
+                    (BinaryOp::Sub, false) => inputs[i] - 100,
+                    (BinaryOp::Sub, true) => 100 - inputs[i],
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    got.get_scalar(i),
+                    ScalarValue::Decimal128(factors[i] * adj, 31, 4)
+                );
+            }
+        }
+
+        // Wide i128 factor (> i64::MAX) must fall back to checked i128 path and match exactly.
+        let mut wide_factors = factors.clone();
+        wide_factors[17] = 10_i128.pow(20);
+        let wide_vec = mk_dec(wide_factors.clone(), 22, 2, None);
+        let wide_out = try_adjusted_decimal_product_selected(
+            &wide_vec,
+            &input_vec,
+            &lit,
+            (BinaryOp::Sub, true),
+            &inter,
+            &DataType::Decimal(38, 4),
+            None,
+        )
+        .expect("wide i128 product still fits Decimal(38, 4)");
+        assert_eq!(
+            wide_out.get_scalar(17),
+            ScalarValue::Decimal128(10_i128.pow(20) * (100 - inputs[17]), 38, 4)
+        );
+
+        // Inactive lane overflowing precision must still succeed when masked out by `active`.
+        let mut bad_factors = factors;
+        bad_factors[5] = 10_i128.pow(35);
+        let active = Bitmap::from_bools(&(0..n).map(|i| i != 5).collect::<Vec<_>>());
+        let masked_factor = mk_dec(bad_factors, 36, 2, Some(active.clone()));
+        let masked_input = mk_dec(inputs, 15, 2, Some(active.clone()));
+        let masked_out = try_adjusted_decimal_product_selected(
+            &masked_factor,
+            &masked_input,
+            &lit,
+            (BinaryOp::Add, false),
+            &inter,
+            &DataType::Decimal(38, 4),
+            Some(&active),
+        )
+        .expect("inactive overflowing lane must be ignored");
+        assert!(masked_out.is_null(5));
+        assert!(!masked_out.is_null(6));
     }
 }

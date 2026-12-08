@@ -132,6 +132,12 @@ impl DictionaryValues<'_> {
 pub(super) enum GatherDictState<'a> {
     None,
     RawFixed(DictBytes<'a>),
+    RawDecimalInt {
+        raw: DictBytes<'a>,
+        is_i64: bool,
+        precision: u8,
+        scale: i8,
+    },
     Decoded(DictionaryValues<'a>, usize),
 }
 
