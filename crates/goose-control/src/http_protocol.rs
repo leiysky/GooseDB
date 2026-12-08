@@ -153,14 +153,17 @@ pub(super) struct ParsedHttpRequest {
     pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
     pub(crate) keep_alive: bool,
+    /// HTTP/1.0 peers cannot decode chunked transfer coding.
+    pub(crate) http_11: bool,
 }
 
-/// Reads one request. `requires_bearer(path)` reports whether the route rejects a request
-/// without a bearer credential; such requests are refused before a large body is read.
+/// Reads one request. `refuses_credential(path, authorization)` reports whether the route
+/// rejects the presented credential without further I/O; such requests are refused before a
+/// large body is read.
 pub(super) async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
-    requires_bearer: impl FnOnce(&str) -> bool,
+    refuses_credential: impl FnOnce(&str, Option<&str>) -> bool,
 ) -> Result<Option<ParsedHttpRequest>, HttpFrameError> {
     let mut tmp = [0u8; 4096];
 
@@ -295,12 +298,10 @@ pub(super) async fn read_http_request(
         return Err(HttpFrameError::BodyTooLarge(content_len));
     }
     if content_len > INITIAL_HTTP_BODY_CAPACITY
-        && !headers.get("authorization").is_some_and(|value| {
-            value.split_once(' ').is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()
-            })
-        })
-        && requires_bearer(path.as_str())
+        && refuses_credential(
+            path.as_str(),
+            headers.get("authorization").map(String::as_str),
+        )
     {
         return Err(HttpFrameError::Unauthorized);
     }
@@ -355,6 +356,7 @@ pub(super) async fn read_http_request(
         headers,
         body,
         keep_alive,
+        http_11: is_http_11,
     }))
 }
 
@@ -501,21 +503,29 @@ async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> exn::Result<(), Co
     Ok(())
 }
 
+/// Writes one response. A streamed body uses chunked coding for an HTTP/1.1 peer. An HTTP/1.0
+/// peer cannot decode chunked coding, so its streamed body is delimited by closing the
+/// connection; the caller must not reuse the connection afterwards.
 pub(super) async fn write_http_response(
     stream: &mut TcpStream,
     mut resp: HttpOut,
     keep_alive: bool,
+    chunked: bool,
 ) -> exn::Result<(), ControlError> {
+    let chunked = chunked && resp.stream.is_some();
+    let keep_alive = keep_alive && (chunked || resp.stream.is_none());
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let length = if resp.stream.is_some() {
-        "Transfer-Encoding: chunked".to_owned()
+    let length = if chunked {
+        "Transfer-Encoding: chunked\r\n".to_owned()
+    } else if resp.stream.is_some() {
+        String::new()
     } else {
-        format!("Content-Length: {}", resp.body.len())
+        format!("Content-Length: {}\r\n", resp.body.len())
     };
     let mut header = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
-         {length}\r\n\
+         {length}\
          Connection: {}\r\n",
         resp.status,
         reason_phrase(resp.status),
@@ -551,6 +561,9 @@ pub(super) async fn write_http_response(
             };
             let Ok(chunk) = next else { break };
             match chunk.map_err(|e| ControlError::transport(e.to_string()))? {
+                crate::jobs::live::ResultChunk::Data(bytes) if !chunked => {
+                    write_part(stream, &bytes).await?
+                }
                 crate::jobs::live::ResultChunk::Data(bytes) => write_chunk(stream, &bytes).await?,
                 // Only encoder.finish emits these bytes (Arrow EOS, or the final
                 // bounded text buffer). Do not expose codec-level success early.
@@ -560,8 +573,12 @@ pub(super) async fn write_http_response(
         if resp.live.as_ref().is_some_and(|s| !s.complete()) {
             exn::bail!(ControlError::transport("Incomplete result stream"));
         }
-        write_chunk(stream, &tail).await?;
-        write_part(stream, b"0\r\n\r\n").await?;
+        if chunked {
+            write_chunk(stream, &tail).await?;
+            write_part(stream, b"0\r\n\r\n").await?;
+        } else {
+            write_part(stream, &tail).await?;
+        }
     } else {
         write_part(stream, &resp.body).await?;
     }
@@ -609,9 +626,9 @@ mod tests {
             }
             let error = tokio::time::timeout(
                 Duration::from_secs(5),
-                read_http_request(&mut server, &mut Vec::new(), |path| {
+                read_http_request(&mut server, &mut Vec::new(), |path, authorization| {
                     assert_eq!(path, "/api/v1/jobs");
-                    requires_bearer
+                    requires_bearer && !authorization.is_some_and(|v| v.ends_with("fixture"))
                 }),
             )
             .await
@@ -648,7 +665,9 @@ mod tests {
             out.stream = Some(body);
             out.live = Some(guard);
             assert_eq!(
-                write_http_response(&mut server, out, false).await.is_ok(),
+                write_http_response(&mut server, out, false, true)
+                    .await
+                    .is_ok(),
                 committed
             );
             drop(server);

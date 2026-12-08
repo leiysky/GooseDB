@@ -1392,8 +1392,13 @@ impl WorkerInbox {
         else {
             return Ok(Vec::new());
         };
+        let pool = guard.ledger.lock().pool.clone();
         drop(guard);
         self.cv.notify_all();
+        // Spilled entries are read back from disk and local batches are repacked. Charge both to
+        // the worker pool so draining a large spilled exchange fails with a memory error instead
+        // of materializing outside the limit.
+        let mut charge = MemoryReservation::new(pool, "ShuffleDrain");
         let mut out = Vec::new();
         for (bid, queue) in ex.buckets {
             let mut encoder = goose_vector::RowVectorChunkEncoder::default();
@@ -1410,11 +1415,17 @@ impl WorkerInbox {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(DistributedError::cancelled("Worker job cancelled"));
                 }
-                let input = entry.read(None)?;
+                let input = entry.read(Some(&mut charge))?;
                 match input.chunk() {
-                    HotChunk::LocalBatch(batch) => encoder
-                        .try_push(batch)
-                        .map_err(|e| DistributedError::from_vector_value(&e))?,
+                    HotChunk::LocalBatch(batch) => {
+                        let before = encoder.capacity_bytes();
+                        encoder
+                            .try_push(batch)
+                            .map_err(|e| DistributedError::from_vector_value(&e))?;
+                        charge
+                            .try_grow(encoder.capacity_bytes().saturating_sub(before))
+                            .map_err(|e| DistributedError::from_exec_value(&e))?;
+                    }
                     HotChunk::WireBytes(_) => {
                         flush(&mut encoder, &mut out);
                         out.push((bid, input));

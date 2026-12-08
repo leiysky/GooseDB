@@ -24,6 +24,7 @@ use super::Coordinator;
 use super::StageExchanges;
 use super::TcpExecEnv;
 use super::SHARED_EXCHANGE;
+use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::spawn_rpc;
 use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
@@ -520,16 +521,24 @@ impl StageDag {
                 local_ctes: workers == 1,
             },
         )?;
-        graph.run(state, &HashMap::new(), &|_, _| true, &|mut stage, _| {
-            crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
-            let layout =
-                layouts.check_fragment(&mut stage.plan, workers, state, &mut |p, id, part| {
-                    run(p, id, part)
-                })?;
-            layouts.publish(stage.exchange, &stage.partitioning, &stage.plan, layout);
-            run(&stage.plan, stage.exchange, stage.partitioning)?;
-            Ok(Output::Materialized)
-        })?;
+        graph.run(
+            state,
+            &HashMap::new(),
+            &|_, _| true,
+            &|mut stage, _| {
+                crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
+                let layout = layouts.check_fragment(
+                    &mut stage.plan,
+                    workers,
+                    state,
+                    &mut |p, id, part| run(p, id, part),
+                )?;
+                layouts.publish(stage.exchange, &stage.partitioning, &stage.plan, layout);
+                run(&stage.plan, stage.exchange, stage.partitioning)?;
+                Ok(Output::Materialized)
+            },
+            &|| {},
+        )?;
         layouts.check_fragment(plan, workers, state, &mut |p, id, part| run(p, id, part))?;
         Ok(())
     }
@@ -861,6 +870,12 @@ impl StageDag {
                     Output::Materialized
                 })
             },
+            &|| {
+                super::broadcast_job_control(
+                    &env.roster.opened(),
+                    &WireMessage::CancelJob { job_id: env.job_id },
+                );
+            },
         )?;
         inputs.prepare(&mut root, &outputs, &inline);
         let mut pipeline = outputs.into_iter().find_map(|out| match out {
@@ -880,6 +895,7 @@ impl StageDag {
         inline: &HashMap<u64, usize>,
         observe: &impl Fn(&StageSpec, &[Output]) -> bool,
         work: &(impl Fn(StageSpec, bool) -> Result<Output, DistributedError> + Sync),
+        abort: &(impl Fn() + Sync),
     ) -> Result<Vec<Output>, DistributedError> {
         if self.stages.is_empty() {
             return Ok(Vec::new());
@@ -909,9 +925,19 @@ impl StageDag {
         // Workers take their fragments by value and publish one terminal result.
         let mut outputs = Vec::from_iter((0..self.stages.len()).map(|_| Output::Materialized));
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
+        // The first failure stops sibling stages on the workers at once. Without it, the
+        // dispatcher would join every running stage before reporting the error, so a query
+        // whose cheap stage fails would still wait for its most expensive sibling.
+        let fail = |error| {
+            let (recorded, first) = state.record_first_failure(error);
+            if first {
+                abort();
+            }
+            recorded
+        };
         let execute = |stage, enabled| {
             state.check_aborted()?;
-            work(stage, enabled).map_err(|e| state.record_failure(e))
+            work(stage, enabled).map_err(fail)
         };
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
@@ -976,8 +1002,7 @@ impl StageDag {
                             execute(stage, enabled)
                         }))
                         .unwrap_or_else(|_| {
-                            Err(state
-                                .record_failure(DistributedError::internal("Stage task panicked")))
+                            Err(fail(DistributedError::internal("Stage task panicked")))
                         });
                         let _ = tx.send((i, result));
                     });

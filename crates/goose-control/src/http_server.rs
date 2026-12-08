@@ -40,6 +40,9 @@ use crate::ControlPlane;
 pub const CONSOLE_HTML: &str = include_str!("../assets/console.html");
 pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 256;
+/// Pause after a failed accept. A pending connection that cannot be accepted (for example at
+/// the descriptor limit) keeps the listener readable, so retrying at once would spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Serialize)]
 struct ClusterResponse {
@@ -144,8 +147,12 @@ impl HttpControlServer {
                                 }
                             }));
                         }
+                        // A failed accept concerns one pending connection or a transient
+                        // resource limit such as the descriptor limit. The listener stays
+                        // usable, so back off briefly instead of stopping the coordinator.
                         Err(e) => {
-                            exn::bail!(ControlError::transport(format!("HTTP accept error: {e}")));
+                            log::warn!("HTTP accept error: {e}");
+                            tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                         }
                     }
                 }
@@ -166,22 +173,24 @@ async fn handle_http_connection(
     let mut leftover = Vec::with_capacity(4096);
     let mut first = true;
     let options = &control.jobs.options;
-    let requires_bearer = |path: &str| {
-        if path.starts_with("/api/v1/internal/worker/") {
+    let refuses_credential = |path: &str, authorization: Option<&str>| {
+        let requires_bearer = if path.starts_with("/api/v1/internal/worker/") {
             options.cluster_auth.is_some() || options.requires_auth()
         } else {
             options.requires_auth() && (path.starts_with("/api/v1/") || path == "/metrics")
-        }
+        };
+        requires_bearer && !options.may_authenticate(authorization)
     };
     loop {
-        let (resp, keep_alive) = match tokio::time::timeout(
+        let (resp, keep_alive, chunked) = match tokio::time::timeout(
             HTTP_IO_TIMEOUT,
-            read_http_request(&mut stream, &mut leftover, requires_bearer),
+            read_http_request(&mut stream, &mut leftover, refuses_credential),
         )
         .await
         {
             Ok(Ok(Some(req))) => {
                 let ka = req.keep_alive;
+                let chunked = req.http_11;
                 let abandon = crate::notebooks::abandons_on_disconnect(&req);
                 let route = route_request(req, local, &control);
                 let response = if abandon {
@@ -192,26 +201,31 @@ async fn handle_http_connection(
                 } else {
                     route.await
                 };
-                (response, ka)
+                (response, ka, chunked)
             }
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(e @ crate::http_protocol::HttpFrameError::Unauthorized)) => (
                 HttpOut::json(e.http_status(), &json!({ "error": e.to_string() }))
                     .with_header("WWW-Authenticate", "Bearer"),
                 false,
+                true,
             ),
             Ok(Err(e)) => (
                 HttpOut::json(e.http_status(), &json!({ "error": e.to_string() })),
                 false,
+                true,
             ),
             Err(_) if !first && leftover.is_empty() => return Ok(()),
             Err(_) => (
                 HttpOut::json(408, &json!({ "error": "HTTP request deadline expired" })),
                 false,
+                true,
             ),
         };
         first = false;
-        write_http_response(&mut stream, resp, keep_alive).await?;
+        // A close-delimited HTTP/1.0 stream also ends the connection.
+        let keep_alive = keep_alive && (chunked || resp.stream.is_none());
+        write_http_response(&mut stream, resp, keep_alive, chunked).await?;
         if !keep_alive {
             return Ok(());
         }
@@ -854,6 +868,7 @@ mod deadline_tests {
                 headers,
                 body: Vec::new(),
                 keep_alive: false,
+                http_11: true,
             };
             assert_eq!(
                 route_request(req, ([127, 0, 0, 1], 80).into(), &control)
@@ -874,6 +889,7 @@ mod deadline_tests {
             headers,
             body: Vec::new(),
             keep_alive: false,
+            http_11: true,
         };
         let reply = test_request(
             request(
@@ -916,6 +932,7 @@ mod deadline_tests {
                 ]),
                 body: serde_json::to_vec(&body).unwrap(),
                 keep_alive: false,
+                http_11: true,
             };
         let mut tables = request("/api/v1/tables", "acme", "300", json!(null));
         tables.method = "GET".into();
@@ -1006,7 +1023,7 @@ mod deadline_tests {
                 )
                 .await
                 .unwrap();
-            let error = read_http_request(&mut socket, &mut Vec::new(), |_| false)
+            let error = read_http_request(&mut socket, &mut Vec::new(), |_, _| false)
                 .await
                 .err()
                 .unwrap();
@@ -1069,6 +1086,7 @@ mod deadline_tests {
             headers: HashMap::from([("origin".into(), origin.into())]),
             body: vec![],
             keep_alive: false,
+            http_11: true,
         };
         let default = ControlPlane::new(Default::default());
         let response = test_request(make_request("OPTIONS", "https://ui.example"), &default).await;
@@ -1130,6 +1148,7 @@ mod deadline_tests {
             headers: Default::default(),
             body: serde_json::to_vec(&json!({"sql": sql})).unwrap(),
             keep_alive: false,
+            http_11: true,
         };
         let allowed =
             test_request(req(&format!("SELECT * FROM read_csv('{path}')")), &control).await;
@@ -1167,6 +1186,7 @@ mod deadline_tests {
                 headers: Default::default(),
                 body: serde_json::to_vec(&json!({"sql":sql})).unwrap(),
                 keep_alive: false,
+                http_11: true,
             };
             let response = test_request(request, &control).await;
             assert_eq!(response.status, 400, "{sql}");
@@ -1185,6 +1205,7 @@ mod deadline_tests {
             headers: HashMap::from([("x-goose-timeout-ms".into(), "7".into())]),
             body: vec![],
             keep_alive: false,
+            http_11: true,
         };
         assert_eq!(request_timeout_ms(&req, Some(2500)), Some(7));
         assert_eq!(request_timeout_ms(&req, Some(2)), Some(2));

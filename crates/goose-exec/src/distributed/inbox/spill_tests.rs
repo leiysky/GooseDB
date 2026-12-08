@@ -358,7 +358,8 @@ fn drain_keeps_earlier_hot_wire_charged_while_encoding_later_batches() {
         codec,
         observe: Box::new(move |decoding| {
             assert!(!decoding);
-            assert_eq!(pool.reserved_bytes(), charged);
+            // The earlier hot wire stays charged, and so does the encoder repacking the batch.
+            assert!(pool.reserved_bytes() > charged);
             seen.store(true, Ordering::Release);
         }),
     }));
@@ -397,6 +398,28 @@ fn paused_consumers_do_not_pin_a_descriptor_per_sealed_run() {
     let chunks = inbox.drain_exchange_wire_chunks(1, 7).unwrap();
     assert_eq!(chunks.len(), 4 * 8 * 32);
     assert!(chunks.iter().all(|(_, bytes)| *bytes == wire));
+    inbox.clear(1).unwrap();
+    drop(disk);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn draining_a_spilled_exchange_charges_the_worker_pool() {
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    let disk = Arc::new(DiskSpillRuntime::new(&root));
+    let pool = MemoryPool::new(16 * 1024);
+    let inbox = Arc::new(WorkerInbox::with_pool(pool.clone()));
+    inbox.open_with_spill(1, Some(disk.clone()));
+    let large = encode_row_vector_chunk(&(0..4_096).map(batch).collect::<Vec<_>>());
+    assert!(large.len() > 16 * 1024);
+    assert!(inbox.push_wire(1, 7, 0, large, 1).unwrap());
+    assert_eq!(disk.files_created(), 1);
+    assert_eq!(pool.reserved_bytes(), 0);
+    // Reading the spilled chunk back would exceed the worker limit, so the drain must fail
+    // with a memory error rather than load it outside the pool.
+    let err = inbox.drain_exchange_wire_chunks(1, 7).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(pool.reserved_bytes(), 0);
     inbox.clear(1).unwrap();
     drop(disk);
     std::fs::remove_dir_all(root).unwrap();

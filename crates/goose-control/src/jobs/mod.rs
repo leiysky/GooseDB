@@ -500,6 +500,33 @@ impl JobOptions {
         self.auth.is_some() || self.authenticator.is_some()
     }
 
+    /// Checks a bearer credential without I/O before a large request body is read. Only a
+    /// credential that cannot match a static token is refused; a signed token is verified once
+    /// the body has arrived, and `caller` always makes the final decision.
+    pub(crate) fn may_authenticate(&self, header: Option<&str>) -> bool {
+        let Some((scheme, value)) = header.and_then(|header| header.split_once(' ')) else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("Bearer") || value.is_empty() {
+            return false;
+        }
+        if self
+            .cluster_auth
+            .as_ref()
+            .is_some_and(|token| token.verify_secret(value))
+        {
+            return true;
+        }
+        match &self.authenticator {
+            Some(Authenticator::Static(table)) => table.verify(value).is_some(),
+            Some(Authenticator::Jwt(_)) => true,
+            None => self
+                .auth
+                .as_ref()
+                .is_none_or(|token| token.verify_secret(value)),
+        }
+    }
+
     pub(crate) async fn caller(
         &self,
         header: Option<&str>,

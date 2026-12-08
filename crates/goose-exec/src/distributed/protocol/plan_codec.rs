@@ -474,6 +474,7 @@ pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedE
     }
 }
 
+#[stacksafe::stacksafe]
 pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
     match e {
         Expr::Column {
@@ -624,6 +625,10 @@ pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
     }
 }
 
+/// Every recursive codec entry grows the stack on demand. The nesting limit bounds how deep a
+/// peer can recurse, but each level of the plan decoder needs a large frame in unoptimized
+/// builds, so a plan at the limit would otherwise overflow an RPC thread's stack.
+#[stacksafe::stacksafe]
 pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
     r.descend(decode_expr_body)
 }
@@ -865,6 +870,7 @@ fn decode_window(r: &mut BufReader) -> exn::Result<WindowExpr, DistributedError>
     })
 }
 
+#[stacksafe::stacksafe]
 pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
     match plan {
         PhysicalPlan::Scan { spec } => {
@@ -1364,6 +1370,7 @@ fn decode_sink_format_option(
     Ok(value.to_owned())
 }
 
+#[stacksafe::stacksafe]
 pub fn decode_physical_plan(r: &mut BufReader) -> exn::Result<PhysicalPlan, DistributedError> {
     r.descend(decode_physical_plan_body)
 }
@@ -1750,6 +1757,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
     }
 }
 
+#[stacksafe::stacksafe]
 pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.str(&p.operator);
     match p.kind {
@@ -1814,6 +1822,7 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.write_slice(&p.children, encode_profile_node);
 }
 
+#[stacksafe::stacksafe]
 pub fn decode_profile_node(
     r: &mut BufReader,
 ) -> exn::Result<ExecutionProfileNode, DistributedError> {

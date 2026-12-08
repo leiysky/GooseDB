@@ -84,6 +84,29 @@ struct Window {
     total_rows: Option<usize>,
     source_total_rows: Option<usize>,
 }
+/// Encodes a result window on a blocking thread. Any failure, including a panic in the encoder,
+/// reaches the response as a stream error, so the client never receives a truncated body that is
+/// terminated as if it were complete.
+fn spawn_result_stream(
+    source: crate::jobs::ResultData,
+    format: Format,
+    window: Window,
+) -> crate::jobs::live::Body {
+    let (send, recv) = asyncband::mpsc::bounded(2);
+    crate::spawn_blocking(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream_results(source, format, window, ChunkWriter(send.clone()))
+        }));
+        let error = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => std::io::Error::other(e),
+            Err(_) => std::io::Error::other("Result encoder panicked"),
+        };
+        let _ = tokio::runtime::Handle::current().block_on(send.send(Err(error)));
+    });
+    recv
+}
+
 fn stream_results(
     data: crate::jobs::ResultData,
     format: Format,
@@ -215,16 +238,9 @@ async fn results(
         Ok(Err(e)) => return error(500, e),
         Err(e) => return error(500, e),
     };
-    let (send, recv) = asyncband::mpsc::bounded(2);
-    crate::spawn_blocking(move || {
-        if let Err(e) = stream_results(source, format, window, ChunkWriter(send.clone())) {
-            let _ = tokio::runtime::Handle::current()
-                .block_on(send.send(Err(std::io::Error::other(e))));
-        }
-    });
     let mut response = HttpOut::empty(200);
     response.content_type = format.media().into();
-    response.stream = Some(recv);
+    response.stream = Some(spawn_result_stream(source, format, window));
     response.with_header("Vary", "Accept")
 }
 pub(super) async fn route(
@@ -448,16 +464,9 @@ async fn query_results(
         total_rows: Some(filtered_total),
         source_total_rows: Some(source_total_rows),
     };
-    let (send, recv) = asyncband::mpsc::bounded(2);
-    crate::spawn_blocking(move || {
-        if let Err(e) = stream_results(source, format, window, ChunkWriter(send.clone())) {
-            let _ = tokio::runtime::Handle::current()
-                .block_on(send.send(Err(std::io::Error::other(e))));
-        }
-    });
     let mut response = HttpOut::empty(200);
     response.content_type = format.media().into();
-    response.stream = Some(recv);
+    response.stream = Some(spawn_result_stream(source, format, window));
     response.with_header("Vary", "Accept")
 }
 

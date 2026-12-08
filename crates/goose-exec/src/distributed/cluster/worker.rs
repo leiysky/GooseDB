@@ -1162,6 +1162,13 @@ fn execute_worker_stage(
     } else {
         None
     };
+    // A producer attempt that fails before its completion record is published can never be
+    // selected by a consumer, so its retained frames are released when this guard drops.
+    let mut uncommitted = UncommittedAttempt {
+        retained: &state.retained,
+        job: job_id,
+        attempt: outgoing.as_ref().and_then(|out| out.attempt),
+    };
     let (batches, profile, peak_memory_bytes, bucket_stats, sealed) = if let Some(out) = &outgoing {
         let (profile, stats, sealed) =
             execute_worker_shuffle(state, job_id, worker_id, out, &plan, &ctx, &env)?;
@@ -1230,7 +1237,22 @@ fn execute_worker_stage(
     if let Some(out) = outgoing {
         retain_completion(state, job_id, sealed, &out, &response)?;
     }
+    uncommitted.attempt = None;
     Ok(response)
+}
+
+struct UncommittedAttempt<'a> {
+    retained: &'a crate::distributed::retained::RetainedFrames,
+    job: u64,
+    attempt: Option<u64>,
+}
+
+impl Drop for UncommittedAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt {
+            self.retained.discard_attempt(self.job, attempt);
+        }
+    }
 }
 
 fn execute_worker_shuffle(

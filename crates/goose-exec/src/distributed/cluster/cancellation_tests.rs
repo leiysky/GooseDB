@@ -346,3 +346,139 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
     assert!(matches!(reply, WireMessage::StageResult { .. }));
     assert_eq!(scan.reads.load(Ordering::Relaxed), 1);
 }
+
+/// A table whose stage descriptor fails on the coordinator once a sibling stage is running.
+struct FailsAfterSiblingStarts {
+    source: MemoryTableSource,
+    sibling_started: parking_lot::Mutex<mpsc::Receiver<()>>,
+}
+impl TableSource for FailsAfterSiblingStarts {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn encode_stage_source(
+        &self,
+        _filters: &[Expr],
+    ) -> exn::Result<Option<Vec<u8>>, goose_vector::IoError> {
+        let _ = self
+            .sibling_started
+            .lock()
+            .recv_timeout(Duration::from_secs(5));
+        exn::bail!(goose_vector::IoError::internal(
+            "injected stage descriptor failure"
+        ))
+    }
+    fn name(&self) -> &str {
+        self.source.name()
+    }
+    fn schema(&self) -> &Schema {
+        self.source.schema()
+    }
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.source.estimated_size_bytes()
+    }
+    fn plan_morsels(
+        &self,
+        p: Option<&[usize]>,
+        f: &[Expr],
+        m: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+        self.source.plan_morsels(p, f, m)
+    }
+    fn read_morsel(
+        &self,
+        m: &IoMorsel,
+        b: usize,
+    ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+        self.source.read_morsel(m, b)
+    }
+}
+
+#[test]
+fn coordinator_stage_failure_cancels_running_sibling_stages() {
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap(),
+        )],
+    )
+    .unwrap();
+    let (started, sibling_started) = mpsc::channel();
+    let morsels = 1_024;
+    let paced = Arc::new(PacedScan {
+        expected_tenant: Default::default(),
+        expected_cap: None,
+        source: MemoryTableSource::new("paced", schema.clone(), vec![batch.clone(); morsels]),
+        reads: 0.into(),
+        started,
+    });
+    let broken = Arc::new(FailsAfterSiblingStarts {
+        source: MemoryTableSource::new("broken", schema.clone(), vec![batch]),
+        sibling_started: parking_lot::Mutex::new(sibling_started),
+    });
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("paced".into(), paced.clone() as Arc<dyn TableSource>),
+        ("broken".into(), broken as Arc<dyn TableSource>),
+    ]);
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut wire = Vec::new();
+    let mut workers = Vec::new();
+    let mut addrs = Vec::new();
+    let mut cancels = Vec::new();
+    for _ in 0..2 {
+        let worker = WorkerNode::start_with_storage(
+            "127.0.0.1:0",
+            cfg.clone(),
+            Arc::new(PacedStorage(Arc::clone(&paced))),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        addrs.push(listener.local_addr().unwrap().to_string());
+        let count = Arc::new(AtomicUsize::new(0));
+        cancels.push(count.clone());
+        let state = worker.state.clone();
+        let shutdown = stop.clone();
+        wire.push(
+            start_listener(listener, stop.clone(), false, move |msg| {
+                if matches!(msg, WireMessage::CancelJob { .. }) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                handle_worker_request(msg, &state, &shutdown)
+            })
+            .unwrap(),
+        );
+        workers.push(worker);
+    }
+    let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: addrs,
+    });
+    let branch = |table: &str| PhysicalPlan::Exchange {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new(table, schema.clone()),
+        }),
+        partitioning: goose_ir::Partitioning::Single,
+    };
+    let plan = PhysicalPlan::Union {
+        inputs: vec![branch("paced"), branch("broken")],
+        schema: schema.clone(),
+    };
+    let err = Coordinator::default()
+        .execute_plan_cancellable(&plan, &cfg, &catalog, None)
+        .unwrap_err();
+    assert!(err.message.contains("injected"), "{err:?}");
+    let reads = paced.reads.load(Ordering::Relaxed);
+    assert!(
+        reads > 0,
+        "the sibling stage was running when the failure occurred"
+    );
+    // The failure must stop the running sibling on the workers instead of waiting for it.
+    assert!(reads < morsels, "sibling stage ran to completion");
+    assert!(cancels.iter().all(|c| c.load(Ordering::Acquire) > 0));
+    stop.store(true, Ordering::Release);
+    for h in wire {
+        h.thread().unpark();
+        h.join().unwrap();
+    }
+}

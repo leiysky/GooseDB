@@ -1350,9 +1350,18 @@ impl<'a> StageExchanges<'a> {
     }
 
     pub(super) fn record_failure(&self, error: DistributedError) -> DistributedError {
-        let first = self.failure.lock().get_or_insert(error).clone();
+        self.record_first_failure(error).0
+    }
+
+    /// Records `error` unless an earlier failure is already recorded. Returns the recorded
+    /// failure and whether this call recorded it, so exactly one caller cancels the workers.
+    pub(super) fn record_first_failure(&self, error: DistributedError) -> (DistributedError, bool) {
+        let mut failure = self.failure.lock();
+        let first = failure.is_none();
+        let recorded = failure.get_or_insert(error).clone();
+        drop(failure);
         self.cancelled.store(true, Ordering::Release);
-        first
+        (recorded, first)
     }
 }
 

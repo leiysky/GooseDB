@@ -310,6 +310,28 @@ impl RetainedFrames {
         self.jobs.lock().remove(&job);
     }
 
+    /// Releases every frame of a producer attempt that never published its completion record.
+    /// No consumer can select such an attempt, so its hot bytes and spill files would otherwise
+    /// stay pinned until the whole job is cleared.
+    pub(super) fn discard_attempt(&self, job: u64, attempt: u64) {
+        let discarded: Vec<Arc<Frame>> = {
+            let mut jobs = self.jobs.lock();
+            let Some(frames) = jobs.get_mut(&job) else {
+                return;
+            };
+            let discarded = frames
+                .extract_if(|key, _| key.0 == attempt)
+                .map(|(_, frame)| frame)
+                .collect();
+            if frames.is_empty() {
+                jobs.remove(&job);
+            }
+            discarded
+        };
+        // Release reservations and spill readers outside the lock.
+        drop(discarded);
+    }
+
     pub(super) fn write(
         &self,
         job: u64,
@@ -1105,6 +1127,32 @@ mod tests {
         store.clear(1);
         assert_eq!(store.pool.reserved_bytes(), 0);
         assert!(store.read(1, key).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_attempt_frames_release_without_clearing_the_job() {
+        let store = RetainedFrames::new(MemoryPool::new(1 << 20));
+        let cancelled = AtomicBool::new(false);
+        for seq in 0..4 {
+            store
+                .write(1, (7, 0, seq), Arc::new(vec![1; 64]), None, &cancelled)
+                .unwrap();
+        }
+        store
+            .write(1, (8, 0, 0), Arc::new(vec![2; 64]), None, &cancelled)
+            .unwrap();
+        let committed = store.pool.reserved_bytes();
+        store.discard_attempt(1, 7);
+        assert!(store.pool.reserved_bytes() < committed);
+        assert!(store.read(1, (7, 0, 0)).unwrap().is_none());
+        assert_eq!(
+            store.read(1, (8, 0, 0)).unwrap().as_deref(),
+            Some([2; 64].as_slice())
+        );
+        store.discard_attempt(1, 8);
+        store.discard_attempt(2, 8);
+        assert_eq!(store.pool.reserved_bytes(), 0);
+        assert_eq!(store.job_hot_bytes(1), 0);
     }
 
     #[test]

@@ -1537,6 +1537,7 @@ mod tests {
             headers: h,
             body,
             keep_alive: false,
+            http_11: true,
         }
     }
 
