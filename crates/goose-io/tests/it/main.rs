@@ -17,6 +17,7 @@ mod disk_spill;
 mod etl_hardening;
 mod format_edge_cases;
 mod format_spi;
+mod goose_format_edge_cases;
 mod iceberg_compaction;
 mod iceberg_interop;
 // This suite drives the simulated object store, which only `test-utils` builds export.

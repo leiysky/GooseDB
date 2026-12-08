@@ -19,10 +19,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::MutableAlignedSlab;
 use goose_vector::RowVector;
+use goose_vector::Vector;
 
 use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedTableEntry;
@@ -36,6 +38,7 @@ use super::encoding::EncodingChoice;
 use super::io_error;
 use super::paged::write_paged_column;
 use super::paged::PagedColumnMeta;
+use super::schema::micros_to_nanos;
 use super::schema::TableHll;
 use super::DATA_START;
 use crate::adaptive_encoder::EncoderProfile;
@@ -284,6 +287,20 @@ impl BlockSpan {
     }
 }
 
+/// Paged columns and zone-map bounds store timestamps as i64 nanoseconds, which cover
+/// 1677-09-21 to 2262-04-11. A column holding a timestamp outside that range is written in the
+/// block layout, which keeps microseconds, and without bounds.
+fn exceeds_nanosecond_range(vector: &Vector) -> bool {
+    vector.data_type() == DataType::TimestampMicros
+        && (0..vector.len()).any(|row| {
+            !vector.is_null(row)
+                && matches!(
+                    vector.get_scalar(row),
+                    ScalarValue::TimestampMicros(micros) if micros_to_nanos(micros).is_err()
+                )
+        })
+}
+
 fn is_nan(value: &ScalarValue) -> bool {
     match value {
         ScalarValue::Float32(value) => value.is_nan(),
@@ -312,10 +329,12 @@ pub(super) fn write_stripe(
             .get(&field.name)
             .copied()
             .unwrap_or((EncodingChoice::Auto, options.codec));
+        let nanosecond_overflow = exceeds_nanosecond_range(vector);
         let use_paged = !matches!(
             encoding_choice,
             EncodingChoice::Frame | EncodingChoice::Physical(ColumnEncoding::ByteStreamSplit)
-        ) && !matches!(codec_choice, CodecChoice::Explicit(ColumnCodec::Snappy));
+        ) && !matches!(codec_choice, CodecChoice::Explicit(ColumnCodec::Snappy))
+            && !nanosecond_overflow;
         if use_paged {
             let res = write_paged_column(
                 out,
@@ -341,7 +360,7 @@ pub(super) fn write_stripe(
         }
         let mut min: Option<ScalarValue> = None;
         let mut max: Option<ScalarValue> = None;
-        let mut ordered = !matches!(field.data_type, goose_ir::DataType::Variant);
+        let mut ordered = !matches!(field.data_type, DataType::Variant) && !nanosecond_overflow;
         let mut null_count = 0;
         let mut logical_bytes = fixed_bytes(&field.data_type, batch.num_rows);
         for i in 0..batch.num_rows {

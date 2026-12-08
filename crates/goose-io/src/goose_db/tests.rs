@@ -1168,10 +1168,16 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
 
     // 1. Corrupt 1 byte of the newest generation's catalog while keeping both root slots valid.
     //    Open and subsequent append MUST fail with DataCorruption and leave file length untouched
-    //    (never roll back to gen 1 and truncate gen 2's data).
+    //    (never roll back to gen 1 and truncate gen 2's data). The corrupted copy replaces the file
+    //    through a rename: an in-place rewrite of the same length can keep the file's length, inode
+    //    and timestamps (which have coarse granularity) and root slots identical, so the process
+    //    catalog cache would serve the catalog it verified before the corruption. `gen2` keeps the
+    //    old inode open, so the replacement cannot reuse its inode number.
     let mut raw = std::fs::read(&path).unwrap();
     raw[gen2.root.catalog_offset as usize] ^= 0xFF;
-    std::fs::write(&path, raw).unwrap();
+    let replacement = dir.0.join("catalog-no-rollback.goose.corrupt");
+    std::fs::write(&replacement, raw).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
     let open_err =
         GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
             .err()
@@ -1302,6 +1308,149 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
     .expect_err("append onto wrong-slot root must fail without truncating");
     assert_eq!(append_err.code, ErrorCode::DataCorruption);
     assert_eq!(std::fs::metadata(&path_wrong_slot).unwrap().len(), ws_len);
+}
+
+/// Publishes `payload` as the next catalog generation of a local file.
+fn publish_next_generation(path: &Path, payload: &[u8]) {
+    let generation = inspect(path).root.generation + 1;
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, generation, payload).unwrap();
+}
+
+fn inspect_err(path: &Path, context: &str) -> exn::Exn<IoError> {
+    match GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default()) {
+        Ok(_) => panic!("{context}: opened successfully"),
+        Err(err) => err,
+    }
+}
+
+#[test]
+fn reader_that_observed_a_shorter_file_reopens_after_a_concurrent_commit() {
+    let dir = TestDir::new();
+    let path = std::fs::canonicalize(&dir.0).unwrap().join("growing.goose");
+    let first = ints(&[1]);
+    GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
+    // The reader takes the file length, then a writer commits before it reads the root slots.
+    let (reader, len) = LocationReader::open_local(&path).unwrap();
+    let second = ints(&[2]);
+    GooseDb::append_batches(&path, "t", &second.schema, std::slice::from_ref(&second)).unwrap();
+    let location = path.to_string_lossy().into_owned();
+    let stale = GooseDb::inspect_reader(location, reader.clone(), len, Default::default());
+    assert_eq!(
+        stale
+            .err()
+            .expect("the new root points past the stale length")
+            .code,
+        ErrorCode::DataCorruption
+    );
+    let db = GooseDb::inspect_local(&path, reader, len.unwrap(), Default::default()).unwrap();
+    assert_eq!(db.root.generation, 2);
+    assert_eq!(
+        scan(&db.open_table("t", Some("t")).unwrap()),
+        vec![first, second]
+    );
+    // A file that did not change length still fails at once. The corrupted copy gets its own
+    // inode (`db` keeps the old one open) so the process catalog cache cannot serve it.
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[db.root.catalog_offset as usize] ^= 0xFF;
+    let corrupted = dir.0.join("growing.goose.corrupt");
+    std::fs::write(&corrupted, raw).unwrap();
+    std::fs::rename(&corrupted, &path).unwrap();
+    let (reader, len) = LocationReader::open_local(&path).unwrap();
+    let err = GooseDb::inspect_local(&path, reader, len.unwrap(), Default::default())
+        .err()
+        .expect("corrupted catalog");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+fn catalog_row_counts_must_match_their_stripes() {
+    let dir = TestDir::new();
+    let data = ints(&[1, 2, 3]);
+    let create = |name: &str| {
+        let path = dir.0.join(name);
+        GooseDb::append_batches(&path, "t", &data.schema, std::slice::from_ref(&data)).unwrap();
+        path
+    };
+
+    // A snapshot whose table understates its rows would certify a too-small row bound.
+    let path = create("snapshot.goose");
+    let mut owned = inspect(&path).catalog.materialize_owned().unwrap();
+    owned.tables.get_mut("t").unwrap().total_rows = 2;
+    publish_next_generation(&path, &encode_snapshot_fb(&owned).unwrap());
+    let err = inspect_err(&path, "understated snapshot rows");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(err.message.contains("claims 2 rows"), "{}", err.message);
+
+    // An append delta must add exactly the rows its stripes hold.
+    let append = |path: &Path, added_rows: u64| {
+        let db = inspect(path);
+        let owned = db.catalog.materialize_owned().unwrap();
+        let table = &owned.tables["t"];
+        let mut stripe = table.stripes[0].clone();
+        stripe.stripe_id = table.next_stripe_id;
+        let payload = encode_delta_fb(
+            (db.root, db.chain),
+            DeltaMutation::AppendStripes {
+                table_name: "t",
+                stripes: std::slice::from_ref(&stripe),
+                delta_summaries: &table.column_summaries,
+                added_rows,
+                added_storage_bytes: stripe.columns[0].storage_bytes(),
+            },
+        )
+        .unwrap()
+        .expect("a one-delta chain stays below the checkpoint depth");
+        publish_next_generation(path, &payload);
+    };
+    for (name, added_rows) in [
+        ("zero.goose", 0),
+        ("over.goose", 4),
+        ("max.goose", u64::MAX),
+    ] {
+        let path = create(name);
+        append(&path, added_rows);
+        assert_eq!(
+            inspect_err(&path, name).code,
+            ErrorCode::DataCorruption,
+            "added_rows = {added_rows}"
+        );
+    }
+    let path = create("exact.goose");
+    append(&path, 3);
+    let db = inspect(&path);
+    assert_eq!(db.catalog.tables["t"].total_rows, 6);
+    assert_eq!(
+        scan(&db.open_table("t", Some("t")).unwrap()),
+        vec![data.clone(), data]
+    );
+}
+
+#[test]
+fn mistyped_stripe_bounds_fail_pruning_instead_of_dropping_rows() {
+    let dir = TestDir::new();
+    let path = dir.0.join("bounds.goose");
+    let data = ints(&[1, 2, 3]);
+    GooseDb::append_batches(&path, "t", &data.schema, std::slice::from_ref(&data)).unwrap();
+    let mut owned = inspect(&path).catalog.materialize_owned().unwrap();
+    // An Int32 bound on an Int64 column sorts after every Int64 literal by type tag alone.
+    owned.tables.get_mut("t").unwrap().stripes[0].columns[0].min = Some(ScalarValue::Int32(1));
+    publish_next_generation(&path, &encode_snapshot_fb(&owned).unwrap());
+    let source = inspect(&path).open_table("t", Some("t")).unwrap();
+    let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(2)));
+    let Err(err) = source.plan_morsels(None, std::slice::from_ref(&filter), READ_BATCH_ROWS) else {
+        panic!("a mistyped bound is corruption, not a reason to skip the stripe");
+    };
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(source
+        .estimated_equality_rows("id", &ScalarValue::Int64(2))
+        .is_none());
 }
 
 #[test]

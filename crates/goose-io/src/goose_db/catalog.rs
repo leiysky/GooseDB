@@ -907,7 +907,15 @@ impl<'a> ColumnChunkView<'a> {
         }
     }
 
-    pub(super) fn stats(&self) -> Result<ColumnStats, IoError> {
+    /// Zone-map bounds for a column of `data_type`. Bounds of another type, NaN bounds and
+    /// `min > max` are rejected so pruning never compares a literal with a misread bound.
+    pub(super) fn stats(&self, data_type: &DataType) -> Result<ColumnStats, IoError> {
+        let stats = self.decode_stats()?;
+        validate_minmax_bounds(stats.min.as_ref(), stats.max.as_ref(), data_type)?;
+        Ok(stats)
+    }
+
+    fn decode_stats(&self) -> Result<ColumnStats, IoError> {
         let min = pool_slice(self.batch.min_scalars(), self.chunk_idx)?
             .map(|b| decode_scalar_bound(b, false))
             .transpose()?
@@ -1030,8 +1038,7 @@ impl<'a> ColumnChunkView<'a> {
                 "Invalid Goose logical column length"
             ));
         }
-        let st = self.stats()?;
-        validate_minmax_bounds(st.min.as_ref(), st.max.as_ref(), &field.data_type)?;
+        self.stats(&field.data_type)?;
         if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), self.chunk_idx_u32()) {
             let codec = ColumnCodec::from_u8(b.codec())?;
             let encoding = ColumnEncoding::from_u8(b.encoding())?;
@@ -1065,7 +1072,7 @@ impl<'a> ColumnChunkView<'a> {
     }
 
     pub(super) fn to_owned_meta(self) -> Result<ColumnChunkMeta, IoError> {
-        let st = self.stats()?;
+        let st = self.decode_stats()?;
         let idx = self.chunk_idx_u32();
         let layout = if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), idx) {
             let codec = ColumnCodec::from_u8(b.codec())?;
@@ -1226,10 +1233,11 @@ fn encode_write_options_fb<'a>(
     ))
 }
 
+/// Validates a stripe batch's parallel arrays and returns its stripe count and total row count.
 pub(super) fn validate_stripe_batch(
     batch: fb::StripeBatch<'_>,
     expected_cols: usize,
-) -> Result<usize, IoError> {
+) -> Result<(usize, u64), IoError> {
     let s = batch.stripe_ids().map_or(0, |v| v.len());
     let rows_vec = batch.stripe_rows();
     if rows_vec.map_or(0, |v| v.len()) != s {
@@ -1238,7 +1246,7 @@ pub(super) fn validate_stripe_batch(
         ));
     }
     if s == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let c = batch.num_columns() as usize;
     if c != expected_cols {
@@ -1254,6 +1262,8 @@ pub(super) fn validate_stripe_batch(
             "Goose StripeBatch chunk count exceeds u32"
         ));
     }
+    // Each stripe holds at most `MAX_STRIPE_ROWS` rows and `n` fits in u32, so the sum fits u64.
+    let mut rows = 0u64;
     if let Some(rv) = rows_vec {
         for i in 0..s {
             let r = rv.get(i);
@@ -1262,6 +1272,7 @@ pub(super) fn validate_stripe_batch(
                     "Invalid Goose stripe row count in StripeBatch"
                 ));
             }
+            rows += r;
         }
     }
     let check_len = |got: usize, name: &str| -> Result<(), IoError> {
@@ -1368,7 +1379,7 @@ pub(super) fn validate_stripe_batch(
             prev = Some(idx);
         }
     }
-    Ok(s)
+    Ok((s, rows))
 }
 
 // =============================================================================
@@ -1415,10 +1426,17 @@ fn parse_table_location(
                 .collect()
         })
         .unwrap_or_default();
-    let stripe_count = match entry.stripes() {
+    let (stripe_count, stripe_rows) = match entry.stripes() {
         Some(batch) => validate_stripe_batch(batch, ir_schema.len())?,
-        None => 0,
+        None => (0, 0),
     };
+    // Planning treats `total_rows` as an exact count and an upper bound for overflow proofs.
+    if stripe_rows != entry.total_rows() {
+        exn::bail!(IoError::data_corruption(format!(
+            "Goose table '{name}' claims {} rows but its stripes hold {stripe_rows}",
+            entry.total_rows()
+        )));
+    }
     let mut column_summaries = Vec::with_capacity(ir_schema.len());
     if let Some(fb_sums) = entry.column_summaries() {
         if fb_sums.len() != ir_schema.len() {
@@ -1573,9 +1591,10 @@ pub(super) fn read_catalog(
                     let table = tables.get_mut(name).ok_or_else(|| {
                         IoError::data_corruption("Goose delta appends stripes to an unknown table")
                     })?;
-                    let added_stripes = match op.stripes() {
+                    let (added_stripes, added_rows) = match op.stripes() {
                         Some(batch) => {
-                            let count = validate_stripe_batch(batch, table.ir_schema.len())?;
+                            let (count, rows) =
+                                validate_stripe_batch(batch, table.ir_schema.len())?;
                             if let Some(ids) = batch.stripe_ids() {
                                 for j in 0..count {
                                     if ids.get(j) != table.next_stripe_id {
@@ -1589,10 +1608,16 @@ pub(super) fn read_catalog(
                                         })?;
                                 }
                             }
-                            count
+                            (count, rows)
                         }
-                        None => 0,
+                        None => (0, 0),
                     };
+                    if added_rows != op.added_rows() {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Goose delta claims {} added rows but its stripes hold {added_rows}",
+                            op.added_rows()
+                        )));
+                    }
                     if added_stripes > 0 {
                         table.stripe_runs.push(StripeRun {
                             seg_idx,
@@ -1603,7 +1628,10 @@ pub(super) fn read_catalog(
                         });
                         table.total_stripes += added_stripes;
                     }
-                    table.total_rows = table.total_rows.saturating_add(op.added_rows());
+                    table.total_rows =
+                        table.total_rows.checked_add(added_rows).ok_or_else(|| {
+                            IoError::data_corruption("Goose table row count overflow")
+                        })?;
                     table.total_storage_bytes = table
                         .total_storage_bytes
                         .saturating_add(op.added_storage_bytes());

@@ -500,8 +500,11 @@ impl<'a> Input<'a> {
     }
 }
 
+/// Writes a validity bitmap only when some row is NULL. The stripe writer charges bitmap bytes
+/// to the column's logical size only for actual NULLs, and the reader requires them whenever
+/// the bitmap is present, so an all-valid bitmap must not be written.
 fn put_validity(out: &mut Vec<u8>, vector: &Vector) -> u8 {
-    if !vector.may_have_nulls() {
+    if !vector.may_have_nulls() || !(0..vector.len()).any(|row| vector.is_null(row)) {
         return 0;
     }
     for start in (0..vector.len()).step_by(8) {

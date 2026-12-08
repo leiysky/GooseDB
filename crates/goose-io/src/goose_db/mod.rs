@@ -158,6 +158,9 @@ const ROOT_SLOTS: usize = 2;
 const DATA_START: u64 = (ROOT_SLOTS * ROOT_BYTES) as u64;
 const MAX_CATALOG_BYTES: usize = 64 << 20;
 const REMOTE_TAIL_BYTES: u64 = 65_536;
+/// Opens of a local file that grows while it is read. Each retry follows a commit that landed
+/// between taking the file length and reading the root slots.
+const LOCAL_OPEN_ATTEMPTS: usize = 4;
 const FRAGMENT_TABLE: &str = "data";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1010,15 +1013,39 @@ impl GooseDb {
         credentials: StorageCredentials,
     ) -> Result<Self, IoError> {
         let (reader, len) = LocationReader::open(location, credentials.clone())?;
-        let location = if len.is_some() {
-            std::fs::canonicalize(local_path_from_location(location)?)
-                .map_err(io_error)?
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            location.to_owned()
+        let Some(len) = len else {
+            return Self::inspect_reader(location.to_owned(), reader, None, credentials);
         };
-        Self::inspect_reader(location, reader, len, credentials)
+        let path = std::fs::canonicalize(local_path_from_location(location)?).map_err(io_error)?;
+        Self::inspect_local(&path, reader, len, credentials)
+    }
+
+    /// Reads the committed catalog of a local file that a concurrent writer may extend. A writer
+    /// syncs its data and footer before it publishes the root slot, so a root pointing past the
+    /// length this reader observed belongs to a newer commit, and reopening the file reads it.
+    /// A file whose length is unchanged fails immediately.
+    fn inspect_local(
+        path: &Path,
+        mut reader: LocationReader,
+        mut len: u64,
+        credentials: StorageCredentials,
+    ) -> Result<Self, IoError> {
+        let location = path.to_string_lossy().into_owned();
+        let mut attempts = 1;
+        loop {
+            match Self::inspect_reader(location.clone(), reader, Some(len), credentials.clone()) {
+                Err(_)
+                    if attempts < LOCAL_OPEN_ATTEMPTS
+                        && std::fs::metadata(path).is_ok_and(|m| m.len() != len) =>
+                {
+                    attempts += 1;
+                    let (next, next_len) = LocationReader::open_local(path)?;
+                    reader = next;
+                    len = next_len.ok_or_else(|| IoError::internal("Missing Goose file size"))?;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Opens an existing database backed by an explicit [`ObjectStore`] and reads its committed
@@ -2088,10 +2115,15 @@ impl GooseTableSource {
                 "Goose stage catalog schema does not match planned schema"
             ));
         }
-        let stripe_count = match fb_table.stripes() {
+        let (stripe_count, stripe_rows) = match fb_table.stripes() {
             Some(batch) => catalog::validate_stripe_batch(batch, ir_schema.len())?,
-            None => 0,
+            None => (0, 0),
         };
+        if stripe_rows != fb_table.total_rows() {
+            exn::bail!(IoError::data_corruption(
+                "Goose stage catalog row count does not match its stripes"
+            ));
+        }
         let loc = catalog::TableLocation {
             name: scan.table_name.clone(),
             schema: parsed_schema,
@@ -2154,7 +2186,9 @@ impl GooseTableSource {
         }
         let mut stats = Vec::with_capacity(self.schema.len());
         for i in 0..self.schema.len() {
-            stats.push(Some(stripe.column(i)?.stats()?));
+            stats.push(Some(
+                stripe.column(i)?.stats(&self.schema.field(i).data_type)?,
+            ));
         }
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
     }
@@ -2341,7 +2375,7 @@ fn estimate_stripe_surviving_rows(
         let orig_col = needed[*local_col];
         let col_type = &schema.field(orig_col).data_type;
         let col_view = sv.column(orig_col).ok();
-        let col_stats = col_view.as_ref().and_then(|c| c.stats().ok());
+        let col_stats = col_view.as_ref().and_then(|c| c.stats(col_type).ok());
         let col_ndv = col_view
             .as_ref()
             .and_then(|c| c.distinct_count())
@@ -3979,7 +4013,7 @@ impl GooseTableSource {
         for s_idx in 0..num_stripes {
             let sv = tv.stripe(s_idx).ok()?;
             let col = sv.column(index).ok()?;
-            let st = col.stats().ok()?;
+            let st = col.stats(&self.schema.field(index).data_type).ok()?;
             let lo = scalar_to_ordered_i128(st.min.as_ref()?)?;
             let hi = scalar_to_ordered_i128(st.max.as_ref()?)?;
             if lo > hi || (s_idx > 0 && (lo < prev_lo || hi < prev_hi)) {
@@ -4108,7 +4142,7 @@ impl TableSource for GooseTableSource {
             .catalog
             .stripe_by_loc(gm.stripe_run, gm.stripe_local_idx)
             .ok()?;
-        let st = sv.column(stripe_col).ok()?.stats().ok()?;
+        let st = sv.column(stripe_col).ok()?.stats(&field.data_type).ok()?;
         if st.null_count != Some(0) {
             return None;
         }
@@ -4173,7 +4207,7 @@ impl TableSource for GooseTableSource {
         for s_idx in 0..tv.num_stripes() {
             let sv = tv.stripe(s_idx).ok()?;
             let col = sv.column(index).ok()?;
-            let st = col.stats().ok()?;
+            let st = col.stats(&self.schema.field(index).data_type).ok()?;
             let rows = sv.num_rows().checked_sub(st.null_count?)?;
             if rows == 0 {
                 continue;
@@ -4819,6 +4853,9 @@ impl GooseFileWriter {
             ..
         } = self;
         drop(file);
+        // Appends and compaction edit the current file in place under this lock; replacing the
+        // file without it would orphan a concurrent commit in the unlinked inode.
+        let _lock = lock_sink_target(&path)?;
         staging.publish(&path)?;
         crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
         Ok(GooseWriteSummary {
