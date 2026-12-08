@@ -15,8 +15,15 @@
 //! Self-contained reference semantics for scalar functions and numeric casts.
 //!
 //! The oracle evaluates these instead of the engine's function kernels, so a kernel defect
-//! cannot hide behind shared code. Each entry point returns `None` for argument types it does
-//! not model, and the caller then falls back to the function registry.
+//! cannot hide behind shared code. The references encode the intended SQL semantics; the unit
+//! tests check that the engine agrees and that every argument type the binder produces for a
+//! modeled function is covered. The few unmodeled inputs listed in the tests' expected
+//! fallbacks (Variant values, text compared with a date, and the text form of dates outside
+//! years 0000-9999) return `None`, and the caller then uses the function registry.
+//!
+//! [`cast`] models integer-to-integer, float-to-integer and text-to-number conversions. Every
+//! other cast, including those the binder inserts to coerce function arguments, still uses
+//! [`ScalarValue::cast_to`], which the engine shares.
 
 use std::cmp::Ordering;
 
@@ -125,27 +132,34 @@ fn round_to_integer(x: f64) -> Option<i128> {
     })
 }
 
-/// Parses an optionally signed run of ASCII digits after trimming whitespace. Digits are
-/// consumed left to right, and the first digit that leaves `min..=max` reports overflow
-/// (`Err(true)`) even when an invalid character follows; anything else that is not a digit
-/// reports `Err(false)`. Unsigned targets do not accept a minus sign.
+/// Parses SQL integer text: surrounding whitespace, an optional sign and ASCII digits.
+/// Malformed text is invalid input (`Err(false)`) even when its leading digits already exceed
+/// the target, and a well-formed number outside `min..=max` overflows (`Err(true)`).
 fn parse_integer(text: &str, min: i128, max: i128) -> Result<i128, bool> {
     let text = text.trim();
-    let (negative, digits) = match text.as_bytes() {
-        [] | [b'+' | b'-'] => return Err(false),
-        [b'+', ..] => (false, &text[1..]),
-        [b'-', ..] if min < 0 => (true, &text[1..]),
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    let mut value = 0i128;
-    for ch in digits.chars() {
-        let digit = i128::from(ch.to_digit(10).ok_or(false)?);
-        value = value * 10 + if negative { -digit } else { digit };
-        if value < min || value > max {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(false);
+    }
+    let bound = max.max(-min);
+    let mut magnitude = 0i128;
+    for byte in digits.bytes() {
+        magnitude = magnitude * 10 + i128::from(byte - b'0');
+        if magnitude > bound {
             return Err(true);
         }
     }
-    Ok(value)
+    // `-0` is zero, so it converts to unsigned targets as well.
+    let value = if negative { -magnitude } else { magnitude };
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(true)
+    }
 }
 
 fn integer(value: &ScalarValue) -> Option<i128> {
@@ -236,7 +250,11 @@ fn numeric_unary(func: ScalarFunc, values: &[ScalarValue], target: &DataType) ->
             *p,
             *s,
         ),
-        ScalarValue::Decimal128(c, p, s) if (0..=38).contains(s) => {
+        ScalarValue::Decimal128(c, _, s) if (0..=38).contains(s) => {
+            // The result has scale 0 and the precision the binder assigned.
+            let DataType::Decimal(precision, 0) = *target else {
+                return Ok(None);
+            };
             let unit = 10i128.pow(*s as u32);
             let (whole, fraction) = (c / unit, c % unit);
             let rounded = match func {
@@ -244,7 +262,12 @@ fn numeric_unary(func: ScalarFunc, values: &[ScalarValue], target: &DataType) ->
                 Ceil if fraction > 0 => whole + 1,
                 _ => whole,
             };
-            ScalarValue::Decimal128(rounded, *p, 0)
+            if rounded.unsigned_abs() >= 10u128.pow(u32::from(precision.min(38))) {
+                exn::bail!(TestUtilError::overflow(format!(
+                    "{rounded} overflows {target}"
+                )));
+            }
+            ScalarValue::Decimal128(rounded, precision, 0)
         }
         other => match (integer(other), integer_range(&other.data_type())) {
             // The magnitude of a signed minimum exceeds the type's maximum.
@@ -261,6 +284,7 @@ fn numeric_unary(func: ScalarFunc, values: &[ScalarValue], target: &DataType) ->
     Ok(Some(result))
 }
 
+/// SIGN(NaN) is 0: NaN is neither positive nor negative, and the result type has no NaN.
 fn float_sign(x: f64) -> i32 {
     if x > 0.0 {
         1
@@ -303,22 +327,76 @@ fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Re
 // ---------------------------------------------------------------------------------------------
 // Comparison functions
 
-/// SQL ordering of two values of the same type: NaN equals NaN and sorts above every number,
-/// and `-0.0` equals `0.0`. `None` when the types differ or are not modeled.
+/// SQL ordering of two values: NaN equals NaN and sorts above every number, and `-0.0` equals
+/// `0.0`. Integers and decimals compare exactly with each other and with floats, except that
+/// a decimal compares with a float as the nearest double. A date is midnight of its day when
+/// compared with a timestamp. `None` for pairs that are not modeled.
 fn compare(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     use ScalarValue as V;
     Some(match (a, b) {
         (V::Boolean(x), V::Boolean(y)) => x.cmp(y),
-        (V::Float32(x), V::Float32(y)) => float_order(f64::from(*x), f64::from(*y)),
-        (V::Float64(x), V::Float64(y)) => float_order(*x, *y),
-        (V::Decimal128(x, _, s), V::Decimal128(y, _, t)) if s == t => x.cmp(y),
         (V::Utf8(x), V::Utf8(y)) => x.as_bytes().cmp(y.as_bytes()),
         (V::Binary(x), V::Binary(y)) => x.cmp(y),
-        (V::Date32(x), V::Date32(y)) => x.cmp(y),
-        (V::TimestampMicros(x), V::TimestampMicros(y)) => x.cmp(y),
-        _ if a.data_type() == b.data_type() => integer(a)?.cmp(&integer(b)?),
-        _ => return None,
+        _ if temporal_micros(a).is_some() => temporal_micros(a)?.cmp(&temporal_micros(b)?),
+        _ => match (float(a), float(b)) {
+            (Some(x), Some(y)) => float_order(x, y),
+            (None, Some(y)) => exact_float_order(exact(a)?, y),
+            (Some(x), None) => exact_float_order(exact(b)?, x).reverse(),
+            (None, None) => exact_order(exact(a)?, exact(b)?),
+        },
     })
+}
+
+/// Widens a float to `f64`, which is exact for `f32`.
+fn float(value: &ScalarValue) -> Option<f64> {
+    match value {
+        ScalarValue::Float32(x) => Some(f64::from(*x)),
+        ScalarValue::Float64(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// An integer or decimal as `(coefficient, scale)`.
+fn exact(value: &ScalarValue) -> Option<(i128, i8)> {
+    match value {
+        ScalarValue::Decimal128(c, _, s) if (0..=38).contains(s) => Some((*c, *s)),
+        other => Some((integer(other)?, 0)),
+    }
+}
+
+/// Compares `c1 / 10^s1` with `c2 / 10^s2` by their floors and then by their fractions scaled
+/// to 38 digits, which avoids overflowing a common scale.
+fn exact_order((c1, s1): (i128, i8), (c2, s2): (i128, i8)) -> Ordering {
+    let split = |c: i128, s: i8| {
+        let unit = 10i128.pow(s as u32);
+        (
+            c.div_euclid(unit),
+            c.rem_euclid(unit) * 10i128.pow(38 - s as u32),
+        )
+    };
+    split(c1, s1).cmp(&split(c2, s2))
+}
+
+/// Orders an integer exactly against a float, and a decimal as its nearest double.
+fn exact_float_order((c, s): (i128, i8), y: f64) -> Ordering {
+    if s != 0 {
+        // Rust's float parser rounds decimal text to the nearest double.
+        let x: f64 = format!("{c}e-{s}").parse().expect("decimal text");
+        return float_order(x, y);
+    }
+    // Every integer operand lies strictly inside +-2^64, where `floor` is exact.
+    let limit = 2f64.powi(64);
+    if y.is_nan() || y >= limit {
+        return Ordering::Less;
+    }
+    if y <= -limit {
+        return Ordering::Greater;
+    }
+    let floor = y.floor();
+    match c.cmp(&(floor as i128)) {
+        Ordering::Equal if y > floor => Ordering::Less,
+        order => order,
+    }
 }
 
 fn float_order(x: f64, y: f64) -> Ordering {
@@ -411,12 +489,22 @@ fn texts(values: &[ScalarValue]) -> Option<Vec<Option<&str>>> {
 }
 
 fn concat(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
+    if func == ScalarFunc::Concat {
+        // CONCAT accepts any type, formats each value as text and skips NULLs.
+        let mut out = String::new();
+        for value in values.iter().filter(|value| !value.is_null()) {
+            let Some(text) = display(value) else {
+                return Ok(None);
+            };
+            out.push_str(&text);
+        }
+        return bounded(out);
+    }
     let Some(parts) = texts(values) else {
         return Ok(None);
     };
     match (func, parts.as_slice()) {
-        // CONCAT skips NULLs, and `||` propagates them.
-        (ScalarFunc::Concat, _) => bounded(parts.iter().flatten().copied().collect()),
+        // `||` propagates NULLs.
         (ScalarFunc::ConcatStrict, [Some(a), Some(b)]) => bounded(format!("{a}{b}")),
         (ScalarFunc::ConcatStrict, [_, _]) => null(target),
         // CONCAT_WS returns NULL only for a NULL separator and skips NULL values.
@@ -427,6 +515,64 @@ fn concat(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Refere
         }
         _ => Ok(None),
     }
+}
+
+/// Text form of a value: shortest round-trip digits for floats, every scale digit for
+/// decimals, `\x` and lowercase hex for bytes, and ISO dates and timestamps with trailing
+/// fractional zeros removed. Variants are not modeled, nor are dates and timestamps outside
+/// years 0000-9999, whose extended-year notation is not part of the reference.
+fn display(value: &ScalarValue) -> Option<String> {
+    use std::fmt::Write;
+    Some(match value {
+        ScalarValue::Utf8(text) => text.clone(),
+        ScalarValue::Boolean(b) => b.to_string(),
+        ScalarValue::Float32(x) => x.to_string(),
+        ScalarValue::Float64(x) => x.to_string(),
+        ScalarValue::Decimal128(c, _, s) if (0..=38).contains(s) => {
+            let unit = 10u128.pow(*s as u32);
+            let (whole, fraction) = (c.unsigned_abs() / unit, c.unsigned_abs() % unit);
+            let sign = if *c < 0 { "-" } else { "" };
+            if *s == 0 {
+                format!("{sign}{whole}")
+            } else {
+                format!("{sign}{whole}.{fraction:0width$}", width = *s as usize)
+            }
+        }
+        ScalarValue::Date32(days) => date_text(i64::from(*days))?,
+        ScalarValue::TimestampMicros(micros) => {
+            let (days, time) = split_micros(i128::from(*micros));
+            let seconds = time / 1_000_000;
+            let mut out = format!(
+                "{} {:02}:{:02}:{:02}",
+                date_text(days)?,
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            );
+            let fraction = format!("{:06}", time % 1_000_000);
+            let fraction = fraction.trim_end_matches('0');
+            if !fraction.is_empty() {
+                out.push('.');
+                out.push_str(fraction);
+            }
+            out
+        }
+        ScalarValue::Binary(bytes) => {
+            let mut out = String::from("\\x");
+            for byte in bytes {
+                write!(out, "{byte:02x}").expect("write to String");
+            }
+            out
+        }
+        other => integer(other)?.to_string(),
+    })
+}
+
+fn date_text(days: i64) -> Option<String> {
+    let (year, month, day) = civil(days);
+    (0..=9999)
+        .contains(&year)
+        .then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 fn text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
@@ -462,7 +608,8 @@ fn text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Referenc
     Ok(Some(Utf8(result)))
 }
 
-/// Trims Unicode whitespace, or any character of `set` when one is given.
+/// Trims any character of `set`, or by default every Unicode whitespace character (such as
+/// U+3000), since text in any script may be padded with its own spaces.
 fn trim(s: &str, set: Option<&str>, func: ScalarFunc) -> String {
     let strip = |ch: char| set.map_or(ch.is_whitespace(), |set| set.chars().any(|c| c == ch));
     let chars: Vec<char> = s.chars().collect();
@@ -481,7 +628,8 @@ fn trim(s: &str, set: Option<&str>, func: ScalarFunc) -> String {
 }
 
 /// Positions count characters from 1; a negative start counts back from the end. A negative
-/// length selects the characters before the start, and the range is clipped to the string.
+/// length selects the characters before the start, as the SQL reference documents for
+/// SUBSTRING, and the range is clipped to the string.
 fn substring(s: &str, start: i64, len: Option<i64>) -> String {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len() as i128;
@@ -773,6 +921,11 @@ fn temporal_output(micros: i128, target: &DataType) -> Reference {
     Ok(Some(result))
 }
 
+/// An unrecognized unit or field name is invalid SQL, not a NULL result.
+fn unknown_unit(unit: &str) -> TestUtilError {
+    TestUtilError::invalid_sql(format!("Unsupported temporal unit '{unit}'"))
+}
+
 fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Reference {
     use ScalarFunc::*;
     use ScalarValue::Date32;
@@ -790,14 +943,18 @@ fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Refe
                 _ => day as i32,
             })))
         }
-        (DatePart, [Utf8(part), value]) => match (Part::parse(part), temporal_micros(value)) {
-            (Some(part), Some(micros)) => Ok(Some(Int64(part.extract(micros)))),
-            _ => Ok(None),
-        },
-        (DateTrunc, [Utf8(unit), value]) => {
-            let (Some(unit), Some(micros)) = (Unit::parse(unit), temporal_micros(value)) else {
+        (DatePart, [Utf8(part), value]) => {
+            let Some(micros) = temporal_micros(value) else {
                 return Ok(None);
             };
+            let part = Part::parse(part).ok_or_else(|| unknown_unit(part))?;
+            Ok(Some(Int64(part.extract(micros))))
+        }
+        (DateTrunc, [Utf8(unit), value]) => {
+            let Some(micros) = temporal_micros(value) else {
+                return Ok(None);
+            };
+            let unit = Unit::parse(unit).ok_or_else(|| unknown_unit(unit))?;
             let start = if unit == Unit::Week {
                 let (days, _) = split_micros(micros);
                 i128::from(days - iso_weekday(days) + 1) * MICROS_PER_DAY
@@ -810,9 +967,10 @@ fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Refe
             temporal_output(start, target)
         }
         (DateAdd, [Utf8(unit), Int64(count), value]) => {
-            let (Some(unit), Some(micros)) = (Unit::parse(unit), temporal_micros(value)) else {
+            let Some(micros) = temporal_micros(value) else {
                 return Ok(None);
             };
+            let unit = Unit::parse(unit).ok_or_else(|| unknown_unit(unit))?;
             let shifted = if let Some(width) = unit.micros() {
                 micros + width * i128::from(*count)
             } else {
@@ -823,13 +981,10 @@ fn temporal(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Refe
             temporal_output(shifted, target)
         }
         (DateDiff, [Utf8(unit), start, end]) => {
-            let (Some(unit), Some(start), Some(end)) = (
-                Unit::parse(unit),
-                temporal_micros(start),
-                temporal_micros(end),
-            ) else {
+            let (Some(start), Some(end)) = (temporal_micros(start), temporal_micros(end)) else {
                 return Ok(None);
             };
+            let unit = Unit::parse(unit).ok_or_else(|| unknown_unit(unit))?;
             // Count the unit boundaries crossed. Weeks start on Monday, and day -3
             // (1969-12-29) is a Monday, so `monday + 3` is a multiple of seven.
             let index = |micros: i128| match unit {

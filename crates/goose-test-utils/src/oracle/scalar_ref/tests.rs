@@ -692,7 +692,7 @@ fn numeric_casts_match_every_cast_path() {
 fn numeric_casts_match_independent_expectations() {
     use DataType::*;
     use ScalarValue as V;
-    let cases: [(V, DataType, Outcome); 20] = [
+    let cases: [(V, DataType, Outcome); 23] = [
         (f(2.5), Int32, Ok(V::Int32(3))),
         (f(-2.5), Int32, Ok(V::Int32(-3))),
         (f(0.49999999999999994), Int64, Ok(V::Int64(0))),
@@ -715,7 +715,12 @@ fn numeric_casts_match_independent_expectations() {
         (V::UInt64(u64::MAX), Int64, Err(ErrorCode::Overflow)),
         (s(" 42 "), Int8, Ok(V::Int8(42))),
         (s("+7"), UInt8, Ok(V::UInt8(7))),
-        (s("-0"), UInt8, Err(ErrorCode::TypeMismatch)),
+        // Negative zero is zero, so unsigned targets accept it.
+        (s("-0"), UInt8, Ok(V::UInt8(0))),
+        (s("-1"), UInt64, Err(ErrorCode::Overflow)),
+        // Malformed text is invalid input even when its leading digits are out of range.
+        (s("300x"), Int8, Err(ErrorCode::TypeMismatch)),
+        (s("25x"), UInt8, Err(ErrorCode::TypeMismatch)),
         (s("-128"), Int8, Ok(V::Int8(-128))),
         (s("128"), Int8, Err(ErrorCode::Overflow)),
         (s("1.5"), Int32, Err(ErrorCode::TypeMismatch)),
@@ -732,6 +737,339 @@ fn numeric_casts_match_independent_expectations() {
             "CAST({value:?} AS {target}): expected {expected:?}, reference {reference:?}, scalar {scalar:?}"
         );
     }
+}
+
+/// Every function that `reference_scalar` models.
+const MODELED: [ScalarFunc; 37] = {
+    use ScalarFunc::*;
+    [
+        Abs,
+        Ceil,
+        Floor,
+        Trunc,
+        Sign,
+        Sqrt,
+        Exp,
+        Ln,
+        Log10,
+        Log2,
+        Power,
+        NullIf,
+        Greatest,
+        Least,
+        Concat,
+        ConcatStrict,
+        ConcatWs,
+        Trim,
+        Ltrim,
+        Rtrim,
+        Substring,
+        Replace,
+        Left,
+        Right,
+        Reverse,
+        Repeat,
+        SplitPart,
+        Strpos,
+        Lpad,
+        Rpad,
+        ExtractYear,
+        ExtractMonth,
+        ExtractDay,
+        DatePart,
+        DateTrunc,
+        DateDiff,
+        DateAdd,
+    ]
+};
+
+/// Binder-produced argument types that deliberately reach the registry, with the reason.
+fn expected_fallback(func: ScalarFunc, types: &[DataType]) -> Option<&'static str> {
+    use ScalarFunc::*;
+    match (func, types) {
+        (Concat | NullIf | Greatest | Least, _) if types.contains(&DataType::Variant) => {
+            Some("Variant values have no reference ordering or text form")
+        }
+        (NullIf, [DataType::Utf8, DataType::Date32]) => {
+            Some("text compared with a date is first parsed as a date, which is not modeled")
+        }
+        _ => None,
+    }
+}
+
+struct Catalog(goose_ir::Schema);
+
+impl goose_sql::SchemaProvider for Catalog {
+    fn table_schema(&self, name: &str) -> Option<goose_ir::Schema> {
+        (name == "t").then(|| self.0.clone())
+    }
+}
+
+/// One column per argument type family, with a non-NULL sample value.
+fn sample_columns() -> Vec<(&'static str, ScalarValue)> {
+    use ScalarValue::*;
+    let variant = Utf8("x".to_owned()).cast_to(&DataType::Variant).unwrap();
+    vec![
+        ("c_i8", Int8(-7)),
+        ("c_i16", Int16(300)),
+        ("c_i32", Int32(-70_000)),
+        ("c_i64", Int64(5_000_000_000)),
+        ("c_u8", UInt8(200)),
+        ("c_u16", UInt16(60_000)),
+        ("c_u32", UInt32(4_000_000_000)),
+        ("c_u64", UInt64(10_000_000_000_000_000_000)),
+        ("c_f32", Float32(2.5)),
+        ("c_f64", Float64(-1.25)),
+        ("c_dec", Decimal128(12_345, 10, 2)),
+        ("c_wide", Decimal128(-5, 38, 10)),
+        ("c_s", Utf8("  héllo, wörld 日本 ".to_owned())),
+        ("c_d", Date32(19_782)),
+        // 2024-02-29 12:34:56.789012
+        ("c_ts", TimestampMicros(1_709_210_096_789_012)),
+        ("c_b", Boolean(true)),
+        ("c_bin", Binary(b"ab\x01".to_vec())),
+        ("c_v", variant),
+    ]
+}
+
+/// SQL expressions over every argument type family each modeled function accepts. Pairs of
+/// numeric columns without a common type fail to bind and are skipped.
+fn binder_expressions() -> (Vec<String>, Vec<String>) {
+    let numerics = [
+        "c_i8", "c_i16", "c_i32", "c_i64", "c_u8", "c_u16", "c_u32", "c_u64", "c_f32", "c_f64",
+        "c_dec", "c_wide",
+    ];
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    for x in numerics {
+        for func in [
+            "ABS", "CEIL", "FLOOR", "TRUNC", "SIGN", "SQRT", "EXP", "LN", "LOG10", "LOG2",
+        ] {
+            required.push(format!("{func}({x})"));
+        }
+        required.push(format!("POWER({x}, 2)"));
+        required.push(format!("POWER(2, {x})"));
+        for y in numerics {
+            for func in ["NULLIF", "GREATEST", "LEAST"] {
+                optional.push(format!("{func}({x}, {y})"));
+            }
+        }
+    }
+    let others = [
+        ("c_s", "c_s"),
+        ("c_d", "c_d"),
+        ("c_d", "c_ts"),
+        ("c_ts", "c_d"),
+        ("c_ts", "c_ts"),
+        ("c_b", "c_b"),
+        ("c_bin", "c_bin"),
+        ("c_v", "c_v"),
+        ("c_v", "c_i32"),
+        ("c_s", "c_d"),
+    ];
+    for (x, y) in others {
+        required.push(format!("NULLIF({x}, {y})"));
+    }
+    // GREATEST and LEAST have no common type for a variant and an integer, and coercing the
+    // sample text to a date would fail before the function runs.
+    for (x, y) in &others[..8] {
+        required.push(format!("GREATEST({x}, {y})"));
+        required.push(format!("LEAST({x}, {y}, {x})"));
+    }
+    for (name, _) in sample_columns() {
+        required.push(format!("CONCAT(c_s, {name}, NULL)"));
+        required.push(format!("CONCAT_WS(', ', c_s, {name})"));
+    }
+    required.extend(
+        [
+            "CONCAT()",
+            "c_s || c_s",
+            "c_s || 'x'",
+            "CONCAT_WS(c_s, 'a', NULL, 'b')",
+            "TRIM(c_s)",
+            "TRIM(BOTH ' h' FROM c_s)",
+            "TRIM(LEADING ' ' FROM c_s)",
+            "TRIM(TRAILING ' 本' FROM c_s)",
+            "LTRIM(c_s)",
+            "RTRIM(c_s, ' 本')",
+            "SUBSTRING(c_s, c_i8)",
+            "SUBSTRING(c_s, c_i32, c_u16)",
+            "SUBSTR(c_s, 3, 4)",
+            "SUBSTRING(c_s FROM 2 FOR 3)",
+            "LEFT(c_s, c_i16)",
+            "RIGHT(c_s, c_u8)",
+            "LEFT(c_s, -3)",
+            "REPLACE(c_s, 'l', 'LL')",
+            "REVERSE(c_s)",
+            "REPEAT(c_s, c_u8)",
+            "SPLIT_PART(c_s, ',', c_i32)",
+            "SPLIT_PART(c_s, ' ', 3)",
+            "STRPOS(c_s, 'l')",
+            "POSITION('wö' IN c_s)",
+            "INSTR(c_s, '日')",
+            "LPAD(c_s, 30)",
+            "LPAD(c_s, c_u8, '*')",
+            "RPAD(c_s, 25, 'xy')",
+            "DATE_PART(c_s, c_d)",
+            "DATE_TRUNC(c_s, c_ts)",
+            "DATE_TRUNC('month', '2024-02-29')",
+        ]
+        .map(String::from),
+    );
+    for value in ["c_d", "c_ts"] {
+        for field in [
+            "YEAR",
+            "MONTH",
+            "DAY",
+            "QUARTER",
+            "WEEK",
+            "DOW",
+            "ISODOW",
+            "DOY",
+            "HOUR",
+            "MINUTE",
+            "SECOND",
+            "MILLISECOND",
+            "MICROSECOND",
+        ] {
+            required.push(format!("EXTRACT({field} FROM {value})"));
+        }
+        for unit in [
+            "microsecond",
+            "millisecond",
+            "second",
+            "minute",
+            "hour",
+            "day",
+            "week",
+            "month",
+            "quarter",
+            "year",
+        ] {
+            required.push(format!("DATE_PART('{unit}', {value})"));
+            required.push(format!("DATE_TRUNC('{unit}', {value})"));
+            required.push(format!("DATEADD('{unit}', c_i16, {value})"));
+            required.push(format!("DATE_ADD('{unit}', -2, {value})"));
+            for other in ["c_d", "c_ts"] {
+                required.push(format!("DATEDIFF('{unit}', {value}, {other})"));
+            }
+        }
+    }
+    (required, optional)
+}
+
+/// Collects the scalar function calls of every projection in `plan` with their input schema.
+fn function_calls(plan: &goose_ir::LogicalPlan, out: &mut Vec<(Expr, goose_ir::Schema)>) {
+    if let goose_ir::LogicalPlan::Project { input, exprs, .. } = plan {
+        let schema = input.schema();
+        for expr in exprs {
+            expr.any_expr(&mut |node| {
+                if matches!(node, Expr::ScalarFunction { .. }) {
+                    out.push((node.clone(), schema.clone()));
+                }
+                false
+            });
+        }
+    }
+    for child in plan.children() {
+        function_calls(child, out);
+    }
+}
+
+#[test]
+fn binder_argument_types_of_modeled_functions_have_a_reference() {
+    let columns = sample_columns();
+    let fields = columns
+        .iter()
+        .map(|(name, value)| goose_ir::Field::new(*name, value.data_type(), true))
+        .collect();
+    let catalog = Catalog(goose_ir::Schema::new(fields));
+    let (required, optional) = binder_expressions();
+    let mut seen = std::collections::HashSet::new();
+    let mut fallbacks = std::collections::HashSet::new();
+    let mut calls = 0;
+    for (sql, must_bind) in required
+        .iter()
+        .map(|e| (e, true))
+        .chain(optional.iter().map(|e| (e, false)))
+    {
+        let sql = format!("SELECT {sql} FROM t");
+        let plan = match goose_sql::sql_to_plan(&sql, &catalog) {
+            Ok(goose_sql::SqlStatement::Query(plan)) => plan,
+            Err(_) if !must_bind => continue,
+            Err(error) => panic!("{sql} did not bind: {}", error.message),
+            Ok(_) => panic!("{sql} is not a query"),
+        };
+        let mut found = Vec::new();
+        function_calls(&plan, &mut found);
+        assert!(!found.is_empty(), "{sql} has no scalar function");
+        for (call, schema) in found {
+            let Expr::ScalarFunction {
+                func,
+                args,
+                data_type,
+            } = &call
+            else {
+                unreachable!("collected scalar function");
+            };
+            if !MODELED.contains(func) {
+                continue;
+            }
+            let row: Vec<ScalarValue> = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    columns
+                        .iter()
+                        .find(|(name, _)| *name == field.name)
+                        .unwrap_or_else(|| panic!("{sql}: unexpected input {}", field.name))
+                        .1
+                        .clone()
+                })
+                .collect();
+            let values: Vec<ScalarValue> = args
+                .iter()
+                .map(|arg| crate::oracle::eval_oracle_expr(arg, &schema, &row).unwrap())
+                .collect();
+            let types: Vec<DataType> = values.iter().map(ScalarValue::data_type).collect();
+            let data_type = &if *data_type == DataType::Null {
+                call.data_type(&schema).unwrap()
+            } else {
+                data_type.clone()
+            };
+            let reference = scalar_kernel_function(*func, &values, data_type)
+                .map_err(|error| error.code)
+                .transpose();
+            calls += 1;
+            seen.insert(*func);
+            let Some(reference) = reference else {
+                let reason = expected_fallback(*func, &types).unwrap_or_else(|| {
+                    panic!("{sql}: {func}{types:?} -> {data_type} falls back to the registry")
+                });
+                fallbacks.insert(reason);
+                continue;
+            };
+            assert!(
+                expected_fallback(*func, &types).is_none(),
+                "{sql}: {func}{types:?} is modeled; remove it from the expected fallbacks"
+            );
+            let registry = FuncRegistry::get()
+                .eval_scalar_func(*func, &values, data_type)
+                .map_err(|error| error.code);
+            assert!(
+                same(&reference, &registry, true),
+                "{sql}: {func}{values:?} -> {data_type}: reference {reference:?}, registry {registry:?}"
+            );
+        }
+    }
+    let missing: Vec<_> = MODELED.iter().filter(|f| !seen.contains(*f)).collect();
+    assert!(missing.is_empty(), "no SQL exercised {missing:?}");
+    assert_eq!(
+        fallbacks.len(),
+        2,
+        "every expected fallback must still occur"
+    );
+    assert!(calls > 500, "only {calls} modeled calls");
 }
 
 #[test]

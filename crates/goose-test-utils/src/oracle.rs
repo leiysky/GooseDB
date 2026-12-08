@@ -1643,6 +1643,8 @@ fn eval_expr(
         }
         Expr::Literal(sv) => Ok(sv.clone()),
         Expr::Alias { expr, .. } => eval_expr(ctx, expr, schema, row),
+        // Integer, float-to-integer and text-to-number casts use the reference rules; all other
+        // casts use `ScalarValue::cast_to`, which the engine shares.
         Expr::Cast { expr, data_type } => {
             scalar_ref::cast(&eval_expr(ctx, expr, schema, row)?, data_type)
         }
@@ -1782,6 +1784,8 @@ fn eval_expr(
             if let Some(result) = scalar_kernel_function(*func, &values, &dt)? {
                 return Ok(result);
             }
+            // Functions and argument types without a reference share the engine's kernels.
+            // The `scalar_ref` tests list which binder-produced inputs still reach this path.
             FuncRegistry::get()
                 .eval_scalar_func(*func, &values, &dt)
                 .map_err(TestUtilError::from_function)

@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 
 use goose_ir::decimal;
 use goose_ir::types::float_to_bool;
-use goose_ir::types::int_cast_error;
 use goose_ir::types::parse_cast_bool;
+use goose_ir::types::parse_int_text;
 use goose_ir::types::parse_iso_timestamp_micros;
 use goose_ir::types::rounded_integer;
 use goose_ir::types::write_date32;
@@ -175,12 +175,8 @@ fn parse_int<T: std::str::FromStr<Err = std::num::ParseIntError>>(
     text: &str,
     target: &DataType,
 ) -> Result<T, VectorError> {
-    text.trim().parse().map_err(|e| {
-        VectorError::from(int_cast_error(
-            &e,
-            format!("Cannot cast Utf8 '{text}' to {target}: {e}"),
-        ))
-    })
+    parse_int_text(text, || format!("Cannot cast Utf8 '{text}' to {target}"))
+        .map_err(VectorError::from)
 }
 
 fn to_integer(
