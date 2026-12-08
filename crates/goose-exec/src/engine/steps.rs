@@ -124,6 +124,12 @@ pub(super) enum StreamStep {
         metrics: Arc<OperatorMetrics>,
         name: String,
     },
+    UnionSemiFilter {
+        tables: Vec<Arc<HashJoinTable>>,
+        key_slots: Vec<usize>,
+        metrics: Arc<OperatorMetrics>,
+        name: String,
+    },
     Filter {
         op: FilterOp,
         name: String,
@@ -172,6 +178,7 @@ impl StreamStep {
             Self::Expand(op) => ("Expand", &op.metrics),
             Self::Unnest(op) => ("Unnest", &op.metrics),
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
+            Self::UnionSemiFilter { metrics, .. } => ("UnionSemiFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
             Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
@@ -474,6 +481,55 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 } else {
                     metrics.add_rows_out(in_rows);
                 }
+                metrics.add_batches_out(1);
+                metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            }
+            StreamStep::UnionSemiFilter {
+                tables,
+                key_slots,
+                metrics,
+                ..
+            } => {
+                let t0 = Instant::now();
+                let in_rows = batch.active_rows() as u64;
+                metrics.add_rows_in(in_rows);
+                metrics.add_batches_in(1);
+                if batch.num_rows == 0 || in_rows == 0 {
+                    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+                    return Ok(());
+                }
+                let mut flat_keys = Vec::with_capacity(key_slots.len());
+                for &slot in key_slots {
+                    flat_keys.push(batch.columns[slot].to_flat());
+                }
+                let mut keep = vec![false; batch.num_rows];
+                let scratch = &mut join_scratches[idx];
+                for table in tables {
+                    table.mark_matching_rows(
+                        &flat_keys,
+                        batch.num_rows,
+                        batch.selection.as_ref(),
+                        &mut keep,
+                        scratch,
+                    );
+                }
+                let mut kept = 0usize;
+                let mut bitmap = goose_vector::MutableBitmap::with_capacity(batch.num_rows);
+                for &k in &keep {
+                    kept += usize::from(k);
+                    bitmap.push(k);
+                }
+                if kept == 0 {
+                    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+                    return Ok(());
+                }
+                batch = batch.with_selection(goose_vector::SelectivityVector::from_bitmap(
+                    bitmap.freeze(),
+                ));
+                if kept * 2 < batch.num_rows {
+                    batch = batch.compact();
+                }
+                metrics.add_rows_out(kept as u64);
                 metrics.add_batches_out(1);
                 metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             }
@@ -833,6 +889,13 @@ pub(super) fn step_profile_node(
         } => ExecutionProfileNode {
             kind: Kind::RuntimeFilter,
             rf_meta: RfMeta::applied(filters),
+            operator: name.clone(),
+            metrics: metrics.snapshot(),
+            children: vec![child],
+        },
+        StreamStep::UnionSemiFilter { metrics, name, .. } => ExecutionProfileNode {
+            kind: Kind::RuntimeFilter,
+            rf_meta: Default::default(),
             operator: name.clone(),
             metrics: metrics.snapshot(),
             children: vec![child],
