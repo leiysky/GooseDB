@@ -935,10 +935,28 @@ fn execute_standard_grouping(
     let GlobalSinkResult::AggStates(state_pairs) = pipe_res.sink_result else {
         unreachable!()
     };
+    let out_batches = finalize_standard_grouping_states(
+        &agg_exec,
+        spill_coord.as_ref(),
+        state_pairs,
+        final_filter,
+        ownership,
+        nonowner_global,
+        ctx,
+    )?;
+    Ok((pipe_res.profile, out_batches, agg_exec))
+}
 
-    let coordinated = spill_coord
-        .as_ref()
-        .filter(|c| c.handles_finalization(&state_pairs));
+fn finalize_standard_grouping_states(
+    agg_exec: &Arc<HashAggExec>,
+    spill_coord: Option<&Arc<AggSpillCoordinator>>,
+    state_pairs: Vec<(DriverAggState, MemoryReservation)>,
+    final_filter: Option<&FilterOp>,
+    ownership: Option<&ranges::Ownership<'_>>,
+    nonowner_global: bool,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<BatchStream, ExecError> {
+    let coordinated = spill_coord.filter(|c| c.handles_finalization(&state_pairs));
     let filter_batch = final_filter.map(|filter| {
         let metrics = &agg_exec.metrics;
         let in_memory = coordinated.is_none();
@@ -1061,7 +1079,308 @@ fn execute_standard_grouping(
         }
         buffer.finish()?
     };
-    Ok((pipe_res.profile, out_batches, agg_exec))
+    Ok(out_batches)
+}
+
+fn expr_is_order_independent_mergeable_agg(expr: &Expr) -> bool {
+    let Expr::Aggregate {
+        func,
+        distinct,
+        order_by,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    !*distinct
+        && order_by.is_empty()
+        && matches!(
+            func,
+            goose_ir::AggFunc::Count
+                | goose_ir::AggFunc::Sum
+                | goose_ir::AggFunc::Avg
+                | goose_ir::AggFunc::Min
+                | goose_ir::AggFunc::Max
+                | goose_ir::AggFunc::BoolAnd
+                | goose_ir::AggFunc::BoolOr
+        )
+}
+
+/// Streams a child `Distinct` or `HashAgg(Single)` directly into a parent `HashAgg` via
+/// `FinalGroupSink`, avoiding full materialization of the child's finalized batches and
+/// skipping a redundant second radix staging pass in the parent.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mirrors execute_grouping_filtered_inner inputs to keep streaming fallback self-contained"
+)]
+fn try_execute_streaming_child_grouping<'plan>(
+    req: &GroupingRequest<'plan, '_>,
+    agg_kind: Kind,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+    filters: &[goose_vector::RuntimeFilter],
+    output_steps: &mut Vec<StreamStep>,
+    rank: Option<(usize, &[SortExpr])>,
+    semi_filter: &Option<UnionSemiFilterSpec>,
+    has_keep_dictionaries: bool,
+) -> exn::Result<Option<GroupingOutput<'plan>>, ExecError> {
+    if !matches!(req.mode, HashAggMode::Single | HashAggMode::Partial)
+        || !req.default_groups.is_empty()
+        || req.positional_input.is_some()
+        || !filters.is_empty()
+        || rank.is_some()
+        || semi_filter.is_some()
+        || has_keep_dictionaries
+        || !req
+            .aggr_exprs
+            .iter()
+            .all(expr_is_order_independent_mergeable_agg)
+    {
+        return Ok(None);
+    }
+
+    struct ChildAggSpec<'a> {
+        input: &'a PhysicalPlan,
+        group_exprs: Vec<Expr>,
+        aggr_exprs: &'a [Expr],
+        input_schema: Schema,
+        output_schema: Schema,
+        positional_groups: bool,
+        kind: Kind,
+        operator: String,
+    }
+
+    let child_spec = match req.input {
+        PhysicalPlan::Distinct { input, partial } => {
+            let schema = input.schema();
+            if schema.fields.is_empty() {
+                return Ok(None);
+            }
+            let positional = schema.with_global_ids();
+            let group_exprs = positional.fields.iter().map(goose_ir::col_ref).collect();
+            ChildAggSpec {
+                input,
+                group_exprs,
+                aggr_exprs: &[],
+                input_schema: positional,
+                output_schema: schema,
+                positional_groups: true,
+                kind: Kind::Distinct { partial: *partial },
+                operator: "DistinctExec".into(),
+            }
+        }
+        PhysicalPlan::HashAgg {
+            input,
+            group_exprs,
+            aggr_exprs,
+            mode: HashAggMode::Single,
+            default_groups,
+            schema,
+            ..
+        } if default_groups.is_empty()
+            && !group_exprs.is_empty()
+            && !schema
+                .fields
+                .iter()
+                .any(|f| matches!(f.data_type, DataType::Utf8)) =>
+        {
+            ChildAggSpec {
+                input,
+                group_exprs: group_exprs.clone(),
+                aggr_exprs,
+                input_schema: input.schema(),
+                output_schema: schema.clone(),
+                positional_groups: false,
+                kind: Kind::HashAgg(AggProfile::Single),
+                operator: "HashAggExec (Single)".into(),
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    let child_metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(req.input, &child_metrics);
+    let mut child_exec_inner = HashAggExec::new(
+        child_spec.group_exprs,
+        child_spec.aggr_exprs,
+        &child_spec.input_schema,
+        HashAggMode::Single,
+        Arc::new(child_spec.output_schema.clone()),
+        ctx.config.aggregate_partitions(),
+        Arc::clone(&child_metrics),
+    )?
+    .with_memory_pool(ctx.memory_pool.as_ref());
+    child_exec_inner.positional_groups = child_spec.positional_groups;
+    if child_exec_inner.needs_raw_spill() {
+        return Ok(None);
+    }
+    configure_parallel_groups(&mut child_exec_inner, &child_spec.input_schema, ctx);
+    let child_exec = Arc::new(child_exec_inner);
+
+    let parent_input_schema = req.input.schema();
+    let parent_exec = Arc::new(
+        HashAggExec::new(
+            req.group_exprs.clone(),
+            req.aggr_exprs,
+            &parent_input_schema,
+            req.mode.clone(),
+            Arc::new(req.schema.clone()),
+            ctx.config.aggregate_partitions(),
+            Arc::clone(metrics),
+        )?
+        .with_memory_pool(ctx.memory_pool.as_ref()),
+    );
+    if parent_exec.needs_raw_spill() {
+        return Ok(None);
+    }
+
+    let final_filter = match output_steps.first() {
+        Some(StreamStep::Filter { op, .. })
+            if !parent_exec.group_exprs.is_empty()
+                && parent_exec.mode == HashAggMode::Single
+                && op.can_filter_final_groups(req.schema) =>
+        {
+            Some(op)
+        }
+        _ => None,
+    };
+
+    let child_spill = aggregate_spill_coordinator(&child_exec, ctx);
+    let (child_source, child_steps) = decompose_pipeline(child_spec.input, ctx, vec![])?;
+    let child_pipe = run_decomposed_pipeline(
+        child_source,
+        child_steps,
+        false,
+        PipelineSinkKind::HashAgg(Arc::clone(&child_exec), child_spill.clone()),
+        ctx,
+    )?;
+    let GlobalSinkResult::AggStates(child_parts) = child_pipe.sink_result else {
+        unreachable!()
+    };
+
+    let parent_spill = aggregate_spill_coordinator(&parent_exec, ctx);
+    let make_parent_sink = || {
+        sink::AggregateSink::new(
+            Arc::clone(&parent_exec),
+            parent_spill.clone(),
+            ctx.memory_pool.clone(),
+        )
+    };
+    let parent_sinks = parking_lot::Mutex::new(vec![make_parent_sink()]);
+    let parallel_parent = ctx.config.num_drivers > 1
+        && ctx.memory_pool.as_ref().is_none_or(|p| {
+            p.limit_bytes() >= ctx.config.num_drivers.saturating_mul(16 * 1024 * 1024)
+        });
+
+    let child_coordinated = child_spill
+        .as_ref()
+        .filter(|c| c.handles_finalization(&child_parts));
+    let child_in_memory = child_coordinated.is_none();
+    let consume = |batch: RowVector| -> exn::Result<Option<RowVector>, ExecError> {
+        ctx.check_cancelled()?;
+        let rows = batch.active_rows() as u64;
+        if child_in_memory {
+            child_metrics.add_rows_out(rows);
+            child_metrics.add_batches_out(1);
+        }
+        if rows == 0 {
+            return Ok(None);
+        }
+        if parallel_parent {
+            let mut sink = parent_sinks.lock().pop().unwrap_or_else(make_parent_sink);
+            let res = sink.ingest(&batch, None);
+            parent_sinks.lock().push(sink);
+            res?;
+        } else {
+            parent_sinks.lock()[0].ingest(&batch, None)?;
+        }
+        Ok(None)
+    };
+
+    if let Some(coord) = child_coordinated {
+        coord.finalize(
+            child_parts,
+            Some(&consume),
+            ctx.memory_pool.clone(),
+            ctx.effective_cancelled(),
+            ctx.parent_cancelled,
+        )?;
+    } else {
+        let (states, reservations): (Vec<DriverAggState>, Vec<MemoryReservation>) =
+            child_parts.into_iter().unzip();
+        let start = Instant::now();
+        child_exec.finalize_with_sink(
+            states,
+            ctx.config.num_drivers,
+            ctx.config.batch_size,
+            Some(&consume),
+        )?;
+        child_metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+        let num_drivers = ctx.config.num_drivers.max(1);
+        if reservations.len() > 1 && num_drivers > 1 {
+            let _ = crate::operators::hash_agg::run_partition_merge_tasks(
+                reservations,
+                num_drivers,
+                |reservation| {
+                    drop(reservation);
+                    Ok(Vec::<()>::new())
+                },
+            );
+        } else {
+            drop(reservations);
+        }
+    }
+
+    let mut child_label = child_spec.operator;
+    if let Some(note) = child_exec.radix_finalize_note() {
+        child_label.push_str(&format!(" [{note}]"));
+    }
+    let child_profile = ExecutionProfileNode {
+        kind: child_spec.kind,
+        rf_meta: Default::default(),
+        operator: child_label,
+        metrics: child_metrics.snapshot(),
+        children: vec![child_pipe.profile],
+    };
+
+    let parent_states: Vec<(DriverAggState, MemoryReservation)> = parent_sinks
+        .into_inner()
+        .into_iter()
+        .map(sink::AggregateSink::finish)
+        .collect::<exn::Result<Vec<_>, ExecError>>()?;
+
+    let nonowner_global = parent_exec.group_exprs.is_empty()
+        && req.mode != HashAggMode::Partial
+        && ctx.worker_shard.is_some_and(|(id, _)| id != 0);
+    let out_batches = finalize_standard_grouping_states(
+        &parent_exec,
+        parent_spill.as_ref(),
+        parent_states,
+        final_filter,
+        None,
+        nonowner_global,
+        ctx,
+    )?;
+
+    let mut parent_label = req.operator.clone();
+    if let Some(note) = parent_exec.radix_finalize_note() {
+        parent_label.push_str(&format!(" [{note}]"));
+    }
+    let node_prof = ExecutionProfileNode {
+        kind: agg_kind,
+        rf_meta: Default::default(),
+        operator: parent_label,
+        metrics: metrics.snapshot(),
+        children: vec![child_profile],
+    };
+    let profile = if final_filter.is_some() {
+        let mut profile = super::steps::step_profile_node(&output_steps.remove(0), node_prof);
+        profile.operator.push_str(" [final groups]");
+        profile
+    } else {
+        node_prof
+    };
+    Ok(Some(GroupingOutput::Complete(out_batches, profile)))
 }
 
 /// Trace a direct ORDER BY back through pure projections. No other expressions or
@@ -1940,6 +2259,20 @@ fn execute_grouping_filtered_inner<'plan>(
         ctx.register_flow_plan(plan, &metrics);
     }
     let _flow_op = crate::flow::enter_op(&metrics);
+
+    if let Some(streamed) = try_execute_streaming_child_grouping(
+        &req,
+        agg_kind.clone(),
+        &metrics,
+        ctx,
+        &filters,
+        output_steps,
+        rank,
+        &semi_filter,
+        keep_dictionaries.is_some(),
+    )? {
+        return Ok(streamed);
+    }
 
     let final_unique_eligible = req.mode == HashAggMode::Final
         && req.positional_input.is_none()
@@ -2870,5 +3203,240 @@ mod uniqueness_gating_tests {
             "tight memory budget should still spill bounded-domain HashAgg to disk"
         );
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn streaming_child_agg_guards_order_sensitive_aggs_and_handles_spill() {
+        use goose_ir::AggFunc;
+        use goose_ir::Expr;
+        use goose_vector::TableSource;
+
+        // 1. Guard: only order-independent, non-DISTINCT mergeable aggregates are admitted.
+        let make_agg = |func: AggFunc, distinct: bool, ordered: bool| Expr::Aggregate {
+            func,
+            args: vec![col("v")],
+            distinct,
+            filter: None,
+            order_by: if ordered {
+                vec![SortExpr {
+                    expr: col("k"),
+                    asc: true,
+                    nulls_first: false,
+                }]
+            } else {
+                vec![]
+            },
+            data_type: DataType::Int64,
+        };
+        assert!(expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::Sum,
+            false,
+            false
+        )));
+        assert!(expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::Count,
+            false,
+            false
+        )));
+        assert!(expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::Avg,
+            false,
+            false
+        )));
+        assert!(!expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::Sum,
+            true,
+            false
+        )));
+        assert!(!expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::StringAgg,
+            false,
+            true
+        )));
+        assert!(!expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::ArrayAgg,
+            false,
+            false
+        )));
+        assert!(!expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::AnyValue,
+            false,
+            false
+        )));
+        assert!(!expr_is_order_independent_mergeable_agg(&make_agg(
+            AggFunc::ArgMax,
+            false,
+            false
+        )));
+
+        // 2. End-to-end Distinct -> HashAgg(Single): unbounded parallel + tight-memory spill must
+        //    match exact oracle (256 distinct (g, k, v) pairs per group across 64 groups, with
+        //    duplicate rows dropped by Distinct).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mut batches = Vec::new();
+        for rep in 0..2_i64 {
+            for chunk in 0..4_i64 {
+                let mut gs = Vec::with_capacity(4_096);
+                let mut ks = Vec::with_capacity(4_096);
+                let mut vs = Vec::with_capacity(4_096);
+                for i in 0..4_096_i64 {
+                    let row = chunk * 4_096 + i;
+                    let g = row % 64;
+                    let k = row / 64; // 0..256 per group; rep=0 and rep=1 produce exact duplicates
+                    let v = (k + 1) * 3;
+                    gs.push(ScalarValue::Int64(g));
+                    ks.push(ScalarValue::Int64(k + if rep == 2 { 10_000 } else { 0 }));
+                    vs.push(ScalarValue::Int64(v));
+                }
+                batches.push(
+                    RowVector::new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Vector::from_scalars(&DataType::Int64, &gs).unwrap()),
+                            Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                            Arc::new(Vector::from_scalars(&DataType::Int64, &vs).unwrap()),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        let table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
+            "t",
+            schema.as_ref().clone(),
+            batches,
+        ));
+        let mut catalog = HashMap::new();
+        catalog.insert("t".to_string(), table);
+
+        let scan = PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
+        };
+        let distinct = PhysicalPlan::Distinct {
+            input: Box::new(scan),
+            partial: false,
+        };
+        let parent_schema = Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+        ]);
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(distinct),
+            group_exprs: vec![col("g")],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: AggFunc::Sum,
+                args: vec![col("v")],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            }],
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: parent_schema.clone(),
+        };
+
+        // Expected sum per group g: sum_{k=0..256} (k + 1) * 3 = 3 * 256 * 257 / 2 = 98_688.
+        let expected_sum: i64 = 3 * 256 * 257 / 2;
+        let check_results = |batches: &[RowVector]| {
+            let mut got = HashMap::new();
+            for b in batches {
+                for row in 0..b.active_rows() {
+                    let g = match b.columns[0].get_scalar(row) {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected group scalar {other:?}"),
+                    };
+                    let s = match b.columns[1].get_scalar(row) {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected sum scalar {other:?}"),
+                    };
+                    assert!(got.insert(g, s).is_none(), "duplicate group {g}");
+                }
+            }
+            assert_eq!(got.len(), 64);
+            for g in 0..64_i64 {
+                assert_eq!(got.get(&g), Some(&expected_sum), "wrong sum for group {g}");
+            }
+        };
+
+        // 2a. Unbounded multi-driver streaming execution.
+        let cfg = ExecutionConfig {
+            num_drivers: 4,
+            ..Default::default()
+        };
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let (out_unbounded, prof_unbounded) = crate::execute_physical_plan(&plan, &ctx).unwrap();
+        check_results(&out_unbounded);
+        let root_unbounded = prof_unbounded.root.as_ref().unwrap();
+        assert_eq!(root_unbounded.children.len(), 1);
+        assert!(
+            matches!(root_unbounded.children[0].kind, Kind::Distinct { .. }),
+            "child profile should preserve Distinct node"
+        );
+
+        // 2b. Tight-memory spill path: forces AggSpillCoordinator::finalize(..., Some(&consume)).
+        let spill_dir = std::env::temp_dir().join(format!(
+            "goose_stream_child_agg_spill_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&spill_dir);
+        let spill_cfg = ExecutionConfig {
+            num_drivers: 4,
+            memory_limit_bytes: Some(512 * 1024),
+            ..Default::default()
+        };
+        let mut spill_ctx = ExecutionContext::local(&spill_cfg, &catalog);
+        spill_ctx.memory_pool = Some(crate::memory_pool::MemoryPool::new(512 * 1024));
+        spill_ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+        let (out_spilled, prof_spilled) = crate::execute_physical_plan(&plan, &spill_ctx).unwrap();
+        check_results(&out_spilled);
+        let child_spilled = prof_spilled.root.as_ref().unwrap().children[0]
+            .metrics
+            .spilled_bytes;
+        assert!(
+            child_spilled > 0,
+            "tight memory budget should spill child Distinct through AggSpillCoordinator::finalize(..., Some(&consume))"
+        );
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        // 3. Empty Distinct child under global scalar COUNT(*) must still emit 1 identity row [0].
+        let empty_table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
+            "empty_t",
+            schema.as_ref().clone(),
+            vec![],
+        ));
+        let mut empty_catalog = HashMap::new();
+        empty_catalog.insert("empty_t".to_string(), empty_table);
+        let empty_plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Distinct {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: goose_ir::TableScanSpec::new("empty_t", schema.as_ref().clone()),
+                }),
+                partial: false,
+            }),
+            group_exprs: vec![],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: AggFunc::Count,
+                args: vec![],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            }],
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(vec![Field::new("cnt", DataType::Int64, false)]),
+        };
+        let empty_ctx = ExecutionContext::local(&cfg, &empty_catalog);
+        let (empty_out, _) = crate::execute_physical_plan(&empty_plan, &empty_ctx).unwrap();
+        let total_rows: usize = empty_out.iter().map(RowVector::active_rows).sum();
+        assert_eq!(total_rows, 1);
+        assert_eq!(empty_out[0].columns[0].get_scalar(0), ScalarValue::Int64(0));
     }
 }
