@@ -1233,7 +1233,100 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
     else {
         unreachable!()
     };
-    assert_eq!(bucket_stats[0].key_ranges, vec![(0, k0), (2, k2), (5, k5)]);
+    assert_eq!(
+        bucket_stats[0].key_ranges,
+        vec![(0, k0.clone()), (2, k2), (5, k5.clone())]
+    );
+
+    let wrap_stats = |bucket_stats: Vec<BucketStat>| WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: ExecutionProfileNode {
+            kind: ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats,
+    };
+
+    // read_bucket_stats rejects > MAX_FILTER_KEYS entries.
+    let too_many_ranges: Vec<_> = (0..=(KeyRange::MAX_FILTER_KEYS as u32))
+        .map(|s| (s, k5.clone()))
+        .collect();
+    assert!(WireMessage::decode(
+        &wrap_stats(vec![BucketStat {
+            key_ranges: too_many_ranges,
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }])
+        .encode()
+    )
+    .is_err());
+
+    // read_bucket_stats rejects duplicate slots.
+    assert!(WireMessage::decode(
+        &wrap_stats(vec![BucketStat {
+            key_ranges: vec![(0, k5.clone()), (0, k5.clone())],
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }])
+        .encode()
+    )
+    .is_err());
+
+    // read_bucket_stats rejects total non-empty ring capacity > MAX_WORDS.
+    let mut big = KeyRange {
+        words: vec![0; KeyRange::MAX_WORDS],
+        ..Default::default()
+    };
+    big.insert(1, None);
+    assert!(WireMessage::decode(
+        &wrap_stats(vec![BucketStat {
+            key_ranges: vec![(0, big.clone()), (1, big)],
+            bucket_id: 0,
+            rows: 1,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }])
+        .encode()
+    )
+    .is_err());
+
+    // read_bucket_stats rejects non-empty key_ranges on more than one BucketStat.
+    assert!(WireMessage::decode(
+        &wrap_stats(vec![
+            BucketStat {
+                key_ranges: vec![(0, k0)],
+                bucket_id: 0,
+                rows: 1,
+                bytes: 8,
+                digest: 0,
+                output: None,
+            },
+            BucketStat {
+                key_ranges: vec![(1, k5)],
+                bucket_id: 1,
+                rows: 1,
+                bytes: 8,
+                digest: 0,
+                output: None,
+            },
+        ])
+        .encode()
+    )
+    .is_err());
 }
 
 #[test]

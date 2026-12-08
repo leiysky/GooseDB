@@ -3057,4 +3057,116 @@ fn distributed_hash_join_publishes_multi_key_and_non_equi_range_filters_for_row_
                       AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity";
     let (actual_right, _) = collect_tcp(right_sql);
     assert_eq!(actual_right, collect_formatted(&local, right_sql));
+
+    // 6. Negative (pre-1970) Date32 and TimestampMicros residual range bounds across shuffle.
+    let ev_schema = Arc::new(Schema::new(vec![
+        Field::new("ek", DataType::Int32, false),
+        Field::new("ev_date", DataType::Date32, false),
+        Field::new("ev_ts", DataType::TimestampMicros, false),
+    ]));
+    let win_schema = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("win_date", DataType::Date32, false),
+        Field::new("win_ts", DataType::TimestampMicros, false),
+        Field::new("wflag", DataType::Int32, false),
+    ]));
+    let mut ev_batches = Vec::new();
+    for rg in 0..4i32 {
+        let mut eks = Vec::with_capacity(500);
+        let mut dts = Vec::with_capacity(500);
+        let mut tss = Vec::with_capacity(500);
+        for i in 0..500i32 {
+            eks.push(ScalarValue::Int32(i % 50));
+            // Span negative (pre-1970) through positive epoch days/micros across row groups.
+            let day = -2_000 + rg * 1_000 + (i % 100);
+            dts.push(ScalarValue::Date32(day));
+            tss.push(ScalarValue::TimestampMicros(
+                i64::from(day) * 86_400_000_000 + i64::from(i),
+            ));
+        }
+        ev_batches.push(row_batch(&ev_schema, &[eks, dts, tss]));
+    }
+    let ev_path = dir.join("events.parquet");
+    write_parquet_file(&ev_path, &ev_schema, &ev_batches, 500).unwrap();
+
+    let mut wks = Vec::new();
+    let mut wdts = Vec::new();
+    let mut wtss = Vec::new();
+    let mut wflags = Vec::new();
+    for i in 0..200i32 {
+        wks.push(ScalarValue::Int32(i % 50));
+        // Only pre-1970 days in [-1_950, -1_900] for wflag = 1 (matches only RG 0).
+        let day = -1_950 + (i % 51);
+        wdts.push(ScalarValue::Date32(day));
+        wtss.push(ScalarValue::TimestampMicros(
+            i64::from(day) * 86_400_000_000,
+        ));
+        wflags.push(ScalarValue::Int32(1));
+    }
+    for i in 0..200i32 {
+        wks.push(ScalarValue::Int32(i % 50));
+        let day = 1_500 + (i % 50);
+        wdts.push(ScalarValue::Date32(day));
+        wtss.push(ScalarValue::TimestampMicros(
+            i64::from(day) * 86_400_000_000,
+        ));
+        wflags.push(ScalarValue::Int32(2));
+    }
+    let win_path = dir.join("windows.parquet");
+    write_parquet_file(
+        &win_path,
+        &win_schema,
+        &[row_batch(&win_schema, &[wks, wdts, wtss, wflags])],
+        500,
+    )
+    .unwrap();
+    local.register_parquet("events", vec![ev_path]).unwrap();
+    local.register_parquet("windows", vec![win_path]).unwrap();
+    for name in ["events", "windows"] {
+        let src = local.catalog().get(name).unwrap().clone();
+        tcp.register_table(name, src);
+    }
+
+    let temporal_sql = "SELECT ek, COUNT(*) AS cnt \
+                        FROM events \
+                        JOIN windows ON ek = wk \
+                        WHERE wflag = 1 \
+                          AND ev_date <= win_date \
+                          AND ev_ts >= win_ts \
+                        GROUP BY ek \
+                        ORDER BY ek";
+    let expected_temporal = collect_formatted(&local, temporal_sql);
+    assert!(!expected_temporal.is_empty());
+    let (temporal_batches, temporal_prof) = tcp
+        .fixture_query(temporal_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_temporal = format_rows(
+        concat_batches_to_rows(temporal_batches[0].schema.clone(), &temporal_batches).unwrap(),
+    );
+    assert_eq!(actual_temporal, expected_temporal);
+    fn find_ev_scan(node: &goose_exec::ExecutionProfileNode) -> Option<u64> {
+        if node.operator.contains("ScanExec (events)") {
+            return Some(node.metrics.morsels_processed);
+        }
+        node.children.iter().find_map(find_ev_scan)
+    }
+    let ev_morsels = temporal_prof
+        .root
+        .as_ref()
+        .and_then(find_ev_scan)
+        .or_else(|| {
+            temporal_prof
+                .exchange_profiles
+                .values()
+                .find_map(find_ev_scan)
+        })
+        .expect("events scan in distributed profile");
+    assert_eq!(
+        ev_morsels,
+        1,
+        "expected pre-1970 Date32/TimestampMicros range bounds to prune 3/4 row groups, got {ev_morsels}\n{}",
+        temporal_prof.format_tree()
+    );
 }

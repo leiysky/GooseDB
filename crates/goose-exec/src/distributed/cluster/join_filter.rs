@@ -112,10 +112,12 @@ pub(super) fn residual_bounds(
     if !join_exprs_are_infallible(on, Some(filter), &ls, &rs) {
         return Vec::new();
     }
+    let combined = ls.merge(&rs);
+    let left_len = ls.len();
     fn collect(
         expr: &Expr,
-        ls: &goose_ir::Schema,
-        rs: &goose_ir::Schema,
+        combined: &goose_ir::Schema,
+        left_len: usize,
         out: &mut Vec<(usize, usize, BinaryOp)>,
     ) {
         match expr {
@@ -125,8 +127,8 @@ pub(super) fn residual_bounds(
                 right,
                 ..
             } => {
-                collect(left, ls, rs, out);
-                collect(right, ls, rs, out);
+                collect(left, combined, left_len, out);
+                collect(right, combined, left_len, out);
             }
             Expr::BinaryExpr {
                 left,
@@ -134,29 +136,30 @@ pub(super) fn residual_bounds(
                 right,
                 ..
             } => {
-                let try_side = |l_expr: &Expr, r_expr: &Expr, norm_op: BinaryOp| {
-                    let (l_idx, l_ty) = unwrap_bound_col(l_expr, ls)?;
-                    let (r_idx, r_ty) = unwrap_bound_col(r_expr, rs)?;
-                    if unwrap_bound_col(l_expr, rs).is_some()
-                        || unwrap_bound_col(r_expr, ls).is_some()
-                    {
-                        return None;
-                    }
-                    compatible_bound_types(l_ty, r_ty).then_some((l_idx, r_idx, norm_op))
+                let (Some((a_idx, a_ty)), Some((b_idx, b_ty))) = (
+                    unwrap_bound_col(left, combined),
+                    unwrap_bound_col(right, combined),
+                ) else {
+                    return;
                 };
-                if let Some(bound) = try_side(left, right, *op) {
-                    out.push(bound);
-                } else if let Some(bound) =
-                    try_side(right, left, op.flip_comparison().expect("inequality"))
-                {
-                    out.push(bound);
+                if !compatible_bound_types(a_ty, b_ty) {
+                    return;
+                }
+                match (a_idx < left_len, b_idx < left_len) {
+                    (true, false) => out.push((a_idx, b_idx - left_len, *op)),
+                    (false, true) => out.push((
+                        b_idx,
+                        a_idx - left_len,
+                        op.flip_comparison().expect("inequality"),
+                    )),
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
-    collect(filter, &ls, &rs, &mut out);
+    collect(filter, &combined, left_len, &mut out);
     out
 }
 
@@ -980,6 +983,44 @@ mod tests {
         // Ambiguous column name present on both sides is skipped.
         let ambiguous = binary(col("shared_col"), BinaryOp::Lt, col("cs_qty"));
         assert!(residual_bounds(&left, &right, &on, Some(&ambiguous)).is_empty());
+
+        // Cross-side shadowing by a non-whitelisted type (Int16 on left shadows Int32 on right)
+        // must NOT misbind `x` to the right side.
+        let shadow_left = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::new(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("x", DataType::Int16, false),
+            ]),
+        };
+        let shadow_right = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::new(vec![
+                Field::new("x", DataType::Int32, false),
+                Field::new("k", DataType::Int32, false),
+            ]),
+        };
+        let shadow_filter = binary(
+            col("a"),
+            BinaryOp::Lt,
+            Expr::Cast {
+                expr: Box::new(col("x")),
+                data_type: DataType::Int32,
+            },
+        );
+        assert!(residual_bounds(&shadow_left, &shadow_right, &[], Some(&shadow_filter)).is_empty());
+
+        // Duplicate column name on left shadowing a single right column must also be skipped.
+        let dup_left = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::new(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("x", DataType::Int32, false),
+                Field::new("x", DataType::Int32, false),
+            ]),
+        };
+        let dup_filter = binary(col("a"), BinaryOp::Lt, col("x"));
+        assert!(residual_bounds(&dup_left, &shadow_right, &[], Some(&dup_filter)).is_empty());
 
         // Fallible residual filter (division) disables residual bound extraction.
         let fallible = binary(
