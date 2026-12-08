@@ -802,7 +802,8 @@ fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
             w.i64(key.min);
             w.i64(key.max);
             w.u64(key.mask);
-            let capacity = key.words.len();
+            // An empty range carries no membership words; its ring is never consulted.
+            let capacity = if key.mask == 0 { 0 } else { key.words.len() };
             w.u32(capacity as u32);
             let (start, count) = KeyRange::wire_span(key.min, key.max, key.mask, capacity);
             for i in 0..count {
@@ -846,6 +847,16 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                     .into());
                 }
                 have_summary = true;
+                if mask == 0 {
+                    // An empty range sends no words and is never merged or converted into a
+                    // scan filter, so it must not reserve a ring from a claimed capacity.
+                    return Ok(KeyRange {
+                        min,
+                        max,
+                        mask,
+                        words: Vec::new(),
+                    });
+                }
                 let (start, count) = KeyRange::wire_span(min, max, mask, capacity);
                 if count > r.remaining() / 8 {
                     return Err(
@@ -2039,16 +2050,18 @@ impl WireMessage {
             Self::READ_COMMITTED_CHUNKS_TAG => {
                 let route = r.read_opt(|r| Ok((r.u64()?, r.u32()?, r.u32()?)))?;
                 let job = r.u64()?;
-                let count = r.collection_len()?;
-                let mut keys = Vec::with_capacity(count);
+                // Each key is a u64 attempt, a u16 bucket and a u64 chunk index.
+                let count = r.collection_len_of(18)?;
+                let mut keys = Vec::with_capacity(r.initial_capacity::<(u64, u16, u64)>(count));
                 for _ in 0..count {
                     keys.push((r.u64()?, r.u16()?, r.u64()?));
                 }
                 Ok(WireMessage::ReadCommittedChunks { route, job, keys })
             }
             Self::COMMITTED_CHUNKS_TAG => {
-                let count = r.collection_len()?;
-                let mut chunks = Vec::with_capacity(count);
+                // Each chunk carries at least its u32 length prefix.
+                let count = r.collection_len_of(size_of::<u32>())?;
+                let mut chunks = Vec::with_capacity(r.initial_capacity::<ChunkPayload>(count));
                 for _ in 0..count {
                     chunks.push(r.bytes()?.into());
                 }

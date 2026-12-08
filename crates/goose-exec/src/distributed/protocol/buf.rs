@@ -223,6 +223,29 @@ impl<'a> BufReader<'a> {
         Ok(len)
     }
 
+    /// Reads a collection count whose elements each occupy at least `min_wire_bytes`.
+    pub(super) fn collection_len_of(
+        &mut self,
+        min_wire_bytes: usize,
+    ) -> exn::Result<usize, DistributedError> {
+        let len = self.collection_len()?;
+        if len.saturating_mul(min_wire_bytes.max(1)) > self.remaining() {
+            return Err(exn::Exn::new(DistributedError::data_corruption(
+                "Wire collection length exceeds the available input",
+            )));
+        }
+        Ok(len)
+    }
+
+    /// Initial capacity for `len` decoded values of `T`. A claimed count reserves at most as
+    /// much memory as the remaining encoded input (and never more than
+    /// `MAX_PREALLOCATED_BYTES`), so a short payload cannot amplify into a large allocation.
+    /// Decoding grows the vector as elements actually arrive.
+    pub(super) fn initial_capacity<T>(&self, len: usize) -> usize {
+        const MAX_PREALLOCATED_BYTES: usize = 64 * 1024;
+        len.min(self.remaining().min(MAX_PREALLOCATED_BYTES) / size_of::<T>().max(1))
+    }
+
     pub(super) fn descend<T>(
         &mut self,
         decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
@@ -254,7 +277,7 @@ impl<'a> BufReader<'a> {
         mut decode: impl FnMut(&mut Self) -> exn::Result<T, DistributedError>,
     ) -> exn::Result<Vec<T>, DistributedError> {
         let len = self.collection_len()?;
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(self.initial_capacity::<T>(len));
         for _ in 0..len {
             out.push(decode(self)?);
         }
@@ -293,7 +316,7 @@ impl<'a> BufReader<'a> {
                     DistributedError::data_corruption("Split byte budget exceeds address space")
                 })?,
                 target_drivers: self.u32()? as usize,
-                worker_ring: (0..self.collection_len()?)
+                worker_ring: (0..self.collection_len_of(size_of::<u64>())?)
                     .map(|_| self.u64())
                     .collect::<exn::Result<Vec<_>, _>>()?
                     .into(),

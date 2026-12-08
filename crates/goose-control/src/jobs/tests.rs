@@ -197,6 +197,18 @@ fn inline_lru_and_spill_page_boundaries() {
         .jobs
         .page(&c.jobs.store.get(second).unwrap(), 0, 1)
         .is_err());
+    // Results over the inline limit spill in memory, within the total result limit.
+    let c = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(20)),
+            JobOptions {
+                max_inline_result_bytes: batch_bytes,
+                max_cached_result_bytes: 16 << 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let execute = |sql| c.jobs.execute(&c, sql, None).unwrap().query_id;
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
     let v = Vector::from_scalars(
         &DataType::Int64,
@@ -371,7 +383,7 @@ fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order()
 }
 
 #[test]
-fn memory_spills_respect_total_limit_fifo_and_keep_newest() {
+fn memory_only_spill_over_the_result_limit_fails_the_job() {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
@@ -397,42 +409,16 @@ fn memory_spills_respect_total_limit_fifo_and_keep_newest() {
     let b = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(v)]).unwrap();
     c.catalog.register_memory("nums_spill", schema, vec![b]);
 
-    let first_id = c
+    // Without a scratch directory, one Parquet spill larger than the 512-byte result limit is
+    // refused rather than held in memory past the limit.
+    let error = c
         .jobs
         .execute(&c, "select i from nums_spill order by i", None)
-        .unwrap()
-        .query_id;
-    let first_rec = c.jobs.store.get(first_id).unwrap();
-    assert!(first_rec
-        .result_uri
-        .as_deref()
-        .is_some_and(|u| u.starts_with("memory://job_")));
-    // Even if a single Parquet spill exceeds `total_limit` (512 bytes), the newest spill stays
-    // readable so the job can immediately page its own results.
-    assert_eq!(
-        c.jobs.page(&first_rec, 0, 2).unwrap(),
-        vec![vec![json!(0)], vec![json!(1)]]
-    );
-
-    let second_id = c
-        .jobs
-        .execute(&c, "select i + 1000 as i from nums_spill order by i", None)
-        .unwrap()
-        .query_id;
-    let second_rec = c.jobs.store.get(second_id).unwrap();
-    assert!(second_rec
-        .result_uri
-        .as_deref()
-        .is_some_and(|u| u.starts_with("memory://job_")));
-    // First spill must be FIFO-evicted once total spilled bytes exceed `total_limit`.
-    assert_eq!(
-        c.jobs.page(&first_rec, 0, 1).unwrap_err(),
-        PageError::Expired
-    );
-    assert_eq!(
-        c.jobs.page(&second_rec, 0, 2).unwrap(),
-        vec![vec![json!(1000)], vec![json!(1001)]]
-    );
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    let record = c.jobs.store.list(None, 1).pop().unwrap();
+    assert_eq!(record.state, JobState::Failed);
+    assert!(record.result_uri.is_none());
 }
 
 #[cfg(unix)]
@@ -573,4 +559,148 @@ fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() 
             .unwrap();
         drop(reservation);
     }
+}
+
+#[test]
+fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
+    let mut control = ControlPlane::new(Default::default());
+    Arc::make_mut(&mut control.principal).quota.max_concurrency = Some(1);
+    let jobs = &control.jobs;
+    let req = JobRequest::sql("select 1");
+    let (record, reservation) = jobs.reserve(&control, &req, |_| Ok(())).unwrap();
+    assert_eq!(
+        jobs.cancel_job(record.job_id).unwrap().state,
+        JobState::Cancelled
+    );
+    // The worker that owns the reservation has not released it yet.
+    assert_eq!(jobs.active_job_count(), 1);
+    let rejected = jobs.reserve(&control, &JobRequest::sql("select 2"), |_| Ok(()));
+    assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
+    assert_eq!(
+        jobs.run(&control, record.job_id, req, None, true)
+            .unwrap_err()
+            .message,
+        CANCELLED
+    );
+    drop(reservation);
+    assert_eq!(jobs.active_job_count(), 0);
+    let published = jobs.store.get(record.job_id).unwrap();
+    assert_eq!(published.state, JobState::Cancelled);
+    assert!(published.started_at_ms.is_none());
+    let (_, admitted) = jobs
+        .reserve(&control, &JobRequest::sql("select 3"), |_| Ok(()))
+        .unwrap();
+    assert!(admitted.is_some());
+}
+
+#[test]
+fn source_versions_resolve_without_holding_the_shared_job_lock() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use goose_io::TableSource;
+
+    // Blocks the first statistics probe after the scan has read data, which is the source
+    // version collection that follows execution.
+    struct GatedSource {
+        table: goose_io::MemoryTableSource,
+        armed: AtomicBool,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TableSource for GatedSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.table.name()
+        }
+        fn schema(&self) -> &goose_ir::Schema {
+            self.table.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.table.estimated_size_bytes()
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            if self.armed.load(Ordering::Acquire) {
+                if let Some(entered) = self.entered.lock().take() {
+                    let _ = entered.send(());
+                    let _ = self.release.lock().recv_timeout(Duration::from_secs(30));
+                }
+            }
+            self.table.estimated_row_count()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            predicates: &[goose_ir::Expr],
+            morsel_rows: usize,
+        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
+        {
+            self.table.plan_morsels(projection, predicates, morsel_rows)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &goose_io::IoMorsel,
+            batch_rows: usize,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
+            self.armed.store(true, Ordering::Release);
+            self.table.read_morsel(morsel, batch_rows)
+        }
+    }
+
+    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "n",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let column = goose_vector::Vector::from_scalars(
+        &goose_ir::DataType::Int64,
+        &[goose_ir::ScalarValue::Int64(7)],
+    )
+    .unwrap();
+    let batch =
+        goose_vector::RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let control = ControlPlane::new(Default::default());
+    control.catalog.register_custom_table(
+        "gated",
+        Arc::new(GatedSource {
+            table: goose_io::MemoryTableSource::new("gated", schema, vec![batch]),
+            armed: AtomicBool::new(false),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        }),
+    );
+    let gated = std::thread::spawn({
+        let control = control.clone();
+        move || control.jobs.execute(&control, "SELECT n FROM gated", None)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("source version collection reached the gate");
+    // Submission, status and cancellation all take the shared job lock.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    std::thread::spawn({
+        let control = control.clone();
+        move || {
+            let other = control
+                .jobs
+                .execute(&control, "SELECT 1", None)
+                .map(|q| q.query_id);
+            let count = control.jobs.active_job_count();
+            let _ = probe_tx.send((other.is_ok(), count));
+        }
+    });
+    let probe = probe_rx.recv_timeout(Duration::from_secs(30));
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        probe.expect("job state stays available while source versions resolve"),
+        (true, 1)
+    );
+    let response = gated.join().unwrap().unwrap();
+    let record = control.jobs.store.get(response.query_id).unwrap();
+    assert_eq!(record.state, JobState::Succeeded);
+    assert!(record.source_versions.iter().any(|v| v.table == "gated"));
 }

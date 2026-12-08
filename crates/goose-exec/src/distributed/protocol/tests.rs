@@ -898,8 +898,18 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         );
         assert_eq!(effective_memory_limit_bytes, Some(128 << 20));
         let range = bucket_stats[0].key_range.take().unwrap();
+        let Some(last) = last else {
+            // An empty range never reserves its producer's ring on the receiving side.
+            assert_eq!(
+                range,
+                KeyRange {
+                    words: Vec::new(),
+                    ..key
+                }
+            );
+            continue;
+        };
         assert_eq!(range, key);
-        let Some(last) = last else { continue };
         let mut spec = TableScanSpec::new(
             "t",
             Schema::new(vec![Field::new("k", DataType::Int64, true)]),
@@ -989,4 +999,96 @@ fn key_range_max_words_scales_to_multi_million_keys_and_trims_exact_spans() {
     assert_eq!(set.max, 12_000_000);
     assert_eq!(set.words.len(), 187_501);
     assert_eq!(set.words.capacity(), set.words.len());
+}
+
+#[test]
+fn claimed_collection_counts_reserve_at_most_the_remaining_payload() {
+    let payload = [0u8; 1000];
+    let reader = BufReader::new(&payload);
+    assert_eq!(reader.initial_capacity::<u8>(1000), 1000);
+    assert_eq!(reader.initial_capacity::<u64>(1000), 125);
+    assert!(reader.initial_capacity::<PhysicalPlan>(1000) * size_of::<PhysicalPlan>() <= 1000);
+    let large = vec![0u8; 1 << 20];
+    assert_eq!(
+        BufReader::new(&large).initial_capacity::<u8>(1 << 20),
+        64 * 1024
+    );
+
+    // A union that claims one child per remaining byte fails on its first malformed child.
+    let mut union = vec![11u8];
+    union.extend_from_slice(&999u32.to_le_bytes());
+    union.resize(1004, 0xFF);
+    assert!(decode_physical_plan(&mut BufReader::new(&union)).is_err());
+
+    // Fixed-width chunk keys are 18 bytes each; a count the payload cannot hold is rejected.
+    let keys = vec![(3, 1, 7), (3, 2, 8)];
+    let encoded = WireMessage::ReadCommittedChunks {
+        route: None,
+        job: 9,
+        keys: keys.clone(),
+    }
+    .encode();
+    let WireMessage::ReadCommittedChunks { keys: decoded, .. } =
+        WireMessage::decode(&encoded).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(decoded, keys);
+    let mut forged = vec![83u8, 0];
+    forged.extend_from_slice(&9u64.to_le_bytes());
+    forged.extend_from_slice(&100u32.to_le_bytes());
+    forged.resize(forged.len() + 100, 0);
+    assert!(WireMessage::decode(&forged).is_err());
+}
+
+#[test]
+fn empty_membership_range_ignores_a_forged_ring_capacity() {
+    let msg = WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: ExecutionProfileNode {
+            kind: ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_range: Some(KeyRange {
+                words: vec![0; 64],
+                ..Default::default()
+            }),
+            bucket_id: 0,
+            rows: 0,
+            bytes: 0,
+            digest: 0,
+            output: None,
+        }],
+    };
+    let mut encoded = msg.encode();
+    // min, max, mask and a zero ring capacity: an empty range sends no words.
+    let mut empty = Vec::new();
+    empty.extend_from_slice(&i64::MAX.to_le_bytes());
+    empty.extend_from_slice(&i64::MIN.to_le_bytes());
+    empty.extend_from_slice(&0u64.to_le_bytes());
+    let at = encoded
+        .windows(empty.len() + 4)
+        .position(|w| w[..empty.len()] == empty[..] && w[empty.len()..] == [0; 4])
+        .expect("empty range encodes a zero capacity")
+        + empty.len();
+    // A forged capacity on an empty range must not reserve a ring on the receiver.
+    encoded[at..at + 4].copy_from_slice(&(KeyRange::MAX_WORDS as u32).to_le_bytes());
+    assert!(encoded.len() < 1024);
+    let WireMessage::StageResult {
+        mut bucket_stats, ..
+    } = WireMessage::decode(&encoded).unwrap()
+    else {
+        unreachable!()
+    };
+    let range = bucket_stats[0].key_range.take().unwrap();
+    assert_eq!(range.mask, 0);
+    assert_eq!(range.words.capacity(), 0);
 }

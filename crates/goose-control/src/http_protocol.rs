@@ -28,11 +28,16 @@ use crate::ControlError;
 
 pub(super) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// A declared `Content-Length` reserves at most this much before body bytes arrive. Larger
+/// bodies grow as the peer actually sends them, so idle connections cannot claim the body limit.
+const INITIAL_HTTP_BODY_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) enum HttpFrameError {
     HeadersTooLarge,
     BodyTooLarge(usize),
+    /// A large body arrived without the bearer credential its route requires.
+    Unauthorized,
     BadRequest(String),
     Io(String),
 }
@@ -42,6 +47,7 @@ impl HttpFrameError {
         match self {
             Self::HeadersTooLarge => 431,
             Self::BodyTooLarge(_) => 413,
+            Self::Unauthorized => 401,
             Self::BadRequest(_) | Self::Io(_) => 400,
         }
     }
@@ -54,6 +60,7 @@ impl fmt::Display for HttpFrameError {
             Self::BodyTooLarge(len) => {
                 write!(f, "HTTP body too large ({len} > {MAX_HTTP_BODY_BYTES})")
             }
+            Self::Unauthorized => f.write_str("Bearer authorization required"),
             Self::BadRequest(msg) | Self::Io(msg) => f.write_str(msg),
         }
     }
@@ -148,9 +155,12 @@ pub(super) struct ParsedHttpRequest {
     pub(crate) keep_alive: bool,
 }
 
+/// Reads one request. `requires_bearer(path)` reports whether the route rejects a request
+/// without a bearer credential; such requests are refused before a large body is read.
 pub(super) async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    requires_bearer: impl FnOnce(&str) -> bool,
 ) -> Result<Option<ParsedHttpRequest>, HttpFrameError> {
     let mut tmp = [0u8; 4096];
 
@@ -284,6 +294,16 @@ pub(super) async fn read_http_request(
     if content_len > MAX_HTTP_BODY_BYTES {
         return Err(HttpFrameError::BodyTooLarge(content_len));
     }
+    if content_len > INITIAL_HTTP_BODY_CAPACITY
+        && !headers.get("authorization").is_some_and(|value| {
+            value.split_once(' ').is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()
+            })
+        })
+        && requires_bearer(path.as_str())
+    {
+        return Err(HttpFrameError::Unauthorized);
+    }
     if headers
         .get("expect")
         .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
@@ -297,8 +317,7 @@ pub(super) async fn read_http_request(
     let body_start = header_end + 4;
     let available = buf.len() - body_start;
     let take_from_buf = available.min(content_len);
-    let mut body = Vec::with_capacity(content_len);
-    body.extend_from_slice(&buf[body_start..body_start + take_from_buf]);
+    let mut body = body_buffer(content_len, &buf[body_start..body_start + take_from_buf]);
     buf.drain(..body_start + take_from_buf);
     while body.len() < content_len {
         let remaining = content_len - body.len();
@@ -337,6 +356,13 @@ pub(super) async fn read_http_request(
         body,
         keep_alive,
     }))
+}
+
+/// Starts a body of declared length `content_len` with the bytes already received.
+fn body_buffer(content_len: usize, received: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(content_len.min(INITIAL_HTTP_BODY_CAPACITY));
+    body.extend_from_slice(received);
+    body
 }
 
 pub(crate) fn is_header_name_byte(byte: u8) -> bool {
@@ -551,6 +577,50 @@ mod tests {
     use crate::jobs::format::Format;
     use crate::jobs::live::Attachment;
     use crate::jobs::live::LiveArrow;
+
+    #[tokio::test]
+    async fn declared_body_length_is_not_reserved_before_bytes_arrive() {
+        assert_eq!(
+            body_buffer(MAX_HTTP_BODY_BYTES, b"abc").capacity(),
+            INITIAL_HTTP_BODY_CAPACITY
+        );
+        assert_eq!(body_buffer(3, b"abc").capacity(), 3);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let head = format!(
+            "POST /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {MAX_HTTP_BODY_BYTES}\r\n"
+        );
+        for (credential, requires_bearer, status) in [
+            ("", true, 401),
+            ("Authorization: Bearer \r\n", true, 401),
+            ("Authorization: Bearer fixture\r\n", true, 400),
+            ("", false, 400),
+        ] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            client
+                .write_all(format!("{head}{credential}\r\npartial").as_bytes())
+                .await
+                .unwrap();
+            if status == 400 {
+                // A credentialed or public request waits for the body; the peer then closes.
+                client.shutdown().await.unwrap();
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_http_request(&mut server, &mut Vec::new(), |path| {
+                    assert_eq!(path, "/api/v1/jobs");
+                    requires_bearer
+                }),
+            )
+            .await
+            .expect("an unauthenticated body is refused without waiting for it")
+            .err()
+            .unwrap();
+            assert_eq!(error.http_status(), status);
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn arrow_and_http_terminators_require_successful_publication() {

@@ -18,7 +18,11 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use goose_io::workspace::WorkspaceSpec;
@@ -30,6 +34,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::catalog_refresh;
+use crate::http_protocol::spawn_checked;
 use crate::http_protocol::Authority;
 use crate::http_protocol::HttpOut;
 use crate::http_protocol::ParsedHttpRequest;
@@ -42,6 +47,64 @@ const FULL_HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PARTIAL_HASH_EDGE_BYTES: usize = 64 * 1024;
 const NOTEBOOK_SUFFIX: &str = ".goose.sql";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// A notebook records one source version per referenced table.
+const MAX_CHECK_VERSIONS: usize = 256;
+/// Drift checks may stat remote objects and hash local files on the blocking pool, so the
+/// server runs only a few at once and refuses the rest.
+const MAX_CONCURRENT_VERSION_CHECKS: usize = 4;
+static ACTIVE_VERSION_CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the `MAX_CONCURRENT_VERSION_CHECKS` slots, held until the blocking check returns.
+struct VersionCheckSlot(());
+
+impl VersionCheckSlot {
+    fn acquire() -> Option<Self> {
+        if ACTIVE_VERSION_CHECKS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_VERSION_CHECKS {
+            ACTIVE_VERSION_CHECKS.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(()))
+    }
+}
+
+impl Drop for VersionCheckSlot {
+    fn drop(&mut self) {
+        ACTIVE_VERSION_CHECKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Cancels the blocking check when its request future is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Drift checks only read state, so the connection abandons one when its client disconnects.
+pub(crate) fn abandons_on_disconnect(req: &ParsedHttpRequest) -> bool {
+    req.method == "POST" && req.path == "/api/v1/notebooks/check-versions"
+}
+
+fn validate_check_versions(versions: &[SourceVersionDto]) -> exn::Result<(), ControlError> {
+    if versions.len() > MAX_CHECK_VERSIONS {
+        exn::bail!(ControlError::invalid_sql(format!(
+            "Too many source versions ({}); maximum is {MAX_CHECK_VERSIONS}",
+            versions.len()
+        )));
+    }
+    let mut tables = std::collections::HashSet::with_capacity(versions.len());
+    for version in versions {
+        if !tables.insert(version.table.to_ascii_lowercase()) {
+            exn::bail!(ControlError::invalid_sql(format!(
+                "Duplicate source version for table '{}'",
+                goose_io::redact_uri(&version.table)
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceVersionDto {
@@ -394,28 +457,40 @@ pub(crate) fn collect_source_versions(
         }
     }
 
-    let state = control.catalog.read_state();
-    let effective = state.session.effective_catalog();
-    if table_names.is_empty() {
-        for name in effective.keys() {
-            if excluded.contains(&name.to_ascii_lowercase()) {
-                continue;
-            }
-            if sql_mentions_ident(sql, name) {
-                table_names.insert(name.clone());
+    // Snapshot the sources, then stat and hash them without holding the catalog lock.
+    let resolved: Vec<_> = {
+        let state = control.catalog.read_state();
+        let effective = state.session.effective_catalog();
+        if table_names.is_empty() {
+            for name in effective.keys() {
+                if excluded.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if sql_mentions_ident(sql, name) {
+                    table_names.insert(name.clone());
+                }
             }
         }
-    }
+        table_names
+            .into_iter()
+            .map(|name| {
+                let source = effective
+                    .get(&name)
+                    .or_else(|| {
+                        effective
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                            .map(|(_, v)| v)
+                    })
+                    .cloned();
+                let record = state.table_record(&name);
+                (name, source, record)
+            })
+            .collect()
+    };
 
-    let mut out = Vec::new();
-    for name in table_names {
-        let record = state.table_record(&name);
-        let source = effective.get(&name).or_else(|| {
-            effective
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&name))
-                .map(|(_, v)| v)
-        });
+    let mut out = Vec::with_capacity(resolved.len());
+    for (name, source, record) in resolved {
         let Some(src) = source else {
             out.push(SourceVersionDto {
                 table: goose_io::redact_uri(&name),
@@ -465,10 +540,12 @@ fn sql_mentions_ident(sql: &str, name: &str) -> bool {
 
 /// Checks recorded source versions against live server-known catalog/workspace sources.
 /// Never trusts client-supplied `location` paths.
+/// Stops between tables once `cancel` is set or the current inspection deadline expires.
 pub(crate) fn check_source_versions(
     control: &ControlPlane,
     workspace: Option<&WorkspaceSpec>,
     previous: &[SourceVersionDto],
+    cancel: &AtomicBool,
 ) -> exn::Result<Vec<SourceVersionDriftDto>, ControlError> {
     let probe = control.session_overlay();
     if let Some(spec) = workspace {
@@ -477,6 +554,12 @@ pub(crate) fn check_source_versions(
 
     let mut drifts = Vec::new();
     for prev in previous {
+        if cancel.load(Ordering::Acquire) {
+            exn::bail!(ControlError::cancelled("Source version check abandoned"));
+        }
+        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+            exn::bail!(ControlError::cancelled("Source version check timed out"));
+        }
         let mut current_ver = None;
         if let Some(record) = probe.catalog.get_table(&prev.table) {
             let staged =
@@ -658,6 +741,38 @@ pub(crate) fn validate_notebook_name(name: &str) -> exn::Result<(), ControlError
     Ok(())
 }
 
+/// Reads the leading bytes that may hold a notebook title. A multi-byte character cut at the
+/// probe boundary is dropped instead of discarding the whole prefix.
+fn probe_notebook_title(file: impl Read) -> Option<String> {
+    const TITLE_PROBE_BYTES: usize = 2048;
+    let mut head = Vec::with_capacity(TITLE_PROBE_BYTES);
+    file.take(TITLE_PROBE_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let text = match std::str::from_utf8(&head) {
+        Ok(text) => text,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&head[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    extract_notebook_title(text)
+}
+
+/// Reads a whole notebook, bounded by `MAX_NOTEBOOK_BYTES` even when the file grows after its
+/// size was checked.
+fn read_notebook_text(file: impl Read, name: &str) -> exn::Result<String, ControlError> {
+    let mut bytes = Vec::new();
+    file.take(MAX_NOTEBOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ControlError::internal(format!("Cannot read notebook '{name}': {e}")))?;
+    if bytes.len() > MAX_NOTEBOOK_BYTES {
+        exn::bail!(ControlError::invalid_sql(
+            "Notebook file exceeds maximum supported size (4 MiB)"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| ControlError::internal(format!("Cannot read notebook '{name}': {e}")).into())
+}
+
 fn extract_notebook_title(content: &str) -> Option<String> {
     for line in content.lines().take(20) {
         let trimmed = line.trim();
@@ -675,7 +790,6 @@ fn extract_notebook_title(content: &str) -> Option<String> {
 mod safe_fs {
     use std::ffi::CString;
     use std::fs::File;
-    use std::io::Read;
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::fd::FromRawFd;
@@ -685,7 +799,8 @@ mod safe_fs {
     use std::sync::atomic::Ordering;
     use std::time::UNIX_EPOCH;
 
-    use super::extract_notebook_title;
+    use super::probe_notebook_title;
+    use super::read_notebook_text;
     use super::validate_notebook_name;
     use super::NotebookMetaDto;
     use super::MAX_NOTEBOOK_BYTES;
@@ -796,12 +911,7 @@ mod safe_fs {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .and_then(|d| u64::try_from(d.as_millis()).ok())
                 .unwrap_or(0);
-            let mut head = vec![0u8; (meta.len() as usize).min(2048)];
-            let n = file.read(&mut head).unwrap_or(0);
-            head.truncate(n);
-            let title = String::from_utf8(head)
-                .ok()
-                .and_then(|text| extract_notebook_title(&text));
+            let title = probe_notebook_title(&mut file);
             items.push(NotebookMetaDto {
                 name: name.to_owned(),
                 title,
@@ -836,16 +946,15 @@ mod safe_fs {
                 "Notebook file exceeds maximum supported size (4 MiB)"
             ));
         }
-        let mut content = String::new();
-        file.read_to_string(&mut content)
-            .map_err(|e| ControlError::internal(format!("Cannot read notebook '{name}': {e}")))?;
+        let content = read_notebook_text(&mut file, name)?;
         let updated_at_ms = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        Ok((content, updated_at_ms, meta.len()))
+        let size = content.len() as u64;
+        Ok((content, updated_at_ms, size))
     }
 
     pub(super) fn write_notebook_atomic(
@@ -994,7 +1103,8 @@ mod safe_fs {
     use std::sync::atomic::Ordering;
     use std::time::UNIX_EPOCH;
 
-    use super::extract_notebook_title;
+    use super::probe_notebook_title;
+    use super::read_notebook_text;
     use super::validate_notebook_name;
     use super::NotebookMetaDto;
     use super::MAX_NOTEBOOK_BYTES;
@@ -1050,9 +1160,9 @@ mod safe_fs {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .and_then(|d| u64::try_from(d.as_millis()).ok())
                 .unwrap_or(0);
-            let title = std::fs::read_to_string(&path)
+            let title = std::fs::File::open(&path)
                 .ok()
-                .and_then(|text| extract_notebook_title(&text));
+                .and_then(probe_notebook_title);
             items.push(NotebookMetaDto {
                 name,
                 title,
@@ -1091,15 +1201,17 @@ mod safe_fs {
                 "Notebook file exceeds maximum supported size (4 MiB)"
             ));
         }
-        let content = std::fs::read_to_string(&path)
+        let file = std::fs::File::open(&path)
             .map_err(|e| ControlError::internal(format!("Cannot read notebook '{name}': {e}")))?;
+        let content = read_notebook_text(file, name)?;
         let updated_at_ms = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        Ok((content, updated_at_ms, meta.len()))
+        let size = content.len() as u64;
+        Ok((content, updated_at_ms, size))
     }
 
     pub(super) fn write_notebook_atomic(
@@ -1243,6 +1355,9 @@ pub(crate) async fn route(
                 )));
             }
         };
+        if let Err(e) = validate_check_versions(&body.versions) {
+            return HttpOut::error(&e);
+        }
         let spec = match body.workspace {
             Some(val) => match crate::jobs::parse_remote_workspace(val) {
                 Ok(s) => Some(s),
@@ -1250,16 +1365,31 @@ pub(crate) async fn route(
             },
             None => None,
         };
+        let Some(slot) = VersionCheckSlot::acquire() else {
+            return HttpOut::error(&ControlError::new(
+                goose_ir::ErrorCode::QuotaExceeded,
+                "Too many concurrent source version checks; retry later",
+            ));
+        };
+        let timeout = req
+            .headers
+            .get("x-goose-timeout-ms")
+            .and_then(|v| v.parse::<u64>().ok());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _abandon = CancelOnDrop(cancel.clone());
         let control = control.clone();
         let versions = body.versions;
-        return match crate::spawn_blocking(move || {
-            check_source_versions(&control, spec.as_ref(), &versions)
+        return match spawn_checked("Source version check failed", move || {
+            let _slot = slot;
+            let _context = control.global.enter();
+            let _tenant = control.enter_tenant();
+            let _limits = control.enter_inspection_limits(timeout);
+            check_source_versions(&control, spec.as_ref(), &versions, &cancel)
         })
         .await
         {
-            Ok(Ok(changed)) => HttpOut::json(200, &json!({ "changed": changed })),
-            Ok(Err(e)) => HttpOut::error(&e),
-            Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
+            Ok(changed) => HttpOut::json(200, &json!({ "changed": changed })),
+            Err(e) => HttpOut::error(&e),
         };
     }
 
@@ -1965,14 +2095,18 @@ mod tests {
         assert_eq!(j1.state, JobState::Succeeded);
         assert!(!j1.source_versions.is_empty());
 
-        let drift_before = check_source_versions(&control, None, &j1.source_versions).unwrap();
+        let drift_before =
+            check_source_versions(&control, None, &j1.source_versions, &AtomicBool::new(false))
+                .unwrap();
         assert!(drift_before.is_empty());
 
         // Overwrite with DIFFERENT values of the SAME row count (content hash detects even
         // same-size/same-ms).
         write_parquet_file(&pq_path, &[1, 2], &[10, 99]);
 
-        let drift_after = check_source_versions(&control, None, &j1.source_versions).unwrap();
+        let drift_after =
+            check_source_versions(&control, None, &j1.source_versions, &AtomicBool::new(false))
+                .unwrap();
         assert_eq!(drift_after.len(), 1);
         assert_eq!(drift_after[0].table, "metrics");
         assert_eq!(drift_after[0].status, "changed");
@@ -1991,7 +2125,7 @@ mod tests {
             size_bytes: None,
             fingerprint: "fake".into(),
         }];
-        let resp = check_source_versions(&control, None, &probe).unwrap();
+        let resp = check_source_versions(&control, None, &probe, &AtomicBool::new(false)).unwrap();
         assert_eq!(resp.len(), 1);
         assert_eq!(resp[0].status, "unknown");
         assert!(resp[0].current_fingerprint.is_none());
@@ -2413,5 +2547,89 @@ mod tests {
             403
         );
         assert!(!real_dir.join("x.goose.sql").exists());
+    }
+
+    async fn post_check_versions(control: &ControlPlane, versions: &[SourceVersionDto]) -> u16 {
+        let req = make_req(
+            "POST",
+            "/api/v1/notebooks/check-versions",
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&json!({ "versions": versions })).unwrap(),
+        );
+        assert!(abandons_on_disconnect(&req));
+        route_request(req, ([127, 0, 0, 1], 8080).into(), control)
+            .await
+            .status
+    }
+
+    #[tokio::test]
+    async fn check_versions_bounds_input_concurrency_and_lifetime() {
+        let control = ControlPlane::new(Default::default());
+        let version = |table: String| SourceVersionDto {
+            table,
+            kind: "parquet".into(),
+            location: None,
+            snapshot_id: None,
+            etag: None,
+            mtime_ms: None,
+            size_bytes: None,
+            fingerprint: "fixture".into(),
+        };
+        let one = vec![version("missing".into())];
+        assert_eq!(post_check_versions(&control, &one).await, 200);
+        let oversized: Vec<_> = (0..=MAX_CHECK_VERSIONS)
+            .map(|i| version(format!("t{i}")))
+            .collect();
+        assert_eq!(post_check_versions(&control, &oversized).await, 400);
+        let duplicate = vec![version("events".into()), version("EVENTS".into())];
+        assert_eq!(post_check_versions(&control, &duplicate).await, 400);
+
+        // Every slot is busy: the request is refused instead of queueing on the blocking pool.
+        let held: Vec<_> = std::iter::from_fn(VersionCheckSlot::acquire).collect();
+        assert_eq!(held.len(), MAX_CONCURRENT_VERSION_CHECKS);
+        assert_eq!(post_check_versions(&control, &one).await, 429);
+        drop(held);
+        assert_eq!(post_check_versions(&control, &one).await, 200);
+
+        // An abandoned request or an expired inspection deadline stops before resolving tables.
+        let abandoned = check_source_versions(&control, None, &one, &AtomicBool::new(true));
+        assert_eq!(abandoned.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+        let expired = {
+            let _limits = control.enter_inspection_limits(Some(0));
+            check_source_versions(&control, None, &one, &AtomicBool::new(false))
+        };
+        assert_eq!(expired.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn notebook_title_survives_a_multibyte_character_at_the_probe_boundary() {
+        let title = "雪".repeat(10);
+        let mut text = format!("-- goose:notebook v1\n-- title: {title}\n");
+        let pad = 2047 - text.len();
+        text.push_str("--");
+        text.push_str(&"x".repeat(pad - 3));
+        text.push('\n');
+        text.push_str("雪雪\nSELECT 1\n");
+        assert!(!text.is_char_boundary(2048));
+        assert_eq!(probe_notebook_title(text.as_bytes()), Some(title.clone()));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("snow.goose.sql"), &text).unwrap();
+        let listed = safe_fs::list_notebooks(dir.path()).unwrap();
+        assert_eq!(listed[0].title.as_deref(), Some(title.as_str()));
+        let (content, _, size) = safe_fs::read_notebook(dir.path(), "snow.goose.sql").unwrap();
+        assert_eq!((content.as_str(), size), (text.as_str(), text.len() as u64));
+    }
+
+    #[test]
+    fn notebook_reads_stop_at_the_size_limit_even_if_the_file_grows() {
+        let limit = vec![b'-'; MAX_NOTEBOOK_BYTES];
+        assert_eq!(
+            read_notebook_text(limit.as_slice(), "n").unwrap().len(),
+            MAX_NOTEBOOK_BYTES
+        );
+        let grown = vec![b'-'; MAX_NOTEBOOK_BYTES + 1];
+        let error = read_notebook_text(grown.as_slice(), "n").unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
     }
 }

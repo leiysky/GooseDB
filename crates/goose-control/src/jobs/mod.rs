@@ -869,7 +869,8 @@ impl JobManager {
                         .map(|reason| (goose_ir::ErrorCode::Cancelled, reason.to_owned())),
                 );
                 self.store.update(&job)?;
-                active.remove(&id);
+                // The entry keeps its concurrency slot until the worker that owns the
+                // reservation observes the cancellation and releases it.
             }
         }
         drop(active);
@@ -1431,6 +1432,9 @@ impl JobManager {
                     r.error.unwrap_or_else(|| CANCELLED.into())
                 ));
             };
+            if let Some(reason) = a.reason {
+                exn::bail!(ControlError::cancelled(reason));
+            }
             r.started_at_ms = Some(now_epoch_ms());
             if control.cluster.pool.get().is_none() {
                 r.state = JobState::Running;
@@ -1551,6 +1555,16 @@ impl JobManager {
             id,
             keep: false,
         };
+        // Source versions may stat remote objects and hash local files. Resolve them before
+        // taking the state lock shared by every tenant's submit, cancel, wait and status call.
+        let source_versions = match &result {
+            Ok((q, _, _)) if q.committed || !flag.load(Ordering::Acquire) => {
+                let input_aliases: std::collections::BTreeSet<String> =
+                    req.inputs.keys().cloned().collect();
+                crate::notebooks::collect_source_versions(control, &req.sql, &input_aliases)
+            }
+            _ => Vec::new(),
+        };
         let mut active = self.active.lock();
         let a = active
             .get_mut(&id)
@@ -1570,7 +1584,12 @@ impl JobManager {
             a.reason.get_or_insert(CANCELLED);
         }
         r.observe_scan(&budget);
+        // A queued cancellation already published the terminal record.
+        let cancelled_while_queued = r.state.terminal();
         let answer = match result {
+            _ if cancelled_while_queued => Err(exn::Exn::new(ControlError::cancelled(
+                a.reason.unwrap_or(CANCELLED),
+            ))),
             Ok((q, uri, bytes)) if a.reason.is_none() || q.committed => {
                 r.routing_mode = Some(q.routing_mode);
                 r.total_rows = q.total_rows;
@@ -1610,10 +1629,7 @@ impl JobManager {
                 r.profile = q.profile.clone();
                 r.explain_text = q.explain_text.clone();
                 r.result_uri = uri;
-                let input_aliases: std::collections::BTreeSet<String> =
-                    req.inputs.keys().cloned().collect();
-                r.source_versions =
-                    crate::notebooks::collect_source_versions(control, &req.sql, &input_aliases);
+                r.source_versions = source_versions;
                 r.finish(JobState::Succeeded, None);
                 Ok(q)
             }
@@ -1637,7 +1653,11 @@ impl JobManager {
                 Err(err)
             }
         };
-        let update = self.store.update(&r);
+        let update = if cancelled_while_queued {
+            Ok(())
+        } else {
+            self.store.update(&r)
+        };
         let stream = a.live.take();
         active.remove(&id);
         drop(active);

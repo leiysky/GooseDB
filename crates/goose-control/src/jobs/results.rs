@@ -82,7 +82,15 @@ struct MemorySpills {
 }
 
 impl MemorySpills {
-    fn insert(&mut self, id: u64, data: Bytes, limit: usize) {
+    /// Keeps the newest spills within `limit` bytes. A single result larger than `limit` is
+    /// refused without evicting the others.
+    fn insert(&mut self, id: u64, data: Bytes, limit: usize) -> exn::Result<(), ControlError> {
+        if data.len() > limit {
+            exn::bail!(ControlError::memory_limit_exceeded(format!(
+                "Result ({} bytes) exceeds the in-memory result limit ({limit} bytes); configure a scratch directory to keep larger results",
+                data.len()
+            )));
+        }
         if let Some(pos) = self
             .entries
             .iter()
@@ -100,6 +108,7 @@ impl MemorySpills {
         }
         self.bytes = self.bytes.saturating_add(new_bytes);
         self.entries.push_back((id, data));
+        Ok(())
     }
 
     fn get(&self, id: u64) -> Option<Bytes> {
@@ -891,10 +900,11 @@ impl ResultWriter {
                 .parquet
                 .finish_to_bytes()
                 .map_err(ControlError::from_io)?;
-            results
-                .memory_spills
-                .lock()
-                .insert(self.id, Bytes::from(bytes), results.total_limit);
+            results.memory_spills.lock().insert(
+                self.id,
+                Bytes::from(bytes),
+                results.total_limit,
+            )?;
             return Ok(Some(format!("memory://job_{}.parquet", self.id)));
         }
 
@@ -1144,4 +1154,20 @@ impl ResultData {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn memory_spills_keep_the_newest_within_the_limit_and_refuse_oversized_results() {
+    let mut spills = MemorySpills::default();
+    spills.insert(1, Bytes::from(vec![1; 40]), 64).unwrap();
+    spills.insert(2, Bytes::from(vec![2; 24]), 64).unwrap();
+    let error = spills.insert(3, Bytes::from(vec![3; 65]), 64).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    // Refusing an oversized result evicts nothing.
+    assert_eq!(spills.bytes, 64);
+    assert!(spills.get(1).is_some() && spills.get(2).is_some() && spills.get(3).is_none());
+    spills.insert(4, Bytes::from(vec![4; 30]), 64).unwrap();
+    assert!(spills.get(1).is_none());
+    assert_eq!(spills.bytes, 54);
 }

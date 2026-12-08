@@ -165,19 +165,41 @@ async fn handle_http_connection(
         .map_err(|e| ControlError::transport(format!("HTTP socket address: {e}")))?;
     let mut leftover = Vec::with_capacity(4096);
     let mut first = true;
+    let options = &control.jobs.options;
+    let requires_bearer = |path: &str| {
+        if path.starts_with("/api/v1/internal/worker/") {
+            options.cluster_auth.is_some() || options.requires_auth()
+        } else {
+            options.requires_auth() && (path.starts_with("/api/v1/") || path == "/metrics")
+        }
+    };
     loop {
         let (resp, keep_alive) = match tokio::time::timeout(
             HTTP_IO_TIMEOUT,
-            read_http_request(&mut stream, &mut leftover),
+            read_http_request(&mut stream, &mut leftover, requires_bearer),
         )
         .await
         {
             Ok(Ok(Some(req))) => {
                 let ka = req.keep_alive;
-                let response = route_request(req, local, &control).await;
+                let abandon = crate::notebooks::abandons_on_disconnect(&req);
+                let route = route_request(req, local, &control);
+                let response = if abandon {
+                    match route_unless_disconnected(&stream, route).await {
+                        Some(response) => response,
+                        None => return Ok(()),
+                    }
+                } else {
+                    route.await
+                };
                 (response, ka)
             }
             Ok(Ok(None)) => return Ok(()),
+            Ok(Err(e @ crate::http_protocol::HttpFrameError::Unauthorized)) => (
+                HttpOut::json(e.http_status(), &json!({ "error": e.to_string() }))
+                    .with_header("WWW-Authenticate", "Bearer"),
+                false,
+            ),
             Ok(Err(e)) => (
                 HttpOut::json(e.http_status(), &json!({ "error": e.to_string() })),
                 false,
@@ -194,6 +216,26 @@ async fn handle_http_connection(
             return Ok(());
         }
     }
+}
+
+/// Drives `route` until it completes or the peer closes its side of the connection. A dropped
+/// route releases its request-scoped work; the caller then closes the connection.
+async fn route_unless_disconnected(
+    stream: &TcpStream,
+    route: impl std::future::Future<Output = HttpOut>,
+) -> Option<HttpOut> {
+    let mut route = std::pin::pin!(route);
+    let mut probe = [0u8; 1];
+    tokio::select! {
+        response = &mut route => return Some(response),
+        // Pipelined bytes are the next request, not a disconnect.
+        peeked = stream.peek(&mut probe) => {
+            if !matches!(peeked, Ok(n) if n > 0) {
+                return None;
+            }
+        }
+    }
+    Some(route.await)
 }
 
 #[derive(Deserialize)]
@@ -964,7 +1006,7 @@ mod deadline_tests {
                 )
                 .await
                 .unwrap();
-            let error = read_http_request(&mut socket, &mut Vec::new())
+            let error = read_http_request(&mut socket, &mut Vec::new(), |_| false)
                 .await
                 .err()
                 .unwrap();
