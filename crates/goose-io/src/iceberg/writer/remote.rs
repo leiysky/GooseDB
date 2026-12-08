@@ -1,0 +1,372 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Commits of staged Parquet files to a table location. Local paths take the local commit;
+//! object-storage tables publish metadata with a conditional write and bounded retries.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use goose_ir::Schema;
+use goose_ir::SinkOptions;
+
+use super::commit::validate_claimed_row_count;
+use super::commit::validate_distinct_staged_files;
+use super::commit::validate_format_version;
+use super::prepare::prepare_commit_state;
+use super::publish::current_timestamp_ms;
+use super::publish::publish_remote_metadata_cas;
+use super::publish::serialize_iceberg_metadata_json;
+use super::publish::write_remote_version_hint;
+use super::publish::RemoteMetadataPublish;
+use super::snapshot::build_snapshot_artifacts;
+use super::snapshot::PreparedStagedEntry;
+use super::stats::compute_parquet_footer_stats;
+use super::stats::validate_precomputed_footer_stats;
+use super::IcebergCommitMode;
+use super::IcebergCommitResult;
+use super::IcebergStagedFile;
+use super::IcebergTableWriter;
+use crate::child_uri;
+use crate::credentials::StorageCredentials;
+use crate::error::IoError;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::IcebergSchema;
+use crate::object_store::ObjectStore;
+use crate::opendal_store::is_remote_uri;
+use crate::opendal_store::local_path_from_location;
+use crate::opendal_store::redact_uri;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::RemoteCommitArtifacts;
+use crate::sink::lock_sink_target;
+use crate::sink::new_run_id;
+use crate::sink::SinkWriteMode;
+
+/// Maximum optimistic CAS retry attempts for concurrent remote Iceberg `Append` commits.
+const MAX_REMOTE_CAS_ATTEMPTS: usize = 3;
+
+impl IcebergTableWriter {
+    /// Atomically commits staged local Parquet files to a local path OR remote object-storage
+    /// Iceberg location (`s3://`, `gs://`, `az://`).
+    ///
+    /// For remote URIs, Parquet data files, Avro manifests, and the manifest list are uploaded via
+    /// `OpenDalObjectStore::write_all`, and `metadata/v{next}.metadata.json` is published
+    /// atomically via `OpenDalObjectStore::write_if_not_exists`. On `Append`, bounded optimistic
+    /// CAS retries (`<= 3` attempts) handle concurrent writers; uncommitted remote objects are
+    /// cleaned up on failure.
+    pub fn commit_parquet_files_location(
+        location: &str,
+        schema: &Schema,
+        partition_by: &[String],
+        staged_files: &[IcebergStagedFile],
+        write_mode: SinkWriteMode,
+        requested_format_version: u8,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<IcebergCommitResult, IoError> {
+        Self::commit_parquet_files_location_with_options(
+            location,
+            schema,
+            partition_by,
+            staged_files,
+            write_mode,
+            &SinkOptions::default().with_format_version(requested_format_version),
+            credentials,
+        )
+    }
+
+    pub(crate) fn commit_parquet_files_location_with_options(
+        location: &str,
+        schema: &Schema,
+        partition_by: &[String],
+        staged_files: &[IcebergStagedFile],
+        write_mode: SinkWriteMode,
+        options: &SinkOptions,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<IcebergCommitResult, IoError> {
+        let requested_format_version = options.effective_iceberg_format_version();
+        let mode = match write_mode {
+            SinkWriteMode::Append => IcebergCommitMode::Append,
+            SinkWriteMode::Overwrite | SinkWriteMode::ErrorIfExists => IcebergCommitMode::Overwrite,
+        };
+        let error_if_exists = write_mode == SinkWriteMode::ErrorIfExists;
+        if !is_remote_uri(location) {
+            let table_dir = local_path_from_location(location)?;
+            let _lock = lock_sink_target(&table_dir)?;
+            return Self::commit_parquet_files_locked(
+                &table_dir,
+                schema,
+                partition_by,
+                staged_files,
+                mode,
+                error_if_exists,
+                options,
+                credentials,
+            );
+        }
+
+        validate_format_version(requested_format_version)?;
+        crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
+        validate_distinct_staged_files(staged_files)?;
+
+        if staged_files
+            .iter()
+            .any(|file| file.remote_uri.is_some() && file.precomputed_stats.is_none())
+        {
+            exn::bail!(IoError::internal(
+                "Remote Iceberg worker file is missing precomputed footer statistics"
+            ));
+        }
+
+        let base_uri = location.trim_end_matches('/').to_owned();
+        let store = Arc::new(OpenDalObjectStore::from_uri(
+            &base_uri,
+            credentials.clone(),
+        )?);
+        let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+
+        let worker_uris = || {
+            staged_files
+                .iter()
+                .filter_map(|file| file.remote_uri.as_deref())
+        };
+        let catalog = options
+            .iceberg_catalog
+            .as_ref()
+            .map(|target| {
+                crate::iceberg::directory_catalog::CatalogCommit::open(
+                    target,
+                    &base_uri,
+                    credentials,
+                )
+            })
+            .transpose()?;
+        if catalog.is_none()
+            && error_if_exists
+            && find_latest_metadata_location_in_store(&store, &base_uri)?.is_some()
+        {
+            // A replay can refer to worker files that the existing table already publishes.
+            crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+            return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                "Iceberg table already exists at '{}'",
+                redact_uri(&base_uri)
+            ))));
+        }
+
+        let mut uploaded_data_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
+        // Upload Parquet data files once under a unique commit prefix (or adopt already-uploaded
+        // worker URIs) so optimistic CAS retries only re-build and publish metadata/manifests.
+        let (uploaded_files, committed_files) = upload_staged_files(
+            &store,
+            &base_uri,
+            staged_files,
+            &mut uploaded_data_artifacts,
+        )?;
+
+        let max_attempts = if catalog.is_none() && mode == IcebergCommitMode::Append {
+            MAX_REMOTE_CAS_ATTEMPTS
+        } else {
+            1
+        };
+
+        for attempt in 0..max_attempts {
+            let mut attempt_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
+            // Create-only commits use the absent state validated before adoption. The
+            // conditional write still rejects a concurrent creator of version 1.
+            let existing = if let Some(catalog) = &catalog {
+                catalog.existing()?
+            } else if error_if_exists {
+                None
+            } else {
+                find_latest_metadata_location_in_store(&store, &base_uri)?
+            };
+            let now_ms = current_timestamp_ms();
+            let state = prepare_commit_state(
+                existing,
+                Some(&obj_store),
+                Path::new(""),
+                &base_uri,
+                false,
+                schema,
+                partition_by,
+                mode,
+                options,
+                now_ms,
+            )?;
+
+            let prepared = prepare_uploaded_entries(&uploaded_files, schema, &state.active_schema)?;
+
+            let attempt_id = new_run_id();
+            let prior_log = state.prior_meta_log_entry.clone();
+            let next_ver = state.next_version;
+            let meta_loc = state.metadata.location.clone();
+            let (metadata, result) = build_snapshot_artifacts(
+                state,
+                mode,
+                now_ms,
+                &attempt_id,
+                prepared,
+                committed_files.clone(),
+                |rel, bytes| {
+                    let uri = child_uri(&meta_loc, rel);
+                    let len = bytes.len() as i64;
+                    crate::block_on_io(store.write_all(&uri, bytes))?;
+                    attempt_artifacts.push(uri);
+                    Ok(len)
+                },
+            )?;
+
+            let meta_bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
+            if let Some(catalog) = &catalog {
+                attempt_artifacts.keys.clear();
+                uploaded_data_artifacts.keys.clear();
+                if let Err(err) = catalog.publish(&attempt_id, meta_bytes) {
+                    crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                    return Err(err);
+                }
+                return Ok(result);
+            }
+            let meta_uri = child_uri(
+                &metadata.location,
+                &format!("metadata/v{next_ver}.metadata.json"),
+            );
+            // A response can be lost after the conditional write takes effect. Keep cleanup
+            // disarmed until the observed metadata proves this attempt did not commit.
+            let attempts = std::mem::take(&mut attempt_artifacts.keys);
+            let mut uploads = std::mem::take(&mut uploaded_data_artifacts.keys);
+            match publish_remote_metadata_cas(&store, &meta_uri, meta_bytes) {
+                RemoteMetadataPublish::Committed => {
+                    write_remote_version_hint(&store, &metadata.location, next_ver);
+                    return Ok(result);
+                }
+                RemoteMetadataPublish::DefiniteConflict(error) => {
+                    attempt_artifacts.keys = attempts;
+                    if error_if_exists {
+                        let workers = worker_uris().collect::<HashSet<_>>();
+                        crate::IoGlobalContext::current()
+                            .retain_uncertain_uploads(workers.iter().copied());
+                        uploads.retain(|uri| !workers.contains(uri.as_str()));
+                    }
+                    uploaded_data_artifacts.keys = uploads;
+                    if mode == IcebergCommitMode::Append && attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                RemoteMetadataPublish::DefiniteNotCommitted(error) => {
+                    attempt_artifacts.keys = attempts;
+                    uploaded_data_artifacts.keys = uploads;
+                    return Err(error);
+                }
+                RemoteMetadataPublish::Ambiguous(error) => {
+                    crate::IoGlobalContext::current()
+                        .retain_uncertain_uploads(uploads.iter().map(String::as_str));
+                    return Err(error);
+                }
+            }
+        }
+
+        Err(exn::Exn::new(IoError::cas_conflict(format!(
+            "Remote Iceberg append to '{}' exceeded {max_attempts} CAS retry attempts",
+            redact_uri(&base_uri)
+        ))))
+    }
+}
+
+/// A staged data file stored under the remote table location.
+struct UploadedStagedFile<'a> {
+    data_uri: String,
+    file_len: i64,
+    staged: &'a IcebergStagedFile,
+}
+
+/// Uploads each local staged file under one commit prefix and adopts files that workers
+/// already uploaded inside the table location. Every stored URI is recorded in `artifacts`,
+/// which removes them unless the caller disarms it after publishing.
+fn upload_staged_files<'a>(
+    store: &OpenDalObjectStore,
+    base_uri: &str,
+    staged_files: &'a [IcebergStagedFile],
+    artifacts: &mut RemoteCommitArtifacts,
+) -> exn::Result<(Vec<UploadedStagedFile<'a>>, Vec<PathBuf>), IoError> {
+    let upload_id = new_run_id();
+    let mut uploaded_files = Vec::with_capacity(staged_files.len());
+    let mut committed_files = Vec::with_capacity(staged_files.len());
+    let prefix = format!("{base_uri}/");
+    for sf in staged_files {
+        if let Some(ref existing_uri) = sf.remote_uri {
+            if !existing_uri.starts_with(&prefix) {
+                return Err(exn::Exn::new(IoError::internal(
+                    "Worker remote Iceberg data file URI is outside the target table location",
+                )));
+            }
+            let file_len = i64::try_from(sf.bytes_written)
+                .map_err(|_| IoError::overflow("Iceberg data file byte size overflow"))?;
+            artifacts.push(existing_uri.clone());
+            committed_files.push(PathBuf::from(existing_uri));
+            uploaded_files.push(UploadedStagedFile {
+                data_uri: existing_uri.clone(),
+                file_len,
+                staged: sf,
+            });
+            continue;
+        }
+        let bytes = crate::local_io::AdmittedFile::read_file(&sf.staged_path).map_err(|e| {
+            IoError::internal(format!(
+                "Failed to read staged Parquet file {}: {e}",
+                sf.staged_path.display()
+            ))
+        })?;
+        let file_len = bytes.len() as i64;
+        let data_rel = format!("data/commit-{upload_id}/{}", sf.relative_name);
+        let data_uri = child_uri(base_uri, &data_rel);
+        crate::block_on_io(store.write_all(&data_uri, bytes))?;
+        artifacts.push(data_uri.clone());
+        committed_files.push(PathBuf::from(&data_uri));
+        uploaded_files.push(UploadedStagedFile {
+            data_uri,
+            file_len,
+            staged: sf,
+        });
+    }
+    Ok((uploaded_files, committed_files))
+}
+
+/// Resolves the footer statistics of each uploaded file against the schema of the attempt.
+/// Worker-computed statistics must reference only fields of `active_schema`.
+fn prepare_uploaded_entries<'a>(
+    uploaded_files: &[UploadedStagedFile<'a>],
+    schema: &Schema,
+    active_schema: &IcebergSchema,
+) -> exn::Result<Vec<PreparedStagedEntry<'a>>, IoError> {
+    let mut prepared = Vec::with_capacity(uploaded_files.len());
+    for uf in uploaded_files {
+        let footer_stats = match &uf.staged.precomputed_stats {
+            Some(pre) => {
+                validate_precomputed_footer_stats(pre, active_schema)?;
+                pre.clone()
+            }
+            None => compute_parquet_footer_stats(&uf.staged.staged_path, schema, active_schema)?,
+        };
+        validate_claimed_row_count(uf.staged.rows_written, footer_stats.record_count)?;
+        prepared.push(PreparedStagedEntry {
+            data_uri: uf.data_uri.clone(),
+            file_len: uf.file_len,
+            partition_values: &uf.staged.partition_values,
+            footer_stats,
+        });
+    }
+    Ok(prepared)
+}

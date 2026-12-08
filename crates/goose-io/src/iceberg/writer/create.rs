@@ -1,0 +1,257 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Creation of empty tables, or replacement of an existing table's schema, without a snapshot.
+
+use std::path::Path;
+
+use goose_ir::Schema;
+use goose_ir::SinkOptions;
+
+use super::commit::validate_format_version;
+use super::prepare::new_empty_metadata;
+use super::publish::current_timestamp_ms;
+use super::publish::load_existing_metadata_version;
+use super::publish::serialize_iceberg_metadata_json;
+use super::publish::write_metadata_and_hint;
+use super::publish::write_remote_metadata_and_hint;
+use super::schema::build_identity_partition_spec;
+use super::schema::evolve_overwrite_partition_spec;
+use super::schema::evolve_overwrite_schema;
+use super::schema::ir_schema_to_iceberg;
+use super::IcebergTableWriter;
+use crate::credentials::StorageCredentials;
+use crate::error::IoError;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::opendal_store::is_remote_uri;
+use crate::opendal_store::local_path_from_location;
+use crate::opendal_store::redact_uri;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::sink::ensure_directories;
+use crate::sink::lock_sink_target;
+use crate::sink::new_run_id;
+
+impl IcebergTableWriter {
+    /// Creates an empty Apache Iceberg v2 or v3 table at a local path or remote object-storage URI
+    /// (`s3://`, `gs://`, `az://`), writing an initial `metadata/v1.metadata.json` with zero
+    /// snapshots so immediate `SELECT`, `DESCRIBE`, `INSERT INTO`, and external readers work.
+    ///
+    /// Returns the published metadata file URI or local path string.
+    pub fn create_empty_table_location(
+        location: &str,
+        schema: &Schema,
+        partition_by: &[String],
+        format_version: u8,
+        replace: bool,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<String, IoError> {
+        Self::create_empty_table_with_options(
+            location,
+            schema,
+            partition_by,
+            &SinkOptions::default().with_format_version(format_version),
+            replace,
+            credentials,
+        )
+    }
+
+    pub fn create_empty_table_with_options(
+        location: &str,
+        schema: &Schema,
+        partition_by: &[String],
+        options: &SinkOptions,
+        replace: bool,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<String, IoError> {
+        let format_version = options.effective_iceberg_format_version();
+        validate_format_version(format_version)?;
+        crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
+        let now_ms = current_timestamp_ms();
+
+        if let Some(target) = &options.iceberg_catalog {
+            let catalog = crate::iceberg::directory_catalog::CatalogCommit::open(
+                target,
+                location,
+                credentials,
+            )?;
+            let remote = is_remote_uri(location);
+            let table_uri = if remote {
+                location.trim_end_matches('/').to_owned()
+            } else {
+                path_to_file_uri(&local_path_from_location(location)?)?
+            };
+            let built = build_empty_table_metadata(
+                catalog.existing()?,
+                EmptyTableBuildSpec {
+                    table_uri,
+                    options,
+                    force_file_uri_location: !remote,
+                    schema,
+                    partition_by,
+                    format_version,
+                    replace,
+                    now_ms,
+                    conflict_label: &redact_uri(location),
+                },
+            )?;
+            return catalog.publish(
+                &new_run_id(),
+                serialize_iceberg_metadata_json(&built.metadata, built.prior_log)?,
+            );
+        }
+
+        if !is_remote_uri(location) {
+            let table_dir = local_path_from_location(location)?;
+            let _lock = lock_sink_target(&table_dir)?;
+            let existing = match load_existing_metadata_version(&table_dir)? {
+                Some((ver, path, meta)) => Some((ver, path_to_file_uri(&path)?, meta)),
+                None => None,
+            };
+            let table_uri = path_to_file_uri(&table_dir)?;
+            let BuiltTableMetadata {
+                next_ver,
+                metadata,
+                prior_log,
+            } = build_empty_table_metadata(
+                existing,
+                EmptyTableBuildSpec {
+                    table_uri,
+                    options,
+                    force_file_uri_location: true,
+                    schema,
+                    partition_by,
+                    format_version,
+                    replace,
+                    now_ms,
+                    conflict_label: &table_dir.display().to_string(),
+                },
+            )?;
+            if next_ver == 1 {
+                ensure_directories(&table_dir, Path::new("data"))?;
+                ensure_directories(&table_dir, Path::new("metadata"))?;
+            }
+            write_metadata_and_hint(&table_dir.join("metadata"), next_ver, &metadata, prior_log)?;
+            return Ok(table_dir
+                .join("metadata")
+                .join(format!("v{next_ver}.metadata.json"))
+                .to_string_lossy()
+                .into_owned());
+        }
+
+        let base_uri = location.trim_end_matches('/').to_owned();
+        let store = OpenDalObjectStore::from_uri(&base_uri, credentials.clone())?;
+        let existing = find_latest_metadata_location_in_store(&store, &base_uri)?;
+        let BuiltTableMetadata {
+            next_ver,
+            metadata,
+            prior_log,
+        } = build_empty_table_metadata(
+            existing,
+            EmptyTableBuildSpec {
+                table_uri: base_uri.clone(),
+                options,
+                force_file_uri_location: false,
+                schema,
+                partition_by,
+                format_version,
+                replace,
+                now_ms,
+                conflict_label: &redact_uri(&base_uri),
+            },
+        )?;
+        write_remote_metadata_and_hint(&store, &base_uri, &metadata, next_ver, prior_log, None)
+    }
+}
+
+struct EmptyTableBuildSpec<'a> {
+    options: &'a SinkOptions,
+    table_uri: String,
+    force_file_uri_location: bool,
+    schema: &'a Schema,
+    partition_by: &'a [String],
+    format_version: u8,
+    replace: bool,
+    now_ms: i64,
+    conflict_label: &'a str,
+}
+
+struct BuiltTableMetadata {
+    next_ver: u64,
+    metadata: IcebergTableMetadata,
+    prior_log: Option<(i64, String)>,
+}
+
+fn build_empty_table_metadata(
+    existing: Option<(u64, String, IcebergTableMetadata)>,
+    spec: EmptyTableBuildSpec<'_>,
+) -> exn::Result<BuiltTableMetadata, IoError> {
+    if let Some((prev_ver, prev_uri, prev_meta)) = existing {
+        if !spec.replace {
+            return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                "Iceberg table already exists at '{}'",
+                spec.conflict_label
+            ))));
+        }
+        let prev_ts = prev_meta.last_updated_ms;
+        let next_ver = prev_ver
+            .checked_add(1)
+            .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
+        let eff_ver = spec
+            .format_version
+            .max(prev_meta.format_version.max(2) as u8);
+        let mut updated = prev_meta;
+        updated.set_write_options(spec.options);
+        updated.format_version = i32::from(eff_ver);
+        if spec.force_file_uri_location && !updated.location.starts_with("file://") {
+            updated.location = spec.table_uri;
+        }
+        let new_schema = evolve_overwrite_schema(&mut updated, spec.schema, false)?;
+        let _ = evolve_overwrite_partition_spec(
+            &mut updated,
+            spec.schema,
+            &new_schema,
+            spec.partition_by,
+            false,
+        )?;
+        updated.current_snapshot_id = None;
+        updated.last_updated_ms = spec.now_ms;
+        if eff_ver >= 3 && updated.next_row_id.is_none() {
+            updated.next_row_id = Some(0);
+        }
+        Ok(BuiltTableMetadata {
+            next_ver,
+            metadata: updated,
+            prior_log: Some((prev_ts, prev_uri)),
+        })
+    } else {
+        let ice_schema = ir_schema_to_iceberg(spec.schema, 0)?;
+        let part_spec = build_identity_partition_spec(spec.schema, spec.partition_by, 0)?;
+        let mut metadata = new_empty_metadata(
+            spec.format_version,
+            spec.table_uri,
+            spec.now_ms,
+            ice_schema,
+            Some(part_spec),
+            spec.schema.len() as i32,
+        );
+        metadata.set_write_options(spec.options);
+        Ok(BuiltTableMetadata {
+            next_ver: 1,
+            metadata,
+            prior_log: None,
+        })
+    }
+}

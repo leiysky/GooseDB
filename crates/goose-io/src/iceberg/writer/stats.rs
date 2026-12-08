@@ -1,0 +1,318 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Iceberg column statistics from Parquet footers and in-memory batches.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+use parquet::file::reader::FileReader;
+use parquet::file::reader::SerializedFileReader;
+
+use crate::error::IoError;
+use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
+use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::metadata::IcebergSchema;
+use crate::parquet_reader::extract_rg_col_stats_with_order;
+use crate::parquet_reader::map_parquet_type;
+use crate::pread::PreadFile;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ParquetFooterStats {
+    pub(crate) column_sizes: HashMap<i32, i64>,
+    pub(crate) value_counts: HashMap<i32, i64>,
+    pub(crate) null_value_counts: HashMap<i32, i64>,
+    pub(crate) lower_bounds: HashMap<i32, Vec<u8>>,
+    pub(crate) upper_bounds: HashMap<i32, Vec<u8>>,
+    pub(crate) split_offsets: Vec<i64>,
+    pub(crate) record_count: i64,
+}
+
+pub(crate) fn validate_precomputed_footer_stats(
+    stats: &ParquetFooterStats,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<(), IoError> {
+    let valid_ids: HashSet<i32> = ice_schema.fields.iter().map(|f| f.id).collect();
+    for &id in stats
+        .column_sizes
+        .keys()
+        .chain(stats.value_counts.keys())
+        .chain(stats.null_value_counts.keys())
+        .chain(stats.lower_bounds.keys())
+        .chain(stats.upper_bounds.keys())
+    {
+        if !valid_ids.contains(&id) {
+            return Err(exn::Exn::new(IoError::data_corruption(format!(
+                "Precomputed Iceberg footer stats reference unknown field ID {id}"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_parquet_footer_stats(
+    parquet_path: &Path,
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    let pread = PreadFile::open(parquet_path)?;
+    let reader = SerializedFileReader::new(pread).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to read Parquet footer for Iceberg stats {}: {e}",
+            parquet_path.display()
+        ))
+    })?;
+    compute_parquet_footer_stats_from_metadata(reader.metadata(), schema, ice_schema)
+}
+
+pub(crate) fn compute_parquet_footer_stats_from_bytes(
+    bytes: &[u8],
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    let reader = SerializedFileReader::new(bytes::Bytes::copy_from_slice(bytes)).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to read in-memory Parquet footer for Iceberg stats: {e}"
+        ))
+    })?;
+    compute_parquet_footer_stats_from_metadata(reader.metadata(), schema, ice_schema)
+}
+
+fn compute_parquet_footer_stats_from_metadata(
+    meta: &parquet::file::metadata::ParquetMetaData,
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    let indices = staged_column_indices(meta, schema, ice_schema)?;
+
+    let mut mins: Vec<Option<ScalarValue>> = vec![None; schema.len()];
+    let mut maxs: Vec<Option<ScalarValue>> = vec![None; schema.len()];
+    let mut nulls: Vec<i64> = vec![0; schema.len()];
+    // A file-level bound or null count is only valid when every RowGroup reports it.
+    // Merging the RowGroups that do would narrow the bounds and prune matching rows.
+    let mut min_incomplete = vec![false; schema.len()];
+    let mut max_incomplete = vec![false; schema.len()];
+    let mut nulls_incomplete = vec![false; schema.len()];
+    let mut col_sizes: Vec<i64> = vec![0; schema.len()];
+    let mut val_counts: Vec<i64> = vec![0; schema.len()];
+    let mut split_offsets = Vec::with_capacity(meta.num_row_groups());
+    let mut total_rows = 0i64;
+
+    for rg_idx in 0..meta.num_row_groups() {
+        let rg = meta.row_group(rg_idx);
+        total_rows += rg.num_rows();
+        if let Some(first_col) = rg.columns().first() {
+            let off = first_col.byte_range().0 as i64;
+            if off > 0 {
+                split_offsets.push(off);
+            }
+        }
+        for (col_idx, &file_idx) in indices.iter().enumerate() {
+            let col_meta = rg.column(file_idx);
+            col_sizes[col_idx] += col_meta.compressed_size();
+            val_counts[col_idx] += col_meta.num_values();
+            let (min, max, null_count) = extract_rg_col_stats_with_order(
+                rg,
+                file_idx,
+                &schema.fields[col_idx].data_type,
+                Some(meta.file_metadata().column_order(file_idx)),
+            )
+            .map_or((None, None, None), |cs| (cs.min, cs.max, cs.null_count));
+            let null_count = null_count.and_then(|nc| i64::try_from(nc).ok());
+            match null_count {
+                Some(nc) => nulls[col_idx] = nulls[col_idx].saturating_add(nc),
+                None => nulls_incomplete[col_idx] = true,
+            }
+            // A RowGroup known to hold only nulls has no bound to report.
+            let all_null = null_count.is_some_and(|nc| nc >= col_meta.num_values());
+            match min.filter(|v| !is_nan_scalar(v)) {
+                Some(mn) => {
+                    mins[col_idx] = Some(match mins[col_idx].take() {
+                        Some(prev) if prev <= mn => prev,
+                        _ => mn,
+                    });
+                }
+                None if !all_null => min_incomplete[col_idx] = true,
+                None => {}
+            }
+            match max.filter(|v| !is_nan_scalar(v)) {
+                Some(mx) => {
+                    maxs[col_idx] = Some(match maxs[col_idx].take() {
+                        Some(prev) if prev >= mx => prev,
+                        _ => mx,
+                    });
+                }
+                None if !all_null => max_incomplete[col_idx] = true,
+                None => {}
+            }
+        }
+    }
+
+    let mut column_sizes = HashMap::new();
+    let mut value_counts = HashMap::new();
+    let mut lower = HashMap::new();
+    let mut upper = HashMap::new();
+    let mut null_map = HashMap::new();
+
+    for (col_idx, ice_field) in ice_schema.fields.iter().enumerate() {
+        let fid = ice_field.id;
+        if col_idx < schema.len() {
+            column_sizes.insert(fid, col_sizes[col_idx]);
+            value_counts.insert(fid, val_counts[col_idx]);
+            if !nulls_incomplete[col_idx] {
+                null_map.insert(fid, nulls[col_idx]);
+            }
+            let min = mins[col_idx].as_ref().filter(|_| !min_incomplete[col_idx]);
+            if let Some(mn) = min.and_then(encode_iceberg_bound) {
+                lower.insert(fid, mn);
+            }
+            let max = maxs[col_idx].as_ref().filter(|_| !max_incomplete[col_idx]);
+            if let Some(mx) = max.and_then(encode_iceberg_bound) {
+                upper.insert(fid, mx);
+            }
+        }
+    }
+
+    Ok(ParquetFooterStats {
+        column_sizes,
+        value_counts,
+        null_value_counts: null_map,
+        lower_bounds: lower,
+        upper_bounds: upper,
+        split_offsets,
+        record_count: total_rows,
+    })
+}
+
+/// Maps each field of `ice_schema` to its leaf column position in a staged Parquet file.
+///
+/// Columns match by Parquet field ID when the file carries IDs, and otherwise by position and
+/// name. Row lineage columns are skipped. Every column must have the type the commit expects.
+fn staged_column_indices(
+    meta: &parquet::file::metadata::ParquetMetaData,
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<Vec<usize>, IoError> {
+    let pq_cols = meta.file_metadata().schema_descr().columns();
+    let has_ids = pq_cols
+        .iter()
+        .any(|c| c.self_type().get_basic_info().has_id());
+    let mut user_indices = vec![None; ice_schema.fields.len()];
+    let mut seen_ids = HashSet::new();
+    for (pos, col) in pq_cols.iter().enumerate() {
+        let info = col.self_type().get_basic_info();
+        let index = if has_ids {
+            if !info.has_id() || !seen_ids.insert(info.id()) {
+                return Err(exn::Exn::new(IoError::data_corruption(
+                    "Missing or duplicate Parquet field ID in staged Iceberg file",
+                )));
+            }
+            if matches!(info.id(), ROW_ID | LAST_UPDATED_SEQUENCE) {
+                if map_parquet_type(col)? != DataType::Int64 {
+                    return Err(exn::Exn::new(IoError::internal(
+                        "Iceberg row lineage columns must have type long",
+                    )));
+                }
+                continue;
+            }
+            ice_schema.fields.iter().position(|f| f.id == info.id())
+        } else {
+            ice_schema
+                .fields
+                .get(pos)
+                .filter(|f| f.name == col.name())
+                .map(|_| pos)
+        }
+        .ok_or_else(|| {
+            IoError::internal(format!("Unexpected staged Iceberg column '{}'", col.name()))
+        })?;
+        let actual_dt = map_parquet_type(col)?;
+        let expected_dt = &schema.fields[index].data_type;
+        let compatible = actual_dt == *expected_dt
+            || (actual_dt == DataType::Utf8 && *expected_dt == DataType::Variant);
+        if !compatible {
+            return Err(exn::Exn::new(IoError::internal(format!(
+                "Incorrect staged Iceberg type for '{}'",
+                col.name()
+            ))));
+        }
+        user_indices[index] = Some(pos);
+    }
+    user_indices
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            exn::Exn::new(IoError::data_corruption(
+                "Staged Parquet file is missing Iceberg columns",
+            ))
+        })
+}
+
+pub(super) fn is_nan_scalar(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float32(v) => v.is_nan(),
+        ScalarValue::Float64(v) => v.is_nan(),
+        _ => false,
+    }
+}
+
+pub(super) type ColumnBounds = (
+    HashMap<i32, Vec<u8>>,
+    HashMap<i32, Vec<u8>>,
+    HashMap<i32, i64>,
+);
+
+pub(super) fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
+    let mut lower = HashMap::new();
+    let mut upper = HashMap::new();
+    let mut nulls = HashMap::new();
+
+    for col_idx in 0..schema.len() {
+        let field_id = (col_idx + 1) as i32;
+        let col = batch.column(col_idx);
+        let mut min_v: Option<ScalarValue> = None;
+        let mut max_v: Option<ScalarValue> = None;
+        let mut null_cnt = 0i64;
+        for r in 0..batch.num_rows {
+            let sv = col.get_scalar(r);
+            if sv.is_null() {
+                null_cnt += 1;
+            } else if !is_nan_scalar(&sv) {
+                min_v = Some(match min_v {
+                    Some(prev) if prev <= sv => prev,
+                    _ => sv.clone(),
+                });
+                max_v = Some(match max_v {
+                    Some(prev) if prev >= sv => prev,
+                    _ => sv,
+                });
+            }
+        }
+        nulls.insert(field_id, null_cnt);
+        if let Some(mn) = min_v.and_then(|v| encode_iceberg_bound(&v)) {
+            lower.insert(field_id, mn);
+        }
+        if let Some(mx) = max_v.and_then(|v| encode_iceberg_bound(&v)) {
+            upper.insert(field_id, mx);
+        }
+    }
+
+    (lower, upper, nulls)
+}

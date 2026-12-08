@@ -1,0 +1,529 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Complete tables written from in-memory batches, with optional positional deletes.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use goose_ir::civil_from_days;
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+
+use super::commit::validate_format_version;
+use super::prepare::new_empty_metadata;
+use super::prepare::SnapshotTotals;
+use super::publish::current_timestamp_ms;
+use super::publish::load_existing_metadata_version;
+use super::publish::local_file_len;
+use super::publish::write_metadata_and_hint;
+use super::publish::CommitArtifacts;
+use super::schema::ir_schema_to_iceberg;
+use super::snapshot::apply_snapshot_to_metadata;
+use super::snapshot::build_commit_summary;
+use super::snapshot::build_data_manifest_entry;
+use super::snapshot::compute_partition_summaries;
+use super::stats::compute_batch_bounds;
+use super::stats::compute_parquet_footer_stats;
+use super::IcebergCommitMode;
+use super::IcebergTableWriter;
+use super::PartitionConfig;
+use super::PartitionTransform;
+use super::POS_DELETE_FILE_PATH_FIELD_ID;
+use super::POS_DELETE_POS_FIELD_ID;
+use crate::child_uri;
+use crate::error::IoError;
+use crate::iceberg::deletion_vector::write_puffin_deletion_vectors;
+use crate::iceberg::manifest::write_manifest_file_with_version;
+use crate::iceberg::manifest::write_manifest_list_with_meta;
+use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::PartitionField;
+use crate::iceberg::metadata::PartitionSpec;
+use crate::parquet_writer::write_parquet_file_with_field_ids;
+use crate::sink::ensure_directories;
+use crate::sink::lock_sink_target;
+
+struct DeleteEntryParams<'a> {
+    snapshot_id: i64,
+    sequence_number: i64,
+    data: &'a DataFileEntry,
+    path: &'a str,
+    format: &'a str,
+    bytes: i64,
+    count: i64,
+    blob: Option<(i64, i64)>,
+}
+
+impl IcebergTableWriter {
+    /// Writes a backward-compatible Iceberg v2 table (used by existing v2 tests).
+    pub fn write_table(
+        table_dir: &Path,
+        schema: &Schema,
+        batches: &[RowVector],
+        partition: Option<PartitionConfig>,
+        max_row_group_size: usize,
+        positional_deletes: &[(usize, Vec<u64>)],
+    ) -> exn::Result<(), IoError> {
+        Self::write_table_with_version(
+            table_dir,
+            schema,
+            batches,
+            partition,
+            max_row_group_size,
+            positional_deletes,
+            2,
+        )
+    }
+
+    /// Writes a local Iceberg v3 table (`format-version: 3`) with Row Lineage
+    /// (`next-row-id`, `first-row-id`, `added-rows`) and v3 Puffin Roaring64 Deletion Vectors.
+    pub fn write_table_v3(
+        table_dir: &Path,
+        schema: &Schema,
+        batches: &[RowVector],
+        partition: Option<PartitionConfig>,
+        max_row_group_size: usize,
+        deletion_vectors: &[(usize, Vec<u64>)],
+    ) -> exn::Result<(), IoError> {
+        Self::write_table_with_version(
+            table_dir,
+            schema,
+            batches,
+            partition,
+            max_row_group_size,
+            deletion_vectors,
+            3,
+        )
+    }
+
+    pub fn write_table_with_version(
+        table_dir: &Path,
+        schema: &Schema,
+        batches: &[RowVector],
+        partition: Option<PartitionConfig>,
+        max_row_group_size: usize,
+        positional_deletes: &[(usize, Vec<u64>)],
+        format_version: u8,
+    ) -> exn::Result<(), IoError> {
+        validate_format_version(format_version)?;
+        let _lock = lock_sink_target(table_dir)?;
+        if load_existing_metadata_version(table_dir)?.is_some() {
+            return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                "Iceberg table already exists at {}",
+                table_dir.display()
+            ))));
+        }
+        let mut artifacts = CommitArtifacts::default();
+        let is_v3 = format_version >= 3;
+
+        let meta_dir = table_dir.join("metadata");
+        ensure_directories(table_dir, Path::new("data"))?;
+        ensure_directories(table_dir, Path::new("metadata"))?;
+        let table_uri = path_to_file_uri(table_dir)?;
+
+        let ice_schema = ir_schema_to_iceberg(schema, 0)?;
+        let field_ids: Vec<i32> = ice_schema.fields.iter().map(|f| f.id).collect();
+        let part_spec = Some(build_configured_partition_spec(schema, partition.as_ref())?);
+
+        let compact_all =
+            RowVector::concat(Arc::new(schema.clone()), batches).map_err(IoError::from_vector)?;
+        if compact_all.num_rows > u32::MAX as usize {
+            return Err(exn::Exn::new(IoError::internal(
+                "Too many rows for Iceberg writer partition indices",
+            )));
+        }
+
+        let groups = group_rows_by_partition(schema, &compact_all, partition.as_ref())?;
+
+        let snapshot_id = 1_i64;
+        let mut manifest_entries = Vec::new();
+        let mut total_rows = 0i64;
+        let mut total_bytes = 0i64;
+
+        for (file_idx, (part_key, row_indices)) in groups.into_iter().enumerate() {
+            let sub_batch = compact_all.take(&row_indices);
+            let rel_path = format!("data/part-{file_idx:05}.parquet");
+            let abs_path = table_dir.join(&rel_path);
+            artifacts.paths.push(abs_path.clone());
+            write_parquet_file_with_field_ids(
+                &abs_path,
+                schema,
+                &field_ids,
+                std::slice::from_ref(&sub_batch),
+                max_row_group_size,
+            )?;
+            let file_len = local_file_len(&abs_path)?;
+            let file_uri = child_uri(&table_uri, &rel_path);
+
+            let footer_stats = compute_parquet_footer_stats(&abs_path, schema, &ice_schema)?;
+            let (lower_bounds, upper_bounds, null_value_counts) =
+                if footer_stats.lower_bounds.is_empty() && sub_batch.num_rows > 0 {
+                    compute_batch_bounds(schema, &sub_batch)
+                } else {
+                    (
+                        footer_stats.lower_bounds,
+                        footer_stats.upper_bounds,
+                        footer_stats.null_value_counts,
+                    )
+                };
+
+            let mut part_map = HashMap::new();
+            if let Some(pc) = &partition {
+                part_map.insert(pc.partition_field_name.clone(), part_key);
+            }
+
+            let rec_cnt = sub_batch.num_rows as i64;
+            total_rows += rec_cnt;
+            total_bytes += file_len;
+
+            manifest_entries.push(build_data_manifest_entry(
+                snapshot_id,
+                1,
+                file_uri,
+                part_map,
+                rec_cnt,
+                file_len,
+                footer_stats.column_sizes,
+                footer_stats.value_counts,
+                null_value_counts,
+                lower_bounds,
+                upper_bounds,
+                footer_stats.split_offsets,
+            ));
+        }
+
+        let deletes_by_index = normalize_positional_deletes(positional_deletes, &manifest_entries)?;
+        let (delete_entries, total_pos_deletes) = write_table_deletes(
+            table_dir,
+            &table_uri,
+            snapshot_id,
+            is_v3,
+            &manifest_entries,
+            deletes_by_index,
+            &mut artifacts,
+        )?;
+
+        let mut manifests = Vec::new();
+        for (content, entries, suffix) in [
+            (0, &manifest_entries, "data"),
+            (1, &delete_entries, "deletes"),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
+            let manifest_rel = format!("metadata/snap-{snapshot_id}-{suffix}.avro");
+            let manifest_abs = table_dir.join(&manifest_rel);
+            let manifest_uri = child_uri(&table_uri, &manifest_rel);
+            artifacts.paths.push(manifest_abs.clone());
+            write_manifest_file_with_version(
+                &manifest_abs,
+                &ice_schema,
+                part_spec.as_ref(),
+                entries,
+                format_version,
+            )?;
+            let part_summaries = compute_partition_summaries(part_spec.as_ref(), entries);
+            manifests.push(ManifestListEntry {
+                manifest_path: manifest_uri,
+                manifest_length: local_file_len(&manifest_abs)?,
+                partition_spec_id: 0,
+                content,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: snapshot_id,
+                added_files_count: entries.len() as i32,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(entries.iter().map(|e| e.data_file.record_count).sum()),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: part_summaries,
+                first_row_id: (is_v3 && content == 0).then_some(0),
+            });
+        }
+
+        let ml_rel = format!("metadata/snap-{snapshot_id}-manifest-list.avro");
+        let ml_abs = table_dir.join(&ml_rel);
+        let ml_uri = child_uri(&table_uri, &ml_rel);
+        artifacts.paths.push(ml_abs.clone());
+        write_manifest_list_with_meta(&ml_abs, &manifests, format_version, snapshot_id, None, 1)?;
+
+        let ts = current_timestamp_ms();
+        let mut metadata = new_empty_metadata(
+            format_version,
+            table_uri,
+            ts,
+            ice_schema,
+            part_spec,
+            schema.len() as i32,
+        );
+        let totals = SnapshotTotals {
+            files: manifest_entries.len() as i64,
+            records: total_rows,
+            bytes: total_bytes,
+            delete_files: delete_entries.len() as i64,
+            pos_deletes: total_pos_deletes,
+            eq_deletes: 0,
+        };
+        let summary = build_commit_summary(
+            IcebergCommitMode::Append,
+            manifest_entries.len(),
+            total_rows,
+            total_bytes,
+            totals,
+        );
+        apply_snapshot_to_metadata(
+            &mut metadata,
+            snapshot_id,
+            None,
+            1,
+            ts,
+            ml_uri,
+            0,
+            summary,
+            is_v3.then_some(0),
+            is_v3.then_some(total_rows),
+            is_v3.then_some(total_rows),
+        );
+
+        artifacts.sync(table_dir)?;
+        write_metadata_and_hint(&meta_dir, 1, &metadata, None)?;
+        artifacts.paths.clear();
+        Ok(())
+    }
+}
+
+fn build_configured_partition_spec(
+    schema: &Schema,
+    partition: Option<&PartitionConfig>,
+) -> exn::Result<PartitionSpec, IoError> {
+    let fields = match partition {
+        Some(pc) => {
+            let src_idx = schema.index_of(&pc.source_col).ok_or_else(|| {
+                IoError::internal(format!(
+                    "Unknown Iceberg partition source column '{}'",
+                    pc.source_col
+                ))
+            })?;
+            let transform = match pc.transform {
+                PartitionTransform::Identity => "identity",
+                PartitionTransform::Year => "year",
+            };
+            vec![PartitionField {
+                source_id: (src_idx + 1) as i32,
+                field_id: 1000,
+                name: pc.partition_field_name.clone(),
+                transform: transform.to_string(),
+            }]
+        }
+        None => Vec::new(),
+    };
+    Ok(PartitionSpec { spec_id: 0, fields })
+}
+
+fn group_rows_by_partition(
+    schema: &Schema,
+    batch: &RowVector,
+    partition: Option<&PartitionConfig>,
+) -> exn::Result<BTreeMap<Option<ScalarValue>, Vec<u32>>, IoError> {
+    let mut groups: BTreeMap<Option<ScalarValue>, Vec<u32>> = BTreeMap::new();
+    let Some(pc) = partition else {
+        groups.insert(None, (0..batch.num_rows as u32).collect());
+        return Ok(groups);
+    };
+    let src_idx = schema.index_of(&pc.source_col).ok_or_else(|| {
+        IoError::table_not_found(format!("Partition column '{}' not found", pc.source_col))
+    })?;
+    let col = batch.column(src_idx);
+    for r in 0..batch.num_rows {
+        let sv = col.get_scalar(r);
+        let key = if sv.is_null() {
+            None
+        } else {
+            match pc.transform {
+                PartitionTransform::Identity => Some(sv),
+                PartitionTransform::Year => match sv {
+                    ScalarValue::Date32(d) => Some(ScalarValue::Int32(civil_from_days(d).0 - 1970)),
+                    ScalarValue::TimestampMicros(us) => {
+                        let d = us.div_euclid(86_400_000_000) as i32;
+                        Some(ScalarValue::Int32(civil_from_days(d).0 - 1970))
+                    }
+                    other => {
+                        return Err(exn::Exn::new(IoError::internal(format!(
+                            "Year transform requires date/ts, got {other}"
+                        ))));
+                    }
+                },
+            }
+        };
+        groups.entry(key).or_default().push(r as u32);
+    }
+    Ok(groups)
+}
+
+fn normalize_positional_deletes(
+    positional_deletes: &[(usize, Vec<u64>)],
+    manifest_entries: &[ManifestEntry],
+) -> exn::Result<BTreeMap<usize, Vec<u64>>, IoError> {
+    let mut deletes_by_index = BTreeMap::<usize, Vec<u64>>::new();
+    for (idx, positions) in positional_deletes {
+        let file = manifest_entries.get(*idx).ok_or_else(|| {
+            IoError::internal("Positional delete references an unknown data file")
+        })?;
+        if positions
+            .iter()
+            .any(|&pos| pos >= file.data_file.record_count as u64)
+        {
+            return Err(exn::Exn::new(IoError::internal(
+                "Positional delete lies outside its data file",
+            )));
+        }
+        deletes_by_index
+            .entry(*idx)
+            .or_default()
+            .extend_from_slice(positions);
+    }
+    for positions in deletes_by_index.values_mut() {
+        positions.sort_unstable();
+        positions.dedup();
+    }
+    deletes_by_index.retain(|_, positions| !positions.is_empty());
+    Ok(deletes_by_index)
+}
+
+fn write_table_deletes(
+    table_dir: &Path,
+    table_uri: &str,
+    snapshot_id: i64,
+    is_v3: bool,
+    manifest_entries: &[ManifestEntry],
+    deletes_by_index: BTreeMap<usize, Vec<u64>>,
+    artifacts: &mut CommitArtifacts,
+) -> exn::Result<(Vec<ManifestEntry>, i64), IoError> {
+    let mut delete_entries = Vec::new();
+    let mut total_pos_deletes = 0i64;
+    if deletes_by_index.is_empty() {
+        return Ok((delete_entries, total_pos_deletes));
+    }
+
+    if is_v3 {
+        let by_file: Vec<_> = deletes_by_index
+            .iter()
+            .map(|(&idx, positions)| {
+                (
+                    manifest_entries[idx].data_file.file_path.clone(),
+                    positions.clone(),
+                )
+            })
+            .collect();
+        let rel_path = "data/deletes.puffin";
+        let abs = table_dir.join(rel_path);
+        let puffin_uri = child_uri(table_uri, rel_path);
+        artifacts.paths.push(abs.clone());
+        let dv_refs = write_puffin_deletion_vectors(&abs, snapshot_id, 1, &by_file)?;
+        let bytes = local_file_len(&abs)?;
+        for (idx, dv) in deletes_by_index.keys().zip(dv_refs) {
+            total_pos_deletes += dv.cardinality as i64;
+            delete_entries.push(delete_entry(DeleteEntryParams {
+                snapshot_id,
+                sequence_number: 1,
+                data: &manifest_entries[*idx].data_file,
+                path: &puffin_uri,
+                format: "PUFFIN",
+                bytes,
+                count: dv.cardinality as i64,
+                blob: Some((dv.content_offset, dv.content_size_in_bytes)),
+            }));
+        }
+        return Ok((delete_entries, total_pos_deletes));
+    }
+
+    let del_schema = Arc::new(Schema::new(vec![
+        Field::new("file_path", DataType::Utf8, false),
+        Field::new("pos", DataType::Int64, false),
+    ]));
+    let del_field_ids = [POS_DELETE_FILE_PATH_FIELD_ID, POS_DELETE_POS_FIELD_ID];
+    for (idx, positions) in deletes_by_index {
+        let data = &manifest_entries[idx].data_file;
+        let paths = vec![ScalarValue::Utf8(data.file_path.clone()); positions.len()];
+        let pos: Vec<_> = positions
+            .into_iter()
+            .map(|pos| ScalarValue::Int64(pos as i64))
+            .collect();
+        let c0 = Arc::new(
+            goose_vector::Vector::from_scalars(&DataType::Utf8, &paths)
+                .map_err(IoError::from_vector)?,
+        );
+        let c1 = Arc::new(
+            goose_vector::Vector::from_scalars(&DataType::Int64, &pos)
+                .map_err(IoError::from_vector)?,
+        );
+        let batch =
+            RowVector::new(Arc::clone(&del_schema), vec![c0, c1]).map_err(IoError::from_vector)?;
+        let rel_path = format!("data/deletes-{idx:05}.parquet");
+        let abs = table_dir.join(&rel_path);
+        let del_uri = child_uri(table_uri, &rel_path);
+        artifacts.paths.push(abs.clone());
+        write_parquet_file_with_field_ids(&abs, &del_schema, &del_field_ids, &[batch], 65_536)?;
+        let bytes = local_file_len(&abs)?;
+        total_pos_deletes += pos.len() as i64;
+        delete_entries.push(delete_entry(DeleteEntryParams {
+            snapshot_id,
+            sequence_number: 1,
+            data,
+            path: &del_uri,
+            format: "PARQUET",
+            bytes,
+            count: pos.len() as i64,
+            blob: None,
+        }));
+    }
+    Ok((delete_entries, total_pos_deletes))
+}
+
+fn delete_entry(params: DeleteEntryParams<'_>) -> ManifestEntry {
+    ManifestEntry {
+        status: 1,
+        snapshot_id: Some(params.snapshot_id),
+        sequence_number: Some(params.sequence_number),
+        file_sequence_number: Some(params.sequence_number),
+        first_row_id: None,
+        data_file: DataFileEntry {
+            content: 1,
+            file_path: params.path.to_owned(),
+            file_format: params.format.to_owned(),
+            partition: params.data.partition.clone(),
+            record_count: params.count,
+            file_size_in_bytes: params.bytes,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            split_offsets: Vec::new(),
+            equality_ids: Vec::new(),
+            referenced_data_file: Some(params.data.file_path.clone()),
+            content_offset: params.blob.map(|b| b.0),
+            content_size_in_bytes: params.blob.map(|b| b.1),
+        },
+    }
+}
