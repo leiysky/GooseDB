@@ -1,0 +1,484 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Split a physical plan into a pipeline source and streaming steps, building every
+//! join table the steps probe.
+
+use std::sync::Arc;
+
+use goose_ir::JoinType;
+use goose_ir::SortExpr;
+use goose_vector::RuntimeFilter;
+
+use super::join_build::attach_built_join;
+use super::join_build::build_one_join;
+use super::join_build::execute_grace_join_step;
+use super::join_build::full_join_step;
+use super::join_build::BuiltJoin;
+use super::join_build::GraceProbeInput;
+use super::join_filters::detect_disjunctive_left_semi_filter;
+use super::join_filters::sibling_filters;
+use super::plan_is_simple_single_stage;
+use super::scheduling::run_driver_tasks;
+use super::source::build_pipeline_source;
+use super::stage::seal_pipeline_output;
+use crate::engine::filter_lineage;
+use crate::engine::plan_base_rows;
+use crate::engine::semi;
+use crate::engine::steps::coerce_join_key;
+use crate::engine::steps::try_push_simple_step;
+use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StreamStep;
+use crate::engine::ExecutionContext;
+use crate::error::ExecError;
+use crate::operators::hash_join::RF_MAX_SELECTIVITY;
+use crate::planner::PhysicalPlan;
+
+pub(in crate::engine) fn decompose_pipeline<'plan>(
+    plan: &'plan PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    runtime_filters: Vec<RuntimeFilter>,
+) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
+    decompose_for_sink(plan, ctx, runtime_filters, None)
+}
+
+pub(super) fn decompose_for_sink<'plan>(
+    plan: &'plan PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    mut runtime_filters: Vec<RuntimeFilter>,
+    rank: Option<(usize, &[SortExpr])>,
+) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
+    let mut plan = plan;
+    let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
+    let mut preserved_build = None;
+    let mut crossed_mark = false;
+    loop {
+        // A reversed semi join materializes its own probe side. Keep incoming
+        // scan filters on the ordinary pipeline, including mandatory elisions.
+        if runtime_filters.is_empty() && !crossed_mark {
+            if let PhysicalPlan::HashJoin {
+                build_side: crate::planner::BuildSide::Left(build),
+                join_type,
+                ..
+            } = plan
+            {
+                use crate::planner::LeftBuild;
+                let admitted = match build {
+                    LeftBuild::Witness(spec) => crate::engine::witness::admitted(spec, ctx),
+                    LeftBuild::Membership { replay_bytes, .. } => {
+                        ctx.spill_runtime.is_none()
+                            || ctx
+                                .memory_pool
+                                .as_ref()
+                                .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
+                    }
+                };
+                if !admitted {
+                    let _event = goose_ir::timeline::phase(
+                        "candidate build fallback: insufficient headroom",
+                    );
+                }
+                // An enclosing join that may itself publish selective filters while
+                // its build runs below stays on the ordinary grouped pipeline. Plain
+                // unfiltered dimension lookups (e.g. `nation` in TPC-H Q10) or
+                // left outer joins do not emit selective filters onto the probe side
+                // and should not block a grouped-probe membership filter.
+                let nested_grouped = *join_type == JoinType::Inner
+                    && rev_nodes.iter().any(|node| enclosing_join_may_filter(node));
+                if admitted && !nested_grouped {
+                    preserved_build = Some(build);
+                    break;
+                }
+            }
+        }
+        if crate::engine::ordered_range(plan, ctx) {
+            break;
+        }
+        if let Some(spec) = crate::engine::not_in::Spec::new(plan) {
+            // Collect the membership subtree before an enclosing LIMIT can stop
+            // reading it: the historical mark evaluates the whole probe input.
+            if !runtime_filters.is_empty()
+                || rev_nodes
+                    .iter()
+                    .any(|node| matches!(node, PhysicalPlan::Limit { .. }))
+            {
+                break;
+            }
+            // Keep the subquery mark on its original side of materialization.
+            crossed_mark = true;
+            rev_nodes.push(plan);
+            plan = spec.left;
+            continue;
+        }
+        match plan {
+            PhysicalPlan::Window { input, .. }
+                if crate::engine::steps::streams_row_numbers(plan) =>
+            {
+                rev_nodes.push(plan);
+                plan = input;
+            }
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Unnest { input, .. }
+            | PhysicalPlan::Expand { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Limit { input, .. } => {
+                rev_nodes.push(plan);
+                plan = input;
+            }
+            PhysicalPlan::HashJoin {
+                left, join_type, ..
+            } if !join_type.appends_subquery_value() => {
+                rev_nodes.push(plan);
+                plan = left;
+            }
+            _ => break,
+        }
+    }
+
+    rev_nodes.reverse();
+    let has_join = rev_nodes
+        .iter()
+        .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
+    let grouped = (has_join || !runtime_filters.is_empty())
+        .then(|| filter_lineage::grouped_columns(plan, ctx))
+        .flatten();
+    let (scan_proj_schema, scan_table_source) = match plan {
+        PhysicalPlan::Scan { spec } => (
+            Some(spec.projected_schema()),
+            ctx.catalog.get(&spec.table_name),
+        ),
+        PhysicalPlan::Union { schema, .. } => (Some(schema.clone()), None),
+        _ if grouped.is_some() => (Some(plan.schema()), None),
+        _ => (None, None),
+    };
+    let join_specs = if has_join {
+        filter_lineage::keys(plan, &rev_nodes, grouped.as_ref())
+    } else {
+        Vec::new()
+    };
+
+    let mut built_joins: Vec<Option<BuiltJoin>> = (0..rev_nodes.len()).map(|_| None).collect();
+    let build_morsel_size = ctx.config.morsel_size as u64;
+    let mut small_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
+    let mut large_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
+    for spec in &join_specs {
+        let PhysicalPlan::HashJoin { right, .. } = rev_nodes[spec.rev_idx] else {
+            unreachable!()
+        };
+        let is_small = plan_is_simple_single_stage(right)
+            && plan_base_rows(right, ctx.catalog).is_some_and(|rows| rows <= build_morsel_size);
+        if is_small {
+            small_joins.push(spec);
+        } else {
+            large_joins.push(spec);
+        }
+    }
+    let keep_keys_for_preceding = |rev_idx: usize| {
+        ctx.spill_runtime.is_none()
+            && rev_idx > 0
+            && filter_lineage::preceding_build_key(rev_nodes[rev_idx - 1], rev_nodes[rev_idx], ctx)
+                .is_some()
+    };
+    if !small_joins.is_empty() {
+        let built = run_driver_tasks(
+            small_joins.len(),
+            "Missing parallel join build outcome",
+            |j| {
+                let spec = small_joins[j];
+                let filters = sibling_filters(
+                    &rev_nodes,
+                    &[],
+                    spec,
+                    scan_proj_schema.as_ref(),
+                    &runtime_filters,
+                    ctx,
+                );
+                build_one_join(
+                    rev_nodes[spec.rev_idx],
+                    spec,
+                    scan_proj_schema.as_ref(),
+                    scan_table_source,
+                    filters,
+                    !keep_keys_for_preceding(spec.rev_idx),
+                    ctx,
+                )
+            },
+        )?;
+        for (spec, join) in small_joins.iter().zip(built) {
+            built_joins[spec.rev_idx] = Some(join);
+        }
+    }
+
+    // Large multi-morsel builds saturate the persistent global pool internally without nesting.
+    let build = |spec: &filter_lineage::JoinFilterSpec,
+                 completed: &[Option<BuiltJoin>],
+                 extra: Option<RuntimeFilter>| {
+        let mut filters = sibling_filters(
+            &rev_nodes,
+            completed,
+            spec,
+            scan_proj_schema.as_ref(),
+            &runtime_filters,
+            ctx,
+        );
+        filters.extend(extra);
+        build_one_join(
+            rev_nodes[spec.rev_idx],
+            spec,
+            scan_proj_schema.as_ref(),
+            scan_table_source,
+            filters,
+            !keep_keys_for_preceding(spec.rev_idx),
+            ctx,
+        )
+    };
+    let mut pending = large_joins.into_iter().peekable();
+    while let Some(spec) = pending.next() {
+        let mut incoming = None;
+        // Grace can drop an upper table and rebuild it after replay. Only reuse
+        // its membership when the original table will also check the final join.
+        let next_idx = spec.rev_idx + 1;
+        let target = rev_nodes
+            .get(next_idx)
+            .filter(|_| ctx.spill_runtime.is_none())
+            .and_then(|next| {
+                filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+            });
+        if let Some((field, source)) = target {
+            // The early build still receives compatible filters from completed
+            // siblings. A filter from the current unbuilt join is advisory.
+            if let Some(next) = pending.next_if(|next| next.rev_idx == next_idx) {
+                built_joins[next_idx] = Some(build(next, &built_joins, None)?);
+            }
+            match &built_joins[next_idx] {
+                Some(BuiltJoin::Full { table, .. }) => {
+                    let selectivity = plan_base_rows(source, ctx.catalog)
+                        .map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
+                    if selectivity < RF_MAX_SELECTIVITY {
+                        incoming = table
+                            .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
+                            .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
+                    }
+                }
+                Some(BuiltJoin::ElidedExactRf { rf, .. })
+                    if scan_proj_schema
+                        .as_ref()
+                        .and_then(|schema| schema.field_by_name(&rf.column_name))
+                        .is_some_and(|source| source.data_type == field.data_type) =>
+                {
+                    // A widened probe can have a narrower exact bitset at its source scan.
+                    let mut filter = rf.clone().advisory();
+                    filter.column_name = field.name;
+                    incoming = Some(filter);
+                }
+                _ => {}
+            }
+        }
+        built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
+    }
+    for (rev_idx, built) in built_joins.iter_mut().enumerate() {
+        if let Some(BuiltJoin::Full { table, .. }) = built {
+            if let Some(ht) = Arc::get_mut(table) {
+                if let PhysicalPlan::HashJoin {
+                    left, right, on, ..
+                } = rev_nodes[rev_idx]
+                {
+                    let left_schema = left.schema();
+                    let right_schema = right.schema();
+                    if let Ok(probe_types) = on
+                        .iter()
+                        .map(|(l, r)| {
+                            coerce_join_key(l, &left_schema, r, &right_schema)
+                                .0
+                                .data_type(&left_schema)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                    {
+                        ht.release_redundant_keys(&probe_types);
+                    }
+                }
+            }
+        }
+    }
+
+    // If any join in the spine overflowed into Grace Hash Join, execute the highest spilled join
+    // via 16-way radix partitioning (releasing all other join hash tables first) and continue the
+    // remaining upper pipeline steps from its materialized output.
+    if let Some(spill_idx) = built_joins
+        .iter()
+        .rposition(|j| matches!(j, Some(BuiltJoin::GraceSpilled(_))))
+    {
+        let Some(BuiltJoin::GraceSpilled(spilled)) = built_joins[spill_idx].take() else {
+            unreachable!()
+        };
+        let mut tail_joins = built_joins.split_off(spill_idx + 1);
+        drop(built_joins);
+        // A small dimension can still filter the probe before it reaches disk.
+        // Reuse the same build at probe time so its filter and joined rows refer
+        // to the same evaluation, even for a one-shot build input.
+        let mut budget = ctx
+            .memory_pool
+            .as_ref()
+            .map_or(0, |p| p.available_bytes() / 8);
+        for join in &mut tail_joins {
+            if let Some(BuiltJoin::Full { table, filters, .. }) = join {
+                let bytes = table.pool_charge();
+                if !filters.is_empty() && bytes <= budget {
+                    budget -= bytes;
+                    runtime_filters.append(filters);
+                    continue;
+                }
+            }
+            *join = None;
+        }
+        let PhysicalPlan::HashJoin { left, .. } = rev_nodes[spill_idx] else {
+            unreachable!()
+        };
+        let mut source = execute_grace_join_step(
+            rev_nodes[spill_idx],
+            GraceProbeInput::Plan(left, runtime_filters),
+            spilled,
+            ctx,
+        )?;
+        let mut tail_steps = Vec::new();
+        for (node, retained) in rev_nodes[spill_idx + 1..].iter().zip(tail_joins) {
+            if retained.is_none()
+                && matches!(node, PhysicalPlan::HashJoin { .. })
+                && matches!(source, PipelineSource::Grace { .. })
+            {
+                // Partition probes must finish before an upper build can pin the pool.
+                source = seal_pipeline_output(source, ctx)?;
+            }
+            if try_push_simple_step(&mut tail_steps, node, ctx)? {
+                continue;
+            }
+            let built = match retained {
+                Some(join) => join,
+                None => build_one_join(node, &Default::default(), None, None, vec![], true, ctx)?,
+            };
+            let (next, step) = attach_built_join(node, built, source, &mut tail_steps, None, ctx)?;
+            source = next;
+            tail_steps.extend(step);
+        }
+        return Ok((source, tail_steps));
+    }
+
+    let semi_filter = if preserved_build.is_none() {
+        detect_disjunctive_left_semi_filter(plan, &rev_nodes, &built_joins)
+    } else {
+        None
+    };
+
+    let mut steps = Vec::with_capacity(rev_nodes.len());
+    for (rev_idx, node) in rev_nodes.into_iter().enumerate() {
+        if try_push_simple_step(&mut steps, node, ctx)? {
+            continue;
+        }
+        match node {
+            PhysicalPlan::HashJoin {
+                join_type,
+                schema,
+                output_projection,
+                ..
+            } => match built_joins[rev_idx].take().expect("Missing HashJoinTable") {
+                BuiltJoin::Full {
+                    table: ht,
+                    right_profile: right_prof,
+                    filters,
+                } => {
+                    runtime_filters.extend(filters);
+                    steps.push(full_join_step(node, ht, right_prof, ctx, None));
+                }
+                BuiltJoin::ElidedExactRf {
+                    charge,
+                    rf,
+                    metrics,
+                    right_profile,
+                } => {
+                    runtime_filters.push(rf);
+                    let left_indices = output_projection.as_ref().map(|(l, _)| l.clone());
+                    steps.push(StreamStep::ElidedJoinProject {
+                        _filter_charge: charge,
+                        left_indices,
+                        output_schema: Arc::new(schema.clone()),
+                        metrics,
+                        name: format!("HashJoinExec ({join_type}, elided-exact-rf)"),
+                        right_profile,
+                    });
+                }
+                BuiltJoin::GraceSpilled(_) => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    if let Some(build) = preserved_build {
+        let (source, step) = match build {
+            crate::planner::LeftBuild::Witness(spec) => {
+                crate::engine::witness::build(plan, *spec, ctx)?
+            }
+            crate::planner::LeftBuild::Membership { keys, base, .. } => {
+                semi::build(plan, keys, *base, ctx)?
+            }
+        };
+        if let Some(step) = step {
+            steps.insert(0, step);
+        }
+        return Ok((source, steps));
+    }
+    let source = build_pipeline_source(
+        plan,
+        &mut steps,
+        runtime_filters,
+        grouped.as_ref().map(|g| &g.names),
+        rank,
+        semi_filter,
+        ctx,
+    )?;
+    Ok((source, steps))
+}
+
+fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {
+    loop {
+        match plan {
+            PhysicalPlan::Scan { spec } => {
+                return spec.filters.is_empty() && spec.key_set.is_none() && spec.limit.is_none();
+            }
+            PhysicalPlan::ExchangeSource {
+                has_filter_or_reduction,
+                ..
+            } => return !*has_filter_or_reduction,
+            PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::Exchange { input, .. } => plan = input,
+            _ => return false,
+        }
+    }
+}
+
+pub(super) fn enclosing_join_may_filter(node: &PhysicalPlan) -> bool {
+    let PhysicalPlan::HashJoin {
+        right,
+        join_type,
+        filter,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    if *join_type == JoinType::Left {
+        return false;
+    }
+    *join_type != JoinType::Inner || filter.is_some() || !is_unfiltered_scan_side(right)
+}

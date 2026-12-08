@@ -17,15 +17,27 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use goose_ir::AggFunc;
+use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
+use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
+use goose_vector::Vector;
 
+use super::standard::execute_standard_grouping;
 use super::*;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::OperatorMetrics;
+use crate::operators::filter::FilterOp;
+use crate::operators::hash_agg::HashAggExec;
 use crate::pool::MorselThreadPool;
+use crate::ProfileHashAggMode as AggProfile;
+use crate::ProfileOperatorKind as Kind;
 
 struct Component {
     low: i64,

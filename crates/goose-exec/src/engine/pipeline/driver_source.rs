@@ -1,0 +1,353 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Driver sources: resolve a pipeline source into table morsels, exchange streams,
+//! grace partitions, or materialized batches; run exchange-stream drivers; and emit
+//! unmatched build rows after every probe driver finishes.
+
+use std::sync::Arc;
+
+use fastant::Instant;
+use goose_ir::JoinType;
+use goose_ir::Schema;
+use goose_vector::RuntimeFilter;
+use goose_vector::ScanMorsels;
+use goose_vector::TableSource;
+use parking_lot::Mutex;
+
+use super::scheduling::run_sink_driver_tasks_quanta;
+use super::scheduling::schedule_sink_drivers;
+use super::scheduling::SinkDriverState;
+use super::sink::build_driver_sink;
+use super::PipelineSinkKind;
+use crate::engine::steps::apply_steps_and_feed;
+use crate::engine::steps::DriverSink;
+use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StreamStep;
+use crate::engine::ExchangeBatchStream;
+use crate::engine::ExecutionContext;
+use crate::error::ExecError;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::MetricsSnapshot;
+use crate::metrics::OperatorMetrics;
+use crate::operators::hash_join::spill::GraceSource;
+use crate::operators::hash_join::JoinProbeScratch;
+use crate::planner::PhysicalPlan;
+use crate::pool::DriverBlock;
+use crate::pool::DriverTicket;
+use crate::pool::MorselThreadPool;
+use crate::spill_buffer::BatchStream;
+use crate::ProfileOperatorKind as Kind;
+
+pub(super) enum DriverSourcePlan<'plan> {
+    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
+    Grace(Box<GraceSource>),
+    Materialized(BatchStream, Arc<Schema>),
+    Table {
+        source: Arc<dyn TableSource>,
+        morsels: ScanMorsels,
+        scan_schema_override: Option<Arc<Schema>>,
+        scan_pass: Option<goose_vector::ScanPass>,
+    },
+    ExchangeStream {
+        stream: Arc<dyn ExchangeBatchStream>,
+        output_schema: Arc<Schema>,
+    },
+}
+
+pub(super) fn prepare_driver_source<'plan>(
+    source: PipelineSource<'plan>,
+) -> exn::Result<
+    (
+        DriverSourcePlan<'plan>,
+        Arc<OperatorMetrics>,
+        Option<MetricsSnapshot>,
+        ExecutionProfileNode,
+    ),
+    ExecError,
+> {
+    match source {
+        PipelineSource::Union(inputs, schema, filters) => Ok((
+            DriverSourcePlan::Union(inputs, schema, filters),
+            OperatorMetrics::new_arc(),
+            None,
+            ExecutionProfileNode {
+                kind: Kind::Union,
+                rf_meta: Default::default(),
+                operator: "UnionExec".into(),
+                metrics: Default::default(),
+                children: vec![],
+            },
+        )),
+        PipelineSource::Grace { source, profile } => {
+            let metrics = source.metrics.clone();
+            Ok((DriverSourcePlan::Grace(source), metrics, None, *profile))
+        }
+        PipelineSource::Table {
+            scan_table,
+            scan_pass,
+            rf_meta,
+            source,
+            morsels,
+            output_schema,
+            metrics,
+            name,
+        } => {
+            let prof = ExecutionProfileNode {
+                kind: Kind::Scan {
+                    table_name: scan_table,
+                },
+                rf_meta,
+                operator: name,
+                metrics: MetricsSnapshot::default(),
+                children: vec![],
+            };
+            Ok((
+                DriverSourcePlan::Table {
+                    source,
+                    morsels,
+                    scan_schema_override: Some(output_schema),
+                    scan_pass,
+                },
+                metrics,
+                None,
+                prof,
+            ))
+        }
+        PipelineSource::ExchangeStream {
+            exchange_id,
+            stream,
+            output_schema,
+            metrics,
+            name,
+        } => {
+            let prof = ExecutionProfileNode {
+                kind: Kind::ExchangeSource { exchange_id },
+                rf_meta: Default::default(),
+                operator: name,
+                metrics: MetricsSnapshot::default(),
+                children: vec![],
+            };
+            Ok((
+                DriverSourcePlan::ExchangeStream {
+                    stream,
+                    output_schema,
+                },
+                metrics,
+                None,
+                prof,
+            ))
+        }
+        PipelineSource::Materialized {
+            batches,
+            schema,
+            metrics,
+            profile_kind,
+            rf_meta,
+            preserved_metrics,
+            name,
+            children_profiles,
+        } => {
+            let prof = ExecutionProfileNode {
+                kind: profile_kind,
+                rf_meta,
+                operator: name,
+                metrics: metrics.snapshot(),
+                children: children_profiles,
+            };
+            Ok((
+                DriverSourcePlan::Materialized(batches, Arc::new(schema)),
+                metrics,
+                preserved_metrics.map(|snapshot| *snapshot),
+                prof,
+            ))
+        }
+    }
+}
+
+pub(super) fn run_exchange_stream_source<'a>(
+    stream: Arc<dyn ExchangeBatchStream>,
+    output_schema: Arc<Schema>,
+    source_metrics: &Arc<OperatorMetrics>,
+    steps: &[StreamStep],
+    effective_drivers: usize,
+    sink_kind: &PipelineSinkKind<'a>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    let sinks = run_sink_driver_tasks_quanta(
+        sink_kind,
+        effective_drivers,
+        steps,
+        ctx,
+        source_metrics,
+        |_| (),
+        |state| {
+            ctx.check_cancelled()?;
+            let t_read = Instant::now();
+            let signal = stream.input_signal();
+            let observed = signal.map(|s| s.generation());
+            let next = stream.poll_batch()?;
+            source_metrics.add_wall_ns(t_read.elapsed().as_nanos() as u64);
+
+            let mut rb = match next {
+                std::task::Poll::Pending => {
+                    state.blocked = Some(DriverBlock::ExchangeInput(
+                        signal.zip(observed).map(|(s, n)| DriverTicket::new(s, n)),
+                    ));
+                    return Ok(true);
+                }
+                std::task::Poll::Ready(None) => return Ok(false),
+                std::task::Poll::Ready(Some(batch)) => batch,
+            };
+            ctx.check_cancelled()?;
+            if rb.columns.len() == output_schema.len()
+                && rb.schema.as_ref() != output_schema.as_ref()
+            {
+                rb.schema = Arc::clone(&output_schema);
+            }
+            let rows = rb.active_rows() as u64;
+            if rows == 0 {
+                return Ok(true);
+            }
+            source_metrics.add_morsels(1);
+            source_metrics.add_rows_out(rows);
+            source_metrics.add_batches_out(1);
+            apply_steps_and_feed(rb, steps, &mut state.scratches, &mut state.sink, ctx)?;
+            Ok(true)
+        },
+    )?;
+    let (spilled_bytes, spill_files) = stream.take_spill_stats();
+    if spilled_bytes > 0 {
+        source_metrics.add_spilled_bytes(spilled_bytes);
+    }
+    if spill_files > 0 {
+        source_metrics.add_spill_files(spill_files);
+    }
+    Ok(sinks)
+}
+
+pub(super) fn emit_unmatched_right_rows<'a>(
+    steps: &[StreamStep],
+    sinks: &mut Vec<DriverSink<'a>>,
+    kind: &PipelineSinkKind<'a>,
+    ordered: bool,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(), ExecError> {
+    for (idx, step) in steps.iter().enumerate() {
+        let StreamStep::HashJoinProbe {
+            table,
+            probe_schema,
+            output_schema,
+            output_projection,
+            ..
+        } = step
+        else {
+            continue;
+        };
+        if !matches!(table.join_type, JoinType::Right | JoinType::Full) {
+            continue;
+        }
+        let tail = &steps[idx + 1..];
+        let size = ctx.config.batch_size.max(1);
+        let rows = table.matched_build.len();
+        let batches = rows.div_ceil(size);
+        // Unordered driver-local sinks (including Union branches targeting them) can
+        // consume disjoint unmatched build ranges and execute tail steps in parallel.
+        // Keep positional operations and order-sensitive reductions in build order.
+        let parallel_reduction = kind.supports_parallel_unmatched()
+            && !ordered
+            && !kind.branch_ordered()
+            && !tail
+                .iter()
+                .any(|s| matches!(s, StreamStep::Limit { .. } | StreamStep::RowNumbers { .. }));
+        // A tiny probe can finish with a single driver sink even when the
+        // unmatched build side spans many morsels. Extra local group tables can
+        // duplicate every group, so reuse the admitted states under a hard cap.
+        let max_drivers = if ctx
+            .memory_pool
+            .as_ref()
+            .is_none_or(|pool| !pool.is_bounded())
+        {
+            ctx.config.num_drivers
+        } else {
+            sinks.len()
+        };
+        let workers = MorselThreadPool::effective_workers(rows, 8, max_drivers).min(batches);
+        if parallel_reduction && workers > 1 {
+            for d in sinks.len()..workers {
+                sinks.push(build_driver_sink(kind, d, workers, ctx, &table.metrics)?);
+            }
+            let slots: Vec<_> = sinks
+                .drain(..workers)
+                .map(|sink| Mutex::new(Some(sink)))
+                .collect();
+            let next_batch = std::sync::atomic::AtomicUsize::new(0);
+            let restored = schedule_sink_drivers(
+                kind,
+                workers,
+                &|d| {
+                    Ok(SinkDriverState {
+                        sink: slots[d].lock().take().expect("prepared driver sink"),
+                        scratches: (0..tail.len())
+                            .map(|_| JoinProbeScratch::default())
+                            .collect(),
+                        cursor: (),
+                        blocked: None,
+                        has_open_claim: false,
+                    })
+                },
+                &|driver| {
+                    ctx.check_cancelled()?;
+                    if kind.branch_done() {
+                        return Ok(false);
+                    }
+                    let i = next_batch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= batches {
+                        return Ok(false);
+                    }
+                    let start = i * size;
+                    if let Some(batch) = table.unmatched_right_batch(
+                        start..(start + size).min(rows),
+                        probe_schema,
+                        output_schema,
+                        output_projection.as_ref(),
+                    )? {
+                        apply_steps_and_feed(
+                            batch,
+                            tail,
+                            &mut driver.scratches,
+                            &mut driver.sink,
+                            ctx,
+                        )?;
+                    }
+                    Ok(true)
+                },
+            )?;
+            sinks.splice(..0, restored);
+        } else {
+            let mut scratches = (0..tail.len())
+                .map(|_| JoinProbeScratch::default())
+                .collect::<Vec<_>>();
+            table.for_each_unmatched_right(
+                probe_schema,
+                output_schema,
+                output_projection.as_ref(),
+                size,
+                || ctx.check_cancelled(),
+                |batch| apply_steps_and_feed(batch, tail, &mut scratches, &mut sinks[0], ctx),
+            )?;
+        }
+    }
+    Ok(())
+}

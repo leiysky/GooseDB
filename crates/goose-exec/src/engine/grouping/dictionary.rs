@@ -13,8 +13,12 @@
 // limitations under the License.
 
 //! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
+use std::sync::Arc;
+
 use fastant::Instant;
 use goose_ir::hash::TableMap;
+use goose_ir::DataType;
+use goose_ir::JoinType;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
@@ -22,8 +26,13 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
+use goose_vector::Vector;
 
+use super::deferred_keys::map_group_output;
+use super::deferred_keys::through_single_int_probes;
 use super::*;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::OperatorMetrics;
 use crate::planner::properties::join_input_slots;
 
 // Price one pass over the build, then require reuse on both sides of the join.
@@ -917,6 +926,8 @@ pub(super) fn prepare(
 
 #[cfg(test)]
 mod tests {
+    use goose_vector::RowVector;
+
     use super::*;
 
     #[test]

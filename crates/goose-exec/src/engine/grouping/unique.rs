@@ -13,7 +13,15 @@
 // limitations under the License.
 
 //! Bypass grouped hashing only after checking a whole local join result.
+use goose_ir::DataType;
+use goose_ir::JoinType;
+use goose_vector::Vector;
+
 use super::*;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::OperatorMetrics;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::project::ProjectOp;
 
 /// A grouped build creates an opportunity for singleton groups, never a uniqueness proof.
 fn grouped_build_key(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, String)> {
@@ -700,11 +708,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use goose_ir::Field;
     use goose_vector::Bitmap;
+    use goose_vector::RowVector;
     use goose_vector::SelectivityVector;
 
     use super::*;
+    use crate::ProfileHashAggMode as AggProfile;
+    use crate::ProfileOperatorKind as Kind;
 
     #[test]
     fn uniqueness_spans_batches_and_counts_only_selected_rows_and_nulls() {

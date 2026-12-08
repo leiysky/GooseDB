@@ -1,0 +1,267 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Driver task scheduling: run per-driver sink tasks in time quanta on the morsel pool
+//! and retire sibling drivers after the first error.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use super::sink::build_driver_sink;
+use super::PipelineSinkKind;
+use crate::engine::grouping::partial::PartialSink;
+use crate::engine::steps::pipeline_limit_exhausted;
+use crate::engine::steps::DriverSink;
+use crate::engine::steps::StreamStep;
+use crate::engine::ExecutionContext;
+use crate::error::ExecError;
+use crate::metrics::OperatorMetrics;
+use crate::operators::hash_join::JoinProbeScratch;
+use crate::pool::DriverBlock;
+use crate::pool::MorselThreadPool;
+
+pub(super) fn run_driver_tasks<T: Send>(
+    count: usize,
+    missing_msg: &'static str,
+    work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
+) -> exn::Result<Vec<T>, ExecError> {
+    let outcomes: Vec<Mutex<Option<exn::Result<T, ExecError>>>> =
+        (0..count).map(|_| Mutex::new(None)).collect();
+    MorselThreadPool::global().scope(count, &|idx| {
+        *outcomes[idx].lock() = Some(work(idx));
+    });
+    outcomes
+        .into_iter()
+        .map(|slot| slot.into_inner().expect(missing_msg))
+        .collect()
+}
+
+/// Keeps one sink, join scratch set, and source cursor with each logical driver.
+pub(super) struct SinkDriverState<'a, S> {
+    pub(super) sink: DriverSink<'a>,
+    pub(super) scratches: Vec<JoinProbeScratch>,
+    pub(super) cursor: S,
+    pub(super) blocked: Option<DriverBlock>,
+    // A leased scan must acknowledge its claimed indices even after a sibling reaches LIMIT.
+    pub(super) has_open_claim: bool,
+}
+
+pub(super) fn run_sink_driver_tasks_quanta<'a, S: Send>(
+    sink_kind: &PipelineSinkKind<'a>,
+    count: usize,
+    steps: &[StreamStep],
+    ctx: &ExecutionContext<'_>,
+    metrics: &Arc<OperatorMetrics>,
+    cursor: impl Fn(usize) -> S + Sync,
+    advance: impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync,
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    let init = |driver| -> exn::Result<_, ExecError> {
+        Ok(SinkDriverState {
+            sink: build_driver_sink(sink_kind, driver, count, ctx, metrics)?,
+            scratches: (0..steps.len())
+                .map(|_| JoinProbeScratch::default())
+                .collect(),
+            cursor: cursor(driver),
+            blocked: None,
+            has_open_claim: false,
+        })
+    };
+    let more = |state: &mut SinkDriverState<'a, S>| {
+        if !state.has_open_claim && (pipeline_limit_exhausted(steps) || sink_kind.branch_done()) {
+            return Ok(false);
+        }
+        advance(state)
+    };
+    schedule_sink_drivers(sink_kind, count, &init, &more)
+}
+
+pub(super) fn schedule_sink_drivers<'a, S: Send>(
+    sink_kind: &PipelineSinkKind<'a>,
+    count: usize,
+    init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
+    more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    let sink_kind = sink_kind.target();
+    if let PipelineSinkKind::Pull(sink)
+    | PipelineSinkKind::GracePull(sink)
+    | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) = sink_kind
+    {
+        return run_scoped_sink_drivers(
+            count,
+            "Missing pull driver outcome",
+            &|| sink.cancel_producer(),
+            &|d| {
+                let mut state = init(d)?;
+                while !sink.producer_aborted() && more(&mut state)? {
+                    if let Some(reason) = state.blocked.take() {
+                        reason.wait_local();
+                    }
+                }
+                Ok(state.sink)
+            },
+        );
+    }
+    if matches!(
+        sink_kind,
+        PipelineSinkKind::Stream(_)
+            | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
+    ) {
+        return crate::pool::credit::run(count, |d| {
+            let mut state = init(d)?;
+            while more(&mut state)? {
+                crate::pool::credit::checkpoint(state.blocked.take())?;
+            }
+            Ok(state.sink)
+        });
+    }
+    run_driver_tasks_quanta(count, init, more)
+}
+
+pub(super) fn run_driver_tasks_quanta<'a, S: Send>(
+    count: usize,
+    init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
+    advance: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
+) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crate::pool::QuantumStep;
+    let results: Vec<_> = (0..count).map(|_| Mutex::new(None)).collect();
+    // The first failure retires every sibling at its next step, so no driver keeps
+    // producing into, or waiting on, a pipeline whose result is already an error.
+    let aborted = AtomicBool::new(false);
+    let first_error = Mutex::new(None);
+    let init = |d| (!aborted.load(Ordering::Acquire)).then(|| init(d));
+    MorselThreadPool::global().scope_quanta(count, &init, &|d, state, budget| {
+        let Some(state) = state else {
+            return QuantumStep::Done;
+        };
+        let outcome = state.and_then(|mut state| {
+            while !aborted.load(Ordering::Acquire) && advance(&mut state)? {
+                if let Some(reason) = state.blocked.take() {
+                    return Ok(QuantumStep::Blocked(Some(Ok(state)), reason));
+                }
+                if budget.should_yield() {
+                    return Ok(QuantumStep::Continue(Some(Ok(state))));
+                }
+            }
+            if !aborted.load(Ordering::Acquire) {
+                *results[d].lock() = Some(state.sink);
+            }
+            Ok(QuantumStep::Done)
+        });
+        outcome.unwrap_or_else(|e| {
+            first_error.lock().get_or_insert(e);
+            aborted.store(true, Ordering::Release);
+            QuantumStep::Done
+        })
+    });
+    if let Some(error) = first_error.into_inner() {
+        return Err(error);
+    }
+    results
+        .into_iter()
+        .map(|r| {
+            r.into_inner()
+                .ok_or_else(|| ExecError::internal("Missing driver result").into())
+        })
+        .collect()
+}
+
+/// Runs pull-stream drivers outside `MorselThreadPool::global()` so a paused consumer
+/// holding a channel-full pull stream cannot block a pool worker during nested scopes.
+fn run_scoped_sink_drivers<T: Send>(
+    count: usize,
+    missing_msg: &'static str,
+    abort: &(dyn Fn() + Sync),
+    work: &(dyn Fn(usize) -> exn::Result<T, ExecError> + Sync),
+) -> exn::Result<Vec<T>, ExecError> {
+    if count <= 1 {
+        return match work(0) {
+            Ok(value) => Ok(vec![value]),
+            Err(error) => {
+                abort();
+                Err(error)
+            }
+        };
+    }
+    let first_error = Mutex::new(None);
+    let outcomes: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let global = goose_ir::GlobalContext::current();
+    let tenant = goose_ir::TenantTag::current();
+    let deadline = goose_vector::QueryDeadline::current();
+    let scan_budget = goose_vector::ScanByteBudget::current();
+    let record_error = |error: exn::Exn<ExecError>| {
+        let mut first = first_error.lock();
+        if first.is_none() {
+            *first = Some(error);
+            abort();
+        }
+    };
+    let run_one = |driver: usize| {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(driver)))
+            .unwrap_or_else(|_| Err(ExecError::internal("Pipeline driver panicked").into()));
+        match outcome {
+            Ok(value) => *outcomes[driver].lock() = Some(value),
+            Err(error) => record_error(error),
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(count - 1);
+        for driver in 1..count {
+            let global = global.clone();
+            let tenant = tenant.clone();
+            let scan_budget = scan_budget.clone();
+            let record_error = &record_error;
+            let run_one = &run_one;
+            match std::thread::Builder::new()
+                .name(format!("goose-pull-{driver}"))
+                .spawn_scoped(scope, move || {
+                    let _global = global.enter();
+                    let _tenant = tenant.enter();
+                    let _deadline = deadline.enter();
+                    let _scan_budget = scan_budget.enter();
+                    run_one(driver);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    record_error(
+                        ExecError::internal(format!(
+                            "Could not start pipeline driver thread: {error}"
+                        ))
+                        .into(),
+                    );
+                    break;
+                }
+            }
+        }
+        run_one(0);
+        for handle in handles {
+            if handle.join().is_err() {
+                record_error(ExecError::internal("Pipeline driver panicked").into());
+            }
+        }
+    });
+    if let Some(error) = first_error.into_inner() {
+        return Err(error);
+    }
+    outcomes
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok_or_else(|| ExecError::internal(missing_msg).into())
+        })
+        .collect()
+}
