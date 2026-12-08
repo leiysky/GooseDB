@@ -30,6 +30,7 @@ import PrefetchTimelineWidget from './components/blog/PrefetchTimelineWidget.vue
 import PrologueFormatsWidget from './components/blog/PrologueFormatsWidget.vue'
 import PrologueScaleWidget from './components/blog/PrologueScaleWidget.vue'
 import PrologueTimelineWidget from './components/blog/PrologueTimelineWidget.vue'
+import ThreadHeatWidget from './components/blog/ThreadHeatWidget.vue'
 import Layout from './Layout.vue'
 import './style.css'
 
@@ -47,6 +48,7 @@ export default {
     app.component('BenchDriftWidget', BenchDriftWidget)
     app.component('HeartCounterWidget', HeartCounterWidget)
     app.component('HeartQ9ReplayWidget', HeartQ9ReplayWidget)
+    app.component('ThreadHeatWidget', ThreadHeatWidget)
     app.component('CardJoinOrderWidget', CardJoinOrderWidget)
     app.component('CardQErrorWidget', CardQErrorWidget)
     app.component('CardQ05Widget', CardQ05Widget)
