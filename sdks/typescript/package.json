@@ -3,5 +3,13 @@
   "private": true,
   "type": "module",
   "exports": "./goose.ts",
-  "engines": { "node": ">=24" }
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test goose.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "5.9.3"
+  }
 }

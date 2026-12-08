@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// JSON.rawJSON serializes BigInt parameters exactly; TypeScript's standard library does not declare it yet.
+declare global {
+  interface JSON { rawJSON(text: string): unknown }
+}
+
 // Cap diagnostic JSON before buffering a full error response.
 const maxErrorBodyBytes = 64 * 1024;
 
@@ -187,8 +192,11 @@ export class JobHandle {
   private update(record: JobRecord) {
     if (terminal.has(this.state)) return;
     this.record = record;
-    if (terminal.has(record.state)) this.signal?.removeEventListener("abort", this.onAbort);
+    if (terminal.has(record.state)) this.detach();
   }
+
+  // A caller's signal may outlive many jobs; drop the listener once this handle stops tracking the job.
+  private detach() { this.signal?.removeEventListener("abort", this.onAbort); }
 
   private async refresh(signal?: AbortSignal, query = ""): Promise<Row> {
     const response = await this.client.request("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
@@ -199,9 +207,16 @@ export class JobHandle {
   progress(signal?: AbortSignal): Promise<Row> { return this.refresh(signal); }
 
   async wait(): Promise<this> {
-    while (!terminal.has(this.state)) {
-      this.signal?.throwIfAborted();
-      await this.refresh(this.signal, "?wait_ms=5000");
+    try {
+      while (!terminal.has(this.state)) {
+        this.signal?.throwIfAborted();
+        await this.refresh(this.signal, "?wait_ms=5000");
+      }
+    } catch (error) {
+      // A failed poll (network error, HTTP error, abort) ends the wait; without detaching, a
+      // long-lived signal would keep this handle and its client reachable.
+      this.detach();
+      throw error;
     }
     this.signal?.throwIfAborted();
     return this;

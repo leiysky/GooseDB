@@ -153,7 +153,8 @@ jobs:
               rm -rf /tmp/wheels && mkdir -p /tmp/wheels
               GOOSE_LIB_PATH="$build_dir/libgoose_dataframe.so" uv build --wheel --out-dir /tmp/wheels python
               uvx --from auditwheel --with patchelf auditwheel repair --plat "$WHEEL_PLATFORM" --only-plat -w dist /tmp/wheels/*.whl
-              scripts/verify-wheel.sh dist/*.whl
+              # GOOSE_BIN makes the live-coordinator Python tests mandatory.
+              GOOSE_BIN="$build_dir/goose" scripts/verify-wheel.sh dist/*.whl
             '
 
       # macOS keeps the native toolchain; there is no glibc to pin.
@@ -197,7 +198,8 @@ jobs:
           export GOOSE_LIB_PATH="$PWD/target/$TARGET/release/$SHARED_LIBRARY"
           export GOOSE_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"
           uv build --wheel --out-dir dist python
-          scripts/verify-wheel.sh dist/*.whl
+          # GOOSE_BIN makes the live-coordinator Python tests mandatory.
+          GOOSE_BIN="$PWD/target/$TARGET/release/goose" scripts/verify-wheel.sh dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}

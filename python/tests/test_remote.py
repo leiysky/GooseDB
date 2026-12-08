@@ -14,8 +14,12 @@
 
 import io
 import os
+import queue
+import re
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from datetime import datetime
 from decimal import Decimal
@@ -79,21 +83,106 @@ class RemoteStreamTest(unittest.TestCase):
             request.assert_called_once()
 
 
+def _goose_binary():
+    """Return the goose CLI for the live coordinator tests, or None to skip them.
+
+    `GOOSE_BIN` names the CLI explicitly. Once it is set, a missing or
+    non-executable binary is an error, so CI cannot silently skip these tests.
+    Without it, a source checkout uses `target/debug/goose` when it was built.
+    """
+    explicit = os.environ.get("GOOSE_BIN")
+    if explicit is not None:
+        path = Path(explicit)
+        if not explicit or not path.is_file() or not os.access(path, os.X_OK):
+            raise RuntimeError(f"GOOSE_BIN does not name an executable goose CLI: {explicit!r}")
+        return path.resolve()
+    default = ROOT / "target" / "debug" / ("goose.exe" if os.name == "nt" else "goose")
+    return default if default.is_file() else None
+
+
+def _start_coordinator(binary, token, timeout=15):
+    """Serve an authenticated loopback coordinator; return its endpoint and a stop function."""
+    scratch = tempfile.TemporaryDirectory()
+    token_file = Path(scratch.name, "token")
+    token_file.write_text(token, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
+    proc = subprocess.Popen([str(binary), "serve", "--http", "127.0.0.1:0", "--token-file", str(token_file),
+                             "--threads", "2"], cwd=scratch.name, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    ready = queue.Queue()
+
+    def read_stderr():
+        # Keep draining after startup so a chatty coordinator never blocks on a full pipe.
+        for line in proc.stderr:
+            match = re.search(r"Console & HTTP API\s*:\s*(http://127\.0\.0\.1:\d+)", line)
+            if match:
+                ready.put(match[1])
+        ready.put(None)
+
+    def stop():
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        reader.join(timeout=5)
+        proc.stderr.close()
+        scratch.cleanup()
+
+    reader = threading.Thread(target=read_stderr, daemon=True)
+    reader.start()
+    try:
+        endpoint = ready.get(timeout=timeout)
+    except queue.Empty:
+        endpoint = None
+    if endpoint is None:
+        stop()
+        raise RuntimeError(f"Could not start an authenticated coordinator with {binary}")
+    return endpoint, stop
+
+
+class GooseBinaryTest(unittest.TestCase):
+    def test_explicit_binary_must_exist_and_be_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp, "missing")
+            plain = Path(tmp, "plain")
+            plain.write_text("", encoding="utf-8")
+            plain.chmod(0o644)
+            # Windows has no execute bit, so a plain file only fails the check elsewhere.
+            values = ("", str(missing), tmp) + (() if os.name == "nt" else (str(plain),))
+            for value in values:
+                with self.subTest(value=value), patch.dict(os.environ, GOOSE_BIN=value):
+                    with self.assertRaisesRegex(RuntimeError, "GOOSE_BIN"):
+                        _goose_binary()
+
+    def test_explicit_binary_wins_over_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "goose")
+            binary.write_text("", encoding="utf-8")
+            binary.chmod(0o755)
+            with patch.dict(os.environ, GOOSE_BIN=str(binary)), patch.dict(globals(), ROOT=Path(tmp, "repo")):
+                self.assertEqual(_goose_binary(), binary.resolve())
+
+    def test_unset_binary_skips_only_without_a_checkout_build(self):
+        environ = {k: v for k, v in os.environ.items() if k != "GOOSE_BIN"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, environ, clear=True), \
+                patch.dict(globals(), ROOT=Path(tmp)):
+            self.assertIsNone(_goose_binary())
+            built = Path(tmp, "target", "debug", "goose.exe" if os.name == "nt" else "goose")
+            built.parent.mkdir(parents=True)
+            built.write_text("", encoding="utf-8")
+            self.assertEqual(_goose_binary(), built)
+
+
 class RemoteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (ROOT / "target/debug" / ("goose.exe" if os.name == "nt" else "goose")).is_file():
-            raise unittest.SkipTest("build the goose CLI for remote integration tests")
-        server = subprocess.Popen([sys.executable, str(ROOT / "scripts/sdk-test-server.py")],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        def stop():
-            server.stdin.close()
-            server.stdout.close()
-            server.wait(timeout=10)
+        binary = _goose_binary()
+        if binary is None:
+            raise unittest.SkipTest("build the goose CLI or set GOOSE_BIN for remote integration tests")
+        cls.endpoint, stop = _start_coordinator(binary, "sdk-test-fixture")
         cls.addClassCleanup(stop)
-        cls.endpoint = server.stdout.readline().strip()
-        if not cls.endpoint:
-            raise RuntimeError("Could not start authenticated coordinator")
 
     def connect(self, **kwargs):
         return goose.connect(self.endpoint, token="sdk-test-fixture", timeout=5, **kwargs)
@@ -190,11 +279,11 @@ class RemoteTest(unittest.TestCase):
             import threading
             entered, resume = threading.Event(), threading.Event()
             execute = session._query
-            def delayed(*args):
+            def delayed(*args, **kwargs):
                 entered.set()
                 if not resume.wait(3):
                     raise RuntimeError("Timed out waiting for test submission")
-                return execute(*args)
+                return execute(*args, **kwargs)
             with patch.object(session, "_query", delayed):
                 job = db.submit("SELECT 1")
                 try:

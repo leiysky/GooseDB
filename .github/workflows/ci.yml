@@ -104,10 +104,13 @@ jobs:
       # The host wheel is a layout/API smoke test only: it is built against this
       # runner's glibc, so it cannot be tagged manylinux_2_28. The install gate
       # job below builds and installs the wheel the way releases are built.
+      # GOOSE_BIN makes the live-coordinator Python tests mandatory: a missing
+      # CLI fails the suite instead of skipping it.
       - name: Build and verify the installed Python wheel
         if: ${{ needs.changes.outputs.code == 'true' }}
         env:
           GOOSE_LIB_PATH: ${{ github.workspace }}/target/debug/libgoose_dataframe.so
+          GOOSE_BIN: ${{ github.workspace }}/target/debug/goose
         run: |
           uv build --wheel --out-dir "$RUNNER_TEMP/wheels" python
           scripts/verify-wheel.sh "$RUNNER_TEMP"/wheels/*.whl
@@ -211,9 +214,63 @@ jobs:
       - run: cargo +stable test --locked -p goose-dataframe --lib allocator::tests
         if: ${{ needs.changes.outputs.code == 'true' }}
 
+  clients:
+    needs: changes
+    name: Go SDK, TypeScript SDK and Web Console
+    runs-on: ubuntu-24.04
+    steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, client gate skipped"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          go-version-file: sdks/go/go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        with:
+          node-version: "24"
+      - name: Go SDK
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        working-directory: sdks/go
+        run: |
+          go vet ./...
+          go test ./...
+      - name: TypeScript SDK
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        working-directory: sdks/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Web Console
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        working-directory: console
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+      # The coordinator embeds the committed bundle, so it must be exactly what
+      # the console sources build.
+      - name: Check the embedded console bundle is up to date
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        run: |
+          drift=$(git status --porcelain --untracked-files=all -- crates/goose-control/assets)
+          if [ -n "$drift" ]; then
+            echo "$drift"
+            echo "::error file=crates/goose-control/assets/console.html::Rebuild the console with 'npm --prefix console run build' and commit the bundle."
+            git diff --stat -- crates/goose-control/assets
+            exit 1
+          fi
+
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, allocator-arm64]
+    needs: [changes, check, test, python-install-gate, allocator-arm64, clients]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import http from "node:http";
-import {once} from "node:events";
+import {getEventListeners, once} from "node:events";
 import test from "node:test";
 import {connect} from "./goose.ts";
 
@@ -100,7 +100,30 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   const deadline = AbortSignal.timeout(5000);
   while (longJob.state === "RUNNING" || longJob.state === "PROVISIONING" || longJob.state === "QUEUED") {
     await longJob.progress(deadline);
-    if (longJob.state !== "CANCELLED") await new Promise(resolve => setTimeout(resolve, 10));
+    if ((longJob.state as string) !== "CANCELLED") await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(longJob.state,"CANCELLED");
+});
+
+test("a failed wait releases the caller's abort listener", async t => {
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST") {
+      res.end(JSON.stringify({state: "RUNNING", job_id: 9, progress: {}, schema: []}));
+      return;
+    }
+    // Drop the connection mid-poll so fetch rejects with a network error.
+    req.socket.destroy();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {server.closeAllConnections(); server.close();});
+  const endpoint = "http://127.0.0.1:" + (server.address() as {port:number}).port;
+  const ac = new AbortController();
+  const job = await connect({endpoint}).submit("running", {signal: ac.signal});
+  // fetch registers its own listener per request; only the job handle's is under test here.
+  const onAbort = (job as unknown as {onAbort: () => void}).onAbort;
+  assert.ok(getEventListeners(ac.signal, "abort").includes(onAbort));
+  await assert.rejects(job.wait(), /fetch failed/);
+  assert.equal(job.state, "RUNNING");
+  assert.ok(!getEventListeners(ac.signal, "abort").includes(onAbort));
 });

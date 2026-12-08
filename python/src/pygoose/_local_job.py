@@ -16,6 +16,7 @@
 import ctypes as C
 import struct
 import threading
+import traceback
 import uuid
 from collections import deque
 
@@ -63,14 +64,16 @@ class LocalJob(Job):
         threading.Thread(target=self._run, args=(sql, params, scope), daemon=True).start()
 
     def _run(self, sql, params, scope):
-        stream = None
+        stream = reader = None
         try:
             with self._lock:
                 if self._cancelled.is_set():
                     self._state = "CANCELLED"
                     return
                 self._state = "RUNNING"
-            result = (self._session._query(sql, params, scope=scope) if scope
+            # An empty scope is still the submitter's resolved scope; falling back
+            # would search this worker thread's stack for tables instead.
+            result = (self._session._query(sql, params, scope=scope) if scope is not None
                       else self._session._query(sql, params))
             reader = BufferedReader(result.schema)
             stream, result._stream = result._stream, None
@@ -84,17 +87,25 @@ class LocalJob(Job):
             self._snapshot = self._session.progress()
             with self._lock:
                 if self._cancelled.is_set():
-                    reader.close()
                     self._state = "CANCELLED"
                 else:
                     self._reader, self._state = reader, "SUCCEEDED"
+                    reader = None
         except BaseException as exc:
+            # The stored error outlives this thread. Its traceback keeps every
+            # frame's locals alive, so drop what the callee frames hold here and
+            # this frame's native batches in `finally` below.
+            traceback.clear_frames(exc.__traceback__)
             with self._lock:
                 self._state = "CANCELLED" if self._cancelled.is_set() else "FAILED"
                 self._error = exc
         finally:
+            if reader is not None:
+                reader.close()
             if stream is not None and stream.release:
                 stream.release(C.byref(stream))
+            # This frame stays reachable from a stored traceback.
+            stream = reader = result = batch = None
             with self._session._job_gate:
                 self._session._active_job = None
             self._done.set()
