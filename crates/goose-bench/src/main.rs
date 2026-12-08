@@ -48,7 +48,7 @@ OPTIONS:
     --warmup <N>                  Warmup runs per workload (default: {DEFAULT_WARMUP})
     --iterations <N>              Timed runs per workload (default: {DEFAULT_ITERATIONS})
     --row-group-size <N>          Parquet row group size (default: {DEFAULT_ROW_GROUP_SIZE})
-    --query-suite <PATH.json>      Run SQL from a manifest on existing Parquet or Iceberg tables
+    --query-suite <PATH.json>      Run SQL from a manifest on existing Parquet, Goose, or Iceberg tables
     --data-dir <DIR>              Cache generated dataset in DIR (default: ephemeral temp dir)
     --save-baseline <PATH.json>   Export structured JSON baseline report
     --compare-baseline <PATH>     Compare against baseline JSON and fail on regression

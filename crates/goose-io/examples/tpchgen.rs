@@ -25,10 +25,21 @@ use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
 use arrow_array::StringViewArray;
 use clap::Parser;
+use clap::ValueEnum;
+use goose_io::arrow_ipc::record_batch_to_row_vector;
+use goose_io::arrow_ipc::schema_from_arrow;
+use goose_io::EncoderProfile;
+use goose_io::GooseFileWriter;
+use goose_io::GooseSortKey;
+use goose_io::GooseWriteOptions;
 use num_integer::Integer;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
+use parquet::basic::Encoding;
+use parquet::basic::ZstdLevel;
+use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 use rand::RngExt;
 use rand_pcg::Pcg32;
 use serde_json::json;
@@ -37,8 +48,81 @@ use tpchgen_arrow::*;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 122_880;
+const PARQUET_DICT_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const PARQUET_MIN_DATA_PAGE_BYTES: usize = 128 * 1024;
+const PARQUET_MAX_DATA_PAGE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Parquet,
+    Goose,
+    Both,
+}
+
+impl OutputFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+            Self::Goose => "goose",
+            Self::Both => "both",
+        }
+    }
+
+    fn writes_parquet(self) -> bool {
+        matches!(self, Self::Parquet | Self::Both)
+    }
+
+    fn writes_goose(self) -> bool {
+        matches!(self, Self::Goose | Self::Both)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum ProfileArg {
+    #[default]
+    Balanced,
+    FastQuery,
+    CompactArchive,
+}
+
+impl ProfileArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::FastQuery => "fast-query",
+            Self::CompactArchive => "compact-archive",
+        }
+    }
+
+    fn to_encoder_profile(self) -> EncoderProfile {
+        match self {
+            Self::Balanced => EncoderProfile::Balanced,
+            Self::FastQuery => EncoderProfile::FastQuery,
+            Self::CompactArchive => EncoderProfile::CompactArchive,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum GooseLayout {
+    #[default]
+    PerTable,
+    SingleFile,
+}
+
+impl GooseLayout {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PerTable => "per-table",
+            Self::SingleFile => "single-file",
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(about = "Generate eight TPC-H tables as Zstandard Parquet files")]
+#[command(about = "Generate eight TPC-H tables as tuned Parquet and/or .goose v1 files")]
 struct Args {
     /// New output directory for this dataset or shard.
     #[arg(long)]
@@ -46,6 +130,9 @@ struct Args {
     /// Data scale factor.
     #[arg(long, default_value_t = 1.0)]
     sf: f64,
+    /// Output format(s) to emit from the same single-pass stream.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Parquet)]
+    format: OutputFormat,
     /// Exponent of the finite Zipf law for orders per customer. Zero keeps the base data.
     #[arg(long, default_value_t = 0.0)]
     zipf: f64,
@@ -61,6 +148,36 @@ struct Args {
     /// Total number of shards.
     #[arg(long, default_value_t = 1)]
     parts: i32,
+    /// Optimization profile for Parquet output (always writes PageIndex).
+    #[arg(long, value_enum, default_value_t = ProfileArg::Balanced)]
+    parquet_profile: ProfileArg,
+    /// Optional Parquet compression override (zstd, zstd1, zstd3, snappy, lz4, uncompressed).
+    #[arg(long)]
+    parquet_compression: Option<String>,
+    /// Maximum rows per Parquet row group.
+    #[arg(long, default_value_t = DEFAULT_PARQUET_ROW_GROUP_ROWS)]
+    parquet_row_group_rows: usize,
+    /// Optional Parquet data page row limit.
+    #[arg(long)]
+    parquet_page_rows: Option<usize>,
+    /// Enable Parquet split-block Bloom filters on all columns.
+    #[arg(long)]
+    parquet_bloom_filter: bool,
+    /// Container layout for `.goose` v1 output.
+    #[arg(long, value_enum, default_value_t = GooseLayout::PerTable)]
+    goose_layout: GooseLayout,
+    /// Optimization profile for `.goose` v1 output.
+    #[arg(long, value_enum, default_value_t = ProfileArg::Balanced)]
+    goose_profile: ProfileArg,
+    /// Optional `.goose` v1 compression override (zstd, lz4, none).
+    #[arg(long)]
+    goose_compression: Option<String>,
+    /// Optional target rows per `.goose` stripe (default 131,072).
+    #[arg(long)]
+    goose_stripe_rows: Option<usize>,
+    /// Optional target rows per `.goose` page (default 4,096).
+    #[arg(long)]
+    goose_page_rows: Option<usize>,
 }
 
 const SEGMENTS: [&str; 5] = [
@@ -176,6 +293,97 @@ impl Skew {
     }
 }
 
+fn parse_parquet_compression(spec: &str) -> Result<(Compression, String)> {
+    let norm = spec.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "zstd" | "zstd3" => Ok((Compression::ZSTD(ZstdLevel::try_new(3)?), "zstd(3)".into())),
+        "zstd1" => Ok((Compression::ZSTD(ZstdLevel::try_new(1)?), "zstd(1)".into())),
+        "snappy" => Ok((Compression::SNAPPY, "snappy".into())),
+        "lz4" | "lz4_raw" => Ok((Compression::LZ4_RAW, "lz4_raw".into())),
+        "uncompressed" | "none" => Ok((Compression::UNCOMPRESSED, "uncompressed".into())),
+        other => {
+            if let Some(level) = other
+                .strip_prefix("zstd(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                let lvl: i32 = level.parse()?;
+                return Ok((
+                    Compression::ZSTD(ZstdLevel::try_new(lvl)?),
+                    format!("zstd({lvl})"),
+                ));
+            }
+            Err(format!("unsupported --parquet-compression '{other}'").into())
+        }
+    }
+}
+
+fn build_parquet_props(
+    args: &Args,
+    schema: &goose_ir::Schema,
+) -> Result<(WriterProperties, String)> {
+    let (compression, compression_label) = match &args.parquet_compression {
+        Some(spec) => parse_parquet_compression(spec)?,
+        None => match args.parquet_profile {
+            ProfileArg::FastQuery => (Compression::SNAPPY, "snappy".into()),
+            ProfileArg::Balanced | ProfileArg::CompactArchive => {
+                (Compression::ZSTD(ZstdLevel::try_new(3)?), "zstd(3)".into())
+            }
+        },
+    };
+    let row_group_rows = args.parquet_row_group_rows.max(1);
+    let mut builder = WriterProperties::builder()
+        .set_compression(compression)
+        .set_max_row_group_row_count(Some(row_group_rows))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(PARQUET_DICT_PAGE_BYTES)
+        .set_bloom_filter_enabled(args.parquet_bloom_filter);
+    if let Some(page_rows) = args.parquet_page_rows {
+        builder = builder.set_data_page_row_count_limit(page_rows.max(1));
+    }
+    for field in &schema.fields {
+        let col_path = ColumnPath::from(field.name.clone());
+        let target_page = row_group_rows.saturating_mul(field.data_type.nominal_byte_width()) / 8;
+        let page = target_page.clamp(PARQUET_MIN_DATA_PAGE_BYTES, PARQUET_MAX_DATA_PAGE_BYTES);
+        let page = (page + 32 * 1024) / (64 * 1024) * (64 * 1024);
+        builder = builder.set_column_data_page_size_limit(col_path.clone(), page.max(1024));
+        if args.parquet_profile == ProfileArg::CompactArchive && field.data_type.is_float() {
+            builder = builder.set_column_encoding(col_path, Encoding::BYTE_STREAM_SPLIT);
+        }
+    }
+    Ok((builder.build(), compression_label))
+}
+
+fn build_goose_options(args: &Args) -> GooseWriteOptions {
+    GooseWriteOptions {
+        profile: args.goose_profile.to_encoder_profile(),
+        compression: args.goose_compression.clone(),
+        stripe_rows: args.goose_stripe_rows,
+        page_rows: args.goose_page_rows,
+        ..GooseWriteOptions::default()
+    }
+}
+
+fn tpch_sort_keys(table: &str) -> Vec<GooseSortKey> {
+    match table {
+        "region" => vec![GooseSortKey::asc("r_regionkey")],
+        "nation" => vec![GooseSortKey::asc("n_nationkey")],
+        "supplier" => vec![GooseSortKey::asc("s_suppkey")],
+        "customer" => vec![GooseSortKey::asc("c_custkey")],
+        "part" => vec![GooseSortKey::asc("p_partkey")],
+        "partsupp" => vec![
+            GooseSortKey::asc("ps_partkey"),
+            GooseSortKey::asc("ps_suppkey"),
+        ],
+        "orders" => vec![GooseSortKey::asc("o_orderkey")],
+        "lineitem" => vec![
+            GooseSortKey::asc("l_orderkey"),
+            GooseSortKey::asc("l_linenumber"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 fn generate(args: &Args) -> Result<()> {
     if !(0.001..=1000.0).contains(&args.sf) {
         return Err("sf must be between 0.001 and 1000".into());
@@ -197,6 +405,18 @@ fn generate(args: &Args) -> Result<()> {
     if !args.zipf.is_finite() || args.zipf < 0.0 || (args.correlate && args.zipf == 0.0) {
         return Err("zipf must be finite and nonnegative; correlate requires positive zipf".into());
     }
+    if args.parquet_row_group_rows == 0 {
+        return Err("parquet-row-group-rows must be positive".into());
+    }
+    if args.parquet_page_rows == Some(0) {
+        return Err("parquet-page-rows must be positive".into());
+    }
+    if args.goose_stripe_rows == Some(0) {
+        return Err("goose-stripe-rows must be positive".into());
+    }
+    if args.goose_page_rows == Some(0) {
+        return Err("goose-page-rows must be positive".into());
+    }
     if args.out.try_exists()? {
         return Err(format!("output already exists: {}", args.out.display()).into());
     }
@@ -217,14 +437,52 @@ fn generate(args: &Args) -> Result<()> {
             args.zipf,
         )
     });
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(Default::default()))
-        .set_max_row_group_row_count(Some(122_880))
-        .build();
+
+    let goose_options = build_goose_options(args);
+    let mut single_goose_writer =
+        if args.format.writes_goose() && args.goose_layout == GooseLayout::SingleFile {
+            Some(GooseFileWriter::create(staging.path().join("tpch.goose"))?)
+        } else {
+            None
+        };
+
     let mut counts = BTreeMap::new();
+    let mut parquet_bytes = BTreeMap::new();
+    let mut parquet_compression_label = None;
+    let mut goose_bytes = BTreeMap::new();
+    let mut goose_catalog_bytes = BTreeMap::new();
+
     let mut write = |name: &str, reader: &mut dyn RecordBatchReader| -> Result<()> {
-        let file = File::create(staging.path().join(format!("{name}.parquet")))?;
-        let mut writer = ArrowWriter::try_new(file, reader.schema(), Some(props.clone()))?;
+        let arrow_schema = reader.schema();
+        let goose_schema = Arc::new(schema_from_arrow(arrow_schema.as_ref())?);
+
+        let mut pq_writer = if args.format.writes_parquet() {
+            let (props, label) = build_parquet_props(args, &goose_schema)?;
+            parquet_compression_label = Some(label);
+            let file = File::create(staging.path().join(format!("{name}.parquet")))?;
+            Some(ArrowWriter::try_new(file, arrow_schema, Some(props))?)
+        } else {
+            None
+        };
+
+        let sort_keys = tpch_sort_keys(name);
+        let mut per_table_goose =
+            if args.format.writes_goose() && args.goose_layout == GooseLayout::PerTable {
+                Some(GooseFileWriter::create(
+                    staging.path().join(format!("{name}.goose")),
+                )?)
+            } else {
+                None
+            };
+
+        let mut goose_table = if let Some(writer) = per_table_goose.as_mut() {
+            Some(writer.begin_table(name, &goose_schema, goose_options.clone(), &sort_keys)?)
+        } else if let Some(writer) = single_goose_writer.as_mut() {
+            Some(writer.begin_table(name, &goose_schema, goose_options.clone(), &sort_keys)?)
+        } else {
+            None
+        };
+
         let mut rows = 0_u64;
         if part == 1 || !matches!(name, "nation" | "region") {
             for batch in reader {
@@ -234,10 +492,28 @@ fn generate(args: &Args) -> Result<()> {
                     None => batch,
                 };
                 rows += batch.num_rows() as u64;
-                writer.write(&batch)?;
+                if let Some(writer) = pq_writer.as_mut() {
+                    writer.write(&batch)?;
+                }
+                if let Some(writer) = goose_table.as_mut() {
+                    let rv = record_batch_to_row_vector(&batch, &goose_schema)?;
+                    writer.write_batch(&rv)?;
+                }
             }
         }
-        writer.close()?;
+        if let Some(writer) = pq_writer {
+            writer.close()?;
+            let size = fs::metadata(staging.path().join(format!("{name}.parquet")))?.len();
+            parquet_bytes.insert(name.to_owned(), size);
+        }
+        if let Some(writer) = goose_table {
+            writer.finish()?;
+        }
+        if let Some(writer) = per_table_goose {
+            let summary = writer.finish()?;
+            goose_bytes.insert(name.to_owned(), summary.file_bytes);
+            goose_catalog_bytes.insert(name.to_owned(), summary.catalog_compressed_bytes);
+        }
         counts.insert(name.to_owned(), rows);
         Ok(())
     };
@@ -273,7 +549,56 @@ fn generate(args: &Args) -> Result<()> {
         "lineitem",
         &mut LineItemArrow::new(LineItemGenerator::new(sf, part, parts)),
     )?;
-    let manifest = json!({"version": 1, "sf": sf, "part": part, "parts": parts, "seed": args.seed, "zipf": args.zipf, "correlate": args.correlate, "rows": counts});
+
+    let single_goose_summary = match single_goose_writer {
+        Some(writer) => Some(writer.finish()?),
+        None => None,
+    };
+
+    let mut manifest = json!({
+        "version": 1,
+        "format": args.format.as_str(),
+        "sf": sf,
+        "part": part,
+        "parts": parts,
+        "seed": args.seed,
+        "zipf": args.zipf,
+        "correlate": args.correlate,
+        "rows": counts,
+    });
+    if args.format.writes_parquet() {
+        let total_bytes: u64 = parquet_bytes.values().sum();
+        manifest["parquet"] = json!({
+            "profile": args.parquet_profile.as_str(),
+            "compression": parquet_compression_label,
+            "row_group_rows": args.parquet_row_group_rows,
+            "page_rows": args.parquet_page_rows,
+            "page_index": true,
+            "bloom_filter": args.parquet_bloom_filter,
+            "total_bytes": total_bytes,
+            "bytes": parquet_bytes,
+        });
+    }
+    if args.format.writes_goose() {
+        let (total_bytes, total_catalog_bytes) = match single_goose_summary {
+            Some(summary) => (summary.file_bytes, summary.catalog_compressed_bytes),
+            None => (
+                goose_bytes.values().sum(),
+                goose_catalog_bytes.values().sum(),
+            ),
+        };
+        manifest["goose"] = json!({
+            "layout": args.goose_layout.as_str(),
+            "profile": args.goose_profile.as_str(),
+            "compression": args.goose_compression,
+            "stripe_rows": args.goose_stripe_rows,
+            "page_rows": args.goose_page_rows,
+            "total_bytes": total_bytes,
+            "catalog_compressed_bytes": total_catalog_bytes,
+            "bytes": goose_bytes,
+            "catalog_bytes": goose_catalog_bytes,
+        });
+    }
     fs::write(
         staging.path().join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
@@ -288,7 +613,34 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use goose_io::GooseDb;
+    use goose_io::TableSource;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
     use super::*;
+
+    fn default_test_args(out: PathBuf) -> Args {
+        Args {
+            out,
+            sf: 0.01,
+            format: OutputFormat::Parquet,
+            zipf: 0.0,
+            seed: 1,
+            correlate: false,
+            part: 1,
+            parts: 1,
+            parquet_profile: ProfileArg::Balanced,
+            parquet_compression: None,
+            parquet_row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
+            parquet_page_rows: None,
+            parquet_bloom_filter: false,
+            goose_layout: GooseLayout::PerTable,
+            goose_profile: ProfileArg::Balanced,
+            goose_compression: None,
+            goose_stripe_rows: None,
+            goose_page_rows: None,
+        }
+    }
 
     #[test]
     fn finite_zipf_frequencies_and_correlated_segments() {
@@ -316,22 +668,15 @@ mod tests {
     #[test]
     fn shards_reproduce_whole_order_keys_and_small_dimensions() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut args = Args {
-            out: root.path().join("all"),
-            sf: 0.01,
-            zipf: 1.2,
-            seed: 7,
-            correlate: true,
-            part: 1,
-            parts: 1,
-        };
+        let mut args = default_test_args(root.path().join("all"));
+        args.zipf = 1.2;
+        args.seed = 7;
+        args.correlate = true;
         generate(&args)?;
         assert!(generate(&args).is_err());
         fn orders(path: &Path) -> Result<Vec<(i64, i64)>> {
             let file = File::open(path.join("orders.parquet"))?;
-            let reader =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
-                    .build()?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
             let mut rows = vec![];
             for batch in reader {
                 let batch = batch?;
@@ -368,6 +713,75 @@ mod tests {
         }
         assert_eq!(shards, whole);
         assert!(whole.iter().all(|(_, c)| (1..=1500).contains(c)));
+        Ok(())
+    }
+
+    #[test]
+    fn dual_format_generates_aligned_page_indexed_parquet_and_goose() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut args = default_test_args(root.path().join("both"));
+        args.format = OutputFormat::Both;
+        args.parquet_bloom_filter = true;
+        args.goose_page_rows = Some(2_048);
+        generate(&args)?;
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(args.out.join("manifest.json"))?)?;
+        assert_eq!(manifest["format"], "both");
+        assert_eq!(manifest["parquet"]["page_index"], true);
+        assert_eq!(manifest["parquet"]["bloom_filter"], true);
+        assert_eq!(manifest["goose"]["layout"], "per-table");
+        assert!(manifest["parquet"]["total_bytes"].as_u64().unwrap() > 0);
+        assert!(manifest["goose"]["total_bytes"].as_u64().unwrap() > 0);
+
+        // Verify Parquet writes ColumnIndex + OffsetIndex (PageIndex) and BloomFilter.
+        let pq_file = File::open(args.out.join("lineitem.parquet"))?;
+        let pq_builder = ParquetRecordBatchReaderBuilder::try_new(pq_file)?;
+        let col0 = pq_builder.metadata().row_group(0).column(0);
+        assert!(col0.column_index_range().is_some());
+        assert!(col0.offset_index_range().is_some());
+        assert!(col0.bloom_filter_offset().is_some());
+
+        let mut pq_orderkeys = Vec::new();
+        for batch in pq_builder.build()? {
+            let batch = batch?;
+            let col = batch
+                .column_by_name("l_orderkey")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            pq_orderkeys.extend(col.values().iter().copied());
+        }
+
+        // Verify `.goose` v1 file has matching rows, identical sort order, and declared sort_keys.
+        let db = GooseDb::open_or_create_local(args.out.join("lineitem.goose"))?;
+        assert_eq!(db.format_version(), 1);
+        assert_eq!(
+            db.table_sort_keys("lineitem"),
+            Some(vec![
+                GooseSortKey::asc("l_orderkey"),
+                GooseSortKey::asc("l_linenumber"),
+            ])
+        );
+        let source = db.open_table("lineitem", Some("lineitem"))?;
+        assert!(matches!(
+            source.estimated_row_count(),
+            Some(goose_ir::stats::Estimate::Exact { value, .. }) if value == pq_orderkeys.len() as u64
+        ));
+        assert!(pq_orderkeys.windows(2).all(|w| w[0] <= w[1]));
+
+        // Also verify single-file `.goose` container layout writes all 8 tables into `tpch.goose`.
+        let mut single_args = default_test_args(root.path().join("single"));
+        single_args.format = OutputFormat::Goose;
+        single_args.goose_layout = GooseLayout::SingleFile;
+        generate(&single_args)?;
+        let single_db = GooseDb::open_or_create_local(single_args.out.join("tpch.goose"))?;
+        assert_eq!(single_db.tables()?.len(), 8);
+        assert_eq!(
+            single_db.table_sort_keys("orders"),
+            Some(vec![GooseSortKey::asc("o_orderkey")])
+        );
         Ok(())
     }
 }

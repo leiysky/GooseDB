@@ -95,6 +95,33 @@ fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
     Ok(Schema::new(fields))
 }
 
+/// Converts an Arrow [`ArrowSchema`] into a Goose [`Schema`].
+pub fn schema_from_arrow(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
+    goose_schema(schema)
+}
+
+/// Converts an Arrow [`arrow_array::RecordBatch`] into a Goose [`RowVector`] matching `schema`.
+pub fn record_batch_to_row_vector(
+    batch: &arrow_array::RecordBatch,
+    schema: &Arc<Schema>,
+) -> exn::Result<RowVector, IoError> {
+    if batch.num_columns() != schema.len() {
+        exn::bail!(invalid(format!(
+            "record batch column count {} does not match schema length {}",
+            batch.num_columns(),
+            schema.len()
+        )));
+    }
+    let cols = batch
+        .columns()
+        .iter()
+        .zip(&schema.fields)
+        .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type).map(Arc::new))
+        .collect::<exn::Result<Vec<_>, _>>()?;
+    RowVector::new_with_rows(Arc::clone(schema), cols, batch.num_rows())
+        .map_err(IoError::from_vector)
+}
+
 pub struct ArrowIpcStreamWriter<W: Write> {
     writer: StreamWriter<W>,
     schema: Arc<ArrowSchema>,

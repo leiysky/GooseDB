@@ -347,6 +347,39 @@ impl SessionContext {
             self.default_credentials(),
         )
     }
+
+    /// Registers a table from a local `.goose` container file.
+    pub fn register_goose(
+        &mut self,
+        name: impl Into<String>,
+        path: impl AsRef<Path>,
+        table: Option<&str>,
+    ) -> exn::Result<(), DataFrameError> {
+        let _context = self.enter_context();
+        let name_s = name.into();
+        let location = path.as_ref().to_string_lossy().into_owned();
+        let credentials = self
+            .credentials_for_location(&location)
+            .map_err(DataFrameError::from_io)?;
+        let db = goose_io::GooseDb::inspect_location(&location, credentials)
+            .map_err(DataFrameError::from_io)?;
+        let source = db
+            .open_table(name_s.clone(), table)
+            .map_err(DataFrameError::from_io)?;
+        let mut options = source.write_options().to_sink_options();
+        options.goose_table = table.map(str::to_owned);
+        self.register_table_with_sink_target(
+            name_s,
+            Arc::new(source),
+            Some(SinkTableTarget {
+                path: location,
+                format: SinkFormat::Goose,
+                partition_by: Vec::new(),
+                options,
+            }),
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn infer_storage_ownership(

@@ -317,3 +317,87 @@ fn local_query_manifest_validates_input_identity_results_and_regression_limit() 
     .is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
+    use std::sync::Arc;
+
+    use goose_io::GooseFileWriter;
+    use goose_io::GooseSortKey;
+    use goose_io::GooseWriteOptions;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    let dir = temp_bench_dir("goose_manifest");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[1, 2, 3, 4]),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[10, 20, 30, 40]),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    let goose_path = dir.join("events.goose");
+    let mut writer = GooseFileWriter::create(&goose_path).unwrap();
+    let mut table = writer
+        .begin_table(
+            "events",
+            &schema,
+            GooseWriteOptions::default(),
+            &[GooseSortKey::asc("id")],
+        )
+        .unwrap();
+    table.write_batch(&batch).unwrap();
+    table.finish().unwrap();
+    let summary = writer.finish().unwrap();
+
+    let path = dir.join("suite.json");
+    let mut suite = serde_json::json!({
+        "dataset": "goose-fixture-v1",
+        "input_rows": 4,
+        "input_bytes": summary.file_bytes,
+        "memory_limit_bytes": 64 << 20,
+        "tables": {
+            "events": {
+                "format": "goose",
+                "file": "events.goose",
+                "table": "events",
+                "file_size": summary.file_bytes
+            }
+        },
+        "queries": {"sum_val": "SELECT SUM(val) FROM events WHERE id >= 2"}
+    });
+    std::fs::write(&path, suite.to_string()).unwrap();
+    let cfg = BenchConfig {
+        query_suite: Some(path.clone()),
+        threads: 1,
+        iterations: 1,
+        warmup: 0,
+        ..Default::default()
+    };
+    let (report, _) = run_benchmark(&cfg).unwrap();
+    assert_eq!(report.rows, 4);
+    assert_eq!(report.workloads.len(), 1);
+    assert_eq!(report.workloads[0].rows_out, 1);
+
+    suite["tables"]["events"]["file_size"] = serde_json::json!(1);
+    std::fs::write(&path, suite.to_string()).unwrap();
+    assert!(run_benchmark(&cfg).is_err());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

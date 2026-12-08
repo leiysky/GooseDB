@@ -347,6 +347,43 @@ pub struct GooseColumnWriteOptions {
     pub compression: Option<String>,
 }
 
+/// Table-level sort / clustering key specification by column name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GooseSortKey {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+impl GooseSortKey {
+    /// Ascending sort key (`NULLS LAST`).
+    pub fn asc(column: impl Into<String>) -> Self {
+        Self {
+            column: column.into(),
+            descending: false,
+            nulls_first: false,
+        }
+    }
+
+    /// Descending sort key (`NULLS LAST`).
+    pub fn desc(column: impl Into<String>) -> Self {
+        Self {
+            column: column.into(),
+            descending: true,
+            nulls_first: false,
+        }
+    }
+}
+
+/// Summary returned when [`GooseFileWriter::finish`] commits a local `.goose` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GooseWriteSummary {
+    pub rows: u64,
+    pub file_bytes: u64,
+    pub catalog_uncompressed_bytes: u64,
+    pub catalog_compressed_bytes: u64,
+}
+
 /// Write settings stored with each table in a Goose container.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1073,6 +1110,25 @@ impl GooseDb {
             .values()
             .map(|entry| (entry.name.clone(), entry.ir_schema.as_ref().clone()))
             .collect())
+    }
+
+    /// Returns the declared sort keys for `table`, resolved to column names.
+    pub fn table_sort_keys(&self, table: &str) -> Option<Vec<GooseSortKey>> {
+        let entry = self.catalog.tables.get(table)?;
+        Some(
+            entry
+                .sort_keys
+                .iter()
+                .filter_map(|sk| {
+                    let field = entry.schema.fields.iter().find(|f| f.id == sk.field_id)?;
+                    Some(GooseSortKey {
+                        column: field.name.clone(),
+                        descending: sk.descending,
+                        nulls_first: sk.nulls_first,
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Opens a named table or infers its name when the database contains one table.
@@ -2038,17 +2094,29 @@ impl GooseTableSource {
         let budget = ScanByteBudget::current();
         let mut charged = 0usize;
         let charge_col = |chunk: &ColumnChunkMeta, charged: &mut usize| -> Result<(), IoError> {
-            let need = usize::try_from(chunk.effective_bytes())
+            let total_need = usize::try_from(chunk.effective_bytes())
                 .ok()
                 .ok_or_else(|| IoError::overflow("Goose column exceeds addressable size"))?;
-            if need > max_window_bytes.saturating_sub(*charged) {
+            // Paged streaming decodes one page at a time rather than materializing the full
+            // stripe, so check the per-page window against `max_window_bytes` while still
+            // charging the full column scan bytes to the query-level `ScanByteBudget`.
+            let window_need = match &chunk.layout {
+                ColumnLayout::Paged(p) => {
+                    let pages = u64::from(p.page_count.max(1));
+                    usize::try_from(chunk.effective_bytes().div_ceil(pages))
+                        .ok()
+                        .ok_or_else(|| IoError::overflow("Goose column exceeds addressable size"))?
+                }
+                ColumnLayout::Blocks { .. } => total_need,
+            };
+            if window_need > max_window_bytes.saturating_sub(*charged) {
                 exn::bail!(IoError::new(
                     ErrorCode::MemoryLimitExceeded,
                     "Goose stripe exceeds scan memory window"
                 ));
             }
-            budget.charge(need)?;
-            *charged += need;
+            budget.charge(total_need)?;
+            *charged += window_need;
             Ok(())
         };
 
@@ -3438,6 +3506,124 @@ impl TableSource for GooseTableSource {
             crate::table_source::emit_window(batch, batch_size.max(1), on_batch)?;
         }
         Ok(())
+    }
+}
+
+/// Streaming local `.goose` v1 container writer for creating one or more tables in a single pass.
+pub struct GooseFileWriter {
+    file: File,
+    catalog: OwnedCatalog,
+    total_rows: u64,
+}
+
+/// Streaming writer for a single table inside a [`GooseFileWriter`].
+pub struct GooseTableWriter<'a> {
+    parent: &'a mut GooseFileWriter,
+    table: OwnedTableEntry,
+    stripes: StripeWriter,
+    rows: u64,
+}
+
+impl GooseFileWriter {
+    /// Creates a new local `.goose` v1 container file, truncating any existing file at `path`.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(io_error)?;
+        file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
+        Ok(Self {
+            file,
+            catalog: OwnedCatalog::default(),
+            total_rows: 0,
+        })
+    }
+
+    /// Starts streaming a new table into this `.goose` container.
+    pub fn begin_table(
+        &mut self,
+        name: &str,
+        schema: &Schema,
+        options: GooseWriteOptions,
+        sort_keys: &[GooseSortKey],
+    ) -> Result<GooseTableWriter<'_>, IoError> {
+        if self.catalog.tables.contains_key(name) {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Goose table '{name}' already exists in writer"
+            )));
+        }
+        let stripe_options = options.prepare(schema)?;
+        let mut table = OwnedTableEntry::new(name, schema, options);
+        let mut resolved = Vec::with_capacity(sort_keys.len());
+        for sk in sort_keys {
+            let field = table
+                .schema
+                .fields
+                .iter()
+                .find(|f| f.name == sk.column)
+                .ok_or_else(|| {
+                    IoError::invalid_sql(format!(
+                        "Goose sort key column '{}' not found in table '{name}'",
+                        sk.column
+                    ))
+                })?;
+            resolved.push(catalog::SortKey {
+                field_id: field.id,
+                descending: sk.descending,
+                nulls_first: sk.nulls_first,
+            });
+        }
+        table.sort_keys = resolved;
+        Ok(GooseTableWriter {
+            parent: self,
+            table,
+            stripes: StripeWriter::new(schema, stripe_options),
+            rows: 0,
+        })
+    }
+
+    /// Commits the catalog snapshot, syncs data and dual-slot root, and returns summary stats.
+    pub fn finish(mut self) -> Result<GooseWriteSummary, IoError> {
+        let payload = encode_snapshot_fb(&self.catalog)?;
+        let root = write_footer(&mut self.file, 1, &payload)?;
+        self.file.sync_data().map_err(io_error)?;
+        write_slot(&mut self.file, root)?;
+        self.file.sync_data().map_err(io_error)?;
+        Ok(GooseWriteSummary {
+            rows: self.total_rows,
+            file_bytes: root.committed_len,
+            catalog_uncompressed_bytes: root.uncompressed_len,
+            catalog_compressed_bytes: root.compressed_len,
+        })
+    }
+}
+
+impl GooseTableWriter<'_> {
+    /// Streams one `RowVector` batch into the table.
+    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+        self.stripes
+            .push_to_table(&mut self.parent.file, &mut self.table, batch)?;
+        self.rows = self.rows.saturating_add(batch.active_rows() as u64);
+        Ok(())
+    }
+
+    /// Flushes remaining buffered rows for this table and registers it in the container catalog.
+    pub fn finish(mut self) -> Result<u64, IoError> {
+        self.stripes
+            .flush_to_table(&mut self.parent.file, &mut self.table)?;
+        self.parent.total_rows = self.parent.total_rows.saturating_add(self.rows);
+        self.parent
+            .catalog
+            .tables
+            .insert(self.table.name.clone(), self.table);
+        Ok(self.rows)
     }
 }
 

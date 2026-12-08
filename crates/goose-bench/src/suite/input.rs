@@ -44,6 +44,13 @@ enum Table {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         file_sizes: BTreeMap<PathBuf, u64>,
     },
+    Goose {
+        file: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_size: Option<u64>,
+    },
     Iceberg {
         root: PathBuf,
         snapshot_id: Option<i64>,
@@ -93,6 +100,26 @@ impl QuerySuite {
                         }
                     }
                 }
+                Table::Goose {
+                    file,
+                    file_size: Some(expected),
+                    ..
+                } => {
+                    let actual = std::fs::metadata(root.join(file))
+                        .map_err(|e| {
+                            BenchError::internal(format!("Read size for {}: {e}", file.display()))
+                        })?
+                        .len();
+                    if actual != *expected {
+                        exn::bail!(BenchError::internal(format!(
+                            "Input {} has {actual} bytes; expected {expected}",
+                            file.display()
+                        )));
+                    }
+                }
+                Table::Goose {
+                    file_size: None, ..
+                } => {}
                 Table::Iceberg {
                     snapshot_id: None, ..
                 } => {
@@ -125,6 +152,9 @@ impl QuerySuite {
                         )));
                     }
                     ctx.register_parquet(name, files.iter().map(|file| root.join(file)).collect())
+                }
+                Table::Goose { file, table, .. } => {
+                    ctx.register_goose(name, root.join(file), table.as_deref())
                 }
                 Table::Iceberg {
                     root: dir,

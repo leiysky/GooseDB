@@ -867,6 +867,32 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         let err = src.read_morsel(&morsels[0], READ_BATCH_ROWS).unwrap_err();
         assert!(err.message.contains("max_scan_bytes"));
     }
+
+    // Multi-page stripe whose total logical bytes exceed `max_window_bytes` must still stream
+    // cleanly when each decoded page fits within the window.
+    let dir = TestDir::new();
+    let path = dir.0.join("multi_page_window.goose");
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let rows = 16_384usize; // 4 pages of 4,096 rows = 131,072 logical bytes, 32,768 B/page
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from_slice(&(0..rows as i64).collect::<Vec<_>>()),
+            nulls: None,
+        }))],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&batch)).unwrap();
+    let db = inspect(&path);
+    let src = db.open_table("t", None).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let mut streamed_rows = 0usize;
+    src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 65_536, &mut |b| {
+        streamed_rows += b.active_rows();
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(streamed_rows, rows);
 }
 
 #[test]
