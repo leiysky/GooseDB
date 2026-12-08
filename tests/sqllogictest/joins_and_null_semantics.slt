@@ -551,3 +551,82 @@ WITH l(k) AS (SELECT CAST(NULL AS INT) FROM range(5000) t(i)), r(k) AS (SELECT 8
 SELECT COUNT(*),COUNT(r.k) FROM l FULL JOIN r ON l.k=r.k
 ----
 5000 0
+
+# Multiple inner joins stacked above LEFT JOIN with preserved-side-only keys (DS40/DS80 shape).
+query IIII nosort
+WITH a(k, d_k, i_k) AS (VALUES (1, 10, 100), (2, 10, 200), (3, 20, 100), (4, 10, 100)),
+     b(k, r_v) AS (VALUES (1, 50), (3, 70)),
+     d(d_k, d_tag) AS (VALUES (10, 1)),
+     it(i_k, i_tag) AS (VALUES (100, 9))
+SELECT a.k, b.r_v, d.d_tag, it.i_tag
+FROM a
+LEFT JOIN b ON a.k = b.k
+INNER JOIN d ON a.d_k = d.d_k
+INNER JOIN it ON a.i_k = it.i_k
+ORDER BY a.k
+----
+1 50 1 9
+4 NULL 1 9
+
+# Symmetric inner join (`c INNER JOIN (a LEFT JOIN b)`) preserves unmatched rows on `b`.
+query III nosort
+WITH a(k, i_k) AS (VALUES (1, 100), (2, 100), (3, 200)),
+     b(k, r_v) AS (VALUES (1, 50)),
+     it(i_k, i_tag) AS (VALUES (100, 9))
+SELECT it.i_tag, ab.k, ab.r_v
+FROM it
+INNER JOIN (
+  SELECT a.k, a.i_k, b.r_v
+  FROM a LEFT JOIN b ON a.k = b.k
+) ab ON it.i_k = ab.i_k
+ORDER BY ab.k
+----
+9 1 50
+9 2 NULL
+
+# Inner join condition referencing right (nullable) side via COALESCE must NOT push below LEFT JOIN.
+query III nosort
+WITH a(k, i_k) AS (VALUES (1, 100), (2, 100), (3, 100)),
+     b(k, r_v) AS (VALUES (1, 50), (2, 60)),
+     c(c_v, tag) AS (VALUES (0, 7), (50, 8))
+SELECT ab.k, ab.r_v, c.tag
+FROM (SELECT a.k, a.i_k, b.r_v FROM a LEFT JOIN b ON a.k = b.k) ab
+INNER JOIN c ON COALESCE(ab.r_v, 0) = c.c_v
+ORDER BY ab.k
+----
+1 50 8
+3 NULL 7
+
+# Inner join with preserved-side key AND right-side IS NULL predicate must NOT push below LEFT JOIN.
+query III nosort
+WITH a(k, i_k) AS (VALUES (1, 100), (2, 100), (3, 200)),
+     b(k, r_v) AS (VALUES (1, 50)),
+     it(i_k, i_tag) AS (VALUES (100, 9), (200, 10))
+SELECT ab.k, ab.r_v, it.i_tag
+FROM (SELECT a.k, a.i_k, b.r_v FROM a LEFT JOIN b ON a.k = b.k) ab
+INNER JOIN it ON ab.i_k = it.i_k AND ab.r_v IS NULL
+ORDER BY ab.k
+----
+2 NULL 9
+3 NULL 10
+
+# Nested LEFT JOINs wrapped in intermediate Projections with inner joins above.
+query IIIII nosort
+WITH x(k, y_k, c_k) AS (VALUES (1, 10, 100), (2, 20, 100), (3, 10, 200)),
+     y(y_k, y_v) AS (VALUES (10, 5)),
+     b(k, b_v) AS (VALUES (1, 99)),
+     c(c_k, c_tag) AS (VALUES (100, 7))
+SELECT xyb.k, xyb.y_v, xyb.b_v, c.c_tag, COALESCE(xyb.y_v, -1)
+FROM (
+  SELECT xy.k, xy.c_k, xy.y_v, b.b_v
+  FROM (
+    SELECT x.k, x.c_k, y.y_v
+    FROM x LEFT JOIN y ON x.y_k = y.y_k
+  ) xy
+  LEFT JOIN b ON xy.k = b.k
+) xyb
+INNER JOIN c ON xyb.c_k = c.c_k
+ORDER BY xyb.k
+----
+1 5 99 7 5
+2 NULL NULL 7 -1
