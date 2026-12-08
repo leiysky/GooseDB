@@ -639,9 +639,10 @@ impl RetainedFrames {
                 i += 1;
                 continue;
             }
-            // Reserve workspace for the coalesced zero-copy span inside the shuffle pool.
-            // Fall back to single-frame reads if the pool is too tight for the batch.
-            let peak = total_bytes.saturating_add(64 * 1024);
+            // Reserve workspace for the coalesced zero-copy span inside the shuffle pool,
+            // covering up to `indices.len() - 1` inter-chunk gaps of <= 64 KiB plus allocator
+            // headroom. Fall back to single-frame reads if the pool is too tight for the batch.
+            let peak = total_bytes.saturating_add(indices.len().saturating_mul(64 * 1024));
             if peak > self.pool.limit_bytes() / 4 {
                 for &k in &keys[i..end] {
                     out.push(self.read(job, k)?);
@@ -1077,6 +1078,52 @@ mod tests {
 
         store.clear(1);
         assert_eq!(std::fs::read_dir(disk.query_dir()).unwrap().count(), 0);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_batch_reserves_multi_gap_coalesced_span_headroom() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        // Pool sized so `peak <= pool / 4` holds for 4x 32 KiB chunks + 3x 48 KiB interleaved
+        // bucket gaps (272 KiB span vs 384 KiB peak), verifying `take_charge` needs no surprise
+        // extra growth beyond the reserved lease.
+        let pool = MemoryPool::new(2 << 20);
+        let store = RetainedFrames::new_with_force_spill(pool.clone(), true);
+        let cancelled = AtomicBool::new(false);
+
+        let writer = store.begin_attempt(1, 11, 1, Some(spill.clone()), &cancelled);
+        for seq in 0..4u64 {
+            // Target bucket 0 chunk (32 KiB)
+            let mut target = vec![0xAA; 32 * 1024];
+            target[..8].copy_from_slice(&seq.to_le_bytes());
+            writer.write(0, 0, seq, Arc::new(target)).unwrap();
+            // Interleaved bucket 1 chunk (48 KiB <= 64 KiB COALESCE_MAX_GAP_BYTES)
+            writer
+                .write(1, 0, seq, Arc::new(vec![0x55; 48 * 1024]))
+                .unwrap();
+        }
+        writer.seal().unwrap();
+
+        // Pin memory so only `peak` (128 KiB + 4 * 64 KiB = 384 KiB) remains in the pool.
+        let mut pinned = MemoryReservation::new(Some(pool.clone()), "Pin");
+        pinned.try_grow((2 << 20) - (384 * 1024)).unwrap();
+
+        let keys: Vec<FrameKey> = (0..4u64).map(|s| (11, 0, s)).collect();
+        let batch = store.read_batch(1, &keys).unwrap();
+        assert_eq!(batch.len(), 4);
+        for (i, item) in batch.iter().enumerate() {
+            let bytes = item.as_ref().expect("spilled frame present");
+            assert_eq!(&bytes[..8], &(i as u64).to_le_bytes());
+            assert_eq!(bytes.len(), 32 * 1024);
+        }
+        drop(batch);
+        drop(pinned);
+        store.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);
         drop(spill);
         drop(disk);

@@ -548,6 +548,20 @@ scale_out_threshold = "32MiB"
     assert_eq!(resolved_worker.shuffle_inbox_limit_bytes, Some(150_000_000));
     assert_eq!(resolved_worker.threads, 4);
 
+    // Outside a cgroup, worker shuffle retention scales with the configured stage memory limit.
+    drop(_context);
+    let host_no_cgroup = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .env("GOOSE_MEMORY_LIMIT", "512MiB")
+        .build();
+    let _no_cgroup_ctx = host_no_cgroup.enter();
+    let resolved_bare_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    assert_eq!(resolved_bare_worker.memory_limit_bytes, Some(512 << 20));
+    assert_eq!(
+        resolved_bare_worker.shuffle_inbox_limit_bytes,
+        Some(512 << 20)
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

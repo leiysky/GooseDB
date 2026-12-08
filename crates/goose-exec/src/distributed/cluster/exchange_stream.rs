@@ -362,6 +362,17 @@ struct CommittedStream {
 impl Drop for CommittedStream {
     fn drop(&mut self) {
         self.inner.prefetch_stopped.store(true, Ordering::Release);
+        let (encoded, ready) = {
+            let mut cur = self.inner.cursor.lock();
+            (
+                std::mem::take(&mut cur.encoded),
+                std::mem::take(&mut cur.ready),
+            )
+        };
+        // Release buffered ReplayLease / ShuffleReady reservations before joining prefetch
+        // threads so an early-stopped stream (e.g. LIMIT) cannot deadlock against a worker
+        // waiting on the shuffle pool in `reserve_replay`.
+        drop((encoded, ready));
         self.inner.cv.notify_all();
         let handles = std::mem::take(&mut *self.prefetch_handles.lock());
         for handle in handles {
@@ -460,6 +471,10 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 {
                     Ok(items) => {
                         let mut cur = inner.cursor.lock();
+                        if inner.prefetch_stopped.load(Ordering::Acquire) {
+                            drop(cur);
+                            return;
+                        }
                         for (idx, item) in items.into_iter().enumerate() {
                             if let Some(chunk) = item {
                                 cur.encoded.push_back((fragment, chunk));
@@ -487,10 +502,12 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     if let Some(batch) =
                         retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
                     {
-                        inner
-                            .cursor
-                            .lock()
-                            .ready
+                        let mut cur = inner.cursor.lock();
+                        if inner.prefetch_stopped.load(Ordering::Acquire) {
+                            drop(cur);
+                            return;
+                        }
+                        cur.ready
                             .push_back((batch, MemoryReservation::new(None, "LocalRetained")));
                         continue;
                     }
@@ -505,7 +522,12 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     &inner.pool,
                 ) {
                     Ok(chunk) => {
-                        inner.cursor.lock().encoded.push_back((run.fragment, chunk));
+                        let mut cur = inner.cursor.lock();
+                        if inner.prefetch_stopped.load(Ordering::Acquire) {
+                            drop(cur);
+                            return;
+                        }
+                        cur.encoded.push_back((run.fragment, chunk));
                     }
                     Err(err) => {
                         inner
@@ -826,11 +848,16 @@ pub(super) fn build_stage_exchange_stream_override(
                 }
             }
             let total_chunks: u64 = spec.committed.iter().map(|r| r.count).sum();
-            let enable_prefetch = matches!(
-                &source,
-                ChunkSource::Worker { retained, .. }
-                    if retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
-            ) && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
+            // Single-producer streams may carry `OrderedProducer` (e.g. ASOF join tie-breaks)
+            // that require strict `seq = 0, 1, 2, ...` delivery, so only prefetch multi-producer
+            // unordered exchanges.
+            let enable_prefetch = spec.producer_addrs.len() > 1
+                && matches!(
+                    &source,
+                    ChunkSource::Worker { retained, .. }
+                        if retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
+                )
+                && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                 && total_chunks >= PREFETCH_MIN_CHUNKS;
             return Ok(Some(Arc::new(CommittedStream {
                 inner: Arc::new(CommittedInner {
@@ -1504,5 +1531,164 @@ mod replay_tests {
         );
         drop(reader);
         assert_eq!(regular.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn single_producer_committed_stream_disables_prefetch_and_preserves_order() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn goose_vector::SpillRuntime> = disk.clone();
+        let schema = Arc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)]));
+        let shuffle_pool = MemoryPool::new(128 << 20);
+        let retained = Arc::new(RetainedFrames::new_with_force_spill(
+            shuffle_pool.clone(),
+            true,
+        ));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let writer = retained.begin_attempt(1, 7, 1, Some(spill), &cancelled);
+        for seq in 0..16u64 {
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(
+                    ScalarValue::Int64(seq as i64),
+                    1,
+                ))],
+            )
+            .unwrap();
+            let payload = goose_vector::encode_row_vector_chunk(&[batch]);
+            writer.write(0, 0, seq, Arc::new(payload)).unwrap();
+        }
+        writer.seal().unwrap();
+
+        let spec = IncomingExchangeSpec {
+            exchange_id: 1,
+            assigned_buckets: vec![0],
+            total_buckets: 1,
+            is_broadcast: false,
+            producer_addrs: vec!["127.0.0.1:1".into()],
+            committed: vec![ChunkRun {
+                attempt: 7,
+                fragment: 0,
+                bucket: 0,
+                count: 16,
+            }],
+            skew_slices: vec![],
+        };
+        let stage_pool = MemoryPool::new(128 << 20);
+        let inbox = Arc::new(WorkerInbox::with_pool(shuffle_pool.clone()));
+        let override_fn = build_stage_exchange_stream_override(StageStreamParams {
+            worker_id: 0,
+            pool: stage_pool.clone(),
+            reads: Arc::new(RemoteReads::default()),
+            storage: None,
+            inbox: &inbox,
+            job_id: 1,
+            retained: retained.clone(),
+            auth: None,
+            needs_exchange: true,
+            cancelled: &cancelled,
+            incoming_shuffle: None,
+            incoming_exchanges: &[spec],
+        })
+        .unwrap();
+        let node = PhysicalPlan::ExchangeSource {
+            exchange_id: 1,
+            schema: (*schema).clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        };
+        let stream = override_fn(&node).unwrap().expect("committed stream");
+        let mut seen = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            seen.push(match batch.get_row(0)[0] {
+                ScalarValue::Int64(v) => v,
+                ref other => panic!("unexpected value {other:?}"),
+            });
+        }
+        assert_eq!(seen, (0..16i64).collect::<Vec<_>>());
+        drop(stream);
+        retained.clear(1);
+        assert_eq!(stage_pool.reserved_bytes(), 0);
+        assert_eq!(shuffle_pool.reserved_bytes(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_drop_with_active_prefetch_releases_reservations_without_deadlock() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn goose_vector::SpillRuntime> = disk.clone();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        // Tight shuffle pool: fits a few prefetched chunks so prefetch threads contend on
+        // `reserve_replay` when the consumer drops early (simulating LIMIT).
+        let shuffle_pool = MemoryPool::new(256 << 10);
+        let retained = Arc::new(RetainedFrames::new_with_force_spill(
+            shuffle_pool.clone(),
+            true,
+        ));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(42), 2048))],
+        )
+        .unwrap();
+        let payload = Arc::new(goose_vector::encode_row_vector_chunk(&[batch]));
+        for seq in 0..32u64 {
+            retained
+                .write(1, (9, 0, seq), payload.clone(), Some(&spill), &cancelled)
+                .unwrap();
+        }
+        let stage_pool = MemoryPool::new(128 << 20);
+        let chunks = (0..32u64).map(|seq| {
+            (
+                ChunkRun {
+                    attempt: 9,
+                    fragment: 0,
+                    bucket: 0,
+                    count: 32,
+                },
+                seq,
+            )
+        });
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (1, 0),
+                pool: stage_pool.clone(),
+                job: 1,
+                cancelled: cancelled.clone(),
+                cv: Default::default(),
+                enable_prefetch: true,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Worker {
+                    reads: Default::default(),
+                    addrs: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
+                    retained: retained.clone(),
+                    auth: None,
+                },
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    encoded: Default::default(),
+                    ready: Default::default(),
+                    in_flight: 0,
+                    prefetch_in_flight: 0,
+                    delivered: 0,
+                    prefetch_started: false,
+                    prefetch_error: None,
+                }),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+        // Deliver 3 batches so lazy prefetch starts and fills `encoded` + contends on replay pool.
+        for _ in 0..3 {
+            assert_eq!(stream.next_batch().unwrap().unwrap().num_rows, 2048);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Early drop (non-cancelled, like LIMIT) must clear reservations and join cleanly.
+        drop(stream);
+        assert_eq!(stage_pool.reserved_bytes(), 0);
+        assert_eq!(shuffle_pool.reserved_bytes(), 0);
+        retained.clear(1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
