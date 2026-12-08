@@ -143,7 +143,11 @@ pub(crate) fn prune_join_outputs(
         }
         PhysicalPlan::HashAgg {
             input,
-            mode: HashAggMode::Final | HashAggMode::Rollup | HashAggMode::RollupPartial(_),
+            mode:
+                HashAggMode::Final
+                | HashAggMode::Rollup
+                | HashAggMode::RollupPartial(_)
+                | HashAggMode::RollupPrunedPartial(_),
             ..
         } => {
             // Final-stage state columns are consumed by position.

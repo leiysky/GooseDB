@@ -402,6 +402,7 @@ impl PlanDagBuilder {
                     HashAggMode::Single => "HashAggregate",
                     HashAggMode::Rollup => "HashAggregate(rollup)",
                     HashAggMode::RollupPartial(_) => "HashAggregate(rollup-partial)",
+                    HashAggMode::RollupPrunedPartial(_) => "HashAggregate(rollup-pruned-partial)",
                 };
                 self.build_unary(plan, input, kind, true)
             }

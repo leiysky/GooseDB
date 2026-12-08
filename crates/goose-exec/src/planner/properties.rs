@@ -617,7 +617,13 @@ pub(crate) fn distribution_from_children(
             schema,
             mode,
             ..
-        } if !matches!(mode, HashAggMode::RollupPartial(_) | HashAggMode::Rollup) => {
+        } if !matches!(
+            mode,
+            HashAggMode::RollupPartial(_)
+                | HashAggMode::RollupPrunedPartial(_)
+                | HashAggMode::Rollup
+        ) =>
+        {
             let keys = typed_keys(group_exprs, &input.schema()).unwrap_or_default();
             remap(
                 child(0, input),
@@ -910,7 +916,10 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
     while let Some(p) = stack.pop() {
         match p {
             HashAgg {
-                mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
+                mode:
+                    HashAggMode::Partial
+                    | HashAggMode::RollupPartial(_)
+                    | HashAggMode::RollupPrunedPartial(_),
                 ..
             }
             | Distinct { partial: true, .. }

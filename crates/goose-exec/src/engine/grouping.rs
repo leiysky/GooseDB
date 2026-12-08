@@ -2250,7 +2250,9 @@ fn execute_grouping_filtered_inner<'plan>(
     keep_dictionaries: Option<&mut Vec<dictionary::GroupDictionary>>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
     let agg_kind = Kind::HashAgg(match req.mode {
-        HashAggMode::Partial | HashAggMode::RollupPartial(_) => AggProfile::Partial,
+        HashAggMode::Partial
+        | HashAggMode::RollupPartial(_)
+        | HashAggMode::RollupPrunedPartial(_) => AggProfile::Partial,
         HashAggMode::Final => AggProfile::Final,
         HashAggMode::Rollup | HashAggMode::Single => AggProfile::Single,
     });

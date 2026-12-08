@@ -335,7 +335,6 @@ pub(crate) fn execute_batches_with_pool(
     )
 }
 
-#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "A window stage shares execution resources with its input pipeline"

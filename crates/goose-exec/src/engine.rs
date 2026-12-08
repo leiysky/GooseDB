@@ -1019,6 +1019,21 @@ fn execute_cascading_rollup(
         metrics.clone(),
         "RollupOutput",
     );
+    let (partial_types_buf, prune_spec) = match mode {
+        HashAggMode::RollupPartial(types) => (Some(types.as_slice()), None),
+        HashAggMode::RollupPrunedPartial(spec) => (None, Some(spec.as_ref())),
+        _ => (None, None),
+    };
+    let pruned_types: Vec<DataType> = prune_spec
+        .map(|s| {
+            s.final_schema.fields[group_exprs.len().min(s.final_schema.len())..]
+                .iter()
+                .map(|f| f.data_type.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let partial_result_types =
+        partial_types_buf.or_else(|| prune_spec.map(|_| pruned_types.as_slice()));
     rollup::execute(
         input,
         rollup_input_schema,
@@ -1027,10 +1042,8 @@ fn execute_cascading_rollup(
         aggr_exprs,
         schema,
         default_groups,
-        match mode {
-            HashAggMode::RollupPartial(types) => Some(types),
-            _ => None,
-        },
+        partial_result_types,
+        prune_spec,
         &decode_slots,
         level0_grouped,
         ctx.config,
@@ -1682,7 +1695,10 @@ fn execute_node_stream(
             input,
             group_exprs,
             aggr_exprs,
-            mode: mode @ (HashAggMode::Rollup | HashAggMode::RollupPartial(_)),
+            mode:
+                mode @ (HashAggMode::Rollup
+                | HashAggMode::RollupPartial(_)
+                | HashAggMode::RollupPrunedPartial(_)),
             default_groups,
             schema,
             ..

@@ -18,6 +18,11 @@ use goose_ir::AggFunc;
 
 use super::*;
 
+pub(super) struct RollupWindowHint {
+    pub(super) local_win: goose_ir::WindowExpr,
+    pub(super) limit: usize,
+}
+
 impl PhysicalPlanner<'_> {
     #[expect(
         clippy::too_many_arguments,
@@ -34,7 +39,36 @@ impl PhysicalPlanner<'_> {
         sizes: &mut size::PlanSizer,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let positions =
+        self.plan_aggregate_with_window_prune(
+            input,
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            schema,
+            num_workers,
+            sizes,
+            preferred,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors LogicalPlan::Aggregate fields alongside planner state and optional window rank-prune hint"
+    )]
+    pub(super) fn plan_aggregate_with_window_prune(
+        &self,
+        input: &LogicalPlan,
+        group_exprs: &[Expr],
+        aggr_exprs: &[Expr],
+        default_groups: &[Vec<ScalarValue>],
+        schema: &Schema,
+        num_workers: usize,
+        sizes: &mut size::PlanSizer,
+        preferred: &[Expr],
+        window_hint: Option<&RollupWindowHint>,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        let mut positions =
             sizes.preferred_positions(preferred, group_exprs, input, schema, num_workers);
         let child_pref: Vec<Expr> =
             if num_workers > 1 && default_groups.is_empty() && !group_exprs.is_empty() {
@@ -91,17 +125,56 @@ impl PhysicalPlanner<'_> {
             self.stats,
         )? {
             if num_workers > 1 && matches!(eager.1, HashAggMode::Final) {
-                match try_split_distributed_rollup(
-                    eager.0,
-                    input,
-                    group_exprs,
-                    default_groups,
-                    schema,
-                    num_workers,
-                    sizes,
-                ) {
-                    RollupSplit::Split(split_plan) => return Ok(split_plan),
-                    RollupSplit::Unchanged(original) => (original, eager.1),
+                let mut stream = eager.0;
+                if let Some(hint) = window_hint {
+                    match try_build_pruned_distributed_rollup(
+                        stream,
+                        input,
+                        group_exprs,
+                        default_groups,
+                        schema,
+                        num_workers,
+                        sizes,
+                        hint,
+                    ) {
+                        PrunedRollup::Pruned {
+                            plan,
+                            stage6_positions,
+                        } => {
+                            if let Some(win_pos) = stage6_positions {
+                                positions = win_pos;
+                            }
+                            (plan, HashAggMode::Final)
+                        }
+                        PrunedRollup::Unchanged(original) => {
+                            stream = original;
+                            match try_split_distributed_rollup(
+                                stream,
+                                input,
+                                group_exprs,
+                                default_groups,
+                                schema,
+                                num_workers,
+                                sizes,
+                            ) {
+                                RollupSplit::Split(split_plan) => return Ok(split_plan),
+                                RollupSplit::Unchanged(original) => (original, eager.1),
+                            }
+                        }
+                    }
+                } else {
+                    match try_split_distributed_rollup(
+                        stream,
+                        input,
+                        group_exprs,
+                        default_groups,
+                        schema,
+                        num_workers,
+                        sizes,
+                    ) {
+                        RollupSplit::Split(split_plan) => return Ok(split_plan),
+                        RollupSplit::Unchanged(original) => (original, eager.1),
+                    }
                 }
             } else {
                 eager
@@ -299,86 +372,65 @@ enum RollupSplit {
     Unchanged(PhysicalPlan),
 }
 
-fn try_split_distributed_rollup(
-    stream: PhysicalPlan,
+enum PrunedRollup {
+    Pruned {
+        plan: PhysicalPlan,
+        stage6_positions: Option<Vec<usize>>,
+    },
+    Unchanged(PhysicalPlan),
+}
+
+/// Choose a balanced prefix length `2 <= p < positions.len()` for splitting a
+/// distributed prefix-chain `ROLLUP`. Prefers a high-NDV prefix (`>= 512 * workers`,
+/// min `4096`) to avoid skew across workers (e.g. `i_product_name` over `i_brand`),
+/// falling back to the highest-NDV prefix reaching `min_exact` or `min_fallback`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Evaluates rollup prefix balance across plan, schema, defaults, worker count, and sizer"
+)]
+fn choose_rollup_split_prefix(
+    stream: &PhysicalPlan,
     logical_input: &LogicalPlan,
     logical_groups: &[Expr],
     default_groups: &[Vec<ScalarValue>],
     schema: &Schema,
     num_workers: usize,
     sizes: &size::PlanSizer,
-) -> RollupSplit {
-    let split_prefix_len = {
-        let PhysicalPlan::HashAgg {
-            input: expand_box,
-            group_exprs: rollup_keys,
-            mode: HashAggMode::RollupPartial(_),
-            ..
-        } = &stream
-        else {
-            return RollupSplit::Unchanged(stream);
-        };
-        let PhysicalPlan::Expand { projections, .. } = expand_box.as_ref() else {
-            return RollupSplit::Unchanged(stream);
-        };
-        let key_len = rollup_keys.len();
-        if projections.len() < 4 || logical_groups.len() != key_len {
-            return RollupSplit::Unchanged(stream);
-        }
-        let positions: Vec<usize> = (0..key_len)
-            .filter(|&i| matches!(projections[0].get(i), Some(Expr::Column { .. })))
-            .collect();
-        if positions.len() < 3 {
-            return RollupSplit::Unchanged(stream);
-        }
-        let min_exact = (num_workers as u64).saturating_mul(16).max(128);
-        let min_fallback = (num_workers as u64).saturating_mul(8).max(64);
-        let mut chosen = None;
-        for p in 2..positions.len() {
-            let max_exact = positions[..p]
-                .iter()
-                .filter_map(|&pos| {
-                    let mut d = sizes.ndv(logical_input, &logical_groups[pos])?;
-                    if schema.field(pos).data_type == DataType::Boolean {
-                        d = d.min(3);
-                    }
-                    Some(d)
-                })
-                .max()
-                .unwrap_or(0);
-            if max_exact >= min_exact {
-                chosen = Some(p);
-                break;
-            }
-        }
-        if chosen.is_none() {
-            let p = 3.min(positions.len() - 1);
-            let max_fb = positions[..p]
-                .iter()
-                .filter_map(|&pos| {
-                    sizes.preferred_key_domain(
-                        logical_input,
-                        &logical_groups[pos],
-                        &schema.field(pos).data_type,
-                    )
-                })
-                .max()
-                .unwrap_or(0);
-            if max_fb >= min_fallback {
-                chosen = Some(p);
-            }
-        }
-        let Some(p) = chosen else {
-            return RollupSplit::Unchanged(stream);
-        };
-        // Every default group (empty-input grand total) must land in the upper branch.
+    require_upper_chain: bool,
+) -> Option<(usize, usize, Vec<usize>)> {
+    let PhysicalPlan::HashAgg {
+        input: expand_box,
+        group_exprs: rollup_keys,
+        mode: HashAggMode::RollupPartial(_),
+        ..
+    } = stream
+    else {
+        return None;
+    };
+    let PhysicalPlan::Expand { projections, .. } = expand_box.as_ref() else {
+        return None;
+    };
+    let key_len = rollup_keys.len();
+    if projections.len() < 4 || logical_groups.len() != key_len {
+        return None;
+    }
+    let positions: Vec<usize> = (0..key_len)
+        .filter(|&i| matches!(projections[0].get(i), Some(Expr::Column { .. })))
+        .collect();
+    if positions.len() < 3 {
+        return None;
+    }
+    let min_balanced = (num_workers as u64).saturating_mul(512).max(4096);
+    let min_exact = (num_workers as u64).saturating_mul(16).max(128);
+    let min_fallback = (num_workers as u64).saturating_mul(8).max(64);
+    let valid_split = |p: usize| -> Option<usize> {
         let defaults_in_upper = default_groups.iter().all(|row| {
             positions[..p]
                 .iter()
                 .any(|&pos| row.get(pos).is_some_and(ScalarValue::is_null))
         });
         if !defaults_in_upper {
-            return RollupSplit::Unchanged(stream);
+            return None;
         }
         let split_at = projections
             .iter()
@@ -388,20 +440,239 @@ fn try_split_distributed_rollup(
                     .any(|&pos| set.get(pos) != projections[0].get(pos))
             })
             .unwrap_or(projections.len());
-        if split_at < 2 || projections.len().saturating_sub(split_at) < 2 {
-            return RollupSplit::Unchanged(stream);
+        let min_upper = if require_upper_chain { 2 } else { 1 };
+        if split_at < 2 || projections.len().saturating_sub(split_at) < min_upper {
+            return None;
         }
         let lower_ok =
             crate::operators::hash_agg::rollup::prefix_chain(&projections[..split_at], key_len);
-        let upper_ok =
-            crate::operators::hash_agg::rollup::prefix_chain(&projections[split_at..], key_len);
-        if !lower_ok || !upper_ok {
-            return RollupSplit::Unchanged(stream);
-        }
-        (p, split_at, positions)
+        let upper_ok = !require_upper_chain
+            || crate::operators::hash_agg::rollup::prefix_chain(&projections[split_at..], key_len);
+        (lower_ok && upper_ok).then_some(split_at)
     };
 
-    let (p, split_at, positions) = split_prefix_len;
+    let col_exact_ndv: Vec<Option<u64>> = positions
+        .iter()
+        .map(|&pos| {
+            let mut d = sizes.ndv(logical_input, &logical_groups[pos])?;
+            if schema.field(pos).data_type == DataType::Boolean {
+                d = d.min(3);
+            }
+            Some(d)
+        })
+        .collect();
+    let any_exact_known = col_exact_ndv.iter().any(Option::is_some);
+
+    let mut best_balanced = None;
+    let mut best_exact: Option<(usize, usize, u64)> = None;
+    for p in 2..positions.len() {
+        let Some(split_at) = valid_split(p) else {
+            continue;
+        };
+        let max_exact = col_exact_ndv[..p]
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        // When a table publishes dictionary/exact NDVs for low-cardinality columns
+        // (e.g. i_category, i_class, i_brand) but omits NDV for a high-cardinality
+        // non-Boolean column (e.g. plain-encoded i_product_name), treat that column
+        // as high-NDV once its fallback domain meets `min_fallback` so we do not
+        // stop early on a skewed low-NDV prefix.
+        let has_high_ndv_unknown = any_exact_known
+            && positions[..p].iter().enumerate().any(|(i, &pos)| {
+                col_exact_ndv[i].is_none()
+                    && schema.field(pos).data_type != DataType::Boolean
+                    && sizes
+                        .preferred_key_domain(
+                            logical_input,
+                            &logical_groups[pos],
+                            &schema.field(pos).data_type,
+                        )
+                        .is_some_and(|d| d >= min_fallback)
+            });
+        if max_exact >= min_balanced || has_high_ndv_unknown {
+            best_balanced = Some((p, split_at));
+            break;
+        }
+        if max_exact >= min_exact && best_exact.is_none_or(|(_, _, prev)| max_exact > prev) {
+            best_exact = Some((p, split_at, max_exact));
+        }
+    }
+    if let Some((p, split_at)) = best_balanced {
+        return Some((p, split_at, positions));
+    }
+    if let Some((p, split_at, _)) = best_exact {
+        return Some((p, split_at, positions));
+    }
+    let p_cap = 4.min(positions.len() - 1);
+    for p in (2..=p_cap).rev() {
+        let Some(split_at) = valid_split(p) else {
+            continue;
+        };
+        let max_fb = positions[..p]
+            .iter()
+            .filter_map(|&pos| {
+                sizes.preferred_key_domain(
+                    logical_input,
+                    &logical_groups[pos],
+                    &schema.field(pos).data_type,
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        if max_fb >= min_fallback {
+            return Some((p, split_at, positions));
+        }
+    }
+    None
+}
+
+/// Single-pass prefix-partitioned distributed `ROLLUP` with fused per-shard rank-prefix
+/// pruning. Shuffles level-0 partial states ONCE by `Hash(k_0..k_{p-1})` (zero `SharedCte`,
+/// zero double-read), runs `CascadingRollup` with `HashAggMode::RollupPrunedPartial`
+/// streaming complete lower levels (`0..split_at`) through `RankPrefix` directly into
+/// compact partial-state rows while cascading tiny upper levels (`split_at..`) raw to
+/// the downstream `HashAgg(Final)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Combines rollup plan metadata with window rank-prune hint"
+)]
+fn try_build_pruned_distributed_rollup(
+    stream: PhysicalPlan,
+    logical_input: &LogicalPlan,
+    logical_groups: &[Expr],
+    default_groups: &[Vec<ScalarValue>],
+    schema: &Schema,
+    num_workers: usize,
+    sizes: &size::PlanSizer,
+    hint: &RollupWindowHint,
+) -> PrunedRollup {
+    let Some((p, split_at, positions)) = choose_rollup_split_prefix(
+        &stream,
+        logical_input,
+        logical_groups,
+        default_groups,
+        schema,
+        num_workers,
+        sizes,
+        false,
+    ) else {
+        return PrunedRollup::Unchanged(stream);
+    };
+    let PhysicalPlan::HashAgg {
+        input: expand_box,
+        group_exprs: rollup_keys,
+        aggr_exprs: rollup_aggs,
+        mode: HashAggMode::RollupPartial(_),
+        schema: states_schema,
+        ..
+    } = stream
+    else {
+        unreachable!()
+    };
+    let PhysicalPlan::Expand {
+        input: partial_level0,
+        projections,
+        schema: expand_schema,
+    } = *expand_box
+    else {
+        unreachable!()
+    };
+    let prefix_exprs: Vec<Expr> = positions[..p]
+        .iter()
+        .map(|&pos| projections[0][pos].clone())
+        .collect();
+    if schema.len() != rollup_keys.len() + rollup_aggs.len() {
+        return PrunedRollup::Unchanged(PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Expand {
+                input: partial_level0,
+                projections,
+                schema: expand_schema,
+            }),
+            group_exprs: rollup_keys,
+            aggr_exprs: rollup_aggs,
+            mode: HashAggMode::RollupPartial(
+                schema.fields[logical_groups.len()..]
+                    .iter()
+                    .map(|f| f.data_type.clone())
+                    .collect(),
+            ),
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: states_schema,
+        });
+    }
+    // If every window PARTITION BY expr maps directly to a rollup group key,
+    // hash the tiny Stage-6 exchange by those exact keys so HashAgg(Final) and
+    // Window(Final) co-locate in one stage with zero extra exchange.
+    let stage6_positions = if !hint.local_win.partition_by.is_empty() {
+        let mapped: Option<Vec<usize>> = hint
+            .local_win
+            .partition_by
+            .iter()
+            .map(|e| {
+                goose_ir::properties::direct_slot(e, schema).filter(|&i| i < rollup_keys.len())
+            })
+            .collect();
+        mapped.filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+
+    let prefix_exchange = PhysicalPlan::Exchange {
+        input: partial_level0,
+        partitioning: Partitioning::Hash(prefix_exprs, num_workers),
+    };
+    let expand = PhysicalPlan::Expand {
+        input: Box::new(prefix_exchange),
+        projections,
+        schema: expand_schema,
+    };
+    let pruned_rollup = PhysicalPlan::HashAgg {
+        input: Box::new(expand),
+        group_exprs: rollup_keys,
+        aggr_exprs: rollup_aggs,
+        mode: HashAggMode::RollupPrunedPartial(Box::new(
+            crate::operators::hash_agg::RollupPruneSpec {
+                final_schema: schema.clone(),
+                complete_levels: split_at,
+                window_exprs: vec![hint.local_win.clone()],
+                partition_limit: hint.limit,
+            },
+        )),
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: states_schema,
+    };
+    PrunedRollup::Pruned {
+        plan: pruned_rollup,
+        stage6_positions,
+    }
+}
+
+fn try_split_distributed_rollup(
+    stream: PhysicalPlan,
+    logical_input: &LogicalPlan,
+    logical_groups: &[Expr],
+    default_groups: &[Vec<ScalarValue>],
+    schema: &Schema,
+    num_workers: usize,
+    sizes: &size::PlanSizer,
+) -> RollupSplit {
+    let Some((p, split_at, positions)) = choose_rollup_split_prefix(
+        &stream,
+        logical_input,
+        logical_groups,
+        default_groups,
+        schema,
+        num_workers,
+        sizes,
+        true,
+    ) else {
+        return RollupSplit::Unchanged(stream);
+    };
     let PhysicalPlan::HashAgg {
         input: expand_box,
         group_exprs: rollup_keys,

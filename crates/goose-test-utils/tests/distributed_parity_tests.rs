@@ -2778,6 +2778,9 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
+    // Keep all 4 workers active on every exchange stage so multi-worker partial
+    // state merging and in-place rollup pruning are exercised across all 4 shards.
+    cfg.aqe_target_stage_bytes_per_worker = 1;
     let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
     let mut local = SessionContext::with_config(cfg.clone());
     local.register_parquet("t", vec![path]).unwrap();
@@ -2807,15 +2810,19 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
     assert_eq!(actual_ds67, expected_ds67);
     let tree = profile.format_tree();
     assert!(
-        tree.contains("WindowExec (Partial)"),
-        "expected pre-exchange partial Window pruning:\n{tree}"
+        tree.contains("CascadingRollupExec")
+            && !tree.contains("MaterializeCte")
+            && !tree.contains("CteScan")
+            && !tree.contains("WindowExec (Partial)"),
+        "expected single-pass pruned CascadingRollupExec without SharedCte:\n{tree}"
     );
     assert!(
-        tree.contains("CascadingRollupExec"),
-        "expected split distributed CascadingRollupExec:\n{tree}"
+        tree.contains("Stage 2: 4 fragment attempts"),
+        "expected all 4 shards to execute pruned rollup in parallel:\n{tree}"
     );
 
-    // 2. DENSE_RANK() <= 3 across heavy ties and unpartitioned global ORDER BY.
+    // 2. Standalone DENSE_RANK() <= 3 across heavy ties and unpartitioned global ORDER BY still
+    //    uses pre-exchange WindowExec (Partial).
     let dense_sql = "SELECT k0, k1, amt, drk \
                      FROM ( \
                          SELECT k0, k1, amt, \
@@ -2824,12 +2831,42 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
                      ) w \
                      WHERE drk <= 3 \
                      ORDER BY drk, amt DESC, k0 NULLS FIRST, k1 NULLS FIRST";
-    assert_eq!(
-        collect_formatted(&tcp, dense_sql),
-        collect_formatted(&local, dense_sql)
+    let expected_dense = collect_formatted(&local, dense_sql);
+    let (dense_batches, dense_profile) = tcp
+        .fixture_query(dense_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_dense = format_rows(
+        concat_batches_to_rows(dense_batches[0].schema.clone(), &dense_batches).unwrap(),
+    );
+    assert_eq!(actual_dense, expected_dense);
+    let dense_tree = dense_profile.format_tree();
+    assert!(
+        dense_tree.contains("WindowExec (Partial)"),
+        "expected pre-exchange partial Window pruning:\n{dense_tree}"
     );
 
-    // 3. Empty-input 5-key ROLLUP preserves the single default grand-total row.
+    // 3. Unpartitioned global DENSE_RANK() <= 3 over 5-key ROLLUP (stage6_positions = None).
+    let global_rollup_win_sql =
+        "SELECT k0, k1, k2, k3, k4, total, drk \
+         FROM ( \
+             SELECT k0, k1, k2, k3, k4, total, \
+                    DENSE_RANK() OVER (ORDER BY total DESC NULLS LAST) AS drk \
+             FROM ( \
+                 SELECT k0, k1, k2, k3, k4, SUM(amt) AS total \
+                 FROM t \
+                 GROUP BY ROLLUP(k0, k1, k2, k3, k4) \
+             ) r \
+         ) w \
+         WHERE drk <= 3 \
+         ORDER BY drk, total DESC, k0 NULLS FIRST, k1 NULLS FIRST, k2 NULLS FIRST, k3 NULLS FIRST, k4 NULLS FIRST";
+    assert_eq!(
+        collect_formatted(&tcp, global_rollup_win_sql),
+        collect_formatted(&local, global_rollup_win_sql)
+    );
+
+    // 4. Empty-input 5-key ROLLUP (with and without ranking Window) preserves the grand-total row.
     let empty_rollup_sql = "SELECT k0, k1, k2, k3, k4, SUM(amt), COUNT(*) \
                             FROM t \
                             WHERE k4 < 0 \
@@ -2837,6 +2874,25 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
     let expected_empty = collect_formatted(&local, empty_rollup_sql);
     assert_eq!(expected_empty.len(), 1);
     assert_eq!(collect_formatted(&tcp, empty_rollup_sql), expected_empty);
+
+    let empty_rollup_win_sql = "SELECT k0, k1, k2, k3, k4, total, rk \
+         FROM ( \
+             SELECT k0, k1, k2, k3, k4, total, \
+                    RANK() OVER (PARTITION BY k0 ORDER BY total DESC NULLS LAST) AS rk \
+             FROM ( \
+                 SELECT k0, k1, k2, k3, k4, SUM(amt) AS total \
+                 FROM t \
+                 WHERE k4 < 0 \
+                 GROUP BY ROLLUP(k0, k1, k2, k3, k4) \
+             ) r \
+         ) w \
+         WHERE rk <= 5";
+    let expected_empty_win = collect_formatted(&local, empty_rollup_win_sql);
+    assert_eq!(expected_empty_win.len(), 1);
+    assert_eq!(
+        collect_formatted(&tcp, empty_rollup_win_sql),
+        expected_empty_win
+    );
 }
 
 #[test]

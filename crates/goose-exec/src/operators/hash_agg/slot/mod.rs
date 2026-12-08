@@ -47,10 +47,32 @@ pub(super) use typed::TypedAccCol;
 use crate::error::ExecError;
 use crate::operators::ordering::sql_cmp_f64;
 
+/// Per-shard rank-prefix pruning spec fused into a distributed prefix-partitioned
+/// `CascadingRollup`. Levels `0..complete_levels` are co-located and complete on
+/// each worker, so their rows can be streamed straight through `RankPrefix` (keeping
+/// only the local top-K per partition in partial-state format) without materializing
+/// `RollupOutput` or a `SharedCte`; upper levels `complete_levels..` cascade from the
+/// prefix level and emit raw partial states directly to the downstream `HashAgg(Final)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupPruneSpec {
+    /// Finalized aggregate output schema (`[group_keys..., finalized_aggs...]`, with exact
+    /// `ColumnId`s) so `window_exprs` can be evaluated against finalized complete-level rows.
+    pub final_schema: goose_ir::Schema,
+    /// Number of leading rollup levels (`0..complete_levels`) complete on each worker.
+    pub complete_levels: usize,
+    /// Inclusive prefix ranking window expressions (`Rank`, `DenseRank`, or `RowNumber`).
+    pub window_exprs: Vec<goose_ir::WindowExpr>,
+    /// Non-zero per-partition rank bound (`rk <= partition_limit`).
+    pub partition_limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HashAggMode {
     /// Partial-state output still needs the SQL result types to merge widened states.
     RollupPartial(Vec<DataType>),
+    /// Prefix-partitioned partial rollup that streams complete lower levels through
+    /// local rank-prefix pruning and emits tiny upper-level partial states directly.
+    RollupPrunedPartial(Box<RollupPruneSpec>),
     Rollup,
     Single,
     Partial,

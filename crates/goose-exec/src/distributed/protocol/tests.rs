@@ -1376,3 +1376,148 @@ fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
     // Filtered ranking Window must be rejected on decode.
     assert!(encode_and_decode(order, Some(Box::new(goose_ir::lit(true)))).is_err());
 }
+
+#[test]
+fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
+    use goose_ir::AggFunc;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::SortExpr;
+    use goose_ir::WindowExpr;
+    use goose_ir::WindowFunc;
+
+    use crate::operators::hash_agg::HashAggMode;
+    use crate::operators::hash_agg::RollupPruneSpec;
+
+    let base_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let expand_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let final_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+    ]);
+    let expand = PhysicalPlan::Expand {
+        input: Box::new(PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: base_schema,
+        }),
+        projections: vec![
+            vec![
+                goose_ir::col("k0"),
+                goose_ir::col("k1"),
+                goose_ir::lit(0i64),
+                goose_ir::col("v"),
+            ],
+            vec![
+                goose_ir::col("k0"),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                goose_ir::lit(1i64),
+                goose_ir::col("v"),
+            ],
+            vec![
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                goose_ir::lit(2i64),
+                goose_ir::col("v"),
+            ],
+        ],
+        schema: expand_schema.clone(),
+    };
+    let valid_win = WindowExpr {
+        func: WindowFunc::Rank,
+        args: vec![],
+        partition_by: vec![goose_ir::col("k0")],
+        order_by: vec![SortExpr::new(goose_ir::col("total"), false, false)],
+        frame: None,
+        filter: None,
+        output_name: "rk".into(),
+        data_type: DataType::Int64,
+    };
+    let agg_expr = Expr::Aggregate {
+        func: AggFunc::Sum,
+        args: vec![goose_ir::col("v")],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let roundtrip = |spec: RollupPruneSpec, default_groups: Vec<Vec<ScalarValue>>| {
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(expand.clone()),
+            group_exprs: vec![
+                goose_ir::col("k0"),
+                goose_ir::col("k1"),
+                goose_ir::col("gid"),
+            ],
+            aggr_exprs: vec![agg_expr.clone()],
+            mode: HashAggMode::RollupPrunedPartial(Box::new(spec)),
+            default_groups,
+            default_key_positions: vec![],
+            schema: expand_schema.clone(),
+        };
+        let mut w = BufWriter::new();
+        encode_physical_plan(&mut w, &plan);
+        decode_physical_plan(&mut BufReader::new(&w.buf))
+    };
+
+    let valid_spec = RollupPruneSpec {
+        final_schema: final_schema.clone(),
+        complete_levels: 2,
+        window_exprs: vec![valid_win.clone()],
+        partition_limit: 5,
+    };
+    assert!(roundtrip(valid_spec.clone(), vec![]).is_ok());
+
+    // complete_levels == 0 or >= projections.len() rejected.
+    let mut bad = valid_spec.clone();
+    bad.complete_levels = 0;
+    assert!(roundtrip(bad, vec![]).is_err());
+    let mut bad = valid_spec.clone();
+    bad.complete_levels = 3;
+    assert!(roundtrip(bad, vec![]).is_err());
+
+    // partition_limit == 0 rejected.
+    let mut bad = valid_spec.clone();
+    bad.partition_limit = 0;
+    assert!(roundtrip(bad, vec![]).is_err());
+
+    // Unordered or filtered window rejected.
+    let mut bad = valid_spec.clone();
+    bad.window_exprs[0].order_by.clear();
+    assert!(roundtrip(bad, vec![]).is_err());
+    let mut bad = valid_spec.clone();
+    bad.window_exprs[0].filter = Some(Box::new(goose_ir::lit(true)));
+    assert!(roundtrip(bad, vec![]).is_err());
+
+    // final_schema length or key type mismatch rejected.
+    let mut bad = valid_spec.clone();
+    bad.final_schema = Schema::new(final_schema.fields[..3].to_vec());
+    assert!(roundtrip(bad, vec![]).is_err());
+    let mut bad = valid_spec.clone();
+    bad.final_schema.fields[0].data_type = DataType::Utf8;
+    assert!(roundtrip(bad, vec![]).is_err());
+
+    // Partial pruned rollup cannot synthesize default groups.
+    assert!(roundtrip(
+        valid_spec,
+        vec![vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(2),
+        ]]
+    )
+    .is_err());
+}

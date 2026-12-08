@@ -72,6 +72,7 @@ pub use slot::AggSpec;
 pub use slot::ColumnarAccs;
 pub use slot::DecimalAverage;
 pub use slot::HashAggMode;
+pub use slot::RollupPruneSpec;
 use slot::*;
 pub(crate) use table::GenericAggTable;
 use table::*;

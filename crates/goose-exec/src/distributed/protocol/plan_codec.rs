@@ -960,9 +960,19 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
                 HashAggMode::Final => 2,
                 HashAggMode::Rollup => 3,
                 HashAggMode::RollupPartial(_) => 4,
+                HashAggMode::RollupPrunedPartial(_) => 5,
             });
-            if let HashAggMode::RollupPartial(types) = mode {
-                w.write_slice(types, encode_datatype);
+            match mode {
+                HashAggMode::RollupPartial(types) => {
+                    w.write_slice(types, encode_datatype);
+                }
+                HashAggMode::RollupPrunedPartial(spec) => {
+                    encode_schema(w, &spec.final_schema);
+                    w.u64(spec.complete_levels as u64);
+                    w.u64(spec.partition_limit as u64);
+                    w.write_slice(&spec.window_exprs, encode_window);
+                }
+                _ => {}
             }
             encode_schema(w, schema);
         }
@@ -1504,6 +1514,41 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                             .collect::<Result<Vec<_>, _>>()?,
                     )
                 }
+                5 => {
+                    let final_schema = decode_schema(r)?;
+                    if final_schema.len() != group_exprs.len() + aggr_exprs.len() {
+                        return Err(exn::Exn::new(DistributedError::data_corruption(
+                            "Pruned rollup final schema column count mismatch",
+                        )));
+                    }
+                    let complete_levels = usize::try_from(r.u64()?).map_err(|_| {
+                        DistributedError::data_corruption("Pruned rollup complete_levels overflow")
+                    })?;
+                    let partition_limit = usize::try_from(r.u64()?).map_err(|_| {
+                        DistributedError::data_corruption("Pruned rollup partition_limit overflow")
+                    })?;
+                    let window_exprs = r.read_vec(decode_window)?;
+                    if complete_levels == 0
+                        || partition_limit == 0
+                        || window_exprs.is_empty()
+                        || !window_exprs.iter().all(|w| {
+                            w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
+                        })
+                        || WindowExpr::prefix_function(&window_exprs).is_none()
+                    {
+                        return Err(exn::Exn::new(DistributedError::data_corruption(
+                            "Invalid pruned partial rollup window specification",
+                        )));
+                    }
+                    HashAggMode::RollupPrunedPartial(Box::new(
+                        crate::operators::hash_agg::RollupPruneSpec {
+                            final_schema,
+                            complete_levels,
+                            window_exprs,
+                            partition_limit,
+                        },
+                    ))
+                }
                 t => {
                     return Err(exn::Exn::new(DistributedError::data_corruption(format!(
                         "Unknown HashAggMode tag {t}"
@@ -1518,19 +1563,38 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 &schema,
             )
             .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-            if matches!(mode, HashAggMode::Rollup | HashAggMode::RollupPartial(_))
-                && !matches!(
-                    input.as_ref(),
-                    PhysicalPlan::Expand { projections, .. }
-                        if crate::operators::hash_agg::rollup::prefix_chain(projections, group_exprs.len())
-                )
-            {
+            if matches!(
+                mode,
+                HashAggMode::Rollup
+                    | HashAggMode::RollupPartial(_)
+                    | HashAggMode::RollupPrunedPartial(_)
+            ) && !matches!(
+                input.as_ref(),
+                PhysicalPlan::Expand { projections, .. }
+                    if crate::operators::hash_agg::rollup::prefix_chain(projections, group_exprs.len())
+                        && match &mode {
+                            HashAggMode::RollupPrunedPartial(spec) => {
+                                spec.complete_levels < projections.len()
+                                    && schema.len() >= group_exprs.len()
+                                    && spec.final_schema.fields[..group_exprs.len()]
+                                        .iter()
+                                        .zip(&schema.fields[..group_exprs.len()])
+                                        .all(|(a, b)| a.data_type == b.data_type)
+                            }
+                            _ => true,
+                        }
+            ) {
                 return Err(exn::Exn::new(DistributedError::data_corruption(
                     "Invalid prefix rollup layout",
                 )));
             }
             if !default_groups.is_empty()
-                && matches!(mode, HashAggMode::Partial | HashAggMode::RollupPartial(_))
+                && matches!(
+                    mode,
+                    HashAggMode::Partial
+                        | HashAggMode::RollupPartial(_)
+                        | HashAggMode::RollupPrunedPartial(_)
+                )
             {
                 return Err(exn::Exn::new(DistributedError::data_corruption(
                     "Partial aggregate cannot synthesize default groups",

@@ -2777,7 +2777,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             ScalarValue::Null(DataType::Int64),
             ScalarValue::Int64(5),
         ]],
-        schema: out_schema,
+        schema: out_schema.clone(),
     };
 
     let cfg = ExecutionConfig::default()
@@ -2788,9 +2788,41 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         tree.contains("WithCtesExec")
             && tree.contains("UnionExec")
             && tree.contains("HashAggExec (Rollup):")
-            && tree.contains("ExpandExec: 4 grouping sets")
             && tree.contains("ExpandExec: 2 grouping sets")
-            && tree.contains("ShuffleExchangeExec: Hash([k0, k1], 8)"),
-        "expected split distributed prefix rollup on [k0, k1]:\n{tree}"
+            && tree.contains("ExpandExec: 4 grouping sets")
+            && tree.contains("ShuffleExchangeExec: Hash([k0, k1, k2, k3], 8)"),
+        "expected balanced split distributed prefix rollup on [k0, k1, k2, k3]:\n{tree}"
+    );
+
+    // Wrapping the same ROLLUP in a bounded ranking Window switches to single-pass
+    // RollupPrunedPartial with zero SharedCte / Union and co-located Stage-6 Final+Window.
+    let win_schema = out_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)]));
+    let win = L::Window {
+        input: Box::new(agg),
+        window_exprs: vec![goose_ir::WindowExpr {
+            func: goose_ir::WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("k0")],
+            order_by: vec![SortExpr::new(col("total"), false, false)],
+            frame: None,
+            filter: None,
+            output_name: "rk".into(),
+            data_type: DataType::Int64,
+        }],
+        partition_limit: Some(5),
+        schema: win_schema,
+    };
+    let pruned_plan = PhysicalPlanner::new(&cfg, &catalog).plan(&win).unwrap();
+    let pruned_tree = pruned_plan.display_tree();
+    assert!(
+        !pruned_tree.contains("WithCtesExec")
+            && !pruned_tree.contains("CteRefExec")
+            && !pruned_tree.contains("UnionExec")
+            && !pruned_tree.contains("WindowExec (Partial)")
+            && pruned_tree.contains("HashAggExec (RollupPrunedPartial):")
+            && pruned_tree.contains("ShuffleExchangeExec: Hash([k0, k1, k2, k3], 8)")
+            && pruned_tree.contains("ShuffleExchangeExec: Hash([k0], 8)")
+            && pruned_tree.contains("HashAggExec (Final):"),
+        "expected single-pass pruned partial rollup without SharedCte:\n{pruned_tree}"
     );
 }

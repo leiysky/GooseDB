@@ -71,6 +71,7 @@ impl PhysicalPlan {
             } => {
                 let label = match mode {
                     HashAggMode::RollupPartial(_) => "RollupPartial",
+                    HashAggMode::RollupPrunedPartial(_) => "RollupPrunedPartial",
                     HashAggMode::Rollup => "Rollup",
                     HashAggMode::Partial => "Partial",
                     HashAggMode::Final => "Final",

@@ -277,8 +277,18 @@ impl<'a> PhysicalPlanner<'a> {
                 let first = window_exprs
                     .first()
                     .ok_or_else(|| ExecError::internal("Empty window stage"))?;
-                let mut child =
-                    self.plan_with_preference(input, num_workers, sizes, &first.partition_by)?;
+                let mut child = match self.try_plan_window_rollup_input(
+                    input,
+                    window_exprs,
+                    *partition_limit,
+                    num_workers,
+                    sizes,
+                )? {
+                    Some(planned) => planned,
+                    None => {
+                        self.plan_with_preference(input, num_workers, sizes, &first.partition_by)?
+                    }
+                };
                 if num_workers > 1 {
                     let partitioning = if first.partition_by.is_empty() {
                         Partitioning::Single
@@ -725,6 +735,204 @@ fn can_lower_set_operation_to_join(children: &[PhysicalPlan], schema: &Schema) -
                 .zip(&schema.fields)
                 .all(|(a, b)| a.data_type == b.data_type)
     })
+}
+
+fn rewrite_expr_columns(expr: Expr, resolve: &impl Fn(&Expr) -> Option<Expr>) -> Option<Expr> {
+    if matches!(expr, Expr::Column { .. }) {
+        return resolve(&expr);
+    }
+    goose_ir::tree::try_map_expr_children(expr, |child| {
+        rewrite_expr_columns(child, resolve)
+            .map(goose_ir::tree::Transformed::yes)
+            .ok_or(())
+    })
+    .ok()
+    .map(|t| t.data)
+}
+
+impl PhysicalPlanner<'_> {
+    /// When a distributed pure ranking `Window` with `partition_limit` sits directly
+    /// over a prefix-chain `ROLLUP` (through optional `SubqueryAlias` and `Project`),
+    /// pass the remapped prefix window into `plan_aggregate_with_window_prune` so
+    /// complete lower rollup levels prune in-place without a `SharedCte` or full
+    /// `RollupOutput` materialization.
+    fn try_plan_window_rollup_input(
+        &self,
+        input: &LogicalPlan,
+        window_exprs: &[goose_ir::WindowExpr],
+        partition_limit: Option<usize>,
+        num_workers: usize,
+        sizes: &mut size::PlanSizer,
+    ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+        if num_workers <= 1 {
+            return Ok(None);
+        }
+        let Some(limit) = partition_limit.filter(|&k| k > 0) else {
+            return Ok(None);
+        };
+        let Some(first) = window_exprs.first() else {
+            return Ok(None);
+        };
+        if first.order_by.is_empty()
+            || !window_exprs.iter().all(|w| {
+                w.func.is_rank()
+                    && w.filter.is_none()
+                    && w.partition_by == first.partition_by
+                    && w.order_by == first.order_by
+            })
+        {
+            return Ok(None);
+        }
+        let Some(prefix_func) = goose_ir::WindowExpr::prefix_function(window_exprs) else {
+            return Ok(None);
+        };
+
+        let mut cur = input;
+        let mut part_exprs = first.partition_by.clone();
+        let mut order_exprs = first.order_by.clone();
+        let mut project_wrap: Option<(&[Expr], &Schema)> = None;
+
+        loop {
+            match cur {
+                LogicalPlan::SubqueryAlias {
+                    input: inner,
+                    alias,
+                    schema,
+                } => {
+                    let qualified = schema.with_qualifier(alias);
+                    let child_schema = inner.schema();
+                    let map_col = |e: &Expr| {
+                        let slot = goose_ir::properties::column_slot(e, &qualified)
+                            .or_else(|| goose_ir::properties::column_slot(e, schema))?;
+                        Some(col_ref(child_schema.fields.get(slot)?))
+                    };
+                    let Some(next_part) = part_exprs
+                        .into_iter()
+                        .map(|e| rewrite_expr_columns(e, &map_col))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(next_order) = order_exprs
+                        .into_iter()
+                        .map(|mut s| {
+                            s.expr = rewrite_expr_columns(s.expr, &map_col)?;
+                            Some(s)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    part_exprs = next_part;
+                    order_exprs = next_order;
+                    cur = inner;
+                }
+                LogicalPlan::Project {
+                    input: inner,
+                    exprs,
+                    schema,
+                } if project_wrap.is_none() => {
+                    let map_col = |e: &Expr| {
+                        let slot = goose_ir::properties::column_slot(e, schema)?;
+                        let mapped = match exprs.get(slot)? {
+                            Expr::Alias { expr, .. } => expr.as_ref(),
+                            other => other,
+                        };
+                        Some(mapped.clone())
+                    };
+                    let Some(next_part) = part_exprs
+                        .into_iter()
+                        .map(|e| rewrite_expr_columns(e, &map_col))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(next_order) = order_exprs
+                        .into_iter()
+                        .map(|mut s| {
+                            s.expr = rewrite_expr_columns(s.expr, &map_col)?;
+                            Some(s)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    part_exprs = next_part;
+                    order_exprs = next_order;
+                    project_wrap = Some((exprs.as_slice(), schema));
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+
+        let LogicalPlan::Aggregate {
+            input: agg_input,
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            schema: agg_schema,
+        } = cur
+        else {
+            return Ok(None);
+        };
+        if !matches!(agg_input.as_ref(), LogicalPlan::Expand { .. }) {
+            return Ok(None);
+        }
+        // Every window expression evaluated inside `RollupPrunedPartial` must be
+        // infallible, deterministic, and resolve unambiguously against the finalized
+        // aggregate schema.
+        let expr_ok = |e: &Expr| -> bool {
+            if !goose_function::expr_is_infallible(e, Some(agg_schema)) {
+                return false;
+            }
+            !e.any_expr(&mut |node| {
+                matches!(
+                    node,
+                    Expr::ScalarFunction {
+                        func: goose_ir::ScalarFunc::SamplePriority,
+                        ..
+                    }
+                ) || (matches!(node, Expr::Column { .. })
+                    && goose_ir::properties::column_slot(node, agg_schema).is_none())
+            })
+        };
+        if !part_exprs.iter().all(expr_ok) || !order_exprs.iter().all(|s| expr_ok(&s.expr)) {
+            return Ok(None);
+        }
+
+        let local_win = goose_ir::WindowExpr {
+            func: prefix_func,
+            args: Vec::new(),
+            partition_by: part_exprs.clone(),
+            order_by: order_exprs,
+            frame: None,
+            filter: None,
+            output_name: "__rollup_rank_prefix".into(),
+            data_type: DataType::Int64,
+        };
+        let hint = aggregate::RollupWindowHint { local_win, limit };
+        let agg_plan = self.plan_aggregate_with_window_prune(
+            agg_input,
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            agg_schema,
+            num_workers,
+            sizes,
+            &part_exprs,
+            Some(&hint),
+        )?;
+        let wrapped = match project_wrap {
+            Some((exprs, schema)) => PhysicalPlan::Project {
+                input: Box::new(agg_plan),
+                exprs: exprs.to_vec(),
+                schema: schema.clone(),
+            },
+            None => agg_plan,
+        };
+        Ok(Some(wrapped))
+    }
 }
 
 /// Before shuffling rows into a partitioned or gathered ranking `Window` with a

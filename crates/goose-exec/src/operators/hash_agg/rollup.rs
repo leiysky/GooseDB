@@ -336,6 +336,7 @@ pub(crate) fn execute(
     schema: &Schema,
     defaults: &[Vec<ScalarValue>],
     partial_result_types: Option<&[DataType]>,
+    prune: Option<&RollupPruneSpec>,
     decode_slots: &[Option<Arc<Vector>>],
     level0_grouped: bool,
     config: &ExecutionConfig,
@@ -355,6 +356,18 @@ pub(crate) fn execute(
             "Invalid prefix rollup layout",
         )));
     }
+    if let Some(spec) = prune {
+        if partial_result_types.is_none()
+            || spec.final_schema.len() != n + args.len()
+            || spec.complete_levels == 0
+            || spec.complete_levels >= sets.len()
+            || spec.partition_limit == 0
+        {
+            return Err(exn::Exn::new(ExecError::invalid_sql(
+                "Invalid pruned prefix rollup specification",
+            )));
+        }
+    }
     let state_fields = sets[0][n..]
         .iter()
         .map(|e| e.to_field(&input))
@@ -362,6 +375,46 @@ pub(crate) fn execute(
         .map_err(ExecError::from)?;
     let metrics = OperatorMetrics::new_arc();
     let out_schema = Arc::new(schema.clone());
+    // Persistent per-driver RankPrefix state across complete levels keeps partition
+    // cutoffs warm and avoids materializing lower-level rows into `output`.
+    let prune_state = if let Some(spec) = prune {
+        let rank_prefix = crate::operators::window::RankPrefix::new(
+            &spec.window_exprs,
+            Some(spec.partition_limit),
+        )
+        .ok_or_else(|| ExecError::invalid_sql("Invalid pruned rollup window expression"))?;
+        let mut eval_fields = Vec::with_capacity(n + args.len() + state_fields.len());
+        eval_fields.extend(spec.final_schema.fields.iter().cloned());
+        for (i, f) in out_schema.fields[n..].iter().enumerate() {
+            eval_fields.push(Field::new(
+                format!("__prune_state_{i}"),
+                f.data_type.clone(),
+                f.nullable,
+            ));
+        }
+        let eval_schema = Arc::new(Schema::new(eval_fields));
+        let win_out_schema = goose_ir::WindowExpr::stage_schema(
+            &spec.window_exprs,
+            Some(spec.partition_limit),
+            &eval_schema,
+        )
+        .map_err(ExecError::from)?;
+        let num_drivers = config.num_drivers.max(1);
+        let drivers: Vec<_> = (0..num_drivers)
+            .map(|_| parking_lot::Mutex::new(rank_prefix.driver()))
+            .collect();
+        Some((
+            spec,
+            eval_schema,
+            win_out_schema,
+            drivers,
+            Vec::<RowVector>::new(),
+            0usize,
+        ))
+    } else {
+        None
+    };
+    let mut prune_state = prune_state;
     for (level_idx, set) in sets.iter().enumerate() {
         cancel.check()?;
         let keys: Vec<_> = set[..n]
@@ -467,6 +520,150 @@ pub(crate) fn execute(
             .iter()
             .map(|s| s.partial_fields(0).len())
             .collect::<Vec<_>>();
+        if let Some((spec, eval_schema, win_out_schema, drivers, candidates, candidate_rows)) =
+            prune_state
+                .as_mut()
+                .filter(|(s, ..)| level_idx < s.complete_levels)
+        {
+            let emit_eval = |b: &RowVector| -> exn::Result<RowVector, ExecError> {
+                let mut next = 0;
+                let mut cols = Vec::with_capacity(eval_schema.len());
+                for (slot, e) in set[..n].iter().enumerate() {
+                    cols.push(match e {
+                        Expr::Column { .. } => {
+                            next += 1;
+                            let col = b.column(next - 1);
+                            if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
+                                crate::engine::decode_dict_column(col, labels)?
+                            } else {
+                                col.clone()
+                            }
+                        }
+                        Expr::Literal(v) => Arc::new(Vector::new_constant(v.clone(), b.num_rows)),
+                        _ => unreachable!(),
+                    });
+                }
+                let mut offset = key_count;
+                for (agg_spec, &width) in specs.iter().zip(&widths) {
+                    cols.push(
+                        agg_spec.finalize_partial_column(&b.columns[offset..offset + width])?,
+                    );
+                    offset += width;
+                }
+                cols.extend_from_slice(&b.columns[key_count..]);
+                RowVector::new_with_rows(Arc::clone(eval_schema), cols, b.num_rows)
+                    .map_err(ExecError::from_vector)
+            };
+            if let Some(batches) = partials.memory_batches() {
+                if !batches.is_empty() {
+                    let tasks = count.min(batches.len()).max(1);
+                    let chunk_size = batches.len().div_ceil(tasks);
+                    let chunks: Vec<&[RowVector]> = batches.chunks(chunk_size).collect();
+                    let kept_lists = run_partition_merge_tasks(
+                        chunks.into_iter().enumerate().collect(),
+                        tasks,
+                        |(tid, chunk)| {
+                            let mut prefix = drivers[tid % drivers.len()].lock();
+                            let mut kept = Vec::new();
+                            for batch in chunk {
+                                cancel.check()?;
+                                let reduced = prefix.reduce(emit_eval(batch)?, pool)?;
+                                if reduced.active_rows() > 0 {
+                                    kept.push(if reduced.selection.is_some() {
+                                        reduced.compact()
+                                    } else {
+                                        reduced
+                                    });
+                                }
+                            }
+                            Ok(kept)
+                        },
+                    )?;
+                    for batch in kept_lists {
+                        *candidate_rows += batch.active_rows();
+                        candidates.push(batch);
+                    }
+                }
+                drop(batches);
+            } else {
+                let mut prefix = drivers[0].lock();
+                partials.visit_batches(pool, |b| {
+                    cancel.check()?;
+                    let reduced = prefix.reduce(emit_eval(&b)?, pool)?;
+                    if reduced.active_rows() > 0 {
+                        let compact = if reduced.selection.is_some() {
+                            reduced.compact()
+                        } else {
+                            reduced
+                        };
+                        *candidate_rows += compact.active_rows();
+                        candidates.push(compact);
+                    }
+                    Ok(())
+                })?;
+            }
+            let is_last_complete = level_idx + 1 == spec.complete_levels;
+            let need_compact =
+                !candidates.is_empty() && (is_last_complete || *candidate_rows >= 131_072);
+            if need_compact {
+                let compacted = crate::operators::window::execute_batches_with_cancel(
+                    candidates,
+                    eval_schema,
+                    &spec.window_exprs,
+                    Some(spec.partition_limit),
+                    win_out_schema,
+                    config,
+                    pool.cloned(),
+                    &|| cancel.check(),
+                )?;
+                candidates.clear();
+                *candidate_rows = 0;
+                let state_start = n + args.len();
+                let state_end = eval_schema.len();
+                if is_last_complete {
+                    for b in compacted {
+                        if b.active_rows() == 0 {
+                            continue;
+                        }
+                        let b = if b.selection.is_some() {
+                            b.compact()
+                        } else {
+                            b
+                        };
+                        let mut cols = Vec::with_capacity(out_schema.len());
+                        cols.extend_from_slice(&b.columns[..n]);
+                        cols.extend_from_slice(&b.columns[state_start..state_end]);
+                        let row_batch =
+                            RowVector::new_with_rows(Arc::clone(&out_schema), cols, b.num_rows)
+                                .map_err(ExecError::from_vector)?;
+                        output.push(row_batch)?;
+                    }
+                } else {
+                    for b in compacted {
+                        if b.active_rows() == 0 {
+                            continue;
+                        }
+                        let b = if b.selection.is_some() {
+                            b.compact()
+                        } else {
+                            b
+                        };
+                        let cols = b.columns[..state_end].to_vec();
+                        let row_batch =
+                            RowVector::new_with_rows(Arc::clone(eval_schema), cols, b.num_rows)
+                                .map_err(ExecError::from_vector)?;
+                        *candidate_rows += row_batch.active_rows();
+                        candidates.push(row_batch);
+                    }
+                }
+            }
+            if is_last_complete {
+                prune_state = None;
+            }
+            current = partials;
+            input = (*partial_schema).clone();
+            continue;
+        }
         let emit = |b: &RowVector| -> exn::Result<RowVector, ExecError> {
             let mut next = 0;
             let mut cols = Vec::with_capacity(out_schema.len());
@@ -857,6 +1054,7 @@ mod tests {
                 &out_schema,
                 &[],
                 None,
+                None,
                 &[],
                 grouped,
                 &cfg,
@@ -1092,6 +1290,7 @@ mod tests {
             &out_schema,
             &[],
             None,
+            None,
             &[],
             true,
             &cfg,
@@ -1260,6 +1459,7 @@ mod tests {
             &out_schema,
             &[],
             None,
+            None,
             &[Some(Arc::clone(&labels)), None, None],
             true,
             &cfg,
@@ -1291,6 +1491,7 @@ mod tests {
             &args,
             &out_schema,
             &[],
+            None,
             None,
             &[],
             true,
@@ -1385,6 +1586,7 @@ mod tests {
             &[goose_ir::count(col("c"))],
             &out_schema,
             &[],
+            None,
             None,
             &[],
             false,

@@ -162,6 +162,52 @@ impl Layouts {
         if matches!(plan, P::OrderedProducer { .. }) {
             return Ok(Distribution::Single);
         }
+        // Prefix-pruned partial rollup prunes levels `0..spec.complete_levels`
+        // locally in-place, so its Expand input must be hash-partitioned by the
+        // common key prefix shared by those complete levels.
+        if let P::HashAgg {
+            mode: HashAggMode::RollupPrunedPartial(spec),
+            input,
+            group_exprs,
+            ..
+        } = plan
+        {
+            if let P::Expand {
+                input: expand_in,
+                projections,
+                ..
+            } = input.as_mut()
+            {
+                let in_dist = self.walk(expand_in, workers, repair)?;
+                let common: Vec<goose_ir::Expr> = (0..group_exprs.len())
+                    .filter(|&i| {
+                        spec.complete_levels > 0
+                            && spec.complete_levels <= projections.len()
+                            && projections.first().is_some_and(|first| {
+                                matches!(first.get(i), Some(goose_ir::Expr::Column { .. }))
+                                    && projections[..spec.complete_levels]
+                                        .iter()
+                                        .all(|s| s.get(i) == first.get(i))
+                            })
+                    })
+                    .map(|i| projections[0][i].clone())
+                    .collect();
+                let req_part = if common.is_empty() {
+                    Partitioning::Single
+                } else {
+                    Partitioning::Hash(common, workers)
+                };
+                if !in_dist.colocates(&expand_in.schema_ref(), &req_part, true) {
+                    repair(
+                        expand_in,
+                        req_part,
+                        "RollupPrunedPartial",
+                        in_dist == Distribution::Broadcast,
+                    )?;
+                }
+                return Ok(Distribution::Any);
+            }
+        }
         let mut children = Vec::new();
         let mut status = Ok(());
         plan.for_each_child_mut(|p| {
@@ -642,10 +688,92 @@ mod tests {
             mode: HashAggMode::Rollup,
             default_groups: vec![],
             default_key_positions: vec![],
-            schema: expand_schema,
+            schema: expand_schema.clone(),
         };
         let err = layouts
             .check_fragment(&mut full_rollup, 4, &state, &mut run)
+            .unwrap_err();
+        assert!(err.message.starts_with("Rollup"), "{}", err.message);
+
+        // 4. RollupPrunedPartial requires prefix co-location only for `0..complete_levels`.
+        let pruned_expand = P::Expand {
+            input: Box::new(P::ExchangeSource {
+                exchange_id: 1,
+                schema: schema.clone(),
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+            }),
+            projections: vec![
+                vec![
+                    col("k0"),
+                    col("k1"),
+                    col("k2"),
+                    goose_ir::lit(0i64),
+                    col("v"),
+                ],
+                vec![
+                    col("k0"),
+                    col("k1"),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::lit(1i64),
+                    col("v"),
+                ],
+                vec![
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::lit(2i64),
+                    col("v"),
+                ],
+            ],
+            schema: expand_schema.clone(),
+        };
+        let mut pruned_rollup = P::HashAgg {
+            input: Box::new(pruned_expand),
+            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+            aggr_exprs: vec![goose_ir::Expr::Aggregate {
+                func: AggFunc::Sum,
+                args: vec![col("v")],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            }],
+            mode: HashAggMode::RollupPrunedPartial(Box::new(
+                crate::operators::hash_agg::RollupPruneSpec {
+                    final_schema: expand_schema.clone(),
+                    complete_levels: 2,
+                    window_exprs: vec![WindowExpr {
+                        func: WindowFunc::Rank,
+                        args: vec![],
+                        partition_by: vec![col("k0")],
+                        order_by: vec![SortExpr::new(col("v"), false, false)],
+                        frame: None,
+                        filter: None,
+                        output_name: "rk".into(),
+                        data_type: DataType::Int64,
+                    }],
+                    partition_limit: 5,
+                },
+            )),
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: expand_schema,
+        };
+        // Still published as Hash([k0, k1], 4): passes because complete_levels=2 keeps [k0, k1].
+        layouts
+            .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
+            .unwrap();
+        // RoundRobin fails.
+        let rr_src = P::ExchangeSource {
+            exchange_id: 1,
+            schema,
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        };
+        layouts.publish(1, &Partitioning::RoundRobin(4), &rr_src, Distribution::Any);
+        let err = layouts
+            .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
             .unwrap_err();
         assert!(err.message.starts_with("Rollup"), "{}", err.message);
     }
