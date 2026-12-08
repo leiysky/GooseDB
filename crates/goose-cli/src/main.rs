@@ -36,6 +36,45 @@ use std::io::IsTerminal;
 use crate::cli::Command;
 use crate::cli::ConfigCommand;
 
+/// Linux rejects a descriptor hard limit above this ceiling, even when the inherited
+/// hard limit reports `RLIM_INFINITY`.
+#[cfg(target_os = "linux")]
+const NR_OPEN_PATH: &str = "/proc/sys/fs/nr_open";
+
+/// Parses the kernel's per-process descriptor ceiling. Malformed text yields `None`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_nr_open<T: std::str::FromStr>(text: &str) -> Option<T> {
+    text.trim().parse().ok()
+}
+
+/// Reads the kernel descriptor ceiling through the host boundary, or `None` when the file
+/// is unreadable or malformed.
+#[cfg(target_os = "linux")]
+fn nr_open_ceiling() -> Option<libc::rlim_t> {
+    goose_ir::GlobalContext::current()
+        .read_host_to_string(NR_OPEN_PATH)
+        .ok()
+        .and_then(|text| parse_nr_open(&text))
+}
+
+/// Returns the `(soft, hard)` descriptor limits to request, or `None` when the inherited
+/// soft limit already reaches the attainable target.
+///
+/// The soft limit rises to `desired`, bounded by the hard limit and by the kernel ceiling
+/// when one is known. The hard limit is lowered to that ceiling because the kernel rejects
+/// any hard limit above it.
+#[cfg(any(unix, test))]
+fn clamp_nofile_target<T: Ord + Copy>(
+    cur: T,
+    max: T,
+    desired: T,
+    nr_open: Option<T>,
+) -> Option<(T, T)> {
+    let hard = nr_open.map_or(max, |ceiling| max.min(ceiling));
+    let soft = desired.min(hard);
+    (cur < soft).then_some((soft, hard))
+}
+
 #[cfg(unix)]
 fn raise_file_limit() {
     let mut limit = libc::rlimit {
@@ -51,9 +90,9 @@ fn raise_file_limit() {
         return;
     }
     let previous = limit.rlim_cur;
-    let target = limit.rlim_max;
+    let desired = limit.rlim_max;
     #[cfg(target_os = "macos")]
-    let target = {
+    let desired = {
         let mut maximum: libc::c_int = 0;
         let mut size = std::mem::size_of_val(&maximum);
         // SAFETY: the read-only sysctl writes one integer to the supplied buffer.
@@ -70,18 +109,27 @@ fn raise_file_limit() {
             eprintln!("Warning: could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}");
             return;
         }
-        target.min(maximum as libc::rlim_t)
+        desired.min(maximum as libc::rlim_t)
     };
-    if previous < target {
-        limit.rlim_cur = target;
-        // SAFETY: limit contains the existing hard limit and the desired soft limit.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+    #[cfg(target_os = "linux")]
+    let ceiling = nr_open_ceiling();
+    #[cfg(not(target_os = "linux"))]
+    let ceiling = None;
+    if let Some((soft, hard)) = clamp_nofile_target(previous, limit.rlim_max, desired, ceiling) {
+        let requested = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: hard,
+        };
+        // SAFETY: requested holds a soft limit no greater than its hard limit, and the hard
+        // limit never exceeds the inherited one.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &requested) } != 0 {
             eprintln!(
-                "Warning: cannot raise file descriptor limit from {previous} to {target}: {}",
+                "Warning: cannot raise file descriptor limit from {previous} to {soft}: {}",
                 std::io::Error::last_os_error()
             );
             return;
         }
+        limit = requested;
     }
     eprintln!(
         "File descriptor limit: soft={}, hard={} (inherited soft={previous})",

@@ -719,3 +719,64 @@ fn token_flags_accept_leading_hyphen_values() {
     };
     assert_eq!(serve_cmd.token.as_deref(), Some("-I_secret"));
 }
+
+#[test]
+fn file_limit_target_respects_the_hard_limit_and_kernel_ceiling() {
+    use super::clamp_nofile_target as clamp;
+    const INFINITY: u64 = u64::MAX;
+    // An unlimited hard limit is lowered to the kernel ceiling.
+    assert_eq!(
+        clamp(1024, INFINITY, INFINITY, Some(1 << 20)),
+        Some((1 << 20, 1 << 20))
+    );
+    assert_eq!(
+        clamp(1024, INFINITY, INFINITY, None),
+        Some((INFINITY, INFINITY))
+    );
+    // A ceiling below the hard limit bounds both limits.
+    assert_eq!(
+        clamp(1024, 524_288, 524_288, Some(65_536)),
+        Some((65_536, 65_536))
+    );
+    // A ceiling above the hard limit leaves the hard limit in place.
+    assert_eq!(clamp(1024, 4096, 4096, Some(1 << 20)), Some((4096, 4096)));
+    // The desired soft limit can be lower than the hard limit.
+    assert_eq!(clamp(256, 4096, 2048, Some(1 << 20)), Some((2048, 4096)));
+    // An inherited soft limit already at or above the target is kept.
+    assert_eq!(clamp(4096, 4096, 4096, None), None);
+    assert_eq!(clamp(8192, INFINITY, INFINITY, Some(4096)), None);
+    assert_eq!(clamp(1024, 4096, 4096, Some(0)), None);
+}
+
+#[test]
+fn malformed_nr_open_text_is_ignored() {
+    use super::parse_nr_open;
+    assert_eq!(parse_nr_open::<u64>("1048576\n"), Some(1_048_576));
+    assert_eq!(parse_nr_open::<u64>(" 4096 "), Some(4096));
+    for text in [
+        "",
+        "\n",
+        "unlimited",
+        "-1",
+        "12 34",
+        "0x100000",
+        "99999999999999999999",
+    ] {
+        assert_eq!(parse_nr_open::<u64>(text), None, "{text:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nr_open_ceiling_reads_through_the_host_boundary() {
+    for (text, expected) in [("65536\n", Some(65_536)), ("garbage", None)] {
+        let host = goose_ir::GlobalContext::isolated()
+            .host_file(super::NR_OPEN_PATH, text)
+            .build();
+        let _host = host.enter();
+        assert_eq!(super::nr_open_ceiling(), expected, "{text:?}");
+    }
+    let missing = goose_ir::GlobalContext::isolated().build();
+    let _missing = missing.enter();
+    assert_eq!(super::nr_open_ceiling(), None);
+}

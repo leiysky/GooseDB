@@ -293,6 +293,7 @@ impl Database {
         ctx.cancel_flag = Some(state.cancel.clone());
         Ok(Session {
             db: self.clone(),
+            table_budget: TableBudget::new(&ctx),
             ctx: Mutex::new(ctx),
             state: Mutex::new(state),
             posture: if restricted {
@@ -331,6 +332,56 @@ pub struct ExecutionProgressSnapshot<P = String> {
     pub spilled_bytes: u64,
 }
 
+const PHASES: [&str; 6] = [
+    "idle",
+    "planning",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+];
+
+/// Progress fields that are read with atomic loads only.
+pub(crate) struct ProgressCounters {
+    pub(crate) phase: u8,
+    pub(crate) current_stage: u64,
+    pub(crate) total_stages: u64,
+    pub(crate) splits_done: u64,
+    pub(crate) splits_total: u64,
+    pub(crate) rows_scanned: u64,
+    pub(crate) bytes_scanned: u64,
+    pub(crate) spilled_bytes: u64,
+}
+
+/// Memory-table bytes still available to the session, published whenever its catalog
+/// changes. Progress readers load it without waiting for a running statement, which
+/// holds the session context and may hold the database catalog.
+struct TableBudget(AtomicU64);
+
+impl TableBudget {
+    const UNLIMITED: u64 = u64::MAX;
+
+    fn new(ctx: &SessionContext) -> Self {
+        let budget = Self(AtomicU64::new(Self::UNLIMITED));
+        budget.publish(ctx);
+        budget
+    }
+
+    fn publish(&self, ctx: &SessionContext) {
+        let remaining = ctx
+            .remaining_table_bytes()
+            .map_or(Self::UNLIMITED, |bytes| bytes as u64);
+        self.0.store(remaining, Ordering::Release);
+    }
+
+    fn remaining(&self) -> Option<usize> {
+        match self.0.load(Ordering::Acquire) {
+            Self::UNLIMITED => None,
+            bytes => Some(bytes as usize),
+        }
+    }
+}
+
 struct QueryState {
     stream: Mutex<Option<RecordBatchStream>>,
     phase: AtomicU8,
@@ -359,6 +410,7 @@ pub struct Session {
     db: Arc<Database>,
     ctx: Mutex<SessionContext>,
     state: Mutex<Arc<QueryState>>,
+    table_budget: TableBudget,
 }
 
 impl Session {
@@ -369,43 +421,41 @@ impl Session {
             .cancel
             .store(true, Ordering::Release);
     }
+    /// Reports the current query without waiting for the statement that runs it.
     pub fn progress(&self) -> ExecutionProgressSnapshot {
-        self.progress_with(|phase| {
-            [
-                "idle",
-                "planning",
-                "running",
-                "succeeded",
-                "failed",
-                "cancelled",
-            ][usize::from(phase)]
-            .to_owned()
-        })
-    }
-
-    pub(crate) fn progress_with<P>(
-        &self,
-        phase_value: impl FnOnce(u8) -> P,
-    ) -> ExecutionProgressSnapshot<P> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let phase = state.phase.load(Ordering::Acquire);
-        let (total, done, rows, bytes) = state.scans.progress().unwrap_or_default();
-        let terminal_stages = state.stages.load(Ordering::Acquire);
-        let (current, total_stages, spilled) = state.scans.stage_progress();
+        let state = self.current_query();
+        let counters = state.counters();
         let (completed_scan_bytes, planned_scan_bytes) = state.scans.scan_bytes();
         ExecutionProgressSnapshot {
             completed_scan_bytes,
             planned_scan_bytes,
             cpu: state.scans.query_cpu(),
-            phase: phase_value(phase),
-            total_stages: total_stages.max(terminal_stages),
-            current_stage: current.max(terminal_stages),
-            splits_done: done,
-            splits_total: total,
-            rows_scanned: rows,
-            bytes_scanned: bytes,
-            spilled_bytes: spilled.max(state.spilled.load(Ordering::Acquire)),
+            phase: PHASES[usize::from(counters.phase)].to_owned(),
+            total_stages: counters.total_stages,
+            current_stage: counters.current_stage,
+            splits_done: counters.splits_done,
+            splits_total: counters.splits_total,
+            rows_scanned: counters.rows_scanned,
+            bytes_scanned: counters.bytes_scanned,
+            spilled_bytes: counters.spilled_bytes,
         }
+    }
+
+    /// Reads the progress counters with atomic loads. Unlike [`Session::progress`], this
+    /// skips the scan-plan and CPU ledgers that executor threads update under a lock.
+    pub(crate) fn progress_counters(&self) -> ProgressCounters {
+        self.current_query().counters()
+    }
+
+    /// The generation lock guards only a pointer swap, never planning or execution.
+    fn current_query(&self) -> Arc<QueryState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reports whether a statement holds both the session context and the database catalog.
+    #[cfg(test)]
+    pub(crate) fn statement_holds_catalog(&self) -> bool {
+        self.ctx.try_lock().is_err() && self.db.baseline.try_lock().is_err()
     }
 
     pub fn workspace(&self) -> WorkspaceSpec {
@@ -424,6 +474,7 @@ impl Session {
             let mut ctx = self.ctx.lock().unwrap_or_else(|p| p.into_inner());
             let shared = self.db.baseline.lock().unwrap_or_else(|p| p.into_inner());
             ctx.refresh_shared_catalog(&shared);
+            self.table_budget.publish(&ctx);
             ctx.fork()
         };
         snapshot.catalog_metadata()
@@ -438,6 +489,7 @@ impl Session {
 
     pub fn apply_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
         let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         ctx.apply_workspace(spec, self.posture)
     }
@@ -466,7 +518,9 @@ impl Session {
         let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         // SAFETY: The caller guarantees the stream contract and transfers ownership.
-        unsafe { ctx.register_arrow_c_stream(name, &mut stream) }
+        let registered = unsafe { ctx.register_arrow_c_stream(name, &mut stream) };
+        self.table_budget.publish(&ctx);
+        registered
     }
 
     pub fn query(
@@ -477,11 +531,9 @@ impl Session {
         self.query_with_tables(sql, params, Vec::new())
     }
 
+    /// Returns the memory-table budget published when the session catalog last changed.
     pub(crate) fn remaining_table_bytes(&self) -> Option<usize> {
-        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
-        let shared = self.db.baseline.lock().unwrap_or_else(|e| e.into_inner());
-        ctx.refresh_shared_catalog(&shared);
-        ctx.remaining_table_bytes()
+        self.table_budget.remaining()
     }
 
     pub(crate) fn query_binding_budget(
@@ -527,6 +579,7 @@ impl Session {
         let mut local = scoped.then(|| {
             let shared = self.db.baseline.lock().unwrap_or_else(|e| e.into_inner());
             session.refresh_shared_catalog(&shared);
+            self.table_budget.publish(&session);
             session.fork()
         });
         let ctx = local.as_mut().unwrap_or(&mut session);
@@ -577,6 +630,7 @@ impl Session {
         let mut guard = QuerySetup {
             ctx,
             state: &state,
+            table_budget: (!scoped).then_some(&self.table_budget),
             old_budget,
             old_query_hash,
             armed: true,
@@ -669,6 +723,9 @@ impl Session {
                 let previous = ctx.fork();
                 let output = ctx.execute_bound_etl_statement(statement)?;
                 ctx.publish_catalog_changes(&mut shared, &previous);
+                if !scoped {
+                    self.table_budget.publish(ctx);
+                }
                 let (schema, batches, profile, explain) = match output {
                     SqlOutput::Rows {
                         batches,
@@ -694,6 +751,8 @@ impl Session {
 struct QuerySetup<'a> {
     ctx: &'a mut SessionContext,
     state: &'a QueryState,
+    /// Absent when the context is a fork that carries per-query table bindings.
+    table_budget: Option<&'a TableBudget>,
     old_budget: ScanByteBudget,
     old_query_hash: Option<String>,
     armed: bool,
@@ -704,6 +763,9 @@ impl Drop for QuerySetup<'_> {
         self.ctx.query_pool = None;
         self.ctx.config.scan_byte_budget = std::mem::take(&mut self.old_budget);
         self.ctx.config.query_hash = self.old_query_hash.take();
+        if let Some(budget) = self.table_budget {
+            budget.publish(self.ctx);
+        }
         if self.armed {
             let cancelled = self.state.cancel.load(Ordering::Acquire);
             self.state
@@ -714,6 +776,23 @@ impl Drop for QuerySetup<'_> {
 }
 
 impl QueryState {
+    fn counters(&self) -> ProgressCounters {
+        let (splits_total, splits_done, rows_scanned, bytes_scanned) =
+            self.scans.progress().unwrap_or_default();
+        let terminal_stages = self.stages.load(Ordering::Acquire);
+        let (current, total, spilled) = self.scans.stage_progress();
+        ProgressCounters {
+            phase: self.phase.load(Ordering::Acquire),
+            current_stage: current.max(terminal_stages),
+            total_stages: total.max(terminal_stages),
+            splits_done,
+            splits_total,
+            rows_scanned,
+            bytes_scanned,
+            spilled_bytes: spilled.max(self.spilled.load(Ordering::Acquire)),
+        }
+    }
+
     fn record_profile(&self, profile: &ExecutionProfile) {
         self.spilled
             .store(profile.aggregate_spilled_bytes(), Ordering::Release);
@@ -991,6 +1070,63 @@ mod tests {
             rows(&session, "SELECT 1; SELECT '$x;:x' -- $x"),
             [vec![ScalarValue::Utf8("$x;:x".into())]]
         );
+    }
+
+    #[test]
+    fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
+        let db = Database::open(":memory:", Default::default()).unwrap();
+        let session = Arc::new(db.session(Default::default()).unwrap());
+        let spec = session
+            .workspace()
+            .overlay_dsl(
+                r#"mount ref sample "tpch""#,
+                WorkspaceParseMode::Interactive,
+                WorkspacePosture::TrustedHost,
+            )
+            .unwrap();
+        let mounts = |spec: &WorkspaceSpec| spec.mounts.keys().cloned().collect::<Vec<_>>();
+        let expected = mounts(&spec);
+        assert!(!expected.is_empty());
+        assert_ne!(mounts(&session.workspace()), expected);
+        let worker = session.clone();
+        std::thread::spawn(move || {
+            let ambient = GlobalContext::current();
+            assert!(Arc::ptr_eq(&ambient, GlobalContext::global()));
+            worker.apply_workspace(&spec).unwrap();
+            assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
+            assert_eq!(mounts(&worker.workspace()), mounts(&spec));
+            assert_eq!(rows(&worker, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(mounts(&session.workspace()), expected);
+    }
+
+    #[test]
+    fn table_budget_follows_catalog_changes() {
+        let limit = 64 << 20;
+        let db = Database::open(":memory:", Default::default()).unwrap();
+        let unlimited = db.session(Default::default()).unwrap();
+        assert_eq!(unlimited.remaining_table_bytes(), None);
+        let s = db
+            .session(SessionOptions {
+                memory_limit_bytes: Some(limit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.progress().phase, "idle");
+        assert_eq!(s.remaining_table_bytes(), Some(limit));
+        rows(
+            &s,
+            "CREATE TEMP TABLE kept AS SELECT * FROM sample.tpch.nation",
+        );
+        let retained = s.remaining_table_bytes().unwrap();
+        assert!(retained < limit, "{retained}");
+        assert_eq!(s.progress().phase, "succeeded");
+        rows(&s, "DROP TABLE kept");
+        assert_eq!(s.remaining_table_bytes(), Some(limit));
+        assert!(s.query("SELECT * FROM missing_table", &[]).is_err());
+        assert_eq!(s.remaining_table_bytes(), Some(limit));
     }
 
     #[test]
