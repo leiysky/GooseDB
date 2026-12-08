@@ -79,13 +79,16 @@ pub fn eval_binary_arith(
     }
 
     // The dense kernels derive their output type from the operands. Preserve a
-    // caller's explicit decimal scale and the masked evaluator's coercions.
-    let native_type = || {
-        goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type()).as_ref()
-            == Some(&target_dt)
-    };
+    // caller's explicit decimal scale, a wider numeric output, and the masked
+    // evaluator's coercions.
+    let native = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type());
+    let native_type = || native.as_ref() == Some(&target_dt);
+    let widened = native
+        .as_ref()
+        .is_some_and(|n| *n != target_dt && n.is_numeric() && target_dt.is_numeric());
     if selected == len
-        && (active.is_none() && !matches!(target_dt, DataType::Decimal(..)) || native_type())
+        && (active.is_none() && !widened && !matches!(target_dt, DataType::Decimal(..))
+            || native_type())
     {
         return vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector);
     }
@@ -322,13 +325,13 @@ fn round_decimal(
 }
 
 fn round_float(x: f64, digits: i64) -> f64 {
-    if digits > 308 {
+    if digits > 308 || !x.is_finite() {
         return x;
     }
     if digits < -308 {
         return 0.0f64.copysign(x);
     }
-    if digits == 0 || !x.is_finite() {
+    if digits == 0 {
         return x.round();
     }
     let factor = 10f64.powi(digits.unsigned_abs() as i32);
@@ -565,7 +568,7 @@ pub(crate) fn eval_numeric_func(
             (ScalarFunc::Floor | ScalarFunc::Ceil, [value]) => {
                 let floor = func == ScalarFunc::Floor;
                 match value {
-                    ScalarValue::Int32(_) | ScalarValue::Int64(_) => value.clone(),
+                    v if v.as_integer().is_some() => v.clone(),
                     ScalarValue::Float32(x) => {
                         ScalarValue::Float32(if floor { x.floor() } else { x.ceil() })
                     }
@@ -597,12 +600,13 @@ pub(crate) fn eval_numeric_func(
             },
             (ScalarFunc::Sign, [value]) => {
                 let sign = match value {
-                    ScalarValue::Int32(x) => x.signum(),
-                    ScalarValue::Int64(x) => x.signum() as i32,
                     ScalarValue::Decimal128(x, _, _) => x.signum() as i32,
                     ScalarValue::Float32(x) => i32::from(*x > 0.0) - i32::from(*x < 0.0),
                     ScalarValue::Float64(x) => i32::from(*x > 0.0) - i32::from(*x < 0.0),
-                    _ => exn::bail!(FunctionError::type_mismatch("SIGN expects a number")),
+                    v => match v.as_integer() {
+                        Some(x) => x.signum() as i32,
+                        None => exn::bail!(FunctionError::type_mismatch("SIGN expects a number")),
+                    },
                 };
                 ScalarValue::Int32(sign)
             }
@@ -642,6 +646,60 @@ pub(crate) fn eval_numeric_func(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_ceil_and_sign_accept_every_integer_width() {
+        let one = |func, value: ScalarValue, out: &DataType| {
+            let arg = Vector::new_constant(value, 1);
+            eval_numeric_func(func, &[&arg], None, out, 1)
+                .unwrap()
+                .get_scalar(0)
+        };
+        for value in [
+            ScalarValue::Int8(-7),
+            ScalarValue::Int16(-300),
+            ScalarValue::UInt8(200),
+            ScalarValue::UInt16(60_000),
+            ScalarValue::UInt32(4_000_000_000),
+            ScalarValue::UInt64(u64::MAX),
+        ] {
+            let dt = value.data_type();
+            for func in [ScalarFunc::Floor, ScalarFunc::Ceil] {
+                assert_eq!(one(func, value.clone(), &dt), value);
+            }
+            let sign = value.as_integer().unwrap().signum() as i32;
+            assert_eq!(
+                one(ScalarFunc::Sign, value, &DataType::Int32),
+                ScalarValue::Int32(sign)
+            );
+        }
+        assert_eq!(
+            one(ScalarFunc::Sign, ScalarValue::UInt8(0), &DataType::Int32),
+            ScalarValue::Int32(0)
+        );
+    }
+
+    #[test]
+    fn round_keeps_non_finite_values_at_any_precision() {
+        for digits in [-400, -309, -1, 0, 2, 400] {
+            assert_eq!(round_float(f64::INFINITY, digits), f64::INFINITY);
+            assert_eq!(round_float(f64::NEG_INFINITY, digits), f64::NEG_INFINITY);
+            assert!(round_float(f64::NAN, digits).is_nan());
+        }
+        assert_eq!(round_float(-5.0, -309).to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn dense_arithmetic_honors_a_wider_output_type() {
+        let lhs = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)]).unwrap();
+        let rhs = Vector::new_constant(ScalarValue::Int32(1), 1);
+        let sum = eval_binary_arith(BinaryOp::Add, &lhs, &rhs, None, &DataType::Int64).unwrap();
+        assert_eq!(sum.data_type(), DataType::Int64);
+        assert_eq!(
+            sum.get_scalar(0),
+            ScalarValue::Int64(i64::from(i32::MAX) + 1)
+        );
+    }
 
     #[test]
     fn dense_decimal_agrees_with_masked_arithmetic_and_respects_bound_precision() {

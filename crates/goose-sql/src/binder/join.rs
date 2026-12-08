@@ -32,6 +32,7 @@ use goose_ir::ScalarFunc;
 use goose_ir::Schema;
 
 use super::query::reject_unnest;
+use super::query::require_boolean;
 use super::scope::ident_parts;
 use super::scope::BindScope;
 use super::scope::ResolveError;
@@ -355,6 +356,12 @@ impl SqlBinder<'_> {
             JoinConstraint::On(expr) => {
                 let bound = self.bind_expr(expr, &combined_scope)?;
                 reject_unnest(&bound, "JOIN ON")?;
+                require_boolean(&bound, "JOIN ON")?;
+                if bound.contains_aggregate() {
+                    exn::bail!(SqlError::invalid_sql(
+                        "Aggregate functions are not allowed in JOIN ON"
+                    ));
+                }
                 if bound.contains_grouping() {
                     exn::bail!(SqlError::invalid_sql("GROUPING is not allowed in JOIN ON"));
                 }

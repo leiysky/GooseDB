@@ -214,7 +214,9 @@ fn split_mapped_conjuncts(
     let mut pushable = Vec::new();
     let mut keep = Vec::new();
     for c in conjuncts {
-        if expr_has_subquery_or_outer(&c) {
+        if expr_has_subquery_or_outer(&c)
+            || (!keep.is_empty() && !goose_function::expr_is_infallible(&c, Some(schema)))
+        {
             keep.push(c);
             continue;
         }
@@ -229,6 +231,29 @@ fn split_mapped_conjuncts(
         }
     }
     Ok((pushable, keep))
+}
+
+/// Splits conjuncts into those `movable` below a node and those kept above it. AND
+/// evaluates a conjunct only where every earlier one is not FALSE, so a conjunct that
+/// can fail moves only while no earlier conjunct stays behind. Subqueries and outer
+/// references always stay above.
+fn split_ordered(
+    conjuncts: Vec<Expr>,
+    schema: &goose_ir::Schema,
+    mut movable: impl FnMut(&Expr) -> bool,
+) -> (Vec<Expr>, Vec<Expr>) {
+    let (mut push, mut keep) = (Vec::new(), Vec::new());
+    for c in conjuncts {
+        if !expr_has_subquery_or_outer(&c)
+            && movable(&c)
+            && (keep.is_empty() || goose_function::expr_is_infallible(&c, Some(schema)))
+        {
+            push.push(c);
+        } else {
+            keep.push(c);
+        }
+    }
+    (push, keep)
 }
 
 fn push_filter_through(
@@ -276,16 +301,15 @@ fn push_filter_through(
                     }
                 }
             }
-            let (mut pushed, mut kept) = (vec![], vec![]);
-            for pred in conjuncts {
+            let (pushed, kept) = split_ordered(conjuncts, schema, |pred| {
                 let mut refs = HashSet::new();
                 pred.referenced_keys_in(schema, &mut refs);
-                if !refs.is_empty() && refs.iter().all(|k| map.contains_key(k)) {
-                    pushed.push(substitute_columns(pred, schema, &map)?);
-                } else {
-                    kept.push(pred);
-                }
-            }
+                !refs.is_empty() && refs.iter().all(|k| map.contains_key(k))
+            });
+            let pushed = pushed
+                .into_iter()
+                .map(|pred| substitute_columns(pred, schema, &map))
+                .collect::<Result<Vec<_>, _>>()?;
             let changed = push_child_filter(child, pushed);
             Ok(Transformed {
                 data: wrap_filter(input, kept),
@@ -295,12 +319,15 @@ fn push_filter_through(
         LogicalPlan::Window {
             input: child,
             window_exprs,
+            schema,
             ..
         } => {
-            let (push, keep): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|c| {
+            // A partition limit drops rows, so only an infallible conjunct may see them.
+            let (push, keep) = split_ordered(conjuncts, schema, |c| {
                 let mut refs = HashSet::new();
                 c.referenced_column_keys(&mut refs);
-                !refs.is_empty()
+                goose_function::expr_is_infallible(c, Some(schema))
+                    && !refs.is_empty()
                     && refs.iter().all(|key| {
                         window_exprs.iter().all(|w| {
                             w.partition_by.iter().any(|e| {
@@ -332,7 +359,14 @@ fn push_filter_through(
                         })
             }) =>
         {
-            for branch_plan in inputs {
+            let (push, keep) = split_ordered(conjuncts, schema, |_| true);
+            let Some(pushed) = combine_conjunction(push) else {
+                return Ok(Transformed::no(LogicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate,
+                }));
+            };
+            for branch_plan in inputs.iter_mut() {
                 let branch = branch_plan.schema();
                 let map = schema
                     .fields
@@ -342,11 +376,11 @@ fn push_filter_through(
                     .collect();
                 let inner = branch_plan.take();
                 *branch_plan = LogicalPlan::Filter {
-                    predicate: substitute_columns(predicate.clone(), schema, &map)?,
+                    predicate: substitute_columns(pushed.clone(), schema, &map)?,
                     input: Box::new(inner),
                 };
             }
-            Ok(Transformed::yes(input))
+            Ok(Transformed::yes(wrap_filter(input, keep)))
         }
         LogicalPlan::TableScan(spec) if spec.limit.is_none() => {
             let mut added = false;
@@ -435,11 +469,19 @@ fn push_filter_through(
             }
             Ok(Transformed::yes(wrap_filter(input, keep)))
         }
-        LogicalPlan::AsofJoin { left, right, .. } => {
+        LogicalPlan::AsofJoin {
+            left,
+            right,
+            schema,
+            ..
+        } => {
+            // An unmatched left row may not reach this filter, so a pushed conjunct
+            // must not fail on it.
             let columns = JoinColumns::new(left, right);
-            let (push_left, keep): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|c| columns.side(c) == JoinSide::Left);
+            let (push_left, keep) = split_ordered(conjuncts, schema, |c| {
+                columns.side(c) == JoinSide::Left
+                    && goose_function::expr_is_infallible(c, Some(schema))
+            });
             if !push_child_filter(left, push_left) {
                 return Ok(Transformed::no(LogicalPlan::Filter {
                     input: Box::new(input),
@@ -681,6 +723,12 @@ fn strip_qualifier(expr: Expr, alias: &str) -> Result<Expr, IrError> {
 
 /// Extract common conjuncts so a join key present in every OR arm can become a hash key.
 /// SQL AND/OR distribution also holds for UNKNOWN.
+///
+/// AND evaluates its right operand only where the left is not FALSE, so hoisting a
+/// conjunct ahead of the others can evaluate it on rows an arm had already rejected.
+/// A shared conjunct moves only when it cannot fail, or when in both arms every
+/// conjunct evaluated before it also moves. The hoisted prefix keeps the left arm's
+/// order, so `(a <> 0 AND 1 / a > 1) OR (a > 0 AND 1 / a > 1)` stays unchanged.
 pub(super) fn factor_common_conjuncts(mut expr: Expr) -> Result<Transformed<Expr>, IrError> {
     let Expr::BinaryExpr {
         left,
@@ -691,25 +739,33 @@ pub(super) fn factor_common_conjuncts(mut expr: Expr) -> Result<Transformed<Expr
     else {
         return Ok(Transformed::no(expr));
     };
-    let mut lhs = split_conjunction(left.take());
+    let lhs = split_conjunction(left.take());
     let mut rhs = split_conjunction(right.take());
+    let total = |e: &Expr| e.is_infallible_with(None, true, &goose_function::scalar_is_total, None);
     let mut shared = Vec::new();
-    lhs.retain(|e| {
-        if let Some(i) = rhs.iter().position(|r| r == e) {
-            shared.push(rhs.remove(i));
-            false
-        } else {
-            true
+    let mut rest = Vec::new();
+    for (k, e) in lhs.iter().enumerate() {
+        let hoist = rhs.iter().position(|r| r == e).filter(|&i| {
+            // An earlier right-arm conjunct moves too when it is infallible and shared.
+            total(e)
+                || (rest.is_empty()
+                    && rhs[..i]
+                        .iter()
+                        .all(|r| total(r) && lhs[k + 1..].contains(r)))
+        });
+        match hoist {
+            Some(i) => shared.push(rhs.remove(i)),
+            None => rest.push(e.clone()),
         }
-    });
+    }
     if shared.is_empty() {
         return Ok(Transformed::no(
-            combine_conjunction(lhs)
+            combine_conjunction(rest)
                 .unwrap()
                 .or(combine_conjunction(rhs).unwrap()),
         ));
     }
-    if let (Some(l), Some(r)) = (combine_conjunction(lhs), combine_conjunction(rhs)) {
+    if let (Some(l), Some(r)) = (combine_conjunction(rest), combine_conjunction(rhs)) {
         shared.push(l.or(r));
     }
     Ok(Transformed::yes(combine_conjunction(shared).unwrap()))
@@ -717,14 +773,94 @@ pub(super) fn factor_common_conjuncts(mut expr: Expr) -> Result<Transformed<Expr
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::binary;
     use goose_ir::col;
+    use goose_ir::col_typed;
     use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::WindowExpr;
+    use goose_ir::WindowFunc;
 
     use super::*;
+
+    #[test]
+    fn factoring_keeps_fallible_conjuncts_behind_their_guards() {
+        let a = col_typed(None, "a", DataType::Int64);
+        let ratio = binary(lit(1i64), BinaryOp::Div, a.clone()).gt(lit(1.0f64));
+        let positive = a.clone().gt(lit(0i64));
+        let negative = a.clone().lt(lit(0i64));
+
+        // `(a <> 0 AND 1 / a > 1) OR (a > 0 AND 1 / a > 1)` must not divide by zero.
+        let guarded = a
+            .clone()
+            .neq(lit(0i64))
+            .and(ratio.clone())
+            .or(positive.clone().and(ratio.clone()));
+        let out = factor_common_conjuncts(guarded.clone()).unwrap();
+        assert!(!out.transformed);
+        assert_eq!(out.data, guarded);
+
+        // A shared conjunct that leads both arms already runs on every row.
+        let leading = ratio
+            .clone()
+            .and(positive.clone())
+            .or(ratio.clone().and(negative.clone()));
+        let out = factor_common_conjuncts(leading).unwrap();
+        assert!(out.transformed);
+        assert_eq!(
+            out.data,
+            ratio.clone().and(positive.clone().or(negative.clone()))
+        );
+
+        // An infallible shared conjunct moves from any position.
+        let key = a.clone().eq(lit(7i64));
+        let trailing = positive
+            .clone()
+            .and(key.clone())
+            .or(negative.clone().and(key.clone()));
+        let out = factor_common_conjuncts(trailing).unwrap();
+        assert!(out.transformed);
+        assert_eq!(out.data, key.and(positive.or(negative)));
+    }
+
+    #[test]
+    fn window_pushdown_moves_only_infallible_partition_filters() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
+        let a = col_typed(None, "a", DataType::Int64);
+        let window = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![a.clone()],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            output_name: "rn".into(),
+            data_type: DataType::Int64,
+        };
+        let window_schema =
+            WindowExpr::stage_schema(std::slice::from_ref(&window), None, &schema).unwrap();
+        let ratio = binary(lit(1i64), BinaryOp::Div, a.clone()).gt(lit(1.0f64));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Window {
+                input: Box::new(scan),
+                window_exprs: vec![window],
+                partition_limit: Some(1),
+                schema: window_schema,
+            }),
+            predicate: a.gt(lit(1i64)).and(ratio.clone()),
+        };
+        let (plan, changed) = PredicatePushdown.optimize(plan).unwrap();
+        assert!(changed);
+        let LogicalPlan::Filter { input, predicate } = &plan else {
+            panic!("{}", plan.display_tree())
+        };
+        assert_eq!(*predicate, ratio);
+        assert!(matches!(input.as_ref(), LogicalPlan::Window { .. }));
+    }
 
     #[test]
     fn project_pushdown_treats_try_as_recovering_its_inner_errors() {

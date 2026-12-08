@@ -353,7 +353,9 @@ impl DependentJoin {
                 let mut right_fields = right_visible.fields;
                 let mut right_exprs: Vec<_> = right_fields.iter().map(col_ref).collect();
                 let mut aliases = std::collections::HashMap::new();
-                let mut conditions: Vec<_> = filter.take().into_iter().collect();
+                // The binding equalities come first so the original condition only
+                // evaluates on pairs that belong to the same binding.
+                let mut conditions = Vec::new();
                 let mut output: Vec<_> = original.fields.iter().map(col_ref).collect();
                 for left_key in self.fields() {
                     let mut right_key = left_key.clone().with_id(next_column_id());
@@ -370,6 +372,7 @@ impl DependentJoin {
                     });
                     right_fields.push(right_key);
                 }
+                conditions.extend(filter.take());
                 for (_, right_key) in on.iter_mut() {
                     *right_key = super::substitute(right_key.take(), &aliases)?;
                 }
@@ -587,5 +590,68 @@ impl DependentJoin {
             exprs,
             schema: self.extended(original),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::split_conjunction;
+    use goose_ir::ColumnId;
+    use goose_ir::DataType;
+
+    use super::*;
+    use crate::test_utils::join;
+    use crate::test_utils::scan;
+
+    #[test]
+    fn binding_equalities_guard_the_original_join_condition() {
+        let mut rewrite = Rewrite::default();
+        let outer = Expr::OuterColumn {
+            id: ColumnId::UNBOUND,
+            qualifier: None,
+            name: "o".into(),
+            data_type: DataType::Int64,
+            nullable: true,
+            depth: 1,
+        };
+        // A row from another binding may have o = 0, so the division must wait
+        // until the pair is known to share a binding.
+        let condition = binary(goose_ir::col("x"), BinaryOp::Div, outer).gt(lit(1i64));
+        let inner = join(
+            scan("l", &["x"]),
+            scan("r", &["y"]),
+            JoinType::Left,
+            vec![],
+            Some(condition),
+        );
+        let dependent = DependentJoin::new(scan("outer", &["o"]), &inner, &mut rewrite).unwrap();
+        let pulled = dependent.eliminate(inner, &mut rewrite).unwrap();
+        let mut node = &pulled.plan;
+        while let LogicalPlan::Project { input, .. } = node {
+            node = input;
+        }
+        let LogicalPlan::Join {
+            filter: Some(filter),
+            ..
+        } = node
+        else {
+            panic!("{}", pulled.plan.display_tree())
+        };
+        let conjuncts = split_conjunction(filter.clone());
+        assert_eq!(conjuncts.len(), 2, "{filter}");
+        assert!(matches!(
+            &conjuncts[0],
+            Expr::BinaryExpr {
+                op: BinaryOp::IsNotDistinctFrom,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &conjuncts[1],
+            Expr::BinaryExpr {
+                op: BinaryOp::Gt,
+                ..
+            }
+        ));
     }
 }

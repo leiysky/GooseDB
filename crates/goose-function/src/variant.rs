@@ -204,7 +204,10 @@ pub(crate) fn eval_series(
         builder.clear();
         builder.begin_array();
         for k in 0..count {
-            builder.add_i64((start + k * step) as i64);
+            let value = i64::try_from(start + k * step).map_err(|_| {
+                FunctionError::overflow("GENERATE_SERIES value is out of range for BIGINT")
+            })?;
+            builder.add_i64(value);
         }
         builder.end_array().map_err(FunctionError::from_ir)?;
         out.try_append_builder(&mut builder)
@@ -1019,5 +1022,15 @@ mod scalar_json_tests {
         assert_eq!(output.get_scalar(0), "17".into());
         assert!(output.is_null(1));
         assert!(eval_json_extract_scalar(&args, None, &DataType::Utf8, 2).is_err());
+    }
+
+    #[test]
+    fn series_rejects_values_beyond_bigint() {
+        let start = Vector::new_constant(ScalarValue::UInt64(u64::MAX - 1), 1);
+        let stop = Vector::new_constant(ScalarValue::UInt64(u64::MAX), 1);
+        assert!(eval_series(&[&start, &stop], None, 1, true).is_err());
+        let start = Vector::new_constant(ScalarValue::Int64(i64::MAX - 1), 1);
+        let stop = Vector::new_constant(ScalarValue::Int64(i64::MAX), 1);
+        assert!(eval_series(&[&start, &stop], None, 1, true).is_ok());
     }
 }

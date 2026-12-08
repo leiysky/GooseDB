@@ -115,7 +115,14 @@ fn try_fold_literal_node(reg: &FuncRegistry, node: &Expr, all_literals: bool) ->
         .flatten()
 }
 
-fn fold_boolean_identity(op: BinaryOp, left: &mut Expr, right: &mut Expr) -> Option<Expr> {
+/// Folds `x AND TRUE`, `x OR FALSE` and their absorbing counterparts. AND and OR
+/// evaluate left to right, so `x AND FALSE` folds to FALSE only when `x` cannot fail.
+fn fold_boolean_identity(
+    op: BinaryOp,
+    left: &mut Expr,
+    right: &mut Expr,
+    schema: &goose_ir::Schema,
+) -> Option<Expr> {
     let (identity, absorb) = match op {
         BinaryOp::And => (true, false),
         BinaryOp::Or => (false, true),
@@ -127,8 +134,9 @@ fn fold_boolean_identity(op: BinaryOp, left: &mut Expr, right: &mut Expr) -> Opt
     if matches!(left, Expr::Literal(ScalarValue::Boolean(b)) if *b == identity) {
         return Some(right.take());
     }
-    if matches!(right, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
-        || matches!(left, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
+    if matches!(left, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
+        || (matches!(right, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb)
+            && goose_function::expr_is_infallible(left, Some(schema)))
     {
         return Some(Expr::Literal(ScalarValue::Boolean(absorb)));
     }
@@ -175,7 +183,7 @@ pub(super) fn fold_expr(
                     return Ok(Transformed::no(node));
                 }
                 // Algebraic & 3-valued boolean identities
-                if let Some(folded) = fold_boolean_identity(*op, left, right) {
+                if let Some(folded) = fold_boolean_identity(*op, left, right, schema) {
                     return Ok(Transformed::yes(folded));
                 }
                 if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
@@ -200,7 +208,9 @@ pub(super) fn fold_expr(
                         let result_type =
                             goose_ir::decimal::arithmetic_type(&left_type, op, &right_type);
                         let operand_type = if is_left { &left_type } else { &right_type };
-                        if result_type.as_ref() == Some(operand_type) {
+                        // `-0.0 + 0` is `+0.0`, so a float sum keeps its zero operand.
+                        let signed_zero = op == BinaryOp::Add && operand_type.is_float();
+                        if result_type.as_ref() == Some(operand_type) && !signed_zero {
                             return Ok(Transformed::yes(if is_left {
                                 left.take()
                             } else {
@@ -281,6 +291,43 @@ mod tests {
 
     fn fold(expr: Expr, schema: &Schema) -> Expr {
         fold_expr(expr, schema).unwrap().data
+    }
+
+    #[test]
+    fn folding_preserves_short_circuit_errors_and_signed_zero() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("x", DataType::Float64, true),
+        ]);
+        let a = goose_ir::col_typed(None, "a", DataType::Int64);
+        let x = goose_ir::col_typed(None, "x", DataType::Float64);
+        let falsy = || Expr::Literal(ScalarValue::Boolean(false));
+        let truthy = || Expr::Literal(ScalarValue::Boolean(true));
+
+        // `1 / a > 1` runs before the FALSE on its right, so its error must remain.
+        let ratio = goose_ir::binary(lit_i32(1), BinaryOp::Div, a.clone()).gt(lit_i32(1));
+        for kept in [ratio.clone().and(falsy()), ratio.clone().or(truthy())] {
+            assert_eq!(fold(kept.clone(), &schema), kept);
+        }
+        assert_eq!(fold(falsy().and(ratio.clone()), &schema), falsy());
+        assert_eq!(fold(truthy().or(ratio), &schema), truthy());
+        assert_eq!(
+            fold(a.clone().gt(lit_i32(0)).and(falsy()), &schema),
+            falsy()
+        );
+
+        // `-0.0 + 0` is `+0.0`; subtraction and multiplication keep the operand.
+        let zero = Expr::Literal(ScalarValue::Int64(0));
+        let one = Expr::Literal(ScalarValue::Int64(1));
+        for sum in [x.clone() + zero.clone(), zero.clone() + x.clone()] {
+            assert_eq!(fold(sum.clone(), &schema), sum);
+        }
+        assert_eq!(fold(x.clone() - zero, &schema), x);
+        assert_eq!(fold(x.clone() * one, &schema), x);
+        assert_eq!(
+            fold(a.clone() + Expr::Literal(ScalarValue::Int64(0)), &schema),
+            a
+        );
     }
 
     #[test]

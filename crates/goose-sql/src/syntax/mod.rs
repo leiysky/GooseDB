@@ -216,7 +216,8 @@ fn escape_literal(input: &str, mut emit: impl FnMut(char)) -> Option<usize> {
                     };
                     n = Some(n.unwrap_or(0) * radix + digit.to_digit(radix)?);
                 }
-                let byte = n.unwrap_or(u32::from('x')) as u8;
+                // Three octal digits reach 0o777, beyond one byte.
+                let byte = u8::try_from(n.unwrap_or(u32::from('x'))).ok()?;
                 if !byte.is_ascii() {
                     return None;
                 }

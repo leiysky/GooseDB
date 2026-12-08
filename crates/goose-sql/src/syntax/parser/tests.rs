@@ -120,6 +120,25 @@ fn escape_literals_preserve_parameters_and_statement_boundaries() {
 }
 
 #[test]
+fn octal_escapes_reject_values_beyond_one_byte() {
+    assert!(parse(r"SELECT E'\501'").is_err());
+    let Statement::Query(query) = parse(r"SELECT E'\101\177'").unwrap() else {
+        panic!()
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!()
+    };
+    let [SelectItem::UnnamedExpr(Expr {
+        kind: ExprKind::Value(v),
+        ..
+    })] = select.projection.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(v.clone().into_string().unwrap(), "A\x7f");
+}
+
+#[test]
 fn reports_byte_ranges_on_multiline_input() {
     let sql = "SELECT '城市',\n  )";
     let error = parse(sql).unwrap_err();

@@ -192,6 +192,57 @@ mod tests {
     }
 
     #[test]
+    fn filtering_clauses_require_boolean_grouped_unnested_conditions() {
+        let catalog = test_catalog();
+        for (sql, expected) in [
+            (
+                "SELECT 1 FROM orders JOIN customer ON COUNT(*) > 0",
+                "aggregate functions are not allowed in join on",
+            ),
+            (
+                "SELECT SUM(COUNT(o_orderkey)) FROM orders",
+                "cannot be nested",
+            ),
+            (
+                "SELECT COUNT(*) FILTER (WHERE SUM(o_custkey) > 0) FROM orders",
+                "filter expects a boolean predicate",
+            ),
+            (
+                "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING o_orderkey > 0",
+                "\"o_orderkey\" in having",
+            ),
+            (
+                "SELECT o_custkey FROM orders GROUP BY o_custkey QUALIFY o_orderkey > 0",
+                "\"o_orderkey\" in qualify",
+            ),
+            ("SELECT 1 WHERE 42", "where condition must be boolean"),
+            (
+                "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING COUNT(*)",
+                "having condition must be boolean",
+            ),
+            (
+                "SELECT 1 FROM orders JOIN customer ON o_custkey",
+                "join on condition must be boolean",
+            ),
+        ] {
+            let error = sql_to_plan(sql, &catalog).unwrap_err();
+            assert!(
+                error.message.to_lowercase().contains(expected),
+                "{sql}: {error}"
+            );
+        }
+        for sql in [
+            "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING COUNT(*) > 1",
+            "SELECT o_custkey FROM orders GROUP BY o_custkey QUALIFY o_custkey > 1",
+            "SELECT 1 WHERE NULL",
+            "SELECT SUM(COUNT(*)) OVER () FROM orders GROUP BY o_custkey",
+            "SELECT COUNT(*) FILTER (WHERE o_custkey > 0) FROM orders",
+        ] {
+            sql_to_plan(sql, &catalog).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    #[test]
     fn sql_numeric_type_declarations() {
         let sql = "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(1), 1::FLOAT(24), 1::FLOAT(25),
                           1::FLOAT(53), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";

@@ -31,6 +31,7 @@ use goose_ir::Schema;
 pub(super) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
 pub(super) use transform::reject_unnest;
+pub(super) use transform::require_boolean;
 
 use super::declared_name;
 use super::expr::alias_if_renamed;
@@ -558,6 +559,7 @@ impl SqlBinder<'_> {
     ) -> exn::Result<LogicalPlan, SqlError> {
         let pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
         reject_unnest(&pred, "WHERE")?;
+        require_boolean(&pred, "WHERE")?;
         if pred.contains_aggregate() {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate functions are not allowed in WHERE"
@@ -597,6 +599,7 @@ fn validate_select_clauses(
 ) -> exn::Result<(), SqlError> {
     if let Some(predicate) = bound_having {
         reject_unnest(predicate, "HAVING")?;
+        require_boolean(predicate, "HAVING")?;
         if predicate.contains_window() {
             exn::bail!(SqlError::invalid_sql(
                 "Window functions are not allowed in HAVING"
@@ -605,12 +608,33 @@ fn validate_select_clauses(
     }
     if let Some(predicate) = bound_qualify {
         reject_unnest(predicate, "QUALIFY")?;
+        require_boolean(predicate, "QUALIFY")?;
     }
     for expr in proj_exprs.iter().chain(bound_having).chain(bound_qualify) {
-        if expr.any_expr(&mut |e| {
-            matches!(e, Expr::Aggregate { args, .. }
-                if args.iter().any(|a| a.contains_grouping() || a.contains_window()))
-        }) {
+        // FILTER and ORDER BY evaluate per input row, like the arguments.
+        let mut inputs = Vec::new();
+        expr.any_expr(&mut |e| {
+            if let Expr::Aggregate {
+                args,
+                order_by,
+                filter,
+                ..
+            } = e
+            {
+                inputs.extend(args.iter().chain(filter.as_deref()));
+                inputs.extend(order_by.iter().map(|s| &s.expr));
+            }
+            false
+        });
+        if inputs.iter().any(|a| a.contains_aggregate()) {
+            exn::bail!(SqlError::invalid_sql(
+                "Aggregate functions cannot be nested"
+            ));
+        }
+        if inputs
+            .iter()
+            .any(|a| a.contains_grouping() || a.contains_window())
+        {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate arguments cannot contain GROUPING or window functions"
             ));

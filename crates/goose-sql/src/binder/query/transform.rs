@@ -455,6 +455,15 @@ pub(super) fn build_aggregate_plan(
         agg_fields.push(f);
     }
     let agg_schema = Schema::new(agg_fields);
+    let resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
+        let resolved = grouping.resolve(expr, &group_ids)?;
+        require_grouped(&resolved, &agg_schema, clause)?;
+        Ok(resolved)
+    };
+    let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
+    let qualify = rewritten_qualify
+        .map(|q| resolve(q, "QUALIFY"))
+        .transpose()?;
 
     plan = LogicalPlan::Aggregate {
         default_groups,
@@ -464,11 +473,10 @@ pub(super) fn build_aggregate_plan(
         schema: agg_schema,
     };
 
-    if let Some(having_pred) = rewritten_having {
-        let rewritten = grouping.resolve(having_pred, &group_ids)?;
+    if let Some(predicate) = having {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
-            predicate: rewritten,
+            predicate,
         };
     }
 
@@ -477,9 +485,6 @@ pub(super) fn build_aggregate_plan(
         let name = rp.output_name();
         final_projs.push(alias_if_renamed(grouping.resolve(rp, &group_ids)?, &name));
     }
-    let qualify = rewritten_qualify
-        .map(|q| grouping.resolve(q, &group_ids))
-        .transpose()?;
     Ok((plan, final_projs, qualify))
 }
 
@@ -519,6 +524,43 @@ pub(in crate::binder) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result
     if expr.contains_unnest() {
         exn::bail!(SqlError::invalid_sql(format!(
             "UNNEST is not allowed in {clause}"
+        )));
+    }
+    Ok(())
+}
+
+/// A filtering clause keeps a row only where its condition is TRUE.
+pub(in crate::binder) fn require_boolean(expr: &Expr, clause: &str) -> exn::Result<(), SqlError> {
+    let ty = expr.get_type();
+    if !matches!(ty, DataType::Boolean | DataType::Null) {
+        exn::bail!(SqlError::type_mismatch(format!(
+            "{clause} condition must be BOOLEAN, got {ty}"
+        )));
+    }
+    Ok(())
+}
+
+/// After aggregation a clause may read only grouping keys and aggregate results.
+fn require_grouped(expr: &Expr, schema: &Schema, clause: &str) -> exn::Result<(), SqlError> {
+    let mut ungrouped = None;
+    expr.any_expr(&mut |e| match e {
+        Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } if schema
+            .resolve_column(*id, qualifier.as_deref(), name)
+            .is_none() =>
+        {
+            ungrouped = Some(name.clone());
+            true
+        }
+        _ => false,
+    });
+    if let Some(name) = ungrouped {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Column \"{name}\" in {clause} must appear in GROUP BY or be used in an aggregate function"
         )));
     }
     Ok(())

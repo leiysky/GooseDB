@@ -246,6 +246,11 @@ pub(crate) fn eval_range_not(arg: &DataRange) -> Option<DataRange> {
 }
 
 /// Sound comparison range evaluation between two [`DataRange`] intervals.
+///
+/// Float bounds follow the total SQL order, where NaN equals itself and sorts after
+/// every other value. An upper bound below NaN therefore proves that no NaN is present.
+/// A statistics source that cannot prove this, such as a file footer that skips NaN
+/// when it records a maximum, must widen the upper bound to NaN.
 pub(crate) fn eval_range_cmp(op: BinaryOp, lhs: &DataRange, rhs: &DataRange) -> Option<DataRange> {
     let (l_min, l_max, l_null) = lhs.to_min_max();
     let (r_min, r_max, r_null) = rhs.to_min_max();
@@ -686,6 +691,50 @@ mod tests {
             );
             assert_eq!(result, Some(bool_range(can_false, can_true, true)));
         }
+    }
+
+    #[test]
+    fn float_ranges_that_may_hold_nan_keep_greater_and_equal_matches() {
+        let ten = DataRange::from_scalar(&ScalarValue::Float64(10.0));
+        let nan = DataRange::from_scalar(&ScalarValue::Float64(f64::NAN));
+        let ten_f32 = DataRange::from_scalar(&ScalarValue::Float32(10.0));
+        let f64_range =
+            |hi| DataRange::Float64(NullRange::new((OrderedF64(1.0), OrderedF64(hi)), false));
+        let f32_range =
+            |hi| DataRange::Float32(NullRange::new((OrderedF32(1.0), OrderedF32(hi)), false));
+        let cases = [
+            (BinaryOp::Gt, &ten),
+            (BinaryOp::GtEq, &ten),
+            (BinaryOp::Eq, &nan),
+            (BinaryOp::GtEq, &nan),
+        ];
+        for (op, rhs) in cases {
+            let maybe_nan = eval_range_cmp(op, &f64_range(f64::NAN), rhs).unwrap();
+            assert!(!maybe_nan.is_always_false_or_null(), "{op:?}");
+            let finite = eval_range_cmp(op, &f64_range(5.0), rhs).unwrap();
+            assert!(finite.is_always_false_or_null(), "{op:?}");
+        }
+        let maybe_nan = eval_range_cmp(BinaryOp::Gt, &f32_range(f32::NAN), &ten_f32).unwrap();
+        assert!(!maybe_nan.is_always_false_or_null());
+        // NaN sorts last, so `x < 0` still prunes and `NaN > NaN` is FALSE.
+        let zero = DataRange::from_scalar(&ScalarValue::Float64(0.0));
+        let lt = eval_range_cmp(BinaryOp::Lt, &f64_range(f64::NAN), &zero).unwrap();
+        assert!(lt.is_always_false_or_null());
+        let all_nan = DataRange::from_scalar(&ScalarValue::Float64(f64::NAN));
+        let gt = eval_range_cmp(BinaryOp::Gt, &all_nan, &nan).unwrap();
+        assert!(gt.is_always_false_or_null());
+        // Interval arithmetic cannot bound a NaN operand.
+        let sum = eval_range_arith(
+            BinaryOp::Add,
+            &f64_range(f64::NAN),
+            &ten,
+            &DataType::Float64,
+        );
+        assert!(sum.is_none());
+        let sum = eval_range_arith(BinaryOp::Add, &f64_range(5.0), &ten, &DataType::Float64);
+        let expected =
+            DataRange::Float64(NullRange::new((OrderedF64(11.0), OrderedF64(15.0)), false));
+        assert_eq!(sum, Some(expected));
     }
 
     #[test]
