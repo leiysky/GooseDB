@@ -102,11 +102,16 @@ pub fn fuzz_once(data: &[u8]) {
     let schema = OwnedSchema::new(&schema_spec);
     let imported = import_arrow_schema(&schema.raw);
     let array = OwnedArray::new(&ArraySpec::generate(&mut input, &schema_spec));
-    // SAFETY: `schema` and `array` own every allocation their descriptors reference. Each
-    // non-null buffer covers `offset + length` elements of the layout its own format declares
-    // (see `ArraySpec::generate`), string offsets never exceed their data buffer, view sizes
-    // match their buffers, and metadata is well formed up to the first negative length. All
-    // remaining fields are untrusted and must be validated by the importer.
+    // SAFETY: This upholds exactly the caller contract in `import_arrow_batch`'s `# Safety`
+    // section and nothing more. `schema` and `array` own every string, metadata block, pointer
+    // array, child, dictionary, and buffer they reference; pointer arrays hold exactly
+    // `n_children` / `n_buffers` entries whenever those counts are positive; every non-null
+    // buffer covers `offset + length` elements of the layout its own format declares
+    // (`ArraySpec::generate`); variable-width offsets never exceed their data buffer; view sizes
+    // equal their buffers; and metadata is well formed up to its first negative length. The
+    // remaining malformations (negative lengths, offsets and counts, null required pointers,
+    // non-monotonic or oversized nested offsets, bad formats, invalid UTF-8) are ones that
+    // contract lists as validated.
     let batch = unsafe { import_arrow_batch(&schema.raw, &array.raw) };
     if let Ok(batch) = batch {
         let imported = imported.expect("a schema that imports a batch must import alone");

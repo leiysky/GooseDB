@@ -1218,8 +1218,27 @@ unsafe fn import_arrow_bytes<O: ArrowOffset>(
 /// [`RowVector`].
 ///
 /// # Safety
-/// `schema` and `array` must be valid, initialized Arrow C Data Interface structs matching
-/// the Arrow C Data Interface memory layout specification.
+/// The caller guarantees only what the descriptors cannot express themselves:
+/// - every non-null `format` and `name` is a NUL-terminated string, and non-null `metadata` follows
+///   the interface's encoding up to its pair count or first negative length;
+/// - a non-null `children` or `buffers` array holds at least `n_children` or `n_buffers` readable
+///   pointers when that count is positive, and every non-null child or dictionary pointer refers to
+///   a descriptor that meets these same requirements;
+/// - every non-null buffer covers the elements implied by its array's own `offset + length` for the
+///   layout its format declares: validity and boolean bits, fixed-width values, one extra offset
+///   for variable-width and list layouts, and 16-byte views;
+/// - variable-width offsets do not exceed their data buffer, and each declared byte view buffer
+///   size does not exceed that buffer.
+///
+/// Everything else is validated, and a violation returns an error before any out-of-bounds read:
+/// - negative or overflowing lengths, offsets, and counts, and `null_count` outside `-1..=length`;
+/// - fewer buffers or children than the layout needs, and null required buffers, children, or
+///   dictionaries;
+/// - negative or decreasing offsets, and nested offsets beyond a child's length;
+/// - view lengths, buffer indexes, and extents outside the declared buffers, and dictionary indexes
+///   outside the dictionary;
+/// - unknown or malformed format strings, invalid UTF-8 names and text, and negative metadata
+///   lengths.
 pub unsafe fn import_arrow_batch(
     schema: &ArrowSchema,
     array: &ArrowArray,

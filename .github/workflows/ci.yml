@@ -91,6 +91,9 @@ jobs:
           cargo x policy
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo x check
+      - name: Check the fuzz targets build
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - name: Build the documentation site

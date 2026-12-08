@@ -20,6 +20,7 @@
 
 use goose_ir::GlobalContext;
 use goose_test_utils::fuzz;
+use goose_test_utils::fuzz::goose_file::Depth;
 
 fn setting(key: &str, default: u64) -> u64 {
     GlobalContext::global().env_var(key).map_or(default, |s| {
@@ -28,7 +29,7 @@ fn setting(key: &str, default: u64) -> u64 {
     })
 }
 
-fn run(target: u64, default_cases: u64, corpus: &[Vec<u8>], fuzz_once: fn(&[u8])) {
+fn run(target: u64, default_cases: u64, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) {
     let seed = setting("GOOSE_FUZZ_SMOKE_SEED", 0x600D_F00D) ^ target;
     let cases = setting("GOOSE_FUZZ_SMOKE_CASES", default_cases);
     fuzz::smoke(seed, cases as usize, corpus, fuzz_once);
@@ -41,11 +42,18 @@ fn variant_decoding_survives_mutations() {
 
 #[test]
 fn goose_file_decoding_survives_mutations() {
-    run(
-        2,
-        600,
-        &fuzz::goose_file::corpus(),
-        fuzz::goose_file::fuzz_once,
+    let (mut cases, mut scanned) = (0usize, 0usize);
+    run(2, 600, &fuzz::goose_file::corpus(), |input| {
+        cases += 1;
+        if fuzz::goose_file::decode_depth(input) == Depth::Scanned {
+            scanned += 1;
+        }
+    });
+    println!("{scanned} of {cases} goose file cases reached morsel and page decoding");
+    // Re-sealed checksums must let most edits reach page decoding instead of stopping at a CRC.
+    assert!(
+        scanned * 10 >= cases * 3,
+        "only {scanned} of {cases} cases reached morsel and page decoding"
     );
 }
 
@@ -69,24 +77,41 @@ fn arrow_c_import_survives_mutations() {
     );
 }
 
-/// Writes each target's seed corpus to `$GOOSE_FUZZ_CORPUS_DIR/<target>/` for `cargo fuzz`.
+/// Writes each target's seed corpus to `$GOOSE_FUZZ_CORPUS_DIR/<target>/` for `cargo fuzz`, and
+/// otherwise checks that every corpus is non-empty.
 #[test]
-#[ignore = "writes seed corpora; set GOOSE_FUZZ_CORPUS_DIR"]
 fn write_seed_corpora() {
-    let dir = GlobalContext::global()
-        .env_var("GOOSE_FUZZ_CORPUS_DIR")
-        .expect("GOOSE_FUZZ_CORPUS_DIR must name the output directory");
-    for (target, corpus) in [
+    let corpora = [
         ("fuzz_variant", fuzz::variant::corpus()),
         ("fuzz_goose_v2", fuzz::goose_file::corpus()),
         ("fuzz_wire_codec", fuzz::wire::corpus()),
         ("fuzz_sql_parser", fuzz::sql::corpus()),
         ("fuzz_arrow_ffi", fuzz::arrow_ffi::corpus()),
-    ] {
+        ("fuzz_http_parser", http_seed_requests()),
+    ];
+    assert!(corpora.iter().all(|(_, corpus)| !corpus.is_empty()));
+    let Some(dir) = GlobalContext::global().env_var("GOOSE_FUZZ_CORPUS_DIR") else {
+        return;
+    };
+    for (target, corpus) in corpora {
         let target_dir = std::path::Path::new(&dir).join(target);
         std::fs::create_dir_all(&target_dir).unwrap();
         for (index, input) in corpus.iter().enumerate() {
             std::fs::write(target_dir.join(format!("seed-{index:03}")), input).unwrap();
         }
     }
+}
+
+/// Well-formed requests for `fuzz_http_parser`. The parser lives in goose-control, which this
+/// crate does not depend on; its seeded run is `goose_control::fuzzing`'s unit test.
+fn http_seed_requests() -> Vec<Vec<u8>> {
+    [
+        "GET /api/v1/jobs?limit=5&q=%41+b HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+        "POST /api/v1/jobs HTTP/1.1\r\nHost: [::1]:9000\r\nAuthorization: Bearer t\r\nContent-Length: 11\r\n\r\n{\"sql\":\"1\"}",
+        "PUT /a%2Fb HTTP/1.0\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+        "DELETE /metrics HTTP/1.1\r\nHost: goose.internal.\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok",
+    ]
+    .iter()
+    .map(|request| request.as_bytes().to_vec())
+    .collect()
 }

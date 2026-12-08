@@ -30,16 +30,9 @@ cargo-fuzz = true
 members = ["."]
 
 [dependencies]
-asyncband = { version = "0.8", features = ["shutdown"] }
 goose-control = { path = "../crates/goose-control" }
 goose-test-utils = { path = "../crates/goose-test-utils" }
 libfuzzer-sys = "0.4"
-tokio = { version = "1", features = [
-  "io-util",
-  "net",
-  "rt-multi-thread",
-  "time",
-] }
 
 [profile.release]
 debug = "line-tables-only"

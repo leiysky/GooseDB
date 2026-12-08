@@ -64,6 +64,8 @@ const SINK: u8 = 7;
 const PARTITIONING: u8 = 8;
 const PROFILE: u8 = 9;
 const DECODERS: u8 = 10;
+/// Rows in the seed chunk; enough for dictionary and run encodings.
+const WIRE_SEED_ROWS: usize = 300;
 
 type Decoded<T> = exn::Result<T, DistributedError>;
 
@@ -147,7 +149,7 @@ pub fn corpus() -> Vec<Vec<u8>> {
 
 fn build_corpus() -> Vec<Vec<u8>> {
     ensure_wire_chunk_compression();
-    let (schema, batch) = seed_batch();
+    let (schema, batch) = seed_batch(WIRE_SEED_ROWS);
     let mut corpus = vec![
         framed(MESSAGE, WireMessage::ping().encode()),
         framed(

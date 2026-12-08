@@ -19,6 +19,8 @@ pub mod cluster;
 mod direct;
 pub mod error;
 mod execution;
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod history;
 pub mod jobs;
 pub mod notebooks;

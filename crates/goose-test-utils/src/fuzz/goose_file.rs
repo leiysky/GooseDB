@@ -12,12 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native `.goose` file decoding: superblock slots, catalog, stripes, pages, and statistics.
+//! Native `.goose` file decoding: superblock slots, catalog, stripes, page indexes, pages, and
+//! statistics.
+//!
+//! Nearly every byte of a `.goose` file is covered by a CRC32, so plain byte mutations stop at the
+//! first checksum. Inputs are therefore applied as edits to a valid seed file whose checksums are
+//! then re-sealed with [`reseal_checksums`], so the edited bytes reach the decoders behind them.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_io::credentials::StorageCredentials;
+use goose_io::goose_db::reseal_checksums;
 use goose_io::GooseDb;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -29,29 +36,77 @@ use goose_vector::Vector;
 
 use crate::fixtures::TestDir;
 
-/// Rows per seed table: enough for several pages and dictionary candidates, small enough to keep
-/// one smoke case well under a millisecond of decoding.
-const SEED_ROWS: usize = 300;
+/// Rows per seed table: page data dominates the file, so most edits land in pages and their
+/// indexes rather than in the catalog.
+const SEED_ROWS: usize = 2000;
 /// Morsels read per table, bounding work when a corrupt catalog declares many stripes.
 const MAX_MORSELS: usize = 16;
 const BATCH_ROWS: usize = 1024;
+const MAGIC: &[u8] = b"GOOSEDB1";
+/// An edit is a little-endian `u32` position followed by an XOR mask.
+const EDIT_BYTES: usize = 5;
+const MAX_EDITS: usize = 64;
 
-/// Writes `data` to a fresh file and reads every table, statistic, and morsel it declares.
-pub fn fuzz_once(data: &[u8]) {
-    let dir = TestDir::new("fuzz-goose");
-    let path = dir.join("input.goose");
-    std::fs::write(&path, data).expect("write fuzz input");
-    read_all(&path.to_string_lossy());
+/// How far one input got through the reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    /// No root, catalog, or table decoded.
+    Rejected,
+    /// The catalog decoded but no morsel was planned.
+    Opened,
+    /// At least one morsel was read, decoding page indexes and pages.
+    Scanned,
 }
 
-fn read_all(location: &str) {
+/// Decodes one input; see [`decode_depth`].
+pub fn fuzz_once(data: &[u8]) {
+    decode_depth(data);
+}
+
+/// Reads one input and reports the deepest stage it reached.
+///
+/// An input that starts with the file magic is a whole file. It is read as is, which exercises
+/// checksum rejection, and again after its checksums are re-sealed. Any other input is a list of
+/// edits to the seed file: each 5-byte record XORs its mask into the byte at its position modulo
+/// the file length. The edited file is re-sealed and read.
+pub fn decode_depth(data: &[u8]) -> Depth {
+    let dir = TestDir::new("fuzz-goose");
+    let (raw, image) = if data.starts_with(MAGIC) {
+        (read_image(&dir.join("raw.goose"), data), data.to_vec())
+    } else {
+        (Depth::Rejected, apply_edits(seed_file(), data))
+    };
+    let sealed = reseal_checksums(&image).map_or(Depth::Rejected, |sealed| {
+        read_image(&dir.join("sealed.goose"), &sealed)
+    });
+    raw.max(sealed)
+}
+
+fn apply_edits(seed: &[u8], edits: &[u8]) -> Vec<u8> {
+    let mut image = seed.to_vec();
+    for edit in edits.as_chunks::<EDIT_BYTES>().0.iter().take(MAX_EDITS) {
+        let [a, b, c, d, mask] = *edit;
+        let position = u32::from_le_bytes([a, b, c, d]);
+        let at = position as usize % image.len();
+        image[at] ^= mask;
+    }
+    image
+}
+
+fn read_image(path: &Path, bytes: &[u8]) -> Depth {
+    std::fs::write(path, bytes).expect("write fuzz input");
+    read_all(&path.to_string_lossy())
+}
+
+fn read_all(location: &str) -> Depth {
     let Ok(db) = GooseDb::inspect_location(location, StorageCredentials::default()) else {
-        return;
+        return Depth::Rejected;
     };
     let _ = db.storage_stats();
     let Ok(tables) = db.tables() else {
-        return;
+        return Depth::Rejected;
     };
+    let mut depth = Depth::Opened;
     for (name, schema) in tables {
         let _ = db.table_sort_keys(&name);
         let Ok(source) = db.open_table(name.clone(), Some(&name)) else {
@@ -69,6 +124,7 @@ fn read_all(location: &str) {
             continue;
         };
         for morsel in morsels.iter().take(MAX_MORSELS) {
+            depth = Depth::Scanned;
             if let Ok(batches) = source.read_morsel(morsel, BATCH_ROWS) {
                 for batch in batches {
                     assert_eq!(batch.columns.len(), schema.len());
@@ -79,25 +135,41 @@ fn read_all(location: &str) {
             }
         }
     }
+    depth
 }
 
-/// A valid two-table database with nullable fixed-width, string, decimal, and temporal columns.
-pub fn corpus() -> Vec<Vec<u8>> {
+fn seed_file() -> &'static [u8] {
     static SEED: OnceLock<Vec<u8>> = OnceLock::new();
-    let seed = SEED.get_or_init(|| {
+    SEED.get_or_init(|| {
         let dir = TestDir::new("fuzz-goose-seed");
         let path = dir.join("seed.goose");
-        let (schema, batch) = seed_batch();
+        let (schema, batch) = seed_batch(SEED_ROWS);
         GooseDb::append_batches(&path, "events", &schema, std::slice::from_ref(&batch))
             .expect("write seed table");
-        GooseDb::append_batches(&path, "copy", &schema, &[batch]).expect("write second table");
+        GooseDb::append_batches(&path, "copy", &schema, &[batch.slice(0, 64)])
+            .expect("write second table");
         std::fs::read(&path).expect("read seed database")
-    });
-    vec![seed.clone(), seed[..seed.len() / 2].to_vec()]
+    })
+}
+
+/// The whole seed file, its truncated first half, and edit lists spread across the file.
+pub fn corpus() -> Vec<Vec<u8>> {
+    let seed = seed_file();
+    let mut corpus = vec![seed.to_vec(), seed[..seed.len() / 2].to_vec()];
+    for script in 0..12u32 {
+        let edits = (0..1 + script % 4).flat_map(|edit| {
+            let position = (script * 7919 + edit * 104_729).wrapping_mul(2_654_435_761);
+            let mut record = position.to_le_bytes().to_vec();
+            record.push(1 << ((script + edit) % 8));
+            record
+        });
+        corpus.push(edits.collect());
+    }
+    corpus
 }
 
 /// Nullable columns of the types the native file and wire chunk encoders specialize.
-pub(super) fn seed_batch() -> (Schema, RowVector) {
+pub(super) fn seed_batch(rows: usize) -> (Schema, RowVector) {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("small", DataType::Int8, true),
@@ -107,7 +179,7 @@ pub(super) fn seed_batch() -> (Schema, RowVector) {
         Field::new("day", DataType::Date32, true),
         Field::new("amount", DataType::Decimal(18, 2), true),
     ]);
-    let rows = 0..SEED_ROWS as i64;
+    let rows = 0..rows as i64;
     let nullable = |row: i64, data_type: DataType, value: ScalarValue| {
         if row % 7 == 3 {
             ScalarValue::Null(data_type)
