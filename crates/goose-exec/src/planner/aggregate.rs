@@ -34,11 +34,21 @@ impl PhysicalPlanner<'_> {
         sizes: &mut size::PlanSizer,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let inp = self.plan_node(input, num_workers, sizes)?;
-        goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
-            .map_err(ExecError::from)?;
         let positions =
             sizes.preferred_positions(preferred, group_exprs, input, schema, num_workers);
+        let child_pref: Vec<Expr> =
+            if num_workers > 1 && default_groups.is_empty() && !group_exprs.is_empty() {
+                if !positions.is_empty() {
+                    positions.iter().map(|&i| group_exprs[i].clone()).collect()
+                } else {
+                    group_exprs.to_vec()
+                }
+            } else {
+                Vec::new()
+            };
+        let inp = self.plan_with_preference(input, num_workers, sizes, &child_pref)?;
+        goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
+            .map_err(ExecError::from)?;
         if default_groups.is_empty() && !group_exprs.is_empty() {
             if let Some(key) = distinct_count_key(aggr_exprs) {
                 // The compact grouped set needs a single table locally. Pair
@@ -62,6 +72,15 @@ impl PhysicalPlanner<'_> {
             matches!(expression, Expr::Aggregate { func, distinct, .. }
                 if *distinct || func.is_holistic())
         });
+        let already_partitioned = num_workers > 1
+            && default_groups.is_empty()
+            && !group_exprs.is_empty()
+            && !Required::partition(
+                hash_or_single_partitioning(group_exprs, &positions, num_workers),
+                num_workers,
+                true,
+            )
+            .needs_exchange(&inp);
         let (input, mode) = if let Some(eager) = eager::plan(
             &inp,
             group_exprs,
@@ -72,7 +91,7 @@ impl PhysicalPlanner<'_> {
             self.stats,
         )? {
             eager
-        } else if num_workers == 1 || requires_single_phase {
+        } else if num_workers == 1 || requires_single_phase || already_partitioned {
             (inp, HashAggMode::Single)
         } else {
             let (partial, _) = partial(inp, group_exprs.to_vec(), aggr_exprs, None)?;

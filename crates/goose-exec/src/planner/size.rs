@@ -15,6 +15,7 @@
 //! Query-scoped estimates for deciding which side of a join can be replicated.
 use goose_ir::stats::cardinality as rows;
 use goose_ir::stats::CardinalityEstimate;
+use goose_ir::StatisticsProvider;
 
 use super::*;
 
@@ -383,8 +384,31 @@ impl<'a> PlanSizer<'a> {
         cardinality::CatalogStatsOverlay::new(self.catalog, self.stats)
     }
 
-    fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
+    pub(super) fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
         rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &HashMap::new())
+    }
+
+    fn preferred_key_domain(&self, p: &LogicalPlan, e: &Expr, dt: &DataType) -> Option<u64> {
+        let overlay = self.overlay();
+        let estimate =
+            goose_ir::stats::cardinality::key_domain(p, e, &HashMap::new(), |table, col| {
+                overlay.distinct_estimate(table, col).or_else(|| {
+                    if *dt == DataType::Boolean {
+                        return None;
+                    }
+                    let rows = overlay.table_stats(table)?.num_rows?.costing_value();
+                    let fallback = (rows as f64).sqrt().floor() as u64;
+                    (fallback > 0).then_some(goose_ir::stats::Estimate::Upper {
+                        limit: fallback,
+                        source: goose_ir::stats::Provenance::Unspecified,
+                    })
+                })
+            })?;
+        let mut domain = estimate.costing_value();
+        if *dt == DataType::Boolean {
+            domain = domain.min(3);
+        }
+        Some(domain)
     }
 
     pub(super) fn preferred_positions(
@@ -421,12 +445,11 @@ impl<'a> PlanSizer<'a> {
             {
                 return vec![];
             }
-            let Some(mut domain) = self.ndv(input, &groups[i]) else {
+            let Some(domain) =
+                self.preferred_key_domain(input, &groups[i], &output.field(i).data_type)
+            else {
                 return vec![];
             };
-            if output.field(i).data_type == DataType::Boolean {
-                domain = domain.min(3);
-            }
             positions.push(i);
             ndv = ndv.saturating_mul(domain);
         }

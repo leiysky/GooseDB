@@ -250,9 +250,31 @@ pub fn estimate_join_cardinality_with_ndvs(
     // (`d0 * d1^0.5 * d2^0.25 ...`) capped by each side's base row count so
     // composite foreign-key joins (e.g. `(partkey, suppkey)`) do not explode
     // while still respecting correlation on non-unique attributes.
+    //
+    // When a foreign-key side has a strictly narrower active key domain than a
+    // filtered unique/primary-key dimension (e.g. 5 years of `store_sales` dates
+    // vs. a 200-year `date_dim` calendar filtered to 1 year), dividing by the
+    // unfiltered dimension NDV assumes most filtered dimension keys fall outside
+    // the fact table's active range and underestimates the join by an order of
+    // magnitude. Clamp the filtered PK side's domain to its surviving rows so
+    // the active FK domain governs the match rate.
     let mut known_pairs: Vec<(f64, f64)> = key_ndvs
         .iter()
-        .filter_map(|(left, right)| Some(((*left)? as f64, (*right)? as f64)))
+        .filter_map(|(left, right)| {
+            let nl = (*left)? as f64;
+            let nr = (*right)? as f64;
+            let nl_eff = if nl >= 0.95 * l.base_rows && l.est_rows < l.base_rows && nr < nl {
+                nl.min(l.est_rows.max(1.0))
+            } else {
+                nl
+            };
+            let nr_eff = if nr >= 0.95 * r.base_rows && r.est_rows < r.base_rows && nl < nr {
+                nr.min(r.est_rows.max(1.0))
+            } else {
+                nr
+            };
+            Some((nl_eff, nr_eff))
+        })
         .collect();
     known_pairs.sort_by(|(al, ar), (bl, br)| br.max(*bl).total_cmp(&ar.max(*al)));
     let known = known_pairs.first().copied();
@@ -526,5 +548,90 @@ mod domain_tests {
             8,
         );
         assert!(big_bcast.is_none_or(|b| big_repart < b));
+    }
+
+    #[test]
+    fn filtered_superset_pk_dimension_uses_active_fk_domain() {
+        let sales = CardinalityEstimate {
+            est_rows: 288_000_000.,
+            base_rows: 288_000_000.,
+        };
+        let date_filtered = CardinalityEstimate {
+            est_rows: 365.,
+            base_rows: 73_049.,
+        };
+        let date_unfiltered = CardinalityEstimate {
+            est_rows: 73_049.,
+            base_rows: 73_049.,
+        };
+
+        // 5-year fact (NDV 1,823) joining 200-year date_dim (NDV 73,049) filtered
+        // to 1 year (365 rows) must divide by the active FK domain (1,823), not 73,049.
+        let forward = estimate_join_cardinality_with_ndvs(
+            sales,
+            date_filtered,
+            JoinType::Inner,
+            1,
+            &[(Some(1_823), Some(73_049))],
+            None,
+        );
+        let expected_1yr = 288_000_000. * 365. / 1_823.;
+        assert!(
+            (forward.est_rows - expected_1yr).abs() < 1.0,
+            "got {}, expected {expected_1yr}",
+            forward.est_rows
+        );
+
+        // Symmetric orientation (filtered PK dimension on the left).
+        let reverse = estimate_join_cardinality_with_ndvs(
+            date_filtered,
+            sales,
+            JoinType::Inner,
+            1,
+            &[(Some(73_049), Some(1_823))],
+            None,
+        );
+        assert!((reverse.est_rows - expected_1yr).abs() < 1.0);
+
+        // Semi-join coverage reflects the active domain (~20%, not ~0.5%).
+        let semi = estimate_join_cardinality_with_ndvs(
+            sales,
+            date_filtered,
+            JoinType::LeftSemi,
+            1,
+            &[(Some(1_823), Some(73_049))],
+            None,
+        );
+        assert!((semi.est_rows - expected_1yr).abs() < 1.0);
+
+        // Unfiltered PK dimension preserves full fact row count.
+        let full = estimate_join_cardinality_with_ndvs(
+            sales,
+            date_unfiltered,
+            JoinType::Inner,
+            1,
+            &[(Some(1_823), Some(73_049))],
+            None,
+        );
+        assert!((full.est_rows - 288_000_000.).abs() < 1.0);
+
+        // Equal-domain FK-PK join (orders x filtered customer) is unchanged.
+        let orders = CardinalityEstimate {
+            est_rows: 1_070_000.,
+            base_rows: 7_500_000.,
+        };
+        let customer = CardinalityEstimate {
+            est_rows: 300_000.,
+            base_rows: 1_500_000.,
+        };
+        let eq_domain = estimate_join_cardinality_with_ndvs(
+            orders,
+            customer,
+            JoinType::Inner,
+            1,
+            &[(Some(1_500_000), Some(1_500_000))],
+            None,
+        );
+        assert!((eq_domain.est_rows - 214_000.).abs() < 1.0);
     }
 }

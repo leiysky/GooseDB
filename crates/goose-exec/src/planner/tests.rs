@@ -2077,3 +2077,478 @@ fn tiny_dimension_join_stays_broadcast_across_worker_widths() {
     assert_eq!(tree.matches("ShuffleExchangeExec: Broadcast").count(), 0);
     assert_eq!(tree.matches("ShuffleExchangeExec: Hash").count(), 2);
 }
+
+struct MockTable {
+    name: &'static str,
+    schema: Schema,
+    rows: u64,
+    bytes: u64,
+    ndvs: Vec<(&'static str, u64)>,
+    eq_rows: Vec<(&'static str, f64)>,
+}
+
+impl TableSource for MockTable {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        Some(goose_ir::stats::Estimate::Exact {
+            value: self.rows,
+            source: goose_ir::stats::Provenance::Unspecified,
+        })
+    }
+    fn estimated_distinct_count(&self, col: &str) -> Option<u64> {
+        self.ndvs.iter().find(|(c, _)| *c == col).map(|(_, n)| *n)
+    }
+    fn estimated_equality_rows(&self, col: &str, _: &ScalarValue) -> Option<f64> {
+        self.eq_rows
+            .iter()
+            .find(|(c, _)| *c == col)
+            .map(|(_, n)| *n)
+    }
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        Some(self.bytes)
+    }
+    fn plan_morsels(
+        &self,
+        _: Option<&[usize]>,
+        _: &[Expr],
+        _: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+        unreachable!()
+    }
+    fn read_morsel(
+        &self,
+        _: &IoMorsel,
+        _: usize,
+    ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
+    let sales_schema = fields(&["ss_date_sk", "ss_cust_sk", "ss_item_sk"]);
+    let date_schema = fields(&["d_date_sk", "d_year"]);
+    let cust_schema = fields(&["c_cust_sk", "c_flag"]);
+    let item_schema = fields(&["i_item_sk", "i_cat"]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "sales".into(),
+            Arc::new(MockTable {
+                name: "sales",
+                schema: sales_schema.clone(),
+                rows: 288_000_000,
+                bytes: 6_900_000_000,
+                ndvs: vec![
+                    ("ss_date_sk", 1_823),
+                    ("ss_cust_sk", 2_000_000),
+                    ("ss_item_sk", 204_000),
+                ],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "date_dim".into(),
+            Arc::new(MockTable {
+                name: "date_dim",
+                schema: date_schema.clone(),
+                rows: 73_049,
+                bytes: 1_200_000,
+                ndvs: vec![("d_date_sk", 73_049), ("d_year", 200)],
+                eq_rows: vec![("d_year", 365.0)],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "customer".into(),
+            Arc::new(MockTable {
+                name: "customer",
+                schema: cust_schema.clone(),
+                rows: 2_000_000,
+                bytes: 48_000_000,
+                ndvs: vec![("c_cust_sk", 2_000_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "item".into(),
+            Arc::new(MockTable {
+                name: "item",
+                schema: item_schema.clone(),
+                rows: 204_000,
+                bytes: 18_000_000,
+                ndvs: vec![("i_item_sk", 204_000)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    // (sales JOIN filtered(date_dim)) JOIN customer: sales x date_dim estimates ~57.6M rows
+    // (~920 MiB), so only date_dim broadcasts; the outer customer join hash-repartitions.
+    let mut date_scan = TableScanSpec::new("date_dim", date_schema.clone());
+    date_scan.filters.push(goose_ir::binary(
+        col("d_year"),
+        goose_ir::BinaryOp::Eq,
+        lit(2000i64),
+    ));
+    let sales_scan = L::TableScan(TableScanSpec::new("sales", sales_schema.clone()));
+    let sales_date_schema = Schema::new(
+        sales_schema
+            .fields
+            .iter()
+            .chain(date_schema.fields.iter())
+            .cloned()
+            .collect(),
+    );
+    let sales_date = L::Join {
+        left: Box::new(sales_scan.clone()),
+        right: Box::new(L::TableScan(date_scan)),
+        join_type: JoinType::Inner,
+        on: vec![(col("ss_date_sk"), col("d_date_sk"))],
+        filter: None,
+        schema: sales_date_schema.clone(),
+    };
+    let outer_schema = Schema::new(
+        sales_date_schema
+            .fields
+            .iter()
+            .chain(cust_schema.fields.iter())
+            .cloned()
+            .collect(),
+    );
+    let outer = L::Join {
+        left: Box::new(sales_date),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "customer",
+            cust_schema.clone(),
+        ))),
+        join_type: JoinType::Inner,
+        on: vec![(col("ss_cust_sk"), col("c_cust_sk"))],
+        filter: None,
+        schema: outer_schema,
+    };
+    let plan = planner.plan(&outer).unwrap();
+    let tree = plan.display_tree();
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Broadcast").count(),
+        1,
+        "only date_dim should broadcast, never (sales x date_dim):\n{tree}"
+    );
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash").count(),
+        2,
+        "outer customer join should hash-repartition both sides:\n{tree}"
+    );
+
+    // Direct 18 MiB base scan (`item`) still broadcasts under the 32 MiB threshold.
+    let item_join_schema = Schema::new(
+        sales_schema
+            .fields
+            .iter()
+            .chain(item_schema.fields.iter())
+            .cloned()
+            .collect(),
+    );
+    let item_join = L::Join {
+        left: Box::new(sales_scan),
+        right: Box::new(L::TableScan(TableScanSpec::new("item", item_schema))),
+        join_type: JoinType::Inner,
+        on: vec![(col("ss_item_sk"), col("i_item_sk"))],
+        filter: None,
+        schema: item_join_schema,
+    };
+    let item_tree = planner.plan(&item_join).unwrap().display_tree();
+    assert_eq!(
+        item_tree.matches("ShuffleExchangeExec: Broadcast").count(),
+        1,
+        "expected 18 MiB base scan `item` to broadcast:\n{item_tree}"
+    );
+}
+
+#[test]
+fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() {
+    let sales_schema = fields(&["ss_ticket", "ss_item", "ss_cust", "ss_year", "ss_qty"]);
+    let ret_schema = fields(&["sr_ticket", "sr_item", "sr_year"]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "sales".into(),
+            Arc::new(MockTable {
+                name: "sales",
+                schema: sales_schema.clone(),
+                rows: 100_000_000,
+                bytes: 4_000_000_000,
+                ndvs: vec![
+                    ("ss_ticket", 24_000_000),
+                    ("ss_item", 204_000),
+                    ("ss_cust", 2_000_000),
+                    ("ss_year", 5),
+                    ("ss_qty", 100),
+                ],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "returns".into(),
+            Arc::new(MockTable {
+                name: "returns",
+                schema: ret_schema.clone(),
+                rows: 20_000_000,
+                bytes: 480_000_000,
+                ndvs: vec![
+                    ("sr_ticket", 17_000_000),
+                    ("sr_item", 204_000),
+                    ("sr_year", 5),
+                ],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    // High-NDV shared key `ss_item` (204K >= 64): LeftAnti hashes on `[ss_item]` / `[sr_item]`
+    // and downstream Aggregate runs as `HashAggExec (Single)` with zero Partial / Exchange.
+    let anti = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new(
+            "sales",
+            sales_schema.clone(),
+        ))),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "returns",
+            ret_schema.clone(),
+        ))),
+        join_type: JoinType::LeftAnti,
+        on: vec![
+            (col("ss_ticket"), col("sr_ticket")),
+            (col("ss_item"), col("sr_item")),
+        ],
+        filter: None,
+        schema: sales_schema.clone(),
+    };
+    let agg_schema = Schema::new(vec![
+        Field::new("ss_year", DataType::Int64, false),
+        Field::new("ss_item", DataType::Int64, false),
+        Field::new("ss_cust", DataType::Int64, false),
+        Field::new("total_qty", DataType::Int64, true),
+    ]);
+    let agg = L::Aggregate {
+        input: Box::new(anti),
+        group_exprs: vec![col("ss_year"), col("ss_item"), col("ss_cust")],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: goose_ir::AggFunc::Sum,
+            args: vec![col("ss_qty")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }],
+        default_groups: vec![],
+        schema: agg_schema.clone(),
+    };
+    let tree = planner.plan(&agg).unwrap().display_tree();
+    assert!(
+        tree.contains("HashAggExec (Single)"),
+        "expected co-located Single HashAgg:\n{tree}"
+    );
+    assert!(
+        !tree.contains("HashAggExec (Partial)"),
+        "unexpected Partial HashAgg:\n{tree}"
+    );
+    assert!(
+        tree.contains("ShuffleExchangeExec: Hash([ss_item], 8)")
+            && tree.contains("ShuffleExchangeExec: Hash([sr_item], 8)"),
+        "expected join to align on high-NDV subset [item]:\n{tree}"
+    );
+
+    // Negative guard: low-NDV shared key `ss_year` (NDV=5 < 64) must NOT be chosen as a subset.
+    let low_ndv_anti = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new(
+            "sales",
+            sales_schema.clone(),
+        ))),
+        right: Box::new(L::TableScan(TableScanSpec::new("returns", ret_schema))),
+        join_type: JoinType::LeftAnti,
+        on: vec![
+            (col("ss_ticket"), col("sr_ticket")),
+            (col("ss_year"), col("sr_year")),
+        ],
+        filter: None,
+        schema: sales_schema,
+    };
+    let low_ndv_agg = L::Aggregate {
+        input: Box::new(low_ndv_anti),
+        group_exprs: vec![col("ss_year"), col("ss_item"), col("ss_cust")],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: goose_ir::AggFunc::Sum,
+            args: vec![col("ss_qty")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }],
+        default_groups: vec![],
+        schema: agg_schema,
+    };
+    let low_tree = planner.plan(&low_ndv_agg).unwrap().display_tree();
+    assert!(
+        low_tree.contains("ShuffleExchangeExec: Hash([ss_ticket, ss_year], 8)"),
+        "low-NDV key must not be used as join hash subset:\n{low_tree}"
+    );
+    assert!(
+        low_tree.contains("HashAggExec (Partial)"),
+        "expected two-phase agg when join cannot safely align on low-NDV key:\n{low_tree}"
+    );
+}
+
+#[test]
+fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
+    let sales_schema = Schema::new(vec![
+        Field::new("s_cid", DataType::Utf8, false),
+        Field::new("s_year", DataType::Int64, false),
+        Field::new("s_amt", DataType::Int64, false),
+    ]);
+    let web_schema = Schema::new(vec![
+        Field::new("w_cid", DataType::Utf8, false),
+        Field::new("w_year", DataType::Int64, false),
+        Field::new("w_amt", DataType::Int64, false),
+    ]);
+    // Intentionally omit `distinct_estimate` for Utf8 `s_cid` / `w_cid` to exercise
+    // the table-row sqrt fallback in `preferred_key_domain`.
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "sales".into(),
+            Arc::new(MockTable {
+                name: "sales",
+                schema: sales_schema.clone(),
+                rows: 20_000_000,
+                bytes: 800_000_000,
+                ndvs: vec![("s_year", 5)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+        (
+            "web".into(),
+            Arc::new(MockTable {
+                name: "web",
+                schema: web_schema.clone(),
+                rows: 10_000_000,
+                bytes: 400_000_000,
+                ndvs: vec![("w_year", 5)],
+                eq_rows: vec![],
+            }) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    let make_branch = |table: &str, sc: &Schema, cid: &str, yr: &str, amt: &str| {
+        let out = Schema::new(vec![
+            Field::new("cid", DataType::Utf8, false),
+            Field::new("yr", DataType::Int64, false),
+            Field::new("total", DataType::Int64, true),
+        ]);
+        L::Aggregate {
+            input: Box::new(L::TableScan(TableScanSpec::new(table, sc.clone()))),
+            group_exprs: vec![col(cid), col(yr)],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: goose_ir::AggFunc::Sum,
+                args: vec![col(amt)],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            }],
+            default_groups: vec![],
+            schema: out,
+        }
+    };
+
+    let cte_schema = Schema::new(vec![
+        Field::new("cid", DataType::Utf8, false),
+        Field::new("yr", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+    ]);
+    let cte_plan = L::Union {
+        inputs: vec![
+            make_branch("sales", &sales_schema, "s_cid", "s_year", "s_amt"),
+            make_branch("web", &web_schema, "w_cid", "w_year", "w_amt"),
+        ],
+        all: true,
+        schema: cte_schema.clone(),
+    };
+    let ref_a = L::SubqueryAlias {
+        input: Box::new(L::Filter {
+            input: Box::new(L::CteRef {
+                id: 1,
+                schema: cte_schema.clone(),
+            }),
+            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2001i64)),
+        }),
+        alias: "a".into(),
+        schema: cte_schema.with_qualifier("a"),
+    };
+    let ref_b = L::SubqueryAlias {
+        input: Box::new(L::Filter {
+            input: Box::new(L::CteRef {
+                id: 1,
+                schema: cte_schema.clone(),
+            }),
+            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2002i64)),
+        }),
+        alias: "b".into(),
+        schema: cte_schema.with_qualifier("b"),
+    };
+    let body_schema = Schema::new(
+        cte_schema
+            .with_qualifier("a")
+            .fields
+            .into_iter()
+            .chain(cte_schema.with_qualifier("b").fields)
+            .collect(),
+    );
+    let logical = L::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: cte_plan,
+            materialized: false,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(ref_a),
+            right: Box::new(ref_b),
+            join_type: JoinType::Inner,
+            on: vec![(col("cid"), col("cid"))],
+            filter: None,
+            schema: body_schema,
+        }),
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let tree = plan.display_tree();
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash([s_cid], 8)")
+            .count()
+            + tree
+                .matches("ShuffleExchangeExec: Hash([w_cid], 8)")
+                .count(),
+        2,
+        "expected both CTE Union branches to hash on single join key cid:\n{tree}"
+    );
+    // Body self-join must require zero extra exchanges beyond the 2 inside the CTE.
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash").count(),
+        2,
+        "expected zero exchanges on co-located CTE self-join in Body:\n{tree}"
+    );
+}
