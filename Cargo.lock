@@ -1324,6 +1324,7 @@ dependencies = [
  "libc",
  "log",
  "logforth",
+ "parking_lot 0.13.0",
  "reqwest",
  "rustyline",
  "serde",

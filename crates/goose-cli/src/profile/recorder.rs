@@ -20,7 +20,6 @@ use std::io;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use fastant::Instant;
@@ -29,6 +28,7 @@ use goose_ir::timeline::DriverInterval;
 use goose_ir::timeline::Event;
 use goose_ir::timeline::Observer;
 use goose_ir::timeline::OperatorContext;
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
 
@@ -200,7 +200,7 @@ fn record(event: Event) {
         if span.from_ns >= span.to_ns {
             return;
         }
-        let mut data = capture.data.lock().unwrap();
+        let mut data = capture.data.lock();
         *data
             .driver_totals
             .entry((span.pipeline, span.driver, span.state))
@@ -226,7 +226,7 @@ fn record(event: Event) {
             return;
         }
         let tid = *lane.tid.get_or_insert_with(|| {
-            let mut d = capture.data.lock().unwrap();
+            let mut d = capture.data.lock();
             let id = d.threads.len();
             d.threads.push((
                 std::thread::current().name().unwrap_or("worker").to_owned(),
@@ -235,7 +235,7 @@ fn record(event: Event) {
             id
         });
         if let Event::WorkerPark { at, entering } = event {
-            let mut data = capture.data.lock().unwrap();
+            let mut data = capture.data.lock();
             if !data.stopped {
                 if entering {
                     data.parked.insert(tid, at);
@@ -330,7 +330,7 @@ fn record(event: Event) {
         }
         lane.previous = Some(tick);
         if lane.stack.is_empty() || lane.intervals.len() >= FLUSH_AT {
-            let mut d = capture.data.lock().unwrap();
+            let mut d = capture.data.lock();
             let room = MAX_INTERVALS.saturating_sub(d.intervals.len() + d.drivers.len());
             for (i, interval) in lane.intervals.drain(..).enumerate() {
                 if i < room {
@@ -373,7 +373,7 @@ fn operator_cost(id: u64) -> Option<goose_ir::timeline::OperatorCost> {
             *cost.waits_ns.entry(label.state).or_default() += total.wall_ns;
         }
     };
-    for ((_, label), total) in &capture.data.lock().unwrap().totals {
+    for ((_, label), total) in &capture.data.lock().totals {
         add(label, total);
     }
     LANE.with_borrow(|lane| {
@@ -398,7 +398,7 @@ pub(crate) fn finish(
     shuffle: Option<&goose_control::ShuffleProfileDto>,
 ) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
-    if let Some(sampler) = capture.memory.lock().unwrap().take() {
+    if let Some(sampler) = capture.memory.lock().take() {
         sampler.finish(dir)?;
     }
     let clock_end = super::clocks::Clock::now();
@@ -409,7 +409,7 @@ pub(crate) fn finish(
     let scheduler_end = super::scheduler::Snapshot::read();
     let pid = std::process::id();
     let driver_pid = pid ^ (1 << 30);
-    let mut data = capture.data.lock().unwrap();
+    let mut data = capture.data.lock();
     data.stopped = true;
     let parked: Vec<_> = data.parked.keys().copied().collect();
     for tid in parked {
@@ -548,7 +548,7 @@ mod tests {
             });
         }
         pool.scope(2, &|_| assert!(current_operator().is_none()));
-        let data = CAPTURE.get().unwrap().data.lock().unwrap();
+        let data = CAPTURE.get().unwrap().data.lock();
         let rows: u64 = data
             .totals
             .iter()

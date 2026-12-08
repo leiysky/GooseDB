@@ -23,12 +23,12 @@ use std::io::Write;
 use std::io::{self};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fastant::Instant;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -136,10 +136,9 @@ impl Sampler {
                 let mut last_dump_allocated: u64 = 0;
                 let mut last_dump_ns: u64 = 0;
                 let (lock, cvar) = &*stop_bg;
-                let mut stopped = lock.lock().unwrap();
+                let mut stopped = lock.lock();
                 while !*stopped {
-                    let (guard, _) = cvar.wait_timeout(stopped, interval).unwrap();
-                    stopped = guard;
+                    cvar.wait_for(&mut stopped, interval);
                     if *stopped {
                         break;
                     }
@@ -160,7 +159,7 @@ impl Sampler {
                     if samples.len() < MAX_SAMPLES {
                         samples.push(s);
                     }
-                    stopped = lock.lock().unwrap();
+                    stopped = lock.lock();
                 }
                 (samples, heap_dump)
             })?;
@@ -175,7 +174,7 @@ impl Sampler {
     pub(super) fn finish(self, dir: &Path) -> io::Result<()> {
         let (lock, cvar) = &*self.stop;
         {
-            let mut stopped = lock.lock().unwrap();
+            let mut stopped = lock.lock();
             *stopped = true;
             cvar.notify_one();
         }

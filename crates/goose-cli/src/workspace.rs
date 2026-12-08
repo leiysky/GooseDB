@@ -148,10 +148,14 @@ pub fn edit(
     apply: impl FnOnce(WorkspaceSpec) -> exn::Result<(), CliError>,
 ) -> exn::Result<bool, CliError> {
     let text = text.trim().trim_end_matches(';').trim_end();
-    if let Some(args) = text
-        .strip_prefix(".settings")
-        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-    {
+    // Dot commands match without regard to case, as the REPL dispatcher does.
+    let command_args = |name: &str| {
+        text.get(..name.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(name))
+            .map(|_| &text[name.len()..])
+            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+    };
+    if let Some(args) = command_args(".settings") {
         let key = args.trim();
         for (k, v) in &current.settings {
             if key.is_empty() || key == k {
@@ -182,36 +186,30 @@ pub fn edit(
                 .edit_session(text, posture, layers)
                 .map_err(CliError::from_io)?,
         )?;
-    } else if let Some(args) = text
-        .get(..10)
-        .filter(|prefix| prefix.eq_ignore_ascii_case(".workspace"))
-        .map(|_| &text[10..])
-        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-    {
-        match args.trim() {
-            "" | "show" => {
+    } else if let Some(args) = command_args(".workspace") {
+        let args = args.trim();
+        let (verb, path) = args
+            .split_once(char::is_whitespace)
+            .map_or((args, ""), |(verb, path)| (verb, path.trim()));
+        match (verb.to_ascii_lowercase().as_str(), path) {
+            ("" | "show", "") => {
                 writeln!(out, "{}", current.to_redacted_dsl()).map_err(crate::repl::output_error)?
             }
-            rest if rest == "init"
-                || rest
-                    .strip_prefix("init")
-                    .is_some_and(|s| s.starts_with(char::is_whitespace)) =>
-            {
-                let path = rest[4..].trim();
+            ("init", path) => {
                 let path =
                     crate::repl::expand_path(if path.is_empty() { "Goosefile" } else { path });
                 init(&path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
-            "reset" => {
+            ("reset", "") => {
                 apply(baseline.clone())?;
                 *layers = SessionSettings {
                     baseline: baseline.settings.clone(),
                     ..Default::default()
                 };
             }
-            rest if rest.starts_with("load ") => {
-                let path = crate::repl::expand_path(rest[5..].trim());
+            ("load", path) if !path.is_empty() => {
+                let path = crate::repl::expand_path(path);
                 let spec = parse_local_file(&path, posture)?;
                 let base = spec.settings.clone();
                 apply(spec)?;
@@ -303,6 +301,57 @@ async fn read_remote_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_commands_match_without_regard_to_case() {
+        let posture = WorkspacePosture::TrustedHost;
+        let current =
+            WorkspaceSpec::parse(r#"set timezone = "UTC""#, WorkspaceParseMode::File, posture)
+                .unwrap();
+        let baseline = WorkspaceSpec::default();
+        let run = |command: &str| {
+            let mut layers = SessionSettings::default();
+            let mut out = Vec::new();
+            let mut applied = false;
+            let handled = edit(
+                command,
+                &current,
+                &baseline,
+                &mut layers,
+                posture,
+                &mut out,
+                |_| {
+                    applied = true;
+                    Ok(())
+                },
+            );
+            handled.map(|handled| (handled, String::from_utf8(out).unwrap(), applied))
+        };
+        for command in [".SETTINGS", ".Settings timezone", ".settings;"] {
+            let (handled, out, applied) = run(command).unwrap();
+            assert!(handled && !applied, "{command}");
+            assert!(out.starts_with("timezone = "), "{command}: {out}");
+        }
+        for command in [".WORKSPACE", ".Workspace SHOW", ".workspace show;"] {
+            let (handled, out, applied) = run(command).unwrap();
+            assert!(handled && !applied, "{command}");
+            assert!(out.contains("timezone"), "{command}: {out}");
+        }
+        let (handled, out, applied) = run(".workspace RESET").unwrap();
+        assert!(handled && applied && out.is_empty());
+        for command in [
+            ".workspace load",
+            ".workspace reset now",
+            ".workspace show all",
+        ] {
+            let error = run(command).unwrap_err();
+            assert!(
+                error.message.starts_with("Expected .workspace"),
+                "{command}"
+            );
+        }
+        assert!(!run(".settingsx").unwrap().0);
+    }
 
     #[test]
     fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {

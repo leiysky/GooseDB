@@ -903,6 +903,214 @@ mod tests {
         assert!(import(&row).is_ok());
     }
 
+    /// Runs one statement and returns its status with the thread-local diagnostic.
+    ///
+    /// # Safety
+    /// session must be null or live, and sql must be null or NUL-terminated.
+    unsafe fn query(
+        session: *mut GooseSession,
+        sql: *const c_char,
+        out: *mut ArrowArrayStream,
+    ) -> (c_int, Option<String>) {
+        // SAFETY: Forwarded from the caller; parameters are absent.
+        unsafe {
+            let status =
+                goose_session_query_arrow_stream(session, sql, ptr::null(), ptr::null(), out);
+            let error = goose_session_last_error(session);
+            let error =
+                (!error.is_null()).then(|| CStr::from_ptr(error).to_string_lossy().into_owned());
+            (status, error)
+        }
+    }
+
+    #[test]
+    fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
+        let invalid = c"SELECT \xff\xfe";
+        let progress_size = std::mem::size_of::<GooseProgress>() as u32;
+        let mut progress = GooseProgress {
+            struct_size: progress_size,
+            phase: u32::MAX,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            remaining_table_bytes: 0,
+        };
+        let session_options = |tenant_id: *const c_char, struct_size| GooseSessionOptions {
+            struct_size,
+            memory_limit_bytes: 0,
+            num_threads: 0,
+            read_only: 0,
+            tenant_id,
+            tenant_weight: 0,
+        };
+        // SAFETY: Every pointer is NULL, a C string literal, or a live local, and each
+        // handle is closed exactly once after its last use.
+        unsafe {
+            assert_eq!(
+                goose_session_apply_workspace(ptr::null_mut(), c"use x".as_ptr()),
+                -1
+            );
+            assert_eq!(goose_session_cancel(ptr::null_mut()), -1);
+            assert_eq!(goose_session_progress(ptr::null(), &mut progress), -1);
+            assert!(goose_session_last_error(ptr::null()).is_null());
+            goose_session_close(ptr::null_mut());
+            goose_db_close(ptr::null_mut());
+
+            let mut error = ptr::null();
+            assert!(goose_db_open(invalid.as_ptr(), ptr::null(), &mut error).is_null());
+            assert!(CStr::from_ptr(error).to_str().unwrap().contains("UTF-8"));
+            let db_options = GooseDbOptions {
+                struct_size: std::mem::size_of::<GooseDbOptions>(),
+                memory_limit_bytes: 0,
+                num_threads: 0,
+                scratch_dir: ptr::null(),
+                workspace_dsl: invalid.as_ptr(),
+                allow_local_paths: 1,
+            };
+            assert!(goose_db_open(ptr::null(), &db_options, &mut error).is_null());
+            assert!(!error.is_null());
+            // A NULL error slot is optional.
+            assert!(goose_db_open(ptr::null(), &db_options, ptr::null_mut()).is_null());
+
+            let db = goose_db_open(c":memory:".as_ptr(), ptr::null(), &mut error);
+            assert!(!db.is_null() && error.is_null());
+            for options in [
+                session_options(
+                    c"tenant with spaces".as_ptr(),
+                    std::mem::size_of::<GooseSessionOptions>(),
+                ),
+                session_options(invalid.as_ptr(), std::mem::size_of::<GooseSessionOptions>()),
+                session_options(ptr::null(), std::mem::size_of::<usize>()),
+            ] {
+                assert!(goose_session_open(db, &options, &mut error).is_null());
+                assert!(!error.is_null());
+            }
+            let session = goose_session_open(db, ptr::null(), &mut error);
+            assert!(!session.is_null() && error.is_null());
+            // Sessions retain the database after its handle closes.
+            goose_db_close(db);
+
+            for dsl in [
+                ptr::null(),
+                invalid.as_ptr(),
+                c"mount {{{ \"unterminated".as_ptr(),
+            ] {
+                assert_eq!(goose_session_apply_workspace(session, dsl), -1);
+                assert!(!goose_session_last_error(session).is_null());
+            }
+            assert_eq!(
+                goose_session_apply_workspace(session, c"use sample.tpch".as_ptr()),
+                0
+            );
+            assert!(goose_session_last_error(session).is_null());
+
+            let mut out = ArrowArrayStream::empty();
+            for sql in [
+                ptr::null(),
+                invalid.as_ptr(),
+                c"SELECT FROM WHERE".as_ptr(),
+                c"".as_ptr(),
+            ] {
+                let (status, error) = query(session, sql, &mut out);
+                assert_eq!(status, -1);
+                assert!(error.is_some_and(|e| !e.is_empty()));
+                assert!(out.is_released());
+            }
+            let (status, error) = query(session, c"SELECT 1".as_ptr(), ptr::null_mut());
+            assert_eq!(status, -1);
+            assert!(error.unwrap().contains("output slot"));
+
+            let (status, error) = query(
+                session,
+                c"SELECT count(*) AS n FROM nation".as_ptr(),
+                &mut out,
+            );
+            assert_eq!((status, error), (0, None));
+            let (_, batches) = goose_io::import_arrow_stream(&mut out).unwrap();
+            assert_eq!(batches[0].get_row(0), [goose_ir::ScalarValue::Int64(25)]);
+
+            let mut released = ArrowArrayStream::empty();
+            for (name, stream) in [
+                (c"t".as_ptr(), ptr::null_mut()),
+                (c"t".as_ptr(), &raw mut released),
+                (invalid.as_ptr(), &raw mut released),
+                (ptr::null(), &raw mut released),
+            ] {
+                assert_eq!(goose_session_import_arrow_stream(session, name, stream), -1);
+                assert!(!goose_session_last_error(session).is_null());
+            }
+
+            progress.struct_size = progress_size - 1;
+            assert_eq!(goose_session_progress(session, &mut progress), -1);
+            assert_eq!(goose_session_progress(session, ptr::null_mut()), -1);
+            progress.struct_size = progress_size;
+            assert_eq!(goose_session_progress(session, &mut progress), 0);
+            assert_eq!(progress.phase, 3);
+            assert_eq!(goose_session_cancel(session), 0);
+            goose_session_close(session);
+        }
+    }
+
+    #[test]
+    fn concurrent_sessions_on_one_database_keep_their_own_tables_and_errors() {
+        const SESSIONS: usize = 4;
+        const ROUNDS: i64 = 8;
+        // SAFETY: NULL options and error slot select the defaults.
+        let db = unsafe { goose_db_open(ptr::null(), ptr::null(), ptr::null_mut()) };
+        assert!(!db.is_null());
+        let sessions = (0..SESSIONS)
+            // SAFETY: db is live until the close below.
+            .map(|_| unsafe { goose_session_open(db, ptr::null(), ptr::null_mut()) } as usize)
+            .collect::<Vec<_>>();
+        assert!(sessions.iter().all(|&session| session != 0));
+        // SAFETY: Each session retains the database.
+        unsafe { goose_db_close(db) };
+
+        std::thread::scope(|scope| {
+            for (index, &address) in sessions.iter().enumerate() {
+                scope.spawn(move || {
+                    // Raw handles are not Send; each thread owns one session for the scope.
+                    let session = address as *mut GooseSession;
+                    let sql = |text: String| CString::new(text).unwrap();
+                    let mut out = ArrowArrayStream::empty();
+                    let create = sql(format!(
+                        "CREATE TEMP TABLE mine AS SELECT CAST({index} AS BIGINT) AS id"
+                    ));
+                    // SAFETY: The session is live for the scope and out is writable.
+                    unsafe {
+                        assert_eq!(query(session, create.as_ptr(), &mut out), (0, None));
+                        drop(std::mem::take(&mut out));
+                        for round in 0..ROUNDS {
+                            let select = sql(format!("SELECT id * 100 + {round} AS v FROM mine"));
+                            assert_eq!(query(session, select.as_ptr(), &mut out), (0, None));
+                            let (_, batches) = goose_io::import_arrow_stream(&mut out).unwrap();
+                            assert_eq!(
+                                batches[0].get_row(0),
+                                [goose_ir::ScalarValue::Int64(index as i64 * 100 + round)]
+                            );
+                            let missing = sql(format!("SELECT * FROM missing_{index}_{round}"));
+                            let (status, error) = query(session, missing.as_ptr(), &mut out);
+                            assert_eq!(status, -1);
+                            let error = error.unwrap();
+                            assert!(
+                                error.contains(&format!("missing_{index}_{round}")),
+                                "{error}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        for session in sessions {
+            // SAFETY: All threads have finished with the session.
+            unsafe { goose_session_close(session as *mut GooseSession) };
+        }
+    }
+
     #[test]
     fn c_header_declares_every_exported_symbol() {
         let ffi_src = include_str!("ffi.rs");

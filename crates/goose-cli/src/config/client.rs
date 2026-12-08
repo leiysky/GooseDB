@@ -199,9 +199,11 @@ impl ClientSettings {
         let editor = crate::repl::EditorSettings {
             hints: file.repl.history_hints.unwrap_or(true),
             edit_mode: file.repl.edit_mode.unwrap_or_default(),
+            // Resolve against the starting directory so `.cd` cannot move the history file.
             history_file: non_empty_env("GOOSE_HISTORY")
                 .map(PathBuf::from)
                 .or_else(|| file.repl.history_file.clone())
+                .and_then(|path| goose_ir::GlobalContext::current().absolute_path(path).ok())
                 .or_else(crate::repl::history_path),
             history_size: file
                 .repl

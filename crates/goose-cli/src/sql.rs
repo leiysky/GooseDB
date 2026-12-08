@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use goose_control::split_sql_statement_ranges;
@@ -28,6 +27,7 @@ use goose_dataframe::DatabaseOptions;
 use goose_dataframe::Session;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
+use parking_lot::Mutex;
 
 use crate::cli::SqlArgs;
 use crate::client;
@@ -441,7 +441,7 @@ impl LocalSql {
     }
 
     fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
-        let mut saved = self.layers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut saved = self.layers.lock();
         let mut layers = saved.clone();
         let handled = workspace::edit(
             text,
@@ -463,14 +463,11 @@ impl LocalSql {
     }
 
     fn invalidate_catalog(&self) {
-        self.catalog
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        self.catalog.lock().take();
     }
 
     fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
-        let mut cache = self.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self.catalog.lock();
         if let Some((_, snapshot)) = cache
             .as_ref()
             .filter(|(time, _)| time.elapsed() < Duration::from_secs(30))
@@ -756,13 +753,13 @@ mod tests {
             )
             .unwrap();
         assert!(output.sink_summary.is_some());
-        assert!(sql.catalog.lock().unwrap().is_none());
+        assert!(sql.catalog.lock().is_none());
         let after = sql.catalog_snapshot();
         assert_eq!(after.columns_by_table[r#""literal.dot""#], ["n"]);
         assert_eq!(after.tables.len(), before.tables.len() + 1);
         sql.execute("SELECT 1", false, &AtomicBool::new(false))
             .unwrap();
-        assert!(sql.catalog.lock().unwrap().is_some());
+        assert!(sql.catalog.lock().is_some());
     }
 
     #[test]

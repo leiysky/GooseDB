@@ -73,20 +73,28 @@ fn rewrite(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn report(file: &Path, format: Format, message: &str) {
-    match format {
-        Format::Text => eprintln!("{}: {message}", file.display()),
+/// Prints a diagnostic and returns `status`, or 2 when the diagnostic cannot be written.
+/// A reader that closes the pipe early still observes the validation status.
+fn report(file: &Path, format: Format, message: &str, status: i32) -> i32 {
+    let written = match format {
+        Format::Text => writeln!(io::stderr().lock(), "{}: {message}", file.display()),
         Format::Json => {
             let site = message
                 .strip_prefix("Workspace line ")
                 .and_then(|s| s.split_once(": "))
                 .and_then(|(prefix, _)| prefix.split_once(", column "))
                 .and_then(|(l, c)| Some((l.parse::<usize>().ok()?, c.parse::<usize>().ok()?)));
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "{}",
                 json!({"file":file,"valid":false,"diagnostics":[{"message":message,"line":site.map(|p|p.0),"column":site.map(|p|p.1)}]})
-            );
+            )
         }
+    };
+    match written {
+        Ok(()) => status,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => status,
+        Err(_) => 2,
     }
 }
 
@@ -101,17 +109,11 @@ pub fn run(args: &Tools) -> i32 {
     };
     let input = match crate::workspace::read_local_script(file) {
         Ok(input) => input,
-        Err(err) => {
-            report(file, format, &err.message);
-            return 2;
-        }
+        Err(err) => return report(file, format, &err.message, 2),
     };
     let inspection = match Document::inspect(&input, posture) {
         Ok(doc) => doc,
-        Err(e) => {
-            report(file, format, &e.message);
-            return 1;
-        }
+        Err(e) => return report(file, format, &e.message, 1),
     };
     let output = match args {
         Tools::Fmt { check: true, .. } => return i32::from(input != inspection.formatted),

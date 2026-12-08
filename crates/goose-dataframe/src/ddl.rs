@@ -636,9 +636,7 @@ impl SessionContext {
                 )));
             }
             TableStorageOwnership::Directory { location } => {
-                self.location_policy()
-                    .check_write_path(location)
-                    .map_err(DataFrameError::from_io)?;
+                self.validate_write_location(location)?;
                 if self.runtime.mounts().iter().any(|mount| {
                     mount.kind == goose_io::mounts::MountKind::Directory
                         && goose_io::same_storage_location(&mount.source, location)
@@ -652,9 +650,7 @@ impl SessionContext {
             }
             TableStorageOwnership::Files { paths } => {
                 for path in paths {
-                    self.location_policy()
-                        .check_write_path(path)
-                        .map_err(DataFrameError::from_io)?;
+                    self.validate_write_location(path)?;
                 }
                 goose_io::delete_location_files(paths, credentials).map_err(DataFrameError::from_io)
             }
@@ -887,5 +883,82 @@ mod tests {
             .contains("read-only mount"));
         spec.format = SinkFormat::Memory;
         assert!(session.validate_sink_write(&spec, &Schema::empty()).is_ok());
+    }
+
+    #[test]
+    fn read_only_remote_mount_rejects_every_spelling_of_its_locations() {
+        let mut session = SessionContext::new();
+        session
+            .edit_workspace(r#"mount archive directory "s3://corp/ro" {read_only=true}"#)
+            .unwrap();
+        for location in [
+            "s3://corp/ro",
+            "s3://corp/ro/x.parquet",
+            "s3a://corp/ro/x.parquet",
+            "s3n://corp/ro/x.parquet",
+            "S3://corp/ro/x.parquet",
+            "s3://corp//ro/x.parquet",
+            "s3://corp/r%6F/x.parquet",
+        ] {
+            let error = session.validate_write_location(location).unwrap_err();
+            assert!(
+                error.message.contains("read-only mount"),
+                "{location}: {}",
+                error.message
+            );
+        }
+        for location in ["s3://corp/rw/x.parquet", "s3://corp/ro-sibling/x.parquet"] {
+            session.validate_write_location(location).unwrap();
+        }
+        let error = session
+            .execute_etl_sql("COPY (SELECT 1 AS a) TO 's3a://corp/ro/x.parquet'")
+            .unwrap_err();
+        assert!(
+            error.message.contains("read-only mount"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn read_only_local_mount_rejects_optimize_by_location() {
+        let root = std::env::temp_dir().join(format!("goose-read-only-{}", goose_io::new_run_id()));
+        let table = root.join("ref").join("events");
+        let mut writer = SessionContext::new();
+        writer
+            .execute_etl_sql(&format!(
+                "CREATE TABLE events(id BIGINT) LOCATION '{}'; INSERT INTO events VALUES (1); INSERT INTO events VALUES (2)",
+                table.display()
+            ))
+            .unwrap();
+        let metadata = || {
+            let mut names = std::fs::read_dir(table.join("metadata"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = metadata();
+        let optimize = format!("OPTIMIZE TABLE '{}'", table.display());
+
+        let mut reader = SessionContext::new();
+        reader
+            .edit_workspace(&format!(
+                r#"mount reference directory "{}" {{read_only=true}}"#,
+                root.join("ref").display()
+            ))
+            .unwrap();
+        let error = reader.execute_etl_sql(&optimize).unwrap_err();
+        assert!(
+            error.message.contains("read-only mount"),
+            "{}",
+            error.message
+        );
+        assert_eq!(metadata(), before);
+
+        // The same statement succeeds without the read-only mount.
+        writer.execute_etl_sql(&optimize).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

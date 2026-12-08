@@ -377,28 +377,8 @@ pub(super) fn is_complete(input: &str) -> bool {
         return true;
     }
     if crate::workspace::is_declaration(input) {
-        let mut chars = input.chars().peekable();
-        let mut quote = None;
-        let mut nesting = 0i32;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' if quote.is_some() => {
-                    chars.next();
-                }
-                '"' | '\'' if quote == Some(ch) => quote = None,
-                '"' | '\'' if quote.is_none() => quote = Some(ch),
-                '#' if quote.is_none() => {
-                    chars.by_ref().find(|c| *c == '\n');
-                }
-                '/' if quote.is_none() && chars.next_if_eq(&'/').is_some() => {
-                    chars.by_ref().find(|c| *c == '\n');
-                }
-                '{' | '[' | '(' if quote.is_none() => nesting += 1,
-                '}' | ']' | ')' if quote.is_none() => nesting -= 1,
-                _ => {}
-            }
-        }
-        return quote.is_none() && nesting <= 0;
+        let end = declaration_prefix(input, false);
+        return end > 0 && is_complete(&input[end..]);
     }
     if !tokens(input).any(|(start, end, token)| token == Token::Other && &input[start..end] == ";")
     {
@@ -408,6 +388,50 @@ pub(super) fn is_complete(input: &str) -> bool {
     let entered = format!("{input}\n");
     let (_, offset) = goose_control::split_sql_prefix(&entered, false);
     offset == entered.len()
+}
+
+/// Returns the length of the leading run of workspace declarations in `input`, or 0 while
+/// one of them is unfinished. The run ends at a top-level `;` followed by text that is not a
+/// declaration, so `use db; SELECT 1` submits the declaration and the query separately. At
+/// `eof`, an unfinished declaration extends to the end of the input.
+pub(super) fn declaration_prefix(input: &str, eof: bool) -> usize {
+    let mut start = 0;
+    while crate::workspace::is_declaration(&input[start..]) {
+        match declaration_end(&input[start..]) {
+            Some(end) => start += end,
+            None if eof => return input.len(),
+            None => return 0,
+        }
+    }
+    start
+}
+
+/// Scans one workspace declaration. Returns the offset just past its top-level `;`, the end of
+/// the input when every quote and bracket is closed, or `None` while the declaration continues.
+fn declaration_end(input: &str) -> Option<usize> {
+    let mut chars = input.char_indices().peekable();
+    let mut quote = None;
+    let mut nesting = 0i32;
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' if quote.is_some() => {
+                chars.next();
+            }
+            '"' | '\'' if quote == Some(ch) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            '#' if quote.is_none() => {
+                chars.by_ref().find(|(_, c)| *c == '\n');
+            }
+            '/' if quote.is_none() && chars.next_if(|(_, c)| *c == '/').is_some() => {
+                chars.by_ref().find(|(_, c)| *c == '\n');
+            }
+            '{' | '[' | '(' if quote.is_none() => nesting += 1,
+            '}' | ']' | ')' if quote.is_none() => nesting -= 1,
+            ';' if quote.is_none() && nesting <= 0 => return Some(at + 1),
+            _ => {}
+        }
+    }
+    (quote.is_none() && nesting <= 0).then_some(input.len())
 }
 
 impl Completer for GooseReplHelper<'_> {

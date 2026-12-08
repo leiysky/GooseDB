@@ -275,11 +275,11 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     assert!(err.is_empty());
 
     use std::io::Write as _;
-    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    let log = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+    struct SharedOut(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
     impl std::io::Write for SharedOut {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
+            self.0.lock().extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -298,7 +298,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     )
     .unwrap();
     buffered_out.flush().unwrap();
-    let combined = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let combined = String::from_utf8(log.lock().clone()).unwrap();
     let data_pos = combined.find("n\n1\n").unwrap();
     let profile_pos = combined.find("White-Box Profile").unwrap();
     assert!(data_pos < profile_pos, "{combined}");

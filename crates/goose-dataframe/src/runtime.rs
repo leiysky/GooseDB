@@ -867,9 +867,17 @@ pub(super) fn location_within_directory(root: &str, location: &str) -> bool {
         goose_io::is_remote_uri(root),
         goose_io::is_remote_uri(location),
     ) {
-        (true, true) => location
-            .strip_prefix(root.trim_end_matches('/'))
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/')),
+        (true, true) => {
+            // Compare the keys the object store addresses, so a scheme alias, letter case,
+            // repeated slashes or percent-encoding cannot name a location outside the root.
+            let canonical = |uri: &str| {
+                goose_io::canonicalize_remote_uri(uri).unwrap_or_else(|_| uri.to_owned())
+            };
+            let (root, location) = (canonical(root), canonical(location));
+            location
+                .strip_prefix(root.trim_end_matches('/'))
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        }
         (false, false) => {
             let resolve = |location: &str| {
                 goose_io::local_path_from_location(location)

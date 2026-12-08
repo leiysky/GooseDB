@@ -48,6 +48,7 @@ goose-ir = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }
+parking_lot = { workspace = true }
 reqwest = { workspace = true }
 rustyline = { workspace = true }
 serde = { workspace = true }

@@ -658,3 +658,39 @@ fn temporary_settings_restore_the_loaded_value() {
     );
     assert!(result.contains("batch\" (session)"), "{result}");
 }
+
+#[test]
+fn piped_workspace_declaration_and_query_share_a_line() {
+    let home = CliFixture::new();
+    let output = pipe(
+        command(&home.0),
+        &["sql", "--no-workspace", "--format", "jsonl"],
+        "use sample.tpch; SELECT count(*) AS n FROM nation;\n.SETTINGS stage_execution_mode\n",
+    );
+    assert!(output.lines().any(|line| line == r#"{"n":25}"#), "{output}");
+    assert!(
+        output.contains("stage_execution_mode = auto (engine default)"),
+        "{output}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_check_reports_a_full_stdout_without_panicking() {
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("Goosefile"), "unknown declaration\n").unwrap();
+    for (format, status) in [("json", 2), ("text", 1)] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = command(&home.0)
+            .args(["workspace", "check", "--format", format])
+            .stdout(full)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{format}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{format}: {stderr}");
+    }
+}

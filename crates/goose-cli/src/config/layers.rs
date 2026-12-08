@@ -264,6 +264,50 @@ mod tests {
     }
 
     #[test]
+    fn relative_history_file_resolves_against_the_starting_directory() {
+        // A configuration file anchors relative paths at its own directory.
+        for (env, config, expected) in [
+            (Some("history.sql"), None, "/work/start/history.sql"),
+            (None, Some("history.sql"), "/etc/history.sql"),
+        ] {
+            let mut host = GlobalContext::isolated()
+                .home_dir("/home/test".into())
+                .working_dir("/work/start".into());
+            for path in [
+                "/etc/goose/config.toml",
+                "/home/test/.config/goose/config.toml",
+                "goose.toml",
+                "/work/start/goose.toml",
+            ] {
+                host = host.host_file(path, Vec::new());
+            }
+            if let Some(config) = config {
+                host = host
+                    .host_file(
+                        "/etc/goose-test.toml",
+                        format!("[repl]\nhistory_file = '{config}'").into_bytes(),
+                    )
+                    .env("GOOSE_CONFIG", "/etc/goose-test.toml");
+            }
+            if let Some(env) = env {
+                host = host.env("GOOSE_HISTORY", env);
+            }
+            let host = host.build();
+            let _scope = host.enter();
+            let cli = parse_cli_from(["goose", "sql"]).unwrap();
+            let Command::Sql(sql) = cli.command else {
+                panic!("expected SQL")
+            };
+            let settings = ClientSettings::resolve(&sql.options, true, false).unwrap();
+            assert_eq!(
+                settings.editor.history_file.as_deref(),
+                Some(std::path::Path::new(expected)),
+                "{env:?} {config:?}"
+            );
+        }
+    }
+
+    #[test]
     fn configuration_reports_each_winning_layer() {
         let files = [
             ("/etc/goose/config.toml", 1),

@@ -232,9 +232,7 @@ impl SessionContext {
                 "OPTIMIZE requires a target or a current Goose database"
             )),
         };
-        self.location_policy()
-            .check_write_path(&location)
-            .map_err(io)?;
+        self.validate_write_location(&location)?;
         let format = if goose_io::goose_db::is_goose_location(&location) {
             SinkFormat::Goose
         } else if kind == OptimizeKind::Database {
@@ -271,9 +269,7 @@ impl SessionContext {
         }
         let io = DataFrameError::from_io;
         let location = mount.source.clone();
-        self.location_policy()
-            .check_write_path(&location)
-            .map_err(io)?;
+        self.validate_write_location(&location)?;
         Ok(Some(OptimizeLocation {
             credentials: self.mount_credentials(mount, &location).map_err(io)?,
             location,
@@ -300,9 +296,7 @@ impl SessionContext {
             }
             if mount.kind == goose_io::mounts::MountKind::Goose && !self.catalog.contains_key(name)
             {
-                self.location_policy()
-                    .check_write_path(&mount.source)
-                    .map_err(io)?;
+                self.validate_write_location(&mount.source)?;
                 return Ok(Some(OptimizeLocation {
                     location: mount.source.clone(),
                     format: SinkFormat::Goose,
@@ -326,9 +320,7 @@ impl SessionContext {
             ));
         }
         let location = iceberg.table_location().to_owned();
-        self.location_policy()
-            .check_write_path(&location)
-            .map_err(io)?;
+        self.validate_write_location(&location)?;
         if kind == OptimizeKind::Database {
             exn::bail!(DataFrameError::invalid_sql(
                 "OPTIMIZE DATABASE requires a Goose database"

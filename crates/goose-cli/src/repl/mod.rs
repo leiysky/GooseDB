@@ -316,15 +316,19 @@ pub(crate) fn run(
             session.submit(line.trim(), &mut output, &mut history, &mut execute)
         } else {
             pending.push_str(&line);
-            let (statements, offset) = if crate::workspace::is_declaration(&pending) {
-                if eof || helper::is_complete(&pending) {
-                    (vec![pending.trim().to_owned()], pending.len())
-                } else {
-                    (Vec::new(), 0)
+            let mut statements = Vec::new();
+            let mut offset = 0;
+            if crate::workspace::is_declaration(&pending) {
+                offset = helper::declaration_prefix(&pending, eof);
+                if offset > 0 {
+                    statements.push(pending[..offset].trim().to_owned());
                 }
-            } else {
-                split_sql_prefix(&pending, eof)
-            };
+            }
+            if offset > 0 || !crate::workspace::is_declaration(&pending) {
+                let (sql, consumed) = split_sql_prefix(&pending[offset..], eof);
+                statements.extend(sql);
+                offset += consumed;
+            }
             pending.drain(..offset);
             for sql in statements {
                 let result =
@@ -347,7 +351,9 @@ pub(crate) fn run(
             break;
         }
     }
-    out.flush().map_err(output_error)?;
+    if let Err(error) = out.flush() {
+        record_error(&mut first_error, output_error(error).into())?;
+    }
     first_error.map_or(Ok(()), Err)
 }
 
@@ -356,6 +362,12 @@ fn record_error(
     error: exn::Exn<CliError>,
 ) -> exn::Result<(), CliError> {
     if error.is_output_error() || error.is_interrupted() {
+        // A reader that stops early ends the script but does not hide an earlier failure.
+        if error.is_broken_pipe() {
+            if let Some(reported) = first.take() {
+                return Err(reported);
+            }
+        }
         return Err(error);
     }
     crate::output::stderr_line(format_args!("error: {error}"))?;
@@ -508,11 +520,16 @@ impl Session {
     ) -> exn::Result<bool, CliError> {
         if !commands::is_meta(text.trim()) {
             let mut first = None;
-            if crate::workspace::is_declaration(text) {
-                self.execute(text, None, output, execute)?;
-                return Ok(false);
+            let offset = if crate::workspace::is_declaration(text) {
+                helper::declaration_prefix(text, true)
+            } else {
+                0
+            };
+            if offset > 0 {
+                self.execute(text[..offset].trim(), None, output, execute)?;
             }
-            for range in split_sql_statement_ranges(text) {
+            for range in split_sql_statement_ranges(&text[offset..]) {
+                let range = range.start + offset..range.end + offset;
                 if let Err(error) = self.execute_statement(text, range, "SQL", output, execute) {
                     if error.is_interrupted() || error.is_output_error() {
                         return Err(error);
@@ -838,6 +855,66 @@ mod tests {
     }
 
     #[test]
+    fn piped_failure_is_kept_when_the_reader_closes_later() {
+        let mut seen = Vec::new();
+        let err = run(
+            &b"SELECT bad;\nSELECT 2;\nSELECT 3;\n"[..],
+            Vec::new(),
+            ReplSettings::new(OutputFormat::Table, false, false, false),
+            |sql, _, _| {
+                seen.push(sql.to_owned());
+                if sql == "SELECT bad" {
+                    return Err(CliError::invalid_arg("bad query").into());
+                }
+                Err(output_error(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(seen, ["SELECT bad", "SELECT 2"]);
+        assert!(!err.is_broken_pipe());
+        assert!(err.reported);
+        assert!(err.message.contains("bad query"), "{}", err.message);
+    }
+
+    #[test]
+    fn piped_declarations_and_sql_on_one_line_run_separately() {
+        let input = "use sample.tpch; SELECT 1; SELECT 2;\n\
+                     set timezone = 'UTC'; mount m directory \"/x\" {\n\
+                     read_only = true\n\
+                     }; SELECT 3\n";
+        let mut seen = Vec::new();
+        run(
+            input.as_bytes(),
+            Vec::new(),
+            ReplSettings::new(OutputFormat::Table, false, false, false),
+            |sql, _, _| {
+                seen.push(sql.to_owned());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                "use sample.tpch;",
+                "SELECT 1",
+                "SELECT 2",
+                "set timezone = 'UTC'; mount m directory \"/x\" {\nread_only = true\n};",
+                "SELECT 3",
+            ]
+        );
+        assert!(helper::is_complete("use db; SELECT 1;"));
+        assert!(!helper::is_complete("use db; SELECT 1"));
+        assert!(!helper::is_complete("use db; mount m directory \"/x\" {"));
+        assert!(helper::is_complete("set a = \"x;y\""));
+        assert_eq!(helper::declaration_prefix("use db; SELECT ';'", false), 7);
+        assert_eq!(
+            helper::declaration_prefix("set a = \"x;y\"; use b;", false),
+            21
+        );
+    }
+
+    #[test]
     fn interruption_in_a_piped_catalog_command_stops_the_script() {
         let mut seen = Vec::new();
         let error = run(
@@ -907,10 +984,10 @@ secret demo bearer {
     #[test]
     fn echo_flushes_sql_before_execution_writes_to_stderr() {
         #[derive(Clone)]
-        struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        struct SharedSink(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
         impl Write for SharedSink {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -918,7 +995,7 @@ secret demo bearer {
             }
         }
 
-        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let mut settings = ReplSettings::new(OutputFormat::Table, false, false, false);
         settings.echo = true;
         run(
@@ -926,7 +1003,7 @@ secret demo bearer {
             SharedSink(sink.clone()),
             settings,
             |sql, _, out| {
-                let flushed = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+                let flushed = String::from_utf8(sink.lock().clone()).unwrap();
                 assert_eq!(flushed, "SELECT 42\n");
                 writeln!(out, "ok:{sql}").map_err(output_error)?;
                 Ok(None)
@@ -934,7 +1011,7 @@ secret demo bearer {
         )
         .unwrap();
         assert_eq!(
-            String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+            String::from_utf8(sink.lock().clone()).unwrap(),
             "SELECT 42\nok:SELECT 42\n"
         );
     }
