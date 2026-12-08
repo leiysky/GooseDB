@@ -182,27 +182,8 @@ impl PhysicalPlanner<'_> {
             } else {
                 Default::default()
             };
-        let saved_rf_len = sizes.enclosing_rf_keys.len();
-        if matches!(
-            join_type,
-            JoinType::Inner | JoinType::LeftSemi | JoinType::Right
-        ) {
-            sizes
-                .enclosing_rf_keys
-                .extend(on.iter().map(|(l, _)| l.clone()));
-        }
-        let p_left_res = self.plan_join_input(left, &left_keys, num_workers, sizes);
-        sizes.enclosing_rf_keys.truncate(saved_rf_len);
-        let mut p_left = p_left_res?;
-
-        if matches!(join_type, JoinType::Inner | JoinType::Right) {
-            sizes
-                .enclosing_rf_keys
-                .extend(on.iter().map(|(_, r)| r.clone()));
-        }
-        let p_right_res = self.plan_join_input(right, &right_keys, num_workers, sizes);
-        sizes.enclosing_rf_keys.truncate(saved_rf_len);
-        let mut p_right = p_right_res?;
+        let mut p_left = self.plan_join_input(left, &left_keys, num_workers, sizes)?;
+        let mut p_right = self.plan_join_input(right, &right_keys, num_workers, sizes)?;
         let l_schema = p_left.schema();
         let r_schema = p_right.schema();
         let extracted = filter.as_ref().and_then(|expr| {
@@ -333,56 +314,7 @@ impl PhysicalPlanner<'_> {
                     .is_some_and(|(left, right)| left * 2.0 < right);
             let compact_groups =
                 join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, on);
-            // When an unfiltered right table scan is a substantial fraction of the left
-            // subtree's base table (scale-invariant) and larger than the filtered/joined
-            // left subtree, flipping moves the large unfiltered scan onto the probe side
-            // (where it receives an exact runtime filter instead of materializing the full
-            // table into a hash table). Skip when:
-            // - the left input is an Aggregate/HashAgg (even wrapped in Project/SubqueryAlias),
-            // - an enclosing join already pushes a runtime filter onto a column of `right`.
-            let build_mem =
-                |rows: f64, schema: &Schema| rows * (schema.nominal_row_bytes() as f64 + 24.0);
-            let right_has_enclosing_rf = sizes.enclosing_rf_keys.iter().any(|k| {
-                let mut found = false;
-                let _ = k.any_expr(&mut |node| {
-                    if let Expr::Column {
-                        id,
-                        qualifier,
-                        name,
-                        ..
-                    } = node
-                    {
-                        if r_schema
-                            .resolve_column(*id, qualifier.as_deref(), name)
-                            .is_some()
-                        {
-                            found = true;
-                            return true;
-                        }
-                    }
-                    false
-                });
-                found
-            });
-            let smaller_subtree_vs_full_scan = join_type == JoinType::Inner
-                && filter.is_none()
-                && !compact_groups
-                && !is_aggregate_input(left, &p_left)
-                && !right_has_enclosing_rf
-                && on.len() == 1
-                && matches!(
-                    &p_right,
-                    PhysicalPlan::Scan { spec } if spec.filters.is_empty()
-                )
-                && r_est.est_rows >= 10_000.0
-                && r_est.base_rows >= l_est.base_rows * 0.10
-                && l_est.est_rows < r_est.est_rows
-                && l_est.est_rows < l_est.base_rows * 0.5
-                && build_mem(l_est.est_rows, &left.schema_ref())
-                    <= build_mem(r_est.est_rows, &right.schema_ref()) * 2.0;
-            if smaller_scan_build
-                || smaller_subtree_vs_full_scan
-                || should_flip_local_join(join_type, compact_groups, l_est, r_est)
+            if smaller_scan_build || should_flip_local_join(join_type, compact_groups, l_est, r_est)
             {
                 if let Some(flipped) = flip_join(
                     &p_left,
@@ -414,21 +346,6 @@ impl PhysicalPlanner<'_> {
 }
 
 type JoinKeyExtraction = (Vec<(Expr, Expr)>, Option<Expr>, Vec<bool>);
-
-fn is_aggregate_input(logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
-    let mut node = logical;
-    while let LogicalPlan::Project { input, .. } | LogicalPlan::SubqueryAlias { input, .. } = node {
-        node = input;
-    }
-    if matches!(node, LogicalPlan::Aggregate { .. }) {
-        return true;
-    }
-    let mut pnode = physical;
-    while let PhysicalPlan::Project { input, .. } = pnode {
-        pnode = input;
-    }
-    matches!(pnode, PhysicalPlan::HashAgg { .. })
-}
 
 fn extract_null_join_keys(
     original: &[(Expr, Expr)],

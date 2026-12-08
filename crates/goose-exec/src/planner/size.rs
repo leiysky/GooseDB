@@ -275,7 +275,6 @@ pub(super) struct PlanSizer<'a> {
     ctes: HashMap<u64, PlanSizeEstimate>,
     cte_partitionings: HashMap<u64, Option<Partitioning>>,
     pub(super) search: properties::Search,
-    pub(super) enclosing_rf_keys: Vec<Expr>,
 }
 
 fn estimate(rows: f64, base: f64, bytes: f64) -> PlanSizeEstimate {
@@ -368,7 +367,6 @@ impl<'a> PlanSizer<'a> {
             ctes: HashMap::new(),
             cte_partitionings: HashMap::new(),
             search: properties::Search::default(),
-            enclosing_rf_keys: Vec::new(),
         }
     }
     pub fn record_cte(&mut self, id: u64, plan: &LogicalPlan) {
