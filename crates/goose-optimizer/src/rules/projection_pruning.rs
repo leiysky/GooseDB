@@ -97,11 +97,12 @@ fn window_keep_flags(
 ) -> Vec<bool> {
     let base_len = schema.len().saturating_sub(window_exprs.len());
     let win_required = |idx: usize, w: &goose_ir::WindowExpr| {
-        schema
-            .fields
-            .get(base_len + idx)
-            .map(|f| required.contains(&f.key()))
-            .unwrap_or_else(|| required.contains(&ColumnKey::Name(w.output_name.clone())))
+        window_may_fail(w, schema)
+            || schema
+                .fields
+                .get(base_len + idx)
+                .map(|f| required.contains(&f.key()))
+                .unwrap_or_else(|| required.contains(&ColumnKey::Name(w.output_name.clone())))
     };
     let selected = window_exprs
         .iter()
@@ -120,6 +121,35 @@ fn window_keep_flags(
             .map(|(idx, w)| win_required(idx, w))
             .collect()
     }
+}
+
+/// An unused output that can raise an error still decides whether the query fails,
+/// so pruning keeps it.
+fn may_fail(expr: &Expr, input: &Schema) -> bool {
+    !goose_function::expr_is_infallible(expr, Some(input))
+}
+
+/// Whether an unused aggregate reads an input expression that can fail. The
+/// interpreter evaluates those inputs for every row the aggregate consumes.
+fn aggregate_inputs_may_fail(agg: &Expr, input: &Schema) -> bool {
+    match super::bindings::unalias(agg) {
+        Expr::Aggregate {
+            args,
+            filter,
+            order_by,
+            ..
+        } => args
+            .iter()
+            .chain(filter.as_deref())
+            .chain(order_by.iter().map(|key| &key.expr))
+            .any(|e| may_fail(e, input)),
+        other => may_fail(other, input),
+    }
+}
+
+/// Whether an unused window function reads an input expression that can fail.
+fn window_may_fail(w: &goose_ir::WindowExpr, schema: &Schema) -> bool {
+    w.expressions().any(|e| may_fail(e, schema))
 }
 
 fn required_for<'a>(
@@ -431,8 +461,9 @@ fn prune(
             let mut kept_exprs = Vec::new();
             let mut kept_fields = Vec::new();
             let mut dropped = false;
+            let input_schema = input.schema_ref();
             for (expr, field) in exprs.iter().zip(schema.fields.iter()) {
-                if required.contains(&field.key()) {
+                if required.contains(&field.key()) || may_fail(expr, &input_schema) {
                     kept_exprs.push(expr.clone());
                     kept_fields.push(field.clone());
                 } else {
@@ -544,8 +575,9 @@ fn prune(
                 aggr_exprs.as_slice() == [goose_ir::count_star()] && group_exprs.is_empty();
             let fields = schema.fields.split_off(group_exprs.len());
             let mut kept = Vec::new();
+            let input_schema = input.schema_ref();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
-                if required.contains(&f.key()) {
+                if required.contains(&f.key()) || aggregate_inputs_may_fail(&agg, &input_schema) {
                     kept.push(agg);
                     schema.fields.push(f);
                 }

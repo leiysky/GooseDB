@@ -315,13 +315,14 @@ impl Rewrite {
                     .any(|e| e.any_expr(&mut is_subquery)) =>
                 {
                     let mut base = input.take();
-                    let mut rewrite = |xs: Vec<Expr>| {
-                        xs.into_iter()
-                            .map(|e| self.expr(e, &mut base))
-                            .collect::<Result<Vec<_>, _>>()
-                    };
-                    let group_exprs = rewrite(std::mem::take(group_exprs))?;
-                    let aggr_exprs = rewrite(std::mem::take(aggr_exprs))?;
+                    let group_exprs = std::mem::take(group_exprs)
+                        .into_iter()
+                        .map(|e| self.expr(e, &mut base))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let aggr_exprs = std::mem::take(aggr_exprs)
+                        .into_iter()
+                        .map(|e| self.aggregate_expr(e, &mut base))
+                        .collect::<Result<Vec<_>, _>>()?;
                     LogicalPlan::Aggregate {
                         default_groups: std::mem::take(default_groups),
                         input: Box::new(base),
@@ -340,6 +341,41 @@ impl Rewrite {
 
     pub(super) fn expr(&mut self, e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
         self.guarded_expr(e, input, None)
+    }
+
+    /// An aggregate reads its arguments only for rows its FILTER keeps, so a
+    /// subquery in an argument is evaluated under that condition.
+    fn aggregate_expr(&mut self, mut e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
+        let target = match &mut e {
+            Expr::Alias { expr, .. } => expr.as_mut(),
+            other => other,
+        };
+        if let Expr::Aggregate {
+            args,
+            filter: Some(filter),
+            order_by,
+            ..
+        } = target
+        {
+            if args
+                .iter()
+                .chain(order_by.iter().map(|key| &key.expr))
+                .any(|arg| arg.any_expr(&mut is_subquery))
+            {
+                let condition = self.expr(filter.take(), input)?;
+                let selected =
+                    self.guard_slot(input, conditional(condition, lit(true), lit(false)))?;
+                for arg in args.iter_mut() {
+                    *arg = self.guarded_expr(arg.take(), input, Some(&selected))?;
+                }
+                for key in order_by.iter_mut() {
+                    key.expr = self.guarded_expr(key.expr.take(), input, Some(&selected))?;
+                }
+                **filter = selected;
+                return Ok(e);
+            }
+        }
+        self.expr(e, input)
     }
 
     pub(super) fn guard_slot(
@@ -422,6 +458,31 @@ impl Rewrite {
                 else_expr: fallback,
                 data_type: data_type.clone(),
             });
+        }
+        if let Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Coalesce,
+            args,
+            ..
+        } = &mut node
+        {
+            if args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery)) {
+                // COALESCE reads an argument only where every earlier one is NULL.
+                let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
+                let last = args.len() - 1;
+                for (i, arg) in args.iter_mut().enumerate() {
+                    let value = self.guarded_expr(arg.take(), input, Some(&remaining))?;
+                    if i == last {
+                        *arg = value;
+                        break;
+                    }
+                    let null = lit(ScalarValue::Null(value.get_type()));
+                    let slot =
+                        self.guard_slot(input, conditional(remaining.clone(), value, null))?;
+                    remaining = self.guard_slot(input, remaining.and(is_null(slot.clone())))?;
+                    *arg = slot;
+                }
+                return Ok(node);
+            }
         }
         let mut node = map_expr_children(node, |e| {
             self.guarded_expr(e, input, guard).map(Transformed::yes)

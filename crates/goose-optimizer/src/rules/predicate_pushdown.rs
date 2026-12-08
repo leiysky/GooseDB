@@ -205,11 +205,15 @@ fn build_pushdown_map(
     mapping
 }
 
+/// Splits conjuncts into those expressible through `mapping` and those kept above.
+/// A conjunct that reads a `coarse` key moves only when it cannot tell apart
+/// values that the key treats as equal.
 fn split_mapped_conjuncts(
     conjuncts: Vec<Expr>,
     schema: &goose_ir::Schema,
     mapping: &HashMap<ColumnKey, Expr>,
     require_nonempty_refs: bool,
+    coarse: &HashSet<ColumnKey>,
 ) -> Result<(Vec<Expr>, Vec<Expr>), IrError> {
     let mut pushable = Vec::new();
     let mut keep = Vec::new();
@@ -224,6 +228,7 @@ fn split_mapped_conjuncts(
         c.referenced_keys_in(schema, &mut refs);
         if (!require_nonempty_refs || !refs.is_empty())
             && refs.iter().all(|r| mapping.contains_key(r))
+            && (refs.is_disjoint(coarse) || respects_value_equality(&c))
         {
             pushable.push(substitute_columns(c, schema, mapping)?);
         } else {
@@ -231,6 +236,42 @@ fn split_mapped_conjuncts(
         }
     }
     Ok((pushable, keep))
+}
+
+/// Whether `e` gives one result for all values that compare equal, such as -0.0
+/// and 0.0. Comparisons qualify; casts and arithmetic like `1 / x` do not.
+fn respects_value_equality(e: &Expr) -> bool {
+    match e {
+        Expr::Column { .. } | Expr::Literal(_) => true,
+        Expr::Alias { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::UnaryExpr {
+            op: goose_ir::UnaryOp::Not,
+            expr,
+            ..
+        } => respects_value_equality(expr),
+        // Equal numbers convert to equal numbers; text renders -0.0 and 0.0 apart.
+        Expr::Cast { expr, data_type } | Expr::TryCast { expr, data_type }
+            if data_type.is_numeric() =>
+        {
+            respects_value_equality(expr)
+        }
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() || op.is_distinct_comparison() || op.is_logical() => {
+            respects_value_equality(left) && respects_value_equality(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => [expr, low, high]
+            .into_iter()
+            .all(|e| respects_value_equality(e)),
+        Expr::InList { expr, list, .. } => {
+            respects_value_equality(expr) && list.iter().all(respects_value_equality)
+        }
+        _ => false,
+    }
 }
 
 /// Splits conjuncts into those `movable` below a node and those kept above it. AND
@@ -328,6 +369,14 @@ fn push_filter_through(
                 c.referenced_column_keys(&mut refs);
                 goose_function::expr_is_infallible(c, Some(schema))
                     && !refs.is_empty()
+                    && (respects_value_equality(c)
+                        || refs.iter().all(|key| {
+                            schema.index_of_key(key).is_some_and(|i| {
+                                goose_ir::properties::is_substitutable_eq_type(
+                                    &schema.field(i).data_type,
+                                )
+                            })
+                        }))
                     && refs.iter().all(|key| {
                         window_exprs.iter().all(|w| {
                             w.partition_by.iter().any(|e| {
@@ -426,7 +475,8 @@ fn push_filter_through(
             // Keyed by authoritative ColumnKey (ColumnId when bound), so distinct outputs with
             // duplicate display names never block pushdown.
             let mapping = build_pushdown_map(schema, exprs, &proj_input.schema());
-            let (pushable, keep) = split_mapped_conjuncts(conjuncts, schema, &mapping, false)?;
+            let (pushable, keep) =
+                split_mapped_conjuncts(conjuncts, schema, &mapping, false, &HashSet::new())?;
             if !push_child_filter(proj_input, pushable) {
                 return Ok(Transformed::no(LogicalPlan::Filter {
                     input: Box::new(input),
@@ -460,7 +510,14 @@ fn push_filter_through(
                 }));
             }
             let group_map = build_pushdown_map(schema, group_exprs, &agg_input.schema());
-            let (pushable, keep) = split_mapped_conjuncts(conjuncts, schema, &group_map, true)?;
+            // Grouping merges -0.0 with 0.0, so aggregates see members a filter could split.
+            let coarse = schema.fields[..group_exprs.len()]
+                .iter()
+                .filter(|f| !goose_ir::properties::is_substitutable_eq_type(&f.data_type))
+                .map(goose_ir::Field::key)
+                .collect();
+            let (pushable, keep) =
+                split_mapped_conjuncts(conjuncts, schema, &group_map, true, &coarse)?;
             if !push_child_filter(agg_input, pushable) {
                 return Ok(Transformed::no(LogicalPlan::Filter {
                     input: Box::new(input),
@@ -785,6 +842,34 @@ mod tests {
     use goose_ir::WindowFunc;
 
     use super::*;
+
+    #[test]
+    fn only_comparisons_move_below_a_float_grouping_key() {
+        let f = col_typed(None, "f", DataType::Float64);
+        let text = || Expr::Cast {
+            expr: Box::new(f.clone()),
+            data_type: DataType::Utf8,
+        };
+        let wide = Expr::Cast {
+            expr: Box::new(f.clone()),
+            data_type: DataType::Float64,
+        };
+        // -0.0 and 0.0 compare equal, so comparisons and numeric casts agree on both.
+        for kept in [
+            f.clone().eq(lit(0.0f64)),
+            f.clone().gt(lit(1.0f64)).or(goose_ir::is_null(f.clone())),
+            wide.gt(lit(0i64)),
+        ] {
+            assert!(respects_value_equality(&kept), "{kept:?}");
+        }
+        // Text renders the zeros apart and `1 / f` maps them to opposite infinities.
+        for split in [
+            text().eq(lit("-0")),
+            binary(lit(1.0f64), BinaryOp::Div, f.clone()).lt(lit(0.0f64)),
+        ] {
+            assert!(!respects_value_equality(&split), "{split:?}");
+        }
+    }
 
     #[test]
     fn factoring_keeps_fallible_conjuncts_behind_their_guards() {

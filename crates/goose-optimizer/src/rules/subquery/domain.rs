@@ -36,6 +36,7 @@ use super::correlation_key;
 use super::has_outer;
 use super::Pulled;
 use super::Rewrite;
+use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
 use crate::rules::cte::visit_direct_subqueries;
 
@@ -52,6 +53,68 @@ pub(super) fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
     for child in plan.children() {
         reserve_cte_ids(child, ids);
     }
+}
+
+/// Whether the subquery can fail while reading an inner row before aggregation
+/// reduces the rows to groups. Only the inputs of an aggregate function count, and
+/// constant subexpressions are folded first; expressions over finished groups are
+/// not checked.
+#[stacksafe::stacksafe]
+fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
+    #[stacksafe::stacksafe]
+    fn has_aggregate(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Aggregate { .. })
+            || plan.children().into_iter().any(has_aggregate)
+    }
+    let schema = match plan.children().as_slice() {
+        [one] => one.schema(),
+        [left, right] => left.schema().merge(&right.schema()),
+        _ => plan.schema(),
+    };
+    let fallible = |e: &Expr| {
+        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
+            .map_or_else(|_| e.clone(), |folded| folded.data);
+        !folded.is_infallible_with(None, true, &goose_function::scalar_is_total, None)
+    };
+    let own = match plan {
+        LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            group_exprs.iter().any(fallible)
+                || aggr_exprs.iter().any(|agg| match unalias(agg) {
+                    Expr::Aggregate {
+                        args,
+                        filter,
+                        order_by,
+                        ..
+                    } => args
+                        .iter()
+                        .chain(filter.as_deref())
+                        .chain(order_by.iter().map(|key| &key.expr))
+                        .any(fallible),
+                    other => fallible(other),
+                })
+        }
+        _ if has_aggregate(plan) => false,
+        LogicalPlan::Filter { predicate, .. } => fallible(predicate),
+        LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
+        LogicalPlan::Join { on, filter, .. } => {
+            on.iter().any(|(l, r)| fallible(l) || fallible(r))
+                || filter.as_ref().is_some_and(fallible)
+        }
+        LogicalPlan::Sort { exprs, .. } | LogicalPlan::TopN { exprs, .. } => {
+            exprs.iter().any(|key| fallible(&key.expr))
+        }
+        LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
+        LogicalPlan::Window { window_exprs, .. } => window_exprs
+            .iter()
+            .flat_map(|w| w.expressions())
+            .any(fallible),
+        other => other.any_direct_expr(&mut |e| fallible(e)),
+    };
+    own || plan.children().into_iter().any(reads_rows_fallibly)
 }
 
 #[stacksafe::stacksafe]
@@ -125,7 +188,10 @@ impl Rewrite {
             return super::dependent::DependentJoin::new(source, &inner, self)?
                 .eliminate(inner, self);
         }
-        if guard.is_none() && !needs_domain(&inner, false) {
+        // Restricting fallible row-level work to the outer bindings keeps an inner
+        // row or group that no outer row selects from raising an error.
+        let fallible = reads_rows_fallibly(&inner);
+        if guard.is_none() && !fallible && !needs_domain(&inner, false) {
             return self.pull(inner);
         }
         self.share_outer(outer);
@@ -133,7 +199,7 @@ impl Rewrite {
             outer.clone(),
             guard.cloned().into_iter().collect(),
         ));
-        let was_guarded = std::mem::replace(&mut self.guarded_domain, guard.is_some());
+        let was_guarded = std::mem::replace(&mut self.guarded_domain, guard.is_some() || fallible);
         let result = self.pull(inner);
         self.guarded_domain = was_guarded;
         self.domain_source = previous;

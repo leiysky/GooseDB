@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Preserve query results and errors in more optimizer rewrites. An unused projection, aggregate or window input that can fail is still evaluated, so `SELECT COUNT(*) FROM (SELECT 10 / v FROM t)` now reports division by zero for `v = 0`. A filter that can tell `-0.0` from `0.0`, such as a cast to text, stays above a floating-point `GROUP BY` or `PARTITION BY` key instead of changing the group's aggregates. A scalar subquery in a later `COALESCE` argument or in an aggregate argument with `FILTER` runs only for rows that reach it. A correlated subquery whose row-level expressions can fail reads only the inner rows that some outer row selects.
+
 - Upgrade the native `.goose` v1 columnar format with configurable row-aligned pages (default 4,096 rows), extensible `PGI1` per-page zone-map indexes with byte-capped `SubBlocks` (`<= 1 MiB`) for large binary/string values, adaptive encodings (`ForBitPack`, `DeltaBitPack`, `DictBitPack`, `Rle`, `Constant`, pure-Rust `Fsst` with encoded-domain `Eq` and prefix `LIKE` pushdown), zero-copy column-major SoA FlatBuffers catalog metadata (`catalog.fbs`) with 7 minimal 64-bit physical types, Unix nanosecond timestamps, optional `sort_keys`/`page_rows`, table-level merged 1024-register HLL summaries, 64 KiB gap-coalesced range reads, and 80-byte superblocks with `incompat_features` / `ro_compat_features` guards that reject unsupported versions, features, or corrupted catalogs without rolling back to stale generations.
 
 - Group repeated string labels from a unique inner-join build side by dictionary code. On 16 cores, single-process TPC-DS SF100 query 47 saved a median of 166 ms (7.0%) across three paired cold runs.
