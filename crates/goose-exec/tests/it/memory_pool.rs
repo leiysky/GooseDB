@@ -2708,3 +2708,100 @@ fn abandoned_tail_queues_stop_peers_and_release_prepaid_memory() {
             .expect("scan drivers did not terminate");
     }
 }
+
+#[test]
+fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
+    use goose_ir::AggFunc;
+    use goose_ir::Expr;
+
+    const GROUPS: i64 = 8_000;
+    const BASE: i64 = 1_i64 << 54;
+    const LIMIT: usize = 192 * 1024;
+    let input = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let stddev_expr = Expr::Aggregate {
+        func: AggFunc::StddevSampCentered,
+        args: vec![col("v")],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Float64,
+    };
+    let output = Schema::new(vec![
+        input.field(0).clone(),
+        Field::new("dev", DataType::Float64, true),
+    ]);
+    // Four interleaved passes so every group spans multiple batches:
+    // - k = 0: all NULLs (n = 0) -> NULL
+    // - k = 1: single non-null + 3 NULLs (n = 1) -> NULL
+    // - k >= 2: four values BASE + [0, 2, 4, 6] -> exact sample stddev = sqrt(20 / 3)
+    let mut batches = Vec::new();
+    for pass in 0..4_i64 {
+        for start in (0..GROUPS).step_by(512) {
+            let end = (start + 512).min(GROUPS);
+            let keys = (start..end).map(ScalarValue::Int64).collect::<Vec<_>>();
+            let vals = (start..end)
+                .map(|k| match (k, pass) {
+                    (0, _) => ScalarValue::Null(DataType::Int64),
+                    (1, 0) => ScalarValue::Int64(BASE),
+                    (1, _) => ScalarValue::Null(DataType::Int64),
+                    _ => ScalarValue::Int64(BASE + pass * 2),
+                })
+                .collect::<Vec<_>>();
+            batches.push(make_batch(&input, vec![keys, vals]));
+        }
+    }
+    let catalog = memory_catalog("t", &input, batches);
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", input.clone()),
+        }),
+        group_exprs: vec![col("k")],
+        aggr_exprs: vec![stddev_expr.alias("dev")],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: HashAggMode::Single,
+        schema: output,
+    };
+    let config = ExecutionConfig::default()
+        .with_num_drivers(3)
+        .with_morsel_size(1024)
+        .with_batch_size(256);
+    let dir = crate::common::TestDir::new("centered_int_stddev_spill");
+    let pool = MemoryPool::new(LIMIT);
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
+    let (res, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+    assert!(
+        profile.spilled_bytes > 0,
+        "tight memory pool must spill 4-column centered stddev partial state to disk"
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let mut rows: Vec<_> = res
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows).map(|r| (b.column(0).get_scalar(r), b.column(1).get_scalar(r)))
+        })
+        .collect();
+    rows.sort_by_key(|(k, _)| k.as_integer().unwrap());
+    assert_eq!(rows.len(), GROUPS as usize);
+    let expected = (20.0_f64 / 3.0).sqrt();
+    for (k, val) in rows {
+        match k.as_integer().unwrap() {
+            0 | 1 => assert_eq!(val, ScalarValue::Null(DataType::Float64)),
+            key => {
+                let ScalarValue::Float64(got) = val else {
+                    panic!("expected Float64 for key {key}, got {val:?}");
+                };
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "key {key}: got {got}, expected {expected}"
+                );
+            }
+        }
+    }
+}

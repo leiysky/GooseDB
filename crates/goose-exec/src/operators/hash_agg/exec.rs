@@ -75,8 +75,10 @@ fn agg_entry_bytes(spec: &AggSpec) -> usize {
             _ => 17,
         },
         AggFunc::Avg if matches!(spec.input_type, DataType::Decimal(..)) => 40,
+        AggFunc::Avg if spec.has_int_avg_state() => 24,
         AggFunc::Avg => 16,
         AggFunc::StddevSamp => 24,
+        AggFunc::StddevSampCentered if spec.has_int_centered_stddev_state() => 32,
         AggFunc::Min | AggFunc::Max => key_entry_bytes(&spec.output_type).max(8) + 1,
         AggFunc::ApproxCountDistinct => 1 << spec.hll_precision(),
         _ => 64,
@@ -737,7 +739,15 @@ impl HashAggExec {
             if spec.output_type != *out_dt {
                 return false;
             }
-            if spec.func.uses_moments() {
+            if spec.has_int_centered_stddev_state() {
+                if input_schema.field(pos).data_type != DataType::Int64
+                    || input_schema.field(pos + 1).data_type != DataType::Int64
+                    || input_schema.field(pos + 2).data_type != DataType::Float64
+                    || input_schema.field(pos + 3).data_type != DataType::Float64
+                {
+                    return false;
+                }
+            } else if spec.func.uses_moments() {
                 if input_schema.field(pos).data_type != DataType::Binary {
                     return false;
                 }

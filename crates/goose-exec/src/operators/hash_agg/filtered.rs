@@ -319,7 +319,8 @@ fn arguments_with_programs<'a>(
             .as_ref()
             .map(|pred| predicate_mask(pred, batch, &mut masks, &mut evaluate))
             .transpose()?;
-        let extended = spec.func.is_extended() && !spec.distinct;
+        let extended =
+            spec.func.is_extended() && !spec.distinct && !spec.has_int_centered_stddev_state();
         if extended || selected.is_some() {
             let value = |expr: Option<&Expr>, dt: &DataType| match (expr, &selected) {
                 (None, _) => Ok(Value::Literal(ScalarValue::Int64(1))),

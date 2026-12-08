@@ -612,8 +612,10 @@ impl<'a> KeyColReader<'a> {
 pub(super) enum StoredKeyCol {
     Fixed {
         values: goose_vector::FixedColumnBuilder,
-        /// Bounds proved for previous signed 64-bit keys used by packed grouping.
-        u31_ok: bool,
+        /// Bitwise OR of all non-null signed 64-bit keys seen so far; branchless
+        /// proof of `U8` (`<= 0xFF`), `U16` (`<= 0xFFFF`), or `U31` (`< 2^31`).
+        or_bits: u64,
+        /// Whether all non-null signed 64-bit keys fit in signed `i32`.
         i32_ok: bool,
         signed64: bool,
     },
@@ -670,7 +672,7 @@ impl StoredKeyCol {
         if let Some(values) = goose_vector::FixedColumnBuilder::with_capacity(dt, 0) {
             Self::Fixed {
                 values,
-                u31_ok: true,
+                or_bits: 0,
                 i32_ok: true,
                 signed64: matches!(dt, DataType::Int64 | DataType::TimestampMicros),
             }
@@ -707,16 +709,19 @@ impl StoredKeyCol {
         let Self::Fixed {
             values,
             signed64,
-            u31_ok,
+            or_bits,
             i32_ok,
         } = self
         else {
             unreachable!()
         };
-        if let Some(v) = value.filter(|&v| *signed64 && v >= 1 << 31) {
-            *u31_ok = false;
-            let v = v as i64;
-            *i32_ok &= v == i64::from(v as i32);
+        if let Some(v) = value {
+            let bits = v as u64;
+            *or_bits |= bits;
+            if *signed64 && bits >= 1 << 31 {
+                let sv = bits as i64;
+                *i32_ok &= sv == i64::from(sv as i32);
+            }
         }
         values.push(value);
     }
@@ -1172,7 +1177,11 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         }
         let target = ((self.num_groups + extra) * 10 / 7 + 1).next_power_of_two();
         if target > self.slots.len() {
-            self.rehash_to(target);
+            if self.num_groups == 0 {
+                self.slots = vec![u32::MAX; target];
+            } else {
+                self.rehash_to(target);
+            }
         }
         self.reserve_payload(extra);
     }

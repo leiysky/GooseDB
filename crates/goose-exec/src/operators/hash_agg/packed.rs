@@ -16,13 +16,17 @@
 //! Both drivers and exchanged partitions retain ordinary columns for output and merge.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IntEnc {
-    Full,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum IntEnc {
+    /// `Int64`/`TimestampMicros` known in `[0, 2^8 - 1]` — occupies 8 value bits.
+    U8,
+    /// `Int64`/`TimestampMicros` known in `[0, 2^16 - 1]` — occupies 16 value bits.
+    U16,
     /// `Int64`/`TimestampMicros` known in `[0, 2^31 - 1]` — occupies 31 value bits.
     U31,
     /// `Int64`/`TimestampMicros` known in `[i32::MIN, i32::MAX]` — occupies 32 value bits.
     I32,
+    Full,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,11 +56,17 @@ pub(super) struct Packed {
 fn i64_slice_enc(values: &[i64], nulls: Option<&Bitmap>) -> IntEnc {
     match nulls {
         None => {
-            let mut hi_u31 = 0u64;
+            let mut bits = 0u64;
             for &v in values {
-                hi_u31 |= (v as u64) >> 31;
+                bits |= v as u64;
             }
-            if hi_u31 == 0 {
+            if bits < (1u64 << 8) {
+                return IntEnc::U8;
+            }
+            if bits < (1u64 << 16) {
+                return IntEnc::U16;
+            }
+            if bits < (1u64 << 31) {
                 return IntEnc::U31;
             }
             let mut diff_i32 = 0i64;
@@ -71,31 +81,55 @@ fn i64_slice_enc(values: &[i64], nulls: Option<&Bitmap>) -> IntEnc {
         }
         Some(bm) if bm.all_set() => i64_slice_enc(values, None),
         Some(bm) => {
-            let mut u31_ok = true;
+            let mut bits = 0u64;
             let mut i32_ok = true;
             for (r, &v) in values.iter().enumerate() {
-                if bm.is_set(r) && (v as u64) >= (1u64 << 31) {
-                    u31_ok = false;
+                if bm.is_set(r) {
+                    bits |= v as u64;
                     if (v as i32 as i64) != v {
                         i32_ok = false;
                         break;
                     }
                 }
             }
-            if u31_ok {
-                IntEnc::U31
-            } else if i32_ok {
-                IntEnc::I32
-            } else {
+            if !i32_ok {
                 IntEnc::Full
+            } else if bits < (1u64 << 8) {
+                IntEnc::U8
+            } else if bits < (1u64 << 16) {
+                IntEnc::U16
+            } else if bits < (1u64 << 31) {
+                IntEnc::U31
+            } else {
+                IntEnc::I32
             }
         }
     }
 }
 
 #[inline]
-fn i64_scalar_enc(v: i64) -> IntEnc {
-    if (v as u64) < (1u64 << 31) {
+pub(super) fn int_enc_from_bits(or_bits: u64, i32_ok: bool) -> IntEnc {
+    if or_bits < (1u64 << 8) {
+        IntEnc::U8
+    } else if or_bits < (1u64 << 16) {
+        IntEnc::U16
+    } else if or_bits < (1u64 << 31) {
+        IntEnc::U31
+    } else if i32_ok {
+        IntEnc::I32
+    } else {
+        IntEnc::Full
+    }
+}
+
+#[inline]
+pub(super) fn i64_scalar_enc(v: i64) -> IntEnc {
+    let u = v as u64;
+    if u < (1u64 << 8) {
+        IntEnc::U8
+    } else if u < (1u64 << 16) {
+        IntEnc::U16
+    } else if u < (1u64 << 31) {
         IntEnc::U31
     } else if (v as i32 as i64) == v {
         IntEnc::I32
@@ -105,12 +139,8 @@ fn i64_scalar_enc(v: i64) -> IntEnc {
 }
 
 #[inline]
-fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
-    match (a, b) {
-        (IntEnc::Full, _) | (_, IntEnc::Full) => IntEnc::Full,
-        (IntEnc::I32, _) | (_, IntEnc::I32) => IntEnc::I32,
-        (IntEnc::U31, IntEnc::U31) => IntEnc::U31,
-    }
+pub(super) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
+    a.max(b)
 }
 
 // Three bytes and their length fit in 26 bits. Normalize unused inline
@@ -219,22 +249,20 @@ impl Layout {
                         KeyColReader::Const(
                             ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v),
                         ) => i64_scalar_enc(*v),
-                        KeyColReader::Const(ScalarValue::Null(_)) => IntEnc::U31,
+                        KeyColReader::Const(ScalarValue::Null(_)) => IntEnc::U8,
                         _ => IntEnc::Full,
                     };
                     for t in tables {
-                        if let StoredKeyCol::Fixed { u31_ok, i32_ok, .. } = &t.keys.key_cols[i] {
-                            let te = if *u31_ok {
-                                IntEnc::U31
-                            } else if *i32_ok {
-                                IntEnc::I32
-                            } else {
-                                IntEnc::Full
-                            };
-                            enc = widen_enc(enc, te);
+                        if let StoredKeyCol::Fixed {
+                            or_bits, i32_ok, ..
+                        } = &t.keys.key_cols[i]
+                        {
+                            enc = widen_enc(enc, int_enc_from_bits(*or_bits, *i32_ok));
                         }
                     }
                     let w = match enc {
+                        IntEnc::U8 => 8,
+                        IntEnc::U16 => 16,
                         IntEnc::U31 => 31,
                         IntEnc::I32 => 32,
                         IntEnc::Full => 64,
@@ -292,6 +320,51 @@ impl Layout {
                 enc,
             });
         }
+        // Only narrow signed 64-bit keys to U8/U16 when doing so actually fits the
+        // layout into a smaller word tier (`<= 64` vs `> 64`, or `<= 128` vs unpacked).
+        // Otherwise promote U8/U16 to U31 up front so high-cardinality streams never
+        // trigger mid-partition layout widening and key refills for zero tier gain.
+        let mut u31_bits = 0u32;
+        let mut has_narrow = false;
+        for (i, field) in fields.iter().enumerate() {
+            let cur_end = field
+                .null_bit
+                .unwrap_or_else(|| fields.get(i + 1).map_or(bits, |f| f.offset));
+            let cur_w = cur_end - field.offset;
+            let w = if matches!(field.enc, IntEnc::U8 | IntEnc::U16) {
+                has_narrow = true;
+                31
+            } else {
+                cur_w
+            };
+            u31_bits += w + u32::from(field.null_bit.is_some());
+        }
+        if has_narrow && ((bits <= 64 && u31_bits <= 64) || (bits > 64 && u31_bits <= 128)) {
+            let mut next_bits = 0u32;
+            let field_count = fields.len();
+            for i in 0..field_count {
+                let cur_end = fields[i]
+                    .null_bit
+                    .unwrap_or_else(|| fields.get(i + 1).map_or(bits, |f| f.offset));
+                let cur_w = cur_end - fields[i].offset;
+                let has_null = fields[i].null_bit.is_some();
+                let (w, enc) = if matches!(fields[i].enc, IntEnc::U8 | IntEnc::U16) {
+                    (31, IntEnc::U31)
+                } else {
+                    (cur_w, fields[i].enc)
+                };
+                let offset = next_bits;
+                next_bits += w;
+                let null_bit = has_null.then_some(next_bits);
+                next_bits += u32::from(has_null);
+                fields[i] = FieldBits {
+                    offset,
+                    null_bit,
+                    enc,
+                };
+            }
+            bits = next_bits;
+        }
         Some(Self { fields, bits })
     }
 }
@@ -341,9 +414,10 @@ fn encode<T: Word>(out: &mut [T], field: FieldBits, reader: &KeyColReader<'_>) {
             column(out, field, *nulls, |r| values[r] as u32 as u128)
         }
         KeyColReader::I64 { values, nulls } => match field.enc {
-            IntEnc::U31 => column(out, field, *nulls, |r| values[r] as u64 as u128),
+            IntEnc::U8 | IntEnc::U16 | IntEnc::U31 | IntEnc::Full => {
+                column(out, field, *nulls, |r| values[r] as u64 as u128)
+            }
             IntEnc::I32 => column(out, field, *nulls, |r| values[r] as i32 as u32 as u128),
-            IntEnc::Full => column(out, field, *nulls, |r| values[r] as u64 as u128),
         },
         KeyColReader::Boolean { values, nulls } => {
             column(out, field, *nulls, |r| u128::from(values.is_set(r)))
@@ -370,7 +444,7 @@ fn encode<T: Word>(out: &mut [T], field: FieldBits, reader: &KeyColReader<'_>) {
                 ScalarValue::Boolean(v) => u128::from(*v),
                 ScalarValue::Int32(v) | ScalarValue::Date32(v) => *v as u32 as u128,
                 ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => match field.enc {
-                    IntEnc::U31 | IntEnc::Full => *v as u64 as u128,
+                    IntEnc::U8 | IntEnc::U16 | IntEnc::U31 | IntEnc::Full => *v as u64 as u128,
                     IntEnc::I32 => *v as i32 as u32 as u128,
                 },
                 ScalarValue::Float32(v) => canonical_f32_bits(*v).into(),
@@ -733,15 +807,22 @@ impl GenericAggTable {
                 StoredKeyCol::Fixed {
                     values,
                     signed64,
-                    u31_ok,
+                    or_bits,
                     i32_ok,
                 } => {
-                    values.extend_words(words.inspect(|key| {
-                        if let Some(v) = key.filter(|&v| *signed64 && v >= 1 << 31) {
-                            *u31_ok = false;
-                            *i32_ok &= (v as i64) == (v as i32 as i64);
+                    if *signed64 {
+                        match field.enc {
+                            IntEnc::U8 => *or_bits |= 0xFF,
+                            IntEnc::U16 => *or_bits |= 0xFFFF,
+                            IntEnc::U31 => *or_bits |= (1u64 << 31) - 1,
+                            IntEnc::I32 => *or_bits |= 1u64 << 31,
+                            IntEnc::Full => {
+                                *or_bits = u64::MAX;
+                                *i32_ok = false;
+                            }
                         }
-                    }));
+                    }
+                    values.extend_words(words);
                 }
                 StoredKeyCol::Bytes {
                     views,
@@ -937,7 +1018,7 @@ mod tests {
             }
         }
 
-        // Triple of nullable U31 Int64s (e.g. year, item_sk, customer_sk) packs into 128 bits.
+        // Triple of small/medium Int64s (U16 + U8 + nullable U31 = 56 bits) packs into u64.
         let mut triple = GenericAggTable::new(vec![Int64, Int64, Int64], Arc::new(vec![]), 16);
         let cols = [
             Vector::from_scalars(
@@ -958,11 +1039,106 @@ mod tests {
         let packed = Packed::batch(std::slice::from_ref(&triple), &readers, 2, None);
         assert!(matches!(
             packed.as_ref().map(|p| &p.words),
-            Some(Words::Large(_))
+            Some(Words::Small(_))
         ));
         let mut gids = Vec::new();
         triple.probe_batch(packed.as_ref(), &readers, &[7, 7], &[], &mut gids);
         assert_eq!(gids, vec![0, 1]);
+
+        // Widening the first two columns to U31 promotes the triple smoothly to u128
+        // while still matching previously stored U16/U8 keys.
+        let wide_cols = [
+            Vector::from_scalars(
+                &Int64,
+                &[ScalarValue::Int64(2000), ScalarValue::Int64(100_000)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &Int64,
+                &[ScalarValue::Int64(42), ScalarValue::Int64(100_000)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &Int64,
+                &[ScalarValue::Int64(1_500_000), ScalarValue::Int64(1_500_000)],
+            )
+            .unwrap(),
+        ];
+        let wide_res: Vec<_> = wide_cols.iter().map(ResolvedKeyVec::from_vector).collect();
+        let wide_readers: Vec<_> = wide_res.iter().map(ResolvedKeyVec::as_reader).collect();
+        let wide_packed = Packed::batch(std::slice::from_ref(&triple), &wide_readers, 2, None);
+        assert!(matches!(
+            wide_packed.as_ref().map(|p| &p.words),
+            Some(Words::Large(_))
+        ));
+        gids.clear();
+        triple.probe_batch(wide_packed.as_ref(), &wide_readers, &[7, 7], &[], &mut gids);
+        assert_eq!(gids, vec![1, 2]);
+
+        // 5-column Int64 key with narrow domains (U16 + U31 + U8 + U8 + U16 = 79 bits)
+        // packs into u128 instead of falling back to unpacked generic probing.
+        let mut five = GenericAggTable::new(vec![Int64; 5], Arc::new(vec![]), 16);
+        let five_cols = [
+            Vector::from_scalars(
+                &Int64,
+                &[ScalarValue::Int64(2001), ScalarValue::Int64(2001)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &Int64,
+                &[
+                    ScalarValue::Int64(10_001_001),
+                    ScalarValue::Int64(10_001_001),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(5), ScalarValue::Int64(6)]).unwrap(),
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(3), ScalarValue::Int64(3)]).unwrap(),
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(420), ScalarValue::Int64(420)])
+                .unwrap(),
+        ];
+        let five_res: Vec<_> = five_cols.iter().map(ResolvedKeyVec::from_vector).collect();
+        let five_readers: Vec<_> = five_res.iter().map(ResolvedKeyVec::as_reader).collect();
+        let five_packed = Packed::batch(std::slice::from_ref(&five), &five_readers, 2, None);
+        assert!(matches!(
+            five_packed.as_ref().map(|p| &p.words),
+            Some(Words::Large(_))
+        ));
+        gids.clear();
+        five.probe_batch(
+            five_packed.as_ref(),
+            &five_readers,
+            &[11, 12],
+            &[],
+            &mut gids,
+        );
+        assert_eq!(gids, vec![0, 1]);
+
+        // 2-column Int64 pair with small values already fits in Words::Small under U31,
+        // so it must promote directly to U31 and keep an identical layout when larger
+        // U31 values arrive (no mid-partition refill).
+        let mut pair = GenericAggTable::new(vec![Int64, Int64], Arc::new(vec![]), 16);
+        let small_pair = [
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(1), ScalarValue::Int64(2)]).unwrap(),
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(10), ScalarValue::Int64(20)])
+                .unwrap(),
+        ];
+        let sp_res: Vec<_> = small_pair.iter().map(ResolvedKeyVec::from_vector).collect();
+        let sp_readers: Vec<_> = sp_res.iter().map(ResolvedKeyVec::as_reader).collect();
+        let sp_packed = Packed::batch(std::slice::from_ref(&pair), &sp_readers, 2, None).unwrap();
+        assert!(matches!(sp_packed.words, Words::Small(_)));
+        assert!(sp_packed.layout.fields[0].enc == IntEnc::U31);
+        assert!(sp_packed.layout.fields[1].enc == IntEnc::U31);
+        gids.clear();
+        pair.probe_batch(Some(&sp_packed), &sp_readers, &[1, 2], &[], &mut gids);
+        let big_pair = [
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(500_000)]).unwrap(),
+            Vector::from_scalars(&Int64, &[ScalarValue::Int64(900_000)]).unwrap(),
+        ];
+        let bp_res: Vec<_> = big_pair.iter().map(ResolvedKeyVec::from_vector).collect();
+        let bp_readers: Vec<_> = bp_res.iter().map(ResolvedKeyVec::as_reader).collect();
+        let bp_packed = Packed::batch(std::slice::from_ref(&pair), &bp_readers, 1, None).unwrap();
+        assert!(bp_packed.layout == sp_packed.layout);
     }
 
     #[test]
