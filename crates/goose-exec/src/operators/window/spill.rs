@@ -271,8 +271,8 @@ impl WindowStage<'_> {
         }
         if !spill {
             let mut work_charge = self.charge();
-            let drop_input_early =
-                self.runtime.is_none() || self.pool.as_ref().is_none_or(|p| !p.is_bounded());
+            let drop_input_early = (self.runtime.is_none() && !compact_rank)
+                || self.pool.as_ref().is_none_or(|p| !p.is_bounded());
             let mut result =
                 self.memory_result(&mut buffered, 0, drop_input_early, &mut work_charge);
             let mut already_filtered = true;
@@ -280,6 +280,7 @@ impl WindowStage<'_> {
                 .as_ref()
                 .is_err_and(|err| err.code == ErrorCode::MemoryLimitExceeded)
                 && compact_rank
+                && !buffered.is_empty()
                 && rows <= u32::MAX as usize
                 && buffered.iter().all(|batch| batch.selection.is_none())
             {
@@ -2813,5 +2814,150 @@ mod tests {
         assert_eq!(pool.reserved_bytes(), 0);
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounded_pool_compact_rank_never_silently_drops_input_on_oom() {
+        let n = 2_048usize;
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..4usize)
+                    .map(|i| ScalarValue::Utf8(format!("p{i}_{}", "x".repeat(2_000))))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let indices: Vec<u32> = (0..n).map(|r| (r % 4) as u32).collect();
+        let ord_vals: Vec<ScalarValue> = (0..n).map(|r| ScalarValue::Int64(r as i64)).collect();
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("part", DataType::Utf8, false),
+            Field::new("ord", DataType::Int64, false),
+        ]));
+        let batch = RowVector::new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                    indices: goose_vector::AlignedBuffer::from_slice(&indices),
+                    values: Arc::clone(&labels),
+                    nulls: None,
+                })),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ord_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("part")],
+            order_by: vec![SortExpr {
+                expr: col("ord"),
+                asc: true,
+                nulls_first: false,
+            }],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }];
+        let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input_schema).unwrap());
+        let config = ExecutionConfig::default().with_num_drivers(2);
+
+        let collect_rows = |stream: BatchStream| -> Vec<(String, i64, i64)> {
+            let mut out = Vec::new();
+            while let Some(b) = stream.next_batch().unwrap() {
+                let b = b.compact();
+                for r in 0..b.num_rows {
+                    let ScalarValue::Utf8(p) = b.column(0).get_scalar(r) else {
+                        panic!("expected Utf8 part");
+                    };
+                    let ScalarValue::Int64(o) = b.column(1).get_scalar(r) else {
+                        panic!("expected Int64 ord");
+                    };
+                    let ScalarValue::Int64(rk) = b.column(2).get_scalar(r) else {
+                        panic!("expected Int64 rk");
+                    };
+                    out.push((p, o, rk));
+                }
+            }
+            out.sort();
+            out
+        };
+
+        // Reference result under unbounded pool.
+        let mut ref_buf =
+            SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "ref_in");
+        ref_buf.push(batch.clone()).unwrap();
+        let ref_stream = execute_stream(
+            ref_buf.finish().unwrap(),
+            Arc::clone(&input_schema),
+            &exprs,
+            None,
+            Arc::clone(&out_schema),
+            &config,
+            None,
+            None,
+            OperatorMetrics::new_arc(),
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let expected = collect_rows(ref_stream);
+        assert_eq!(expected.len(), n);
+
+        // Sweep bounded pool budgets (no spill runtime) across the window between
+        // `work_bytes` admission and post-`concat_batches` `charge_vector` OOM so that
+        // any failure after `drop_input_early` would have cleared `buffered` is exercised.
+        // Every budget must either produce exact `expected` rows or return
+        // `MemoryLimitExceeded` — NEVER silently return 0 rows.
+        let mut saw_oom_or_fallback = false;
+        for kib in [128, 256, 320, 352, 368, 384, 400, 416, 448, 512] {
+            let pool = MemoryPool::new(kib * 1024);
+            let mut buf = SpillableBatchBuffer::new(
+                Some(pool.clone()),
+                None,
+                OperatorMetrics::new_arc(),
+                "bounded_in",
+            );
+            buf.push(batch.clone()).unwrap();
+            let res = execute_stream(
+                buf.finish().unwrap(),
+                Arc::clone(&input_schema),
+                &exprs,
+                None,
+                Arc::clone(&out_schema),
+                &config,
+                Some(pool.clone()),
+                None,
+                OperatorMetrics::new_arc(),
+                None,
+                None,
+                &|| Ok(()),
+            );
+            match res {
+                Ok(stream) => {
+                    let got = collect_rows(stream);
+                    assert_eq!(
+                        got.len(),
+                        expected.len(),
+                        "bounded-pool ({kib} KiB) compact_rank returned wrong row count"
+                    );
+                    assert!(
+                        got == expected,
+                        "bounded-pool ({kib} KiB) compact_rank returned mismatched rows"
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+                    saw_oom_or_fallback = true;
+                }
+            }
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+        assert!(
+            saw_oom_or_fallback,
+            "sweep must exercise MemoryLimitExceeded"
+        );
     }
 }
