@@ -82,28 +82,63 @@ impl HttpTransport for SigningTransport {
     }
 }
 
+/// Upper bound on an error body buffered to classify an authentication rejection.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Error codes that report a credential the resolver can replace. Other
+/// rejections, such as a denied policy or a bad signature, are permanent.
+fn refreshable_code(status: StatusCode, code: &str) -> bool {
+    match status {
+        StatusCode::BAD_REQUEST => matches!(code, "ExpiredToken" | "TokenRefreshRequired"),
+        StatusCode::FORBIDDEN => matches!(code, "ExpiredToken" | "InvalidToken" | "RequestExpired"),
+        _ => false,
+    }
+}
+
+/// Reads the `Code` element of an XML error body or the `code`/`__type`
+/// member of a JSON error body.
+fn error_code(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct XmlError {
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct JsonError {
+        #[serde(alias = "Code", alias = "__type")]
+        code: String,
+    }
+    let text = std::str::from_utf8(body).ok()?.trim_start();
+    if text.starts_with('{') {
+        let code = serde_json::from_str::<JsonError>(text).ok()?.code;
+        // A JSON `__type` may carry a namespace prefix such as `prefix#Code`.
+        return Some(code.rsplit('#').next().unwrap_or_default().to_owned());
+    }
+    quick_xml::de::from_str::<XmlError>(text)
+        .ok()
+        .map(|err| err.code)
+}
+
 impl HttpTransport for WorkloadTransport {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        // At most one replay: a credential that is still rejected after a
+        // refresh is returned to the caller as a permanent failure.
         for attempt in 0..2 {
             let mut response = self.inner.fetch(request.clone()).await?;
             if attempt == 1 {
                 return Ok(response);
             }
-            match response.status() {
+            let status = response.status();
+            match status {
                 StatusCode::UNAUTHORIZED => (),
-                StatusCode::BAD_REQUEST => {
-                    #[derive(serde::Deserialize)]
-                    struct AwsError {
-                        #[serde(rename = "Code")]
-                        code: String,
-                    }
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => {
                     let mut bytes = Vec::new();
                     loop {
                         let chunk = response.body_mut().read().await?;
                         if chunk.is_empty() {
                             break;
                         }
-                        if chunk.len() > 64 * 1024 - bytes.len() {
+                        if chunk.len() > MAX_ERROR_BODY_BYTES - bytes.len() {
                             return Err(opendal::Error::new(
                                 opendal::ErrorKind::Unexpected,
                                 "S3 error response exceeds size limit",
@@ -111,9 +146,9 @@ impl HttpTransport for WorkloadTransport {
                         }
                         bytes.extend_from_slice(&chunk.to_bytes());
                     }
-                    let expired = quick_xml::de::from_reader::<_, AwsError>(bytes.as_slice())
-                        .is_ok_and(|err| err.code == "ExpiredToken");
-                    if !expired {
+                    let refresh =
+                        error_code(&bytes).is_some_and(|code| refreshable_code(status, &code));
+                    if !refresh {
                         let len = bytes.len() as u64;
                         let body = Buffer::from(bytes);
                         return Ok(

@@ -497,6 +497,7 @@ impl IcebergTableWriter {
             is_v3.then_some(total_rows),
         );
 
+        artifacts.sync()?;
         write_metadata_and_hint(&meta_dir, 1, &metadata, None)?;
         artifacts.paths.clear();
         Ok(())
@@ -519,17 +520,27 @@ impl IcebergTableWriter {
             partition_by,
             staged_files,
             mode,
+            false,
             &SinkOptions::default().with_format_version(requested_format_version),
             &StorageCredentials::default(),
         )
     }
 
+    /// Commits staged files while the caller holds the table's sink lock.
+    ///
+    /// With `error_if_exists`, an existing table is checked under that lock and the
+    /// commit fails with a CAS conflict before any staged file moves.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the remote commit entry point plus the create-only flag"
+    )]
     pub(crate) fn commit_parquet_files_locked(
         table_dir: &Path,
         schema: &Schema,
         partition_by: &[String],
         staged_files: &[IcebergStagedFile],
         mode: IcebergCommitMode,
+        error_if_exists: bool,
         options: &SinkOptions,
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
@@ -556,6 +567,12 @@ impl IcebergTableWriter {
                 None => None,
             }
         };
+        if catalog.is_none() && error_if_exists && existing_uri.is_some() {
+            return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                "Iceberg table already exists at {}",
+                table_dir.display()
+            ))));
+        }
         if catalog.is_none()
             && existing_uri.is_none()
             && !crate::sink::discover_parquet_files(table_dir)?.is_empty()
@@ -642,6 +659,7 @@ impl IcebergTableWriter {
             },
         )?;
 
+        artifacts.sync()?;
         if let Some(catalog) = catalog {
             let bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
             // Publication may succeed before its response is lost.
@@ -833,6 +851,7 @@ impl IcebergTableWriter {
                 partition_by,
                 staged_files,
                 mode,
+                error_if_exists,
                 options,
                 credentials,
             );
@@ -2078,10 +2097,13 @@ pub(crate) fn compute_partition_summaries(
     let mut summaries = Vec::with_capacity(ps.fields.len());
     for pf in &ps.fields {
         let mut contains_null = false;
+        let mut contains_nan = false;
         let mut min_v: Option<ScalarValue> = None;
         let mut max_v: Option<ScalarValue> = None;
         for entry in entries {
             match entry.data_file.partition.get(&pf.name) {
+                // NaN is unordered, so it is reported through `contains_nan` only.
+                Some(Some(sv)) if is_nan_scalar(sv) => contains_nan = true,
                 Some(Some(sv)) if !sv.is_null() => {
                     min_v = Some(match min_v {
                         Some(prev) if prev <= *sv => prev,
@@ -2099,12 +2121,20 @@ pub(crate) fn compute_partition_summaries(
         }
         summaries.push(PartitionFieldSummary {
             contains_null,
-            contains_nan: Some(false),
+            contains_nan: Some(contains_nan),
             lower_bound: min_v.as_ref().and_then(encode_iceberg_bound),
             upper_bound: max_v.as_ref().and_then(encode_iceberg_bound),
         });
     }
     Some(summaries)
+}
+
+fn is_nan_scalar(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float32(v) => v.is_nan(),
+        ScalarValue::Float64(v) => v.is_nan(),
+        _ => false,
+    }
 }
 
 fn delete_entry(params: DeleteEntryParams<'_>) -> ManifestEntry {
@@ -2138,6 +2168,24 @@ fn delete_entry(params: DeleteEntryParams<'_>) -> ManifestEntry {
 #[derive(Default)]
 pub(crate) struct CommitArtifacts {
     pub(crate) paths: Vec<PathBuf>,
+}
+
+impl CommitArtifacts {
+    /// Flushes every artifact and its directory entry to stable storage, so metadata
+    /// published afterwards never references a file a crash could lose.
+    fn sync(&self) -> exn::Result<(), IoError> {
+        let mut dirs = HashSet::new();
+        for path in &self.paths {
+            crate::local_io::sync_file(path).map_err(|e| crate::local_access_error(path, e))?;
+            if let Some(parent) = path.parent() {
+                if dirs.insert(parent) {
+                    crate::local_io::sync_parent_dir(path)
+                        .map_err(|e| crate::local_access_error(path, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CommitArtifacts {
@@ -2365,6 +2413,9 @@ pub(crate) fn write_metadata_and_hint(
         .map_err(|e| IoError::internal(format!("Failed to write {}: {e}", meta_tmp.display())))?;
     crate::local_io::AdmittedFile::write_file(&hint_tmp, version.to_string())
         .map_err(|e| IoError::internal(format!("Failed to write {}: {e}", hint_tmp.display())))?;
+    // Make the staged entries durable before the link and rename publish them.
+    crate::local_io::sync_parent_dir(&meta_tmp)
+        .map_err(|e| crate::local_access_error(&meta_tmp, e))?;
     let device = crate::local_io::Device::for_parent(&meta_path)
         .map_err(|e| crate::local_access_error(&meta_path, e))?;
     let _publish = device.acquire(0)?;
@@ -2376,6 +2427,10 @@ pub(crate) fn write_metadata_and_hint(
         IoError::internal(format!("Failed to publish {}: {e}", hint_path.display()))
     })?;
     pending.paths.pop();
+    // Persist the new metadata entry and hint. The commit is already visible here, so a failed
+    // directory sync is not reported: callers would otherwise delete the files it references.
+    // Every referenced file is durable, so a crash can at worst roll back to the prior version.
+    let _ = crate::local_io::sync_parent_dir(&hint_path);
     Ok(())
 }
 
@@ -2537,6 +2592,11 @@ fn compute_parquet_footer_stats_from_metadata(
     let mut mins: Vec<Option<ScalarValue>> = vec![None; schema.len()];
     let mut maxs: Vec<Option<ScalarValue>> = vec![None; schema.len()];
     let mut nulls: Vec<i64> = vec![0; schema.len()];
+    // A file-level bound or null count is only valid when every RowGroup reports it.
+    // Merging the RowGroups that do would narrow the bounds and prune matching rows.
+    let mut min_incomplete = vec![false; schema.len()];
+    let mut max_incomplete = vec![false; schema.len()];
+    let mut nulls_incomplete = vec![false; schema.len()];
     let mut col_sizes: Vec<i64> = vec![0; schema.len()];
     let mut val_counts: Vec<i64> = vec![0; schema.len()];
     let mut split_offsets = Vec::with_capacity(meta.num_row_groups());
@@ -2555,27 +2615,39 @@ fn compute_parquet_footer_stats_from_metadata(
             let col_meta = rg.column(file_idx);
             col_sizes[col_idx] += col_meta.compressed_size();
             val_counts[col_idx] += col_meta.num_values();
-            if let Some(cs) = extract_rg_col_stats_with_order(
+            let (min, max, null_count) = extract_rg_col_stats_with_order(
                 rg,
                 file_idx,
                 &schema.fields[col_idx].data_type,
                 Some(meta.file_metadata().column_order(file_idx)),
-            ) {
-                if let Some(nc) = cs.null_count {
-                    nulls[col_idx] += nc as i64;
-                }
-                if let Some(mn) = cs.min {
-                    mins[col_idx] = Some(match &mins[col_idx] {
-                        Some(prev) if *prev <= mn => prev.clone(),
+            )
+            .map_or((None, None, None), |cs| (cs.min, cs.max, cs.null_count));
+            let null_count = null_count.and_then(|nc| i64::try_from(nc).ok());
+            match null_count {
+                Some(nc) => nulls[col_idx] = nulls[col_idx].saturating_add(nc),
+                None => nulls_incomplete[col_idx] = true,
+            }
+            // A RowGroup known to hold only nulls has no bound to report.
+            let all_null = null_count.is_some_and(|nc| nc >= col_meta.num_values());
+            match min.filter(|v| !is_nan_scalar(v)) {
+                Some(mn) => {
+                    mins[col_idx] = Some(match mins[col_idx].take() {
+                        Some(prev) if prev <= mn => prev,
                         _ => mn,
                     });
                 }
-                if let Some(mx) = cs.max {
-                    maxs[col_idx] = Some(match &maxs[col_idx] {
-                        Some(prev) if *prev >= mx => prev.clone(),
+                None if !all_null => min_incomplete[col_idx] = true,
+                None => {}
+            }
+            match max.filter(|v| !is_nan_scalar(v)) {
+                Some(mx) => {
+                    maxs[col_idx] = Some(match maxs[col_idx].take() {
+                        Some(prev) if prev >= mx => prev,
                         _ => mx,
                     });
                 }
+                None if !all_null => max_incomplete[col_idx] = true,
+                None => {}
             }
         }
     }
@@ -2591,11 +2663,15 @@ fn compute_parquet_footer_stats_from_metadata(
         if col_idx < schema.len() {
             column_sizes.insert(fid, col_sizes[col_idx]);
             value_counts.insert(fid, val_counts[col_idx]);
-            null_map.insert(fid, nulls[col_idx]);
-            if let Some(mn) = mins[col_idx].as_ref().and_then(encode_iceberg_bound) {
+            if !nulls_incomplete[col_idx] {
+                null_map.insert(fid, nulls[col_idx]);
+            }
+            let min = mins[col_idx].as_ref().filter(|_| !min_incomplete[col_idx]);
+            if let Some(mn) = min.and_then(encode_iceberg_bound) {
                 lower.insert(fid, mn);
             }
-            if let Some(mx) = maxs[col_idx].as_ref().and_then(encode_iceberg_bound) {
+            let max = maxs[col_idx].as_ref().filter(|_| !max_incomplete[col_idx]);
+            if let Some(mx) = max.and_then(encode_iceberg_bound) {
                 upper.insert(fid, mx);
             }
         }
@@ -2633,7 +2709,7 @@ fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
             let sv = col.get_scalar(r);
             if sv.is_null() {
                 null_cnt += 1;
-            } else {
+            } else if !is_nan_scalar(&sv) {
                 min_v = Some(match min_v {
                     Some(prev) if prev <= sv => prev,
                     _ => sv.clone(),
@@ -2654,4 +2730,94 @@ fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
     }
 
     (lower, upper, nulls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_entry(partition: &[(&str, Option<ScalarValue>)]) -> ManifestEntry {
+        ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: None,
+            file_sequence_number: None,
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: "file:///table/data/part.parquet".into(),
+                file_format: "PARQUET".into(),
+                partition: partition
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+                record_count: 1,
+                file_size_in_bytes: 1,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }
+    }
+
+    #[test]
+    fn partition_summaries_report_nan_outside_bounds() {
+        let spec = PartitionSpec {
+            spec_id: 0,
+            fields: ["reading", "station"]
+                .iter()
+                .zip(1..)
+                .map(|(name, id)| PartitionField {
+                    source_id: id,
+                    field_id: 1000 + id,
+                    name: (*name).to_owned(),
+                    transform: "identity".into(),
+                })
+                .collect(),
+        };
+        let entries = [
+            (Some(ScalarValue::Float64(1.5)), 3),
+            (Some(ScalarValue::Float64(f64::NAN)), 7),
+            (Some(ScalarValue::Float64(-2.0)), 5),
+            (None, 4),
+        ]
+        .map(|(reading, station)| {
+            data_entry(&[
+                ("reading", reading),
+                ("station", Some(ScalarValue::Int64(station))),
+            ])
+        });
+        let summaries = compute_partition_summaries(Some(&spec), &entries).unwrap();
+        let reading = &summaries[0];
+        assert!(reading.contains_null);
+        assert_eq!(reading.contains_nan, Some(true));
+        assert_eq!(reading.lower_bound, Some((-2.0f64).to_le_bytes().to_vec()));
+        assert_eq!(reading.upper_bound, Some(1.5f64.to_le_bytes().to_vec()));
+        let station = &summaries[1];
+        assert!(!station.contains_null);
+        assert_eq!(station.contains_nan, Some(false));
+        assert_eq!(station.lower_bound, Some(3i64.to_le_bytes().to_vec()));
+        assert_eq!(station.upper_bound, Some(7i64.to_le_bytes().to_vec()));
+
+        let only_nan = [data_entry(&[(
+            "reading",
+            Some(ScalarValue::Float32(f32::NAN)),
+        )])];
+        let spec = PartitionSpec {
+            spec_id: 0,
+            fields: spec.fields[..1].to_vec(),
+        };
+        let summary = &compute_partition_summaries(Some(&spec), &only_nan).unwrap()[0];
+        assert_eq!(summary.contains_nan, Some(true));
+        assert!(!summary.contains_null);
+        assert_eq!(summary.lower_bound, None);
+        assert_eq!(summary.upper_bound, None);
+    }
 }

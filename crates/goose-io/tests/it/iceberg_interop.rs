@@ -1364,3 +1364,237 @@ fn shredded_variant_merges_residual_objects_and_nested_arrays() {
         )]]
     );
 }
+
+/// Writes two RowGroups of `(id, full)` and removes the `id` statistics from the
+/// second one, as a writer that skips statistics for some RowGroups would.
+fn write_partial_stats_parquet(path: &Path) {
+    use parquet::column::writer::ColumnWriter;
+    use parquet::file::metadata::ParquetMetaDataWriter;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let message =
+        parse_message_type("message r { OPTIONAL INT64 id; OPTIONAL INT64 full; }").unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(path).unwrap(),
+        Arc::new(message),
+        Arc::new(props),
+    )
+    .unwrap();
+    // Each RowGroup lists `(non-null values, definition levels)` for `id` and then `full`.
+    let both_present: [(&[i64], &[i16]); 2] = [(&[1, 2, 3], &[1, 1, 1]), (&[1, 2, 3], &[1, 1, 1])];
+    let with_null: [(&[i64], &[i16]); 2] = [(&[100, 200], &[1, 0, 1]), (&[4, 5], &[1, 0, 1])];
+    for columns in [both_present, with_null] {
+        let mut group = writer.next_row_group().unwrap();
+        for (values, levels) in columns {
+            let mut column = group.next_column().unwrap().unwrap();
+            let ColumnWriter::Int64ColumnWriter(w) = column.untyped() else {
+                unreachable!()
+            };
+            w.write_batch(values, Some(levels), None).unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+    }
+    let mut metadata = writer.close().unwrap().into_builder();
+    let mut groups = metadata.take_row_groups();
+    let mut second = groups.pop().unwrap().into_builder();
+    let mut columns = second.take_columns();
+    columns[0] = columns[0]
+        .clone()
+        .into_builder()
+        .clear_statistics()
+        .build()
+        .unwrap();
+    groups.push(second.set_column_metadata(columns).build().unwrap());
+    let metadata = metadata.set_row_groups(groups).build();
+    // Keep the generated pages and replace only the footer.
+    let mut bytes = std::fs::read(path).unwrap();
+    let end = bytes.len() - 8;
+    let footer_len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+    bytes.truncate(end - footer_len);
+    ParquetMetaDataWriter::new(&mut bytes, &metadata)
+        .finish()
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn int64_filter(column: &str, op: BinaryOp, value: i64) -> Expr {
+    Expr::BinaryExpr {
+        left: Box::new(goose_ir::col(column)),
+        op,
+        right: Box::new(goose_ir::lit(ScalarValue::Int64(value))),
+        data_type: DataType::Boolean,
+    }
+}
+
+#[test]
+fn manifest_omits_bounds_when_a_row_group_lacks_statistics() {
+    use goose_io::iceberg::manifest::encode_iceberg_bound;
+    use goose_io::iceberg::writer::IcebergCommitMode;
+    use goose_io::iceberg::writer::IcebergStagedFile;
+
+    let dir = unique_dir("partial-row-group-stats");
+    std::fs::create_dir_all(&dir).unwrap();
+    let staged_path = dir.join("staged.parquet");
+    write_partial_stats_parquet(&staged_path);
+    let reader = SerializedFileReader::new(PreadFile::open(&staged_path).unwrap()).unwrap();
+    assert_eq!(reader.metadata().num_row_groups(), 2);
+    assert!(reader
+        .metadata()
+        .row_group(0)
+        .column(0)
+        .statistics()
+        .is_some());
+    assert!(reader
+        .metadata()
+        .row_group(1)
+        .column(0)
+        .statistics()
+        .is_none());
+    assert!(reader
+        .metadata()
+        .row_group(1)
+        .column(1)
+        .statistics()
+        .is_some());
+    drop(reader);
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("full", DataType::Int64, true),
+    ]);
+    let table = dir.join("table");
+    IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[IcebergStagedFile {
+            bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
+            staged_path,
+            relative_name: "part.parquet".into(),
+            partition_values: HashMap::new(),
+            rows_written: 6,
+            remote_uri: None,
+            precomputed_stats: None,
+        }],
+        IcebergCommitMode::Overwrite,
+        2,
+    )
+    .unwrap();
+
+    let meta = IcebergTableMetadata::load_from_table_dir(&table).unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    let ml_path =
+        resolve_iceberg_path_with_location(&table, Some(&meta.location), &snap.manifest_list);
+    let mlist = read_manifest_list(&ml_path).unwrap();
+    let m_path =
+        resolve_iceberg_path_with_location(&table, Some(&meta.location), &mlist[0].manifest_path);
+    let entries = read_manifest_file(&m_path).unwrap();
+    assert_eq!(entries.len(), 1);
+    let file = &entries[0].data_file;
+    let (id, full) = (1, 2);
+    // The second RowGroup's `id` values (100, NULL, 200) are not covered by the
+    // first RowGroup's statistics, so no bound or null count may be published.
+    assert!(!file.lower_bounds.contains_key(&id));
+    assert!(!file.upper_bounds.contains_key(&id));
+    assert!(!file.null_value_counts.contains_key(&id));
+    assert_eq!(
+        file.lower_bounds.get(&full),
+        encode_iceberg_bound(&ScalarValue::Int64(1)).as_ref()
+    );
+    assert_eq!(
+        file.upper_bounds.get(&full),
+        encode_iceberg_bound(&ScalarValue::Int64(5)).as_ref()
+    );
+    assert_eq!(file.null_value_counts.get(&full), Some(&1));
+    assert_eq!(file.value_counts.get(&id), Some(&6));
+
+    let source = IcebergTableSource::open("partial", &table, None).unwrap();
+    for (filter, expected) in [
+        (int64_filter("id", BinaryOp::Gt, 50), 2),
+        (int64_filter("id", BinaryOp::Eq, 200), 1),
+        (goose_ir::is_null(goose_ir::col("id")), 1),
+        (int64_filter("full", BinaryOp::Gt, 4), 1),
+        (int64_filter("full", BinaryOp::Gt, 5), 0),
+    ] {
+        let rows = scan_all_rows(&source, None, std::slice::from_ref(&filter));
+        assert_eq!(rows.len(), expected, "{filter:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn local_error_if_exists_preserves_existing_table() {
+    use goose_io::credentials::StorageCredentials;
+    use goose_io::iceberg::writer::IcebergStagedFile;
+
+    let dir = unique_dir("local-error-if-exists");
+    let table = dir.join("table");
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    let batch = |value| {
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(value)]).unwrap(),
+            )],
+        )
+        .unwrap()
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let staged_file = |name: &str, value| {
+        let path = dir.join(name);
+        write_parquet_file(&path, &schema, &[batch(value)], 10).unwrap();
+        IcebergStagedFile {
+            bytes_written: std::fs::metadata(&path).unwrap().len(),
+            staged_path: path,
+            relative_name: name.to_owned(),
+            partition_values: HashMap::new(),
+            rows_written: 1,
+            remote_uri: None,
+            precomputed_stats: None,
+        }
+    };
+    let location = table.to_str().unwrap();
+    let commit = |file: &IcebergStagedFile| {
+        IcebergTableWriter::commit_parquet_files_location(
+            location,
+            &schema,
+            &[],
+            std::slice::from_ref(file),
+            SinkWriteMode::ErrorIfExists,
+            2,
+            &StorageCredentials::default(),
+        )
+    };
+    commit(&staged_file("first.parquet", 1)).unwrap();
+    let metadata_files = || {
+        let mut names: Vec<_> = std::fs::read_dir(table.join("metadata"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = metadata_files();
+
+    let second = staged_file("second.parquet", 2);
+    let error = commit(&second).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::CasConflict);
+    assert!(
+        second.staged_path.exists(),
+        "a rejected commit must not adopt staged files"
+    );
+    assert_eq!(metadata_files(), before);
+    let source = IcebergTableSource::open("existing", &table, None).unwrap();
+    assert_eq!(
+        scan_all_rows(&source, None, &[]),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

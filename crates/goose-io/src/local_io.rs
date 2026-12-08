@@ -107,6 +107,43 @@ pub(crate) fn read_dir(
     }))
 }
 
+/// Returns a unique hidden path next to `path` for staging an atomic replacement.
+pub(crate) fn sibling_temp_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
+    let mut temp = std::ffi::OsString::from(".");
+    temp.push(name);
+    temp.push(format!(".{}.tmp", crate::new_run_id()));
+    Ok(path.with_file_name(temp))
+}
+
+/// Flushes the contents of an existing file to stable storage.
+pub(crate) fn sync_file(path: &std::path::Path) -> io::Result<()> {
+    // Flushing a handle on Windows needs write access; opening for write keeps the contents.
+    let mut file = AdmittedFile::new(std::fs::OpenOptions::new().write(true).open(path)?)?;
+    file.sync_all()
+}
+
+/// Makes a create, rename or hard link of `path` durable by syncing its directory.
+/// Platforms without directory handles persist the entry with the file itself.
+pub(crate) fn sync_parent_dir(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Acquires a device slot for each actual file transfer, including BufWriter flushes.
 pub(crate) struct AdmittedFile {
     file: File,
@@ -134,8 +171,40 @@ impl AdmittedFile {
         file.read_to_end(&mut out)?;
         Ok(out)
     }
+    /// Writes `bytes` to `path` and flushes them to stable storage before returning.
     pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-        Self::create(path)?.write_all(bytes.as_ref())
+        let mut file = Self::create(path)?;
+        file.write_all(bytes.as_ref())?;
+        file.sync_all()
+    }
+    /// Durably replaces `path` with `bytes`. The data goes to a same-directory temporary
+    /// file that is synced and renamed over `path`, so a reader or a crash observes
+    /// either the previous file or all of `bytes`, never a truncated mix.
+    pub(crate) fn replace_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+        let temp = sibling_temp_path(path)?;
+        let published = Self::create_with(&temp, true).and_then(|mut file| {
+            file.write_all(bytes.as_ref())?;
+            file.sync_all()?;
+            drop(file);
+            let device = Device::for_parent(path)?;
+            let _permit = device
+                .acquire(0)
+                .map_err(|e| io::Error::other((*e).clone()))?;
+            std::fs::rename(&temp, path)
+        });
+        if let Err(error) = published {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        sync_parent_dir(path)
+    }
+    /// Flushes the file's data and metadata to stable storage.
+    pub(crate) fn sync_all(&mut self) -> io::Result<()> {
+        let _permit = self
+            .device
+            .acquire(0)
+            .map_err(|e| io::Error::other((*e).clone()))?;
+        self.file.sync_all()
     }
     pub(crate) fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
         Self::new(
@@ -240,6 +309,29 @@ mod tests {
         }
         crate::iceberg::writer::move_file(&staged, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replace_file_is_durable_and_never_exposes_a_partial_file() {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("version-hint.text");
+        AdmittedFile::replace_file(&target, b"1").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"1");
+        AdmittedFile::replace_file(&target, b"22").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"22");
+        // A replacement that cannot start leaves no temporary file behind.
+        assert!(AdmittedFile::replace_file(&dir.join("missing").join("file"), b"x").is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("version-hint.text")]);
+        AdmittedFile::write_file(&dir.join("manifest.avro"), b"avro").unwrap();
+        sync_file(&dir.join("manifest.avro")).unwrap();
+        sync_parent_dir(&dir.join("manifest.avro")).unwrap();
+        assert!(sibling_temp_path(std::path::Path::new("/")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

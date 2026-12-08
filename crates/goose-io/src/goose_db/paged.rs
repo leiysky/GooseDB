@@ -2016,6 +2016,7 @@ pub(super) fn write_paged_column(
             logical_bytes,
             codec_choice,
             page_rows,
+            encoding_choice == EncodingChoice::Plain,
         ),
         FlatVector::Float32 { values, .. } => {
             let widened: Vec<f64> = values.as_slice().iter().map(|&v| f64::from(v)).collect();
@@ -2576,6 +2577,9 @@ fn write_wide_decimal_column(
     })
 }
 
+/// Writes a `UInt64` column as `Constant`, frame-of-reference bit-packed, or `Plain` pages.
+/// `Plain` stores each row as 8 little-endian bytes; it is used when requested and whenever
+/// a page's value range needs all 64 bits, where bit packing saves nothing.
 fn write_u64_column(
     out: &mut (impl Seek + Write),
     vals: &[u64],
@@ -2583,6 +2587,7 @@ fn write_u64_column(
     logical_bytes: u64,
     codec_choice: CodecChoice,
     page_rows: usize,
+    plain: bool,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
@@ -2623,6 +2628,11 @@ fn write_u64_column(
         } else if any && pmin == pmax {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
+        } else if plain || bit_width_u64(pmax - pmin) == 64 {
+            for &v in slice {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            (PageEncoding::Plain, page_codec)
         } else {
             // FOR bitpack in unsigned domain.
             let bw = bit_width_u64(pmax - pmin);
@@ -4300,6 +4310,41 @@ pub(super) fn decode_sub_block_raw(
     decode_v2_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
 }
 
+/// Decodes a whole `PageEncoding::SubBlocks` page from its stored (compressed) bytes. Each
+/// sub-block is decompressed with the column's decompressor, so a Zstd dictionary applies,
+/// and with the caller's pooled `V2StripeDecomp` state.
+pub(super) fn decode_v2_sub_blocks(
+    raw: &[u8],
+    entry: &PageEntry,
+    field: &Field,
+    decomp: &mut V2PageDecompressor,
+    decomp_ctx: &mut V2StripeDecomp,
+    scratch: &mut PageDecodeScratch,
+) -> Result<Vector, IoError> {
+    let mut parts = Vec::with_capacity(entry.sub_blocks.len());
+    for sb in &entry.sub_blocks {
+        let start = sb.rel_offset as usize;
+        let end = start
+            .checked_add(sb.compressed_len as usize)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated Goose sub-block payload"))?;
+        parts.push(decode_sub_block_raw(
+            &raw[start..end],
+            sb,
+            field,
+            decomp,
+            decomp_ctx,
+            scratch,
+        )?);
+    }
+    if parts.len() == 1 {
+        Ok(parts.pop().unwrap())
+    } else {
+        let refs: Vec<&Vector> = parts.iter().collect();
+        Vector::concat(&field.data_type, &refs).map_err(IoError::from_vector)
+    }
+}
+
 pub(super) fn decode_v2_page(
     raw: &[u8],
     entry: &PageEntry,
@@ -4311,30 +4356,9 @@ pub(super) fn decode_v2_page(
 ) -> Result<Vector, IoError> {
     let num_rows = entry.num_rows as usize;
     if entry.encoding == PageEncoding::SubBlocks {
-        let mut decomp = V2PageDecompressor::new(None)?;
-        let mut decomp_ctx = V2StripeDecomp::new();
-        let mut parts = Vec::with_capacity(entry.sub_blocks.len());
-        for sb in &entry.sub_blocks {
-            let start = sb.rel_offset as usize;
-            let end = start
-                .checked_add(sb.compressed_len as usize)
-                .filter(|&e| e <= raw.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose sub-block payload"))?;
-            parts.push(decode_sub_block_raw(
-                &raw[start..end],
-                sb,
-                field,
-                &mut decomp,
-                &mut decomp_ctx,
-                scratch,
-            )?);
-        }
-        return if parts.len() == 1 {
-            Ok(parts.pop().unwrap())
-        } else {
-            let refs: Vec<&Vector> = parts.iter().collect();
-            Vector::concat(&field.data_type, &refs).map_err(IoError::from_vector)
-        };
+        exn::bail!(IoError::internal(
+            "SubBlocks pages decode through decode_v2_sub_blocks with the column decompressor"
+        ));
     }
     if entry.encoding == PageEncoding::Frame {
         let mut slab = MutableBuffer::with_capacity(raw.len());
@@ -4656,6 +4680,23 @@ pub(super) fn decode_v2_page(
                     let mut b = MutableBuffer::<f64>::with_capacity(num_rows);
                     b.extend_from_le_bytes(&body[..num_rows * 8]);
                     Ok(Vector::Flat(FlatVector::Float64 {
+                        values: b.freeze(),
+                        nulls,
+                    }))
+                }
+                DataType::UInt64 => {
+                    if body.len() < num_rows * 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Plain UInt64 page"));
+                    }
+                    let mut b = MutableBuffer::<u64>::with_capacity(num_rows);
+                    b.resize(num_rows, 0);
+                    for (dst, chunk) in b
+                        .iter_mut()
+                        .zip(body[..num_rows * 8].as_chunks::<8>().0.iter())
+                    {
+                        *dst = u64::from_le_bytes(*chunk);
+                    }
+                    Ok(Vector::Flat(FlatVector::UInt64 {
                         values: b.freeze(),
                         nulls,
                     }))
@@ -5044,6 +5085,21 @@ pub(super) fn decode_v2_page_selected(
                         nulls,
                     }))
                 }
+                DataType::UInt64 => {
+                    if body.len() < num_rows * 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Plain UInt64 page"));
+                    }
+                    let mut b = MutableBuffer::<u64>::with_capacity(out_rows);
+                    b.resize(out_rows, 0);
+                    for (dst, &r) in b.iter_mut().zip(active_rows) {
+                        let off = (r as usize) * 8;
+                        *dst = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+                    }
+                    Ok(Vector::Flat(FlatVector::UInt64 {
+                        values: b.freeze(),
+                        nulls,
+                    }))
+                }
                 DataType::Boolean => {
                     let nbytes = num_rows.div_ceil(8);
                     if body.len() < nbytes {
@@ -5365,4 +5421,213 @@ pub(super) fn precompute_dict_pred_mask(
     Ok(Some(
         (0..dict_vec.len()).map(|i| sel.is_selected(i)).collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decodes every page of a written column, through both the full and selective decoders.
+    fn decode_column(
+        bytes: &[u8],
+        meta: &PagedColumnMeta,
+        field: &Field,
+        active_rows: &[u32],
+    ) -> (Vec<PageEncoding>, Vec<ScalarValue>, Vec<ScalarValue>) {
+        let span = meta.page_index;
+        let start = span.offset as usize;
+        let index = PageIndex::decode(
+            &bytes[start..start + span.compressed_len as usize],
+            meta.page_count,
+            meta.data_len,
+        )
+        .unwrap();
+        let mut decomp = V2PageDecompressor::new(None).unwrap();
+        let mut ctx = V2StripeDecomp::new();
+        let mut scratch = PageDecodeScratch::new();
+        let (mut encodings, mut full, mut selected) = (Vec::new(), Vec::new(), Vec::new());
+        for entry in &index.pages {
+            let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
+            let stored = &bytes[start..start + entry.compressed_len as usize];
+            let raw = decomp
+                .decompress(
+                    stored,
+                    entry.uncompressed_len as usize,
+                    entry.codec,
+                    &mut ctx,
+                )
+                .unwrap()
+                .to_vec();
+            encodings.push(entry.encoding);
+            let page = decode_v2_page(&raw, entry, field, false, None, None, &mut scratch).unwrap();
+            full.extend((0..page.len()).map(|r| page.get_scalar(r)));
+            let page = decode_v2_page_selected(
+                &raw,
+                entry,
+                field,
+                false,
+                None,
+                None,
+                active_rows,
+                &mut scratch,
+            )
+            .unwrap();
+            selected.extend((0..page.len()).map(|r| page.get_scalar(r)));
+        }
+        (encodings, full, selected)
+    }
+
+    #[test]
+    fn plain_u64_pages_round_trip_through_full_and_selective_decoders() {
+        let field = Field::new("u", DataType::UInt64, true);
+        let validity = [true, true, true, false, true, true];
+        let nulls = Bitmap::from_bools(&validity);
+        let expect = |vals: &[u64]| -> Vec<ScalarValue> {
+            vals.iter()
+                .zip(validity)
+                .map(|(&v, valid)| {
+                    if valid {
+                        ScalarValue::UInt64(v)
+                    } else {
+                        ScalarValue::Null(DataType::UInt64)
+                    }
+                })
+                .collect()
+        };
+        let wide = [0, u64::MAX, 7, 3, u64::MAX - 1, 1 << 63];
+        let narrow = [10, 12, 11, 0, 15, 13];
+        let active = [1u32, 3, 4];
+        for (vals, plain, codec, encoding) in [
+            // A page whose range needs all 64 bits is stored plain even when not requested.
+            (wide, false, CodecChoice::default(), PageEncoding::Plain),
+            (
+                wide,
+                true,
+                CodecChoice::Explicit(ColumnCodec::Lz4),
+                PageEncoding::Plain,
+            ),
+            (narrow, true, CodecChoice::default(), PageEncoding::Plain),
+            (
+                narrow,
+                false,
+                CodecChoice::default(),
+                PageEncoding::ForBitPack,
+            ),
+        ] {
+            let mut out = std::io::Cursor::new(vec![0u8; 16]);
+            out.set_position(16);
+            let written =
+                write_u64_column(&mut out, &vals, Some(&nulls), 48, codec, 4096, plain).unwrap();
+            let (encodings, full, selected) =
+                decode_column(out.get_ref(), &written.meta, &field, &active);
+            assert_eq!(encodings, [encoding], "{vals:?} plain={plain}");
+            let expected = expect(&vals);
+            assert_eq!(full, expected);
+            let expected_selected: Vec<_> = active
+                .iter()
+                .map(|&r| expected[r as usize].clone())
+                .collect();
+            assert_eq!(selected, expected_selected);
+            let valid = vals
+                .iter()
+                .zip(validity)
+                .filter(|(_, ok)| *ok)
+                .map(|(v, _)| *v);
+            assert_eq!(written.min, valid.clone().min().map(ScalarValue::UInt64));
+            assert_eq!(written.max, valid.max().map(ScalarValue::UInt64));
+        }
+    }
+
+    #[test]
+    fn zstd_dict_sub_blocks_decode_with_the_column_dictionary() {
+        let field = Field::new("s", DataType::Utf8, true);
+        let dict = b"goose sub-block payload shared by every row of the column ".repeat(32);
+        let rows: Vec<Option<String>> = (0..5)
+            .map(|i| (i != 2).then(|| format!("goose sub-block payload row {i}")))
+            .collect();
+        let validity: Vec<bool> = rows.iter().map(Option::is_some).collect();
+        let nulls = Bitmap::from_bools(&validity);
+        let mut payload = Vec::new();
+        let mut sub_blocks = Vec::new();
+        for (start, len) in [(0usize, 3usize), (3, 2)] {
+            let mut raw = Vec::new();
+            let _ = encode_null_header(len, Some(&nulls), start, &mut raw);
+            encode_utf8_plain_body(
+                len,
+                |i| rows[start + i].as_deref().map(str::as_bytes),
+                &mut raw,
+            );
+            let compressed = compress_page(&raw, PageCodec::ZstdDict, Some(&dict)).unwrap();
+            sub_blocks.push(SubBlockEntry {
+                rel_offset: payload.len() as u32,
+                compressed_len: compressed.len() as u32,
+                uncompressed_len: raw.len() as u32,
+                crc32: crc32fast::hash(&compressed),
+                num_rows: len as u32,
+                codec: PageCodec::ZstdDict,
+            });
+            payload.extend_from_slice(&compressed);
+        }
+        let entry = PageEntry {
+            rel_offset: 0,
+            compressed_len: payload.len() as u32,
+            uncompressed_len: sub_blocks.iter().map(|sb| sb.uncompressed_len).sum(),
+            crc32: crc32fast::hash(&payload),
+            num_rows: rows.len() as u32,
+            null_count: 1,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks,
+        };
+        let expected: Vec<ScalarValue> = rows
+            .iter()
+            .map(|row| match row {
+                Some(s) => ScalarValue::Utf8(s.clone()),
+                None => ScalarValue::Null(DataType::Utf8),
+            })
+            .collect();
+
+        let mut decomp = V2PageDecompressor::new(Some(&dict)).unwrap();
+        let mut ctx = V2StripeDecomp::new();
+        let mut scratch = PageDecodeScratch::new();
+        // The pooled state is reused across pages without carrying anything between them.
+        for _ in 0..2 {
+            let page = decode_v2_sub_blocks(
+                &payload,
+                &entry,
+                &field,
+                &mut decomp,
+                &mut ctx,
+                &mut scratch,
+            )
+            .unwrap();
+            let got: Vec<_> = (0..page.len()).map(|r| page.get_scalar(r)).collect();
+            assert_eq!(got, expected);
+        }
+
+        let mut without_dict = V2PageDecompressor::new(None).unwrap();
+        let error = decode_v2_sub_blocks(
+            &payload,
+            &entry,
+            &field,
+            &mut without_dict,
+            &mut ctx,
+            &mut scratch,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        let truncated = decode_v2_sub_blocks(
+            &payload[..payload.len() - 1],
+            &entry,
+            &field,
+            &mut decomp,
+            &mut ctx,
+            &mut scratch,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(truncated.code, goose_ir::ErrorCode::DataCorruption);
+    }
 }

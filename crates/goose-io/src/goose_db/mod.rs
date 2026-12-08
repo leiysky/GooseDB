@@ -110,6 +110,7 @@ use paged::decode_sub_block_raw;
 use paged::decode_v2_page;
 use paged::decode_v2_page_selected;
 use paged::decode_v2_plain_bytes_owned;
+use paged::decode_v2_sub_blocks;
 use paged::eval_v2_page_predicates;
 use paged::page_pruned_by_predicates;
 use paged::precompute_dict_pred_mask;
@@ -1560,16 +1561,7 @@ impl TemporaryDb {
         let device = crate::local_io::Device::for_parent(path).map_err(io_error)?;
         let _publish = device.acquire(0).map_err(|e| (*e).clone())?;
         std::fs::rename(&self.0, path).map_err(io_error)?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(io_error)?;
-        }
+        crate::local_io::sync_parent_dir(path).map_err(io_error)?;
         Ok(())
     }
 }
@@ -2256,31 +2248,32 @@ impl GooseTableSource {
     }
 }
 
-/// Validates that a paged column's `[data .. page_index]` (including optional dict/FSST/Zstd dict)
-/// forms a contiguous byte window matching `p.storage_bytes()` and returns its total byte length.
+/// Validates that a paged column's data and its optional dict/FSST/Zstd dict spans exactly tile
+/// one byte window that starts at `data_offset` and ends with the page index, and returns the
+/// window's length. Overlapping, out-of-window, or gapped spans are read separately instead.
 fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
-    let contiguous_end = p
+    let span = |s: &BlockSpan| Some((s.offset, u64::from(s.compressed_len)));
+    let mut spans = [
+        Some((p.data_offset, p.data_len)),
+        span(&p.page_index),
+        p.dict.as_ref().and_then(span),
+        p.fsst.as_ref().and_then(span),
+        p.zstd_dict.as_ref().and_then(span),
+    ];
+    spans.sort_unstable();
+    let mut end = p.data_offset;
+    for (offset, len) in spans.into_iter().flatten() {
+        if offset != end {
+            return None;
+        }
+        end = offset.checked_add(len)?;
+    }
+    let index_end = p
         .page_index
         .offset
         .checked_add(u64::from(p.page_index.compressed_len))?;
-    let span_in_window = |s: &BlockSpan| -> bool {
-        s.offset >= p.data_offset
-            && s.offset
-                .checked_add(u64::from(s.compressed_len))
-                .is_some_and(|se| se <= contiguous_end)
-    };
-    let data_end_ok = p
-        .data_offset
-        .checked_add(p.data_len)
-        .is_some_and(|de| de <= contiguous_end);
-    let contiguous_len = contiguous_end.checked_sub(p.data_offset)?;
-    if data_end_ok
-        && span_in_window(&p.page_index)
-        && p.dict.as_ref().is_none_or(span_in_window)
-        && p.fsst.as_ref().is_none_or(span_in_window)
-        && p.zstd_dict.as_ref().is_none_or(span_in_window)
-        && contiguous_len == p.storage_bytes()
-    {
+    let contiguous_len = end.checked_sub(p.data_offset)?;
+    if end == index_end && contiguous_len == p.storage_bytes() {
         usize::try_from(contiguous_len).ok()
     } else {
         None
@@ -2980,8 +2973,9 @@ impl GooseTableSource {
                 }
             }
 
-            for p_idx in p_start..p_end {
-                let (row_start, p_rows) = page_row_starts[p_idx];
+            for (p_idx, &(row_start, p_rows)) in
+                page_row_starts.iter().enumerate().take(p_end).skip(p_start)
+            {
                 let mut page_vecs: Vec<Option<Arc<goose_vector::Vector>>> = vec![None; col_count];
                 for i in 0..col_count {
                     if let Some(meta) = &mut col_metas[i] {
@@ -2994,7 +2988,16 @@ impl GooseTableSource {
                             exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                         }
                         let field = morsel.schema.field(i);
-                        let vec = if entry.encoding == PageEncoding::Plain
+                        let vec = if entry.encoding == PageEncoding::SubBlocks {
+                            decode_v2_sub_blocks(
+                                slice,
+                                entry,
+                                field,
+                                &mut meta.decomp,
+                                decomp_ctx,
+                                scratch,
+                            )?
+                        } else if entry.encoding == PageEncoding::Plain
                             && matches!(
                                 field.data_type,
                                 goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
@@ -3009,16 +3012,12 @@ impl GooseTableSource {
                             )?;
                             decode_v2_plain_bytes_owned(owned, p_rows, &field.data_type, scratch)?
                         } else {
-                            let raw = if entry.encoding == PageEncoding::SubBlocks {
-                                slice
-                            } else {
-                                meta.decomp.decompress(
-                                    slice,
-                                    entry.uncompressed_len as usize,
-                                    entry.codec,
-                                    decomp_ctx,
-                                )?
-                            };
+                            let raw = meta.decomp.decompress(
+                                slice,
+                                entry.uncompressed_len as usize,
+                                entry.codec,
+                                decomp_ctx,
+                            )?;
                             decode_v2_page(
                                 raw,
                                 entry,
@@ -3123,29 +3122,43 @@ impl GooseTableSource {
                     if crc32fast::hash(&bytes) != entry.crc32 {
                         exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                     }
-                    let raw = if entry.encoding == PageEncoding::SubBlocks {
-                        bytes.as_ref()
+                    let (sel, opt_vec) = if entry.encoding == PageEncoding::SubBlocks {
+                        let vec = decode_v2_sub_blocks(
+                            &bytes,
+                            entry,
+                            field,
+                            &mut meta.decomp,
+                            decomp_ctx,
+                            scratch,
+                        )?;
+                        let sel = crate::parquet_decoder::eval_early_predicates(
+                            preds,
+                            &vec,
+                            cur_sel.as_ref(),
+                        )?;
+                        let keep = need_out && sel.active_count() > 0;
+                        (sel, keep.then_some(vec))
                     } else {
-                        meta.decomp.decompress(
+                        let raw = meta.decomp.decompress(
                             &bytes,
                             entry.uncompressed_len as usize,
                             entry.codec,
                             decomp_ctx,
+                        )?;
+                        eval_v2_page_predicates(
+                            raw,
+                            entry,
+                            field,
+                            meta.shared.narrow_decimal_i64,
+                            meta.shared.dict.as_ref(),
+                            dict_mask.as_deref(),
+                            meta.shared.fsst.as_deref(),
+                            preds,
+                            cur_sel.as_ref(),
+                            need_out,
+                            scratch,
                         )?
                     };
-                    let (sel, opt_vec) = eval_v2_page_predicates(
-                        raw,
-                        entry,
-                        field,
-                        meta.shared.narrow_decimal_i64,
-                        meta.shared.dict.as_ref(),
-                        dict_mask.as_deref(),
-                        meta.shared.fsst.as_deref(),
-                        preds,
-                        cur_sel.as_ref(),
-                        need_out,
-                        scratch,
-                    )?;
                     if sel.active_count() > 0 {
                         if let Some(v) = opt_vec {
                             if !field.nullable
@@ -3468,17 +3481,26 @@ impl GooseTableSource {
                             if crc32fast::hash(bytes) != entry.crc32 {
                                 exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                             }
-                            let vec = if let Some(active_rows) = sparse_indices.as_deref() {
-                                let raw = if entry.encoding == PageEncoding::SubBlocks {
-                                    bytes.as_ref()
-                                } else {
-                                    meta.decomp.decompress(
-                                        bytes,
-                                        entry.uncompressed_len as usize,
-                                        entry.codec,
-                                        decomp_ctx,
-                                    )?
-                                };
+                            let vec = if entry.encoding == PageEncoding::SubBlocks {
+                                let full = decode_v2_sub_blocks(
+                                    bytes,
+                                    entry,
+                                    field,
+                                    &mut meta.decomp,
+                                    decomp_ctx,
+                                    scratch,
+                                )?;
+                                match sparse_indices.as_deref() {
+                                    Some(active_rows) => full.take(active_rows),
+                                    None => full,
+                                }
+                            } else if let Some(active_rows) = sparse_indices.as_deref() {
+                                let raw = meta.decomp.decompress(
+                                    bytes,
+                                    entry.uncompressed_len as usize,
+                                    entry.codec,
+                                    decomp_ctx,
+                                )?;
                                 decode_v2_page_selected(
                                     raw,
                                     entry,
@@ -3509,16 +3531,12 @@ impl GooseTableSource {
                                     scratch,
                                 )?
                             } else {
-                                let raw = if entry.encoding == PageEncoding::SubBlocks {
-                                    bytes.as_ref()
-                                } else {
-                                    meta.decomp.decompress(
-                                        bytes,
-                                        entry.uncompressed_len as usize,
-                                        entry.codec,
-                                        decomp_ctx,
-                                    )?
-                                };
+                                let raw = meta.decomp.decompress(
+                                    bytes,
+                                    entry.uncompressed_len as usize,
+                                    entry.codec,
+                                    decomp_ctx,
+                                )?;
                                 decode_v2_page(
                                     raw,
                                     entry,
@@ -4705,10 +4723,16 @@ impl TableSource for GooseTableSource {
 }
 
 /// Streaming local `.goose` v1 container writer for creating one or more tables in a single pass.
+///
+/// Rows stream into a temporary file in the destination directory. [`GooseFileWriter::finish`]
+/// syncs it and renames it over the destination; dropping the writer or a failed write removes
+/// the temporary file and leaves any existing file at the destination untouched.
 pub struct GooseFileWriter {
     file: File,
     catalog: OwnedCatalog,
     total_rows: u64,
+    path: PathBuf,
+    staging: TemporaryDb,
 }
 
 /// Streaming writer for a single table inside a [`GooseFileWriter`].
@@ -4720,24 +4744,21 @@ pub struct GooseTableWriter<'a> {
 }
 
 impl GooseFileWriter {
-    /// Creates a new local `.goose` v1 container file, truncating any existing file at `path`.
+    /// Starts a new local `.goose` v1 container that replaces any existing file at `path`
+    /// only once [`GooseFileWriter::finish`] succeeds.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(io_error)?;
+        let (mut file, staging) = TemporaryDb::create(path)?;
         file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
         Ok(Self {
             file,
             catalog: OwnedCatalog::default(),
             total_rows: 0,
+            path: path.to_owned(),
+            staging,
         })
     }
 
@@ -4790,7 +4811,16 @@ impl GooseFileWriter {
         let root = write_footer(&mut self.file, 1, &payload)?;
         self.file.sync_data().map_err(io_error)?;
         write_slot(&mut self.file, root)?;
-        self.file.sync_data().map_err(io_error)?;
+        self.file.sync_all().map_err(io_error)?;
+        let Self {
+            file,
+            path,
+            staging,
+            ..
+        } = self;
+        drop(file);
+        staging.publish(&path)?;
+        crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
         Ok(GooseWriteSummary {
             rows: self.total_rows,
             file_bytes: root.committed_len,

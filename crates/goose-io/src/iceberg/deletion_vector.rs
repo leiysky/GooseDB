@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -97,14 +96,9 @@ pub fn write_puffin_deletion_vectors(
         })?;
     }
 
-    let mut file = AdmittedFile::create(path).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to create Puffin DV file {}: {e}",
-            path.display()
-        ))
-    })?;
-    file.write_all(PUFFIN_MAGIC)
-        .map_err(|e| IoError::data_corruption(format!("Failed to write Puffin magic: {e}")))?;
+    // Assemble the file in memory and publish it atomically, so a failed or interrupted
+    // write never leaves a truncated Puffin file at a path a manifest may reference.
+    let mut file = PUFFIN_MAGIC.to_vec();
 
     let mut offset: i64 = PUFFIN_MAGIC.len() as i64;
     let mut blobs_meta = Vec::with_capacity(deletes_by_file.len());
@@ -119,9 +113,7 @@ pub fn write_puffin_deletion_vectors(
         }
         let blob = encode_deletion_vector_v1(&unique)?;
         let blob_len = blob.len() as i64;
-        file.write_all(&blob).map_err(|e| {
-            IoError::data_corruption(format!("Failed to write Puffin DV blob: {e}"))
-        })?;
+        file.extend_from_slice(&blob);
 
         let mut props = BTreeMap::new();
         props.insert("referenced-data-file".to_string(), ref_file.clone());
@@ -154,27 +146,19 @@ pub fn write_puffin_deletion_vectors(
     };
     let footer_json = serde_json::to_vec(&footer)
         .map_err(|e| IoError::data_corruption(format!("Failed to serialize Puffin footer: {e}")))?;
-
-    file.write_all(PUFFIN_MAGIC).map_err(|e| {
-        IoError::data_corruption(format!("Failed to write Puffin footer prefix magic: {e}"))
-    })?;
-    file.write_all(&footer_json).map_err(|e| {
-        IoError::data_corruption(format!("Failed to write Puffin footer JSON: {e}"))
-    })?;
     let footer_len = u32::try_from(footer_json.len())
         .map_err(|_| IoError::data_corruption("Puffin footer exceeds u32 size"))?;
-    file.write_all(&footer_len.to_le_bytes()).map_err(|e| {
-        IoError::data_corruption(format!("Failed to write Puffin footer length: {e}"))
+    file.extend_from_slice(PUFFIN_MAGIC);
+    file.extend_from_slice(&footer_json);
+    file.extend_from_slice(&footer_len.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes()); // flags = 0 (uncompressed footer)
+    file.extend_from_slice(PUFFIN_MAGIC);
+    AdmittedFile::replace_file(path, &file).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to write Puffin DV file {}: {e}",
+            path.display()
+        ))
     })?;
-    file.write_all(&0u32.to_le_bytes()) // flags = 0 (uncompressed footer)
-        .map_err(|e| {
-            IoError::data_corruption(format!("Failed to write Puffin footer flags: {e}"))
-        })?;
-    file.write_all(PUFFIN_MAGIC).map_err(|e| {
-        IoError::data_corruption(format!("Failed to write Puffin footer trailing magic: {e}"))
-    })?;
-    file.flush()
-        .map_err(|e| IoError::data_corruption(format!("Failed to flush Puffin DV file: {e}")))?;
 
     Ok(written)
 }
@@ -699,6 +683,33 @@ mod tests {
         let mut extended = bytes;
         extended.push(0);
         assert!(decode_deletion_vector_v1(&extended).is_err());
+    }
+
+    #[test]
+    fn puffin_rewrite_replaces_the_previous_file_atomically() {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        let path = dir.join("data").join("deletes.puffin");
+        let first =
+            write_puffin_deletion_vectors(&path, 1, 1, &[("a".into(), vec![3, 1])]).unwrap();
+        let dv = &first[0];
+        let read = |dv: &WrittenDeletionVector| {
+            read_puffin_deletion_vector(&path, dv.content_offset, dv.content_size_in_bytes).unwrap()
+        };
+        assert_eq!(read(dv), [1u64, 3].into_iter().collect());
+        // A rejected rewrite leaves the published file intact.
+        assert!(
+            write_puffin_deletion_vectors(&path, 2, 2, &[("b".into(), vec![u64::MAX])]).is_err()
+        );
+        assert_eq!(read(dv), [1u64, 3].into_iter().collect());
+        let second =
+            write_puffin_deletion_vectors(&path, 2, 2, &[("b".into(), vec![7, 8, 9])]).unwrap();
+        assert_eq!(read(&second[0]), [7u64, 8, 9].into_iter().collect());
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("deletes.puffin")]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

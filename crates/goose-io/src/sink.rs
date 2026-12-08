@@ -1863,6 +1863,7 @@ fn commit_iceberg(
         &config.partition_by,
         &ice_staged,
         ice_mode,
+        config.write_mode == SinkWriteMode::ErrorIfExists,
         &config.iceberg_write_options(),
         &config.credentials,
     )?;

@@ -130,6 +130,61 @@ fn all_types_nulls_and_empty_tables() {
 }
 
 #[test]
+fn file_writer_replaces_an_existing_file_only_after_finish() {
+    let dir = TestDir::new();
+    let path = dir.0.join("atomic.goose");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let write = |values: &[i64], finish: bool| {
+        let mut writer = GooseFileWriter::create(&path).unwrap();
+        let mut table = writer
+            .begin_table("rows", &schema, GooseWriteOptions::default(), &[])
+            .unwrap();
+        table.write_batch(&ints(values)).unwrap();
+        table.finish().unwrap();
+        if finish {
+            writer.finish().unwrap();
+        }
+    };
+    let entries = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let rows = || scan(&inspect(&path).open_table("rows", None).unwrap());
+
+    write(&[1, 2, 3], true);
+    let original = std::fs::read(&path).unwrap();
+    assert_eq!(rows(), vec![ints(&[1, 2, 3])]);
+    assert_eq!(entries(), ["atomic.goose"]);
+
+    // A writer abandoned mid-write never touches the published file.
+    write(&[7; 4096], false);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(rows(), vec![ints(&[1, 2, 3])]);
+    assert_eq!(entries(), ["atomic.goose"]);
+    let mut writer = GooseFileWriter::create(&path).unwrap();
+    let missing = GooseSortKey {
+        column: "missing".into(),
+        descending: false,
+        nulls_first: false,
+    };
+    assert!(writer
+        .begin_table("rows", &schema, GooseWriteOptions::default(), &[missing])
+        .is_err());
+    drop(writer);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(entries(), ["atomic.goose"]);
+
+    // A finished writer replaces the file, and readers observe the new contents.
+    write(&[4, 5], true);
+    assert_eq!(rows(), vec![ints(&[4, 5])]);
+    assert_eq!(entries(), ["atomic.goose"]);
+}
+
+#[test]
 fn projected_remote_ranges_and_stage_pruning() {
     let dir = TestDir::new();
     let path = dir.0.join("remote.goose");
@@ -1872,6 +1927,137 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
     let err = corrupted.read_morsel(&morsels[0], 4096).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
     assert!(err.message.contains("checksum"));
+}
+
+#[test]
+fn v2_full_range_uint64_round_trips_through_plain_pages() {
+    let dir = TestDir::new();
+    let path = dir.0.join("u64.goose");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("u", DataType::UInt64, true),
+    ]);
+    let n = 10_000usize;
+    let value = |i: usize| match i % 7 {
+        0 => ScalarValue::Null(DataType::UInt64),
+        1 => ScalarValue::UInt64(u64::MAX - i as u64),
+        _ => ScalarValue::UInt64(i as u64),
+    };
+    let ks: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let us: Vec<ScalarValue> = (0..n).map(value).collect();
+    let data = batch(&schema, &[ks, us]);
+    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+    let src = inspect(&path).open_table("t", None).unwrap();
+    let collect = |filters: &[Expr]| {
+        let (morsels, _) = src.plan_morsels(None, filters, 4096).unwrap();
+        let mut rows = Vec::new();
+        for m in &morsels {
+            for b in src.read_morsel(m, 4096).unwrap() {
+                let b = b.compact();
+                rows.extend(
+                    (0..b.num_rows).map(|r| (b.column(0).get_scalar(r), b.column(1).get_scalar(r))),
+                );
+            }
+        }
+        rows
+    };
+    let all = collect(&[]);
+    assert_eq!(all.len(), n);
+    for (i, (k, u)) in all.iter().enumerate() {
+        assert_eq!((k, u), (&ScalarValue::Int64(i as i64), &value(i)));
+    }
+    // A sparse filter on another column decodes the UInt64 pages selectively.
+    let filter = goose_ir::col("k")
+        .eq(Expr::Literal(ScalarValue::Int64(4_096 + 8)))
+        .or(goose_ir::col("k").eq(Expr::Literal(ScalarValue::Int64(4_096 + 14))));
+    assert_eq!(
+        collect(std::slice::from_ref(&filter)),
+        [4_096 + 8, 4_096 + 14].map(|i| (ScalarValue::Int64(i as i64), value(i)))
+    );
+}
+
+#[test]
+fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
+    let dir = TestDir::new();
+    let path = dir.0.join("coalesce.goose");
+    let schema = Schema::new(vec![
+        Field::new("flag", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 8_192usize;
+    let flags: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(["AIR", "RAIL", "SHIP", "TRUCK"][i % 4].into()))
+        .collect();
+    let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let data = batch(&schema, &[flags, vs]);
+    GooseDb::append_batches(&path, "d", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    let stripe = db.catalog.table("d").unwrap().stripe(0).unwrap();
+    let columns: Vec<ColumnChunkMeta> = (0..schema.len())
+        .map(|i| stripe.column(i).unwrap().to_owned_meta().unwrap())
+        .collect();
+    let ColumnLayout::Paged(good) = &columns[0].layout else {
+        panic!("expected a paged column");
+    };
+    let good = good.clone();
+    assert!(good.dict.is_some());
+    assert_eq!(
+        check_coalesce_whole_col(&good),
+        usize::try_from(good.storage_bytes()).ok()
+    );
+    let src = db.open_table("d", None).unwrap();
+    let load = |columns: &[ColumnChunkMeta]| {
+        let shared = SharedStripeMeta {
+            cols: std::sync::Mutex::new(vec![None; columns.len()]),
+            remaining_morsels: std::sync::atomic::AtomicUsize::new(1),
+        };
+        src.load_shared_v2_col_metas(&shared, &[0], columns, &schema, true, None)
+    };
+    let loaded = load(&columns).unwrap();
+    assert!(loaded[0].1.prefetched_data.is_some());
+    assert!(loaded[0].1.dict.is_some());
+
+    let with = |edit: &dyn Fn(&mut PagedColumnMeta)| {
+        let mut columns = columns.clone();
+        let ColumnLayout::Paged(p) = &mut columns[0].layout else {
+            unreachable!()
+        };
+        edit(p);
+        let window = check_coalesce_whole_col(p);
+        (columns, window)
+    };
+    // A dictionary that overlaps the data pages keeps the window length unchanged, but the
+    // spans no longer tile it, so it must not be sliced out of the coalesced data.
+    let (overlap, window) = with(&|p| p.dict.as_mut().unwrap().offset = p.data_offset);
+    assert_eq!(window, None);
+    assert_eq!(
+        load(&overlap).err().unwrap().code,
+        ErrorCode::DataCorruption
+    );
+    // A gap before the page index leaves bytes in the window that no span describes.
+    let (gap, window) = with(&|p| p.page_index.offset += 1);
+    assert_eq!(window, None);
+    assert_eq!(load(&gap).err().unwrap().code, ErrorCode::DataCorruption);
+    // Data that runs into the next span is read span by span instead of coalesced.
+    let (long_data, window) = with(&|p| p.data_len += 1);
+    assert_eq!(window, None);
+    match load(&long_data) {
+        Ok(metas) => assert!(metas[0].1.prefetched_data.is_none()),
+        Err(error) => assert_eq!(error.code, ErrorCode::DataCorruption),
+    }
+    // Spans before the data or past the end of the address space never form a window.
+    assert_eq!(with(&|p| p.data_offset -= 1).1, None);
+    assert_eq!(with(&|p| p.page_index.offset = u64::MAX - 1).1, None);
+    assert_eq!(with(&|p| p.data_len = u64::MAX).1, None);
+    // Slicing a window that is shorter than its spans is rejected, not a panic.
+    for len in [0, 3, check_coalesce_whole_col(&good).unwrap() - 1] {
+        let short = Bytes::from(vec![0u8; len]);
+        assert_eq!(
+            slice_coalesced_paged_col(&good, &short).unwrap_err().code,
+            ErrorCode::DataCorruption
+        );
+    }
 }
 
 #[test]

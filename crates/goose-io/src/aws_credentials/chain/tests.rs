@@ -310,10 +310,47 @@ async fn s3_replays_once_only_on_explicit_expiration() {
         (StatusCode::BAD_REQUEST, expired, 2),
         (
             StatusCode::BAD_REQUEST,
+            "<Error><Code>TokenRefreshRequired</Code></Error>",
+            2,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"com.amazon.coral#TokenRefreshRequired"}"#,
+            2,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
             "<Error><Code>InvalidArgument</Code></Error>",
             1,
         ),
-        (StatusCode::FORBIDDEN, expired, 1),
+        (
+            StatusCode::BAD_REQUEST,
+            "<Error><Code>InvalidToken</Code></Error>",
+            1,
+        ),
+        (StatusCode::FORBIDDEN, expired, 2),
+        (
+            StatusCode::FORBIDDEN,
+            "<Error><Code>InvalidToken</Code></Error>",
+            2,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "<?xml version=\"1.0\"?><Error><Code>RequestExpired</Code></Error>",
+            2,
+        ),
+        (StatusCode::FORBIDDEN, r#"{"code":"ExpiredToken"}"#, 2),
+        (
+            StatusCode::FORBIDDEN,
+            "<Error><Code>AccessDenied</Code></Error>",
+            1,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+            1,
+        ),
+        (StatusCode::FORBIDDEN, "", 1),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let (resolver, identity_calls) = fixture(&[Source::Container]);
