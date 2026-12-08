@@ -811,11 +811,12 @@ pub(super) fn f64_gt_sql(a: f64, b: f64) -> bool {
 }
 
 fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool) {
-    let keys = usize::from(has_extra) + 1;
+    let extra = has_extra.then(|| row.get(1).cloned()).flatten();
+    let keys = usize::from(extra.is_some()) + 1;
     inner.add_row(
         row[0].clone(),
-        has_extra.then(|| row[1].clone()),
-        row[keys..].to_vec(),
+        extra,
+        row.get(keys..).unwrap_or(&[]).to_vec(),
     );
 }
 
@@ -876,11 +877,12 @@ impl AggSlot {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct && spec.func != AggFunc::Count {
             let inner = Box::new(Self::new(&spec.after_dedup()));
-            if spec.extra_arg.is_some() || !spec.ordering().is_empty() {
+            let has_row_extra = spec.extra_arg.is_some() && !spec.capabilities().config_extra_arg;
+            if has_row_extra || !spec.ordering().is_empty() {
                 return Self::DistinctRows {
                     seen: TableSet::default(),
                     inner,
-                    has_extra: spec.extra_arg.is_some(),
+                    has_extra: has_row_extra,
                 };
             }
             return Self::Distinct {

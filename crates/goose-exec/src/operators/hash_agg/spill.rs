@@ -847,10 +847,16 @@ impl DistinctAggregation<'_> {
                 if original.arg_expr.is_none() {
                     exn::bail!(ExecError::internal("Missing distinct argument"));
                 }
+                let include_extra =
+                    original.extra_arg.is_some() && !original.capabilities().config_extra_arg;
                 let exprs = original
                     .arg_expr
                     .iter()
-                    .chain(&original.extra_arg)
+                    .chain(
+                        include_extra
+                            .then_some(original.extra_arg.as_ref())
+                            .flatten(),
+                    )
                     .chain(original.ordering().iter().map(|s| &s.expr))
                     .collect::<Vec<_>>();
                 let tuple_schema = |types: Vec<DataType>| {
@@ -891,12 +897,7 @@ impl DistinctAggregation<'_> {
                 let schema = schema.unwrap_or_else(|| {
                     tuple_schema(
                         std::iter::once(original.input_type.clone())
-                            .chain(
-                                original
-                                    .extra_arg
-                                    .as_ref()
-                                    .map(|_| original.extra_type.clone()),
-                            )
+                            .chain(include_extra.then(|| original.extra_type.clone()))
                             .chain(original.ordering().iter().map(|s| s.expr.get_type()))
                             .collect(),
                     )
@@ -905,7 +906,7 @@ impl DistinctAggregation<'_> {
                 let mut spec = original.after_dedup();
                 spec.filter_expr = None;
                 spec.arg_expr = Some(goose_ir::col_ref(&fields[0]));
-                let keys = if spec.extra_arg.is_some() {
+                let keys = if include_extra {
                     spec.extra_arg = Some(goose_ir::col_ref(&fields[1]));
                     2
                 } else {
@@ -1358,6 +1359,12 @@ mod tests {
                 DataType::Float64,
             ),
             distinct(AggFunc::Median, vec![col("w")], vec![], DataType::Float64),
+            distinct(
+                AggFunc::PercentileCont,
+                vec![col("w"), Expr::Literal(ScalarValue::Float64(0.5))],
+                vec![],
+                DataType::Float64,
+            ),
         ];
         let out_schema = Arc::new(Schema::new(
             aggs.iter()
@@ -1423,6 +1430,7 @@ mod tests {
             };
             assert!((got - corr).abs() < 1e-12, "{got} != {corr}");
             assert_eq!(row.column(7).get_scalar(0), ScalarValue::Float64(3.0));
+            assert_eq!(row.column(8).get_scalar(0), ScalarValue::Float64(3.0));
         };
         let pool = MemoryPool::unbounded();
         let input = || {
