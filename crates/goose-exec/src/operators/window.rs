@@ -241,15 +241,20 @@ fn streaming_bounded_rank_prefilter(
                     fallback.store(true, Relaxed);
                     return Ok(None);
                 }
-                let mut hashes = vec![0; n];
-                for (i, v) in partition.iter().enumerate() {
-                    goose_vector::hash_key_column(
-                        &Vector::Flat(v.clone()),
-                        &mut hashes,
-                        i,
-                        partition.len(),
-                    );
-                }
+                let hashes = if keys::is_single_int(&partition) {
+                    Vec::new()
+                } else {
+                    let mut h = vec![0; n];
+                    for (i, v) in partition.iter().enumerate() {
+                        goose_vector::hash_key_column(
+                            &Vector::Flat(v.clone()),
+                            &mut h,
+                            i,
+                            partition.len(),
+                        );
+                    }
+                    h
+                };
                 let (mut rows, offsets) =
                     keys::groups((0..n as u32).collect(), &hashes, &partition);
                 let compare = comparator(&ordering, &first.order_by);
@@ -496,14 +501,36 @@ fn execute_charged(
             )
         });
     // Row order, survivors, and peer ranges remain live while the shard
-    // computes its frames. Partitioned input also retains hashes and u32 scatter
-    // indices, plus compact u32 collision chains while grouping the shard.
+    // computes its frames. Partitioned input retains u32 scatter indices,
+    // compact u32 collision chains while grouping the shard, and a global u64
+    // hash array unless the partition key is a single fixed-width integer
+    // (whose shard grouping looks up the integer directly without hashes).
+    let single_int_partition = first.partition_by.len() == 1
+        && first.partition_by[0].data_type(input).is_ok_and(|dt| {
+            matches!(
+                dt,
+                goose_ir::DataType::Int8
+                    | goose_ir::DataType::Int16
+                    | goose_ir::DataType::Int32
+                    | goose_ir::DataType::Date32
+                    | goose_ir::DataType::Int64
+                    | goose_ir::DataType::TimestampMicros
+                    | goose_ir::DataType::UInt8
+                    | goose_ir::DataType::UInt16
+                    | goose_ir::DataType::UInt32
+                    | goose_ir::DataType::UInt64
+            )
+        });
     let row_scratch = size_of::<u32>() + size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
     let grouping_width = if first.partition_by.is_empty() {
         row_scratch
     } else {
         row_scratch
-            + size_of::<u64>()
+            + if single_int_partition {
+                0
+            } else {
+                size_of::<u64>()
+            }
             + 3 * size_of::<u32>()
             + 2 * size_of::<(u32, u32, u32)>()
             + 3 * (size_of::<(u64, u32)>() + 1)
@@ -700,6 +727,7 @@ fn execute_charged(
             .next_power_of_two()
     };
     let chunk = n.div_ceil(workers).max(8192);
+    let retain_hashes = !keys.is_empty() && !keys::is_single_int(&keys);
     let partitions = if keys.is_empty() {
         vec![]
     } else {
@@ -729,14 +757,17 @@ fn execute_charged(
                 rows[cursor[shard]] = (start + r) as u32;
                 cursor[shard] += 1;
             }
-            (hashes, ends, rows)
+            let saved_hashes = if retain_hashes { hashes } else { Vec::new() };
+            (saved_hashes, ends, rows)
         })
     };
-    let mut hashes = Vec::with_capacity(if keys.is_empty() { 0 } else { n });
+    let mut hashes = Vec::with_capacity(if retain_hashes { n } else { 0 });
     let scatter = partitions
         .into_iter()
         .map(|(mut part, ends, rows)| {
-            hashes.append(&mut part);
+            if retain_hashes {
+                hashes.append(&mut part);
+            }
             (ends, rows)
         })
         .collect::<Vec<_>>();
@@ -1183,6 +1214,220 @@ mod prefilter_tests {
                     m
                 };
                 assert_eq!(proj_keys(&actual), proj_keys(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global_hashes() {
+        let int_col = Vector::from_scalars(
+            &DataType::Int32,
+            &[
+                ScalarValue::Int32(-5),
+                ScalarValue::Null(DataType::Int32),
+                ScalarValue::Int32(42),
+                ScalarValue::Int32(-5),
+                ScalarValue::Null(DataType::Int32),
+                ScalarValue::Int32(0),
+                ScalarValue::Int32(42),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        let rows: Vec<u32> = (0..7).collect();
+        let (grouped, offsets) = keys::groups(rows.clone(), &[], std::slice::from_ref(&int_col));
+        let mut spans: Vec<Vec<u32>> = offsets
+            .windows(2)
+            .map(|w| {
+                let mut s = grouped[w[0]..w[1]].to_vec();
+                s.sort_unstable();
+                s
+            })
+            .collect();
+        spans.sort();
+        assert_eq!(spans, vec![vec![0, 3], vec![1, 4], vec![2, 6], vec![5]]);
+
+        // Multi-key fallback (Int32 + Utf8) with NULLs and duplicates.
+        let str_col = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8("b".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8("b".into()),
+                ScalarValue::Utf8("c".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+        )
+        .unwrap()
+        .to_flat();
+        let (mg, moff) = keys::groups(rows, &[], &[int_col, str_col]);
+        let mut mspans: Vec<Vec<u32>> = moff
+            .windows(2)
+            .map(|w| {
+                let mut s = mg[w[0]..w[1]].to_vec();
+                s.sort_unstable();
+                s
+            })
+            .collect();
+        mspans.sort();
+        assert_eq!(mspans, vec![vec![0, 3], vec![1, 4], vec![2, 6], vec![5]]);
+
+        // Single Int64 extreme values (i64::MIN, i64::MAX, -1, 0) + NULLs + tied ORDER BY
+        // across ROWS frame, RANGE frame, and RANK() peer grouping via full WindowExec.
+        use goose_ir::WindowFrame;
+        let win_schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, true),
+            Field::new("o", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let p_vals = vec![
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Int64(i64::MAX),
+            ScalarValue::Int64(i64::MAX),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(-1),
+            ScalarValue::Int64(0),
+        ];
+        // Include duplicate order keys (10, 10) and NULL order keys to test peer grouping.
+        let o_vals = vec![
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(20),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(7),
+            ScalarValue::Int64(7),
+        ];
+        let v_vals = vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(4),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(20),
+            ScalarValue::Int64(100),
+            ScalarValue::Int64(200),
+            ScalarValue::Int64(400),
+            ScalarValue::Int64(9),
+            ScalarValue::Int64(8),
+        ];
+        let batch = RowVector::new(
+            Arc::clone(&win_schema),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &o_vals).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &v_vals).unwrap()),
+            ],
+        )
+        .unwrap();
+        let make_win = |func: WindowFunc,
+                        args: Vec<Expr>,
+                        frame: Option<WindowFrame>,
+                        out_name: &str| WindowExpr {
+            func,
+            args,
+            partition_by: vec![col("p")],
+            order_by: vec![SortExpr::new(col("o"), true, true)],
+            frame,
+            output_name: out_name.to_string(),
+            data_type: DataType::Int64,
+            filter: None,
+        };
+        let exprs = vec![
+            make_win(WindowFunc::Rank, vec![], None, "rk"),
+            make_win(WindowFunc::DenseRank, vec![], None, "drk"),
+            make_win(
+                WindowFunc::Sum,
+                vec![col("v")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: Bound::UnboundedPreceding,
+                    end: Bound::CurrentRow,
+                }),
+                "range_sum",
+            ),
+            make_win(
+                WindowFunc::Sum,
+                vec![col("v")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::UnboundedPreceding,
+                    end: Bound::CurrentRow,
+                }),
+                "rows_sum",
+            ),
+        ];
+        let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &win_schema).unwrap());
+        let cfg = ExecutionConfig::default().with_num_drivers(4);
+        let out = execute_batches(&[batch], &win_schema, &exprs, None, &out_schema, &cfg).unwrap();
+        type WinRow = (Option<i64>, Option<i64>, i64, i64, i64, i64, i64);
+        let mut got: Vec<WinRow> = Vec::new();
+        for b in &out {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                let opt_i64 = |col_idx: usize| match b.columns[col_idx].get_scalar(r) {
+                    ScalarValue::Int64(x) => Some(x),
+                    ScalarValue::Null(_) => None,
+                    other => panic!("unexpected scalar {other:?}"),
+                };
+                got.push((
+                    opt_i64(0),
+                    opt_i64(1),
+                    opt_i64(2).unwrap(),
+                    opt_i64(3).unwrap(),
+                    opt_i64(4).unwrap(),
+                    opt_i64(5).unwrap(),
+                    opt_i64(6).unwrap(),
+                ));
+            }
+        }
+        got.sort();
+        // Verify exact partition isolation (i64::MIN, i64::MAX, NULL, -1, 0), tied RANK/DENSE_RANK
+        // (1, 1, 3 / 1, 1, 2), RANGE sum including all tied peers (1+2=3, 100+200=300), and ROWS
+        // running sum respecting peer tie order.
+        let mut expected = vec![
+            // NULL partition: o=1 (v=100,200 tied peers -> rk=1, drk=1, range=300), o=2 (v=400 ->
+            // rk=3, drk=2, range=700)
+            (None, Some(1), 100, 1, 1, 300, 100),
+            (None, Some(1), 200, 1, 1, 300, 300),
+            (None, Some(2), 400, 3, 2, 700, 700),
+            // i64::MIN partition: o=10 (v=1,2 tied -> rk=1, drk=1, range=3), o=20 (v=4 -> rk=3,
+            // drk=2, range=7)
+            (Some(i64::MIN), Some(10), 1, 1, 1, 3, 1),
+            (Some(i64::MIN), Some(10), 2, 1, 1, 3, 3),
+            (Some(i64::MIN), Some(20), 4, 3, 2, 7, 7),
+            // -1 and 0 partitions isolated
+            (Some(-1), Some(7), 9, 1, 1, 9, 9),
+            (Some(0), Some(7), 8, 1, 1, 8, 8),
+            // i64::MAX partition: NULLS FIRST -> o=NULL (v=10), o=5 (v=20)
+            (Some(i64::MAX), None, 10, 1, 1, 10, 10),
+            (Some(i64::MAX), Some(5), 20, 2, 2, 30, 30),
+        ];
+        expected.sort();
+        // Note: ROWS running sum within equal-order peers may visit (100,200) or (200,100)
+        // depending on sort tie order, so check exact (p, o, rk, drk, range_sum) and verify
+        // ROWS sum per partition matches prefix sums of visited peer values.
+        let proj = |rows: &[WinRow]| {
+            let mut v: Vec<_> = rows
+                .iter()
+                .map(|&(p, o, val, rk, drk, rsum, _)| (p, o, val, rk, drk, rsum))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(proj(&got), proj(&expected));
+        // For distinct-order rows, ROWS sum must equal exact RANGE sum.
+        for &(p, o, _, _, _, rsum, rows_sum) in &got {
+            if matches!(o, None | Some(2 | 5 | 7 | 20)) {
+                assert_eq!(rows_sum, rsum, "mismatch for p={p:?} o={o:?}");
             }
         }
     }
