@@ -1946,3 +1946,333 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
         profile.exchange_profiles
     );
 }
+
+#[test]
+fn eight_worker_small_dim_broadcast_and_cross_stage_rf_match_four_workers() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+    // Keep tiny dimension tables (region/nation) well inside broadcast while
+    // customer/orders/lineitem hash-repartition just like SF100 Q05.
+    cfg.broadcast_threshold_bytes = 1024;
+    cfg.memory_limit_bytes = Some(1 << 30);
+
+    let mut base = SessionContext::with_config(cfg.clone());
+
+    let region_schema = Schema::new(vec![
+        Field::new("r_regionkey", DataType::Int64, false),
+        Field::new("r_name", DataType::Utf8, false),
+    ]);
+    let region_names = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"];
+    base.register_memory(
+        "region",
+        region_schema.clone(),
+        vec![row_batch(
+            &region_schema,
+            &[
+                (0..5).map(ScalarValue::Int64).collect(),
+                region_names
+                    .iter()
+                    .map(|s| ScalarValue::Utf8((*s).to_owned()))
+                    .collect(),
+            ],
+        )],
+    );
+
+    let nation_schema = Schema::new(vec![
+        Field::new("n_nationkey", DataType::Int64, false),
+        Field::new("n_regionkey", DataType::Int64, false),
+        Field::new("n_name", DataType::Utf8, false),
+    ]);
+    base.register_memory(
+        "nation",
+        nation_schema.clone(),
+        vec![row_batch(
+            &nation_schema,
+            &[
+                (0..25).map(ScalarValue::Int64).collect(),
+                (0..25).map(|i| ScalarValue::Int64(i % 5)).collect(),
+                (0..25)
+                    .map(|i| ScalarValue::Utf8(format!("NATION_{i:02}")))
+                    .collect(),
+            ],
+        )],
+    );
+
+    let customer_schema = Schema::new(vec![
+        Field::new("c_custkey", DataType::Int64, false),
+        Field::new("c_nationkey", DataType::Int64, false),
+    ]);
+    base.register_memory(
+        "customer",
+        customer_schema.clone(),
+        vec![row_batch(
+            &customer_schema,
+            &[
+                (1..=1500).map(ScalarValue::Int64).collect(),
+                (1..=1500).map(|i| ScalarValue::Int64(i % 25)).collect(),
+            ],
+        )],
+    );
+
+    let orders_schema = Schema::new(vec![
+        Field::new("o_orderkey", DataType::Int64, false),
+        Field::new("o_custkey", DataType::Int64, false),
+        Field::new("o_year", DataType::Int64, false),
+    ]);
+    base.register_memory(
+        "orders",
+        orders_schema.clone(),
+        vec![row_batch(
+            &orders_schema,
+            &[
+                (1..=3000).map(ScalarValue::Int64).collect(),
+                (1..=3000)
+                    .map(|i| ScalarValue::Int64((i % 1500) + 1))
+                    .collect(),
+                (1..=3000)
+                    .map(|i| ScalarValue::Int64(1993 + (i % 4)))
+                    .collect(),
+            ],
+        )],
+    );
+
+    let lineitem_schema = Schema::new(vec![
+        Field::new("l_orderkey", DataType::Int64, false),
+        Field::new("l_price", DataType::Int64, false),
+    ]);
+    base.register_memory(
+        "lineitem",
+        lineitem_schema.clone(),
+        vec![row_batch(
+            &lineitem_schema,
+            &[
+                (0..12_000)
+                    .map(|i| ScalarValue::Int64((i % 3000) + 1))
+                    .collect(),
+                (0..12_000)
+                    .map(|i| ScalarValue::Int64(10 + (i % 7)))
+                    .collect(),
+            ],
+        )],
+    );
+
+    let sql = "SELECT n.n_name, SUM(l.l_price) AS rev \
+        FROM region r \
+        JOIN nation n ON n.n_regionkey = r.r_regionkey \
+        JOIN customer c ON c.c_nationkey = n.n_nationkey \
+        JOIN orders o ON o.o_custkey = c.c_custkey \
+        JOIN lineitem l ON l.l_orderkey = o.o_orderkey \
+        WHERE r.r_name = 'ASIA' AND o.o_year >= 1994 \
+        GROUP BY n.n_name \
+        ORDER BY n.n_name";
+
+    let (local_batches, _) = base
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let expected = format_rows(
+        concat_batches_to_rows(Arc::clone(&local_batches[0].schema), &local_batches).unwrap(),
+    );
+    assert_eq!(expected.len(), 5);
+
+    let find_lineitem_scan = |profile: &goose_exec::ExecutionProfile| -> Option<(String, u64)> {
+        fn find_scan_op(node: &goose_exec::ExecutionProfileNode) -> Option<String> {
+            if node.operator.contains("ScanExec (lineitem)") {
+                return Some(node.operator.clone());
+            }
+            node.children.iter().find_map(find_scan_op)
+        }
+        // Check exchange stage root rows_out (post-RF) alongside the scan operator string.
+        profile
+            .exchange_profiles
+            .values()
+            .find_map(|stage| find_scan_op(stage).map(|op| (op, stage.metrics.rows_out)))
+            .or_else(|| {
+                profile
+                    .root
+                    .as_ref()
+                    .and_then(|root| find_scan_op(root).map(|op| (op, root.metrics.rows_out)))
+            })
+    };
+
+    let workers = TestWorkerCluster::start(8, &cfg);
+
+    // 1. Default broadcast threshold: region/nation stay broadcast at both 4w and 8w, and lineitem
+    //    receives l_orderkey RF scanning the exact same pruned rows.
+    let mut scan_rows_by_width = Vec::new();
+    for width in [4usize, 8usize] {
+        let tcp = tcp_with_catalog(&base, &workers, width);
+        let plan_tree = tcp
+            .fixture_query(sql)
+            .unwrap()
+            .physical_plan()
+            .unwrap()
+            .display_tree();
+        assert!(
+            plan_tree.contains("ShuffleExchangeExec: Broadcast"),
+            "expected Broadcast at {width}w:\n{plan_tree}"
+        );
+        let (batches, profile) = tcp
+            .fixture_query(sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let actual = format_rows(
+            concat_batches_to_rows(Arc::clone(&local_batches[0].schema), &batches).unwrap(),
+        );
+        assert_eq!(actual, expected, "result mismatch at {width}w");
+        let (op, rows_out) = find_lineitem_scan(&profile).expect("lineitem scan in profile");
+        assert!(
+            op.contains("l_orderkey"),
+            "expected l_orderkey RF on lineitem at {width}w, got: {op}"
+        );
+        assert!(
+            rows_out < 10_000,
+            "expected lineitem RF pruning at {width}w, got {rows_out} rows ({op})"
+        );
+        scan_rows_by_width.push(rows_out);
+    }
+    assert_eq!(
+        scan_rows_by_width[0], scan_rows_by_width[1],
+        "8w lineitem scan rows must match 4w: {scan_rows_by_width:?}"
+    );
+
+    // 2. Even with broadcast_threshold_bytes = 0 (extra hash shuffle stages on every join),
+    //    l_orderkey RF still propagates across stages to lineitem at 8w.
+    let mut no_bcast_cfg = base.config().clone();
+    no_bcast_cfg.broadcast_threshold_bytes = 0;
+    no_bcast_cfg = no_bcast_cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: workers.addresses()[..8].to_vec(),
+    });
+    let mut no_bcast_tcp = SessionContext::with_config(no_bcast_cfg);
+    for (name, source) in base.catalog() {
+        no_bcast_tcp.register_table(name, source.clone());
+    }
+    let (batches, profile) = no_bcast_tcp
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual = format_rows(
+        concat_batches_to_rows(Arc::clone(&local_batches[0].schema), &batches).unwrap(),
+    );
+    assert_eq!(actual, expected, "no-broadcast 8w result mismatch");
+    let (op, rows_out) = find_lineitem_scan(&profile).expect("lineitem scan in no-bcast profile");
+    assert!(
+        op.contains("l_orderkey"),
+        "expected l_orderkey RF across extra shuffle stages at 8w, got: {op}"
+    );
+    assert_eq!(
+        rows_out, scan_rows_by_width[0],
+        "lineitem RF across extra shuffle stages should match 4w rows"
+    );
+}
+
+#[test]
+fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+    cfg.memory_limit_bytes = Some(1 << 30);
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let mut base = SessionContext::with_config(cfg.clone());
+    // 600,000 rows with `v IS NOT NULL` (0.95 selectivity => 570,000 estimated rows)
+    // requests 262,144 words (2 MiB) for KeyRange, while only 2 rows actually pass
+    // with keys spanning 1..=12_000_000 (187,501 words > 131,072 words = 1 MiB).
+    // With a fixed 32 MiB filter_pool, 8 workers (copies=18) halved 2 MiB filters
+    // to 1 MiB, forcing this range to degrade from exact to bloom.
+    const BUILD_ROWS: usize = 600_000;
+    let mut build_keys = vec![ScalarValue::Int64(500); BUILD_ROWS];
+    let mut build_vals = vec![ScalarValue::Null(DataType::Int64); BUILD_ROWS];
+    build_keys[0] = ScalarValue::Int64(1);
+    build_vals[0] = ScalarValue::Int64(1);
+    build_keys[1] = ScalarValue::Int64(12_000_000);
+    build_vals[1] = ScalarValue::Int64(1);
+    base.register_memory(
+        "build",
+        schema.clone(),
+        vec![row_batch(&schema, &[build_keys, build_vals])],
+    );
+    let probe_keys: Vec<_> = (0..4096)
+        .map(|i| {
+            ScalarValue::Int64(match i {
+                0 => 1,
+                1 => 12_000_000,
+                _ => 2 + i * 2000,
+            })
+        })
+        .collect();
+    let probe_vals = vec![ScalarValue::Int64(7); 4096];
+    base.register_memory(
+        "probe",
+        schema.clone(),
+        vec![row_batch(&schema, &[probe_keys, probe_vals])],
+    );
+
+    let workers = TestWorkerCluster::start(8, &cfg);
+    let tcp = tcp_with_catalog(&base, &workers, 8);
+    let plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("probe", schema.clone()),
+            }),
+            partitioning: Partitioning::Hash(vec![col("k")], 8),
+        }),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("build", schema.clone()),
+                }),
+                predicate: Expr::IsNotNull(Box::new(col("v"))),
+            }),
+            partitioning: Partitioning::Hash(vec![col("k")], 8),
+        }),
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0], vec![1])),
+        schema: schema.clone(),
+    };
+    let (batches, profile) =
+        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+    let rows: usize = batches.iter().map(RowVector::active_rows).sum();
+    assert_eq!(rows, 2);
+    fn find_probe_op(node: &goose_exec::ExecutionProfileNode) -> Option<String> {
+        if node.operator.contains("ScanExec (probe)") {
+            return Some(node.operator.clone());
+        }
+        node.children.iter().find_map(find_probe_op)
+    }
+    let (op, scanned) = profile
+        .exchange_profiles
+        .values()
+        .find_map(|stage| find_probe_op(stage).map(|op| (op, stage.metrics.rows_out)))
+        .expect("probe scan in profile");
+    assert!(
+        op.contains("k exact"),
+        "expected exact RF at 8w without filter_pool halving, got: {op}"
+    );
+    assert_eq!(scanned, 2);
+}

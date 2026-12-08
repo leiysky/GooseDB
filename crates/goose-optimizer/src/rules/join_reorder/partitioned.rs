@@ -102,20 +102,26 @@ fn estimated_delivery(
     if right_aligned {
         delivered |= right;
     }
+    let repart_cost = goose_ir::stats::repartition_exchange_cost(
+        repart,
+        network.broadcast_threshold,
+        network.workers,
+    );
     let broadcast = |build, probe| {
         goose_ir::stats::broadcast_exchange_cost(
             build,
             probe,
-            Some(repart),
+            Some(repart_cost),
             network.broadcast_threshold,
             network.workers,
         )
     };
     let right_bcast = broadcast(right_bytes, left_bytes);
     let left_bcast = broadcast(left_bytes, right_bytes);
-    if let Some(b) = right_bcast.filter(|&b| b <= repart && left_bcast.is_none_or(|l| b <= l)) {
+    if let Some(b) = right_bcast.filter(|&b| b <= repart_cost && left_bcast.is_none_or(|l| b <= l))
+    {
         (if left_aligned { delivered } else { left }, b)
-    } else if let Some(b) = left_bcast.filter(|&b| b <= repart) {
+    } else if let Some(b) = left_bcast.filter(|&b| b <= repart_cost) {
         (if right_aligned { delivered } else { right }, b)
     } else {
         (delivered, repart)

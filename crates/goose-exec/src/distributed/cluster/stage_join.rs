@@ -53,7 +53,7 @@ impl RightBuild {
         let Some((left, right)) = self.slots else {
             return JoinEdge::new(false, None, Vec::new(), self.promote, true);
         };
-        let mut targets = probe_columns(probe, left, self.promote, false, env.stages.catalog);
+        let mut targets = probe_columns(probe, left, true, false, env.stages.catalog);
         if let Some(rows) = self.unfiltered_rows {
             join_filter::retain_selective_targets(&mut targets, rows, env.stages.catalog);
         }

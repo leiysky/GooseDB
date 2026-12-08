@@ -948,7 +948,8 @@ impl Coordinator {
             }
             ExecutionMode::DistributedInProcess { num_workers } => {
                 let nw = (*num_workers).max(1);
-                let mut stages = StageExchanges::new(catalog, config.memory_limit_bytes);
+                let mut stages =
+                    StageExchanges::with_workers(catalog, config.memory_limit_bytes, nw);
                 stages.parent_cancelled = cancel.as_deref();
                 let local = LocalStages {
                     execution: job_id,
@@ -996,7 +997,11 @@ impl Coordinator {
                     store: shuffle_cleanup_store,
                     job_id,
                 };
-                let mut stages = StageExchanges::new(catalog, config.memory_limit_bytes);
+                let mut stages = StageExchanges::with_workers(
+                    catalog,
+                    config.memory_limit_bytes,
+                    worker_addrs.len(),
+                );
                 stages.parent_cancelled = cancel.as_deref();
 
                 let credit_server = if goose_vector::ScanByteBudget::current()
@@ -1657,6 +1662,15 @@ impl Coordinator {
                     *words = KeyRange::capacity(Some(source.total_rows as f64)) as u32;
                 }
             }
+            let worker_budget = env.config.worker_inbox_limit_bytes.min(
+                env.config
+                    .remote_stage_memory_limit_bytes
+                    .unwrap_or(usize::MAX),
+            ) / 4
+                / env.config.num_drivers.max(1);
+            while *words > 0 && (*words as usize * 8) > worker_budget {
+                *words /= 2;
+            }
             // Each response can overlap its encoded frame. Merging two exact rings
             // may need a scratch ring to convert the observed keys to Bloom form.
             let copies = active_workers.saturating_mul(2).saturating_add(2);
@@ -1688,6 +1702,7 @@ impl Coordinator {
                 // Keep the output of an interior live pair as immutable runs. Its
                 // consumer cannot be re-executed separately against drained input.
                 || ((input_plan.reserved_stage.is_some() || env.roster.owns_inboxes()) && outgoing.is_some()));
+        let merged_keys = Mutex::new(KeyRange::default());
         let run = |wid, addr: &str| {
             let wt0 = Instant::now();
             let mut out_opt = outgoing.clone();
@@ -1746,7 +1761,7 @@ impl Coordinator {
                 )
             };
 
-            let (batches, stats, outcome, profile, peak, effective_limit) = match resp {
+            let (batches, mut stats, outcome, profile, peak, effective_limit) = match resp {
                 WireMessage::StageResult {
                     batches_bytes,
                     profile,
@@ -1795,6 +1810,9 @@ impl Coordinator {
                     )))
                 }
             };
+            for key in stats.iter_mut().filter_map(|stat| stat.key_range.take()) {
+                merged_keys.lock().merge(key, None);
+            }
             let mut sample =
                 worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
             sample.remote_memory = Some(crate::metrics::RemoteStageMemory {
@@ -1814,13 +1832,10 @@ impl Coordinator {
         let mut all_batches = BoundedBatchCollector::new(env.stages.coordinator_pool.clone());
         let mut profiles = WorkerProfiles::default();
         let mut all_bucket_stats = Vec::new();
-        let mut summary = KeyRange::default();
+        let summary = merged_keys.into_inner();
         let mut outcomes = Vec::new();
-        for (bs, mut bstats, outcome, p, sample) in responses {
+        for (bs, bstats, outcome, p, sample) in responses {
             outcomes.extend(outcome);
-            for key in bstats.iter_mut().filter_map(|stat| stat.key_range.take()) {
-                summary.merge(key, None);
-            }
             all_batches
                 .extend(bs)
                 .map_err(|e| DistributedError::from_exec_value(&e))?;

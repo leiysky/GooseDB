@@ -968,3 +968,25 @@ fn worker_open_encodes_read_caps_only_when_configured() {
         }
     }
 }
+
+#[test]
+fn key_range_max_words_scales_to_multi_million_keys_and_trims_exact_spans() {
+    assert_eq!(KeyRange::MAX_WORDS, 1 << 20);
+    assert_eq!(KeyRange::capacity(Some(15_000_000.0)), KeyRange::MAX_WORDS);
+    // Small builds still allocate proportionally, not MAX_WORDS.
+    assert!(KeyRange::capacity(Some(1_000.0)) < 1024);
+
+    // Exact span well below MAX_WORDS shrinks its backing vector when converted.
+    let mut exact = KeyRange {
+        words: vec![0; KeyRange::MAX_WORDS],
+        ..Default::default()
+    };
+    for k in [1i64, 5_000, 12_000_000] {
+        exact.insert(k, None);
+    }
+    let set = exact.into_scan_set(0).expect("exact key set survives");
+    assert_eq!(set.base, 0);
+    assert_eq!(set.max, 12_000_000);
+    assert_eq!(set.words.len(), 187_501);
+    assert_eq!(set.words.capacity(), set.words.len());
+}

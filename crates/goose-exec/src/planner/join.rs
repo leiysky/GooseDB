@@ -227,11 +227,18 @@ impl PhysicalPlanner<'_> {
                 )
             });
             let hash_bytes = alignment.as_ref().map(|a| a.shuffle_bytes(lbytes, rbytes));
+            let repart_cost = hash_bytes.map(|h| {
+                goose_ir::stats::repartition_exchange_cost(
+                    h,
+                    self.config.broadcast_threshold_bytes,
+                    num_workers,
+                )
+            });
             let broadcast_cost = |build: u64, probe: u64| {
                 goose_ir::stats::broadcast_exchange_cost(
                     build,
                     probe,
-                    hash_bytes,
+                    repart_cost,
                     self.config.broadcast_threshold_bytes,
                     num_workers,
                 )
@@ -245,7 +252,9 @@ impl PhysicalPlanner<'_> {
             .flatten();
             // Only construct the inverted tree if it can beat the known legal alternatives.
             let flipped = left_cost
-                .filter(|c| right_cost.is_none_or(|r| *c < r) && hash_bytes.is_none_or(|h| *c <= h))
+                .filter(|c| {
+                    right_cost.is_none_or(|r| *c < r) && repart_cost.is_none_or(|h| *c <= h)
+                })
                 .and_then(|_| {
                     flip_join(
                         &p_left,
@@ -275,7 +284,7 @@ impl PhysicalPlanner<'_> {
                         ),
                         (
                             size::Strategy::Repartition,
-                            hash_bytes.map(size::Cost::exchange),
+                            repart_cost.map(size::Cost::exchange),
                         ),
                     ],
                 )

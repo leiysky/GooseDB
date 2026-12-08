@@ -677,15 +677,30 @@ pub(super) struct StageExchanges<'a> {
 }
 
 impl<'a> StageExchanges<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
         limit: Option<usize>,
     ) -> Self {
+        Self::with_workers(catalog, limit, 1)
+    }
+
+    pub(super) fn with_workers(
+        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+        limit: Option<usize>,
+        workers: usize,
+    ) -> Self {
         let coordinator_pool = MemoryPool::new(limit.unwrap_or(usize::MAX));
-        // Optional scan filters share a fraction of the coordinator budget. Replay
-        // plans keep the completed summaries until the job drains.
-        let filter_pool =
-            coordinator_pool.child((coordinator_pool.limit_bytes() / 8).min(32 << 20));
+        // Optional scan filters share a bounded fraction of the coordinator budget.
+        // Scale headroom with worker width so transient per-worker RPC responses do
+        // not force filter word counts to halve as clusters widen.
+        let max_filter_bytes =
+            crate::distributed::protocol::KeyRange::MAX_WORDS * std::mem::size_of::<u64>();
+        let desired = max_filter_bytes
+            .saturating_mul(workers.max(1).saturating_mul(2).saturating_add(4))
+            .saturating_mul(2)
+            .max(32 << 20);
+        let filter_pool = coordinator_pool.child((coordinator_pool.limit_bytes() / 4).min(desired));
         Self {
             filter_state: Mutex::new(MemoryReservation::new(
                 Some(filter_pool),

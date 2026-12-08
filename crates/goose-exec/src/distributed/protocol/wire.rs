@@ -119,7 +119,10 @@ impl Default for KeyRange {
 
 impl KeyRange {
     /// A producer and its consumers agree on one bounded power-of-two word count.
-    pub(crate) const MAX_WORDS: usize = 1 << 18;
+    /// 1M 64-bit words (8 MiB, 67M bits) keeps large multi-million-key selective
+    /// builds well below the 75% Bloom saturation cutoff while smaller builds
+    /// still size proportionally via `capacity()`.
+    pub(crate) const MAX_WORDS: usize = 1 << 20;
     pub(crate) fn capacity(rows: Option<f64>) -> usize {
         rows.map_or(4096, |n| {
             let keys = (n.ceil() as usize).min(Self::MAX_WORDS * 4);
@@ -241,6 +244,7 @@ impl KeyRange {
                 .rotate_left((base as u64 as usize / 64) & (capacity - 1));
         }
         self.words.truncate(len);
+        self.words.shrink_to_fit();
         let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
         // A near-dense membership adds per-row work with little rejection.
         (if bloom {

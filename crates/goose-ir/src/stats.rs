@@ -93,6 +93,24 @@ pub trait StatisticsProvider: Send + Sync {
     }
 }
 
+/// Effective cost of hash-repartitioning one or both join inputs.
+///
+/// Adding a shuffle stage incurs per-worker framing, scatter, and RPC
+/// coordination overhead even when the shuffled payload is tiny. Charging a
+/// small per-worker floor (bounded by `threshold`) keeps tiny dimension tables
+/// on broadcast as cluster width grows, while preserving zero-cost co-located
+/// joins (`hash_bytes == 0`) and `threshold == 0` opt-outs.
+pub fn repartition_exchange_cost(hash_bytes: u64, threshold: u64, workers: usize) -> u64 {
+    if hash_bytes == 0 || workers <= 1 {
+        return hash_bytes;
+    }
+    let per_worker = (threshold / 256).min(64 * 1024);
+    let overhead = per_worker
+        .saturating_mul(workers.saturating_sub(1) as u64)
+        .min(threshold);
+    hash_bytes.saturating_add(overhead)
+}
+
 /// Estimated transfer cost of a legal broadcast. Physical planning independently
 /// checks join type, key coercion and whether a flipped build is representable.
 pub fn broadcast_exchange_cost(
@@ -474,5 +492,39 @@ mod domain_tests {
             None,
         );
         assert!((anti.est_rows - 259_200_000.).abs() < 1.0);
+    }
+
+    #[test]
+    fn small_table_broadcast_stays_cheaper_than_repartition_across_worker_widths() {
+        let threshold = 16 * 1024 * 1024;
+        // Tiny tables (e.g. 25-row nation ~850B joining 5-row region ~145B)
+        // must remain broadcast even at wide worker counts.
+        for workers in [2, 4, 8, 16, 64, 128] {
+            let repart = repartition_exchange_cost(850 + 145, threshold, workers);
+            let right_bcast =
+                broadcast_exchange_cost(145, 850, Some(repart), threshold, workers).unwrap();
+            let left_bcast =
+                broadcast_exchange_cost(850, 145, Some(repart), threshold, workers).unwrap();
+            assert!(
+                right_bcast < left_bcast && right_bcast < repart,
+                "workers={workers}: right={right_bcast} left={left_bcast} repart={repart}"
+            );
+        }
+        // Co-located inputs (0 shuffle bytes) still prefer zero-exchange repartition.
+        assert_eq!(repartition_exchange_cost(0, threshold, 8), 0);
+        assert!(broadcast_exchange_cost(145, 850, Some(0), threshold, 8).unwrap() > 0);
+        // Disabled broadcast keeps repartition overhead at zero.
+        assert_eq!(repartition_exchange_cost(995, 0, 8), 995);
+        assert!(broadcast_exchange_cost(145, 850, Some(995), 0, 8).is_none());
+        // Multi-megabyte builds still choose hash repartition over broadcast.
+        let big_repart = repartition_exchange_cost(5 * 1024 * 1024, threshold, 8);
+        let big_bcast = broadcast_exchange_cost(
+            2 * 1024 * 1024,
+            3 * 1024 * 1024,
+            Some(big_repart),
+            threshold,
+            8,
+        );
+        assert!(big_bcast.is_none_or(|b| big_repart < b));
     }
 }

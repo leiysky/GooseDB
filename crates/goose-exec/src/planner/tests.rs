@@ -2041,3 +2041,39 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tiny_dimension_join_stays_broadcast_across_worker_widths() {
+    let catalog = HashMap::new();
+    // 25 rows x 5 rows (nation x region shape): without per-worker repartition
+    // overhead, build * (w - 1) exceeds lbytes + rbytes at w = 8.
+    let nation = values("k", &(0..25).collect::<Vec<_>>());
+    let region = values("k", &[0, 1, 2, 3, 4]);
+    let logical = join(nation, region, JoinType::Inner);
+    for num_workers in [2, 4, 8, 16, 64] {
+        let cfg = ExecutionConfig::default()
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers });
+        let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+        let tree = plan.display_tree();
+        assert_eq!(
+            tree.matches("ShuffleExchangeExec: Broadcast").count(),
+            1,
+            "expected Broadcast at {num_workers}w:\n{tree}"
+        );
+        assert_eq!(
+            tree.matches("ShuffleExchangeExec: Hash").count(),
+            0,
+            "unexpected Hash repartition at {num_workers}w:\n{tree}"
+        );
+    }
+    // Disabling broadcast still forces hash repartition.
+    let mut no_bcast = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    no_bcast.broadcast_threshold_bytes = 0;
+    let plan = PhysicalPlanner::new(&no_bcast, &catalog)
+        .plan(&logical)
+        .unwrap();
+    let tree = plan.display_tree();
+    assert_eq!(tree.matches("ShuffleExchangeExec: Broadcast").count(), 0);
+    assert_eq!(tree.matches("ShuffleExchangeExec: Hash").count(), 2);
+}

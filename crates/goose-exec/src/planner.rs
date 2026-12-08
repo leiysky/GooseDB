@@ -618,19 +618,26 @@ impl<'a> PhysicalPlanner<'a> {
                     r_est.est_bytes,
                 );
                 let hash_bytes = Some(alignment.shuffle_bytes(lbytes, r_est.est_bytes));
+                let repart_cost = hash_bytes.map(|h| {
+                    goose_ir::stats::repartition_exchange_cost(
+                        h,
+                        self.config.broadcast_threshold_bytes,
+                        num_workers,
+                    )
+                });
                 let right_cost = (properties::delivered_distribution(&acc)
                     != properties::Distribution::Broadcast)
                     .then(|| {
                         goose_ir::stats::broadcast_exchange_cost(
                             r_est.broadcast_bytes,
                             lbytes,
-                            hash_bytes,
+                            repart_cost,
                             self.config.broadcast_threshold_bytes,
                             num_workers,
                         )
                     })
                     .flatten();
-                if right_cost.is_some_and(|c| hash_bytes.is_none_or(|h| c < h)) {
+                if right_cost.is_some_and(|c| repart_cost.is_none_or(|h| c < h)) {
                     p_right = properties::Required::partition(
                         Partitioning::Broadcast,
                         num_workers,
