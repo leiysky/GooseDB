@@ -248,7 +248,10 @@ mod tests {
         let error = bind_error("WITH x(p, q, r, s) AS (SELECT a, b, c FROM t) SELECT * FROM x");
         assert_eq!(
             (error.code, error.message.as_str()),
-            (ErrorCode::InvalidSql, "Invalid column alias list")
+            (
+                ErrorCode::InvalidSql,
+                "Column alias list names 4 columns, but the relation has 3"
+            )
         );
     }
 
