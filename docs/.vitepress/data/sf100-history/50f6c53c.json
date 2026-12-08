@@ -1,10 +1,20 @@
 {
   "date": "2026-12-08",
+  "commit_date": "2026-12-08T03:30:03Z",
   "goose_revision": "50f6c53c",
+  "goose_commit": "50f6c53c97367c02f5f430abe61e4c1dcb17a35d",
   "duckdb_version": "2.0.1",
   "threads": 16,
   "memory_gib": 96,
   "pairs_per_query": 3,
+  "complete": true,
+  "parity": {
+    "pairs": 365,
+    "verified_pairs": 365,
+    "spill_bytes": 0,
+    "resident_input_bytes": 0,
+    "source": "raw"
+  },
   "summary": {
     "all": {
       "count": 121,
@@ -1366,5 +1376,7 @@
       "duck_rss_gib": 0.81,
       "goose_faster": true
     }
-  ]
+  ],
+  "date_source": "measured",
+  "source_sha256": "14d4c0d3e052f366c797be1f7e5d59280627f2d6bb58f30a61b31a49d4304bcb"
 }

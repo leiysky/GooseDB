@@ -2,7 +2,9 @@
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
 import BenchmarkChart from './BenchmarkChart.vue'
-import dataset from '../../data/sf100-50f6c53c.json'
+import { latestRun } from '../benchHistory'
+
+const dataset = latestRun.data
 
 const props = withDefaults(
   defineProps<{
@@ -65,10 +67,9 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \\
   --threads 16 --memory-gib 96 --pairs 3 --duckdb-version 2.0.1 \\
   --out ./sf100-paired.json
 
-# 3. Export raw paired report into the chart JSON above
+# 3. Add the run to the site history (chart above shows the latest)
 python3 scripts/bench/export_site_json.py \\
-  --input ./sf100-paired.json --date ${dataset.date} \\
-  --output docs/.vitepress/data/sf100-${dataset.goose_revision}.json`
+  --input ./sf100-paired.json --date ${dataset.date}`
 
 const philosophies = computed(() =>
   isZh.value

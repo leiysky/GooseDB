@@ -97,16 +97,19 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 
 > 在 macOS 或较小规格笔记本上复现时，可调整 `--threads` 与 `--memory-gib`，并在无法使用 Linux `mincore()` 驱逐缓存时传入 `--allow-warm-cache`。
 
-## 4. 导出站点图表数据 JSON
+## 4. 将本次运行加入站点历史
 
-将原始配对 JSON 转换为首页与 `/zh/benchmarks/` 页面渲染的数据文件：
+站点把每次发布的运行保存在 `docs/.vitepress/data/sf100-history/` 下：每次运行一个精简的 `<revision>.json`，另有 `index.json` 按 GooseDB 提交顺序列出各次运行的总耗时、比值、计数与结果校验情况。首页图表与 `/zh/benchmarks/` 默认显示最新一次运行；`/zh/benchmarks/` 上的历史图表显示全部运行。
+
+一条命令即可转换原始配对 JSON、写入 `sf100-history/<revision>.json` 并重建 `index.json`：
 
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-08 \
-  --output docs/.vitepress/data/sf100-50f6c53c.json
+  --date 2026-12-08
 ```
+
+脚本通过 `git log` 读取 GooseDB 提交日期，因此需要在包含被测修订版的检出目录中运行。未标记为完整、存在任一组结果不一致或发生落盘的运行会被拒绝。仅在测试日期未知时省略 `--date`，此时页面显示提交日期并注明。对同一修订版重复执行会替换该次运行。删除某个运行文件后，可用 `--reindex` 重建 `index.json`。
 
 ## 5. GooseDB 单引擎回归套件（`cargo x bench`）
 

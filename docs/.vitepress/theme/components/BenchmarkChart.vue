@@ -1,67 +1,73 @@
 <script setup lang="ts">
 import { withBase } from 'vitepress'
-import { computed, ref } from 'vue'
-import dataset from '../../data/sf100-50f6c53c.json'
-
-interface QueryPoint {
-  id: string
-  suite: 'tpch' | 'tpcds'
-  goose_s: number
-  duck_s: number
-  ratio: number
-  delta_ms: number
-  goose_rss_gib: number
-  duck_rss_gib: number
-  goose_faster: boolean
-}
+import { computed, ref, watch } from 'vue'
+import {
+  isNearTie,
+  isRssHigher,
+  latestRun,
+  selectedRun,
+  isLatestSelected,
+  type QueryPoint,
+} from '../benchHistory'
 
 const props = withDefaults(
   defineProps<{
     lang?: 'en' | 'zh'
     showTableLink?: boolean
+    /** Follow the run picked in BenchmarkHistory instead of always showing the latest run. */
+    followHistory?: boolean
   }>(),
   {
     lang: 'en',
     showTableLink: true,
+    followHistory: false,
   },
 )
 
 type FilterKey = 'all' | 'tpch' | 'tpcds' | 'slower' | 'near' | 'rss'
 
-const queries = dataset.queries as QueryPoint[]
-const summary = dataset.summary
+const run = computed(() => (props.followHistory ? selectedRun.value : latestRun))
+const showingLatest = computed(() => !props.followHistory || isLatestSelected.value)
+const dataset = computed(() => run.value.data)
+const queries = computed(() => dataset.value.queries)
+const summary = computed(() => dataset.value.summary)
 
-// A median ratio within 1% of parity is inside run-to-run noise.
-const NEAR_TIE_RATIO = 0.99
-const isNearTie = (q: QueryPoint) => q.goose_faster && q.ratio >= NEAR_TIE_RATIO
-const isRssHigher = (q: QueryPoint) => q.goose_rss_gib > q.duck_rss_gib
-const slowerCount = queries.filter((q) => !q.goose_faster).length
-const fasterCount = queries.length - slowerCount
-const nearTies = queries.filter(isNearTie)
-const rssHigherCount = queries.filter(isRssHigher).length
-const byRatio = [...queries].sort((a, b) => a.ratio - b.ratio)
-const fastest = byRatio[0]
-const slowest = byRatio[byRatio.length - 1]
-const totalPct = (((summary.all.goose_total_s - summary.all.duck_total_s) / summary.all.duck_total_s) * 100).toFixed(1)
-const cpuLowerPct = ((1 - summary.all.goose_cpu_s / summary.all.duck_cpu_s) * 100).toFixed(1)
+const slowerCount = computed(() => queries.value.filter((q) => !q.goose_faster).length)
+const fasterCount = computed(() => queries.value.length - slowerCount.value)
+const nearTies = computed(() => queries.value.filter(isNearTie))
+const rssHigherCount = computed(() => queries.value.filter(isRssHigher).length)
+const byRatio = computed(() => [...queries.value].sort((a, b) => a.ratio - b.ratio))
+const fastestQ = computed(() => byRatio.value[0])
+const slowestQ = computed(() => byRatio.value[byRatio.value.length - 1])
+const totalPct = computed(() =>
+  (((summary.value.all.goose_total_s - summary.value.all.duck_total_s) / summary.value.all.duck_total_s) * 100).toFixed(1),
+)
+const cpuLowerPct = computed(() => ((1 - summary.value.all.goose_cpu_s / summary.value.all.duck_cpu_s) * 100).toFixed(1))
+const parityNote = computed(() => {
+  const p = dataset.value.parity
+  return props.lang === 'zh'
+    ? `0 落盘 · ${p.verified_pairs}/${p.pairs} 组结果一致`
+    : `0 spill · ${p.verified_pairs}/${p.pairs} pairs exact parity`
+})
 
 const filter = ref<FilterKey>('all')
 const activeId = ref<string | null>(null)
 
 const filtered = computed(() => {
+  const list = queries.value
   switch (filter.value) {
     case 'tpch':
-      return queries.filter((q) => q.suite === 'tpch')
+      return list.filter((q) => q.suite === 'tpch')
     case 'tpcds':
-      return queries.filter((q) => q.suite === 'tpcds')
+      return list.filter((q) => q.suite === 'tpcds')
     case 'slower':
-      return queries.filter((q) => !q.goose_faster)
+      return list.filter((q) => !q.goose_faster)
     case 'near':
-      return queries.filter(isNearTie)
+      return list.filter(isNearTie)
     case 'rss':
-      return queries.filter(isRssHigher)
+      return list.filter(isRssHigher)
     default:
-      return queries
+      return list
   }
 })
 
@@ -72,35 +78,36 @@ const selectedQuery = computed<QueryPoint | null>(() => {
 
 const totalRows = computed(() => {
   const isZh = props.lang === 'zh'
+  const sum = summary.value
   return [
     {
       key: 'all',
       label: isZh ? '全部 121 条查询' : 'All 121 queries',
-      goose: summary.all.goose_total_s,
-      duck: summary.all.duck_total_s,
-      wins: `${summary.all.goose_wins}/${summary.all.count}`,
-      pct: (((summary.all.goose_total_s - summary.all.duck_total_s) / summary.all.duck_total_s) * 100).toFixed(1),
+      goose: sum.all.goose_total_s,
+      duck: sum.all.duck_total_s,
+      wins: `${sum.all.goose_wins}/${sum.all.count}`,
+      pct: (((sum.all.goose_total_s - sum.all.duck_total_s) / sum.all.duck_total_s) * 100).toFixed(1),
     },
     {
       key: 'tpcds',
       label: isZh ? 'TPC-DS（99 条）' : 'TPC-DS (99)',
-      goose: summary.tpcds.goose_total_s,
-      duck: summary.tpcds.duck_total_s,
-      wins: `${summary.tpcds.goose_wins}/${summary.tpcds.count}`,
-      pct: (((summary.tpcds.goose_total_s - summary.tpcds.duck_total_s) / summary.tpcds.duck_total_s) * 100).toFixed(1),
+      goose: sum.tpcds.goose_total_s,
+      duck: sum.tpcds.duck_total_s,
+      wins: `${sum.tpcds.goose_wins}/${sum.tpcds.count}`,
+      pct: (((sum.tpcds.goose_total_s - sum.tpcds.duck_total_s) / sum.tpcds.duck_total_s) * 100).toFixed(1),
     },
     {
       key: 'tpch',
       label: isZh ? 'TPC-H（22 条）' : 'TPC-H (22)',
-      goose: summary.tpch.goose_total_s,
-      duck: summary.tpch.duck_total_s,
-      wins: `${summary.tpch.goose_wins}/${summary.tpch.count}`,
-      pct: (((summary.tpch.goose_total_s - summary.tpch.duck_total_s) / summary.tpch.duck_total_s) * 100).toFixed(1),
+      goose: sum.tpch.goose_total_s,
+      duck: sum.tpch.duck_total_s,
+      wins: `${sum.tpch.goose_wins}/${sum.tpch.count}`,
+      pct: (((sum.tpch.goose_total_s - sum.tpch.duck_total_s) / sum.tpch.duck_total_s) * 100).toFixed(1),
     },
   ]
 })
 
-const maxWall = Math.max(summary.all.duck_total_s, summary.all.goose_total_s)
+const maxWall = computed(() => Math.max(summary.value.all.duck_total_s, summary.value.all.goose_total_s))
 
 // Panel B geometry (SVG viewBox: 0 0 920 220)
 const SVG_W = 920
@@ -145,38 +152,54 @@ const slowerStartX = computed(() => {
 
 const filterOptions = computed<{ key: FilterKey; label: string }[]>(() => {
   const isZh = props.lang === 'zh'
+  const n = queries.value.length
+  const slower = slowerCount.value
+  const near = nearTies.value.length
+  const rss = rssHigherCount.value
   const opts: { key: FilterKey; label: string }[] = [
-    { key: 'all', label: isZh ? `全部 ${queries.length}` : `All ${queries.length}` },
-    { key: 'tpch', label: `TPC-H ${summary.tpch.count}` },
-    { key: 'tpcds', label: `TPC-DS ${summary.tpcds.count}` },
+    { key: 'all', label: isZh ? `全部 ${n}` : `All ${n}` },
+    { key: 'tpch', label: `TPC-H ${summary.value.tpch.count}` },
+    { key: 'tpcds', label: `TPC-DS ${summary.value.tpcds.count}` },
   ]
-  if (slowerCount > 0) opts.push({ key: 'slower', label: isZh ? `较慢 ${slowerCount} 条` : `Slower ${slowerCount}` })
-  if (nearTies.length > 0) opts.push({ key: 'near', label: isZh ? `接近持平 ${nearTies.length} 条` : `Near-tie ${nearTies.length}` })
-  if (rssHigherCount > 0) opts.push({ key: 'rss', label: isZh ? `内存更高 ${rssHigherCount} 条` : `Higher RSS ${rssHigherCount}` })
+  if (slower > 0) opts.push({ key: 'slower', label: isZh ? `较慢 ${slower} 条` : `Slower ${slower}` })
+  if (near > 0) opts.push({ key: 'near', label: isZh ? `接近持平 ${near} 条` : `Near-tie ${near}` })
+  if (rss > 0) opts.push({ key: 'rss', label: isZh ? `内存更高 ${rss} 条` : `Higher RSS ${rss}` })
   return opts
 })
 
 const subtitleNote = computed(() => {
   const isZh = props.lang === 'zh'
-  if (slowerCount > 0) return isZh ? `含全部 ${slowerCount} 条较慢查询` : `includes all ${slowerCount} slower queries`
-  const ties = nearTies.map((q) => q.id).join(', ')
+  const slower = slowerCount.value
+  if (slower > 0) return isZh ? `含全部 ${slower} 条较慢查询` : `includes all ${slower} slower queries`
+  const ties = nearTies.value.map((q) => q.id).join(', ')
+  const n = queries.value.length
+  if (ties === '') return isZh ? `按中位数全部 ${n} 条更快` : `faster by median on all ${n}`
   return isZh
-    ? `按中位数全部 ${queries.length} 条更快，其中 ${nearTies.length} 条差距在 1% 以内（${ties}）`
-    : `faster by median on all ${queries.length}; ${nearTies.length} within 1% (${ties})`
+    ? `按中位数全部 ${n} 条更快，其中 ${nearTies.value.length} 条差距在 1% 以内（${ties}）`
+    : `faster by median on all ${n}; ${nearTies.value.length} within 1% (${ties})`
 })
 
 const idleReadout = computed(() => {
   const isZh = props.lang === 'zh'
-  const last = slowerCount > 0
+  const fastest = fastestQ.value
+  const slowest = slowestQ.value
+  const geo = summary.value.all.geomean_ratio
+  const last = slowerCount.value > 0
     ? (isZh ? `最慢 ${slowest.id} (${slowest.ratio.toFixed(2)}×)` : `Slowest ${slowest.id} (${slowest.ratio.toFixed(2)}×)`)
     : (isZh ? `最接近持平 ${slowest.id} (${slowest.ratio.toFixed(3)}×)` : `Closest to parity ${slowest.id} (${slowest.ratio.toFixed(3)}×)`)
   const ends = isZh
-    ? `最快 ${fastest.id} (${fastest.ratio.toFixed(2)}×) · 几何平均 ${summary.all.geomean_ratio.toFixed(2)}× · ${last}`
-    : `Fastest ${fastest.id} (${fastest.ratio.toFixed(2)}×) · Geomean ${summary.all.geomean_ratio.toFixed(2)}× · ${last}`
+    ? `最快 ${fastest.id} (${fastest.ratio.toFixed(2)}×) · 几何平均 ${geo.toFixed(2)}× · ${last}`
+    : `Fastest ${fastest.id} (${fastest.ratio.toFixed(2)}×) · Geomean ${geo.toFixed(2)}× · ${last}`
   const near = isZh
-    ? `；${nearTies.length} 条差距在 1% 以内，属于运行间噪声范围；${rssHigherCount} 条峰值内存高于 DuckDB。将光标移到柱条上查看任意查询。`
-    : ` · ${nearTies.length} within 1% of parity (run-to-run noise) · ${rssHigherCount} with higher peak RSS than DuckDB. Hover or focus any bar to inspect.`
+    ? `；${nearTies.value.length} 条差距在 1% 以内，属于运行间噪声范围；${rssHigherCount.value} 条峰值内存高于 DuckDB。将光标移到柱条上查看任意查询。`
+    : ` · ${nearTies.value.length} within 1% of parity (run-to-run noise) · ${rssHigherCount.value} with higher peak RSS than DuckDB. Hover or focus any bar to inspect.`
   return ends + near
+})
+
+// Switching runs can empty the current view (e.g. "Slower" on a run with none).
+watch(run, () => {
+  activeId.value = null
+  if (!filterOptions.value.some((o) => o.key === filter.value)) filter.value = 'all'
 })
 
 function setFilter(next: FilterKey) {
@@ -226,6 +249,13 @@ const reproHref = computed(() =>
           {{ lang === 'zh' ? 'SF100 基准测试 · 121 条查询（TPC-H + TPC-DS）' : 'SF100 Benchmark · 121 Queries (TPC-H + TPC-DS)' }}
         </h2>
         <p class="bench-sub">
+          <span v-if="followHistory" class="bench-run-tag" :class="{ 'is-old': !showingLatest }">
+            {{
+              showingLatest
+                ? (lang === 'zh' ? '最新一次' : 'Latest run')
+                : (lang === 'zh' ? `历史运行 · ${dataset.date}` : `Earlier run · ${dataset.date}`)
+            }}
+          </span>
           {{
             lang === 'zh'
               ? `GooseDB ${dataset.goose_revision} 对比 DuckDB ${dataset.duckdb_version} · ${subtitleNote}`
@@ -271,7 +301,7 @@ const reproHref = computed(() =>
           <span class="accent-num">{{ summary.all.rss_geomean_ratio.toFixed(2) }}×</span>
         </dd>
         <dd class="bench-kpi-note">
-          {{ lang === 'zh' ? '0 落盘 · 结果逐行一致' : '0 spill · exact row parity' }}
+          {{ parityNote }}
         </dd>
       </div>
     </dl>
@@ -458,8 +488,8 @@ const reproHref = computed(() =>
       <p class="bench-method">
         {{
           lang === 'zh'
-            ? `方法：TPC-H（22）+ TPC-DS（99）SF100 本地 Zstd Parquet · ${dataset.threads} 线程、${dataset.memory_gib} GiB 内存、每条 ${dataset.pairs_per_query} 组冷启动交替配对中位数、结果逐行校验一致、0 落盘 · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version}（${dataset.date}）。`
-            : `Method: TPC-H (22) + TPC-DS (99) at SF100 on local Zstd Parquet · ${dataset.threads} threads, ${dataset.memory_gib} GiB RAM, ${dataset.pairs_per_query} alternating cold paired runs per query (median), exact row parity, 0 spill · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} (${dataset.date}).`
+            ? `方法：TPC-H（22）+ TPC-DS（99）SF100 本地 Zstd Parquet · ${dataset.threads} 线程、${dataset.memory_gib} GiB 内存、每条 ${dataset.pairs_per_query} 组冷启动交替配对中位数、结果逐行校验一致（${dataset.parity.verified_pairs}/${dataset.parity.pairs} 组）、0 落盘 · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version}（${dataset.date}）。`
+            : `Method: TPC-H (22) + TPC-DS (99) at SF100 on local Zstd Parquet · ${dataset.threads} threads, ${dataset.memory_gib} GiB RAM, ${dataset.pairs_per_query} alternating cold paired runs per query (median), exact row parity (${dataset.parity.verified_pairs}/${dataset.parity.pairs} pairs), 0 spill · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} (${dataset.date}).`
         }}
       </p>
       <div class="bench-links">

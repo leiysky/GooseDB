@@ -96,16 +96,19 @@ The published chart ran `DS97` with 5 pairs instead of 3. To repeat that query a
 
 > If you run on macOS or a smaller laptop, adjust `--threads` and `--memory-gib` and pass `--allow-warm-cache` when Linux `mincore()` eviction is unavailable.
 
-## 4. Export raw results into the site chart JSON
+## 4. Add the run to the site history
 
-Convert the raw paired JSON into the compact dataset rendered by the homepage and `/benchmarks/` charts:
+The site keeps every published run under `docs/.vitepress/data/sf100-history/`: one compact `<revision>.json` per run plus `index.json`, which lists each run's totals, ratios, counts, and parity in GooseDB commit order. The homepage chart and the default view of `/benchmarks/` show the newest entry; the History chart on `/benchmarks/` shows all of them.
+
+One command converts the raw paired JSON, writes `sf100-history/<revision>.json`, and rebuilds `index.json`:
 
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-08 \
-  --output docs/.vitepress/data/sf100-50f6c53c.json
+  --date 2026-12-08
 ```
+
+The script reads the GooseDB commit date from `git log`, so run it in a checkout that contains the measured revision. It rejects a run that is not marked complete, has any pair without exact parity, or spilled. Omit `--date` only when the measurement date is unknown; the page then shows the commit date and labels it as such. Re-running the command for the same revision replaces that run. To rebuild `index.json` after deleting a run file, use `--reindex`.
 
 ## 5. GooseDB-only nightly regression suite (`cargo x bench`)
 
@@ -125,4 +128,4 @@ cargo x bench \
   --compare-baseline ./sf100-baseline.json
 ```
 
-Use `scripts/bench/paired_cold.py` (16 threads, 3 cold pairs) to reproduce the cross-engine chart on the homepage, and `cargo x bench` (8 threads, 5 warm iterations in CI) to catch single-engine regressions between commits.
+Use `scripts/bench/paired_cold.py` (16 threads, 3 cold pairs) to reproduce the cross-engine chart on the homepage and `/benchmarks/`, and `cargo x bench` (8 threads, 5 warm iterations in CI) to catch single-engine regressions between commits.

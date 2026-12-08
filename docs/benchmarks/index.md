@@ -1,10 +1,11 @@
 ---
 title: SF100 Benchmarks
-description: 121-query TPC-H and TPC-DS SF100 comparison between GooseDB and DuckDB 2.0.1, including near-tie queries, higher-memory queries, and methodology.
+description: 121-query TPC-H and TPC-DS SF100 comparison between GooseDB and DuckDB 2.0.1, with run history, near-tie queries, higher-memory queries, and methodology.
 ---
 
 <script setup>
 import BenchmarkChart from '../.vitepress/theme/components/BenchmarkChart.vue'
+import BenchmarkHistory from '../.vitepress/theme/components/BenchmarkHistory.vue'
 import BenchmarkTable from '../.vitepress/theme/components/BenchmarkTable.vue'
 </script>
 
@@ -12,11 +13,15 @@ import BenchmarkTable from '../.vitepress/theme/components/BenchmarkTable.vue'
 
 Single-machine comparison across **all 121 TPC-H (22) and TPC-DS (99) queries at scale factor 100** on local Zstandard Parquet files, measured on **2026-12-08** between GooseDB (`50f6c53c`) and DuckDB `2.0.1`.
 
-<BenchmarkChart :show-table-link="false" />
+Every full 121-query run against the same DuckDB baseline is kept. The History chart plots each run in GooseDB commit order; select a run to load its summary and per-query table below. The latest run is shown by default, and the written sections on this page describe it.
+
+<BenchmarkHistory />
+
+<BenchmarkChart :show-table-link="false" follow-history />
 
 ## Where the margin is thin
 
-GooseDB's median time was lower than DuckDB 2.0.1's on all 121 queries (22/22 TPC-H, 99/99 TPC-DS). Total wall time was **140.5 s vs 201.3 s** (`0.70×`), and the per-query geometric mean ratio was `0.68×`.
+In the latest run (`50f6c53c`), GooseDB's median time was lower than DuckDB 2.0.1's on all 121 queries (22/22 TPC-H, 99/99 TPC-DS). Total wall time was **140.5 s vs 201.3 s** (`0.70×`), and the per-query geometric mean ratio was `0.68×`.
 
 That is not a clean sweep. On four queries the median gap is under 1%, which is within run-to-run noise, so treat them as ties:
 
@@ -53,8 +58,12 @@ Use the **Higher RSS** filter below to list them.
 - **Exact parity**: Output rows and values were checked with `scripts/bench/check.py` for all 121 queries (`365/365` verified pairs on both engines).
 - **Scope**: Single-machine local Zstandard Parquet only. Distributed cluster benchmarks are not yet published.
 
-To run the exact paired harness and regenerate `docs/.vitepress/data/sf100-50f6c53c.json`, see the [Reproduce guide](/benchmarks/reproduce).
+Earlier runs used the same host, limits, and protocol with 3 pairs per query (`363/363` verified pairs each). The `a80c653d` run has no recorded measurement date, so the History chart shows its commit date.
+
+To run the exact paired harness and add a run to `docs/.vitepress/data/sf100-history/`, see the [Reproduce guide](/benchmarks/reproduce).
 
 ## All 121 queries
+
+The table follows the run selected in the History chart. Expand a query's History cell to see its timings in every run.
 
 <BenchmarkTable />
