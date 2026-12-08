@@ -15,44 +15,32 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-const installCmd = 'pip install pygoose'
-const installCopyStatus = ref('')
-
-async function copyInstall() {
-  try {
-    await navigator.clipboard.writeText(installCmd)
-    installCopyStatus.value = isZh.value ? '已复制' : 'Copied'
-  } catch {
-    installCopyStatus.value = isZh.value ? '请手动选中复制' : 'Select text to copy'
-  }
-}
-
 const examples = computed(() => [
   {
     label: 'CLI',
     language: 'Shell',
-    code: `# Built-in TPC-H sample — no files needed
+    code: `# Run built-in TPC-H sample — no files needed
 goose "CALL tpch(6)"
 
-# Query Parquet & JSONL in place
-goose "SELECT COUNT(*)
-  FROM read_parquet('./events/*.parquet')"`,
+# Query Parquet and JSONL directly where they live
+goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
+goose "SELECT payload ->> 'service' AS svc, COUNT(*)
+       FROM read_json('./logs/*.jsonl') GROUP BY 1"`,
   },
   {
     label: 'Python',
     language: 'Python',
-    code: `import pygoose
-pygoose.sql("CALL tpch(6)").show()
+    code: `# pip install pygoose  (Python 3.10+, zero Python deps)
+import pygoose
 
+pygoose.sql("CALL tpch(6)").show()
 with pygoose.connect("app.goose") as db:
-    df = db.sql(
-      "SELECT * FROM read_parquet('./events/*.parquet')"
-    ).to_polars()`,
+    df = db.sql("SELECT * FROM read_parquet('./events/*.parquet')").to_polars()`,
   },
   {
     label: '.goose',
     language: 'Shell',
-    code: `# Persist a local working set in one file
+    code: `# Persist a local working set in one append-only container
 goose app.goose -c "CREATE TABLE daily_events AS
   SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
 goose app.goose "SELECT COUNT(*) FROM daily_events"`,
@@ -60,7 +48,7 @@ goose app.goose "SELECT COUNT(*) FROM daily_events"`,
   {
     label: 'Goosefile',
     language: 'Goosefile',
-    code: `# Relative paths resolve from this Goosefile
+    code: `# Relative paths resolve against this Goosefile's directory
 use work
 mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }`,
@@ -234,9 +222,9 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Dense editorial hero + logo-style peeking goose + low-chrome quick-try -->
-    <section class="home-hero" aria-labelledby="home-heading">
-      <div class="hero-main">
+    <!-- 1. Dense hero (crisp pills, big wordmark, logo-style peeking goose) + compact runnable card -->
+    <div class="home-intro">
+      <section class="home-hero" aria-labelledby="home-heading">
         <div class="hero-goose-wrap" aria-hidden="true">
           <svg class="hero-goose" viewBox="0 0 260 200" focusable="false">
             <path
@@ -247,23 +235,18 @@ async function copyRepro() {
           </svg>
         </div>
 
-        <p class="hero-kicker">
-          {{ isZh ? '开源分析型 SQL 引擎 · Rust · Apache-2.0 · v0.1' : 'Open-source SQL engine · Rust · Apache-2.0 · v0.1' }}
-        </p>
+        <div class="home-badges">
+          <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
+          <span class="pill">Rust · Apache-2.0 · v0.1</span>
+        </div>
         <h1 id="home-heading">GooseDB</h1>
         <p class="home-lead">
           {{
             isZh
-              ? '原地查询 Parquet、Iceberg、CSV 与 JSON，支持嵌入、CLI 与集群。'
-              : 'SQL on Parquet, Iceberg, CSV & JSON — embedded, CLI, or cluster.'
+              ? '原地查询 Parquet、Iceberg、CSV 与 JSON，支持嵌入、CLI 与无状态集群。'
+              : 'SQL on Parquet, Iceberg, CSV & JSON in place — embedded, CLI, or cluster.'
           }}
         </p>
-        <div class="hero-install">
-          <code><span>$</span> {{ installCmd }}</code>
-          <button class="hero-copy" type="button" @click="copyInstall">
-            {{ installCopyStatus || (isZh ? '复制' : 'Copy') }}
-          </button>
-        </div>
         <div class="home-actions">
           <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
             {{ isZh ? '快速上手' : 'Quickstart' }} <span aria-hidden="true">→</span>
@@ -271,50 +254,55 @@ async function copyRepro() {
           <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="btn btn-primary">
             {{ isZh ? '基准测试' : 'Benchmarks' }}
           </a>
+          <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">
+            GitHub
+          </a>
         </div>
-      </div>
+      </section>
 
-      <aside class="hero-try" aria-labelledby="examples-heading">
-        <div class="hero-try-bar">
-          <h2 id="examples-heading" class="sr-only">
-            {{ isZh ? '快速示例' : 'Quick examples' }}
+      <section class="card example-card" aria-labelledby="examples-heading">
+        <header class="card-hd">
+          <h2 id="examples-heading" class="card-title">
+            {{ isZh ? '30 秒上手' : 'Try in 30 seconds' }}
           </h2>
-          <div ref="tabs" class="hero-try-tabs" role="tablist" aria-label="GooseDB quick examples">
-            <button
-              v-for="(example, index) in examples"
-              :id="`docs-example-tab-${index}`"
-              :key="example.label"
-              type="button"
-              class="hero-try-tab"
-              :class="{ active: active === index }"
-              role="tab"
-              :aria-selected="active === index"
-              :aria-controls="`docs-example-panel-${index}`"
-              :tabindex="active === index ? 0 : -1"
-              @click="selectExample(index)"
-              @keydown="moveTab($event, index)"
-            >
-              {{ example.label }}
+          <div class="example-hd-right">
+            <div ref="tabs" class="tabs example-tabs-inline" role="tablist" aria-label="GooseDB quick examples">
+              <button
+                v-for="(example, index) in examples"
+                :id="`docs-example-tab-${index}`"
+                :key="example.label"
+                type="button"
+                class="tab-btn"
+                :class="{ active: active === index }"
+                role="tab"
+                :aria-selected="active === index"
+                :aria-controls="`docs-example-panel-${index}`"
+                :tabindex="active === index ? 0 : -1"
+                @click="selectExample(index)"
+                @keydown="moveTab($event, index)"
+              >
+                {{ example.label }}
+              </button>
+            </div>
+            <button class="btn btn-sm" type="button" @click="copyExample">
+              {{ copyStatus || (isZh ? '复制' : 'Copy') }}
             </button>
           </div>
-          <button class="hero-copy" type="button" @click="copyExample">
-            {{ copyStatus || (isZh ? '复制' : 'Copy') }}
-          </button>
-        </div>
+        </header>
         <div
           v-for="(example, index) in examples"
           v-show="active === index"
           :id="`docs-example-panel-${index}`"
           :key="example.label"
-          class="hero-try-panel"
+          class="example-panel"
           role="tabpanel"
           :aria-labelledby="`docs-example-tab-${index}`"
           tabindex="0"
         >
           <pre><code>{{ example.code }}</code></pre>
         </div>
-      </aside>
-    </section>
+      </section>
+    </div>
 
     <!-- 2. Live SF100 benchmark chart (above the fold on desktop; ledge for the goose) -->
     <div class="home-bench">

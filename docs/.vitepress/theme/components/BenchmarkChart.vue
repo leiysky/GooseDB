@@ -112,9 +112,9 @@ const totalRows = computed(() => {
 
 const maxWall = computed(() => Math.max(summary.value.all.duck_total_s, summary.value.all.goose_total_s))
 
-// Panel B geometry (SVG viewBox: 920 × 220, or 166 in compact homepage mode)
+// Panel B geometry (SVG viewBox: 920 × 220, or 158 in compact homepage mode)
 const SVG_W = 920
-const SVG_H = computed(() => (props.compact ? 166 : 220))
+const SVG_H = computed(() => (props.compact ? 158 : 220))
 const PAD_L = 46
 const PAD_R = 16
 const PAD_T = computed(() => (props.compact ? 16 : 20))

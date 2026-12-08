@@ -445,99 +445,69 @@ body .VPLocalSearchBox .shell {
 .console-home {
   max-width: 1120px;
   margin: 0 auto;
-  padding: clamp(12px, 1.8vw, 20px) clamp(16px, 3.6vw, 36px) 56px;
+  padding: clamp(12px, 1.5vw, 16px) clamp(16px, 3.6vw, 36px) 56px;
 }
 
 .VPContent:has(.console-home) { overflow-x: clip; }
 
-.home-hero {
+.home-intro {
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 392px);
-  align-items: end;
-  gap: 16px 24px;
-  padding: 2px 0 0;
+  grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.12fr);
+  align-items: stretch;
+  gap: clamp(20px, 3vw, 36px);
 }
 
-.hero-main {
+.home-hero {
   position: relative;
   z-index: 1;
-  padding-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding-bottom: 16px;
 }
 
-.hero-kicker {
-  position: relative;
-  z-index: 1;
-  margin: 0;
-  color: var(--brand-text);
-  font: 700 11px/1.3 var(--font-mono);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.home-hero h1 {
-  position: relative;
-  z-index: 1;
-  margin: 4px 0 6px;
-  color: var(--ink);
-  font: 800 clamp(50px, 6.2vw, 82px)/0.92 var(--font-display);
-  letter-spacing: -0.04em;
-  text-shadow: 2px 0 0 var(--bg), -2px 0 0 var(--bg), 0 2px 0 var(--bg), 0 -2px 0 var(--bg);
-}
-
-.home-lead {
-  position: relative;
-  z-index: 1;
-  max-width: 36ch;
-  margin: 0;
-  color: var(--ink-2);
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 1.45;
-  letter-spacing: normal;
-}
-
-.hero-install {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 10px;
-  margin-top: 9px;
-  font: 700 13px/1.4 var(--font-mono);
-}
-
-.hero-install code { color: var(--ink); white-space: nowrap; }
-.hero-install code span { color: var(--ink-muted); }
-
-.hero-copy {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--brand-text);
-  font: 700 11.5px/1.4 var(--font-mono);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-
-.hero-copy:hover { color: var(--ink); }
-
+.home-badges,
 .home-actions {
   position: relative;
   z-index: 1;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 10px;
 }
 
+.home-hero h1 {
+  position: relative;
+  z-index: 1;
+  margin: 10px 0 8px;
+  color: var(--ink);
+  font: 800 clamp(48px, 5.4vw, 68px)/0.98 var(--font-display);
+  letter-spacing: -0.03em;
+  text-shadow: 2px 0 0 var(--bg), -2px 0 0 var(--bg), 0 2px 0 var(--bg), 0 -2px 0 var(--bg);
+}
+
+.home-lead {
+  position: relative;
+  z-index: 1;
+  max-width: 34ch;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 15px;
+  line-height: 1.5;
+  letter-spacing: normal;
+}
+
+.home-actions { margin-top: 14px; }
+
 /* Logo-style peeking goose: solid brand teal silhouette peeking out behind
-   "GooseDB" and rising from behind the benchmark card's top border. */
+   "GooseDB" and tucked cleanly behind the Try-in-30s card and benchmark ledge. */
 .hero-goose-wrap {
   position: absolute;
-  inset: 0;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: -130px;
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
@@ -545,84 +515,58 @@ body .VPLocalSearchBox .shell {
 
 .hero-goose {
   position: absolute;
-  right: 8px;
-  bottom: -20px;
-  width: clamp(210px, 23vw, 256px);
+  left: clamp(295px, 64%, 334px);
+  bottom: -18px;
+  width: clamp(206px, 21.8vw, 246px);
   height: auto;
   color: var(--vp-c-brand-1);
 }
 
-/* Borderless hairline quick-try strip on the right side of the hero */
-.hero-try {
+.console-home .example-card {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   align-self: center;
-  margin-bottom: 14px;
-  border-left: 2px solid var(--border-soft);
-  padding: 2px 0 2px 18px;
+  margin-bottom: 16px;
 }
 
-.hero-try-bar {
+.example-hd-right {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--border-soft);
+  min-width: 0;
 }
 
-.hero-try-tabs {
-  display: flex;
-  gap: 10px;
-  overflow-x: auto;
+.console-home .tabs.example-tabs-inline {
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
+  gap: 8px;
 }
 
-.hero-try-tab {
-  padding: 2px 0;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: none;
-  color: var(--ink-muted);
-  font: 700 11.5px/1.4 var(--font-mono);
-  white-space: nowrap;
-  cursor: pointer;
+.console-home .tabs.example-tabs-inline .tab-btn {
+  padding: 3px 2px;
+  border-bottom-width: 2px;
+  font-size: 11.5px;
 }
 
-.hero-try-tab.active {
-  border-bottom-color: var(--accent);
-  color: var(--ink);
+.console-home .example-card .card-hd {
+  padding: 7px 12px;
 }
 
-.hero-try-tab:hover { color: var(--ink); }
-
-.hero-try-panel {
-  padding-top: 8px;
+.console-home .example-card .example-panel {
+  padding: 10px 12px 11px;
 }
 
-.hero-try-panel pre {
+.console-home .example-card .example-panel pre {
   min-height: 112px;
   margin: 0;
-  overflow: auto;
-  color: var(--ink);
   font: 500 12px/1.52 var(--font-mono);
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 /* Benchmark card acts as the crisp ledge the goose peeks behind. */
 .home-bench {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   margin-top: 0;
 }
 
@@ -631,7 +575,7 @@ body .VPLocalSearchBox .shell {
 .bench-widget.is-compact .bench-kpi { padding: 8px 14px; }
 .bench-widget.is-compact .bench-kpi-val { margin-top: 2px; font-size: 20px; }
 .bench-widget.is-compact .bench-kpi-note { margin-top: 2px; font-size: 11px; }
-.bench-widget.is-compact .bench-body { gap: 10px; padding: 10px 14px; }
+.bench-widget.is-compact .bench-body { gap: 9px; padding: 8px 14px; }
 .bench-widget.is-compact .panel-hd { margin-bottom: 6px; }
 .bench-widget.is-compact .wall-bars { gap: 10px; }
 .bench-widget.is-compact .wall-row { padding: 7px 10px; }
@@ -1633,25 +1577,21 @@ html.dark {
 }
 
 @media (max-width: 1060px) {
-  .home-hero { grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); }
-  .hero-goose { right: 0; bottom: -18px; width: clamp(180px, 19vw, 224px); }
+  .hero-goose { left: clamp(270px, 60%, 315px); bottom: -16px; width: clamp(185px, 20vw, 220px); }
 }
 
 @media (max-width: 959px) {
-  .home-hero { grid-template-columns: 1fr; padding-bottom: 12px; gap: 0; }
-  .hero-main { padding-bottom: 16px; }
+  .home-intro { grid-template-columns: 1fr; gap: 0; }
+  .home-hero { padding-bottom: 14px; }
+  .hero-goose-wrap { right: 0; }
   .hero-goose {
-    right: 2px;
+    left: auto;
+    right: -4px;
     bottom: -14px;
-    width: 168px;
+    width: 144px;
   }
-  .hero-try {
-    margin-bottom: 0;
-    border-left: 0;
-    border-top: 1px solid var(--border-soft);
-    padding: 10px 0 0;
-    background: var(--bg);
-  }
+  .console-home .example-card { margin-bottom: 16px; }
+  .console-home .example-card .card-hd { flex-wrap: wrap; }
   .bench-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bench-kpi:nth-child(2n) { border-right: 0; }
   .bench-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }
@@ -1673,9 +1613,11 @@ html.dark {
 }
 
 @media (max-width: 480px) {
-  .home-hero h1 { font-size: 52px; }
+  .home-hero h1 { font-size: 46px; }
   .home-lead { max-width: 24ch; font-size: 14px; }
-  .hero-goose { right: -8px; bottom: -14px; width: 148px; }
+  .home-actions { gap: 6px; }
+  .console-home .home-actions .btn { padding: 6px 9px; font-size: 12px; }
+  .hero-goose { right: -14px; bottom: -12px; width: 106px; }
   .bench-kpis { grid-template-columns: 1fr; }
   .bench-kpi { border-right: 0; border-bottom: 1px solid var(--border-soft); }
   .bench-kpi:last-child { border-bottom: 0; }
