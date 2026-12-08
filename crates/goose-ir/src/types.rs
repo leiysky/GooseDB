@@ -1101,7 +1101,8 @@ impl fmt::Display for ScalarValue {
 /// Parses SQL integer text: surrounding whitespace, an optional sign and ASCII digits.
 ///
 /// Text of any other form is a type mismatch, even when its leading digits already exceed
-/// `T`. A well-formed number outside `T` is an overflow, and `-0` is zero for unsigned types.
+/// `T`, and so is a minus sign for an unsigned `T`, including on zero. A well-formed number
+/// outside `T` is an overflow.
 pub fn parse_int_text<T: std::str::FromStr<Err = std::num::ParseIntError>>(
     text: &str,
     message: impl FnOnce() -> String,
@@ -1113,9 +1114,9 @@ pub fn parse_int_text<T: std::str::FromStr<Err = std::num::ParseIntError>>(
     }
     match trimmed.parse() {
         Ok(value) => Ok(value),
-        // Unsigned parsing rejects every minus sign, including one on zero.
-        Err(_) if digits.bytes().all(|byte| byte == b'0') => {
-            "0".parse().map_err(|_| IrError::overflow(message()))
+        // Only an unsigned type rejects `-1`; its text has no minus sign at all.
+        Err(_) if trimmed.starts_with('-') && "-1".parse::<T>().is_err() => {
+            Err(IrError::type_mismatch(message()))
         }
         Err(_) => Err(IrError::overflow(message())),
     }
@@ -1654,11 +1655,11 @@ mod tests {
                 .map_err(|error| error.code())
         };
         for (text, target, expected) in [
-            (" -0 ", DataType::UInt8, Ok(ScalarValue::UInt8(0))),
-            ("-000", DataType::UInt64, Ok(ScalarValue::UInt64(0))),
+            (" -0 ", DataType::UInt8, Err(ErrorCode::TypeMismatch)),
+            ("-000", DataType::UInt64, Err(ErrorCode::TypeMismatch)),
             ("+7", DataType::UInt16, Ok(ScalarValue::UInt16(7))),
             ("-128", DataType::Int8, Ok(ScalarValue::Int8(-128))),
-            ("-1", DataType::UInt32, Err(ErrorCode::Overflow)),
+            ("-1", DataType::UInt32, Err(ErrorCode::TypeMismatch)),
             ("128", DataType::Int8, Err(ErrorCode::Overflow)),
             ("300x", DataType::Int8, Err(ErrorCode::TypeMismatch)),
             (

@@ -740,9 +740,9 @@ fn numeric_casts_match_independent_expectations() {
         (V::UInt64(u64::MAX), Int64, Err(ErrorCode::Overflow)),
         (s(" 42 "), Int8, Ok(V::Int8(42))),
         (s("+7"), UInt8, Ok(V::UInt8(7))),
-        // Negative zero is zero, so unsigned targets accept it.
-        (s("-0"), UInt8, Ok(V::UInt8(0))),
-        (s("-1"), UInt64, Err(ErrorCode::Overflow)),
+        // Unsigned targets reject any minus sign, even on zero.
+        (s("-0"), UInt8, Err(ErrorCode::TypeMismatch)),
+        (s("-1"), UInt64, Err(ErrorCode::TypeMismatch)),
         // Malformed text is invalid input even when its leading digits are out of range.
         (s("300x"), Int8, Err(ErrorCode::TypeMismatch)),
         (s("25x"), UInt8, Err(ErrorCode::TypeMismatch)),

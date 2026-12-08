@@ -134,7 +134,8 @@ fn round_to_integer(x: f64) -> Option<i128> {
 
 /// Parses SQL integer text: surrounding whitespace, an optional sign and ASCII digits.
 /// Malformed text is invalid input (`Err(false)`) even when its leading digits already exceed
-/// the target, and a well-formed number outside `min..=max` overflows (`Err(true)`).
+/// the target, as is a minus sign for an unsigned target, including `-0`: unsigned text has no
+/// sign to negate. A well-formed number outside `min..=max` overflows (`Err(true)`).
 fn parse_integer(text: &str, min: i128, max: i128) -> Result<i128, bool> {
     let text = text.trim();
     let (negative, digits) = match text.as_bytes().first() {
@@ -142,7 +143,10 @@ fn parse_integer(text: &str, min: i128, max: i128) -> Result<i128, bool> {
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || negative && min == 0
+    {
         return Err(false);
     }
     let bound = max.max(-min);
@@ -153,7 +157,6 @@ fn parse_integer(text: &str, min: i128, max: i128) -> Result<i128, bool> {
             return Err(true);
         }
     }
-    // `-0` is zero, so it converts to unsigned targets as well.
     let value = if negative { -magnitude } else { magnitude };
     if (min..=max).contains(&value) {
         Ok(value)
