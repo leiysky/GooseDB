@@ -14,10 +14,10 @@
 
 //! Checksum re-sealing for structure-aware fuzzing of `.goose` files.
 //!
-//! Every superblock slot, catalog segment, column block, page index, page, and sub-block carries
-//! a CRC32, so a mutated file almost always stops at the first checksum. [`reseal_checksums`]
-//! recomputes them over the mutated bytes and re-commits the catalog, which lets a fuzzer reach
-//! the catalog, page index, statistics, and page decoders behind those checks.
+//! Every superblock slot, catalog segment, page index, dictionary block, page, and sub-block
+//! carries a CRC32, so a mutated file almost always stops at the first checksum.
+//! [`reseal_checksums`] recomputes them over the mutated bytes and re-commits the catalog, which
+//! lets a fuzzer reach the catalog, page index, statistics, and page decoders behind those checks.
 
 use std::io::Cursor;
 
@@ -29,8 +29,8 @@ use super::*;
 /// slot, catalog, or table metadata decodes even after its own checksum is corrected.
 ///
 /// The latest root is located without checking its CRC, the catalog is decoded after its CRC is
-/// replaced, and page, sub-block, page index, and column block CRCs are recomputed from the bytes
-/// they cover. A page index whose re-encoding would change its length keeps its bytes. The
+/// replaced, and page, sub-block, page index, and dictionary block CRCs are recomputed from the
+/// bytes they cover. A page index whose re-encoding would change its length keeps its bytes. The
 /// catalog is then re-encoded as one snapshot and committed with a fresh footer and header slot.
 /// Only checksums change: every other mutated byte reaches the decoders unchanged.
 #[doc(hidden)]
@@ -51,14 +51,7 @@ pub fn reseal_checksums(image: &[u8]) -> Option<Vec<u8>> {
     for table in owned.tables.values_mut() {
         for stripe in &mut table.stripes {
             for column in &mut stripe.columns {
-                match &mut column.layout {
-                    ColumnLayout::Paged(paged) => reseal_paged(&mut out, paged),
-                    ColumnLayout::Blocks { blocks, .. } => {
-                        for block in blocks {
-                            reseal_span(&out, block);
-                        }
-                    }
-                }
+                reseal_paged(&mut out, &mut column.paged);
             }
         }
     }
