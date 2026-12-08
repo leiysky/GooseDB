@@ -165,7 +165,7 @@ fn est_preagg_stage_row_bytes(
     key_types: &[DataType],
     partial_arg_types: &[Option<DataType>],
 ) -> usize {
-    let store_hashes = !matches!(key_types, [dt] if super::table::integral_group_key(dt));
+    let store_hashes = shared::radix_stage_needs_hashes(key_types);
     let keys: usize = key_types.iter().map(preagg_stage_col_bytes).sum();
     let args: usize = partial_arg_types
         .iter()
@@ -177,7 +177,7 @@ fn est_preagg_stage_row_bytes(
 }
 
 fn est_radix_stage_row_bytes(key_types: &[DataType], arg_types: &[Option<DataType>]) -> usize {
-    let store_hashes = !matches!(key_types, [dt] if super::table::integral_group_key(dt));
+    let store_hashes = shared::radix_stage_needs_hashes(key_types);
     let keys: usize = key_types.iter().map(stage_col_cost_bytes).sum();
     let args: usize = arg_types.iter().flatten().map(stage_col_cost_bytes).sum();
     keys.saturating_add(args)

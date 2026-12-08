@@ -435,6 +435,42 @@ impl StageCol {
     }
 }
 
+/// Returns `true` when Radix staging should retain `StagePart.hashes` (8 B/row) instead of
+/// recomputing hashes per partition during finalize.
+///
+/// Only narrow fixed-width keys (`<= 3` columns, no `Utf8`/`Binary`/`Variant`) skip staged
+/// hashes: SF100 measurements show wall and RSS wins for 2-3 column fixed-width keys (e.g.
+/// DS97, DS51, DS23), whereas wide multi-column keys (DS75 7 cols, dictionary-encoded DS67 8
+/// cols) regress on recomputed-hash CPU, and 4+ column keys are unmeasured.
+pub(super) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool {
+    key_types.len() > 3
+        || key_types
+            .iter()
+            .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
+}
+
+fn fill_row_hashes(
+    part: &mut StagePart,
+    packed: Option<&packed::Packed>,
+    has_static_layout: bool,
+    key_vecs: &[Vector],
+) -> Vec<u64> {
+    let mut hashes = std::mem::take(&mut part.hashes);
+    if hashes.is_empty() && part.num_rows > 0 {
+        if has_static_layout {
+            if let Some(p) = packed {
+                p.fill_hashes(&mut hashes);
+                return hashes;
+            }
+        }
+        hashes.resize(part.num_rows, 0);
+        for (ki, kv) in key_vecs.iter().enumerate() {
+            goose_vector::hash_key_column(kv, &mut hashes, ki, key_vecs.len());
+        }
+    }
+    hashes
+}
+
 struct StagePart {
     charge: Option<MemoryReservation>,
     num_rows: usize,
@@ -618,7 +654,7 @@ impl DriverRadixStage {
         num_partitions: usize,
     ) -> Self {
         let num_partitions = num_partitions.max(2).next_power_of_two();
-        let store_hashes = !matches!(saved_local, SavedLocal::I64(_));
+        let store_hashes = radix_stage_needs_hashes(key_types);
         let single_null_route = !matches!(saved_local, SavedLocal::Row(_));
         let saved_local_bytes = saved_local.approx_memory_bytes();
         let key_slabs = key_types
@@ -674,7 +710,7 @@ impl DriverRadixStage {
         compact_init_bytes: usize,
     ) -> Self {
         let num_partitions = num_partitions.max(2).next_power_of_two();
-        let store_hashes = !matches!(pre_agg, PreAggBuffer::I64(_));
+        let store_hashes = radix_stage_needs_hashes(key_types);
         let single_null_route = !matches!(pre_agg, PreAggBuffer::Row(_));
         let key_slabs = key_types
             .iter()
@@ -1646,21 +1682,27 @@ fn probe_row_pieces_into(
             key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-        let hashes = std::mem::take(&mut part.hashes);
+        let num_rows = part.num_rows;
         gids.clear();
-        gids.reserve(hashes.len());
+        gids.reserve(num_rows);
         tbl.keys.prepare_batch_readers(&readers, headroom);
         let reuse = tbl.keys.batch_scratch.take();
         let packed = if let Some(layout) = static_layout {
             Some(packed::Packed::batch_static(
                 layout.clone(),
                 &readers,
-                hashes.len(),
+                num_rows,
                 reuse,
             ))
         } else {
-            packed::Packed::batch(std::slice::from_ref(tbl), &readers, hashes.len(), reuse)
+            packed::Packed::batch(std::slice::from_ref(tbl), &readers, num_rows, reuse)
         };
+        let hashes = fill_row_hashes(
+            &mut part,
+            packed.as_ref(),
+            static_layout.is_some(),
+            &key_vecs,
+        );
         tbl.probe_batch(packed.as_ref(), &readers, &hashes, &[], gids);
         tbl.keys.batch_scratch = packed;
         update_accs_from_stage(&mut tbl.accs, gids, part.arg_cols, arg_bufs, true)?;
@@ -2340,26 +2382,27 @@ pub(super) fn finalize_radix(
                         key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
                     let readers: Vec<KeyColReader<'_>> =
                         resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-                    let hashes = std::mem::take(&mut piece.part.hashes);
+                    let num_rows = piece.part.num_rows;
                     gids.clear();
-                    gids.reserve(hashes.len());
+                    gids.reserve(num_rows);
                     tbl.keys.prepare_batch_readers(&readers, headroom());
                     let reuse = tbl.keys.batch_scratch.take();
                     let packed = if let Some(layout) = static_layout.as_ref() {
                         Some(packed::Packed::batch_static(
                             layout.clone(),
                             &readers,
-                            hashes.len(),
+                            num_rows,
                             reuse,
                         ))
                     } else {
-                        packed::Packed::batch(
-                            std::slice::from_ref(tbl),
-                            &readers,
-                            hashes.len(),
-                            reuse,
-                        )
+                        packed::Packed::batch(std::slice::from_ref(tbl), &readers, num_rows, reuse)
                     };
+                    let hashes = fill_row_hashes(
+                        &mut piece.part,
+                        packed.as_ref(),
+                        static_layout.is_some(),
+                        &key_vecs,
+                    );
                     tbl.probe_batch(packed.as_ref(), &readers, &hashes, &[], gids);
                     tbl.keys.batch_scratch = packed;
                     piece.part

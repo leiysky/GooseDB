@@ -3023,6 +3023,25 @@ fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() 
         "expected bounded piece-0 pre-sizing to keep rehashes <= 3/part, got {preagg_note}"
     );
     assert_eq!(preagg_rows, expected_rows);
+    assert!(!shared::radix_stage_needs_hashes(&[
+        DataType::Int32,
+        DataType::Date32,
+    ]));
+    assert!(!shared::radix_stage_needs_hashes(&[
+        DataType::Int32,
+        DataType::Int32,
+        DataType::Date32,
+    ]));
+    assert!(shared::radix_stage_needs_hashes(&[
+        DataType::Int32,
+        DataType::Int32,
+        DataType::Int32,
+        DataType::Int32,
+    ]));
+    assert!(shared::radix_stage_needs_hashes(&[
+        DataType::Int32,
+        DataType::Utf8,
+    ]));
 
     // Uniform-random medium-cardinality stream (DS47 shape: 12K uniform groups, ~100K rows):
     // short-window distinct ratio is ~0.92 >> 0.50, so PreAggRadix must NOT trigger.
