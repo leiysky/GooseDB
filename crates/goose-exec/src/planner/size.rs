@@ -388,7 +388,12 @@ impl<'a> PlanSizer<'a> {
         rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &HashMap::new())
     }
 
-    fn preferred_key_domain(&self, p: &LogicalPlan, e: &Expr, dt: &DataType) -> Option<u64> {
+    pub(super) fn preferred_key_domain(
+        &self,
+        p: &LogicalPlan,
+        e: &Expr,
+        dt: &DataType,
+    ) -> Option<u64> {
         let overlay = self.overlay();
         let estimate =
             goose_ir::stats::cardinality::key_domain(p, e, &HashMap::new(), |table, col| {

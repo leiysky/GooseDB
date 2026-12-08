@@ -1045,11 +1045,13 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             input,
             window_exprs,
             partition_limit,
+            partial,
             schema,
         } => {
             w.u8(16);
             encode_physical_plan(w, input);
             w.opt_u64(partition_limit.map(|k| k as u64));
+            w.bool(*partial);
             w.write_slice(window_exprs, encode_window);
             encode_schema(w, schema);
         }
@@ -1704,7 +1706,17 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                     })
                 })
                 .transpose()?;
+            let partial = r.bool()?;
             let window_exprs = r.read_vec(decode_window)?;
+            if partial
+                && (partition_limit.is_none_or(|k| k == 0)
+                    || window_exprs.is_empty()
+                    || !window_exprs.iter().all(|w| w.func.is_rank()))
+            {
+                return Err(exn::Exn::new(DistributedError::data_corruption(
+                    "Partial Window requires a non-zero partition_limit and ranking functions",
+                )));
+            }
             let schema = decode_schema(r)?;
             let expected =
                 WindowExpr::stage_schema(&window_exprs, partition_limit, &input.schema())
@@ -1724,6 +1736,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 input,
                 window_exprs,
                 partition_limit,
+                partial,
                 schema,
             })
         }

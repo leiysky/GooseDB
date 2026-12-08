@@ -2728,3 +2728,113 @@ fn distributed_colocated_anti_join_agg_and_shared_cte_self_join_match_local_on_t
         cte_profile.format_tree()
     );
 }
+
+#[test]
+fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_nulls_and_empty() {
+    let dir = TestDir::new("dist_partial_win_split_rollup");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Utf8, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Int64, true),
+        Field::new("k3", DataType::Int64, true),
+        Field::new("k4", DataType::Int64, true),
+        Field::new("amt", DataType::Decimal(10, 2), false),
+    ]));
+
+    let n = 12_000usize;
+    let mut k0 = Vec::with_capacity(n);
+    let mut k1 = Vec::with_capacity(n);
+    let mut k2 = Vec::with_capacity(n);
+    let mut k3 = Vec::with_capacity(n);
+    let mut k4 = Vec::with_capacity(n);
+    let mut amt = Vec::with_capacity(n);
+    for i in 0..n {
+        // Include NULL partition/rollup keys and intentional score ties at rank boundaries.
+        k0.push(if i % 19 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("cat_{:02}", i % 6))
+        });
+        k1.push(if i % 31 == 0 {
+            ScalarValue::Null(DataType::Int64)
+        } else {
+            ScalarValue::Int64((i % 200) as i64)
+        });
+        k2.push(ScalarValue::Int64((i % 400) as i64));
+        k3.push(ScalarValue::Int64((i % 600) as i64));
+        k4.push(ScalarValue::Int64((i % 1_000) as i64));
+        // Heavy ties (values in 0..25) so RANK/DENSE_RANK boundary ties span all workers.
+        amt.push(ScalarValue::Decimal128(((i % 25) as i128) * 100, 10, 2));
+    }
+
+    let path = dir.join("sales.parquet");
+    write_parquet_file(
+        &path,
+        &schema,
+        &[row_batch(&schema, &[k0, k1, k2, k3, k4, amt])],
+        2_048,
+    )
+    .unwrap();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg.clone());
+    local.register_parquet("t", vec![path]).unwrap();
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+
+    // 1. DS67-shaped 5-key ROLLUP + partitioned RANK() <= 5 with NULL keys and boundary ties.
+    let ds67_sql = "SELECT k0, k1, k2, k3, k4, total, rk \
+                    FROM ( \
+                        SELECT k0, k1, k2, k3, k4, total, \
+                               RANK() OVER (PARTITION BY k0 ORDER BY total DESC NULLS LAST) AS rk \
+                        FROM ( \
+                            SELECT k0, k1, k2, k3, k4, SUM(amt) AS total \
+                            FROM t \
+                            GROUP BY ROLLUP(k0, k1, k2, k3, k4) \
+                        ) r \
+                    ) w \
+                    WHERE rk <= 5 \
+                    ORDER BY k0 NULLS FIRST, rk, total DESC, k1 NULLS FIRST, k2 NULLS FIRST, k3 NULLS FIRST, k4 NULLS FIRST";
+    let expected_ds67 = collect_formatted(&local, ds67_sql);
+    let (batches, profile) = tcp
+        .fixture_query(ds67_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_ds67 =
+        format_rows(concat_batches_to_rows(batches[0].schema.clone(), &batches).unwrap());
+    assert_eq!(actual_ds67, expected_ds67);
+    let tree = profile.format_tree();
+    assert!(
+        tree.contains("WindowExec (Partial)"),
+        "expected pre-exchange partial Window pruning:\n{tree}"
+    );
+    assert!(
+        tree.contains("CascadingRollupExec"),
+        "expected split distributed CascadingRollupExec:\n{tree}"
+    );
+
+    // 2. DENSE_RANK() <= 3 across heavy ties and unpartitioned global ORDER BY.
+    let dense_sql = "SELECT k0, k1, amt, drk \
+                     FROM ( \
+                         SELECT k0, k1, amt, \
+                                DENSE_RANK() OVER (ORDER BY amt DESC NULLS LAST) AS drk \
+                         FROM t \
+                     ) w \
+                     WHERE drk <= 3 \
+                     ORDER BY drk, amt DESC, k0 NULLS FIRST, k1 NULLS FIRST";
+    assert_eq!(
+        collect_formatted(&tcp, dense_sql),
+        collect_formatted(&local, dense_sql)
+    );
+
+    // 3. Empty-input 5-key ROLLUP preserves the single default grand-total row.
+    let empty_rollup_sql = "SELECT k0, k1, k2, k3, k4, SUM(amt), COUNT(*) \
+                            FROM t \
+                            WHERE k4 < 0 \
+                            GROUP BY ROLLUP(k0, k1, k2, k3, k4)";
+    let expected_empty = collect_formatted(&local, empty_rollup_sql);
+    assert_eq!(expected_empty.len(), 1);
+    assert_eq!(collect_formatted(&tcp, empty_rollup_sql), expected_empty);
+}

@@ -2552,3 +2552,245 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
         "expected zero exchanges on co-located CTE self-join in Body:\n{tree}"
     );
 }
+
+#[test]
+fn window_partition_limit_pushes_partial_prefix_before_exchange() {
+    let schema = fields(&["cat", "score"]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "t".into(),
+        Arc::new(MockTable {
+            name: "t",
+            schema: schema.clone(),
+            rows: 1_000_000,
+            bytes: 16_000_000,
+            ndvs: vec![("cat", 10), ("score", 100_000)],
+            eq_rows: vec![],
+        }) as Arc<dyn TableSource>,
+    )]);
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    let rank_expr = goose_ir::WindowExpr {
+        func: goose_ir::WindowFunc::Rank,
+        args: vec![],
+        partition_by: vec![col("cat")],
+        order_by: vec![goose_ir::SortExpr::new(col("score"), false, false)],
+        frame: None,
+        filter: None,
+        output_name: "rk".into(),
+        data_type: DataType::Int64,
+    };
+    let out_schema =
+        goose_ir::WindowExpr::stage_schema(std::slice::from_ref(&rank_expr), Some(10), &schema)
+            .unwrap();
+    let scan = L::TableScan(TableScanSpec::new("t", schema.clone()));
+
+    // Positive: bounded ranking window over unpartitioned input pushes WindowExec (Partial).
+    let bounded = L::Window {
+        input: Box::new(scan.clone()),
+        window_exprs: vec![rank_expr.clone()],
+        partition_limit: Some(10),
+        schema: out_schema.clone(),
+    };
+    let tree = planner.plan(&bounded).unwrap().display_tree();
+    assert!(
+        tree.contains("WindowExec (Partial)")
+            && tree.contains("ShuffleExchangeExec: Hash([cat], 8)"),
+        "expected pre-exchange partial window prefix:\n{tree}"
+    );
+    assert!(
+        tree.find("ShuffleExchangeExec: Hash([cat], 8)").unwrap()
+            < tree.find("WindowExec (Partial)").unwrap(),
+        "partial window must sit below exchange:\n{tree}"
+    );
+
+    // Negative 1: unbounded window must not insert partial window.
+    let unbounded = L::Window {
+        input: Box::new(scan.clone()),
+        window_exprs: vec![rank_expr.clone()],
+        partition_limit: None,
+        schema: out_schema.clone(),
+    };
+    let unbounded_tree = planner.plan(&unbounded).unwrap().display_tree();
+    assert!(
+        !unbounded_tree.contains("WindowExec (Partial)"),
+        "unbounded window must not push partial window:\n{unbounded_tree}"
+    );
+
+    // Negative 2: mixed rank + aggregate window stage must not push partial window.
+    let sum_win = goose_ir::WindowExpr {
+        func: goose_ir::WindowFunc::Sum,
+        args: vec![col("score")],
+        partition_by: vec![col("cat")],
+        order_by: vec![goose_ir::SortExpr::new(col("score"), false, false)],
+        frame: None,
+        filter: None,
+        output_name: "running_sum".into(),
+        data_type: DataType::Int64,
+    };
+    let mixed_exprs = vec![rank_expr, sum_win];
+    let mixed_schema = goose_ir::WindowExpr::stage_schema(&mixed_exprs, Some(10), &schema).unwrap();
+    let mixed = L::Window {
+        input: Box::new(scan),
+        window_exprs: mixed_exprs,
+        partition_limit: Some(10),
+        schema: mixed_schema,
+    };
+    let mixed_tree = planner.plan(&mixed).unwrap().display_tree();
+    assert!(
+        !mixed_tree.contains("WindowExec (Partial)"),
+        "non-rank window stage must not push partial window:\n{mixed_tree}"
+    );
+}
+
+#[test]
+fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
+    let base_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Int64, true),
+        Field::new("k3", DataType::Int64, true),
+        Field::new("k4", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "fact".into(),
+        Arc::new(MockTable {
+            name: "fact",
+            schema: base_schema.clone(),
+            rows: 50_000_000,
+            bytes: 2_400_000_000,
+            ndvs: vec![
+                ("k0", 10),
+                ("k1", 200),
+                ("k2", 2_000),
+                ("k3", 50_000),
+                ("k4", 500_000),
+            ],
+            eq_rows: vec![],
+        }) as Arc<dyn TableSource>,
+    )]);
+    let expand_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Int64, true),
+        Field::new("k3", DataType::Int64, true),
+        Field::new("k4", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let null_i64 = Expr::Literal(ScalarValue::Null(DataType::Int64));
+    let projections = vec![
+        vec![
+            col("k0"),
+            col("k1"),
+            col("k2"),
+            col("k3"),
+            col("k4"),
+            lit(0i64),
+            col("v"),
+        ],
+        vec![
+            col("k0"),
+            col("k1"),
+            col("k2"),
+            col("k3"),
+            null_i64.clone(),
+            lit(1i64),
+            col("v"),
+        ],
+        vec![
+            col("k0"),
+            col("k1"),
+            col("k2"),
+            null_i64.clone(),
+            null_i64.clone(),
+            lit(2i64),
+            col("v"),
+        ],
+        vec![
+            col("k0"),
+            col("k1"),
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64.clone(),
+            lit(3i64),
+            col("v"),
+        ],
+        vec![
+            col("k0"),
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64.clone(),
+            lit(4i64),
+            col("v"),
+        ],
+        vec![
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64.clone(),
+            null_i64,
+            lit(5i64),
+            col("v"),
+        ],
+    ];
+    let expand = L::Expand {
+        input: Box::new(L::TableScan(TableScanSpec::new("fact", base_schema))),
+        projections,
+        schema: expand_schema,
+    };
+    let out_schema = Schema::new(vec![
+        Field::new("k0", DataType::Int64, true),
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Int64, true),
+        Field::new("k3", DataType::Int64, true),
+        Field::new("k4", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+    ]);
+    let agg = L::Aggregate {
+        input: Box::new(expand),
+        group_exprs: vec![
+            col("k0"),
+            col("k1"),
+            col("k2"),
+            col("k3"),
+            col("k4"),
+            col("gid"),
+        ],
+        aggr_exprs: vec![Expr::Aggregate {
+            func: goose_ir::AggFunc::Sum,
+            args: vec![col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }],
+        default_groups: vec![vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(5),
+        ]],
+        schema: out_schema,
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&agg).unwrap();
+    let tree = plan.display_tree();
+    assert!(
+        tree.contains("WithCtesExec")
+            && tree.contains("UnionExec")
+            && tree.contains("HashAggExec (Rollup):")
+            && tree.contains("ExpandExec: 4 grouping sets")
+            && tree.contains("ExpandExec: 2 grouping sets")
+            && tree.contains("ShuffleExchangeExec: Hash([k0, k1], 8)"),
+        "expected split distributed prefix rollup on [k0, k1]:\n{tree}"
+    );
+}

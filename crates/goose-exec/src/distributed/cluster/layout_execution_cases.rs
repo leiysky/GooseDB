@@ -192,6 +192,7 @@ pub(super) fn operation(case: &Case, inputs: Vec<P>, distributed: bool) -> P {
                 input: Box::new(first),
                 window_exprs: vec![rank],
                 partition_limit: None,
+                partial: false,
                 schema: schema.merge(&Schema::new(vec![Field::new(
                     "rank",
                     DataType::Int64,

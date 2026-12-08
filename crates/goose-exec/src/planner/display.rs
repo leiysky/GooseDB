@@ -192,6 +192,7 @@ impl PhysicalPlan {
             PhysicalPlan::Window {
                 window_exprs,
                 partition_limit,
+                partial,
                 ..
             } => {
                 let exprs = window_exprs
@@ -199,9 +200,14 @@ impl PhysicalPlan {
                     .map(|w| format!("{w} AS {}", w.output_name))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let kind = if *partial {
+                    "WindowExec (Partial)"
+                } else {
+                    "WindowExec"
+                };
                 let _ = writeln!(
                     out,
-                    "{pad}WindowExec: [{exprs}], partition_limit={partition_limit:?}"
+                    "{pad}{kind}: [{exprs}], partition_limit={partition_limit:?}"
                 );
             }
             PhysicalPlan::WithCtes { ctes, body } => {

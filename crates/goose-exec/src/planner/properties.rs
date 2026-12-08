@@ -590,6 +590,27 @@ pub(crate) fn distribution_from_children(
                 schema,
             )
         }
+        P::Expand {
+            input,
+            projections,
+            schema,
+        } => {
+            let source = input.schema();
+            let common_slot = |key: &Expr| -> Option<usize> {
+                let src_slot = column_index(key, &source)?;
+                let first = projections.first()?;
+                let out_slot = first
+                    .iter()
+                    .position(|e| column_index(e, &source) == Some(src_slot))?;
+                projections
+                    .iter()
+                    .all(|set| {
+                        set.get(out_slot).and_then(|e| column_index(e, &source)) == Some(src_slot)
+                    })
+                    .then_some(out_slot)
+            };
+            remap(child(0, input), common_slot, schema)
+        }
         P::HashAgg {
             input,
             group_exprs,
@@ -893,6 +914,7 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
                 ..
             }
             | Distinct { partial: true, .. }
+            | Window { partial: true, .. }
             | Exchange {
                 partitioning: Partitioning::Broadcast,
                 ..

@@ -285,7 +285,11 @@ impl<'a> PhysicalPlanner<'a> {
                     } else {
                         Partitioning::Hash(first.partition_by.clone(), num_workers)
                     };
-                    child = Required::partition(partitioning, num_workers, true).enforce(child);
+                    let req = Required::partition(partitioning, num_workers, true);
+                    if req.needs_exchange(&child) {
+                        child = push_local_window_prefix(child, window_exprs, *partition_limit)?;
+                    }
+                    child = req.enforce(child);
                 }
                 let child_schema = child.schema();
                 let mut phys_schema = goose_ir::WindowExpr::stage_schema(
@@ -306,6 +310,7 @@ impl<'a> PhysicalPlanner<'a> {
                     input: Box::new(child),
                     window_exprs: window_exprs.clone(),
                     partition_limit: *partition_limit,
+                    partial: false,
                     schema: phys_schema,
                 })
             }
@@ -722,6 +727,71 @@ fn can_lower_set_operation_to_join(children: &[PhysicalPlan], schema: &Schema) -
     })
 }
 
+/// Before shuffling rows into a partitioned or gathered ranking `Window` with a
+/// `partition_limit`, prune each worker shard locally with the stage's inclusive
+/// prefix ranking function (`DenseRank > Rank > RowNumber`) and project away the
+/// temporary rank column. Any row whose local rank exceeds `limit` cannot enter
+/// the global prefix (the prefix of a union is contained in the union of its
+/// prefixes), preserving all ties and NULL sort keys while cutting shuffle
+/// volume to at most `workers * partitions * limit` rows.
+fn push_local_window_prefix(
+    child: PhysicalPlan,
+    window_exprs: &[goose_ir::WindowExpr],
+    partition_limit: Option<usize>,
+) -> exn::Result<PhysicalPlan, ExecError> {
+    let Some(limit) = partition_limit.filter(|&k| k > 0) else {
+        return Ok(child);
+    };
+    let Some(first) = window_exprs.first() else {
+        return Ok(child);
+    };
+    if first.order_by.is_empty()
+        || !window_exprs.iter().all(|w| {
+            w.func.is_rank()
+                && w.filter.is_none()
+                && w.partition_by == first.partition_by
+                && w.order_by == first.order_by
+        })
+    {
+        return Ok(child);
+    }
+    let Some(prefix_func) = goose_ir::WindowExpr::prefix_function(window_exprs) else {
+        return Ok(child);
+    };
+    let local_schema = child.schema();
+    if !local_schema.fields.iter().enumerate().all(|(i, f)| {
+        local_schema.resolve_column(f.column_id(), f.qualifier.as_deref(), &f.name) == Some(i)
+    }) {
+        return Ok(child);
+    }
+    let local_win = goose_ir::WindowExpr {
+        func: prefix_func,
+        args: Vec::new(),
+        partition_by: first.partition_by.clone(),
+        order_by: first.order_by.clone(),
+        frame: None,
+        filter: None,
+        output_name: "__local_window_rank".into(),
+        data_type: DataType::Int64,
+    };
+    let local_exprs = vec![local_win];
+    let win_schema = goose_ir::WindowExpr::stage_schema(&local_exprs, Some(limit), &local_schema)
+        .map_err(ExecError::from)?;
+    let passthrough = local_schema.fields.iter().map(col_ref).collect();
+    let local_window = PhysicalPlan::Window {
+        input: Box::new(child),
+        window_exprs: local_exprs,
+        partition_limit: Some(limit),
+        partial: true,
+        schema: win_schema,
+    };
+    Ok(PhysicalPlan::Project {
+        input: Box::new(local_window),
+        exprs: passthrough,
+        schema: local_schema,
+    })
+}
+
 fn set_input_provably_distinct(mut logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     while let LogicalPlan::SubqueryAlias { input, .. } = logical {
         logical = input;
@@ -754,7 +824,7 @@ fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Opt
                 let qualified = schema.with_qualifier(alias);
                 let slot = goose_ir::properties::column_slot(&current, &qualified)
                     .or_else(|| goose_ir::properties::column_slot(&current, schema))?;
-                current = col_ref(input.schema().field(slot));
+                current = col_ref(input.schema().fields.get(slot)?);
                 plan = input;
             }
             LogicalPlan::Project {

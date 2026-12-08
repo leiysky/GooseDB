@@ -90,7 +90,22 @@ impl PhysicalPlanner<'_> {
             self.catalog,
             self.stats,
         )? {
-            eager
+            if num_workers > 1 && matches!(eager.1, HashAggMode::Final) {
+                match try_split_distributed_rollup(
+                    eager.0,
+                    input,
+                    group_exprs,
+                    default_groups,
+                    schema,
+                    num_workers,
+                    sizes,
+                ) {
+                    RollupSplit::Split(split_plan) => return Ok(split_plan),
+                    RollupSplit::Unchanged(original) => (original, eager.1),
+                }
+            } else {
+                eager
+            }
         } else if num_workers == 1 || requires_single_phase || already_partitioned {
             (inp, HashAggMode::Single)
         } else {
@@ -268,4 +283,218 @@ pub(super) fn partial(
 
 pub(super) fn plan_distinct(input: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
     Required::distinct(&input.schema(), num_workers).enforce(input)
+}
+
+/// Split a distributed prefix-chain `ROLLUP(k_0, ..., k_{m-1})` at a balanced
+/// prefix `k_0..k_{p-1}` (`2 <= p < m`) so:
+/// - the level-0 partial aggregate is shuffled ONCE by `Hash(k_0..k_{p-1})` instead of expanding
+///   all rollup levels before the exchange;
+/// - lower levels `0..=(m-p)` (which all retain `k_0..k_{p-1}`, typically >99% of output rows)
+///   execute a direct co-located `HashAggMode::Rollup` with no redundant `RollupPartial` expansion
+///   or `HashAgg(Final)` re-hashing;
+/// - only the tiny upper levels `(m-p+1)..=m` run `RollupPartial -> Exchange -> Final` from the
+///   same local shared CTE of the level-0 partial aggregate.
+enum RollupSplit {
+    Split(PhysicalPlan),
+    Unchanged(PhysicalPlan),
+}
+
+fn try_split_distributed_rollup(
+    stream: PhysicalPlan,
+    logical_input: &LogicalPlan,
+    logical_groups: &[Expr],
+    default_groups: &[Vec<ScalarValue>],
+    schema: &Schema,
+    num_workers: usize,
+    sizes: &size::PlanSizer,
+) -> RollupSplit {
+    let split_prefix_len = {
+        let PhysicalPlan::HashAgg {
+            input: expand_box,
+            group_exprs: rollup_keys,
+            mode: HashAggMode::RollupPartial(_),
+            ..
+        } = &stream
+        else {
+            return RollupSplit::Unchanged(stream);
+        };
+        let PhysicalPlan::Expand { projections, .. } = expand_box.as_ref() else {
+            return RollupSplit::Unchanged(stream);
+        };
+        let key_len = rollup_keys.len();
+        if projections.len() < 4 || logical_groups.len() != key_len {
+            return RollupSplit::Unchanged(stream);
+        }
+        let positions: Vec<usize> = (0..key_len)
+            .filter(|&i| matches!(projections[0].get(i), Some(Expr::Column { .. })))
+            .collect();
+        if positions.len() < 3 {
+            return RollupSplit::Unchanged(stream);
+        }
+        let min_exact = (num_workers as u64).saturating_mul(16).max(128);
+        let min_fallback = (num_workers as u64).saturating_mul(8).max(64);
+        let mut chosen = None;
+        for p in 2..positions.len() {
+            let max_exact = positions[..p]
+                .iter()
+                .filter_map(|&pos| {
+                    let mut d = sizes.ndv(logical_input, &logical_groups[pos])?;
+                    if schema.field(pos).data_type == DataType::Boolean {
+                        d = d.min(3);
+                    }
+                    Some(d)
+                })
+                .max()
+                .unwrap_or(0);
+            if max_exact >= min_exact {
+                chosen = Some(p);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            let p = 3.min(positions.len() - 1);
+            let max_fb = positions[..p]
+                .iter()
+                .filter_map(|&pos| {
+                    sizes.preferred_key_domain(
+                        logical_input,
+                        &logical_groups[pos],
+                        &schema.field(pos).data_type,
+                    )
+                })
+                .max()
+                .unwrap_or(0);
+            if max_fb >= min_fallback {
+                chosen = Some(p);
+            }
+        }
+        let Some(p) = chosen else {
+            return RollupSplit::Unchanged(stream);
+        };
+        // Every default group (empty-input grand total) must land in the upper branch.
+        let defaults_in_upper = default_groups.iter().all(|row| {
+            positions[..p]
+                .iter()
+                .any(|&pos| row.get(pos).is_some_and(ScalarValue::is_null))
+        });
+        if !defaults_in_upper {
+            return RollupSplit::Unchanged(stream);
+        }
+        let split_at = projections
+            .iter()
+            .position(|set| {
+                positions[..p]
+                    .iter()
+                    .any(|&pos| set.get(pos) != projections[0].get(pos))
+            })
+            .unwrap_or(projections.len());
+        if split_at < 2 || projections.len().saturating_sub(split_at) < 2 {
+            return RollupSplit::Unchanged(stream);
+        }
+        let lower_ok =
+            crate::operators::hash_agg::rollup::prefix_chain(&projections[..split_at], key_len);
+        let upper_ok =
+            crate::operators::hash_agg::rollup::prefix_chain(&projections[split_at..], key_len);
+        if !lower_ok || !upper_ok {
+            return RollupSplit::Unchanged(stream);
+        }
+        (p, split_at, positions)
+    };
+
+    let (p, split_at, positions) = split_prefix_len;
+    let PhysicalPlan::HashAgg {
+        input: expand_box,
+        group_exprs: rollup_keys,
+        aggr_exprs: rollup_aggs,
+        mode: HashAggMode::RollupPartial(result_types),
+        schema: states_schema,
+        ..
+    } = stream
+    else {
+        unreachable!()
+    };
+    let PhysicalPlan::Expand {
+        input: partial_level0,
+        mut projections,
+        schema: expand_schema,
+    } = *expand_box
+    else {
+        unreachable!()
+    };
+    let prefix_exprs: Vec<Expr> = positions[..p]
+        .iter()
+        .map(|&pos| projections[0][pos].clone())
+        .collect();
+    let upper_sets = projections.split_off(split_at);
+    let lower_sets = projections;
+    let cte_schema = partial_level0.schema();
+    let cte_id = 0u64;
+    let cte_ref_lower = PhysicalPlan::CteRef {
+        id: cte_id,
+        schema: cte_schema.clone(),
+        partitioning: None,
+    };
+    let cte_ref_upper = PhysicalPlan::CteRef {
+        id: cte_id,
+        schema: cte_schema,
+        partitioning: None,
+    };
+
+    let lower_exchange = PhysicalPlan::Exchange {
+        input: Box::new(cte_ref_lower),
+        partitioning: Partitioning::Hash(prefix_exprs, num_workers),
+    };
+    let lower_expand = PhysicalPlan::Expand {
+        input: Box::new(lower_exchange),
+        projections: lower_sets,
+        schema: expand_schema.clone(),
+    };
+    let lower_rollup = PhysicalPlan::HashAgg {
+        input: Box::new(lower_expand),
+        group_exprs: rollup_keys.clone(),
+        aggr_exprs: rollup_aggs.clone(),
+        mode: HashAggMode::Rollup,
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: schema.clone(),
+    };
+
+    let upper_expand = PhysicalPlan::Expand {
+        input: Box::new(cte_ref_upper),
+        projections: upper_sets,
+        schema: expand_schema,
+    };
+    let upper_partial = PhysicalPlan::HashAgg {
+        input: Box::new(upper_expand),
+        group_exprs: rollup_keys.clone(),
+        aggr_exprs: rollup_aggs.clone(),
+        mode: HashAggMode::RollupPartial(result_types),
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: states_schema,
+    };
+    let upper_exchange = PhysicalPlan::Exchange {
+        input: Box::new(upper_partial),
+        partitioning: Partitioning::Hash(rollup_keys.clone(), num_workers),
+    };
+    let upper_final = PhysicalPlan::HashAgg {
+        input: Box::new(upper_exchange),
+        group_exprs: rollup_keys,
+        aggr_exprs: rollup_aggs,
+        mode: HashAggMode::Final,
+        default_groups: default_groups.to_vec(),
+        default_key_positions: vec![],
+        schema: schema.clone(),
+    };
+
+    RollupSplit::Split(PhysicalPlan::WithCtes {
+        ctes: vec![PhysicalCteDef {
+            id: cte_id,
+            plan: *partial_level0,
+        }],
+        body: Box::new(PhysicalPlan::Union {
+            inputs: vec![lower_rollup, upper_final],
+            schema: schema.clone(),
+        }),
+    })
 }

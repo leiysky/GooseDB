@@ -41,6 +41,7 @@ pub enum PhysicalPlan {
         input: Box<Self>,
         window_exprs: Vec<goose_ir::WindowExpr>,
         partition_limit: Option<usize>,
+        partial: bool,
         schema: Schema,
     },
     WithCtes {

@@ -482,7 +482,8 @@ impl StageDag {
         }
         let source = build.state.source(exchange, input);
         let mut inputs = Inputs::default();
-        self.cut(input, &mut inputs, shared, build)?;
+        let preserve_hash = shared && crate::planner::hash_partitioning(input).is_some();
+        self.cut(input, &mut inputs, preserve_hash, build)?;
         let plan = input.take();
         *node = source;
         let stage = self.stages.len();

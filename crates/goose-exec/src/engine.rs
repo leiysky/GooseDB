@@ -761,10 +761,7 @@ fn execute_window(
         input,
         PipelineSinkKind::WindowInput(
             Arc::clone(&metrics),
-            ctx.memory_pool
-                .as_ref()
-                .filter(|pool| pool.is_bounded())
-                .and_then(|_| window::RankPrefix::new(window_exprs, partition_limit)),
+            window::RankPrefix::new(window_exprs, partition_limit),
         ),
         ctx,
     )?;
@@ -788,10 +785,14 @@ fn execute_window(
         &|| ctx.check_cancelled(),
     )?;
     metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+    let operator = match plan {
+        PhysicalPlan::Window { partial: true, .. } => "WindowExec (Partial)".into(),
+        _ => "WindowExec".into(),
+    };
     let window_profile = ExecutionProfileNode {
         kind: Kind::Window,
         rf_meta: Default::default(),
-        operator: "WindowExec".into(),
+        operator,
         metrics: metrics.snapshot(),
         children: vec![pipe.profile],
     };
@@ -1599,6 +1600,7 @@ fn execute_node_stream(
             window_exprs,
             partition_limit,
             schema,
+            ..
         } if !steps::streams_row_numbers(plan) => execute_window(
             plan,
             input,

@@ -144,6 +144,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 schema: WindowExpr::stage_schema(std::slice::from_ref(&w), None, schema).unwrap(),
                 window_exprs: vec![w],
                 partition_limit: None,
+                partial: false,
             }
         }
         Operator::Distinct => P::Distinct {

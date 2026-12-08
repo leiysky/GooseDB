@@ -119,8 +119,12 @@ pub(crate) struct RankPrefix {
 
 impl RankPrefix {
     pub(crate) fn new(exprs: &[WindowExpr], limit: Option<usize>) -> Option<Self> {
+        let limit = limit.filter(|&k| k > 0)?;
+        if exprs.is_empty() || !exprs.iter().all(|w| w.func.is_rank()) {
+            return None;
+        }
         Some(Self {
-            limit: limit?,
+            limit,
             function: WindowExpr::prefix_function(exprs)?,
             exprs: exprs.into(),
         })

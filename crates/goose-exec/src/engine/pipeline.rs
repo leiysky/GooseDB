@@ -1936,6 +1936,7 @@ fn build_pipeline_source<'plan>(
                     window_exprs,
                     partition_limit,
                     schema,
+                    ..
                 } if !super::steps::streams_row_numbers(other) => {
                     let post_filter = match steps.first() {
                         Some(StreamStep::Filter { op, .. })

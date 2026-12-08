@@ -184,8 +184,42 @@ impl Layouts {
             children[idx] = Distribution::from_partition(&part, &input.schema_ref());
             Ok::<_, DistributedError>(())
         };
-        // Rollup is single-worker only. Distributed RollupPartial feeds an ordinary Final.
+        // Distributed `Rollup` is sound when every Expand projection retains a
+        // non-empty common key prefix and its input is hash-partitioned by that
+        // prefix (or a subset). Full rollups containing grand-total rows require
+        // `Single`; `RollupPartial` feeds an ordinary `Final`.
         let unary = match plan {
+            P::HashAgg {
+                mode: HashAggMode::Rollup,
+                input,
+                group_exprs,
+                default_groups,
+                ..
+            } => {
+                let part = if default_groups.is_empty() {
+                    if let P::Expand { projections, .. } = input.as_ref() {
+                        let common: Vec<goose_ir::Expr> = (0..group_exprs.len())
+                            .filter(|&i| {
+                                projections.first().is_some_and(|first| {
+                                    matches!(first.get(i), Some(goose_ir::Expr::Column { .. }))
+                                        && projections.iter().all(|s| s.get(i) == first.get(i))
+                                })
+                            })
+                            .map(|i| group_exprs[i].clone())
+                            .collect();
+                        if common.is_empty() {
+                            Partitioning::Single
+                        } else {
+                            Partitioning::Hash(common, workers)
+                        }
+                    } else {
+                        Partitioning::Single
+                    }
+                } else {
+                    Partitioning::Single
+                };
+                Some((part, default_groups.is_empty(), "Rollup"))
+            }
             P::HashAgg {
                 mode: HashAggMode::Final,
                 group_exprs,
@@ -203,7 +237,13 @@ impl Layouts {
             )),
             // The SQL binder groups windows with equal PARTITION BY and ORDER BY
             // into one stage. The physical planner preserves that expression list.
-            P::Window { window_exprs, .. } => window_exprs.first().map(|w| {
+            // Pre-exchange local prefix pruning (`partial: true`) runs per-shard
+            // before the shuffle and is followed by a global co-located Window.
+            P::Window {
+                window_exprs,
+                partial: false,
+                ..
+            } => window_exprs.first().map(|w| {
                 (
                     crate::planner::hash_or_single_partitioning(&w.partition_by, &[], workers),
                     true,
@@ -367,6 +407,7 @@ mod tests {
         let window = P::Window {
             input: Box::new(source.clone()),
             partition_limit: None,
+            partial: false,
             window_exprs: vec![WindowExpr {
                 func: WindowFunc::RowNumber,
                 args: vec![],
@@ -462,6 +503,151 @@ mod tests {
         layouts
             .check_fragment(&mut join, 4, &state, &mut run)
             .unwrap();
+    }
+
+    #[test]
+    fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
+        use goose_ir::AggFunc;
+        use goose_ir::ScalarValue;
+        use goose_ir::SortExpr;
+        use goose_ir::WindowExpr;
+        use goose_ir::WindowFunc;
+
+        let schema = Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Int64, true),
+            Field::new("k2", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+        ]);
+        let source = P::ExchangeSource {
+            exchange_id: 1,
+            schema: schema.clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        };
+        let layouts = Layouts::new(None, 0);
+        let catalog = HashMap::new();
+        let state = StageExchanges::new(&catalog, None);
+        let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
+
+        // 1. Pre-exchange partial Window passes over unpartitioned RoundRobin input.
+        layouts.publish(1, &Partitioning::RoundRobin(4), &source, Distribution::Any);
+        let win_expr = WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("k0")],
+            order_by: vec![SortExpr::new(col("v"), false, false)],
+            frame: None,
+            filter: None,
+            output_name: "rk".into(),
+            data_type: DataType::Int64,
+        };
+        let mut partial_win = P::Window {
+            input: Box::new(source.clone()),
+            window_exprs: vec![win_expr],
+            partition_limit: Some(5),
+            partial: true,
+            schema: schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
+        };
+        layouts
+            .check_fragment(&mut partial_win, 4, &state, &mut run)
+            .unwrap();
+
+        // 2. Prefix-colocated Rollup passes when Expand retains [k0, k1] and input is Hash([k0,
+        //    k1]).
+        let expand_schema = Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Int64, true),
+            Field::new("k2", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+        ]);
+        let lower_expand = P::Expand {
+            input: Box::new(source.clone()),
+            projections: vec![
+                vec![
+                    col("k0"),
+                    col("k1"),
+                    col("k2"),
+                    goose_ir::lit(0i64),
+                    col("v"),
+                ],
+                vec![
+                    col("k0"),
+                    col("k1"),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::lit(1i64),
+                    col("v"),
+                ],
+            ],
+            schema: expand_schema.clone(),
+        };
+        let agg_expr = goose_ir::Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        };
+        let mut lower_rollup = P::HashAgg {
+            input: Box::new(lower_expand),
+            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+            aggr_exprs: vec![agg_expr.clone()],
+            mode: HashAggMode::Rollup,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: expand_schema.clone(),
+        };
+        // RoundRobin fails; Hash([k0, k1], 4) passes.
+        let err = layouts
+            .check_fragment(&mut lower_rollup, 4, &state, &mut run)
+            .unwrap_err();
+        assert!(err.message.starts_with("Rollup"), "{}", err.message);
+        layouts.publish(
+            1,
+            &Partitioning::Hash(vec![col("k0"), col("k1")], 4),
+            &source,
+            Distribution::Any,
+        );
+        layouts
+            .check_fragment(&mut lower_rollup, 4, &state, &mut run)
+            .unwrap();
+
+        // 3. Full Rollup including grand-total row fails on Hash([k0, k1], 4) and requires Single.
+        let full_expand = P::Expand {
+            input: Box::new(source),
+            projections: vec![
+                vec![
+                    col("k0"),
+                    col("k1"),
+                    col("k2"),
+                    goose_ir::lit(0i64),
+                    col("v"),
+                ],
+                vec![
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                    goose_ir::lit(1i64),
+                    col("v"),
+                ],
+            ],
+            schema: expand_schema.clone(),
+        };
+        let mut full_rollup = P::HashAgg {
+            input: Box::new(full_expand),
+            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+            aggr_exprs: vec![agg_expr],
+            mode: HashAggMode::Rollup,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: expand_schema,
+        };
+        let err = layouts
+            .check_fragment(&mut full_rollup, 4, &state, &mut run)
+            .unwrap_err();
+        assert!(err.message.starts_with("Rollup"), "{}", err.message);
     }
 }
 
