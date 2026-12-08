@@ -3893,6 +3893,230 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
 }
 
 #[test]
+fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
+    use goose_ir::stats::Estimate;
+    use goose_ir::BinaryOp;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    // 1. Single-stripe small dimension table: unique Int64 reports Upper(25), unique Utf8 reports
+    //    None (matching Parquet without HLL Capped(24,25) undercount), and low-cardinality column
+    //    reports Exact(5).
+    let dir = TestDir::new();
+    let dim_path = dir.0.join("dim.goose");
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("n_key", DataType::Int64, false),
+        Field::new("n_name", DataType::Utf8, false),
+        Field::new("n_region", DataType::Utf8, false),
+    ]));
+    let mut names = StringViewBuilder::with_capacity(25);
+    let mut regions = StringViewBuilder::with_capacity(25);
+    for i in 0..25 {
+        names.try_append_str(&format!("NATION_{i:02}")).unwrap();
+        regions
+            .try_append_str(&format!("REGION_{}", i % 5))
+            .unwrap();
+    }
+    let dim_batch = RowVector::new_with_rows(
+        dim_schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: (0..25i64).collect::<Vec<_>>().into(),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(names.finish())),
+            Arc::new(Vector::Flat(regions.finish())),
+        ],
+        25,
+    )
+    .unwrap();
+    GooseDb::append_batches(&dim_path, "nation", &dim_schema, &[dim_batch]).unwrap();
+    let dim_src = inspect(&dim_path)
+        .open_table("nation", Some("nation"))
+        .unwrap();
+    assert!(
+        matches!(
+            dim_src.distinct_estimate("n_key"),
+            Some(Estimate::Upper { limit: 25, .. })
+        ),
+        "expected Upper(25) for unique n_key, got {:?}",
+        dim_src.distinct_estimate("n_key")
+    );
+    assert!(
+        dim_src.distinct_estimate("n_name").is_none(),
+        "expected None for unique non-dict string n_name, got {:?}",
+        dim_src.distinct_estimate("n_name")
+    );
+    assert!(
+        matches!(
+            dim_src.distinct_estimate("n_region"),
+            Some(Estimate::Exact { value: 5, .. })
+        ),
+        "expected Exact(5) for single-stripe dict n_region, got {:?}",
+        dim_src.distinct_estimate("n_region")
+    );
+
+    // 2. Multi-stripe table (12 stripes): sorted key with boundary-shared value, full-domain FK,
+    //    and near-unique string column.
+    let fact_path = dir.0.join("fact.goose");
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("fk", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let num_stripes = 12usize;
+    let rows_per_stripe = 1_000usize;
+    for s in 0..num_stripes {
+        // Deliberately overlap the boundary value `s * 1000` between stripe s-1 and stripe s.
+        let mut ks = Vec::with_capacity(rows_per_stripe);
+        let mut fks = Vec::with_capacity(rows_per_stripe);
+        let mut tags = StringViewBuilder::with_capacity(rows_per_stripe);
+        for r in 0..rows_per_stripe {
+            let k = if r == 0 && s > 0 {
+                (s * rows_per_stripe - 1) as i64
+            } else {
+                (s * rows_per_stripe + r) as i64
+            };
+            ks.push(k);
+            fks.push((r % 25) as i64);
+            tags.try_append_str(&format!("unique-payload-{s:02}-{r:04}"))
+                .unwrap();
+        }
+        let b = RowVector::new_with_rows(
+            fact_schema.clone(),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: ks.into(),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: fks.into(),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(tags.finish())),
+            ],
+            rows_per_stripe,
+        )
+        .unwrap();
+        GooseDb::append_batches(&fact_path, "fact", &fact_schema, &[b]).unwrap();
+    }
+
+    let fact_src = inspect(&fact_path)
+        .open_table("fact", Some("fact"))
+        .unwrap();
+    // Multi-stripe FK in 0..25 reports Exact(25) or Capped(25,25); near-unique string returns None.
+    assert!(
+        matches!(
+            fact_src.distinct_estimate("fk"),
+            Some(
+                Estimate::Exact { value: 25, .. }
+                    | Estimate::Capped {
+                        point: 25,
+                        limit: 25,
+                        ..
+                    }
+            )
+        ),
+        "expected Exact(25) or Capped(25,25) for full-span multi-stripe fk, got {:?}",
+        fact_src.distinct_estimate("fk")
+    );
+    assert!(
+        fact_src.distinct_estimate("tag").is_none(),
+        "expected None for near-unique multi-stripe string tag, got {:?}",
+        fact_src.distinct_estimate("tag")
+    );
+    assert!(
+        fact_src.sorted_stripe_bounds(0).is_some(),
+        "expected SortedStripeBounds for monotonic key column k"
+    );
+    assert!(
+        fact_src.sorted_stripe_bounds(1).is_none(),
+        "expected no SortedStripeBounds for unsorted cyclic fk column"
+    );
+
+    let k_col = || {
+        Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        })
+    };
+    let count_rows = |filters: &[Expr]| -> (usize, usize) {
+        let src = inspect(&fact_path)
+            .open_table("fact", Some("fact"))
+            .unwrap();
+        let (ms, stats) = src
+            .plan_morsels(Some(&[0]), filters, READ_BATCH_ROWS)
+            .unwrap();
+        let mut rows = 0usize;
+        for m in &ms {
+            for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+                rows += b.active_rows();
+            }
+        }
+        (rows, stats.pruned_files)
+    };
+
+    // Interior point lookup: hits exactly 1 stripe, prunes 11.
+    let eq_mid = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(5_500))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_mid]), (1, 11));
+
+    // Boundary-shared key (appears as last row of stripe 2 AND first row of stripe 3):
+    // binary search must retain BOTH stripes and return 2 matching rows.
+    let eq_boundary = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(2_999))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_boundary]), (2, 10));
+
+    // Out-of-range point lookup & contradictory predicates prune all 12 stripes in O(log S).
+    let eq_oob = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(999_999))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_oob]), (0, 12));
+
+    let gt_500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Gt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(500))),
+        data_type: DataType::Boolean,
+    };
+    let lt_400 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(400))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[gt_500, lt_400]), (0, 12));
+
+    // Range lookup spanning 2 stripes.
+    let ge_4500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::GtEq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(4_500))),
+        data_type: DataType::Boolean,
+    };
+    let lt_5500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(5_500))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[ge_4500, lt_5500]), (1_000, 10));
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
