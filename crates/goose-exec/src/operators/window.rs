@@ -32,7 +32,7 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-pub(crate) use spill::execute_stream;
+pub(crate) use spill::execute_stream_filtered;
 
 use super::ordering::comparator;
 use super::ordering::concat_batches;
@@ -42,6 +42,7 @@ use crate::expr_eval::eval_expr;
 use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::AggSlot;
 use crate::operators::hash_agg::AggSpec;
 use crate::pool::MorselThreadPool;
@@ -249,7 +250,8 @@ fn streaming_bounded_rank_prefilter(
                         partition.len(),
                     );
                 }
-                let (mut rows, offsets) = keys::groups((0..n).collect(), &hashes, &partition);
+                let (mut rows, offsets) =
+                    keys::groups((0..n as u32).collect(), &hashes, &partition);
                 let compare = comparator(&ordering, &first.order_by);
                 let mut peers = Vec::new();
                 let mut kept = Vec::new();
@@ -264,7 +266,7 @@ fn streaming_bounded_rank_prefilter(
                         &mut peers,
                         1,
                     );
-                    kept.extend(group[..count].iter().map(|&r| r as u32));
+                    kept.extend_from_slice(&group[..count]);
                 }
                 if n >= 256 && kept.len() >= n - n / 4 {
                     fallback.store(true, Relaxed);
@@ -340,8 +342,11 @@ pub(crate) fn execute_batches_with_cancel(
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let mut reservation = MemoryReservation::new(memory_pool.clone(), "WindowExec");
-    execute_charged(
-        batches,
+    let mut owned = batches.to_vec();
+    Ok(execute_charged(
+        &mut owned,
+        0,
+        false,
         input,
         exprs,
         limit,
@@ -349,8 +354,25 @@ pub(crate) fn execute_batches_with_cancel(
         config,
         memory_pool,
         &mut reservation,
+        None,
         check_cancelled,
-    )
+    )?
+    .batches)
+}
+
+pub(super) struct WindowOutput {
+    pub(super) batches: Vec<RowVector>,
+    pub(super) pre_filter_rows: u64,
+    pub(super) pre_filter_batches: u64,
+}
+
+fn uses_values_output(dt: &goose_ir::DataType, expr: &WindowExpr) -> bool {
+    use goose_ir::DataType;
+    !matches!(dt, DataType::Null)
+        && ((expr.func.is_offset() && expr.args.len() == 3)
+            || (!expr.func.is_value()
+                && !matches!(expr.func, WindowFunc::Min | WindowFunc::Max)
+                && matches!(dt, DataType::UInt64)))
 }
 
 #[expect(
@@ -358,7 +380,9 @@ pub(crate) fn execute_batches_with_cancel(
     reason = "A window stage shares execution resources with its input pipeline"
 )]
 fn execute_charged(
-    batches: &[RowVector],
+    input_batches: &mut Vec<RowVector>,
+    input_bytes: usize,
+    drop_input_early: bool,
     input: &Schema,
     exprs: &[WindowExpr],
     limit: Option<usize>,
@@ -366,15 +390,16 @@ fn execute_charged(
     config: &ExecutionConfig,
     memory_pool: Option<Arc<MemoryPool>>,
     reservation: &mut MemoryReservation,
+    post_filter: Option<&FilterOp>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
-) -> exn::Result<Vec<RowVector>, ExecError> {
+) -> exn::Result<WindowOutput, ExecError> {
     check_cancelled()?;
     let first = exprs
         .first()
         .ok_or_else(|| ExecError::internal("Window stage has no functions"))?;
-    let dense = if batches.iter().any(|b| b.selection.is_some()) {
-        let mut out = Vec::with_capacity(batches.len());
-        for batch in batches {
+    let dense = if input_batches.iter().any(|b| b.selection.is_some()) {
+        let mut out = Vec::with_capacity(input_batches.len());
+        for batch in input_batches.iter() {
             check_cancelled()?;
             if batch.selection.is_some() {
                 reservation.try_grow(estimate_batches_bytes(std::slice::from_ref(batch)))?;
@@ -387,18 +412,23 @@ fn execute_charged(
     } else {
         None
     };
-    let batches = dense.as_deref().unwrap_or(batches);
     let bound_func = WindowExpr::prefix_function(exprs);
     let workers = config.num_drivers.max(1);
-    let raw_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
-    let prefiltered = if let (
+    let raw_rows: usize = dense
+        .as_deref()
+        .unwrap_or(input_batches.as_slice())
+        .iter()
+        .map(|b| b.active_rows())
+        .sum();
+    let mut prefiltered = if let (
         Some(k),
         Some(bf @ (WindowFunc::Rank | WindowFunc::RowNumber | WindowFunc::DenseRank)),
     ) = (limit, bound_func)
     {
-        if batches.len() >= 2 && raw_rows >= k.saturating_mul(16).max(8_192) {
+        let src = dense.as_deref().unwrap_or(input_batches.as_slice());
+        if src.len() >= 2 && raw_rows >= k.saturating_mul(16).max(8_192) {
             streaming_bounded_rank_prefilter(
-                batches,
+                src,
                 first,
                 exprs,
                 k,
@@ -412,23 +442,45 @@ fn execute_charged(
     } else {
         None
     };
-    let batches = if let Some(ref survivors) = prefiltered {
-        drop(dense);
-        survivors.as_slice()
-    } else {
-        batches
-    };
-    let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
+    let mut dense = if prefiltered.is_some() { None } else { dense };
+    let total_rows: usize = prefiltered
+        .as_deref()
+        .or(dense.as_deref())
+        .unwrap_or(input_batches.as_slice())
+        .iter()
+        .map(|b| b.active_rows())
+        .sum();
     if total_rows > u32::MAX as usize {
         exn::bail!(ExecError::overflow(
             "Window stage exceeds the row index limit"
         ));
     }
     if limit.is_none() && exprs.len() == 1 {
+        let src = prefiltered
+            .as_deref()
+            .or(dense.as_deref())
+            .unwrap_or(input_batches.as_slice());
         if let Some(result) =
-            unordered::decimal_window(batches, input, first, schema, reservation, check_cancelled)?
+            unordered::decimal_window(src, input, first, schema, reservation, check_cancelled)?
         {
-            return Ok(result);
+            let pre_filter_rows: u64 = result.iter().map(|b| b.active_rows() as u64).sum();
+            let pre_filter_batches = result.len() as u64;
+            let batches = if let Some(filter) = post_filter {
+                let mut kept = Vec::with_capacity(result.len());
+                for b in result {
+                    if let Some(f) = filter.process(b)? {
+                        kept.push(f);
+                    }
+                }
+                kept
+            } else {
+                result
+            };
+            return Ok(WindowOutput {
+                batches,
+                pre_filter_rows,
+                pre_filter_batches,
+            });
         }
     }
     let output_width = schema.fields[input.len()..]
@@ -444,22 +496,27 @@ fn execute_charged(
             )
         });
     // Row order, survivors, and peer ranges remain live while the shard
-    // computes its frames. Partitioned input also retains hashes and scatter
-    // indices, plus collision chains while grouping the shard.
-    let row_scratch =
-        size_of::<usize>() + 2 * size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
+    // computes its frames. Partitioned input also retains hashes and u32 scatter
+    // indices, plus compact u32 collision chains while grouping the shard.
+    let row_scratch = size_of::<u32>() + size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
     let grouping_width = if first.partition_by.is_empty() {
         row_scratch
     } else {
         row_scratch
-            + 2 * size_of::<u64>()
-            + 5 * size_of::<usize>()
-            + 2 * size_of::<(usize, Option<usize>, usize)>()
-            + 3 * (size_of::<(u64, usize)>() + 1)
+            + size_of::<u64>()
+            + 3 * size_of::<u32>()
+            + 2 * size_of::<(u32, u32, u32)>()
+            + 3 * (size_of::<(u64, u32)>() + 1)
     };
-    let work_bytes = estimate_batches_bytes(batches)
-        .saturating_mul(3)
-        .saturating_add(total_rows.saturating_mul(grouping_width.saturating_add(output_width)));
+    let work_bytes = {
+        let src = prefiltered
+            .as_deref()
+            .or(dense.as_deref())
+            .unwrap_or(input_batches.as_slice());
+        estimate_batches_bytes(src)
+            .saturating_mul(3)
+            .saturating_add(total_rows.saturating_mul(grouping_width.saturating_add(output_width)))
+    };
     reservation.try_grow(work_bytes)?;
     // A bounded ranking stage needs the payload only for surviving rows.
     let mut names = std::collections::HashSet::new();
@@ -478,24 +535,45 @@ fn execute_charged(
     let workers = config.num_drivers.max(1);
     let pool = MorselThreadPool::global();
     let input_schema = Arc::new(input.clone());
-    let batch = if deferred {
-        let narrow = Arc::new(input.project(&indices).map_err(ExecError::from)?);
-        let inputs = pool.map(batches.len(), workers, |i| {
-            let b = &batches[i];
-            RowVector {
-                schema: narrow.clone(),
-                columns: indices.iter().map(|&c| b.column(c).clone()).collect(),
-                num_rows: b.num_rows,
-                selection: b.selection.clone(),
-            }
-        });
-        concat_batches(narrow, &inputs, workers)?
-    } else {
-        concat_batches(input_schema.clone(), batches, workers)?
+    let batch = {
+        let src = prefiltered
+            .as_deref()
+            .or(dense.as_deref())
+            .unwrap_or(input_batches.as_slice());
+        if deferred {
+            let narrow = Arc::new(input.project(&indices).map_err(ExecError::from)?);
+            let inputs = pool.map(src.len(), workers, |i| {
+                let b = &src[i];
+                RowVector {
+                    schema: narrow.clone(),
+                    columns: indices.iter().map(|&c| b.column(c).clone()).collect(),
+                    num_rows: b.num_rows,
+                    selection: b.selection.clone(),
+                }
+            });
+            concat_batches(narrow, &inputs, workers)?
+        } else {
+            concat_batches(input_schema.clone(), src, workers)?
+        }
     };
+    let mut dropped_input = false;
+    if !deferred {
+        prefiltered = None;
+        dense = None;
+        if drop_input_early && !input_batches.is_empty() {
+            input_batches.clear();
+            input_batches.shrink_to_fit();
+            reservation.shrink(input_bytes.min(reservation.bytes()));
+            dropped_input = true;
+        }
+    }
     let n = batch.num_rows;
     if n == 0 || limit == Some(0) {
-        return Ok(vec![]);
+        return Ok(WindowOutput {
+            batches: vec![],
+            pre_filter_rows: 0,
+            pre_filter_batches: 0,
+        });
     }
     u32::try_from(n).map_err(|_| ExecError::internal("Window input exceeds vector row limit"))?;
     let eval_workers = MorselThreadPool::effective_workers(n, 16, workers);
@@ -546,54 +624,6 @@ fn execute_charged(
         charge_vector(column)?;
     }
     let compare = comparator(&ordering, &first.order_by);
-    let nshards = if keys.is_empty() {
-        1
-    } else {
-        n.div_ceil(4096)
-            .min(workers.min(64) * 4)
-            .next_power_of_two()
-    };
-    let chunk = n.div_ceil(workers).max(8192);
-    let partitions = if keys.is_empty() {
-        vec![]
-    } else {
-        pool.map(n.div_ceil(chunk), workers, |i| {
-            let start = i * chunk;
-            let len = chunk.min(n - start);
-            let mut hashes = vec![0; len];
-            for (k, v) in keys.iter().enumerate() {
-                goose_vector::hash_key_column(
-                    &Vector::Flat(v.slice(start, len)),
-                    &mut hashes,
-                    k,
-                    keys.len(),
-                );
-            }
-            let mut ends = vec![0; nshards + 1];
-            for &h in &hashes {
-                ends[(h as usize & (nshards - 1)) + 1] += 1;
-            }
-            for j in 1..ends.len() {
-                ends[j] += ends[j - 1];
-            }
-            let mut cursor = ends[..nshards].to_vec();
-            let mut rows = vec![0; len];
-            for (r, &h) in hashes.iter().enumerate() {
-                let shard = h as usize & (nshards - 1);
-                rows[cursor[shard]] = start + r;
-                cursor[shard] += 1;
-            }
-            (hashes, ends, rows)
-        })
-    };
-    let mut hashes = Vec::with_capacity(if keys.is_empty() { 0 } else { n });
-    let scatter = partitions
-        .into_iter()
-        .map(|(mut part, ends, rows)| {
-            hashes.append(&mut part);
-            (ends, rows)
-        })
-        .collect::<Vec<_>>();
     let mut prepared = Vec::with_capacity(exprs.len());
     for expr in exprs {
         let aggregate = expr
@@ -643,26 +673,91 @@ fn execute_charged(
             selected,
         });
     }
-
-    let bound_func = WindowExpr::prefix_function(exprs);
     let fields = &schema.fields[input.len()..];
     if fields.len() != prepared.len() {
         return Err(exn::Exn::new(ExecError::internal(
             "Window output schema mismatch",
         )));
     }
+    // Once all input and prepared expression vectors are charged and no window column
+    // allocates dynamically sized ScalarValue buffers, no further MemoryLimitExceeded
+    // can occur — drop the caller's raw input batches before allocating hash/scatter/output.
+    let has_values_output = fields
+        .iter()
+        .zip(&prepared)
+        .any(|(f, w)| uses_values_output(&f.data_type, w.expr));
+    if !deferred && !dropped_input && !has_values_output && !input_batches.is_empty() {
+        input_batches.clear();
+        input_batches.shrink_to_fit();
+        reservation.shrink(input_bytes.min(reservation.bytes()));
+    }
+
+    let nshards = if keys.is_empty() {
+        1
+    } else {
+        n.div_ceil(4096)
+            .min(workers.min(64) * 4)
+            .next_power_of_two()
+    };
+    let chunk = n.div_ceil(workers).max(8192);
+    let partitions = if keys.is_empty() {
+        vec![]
+    } else {
+        pool.map(n.div_ceil(chunk), workers, |i| {
+            let start = i * chunk;
+            let len = chunk.min(n - start);
+            let mut hashes = vec![0; len];
+            for (k, v) in keys.iter().enumerate() {
+                goose_vector::hash_key_column(
+                    &Vector::Flat(v.slice(start, len)),
+                    &mut hashes,
+                    k,
+                    keys.len(),
+                );
+            }
+            let mut ends = vec![0; nshards + 1];
+            for &h in &hashes {
+                ends[(h as usize & (nshards - 1)) + 1] += 1;
+            }
+            for j in 1..ends.len() {
+                ends[j] += ends[j - 1];
+            }
+            let mut cursor = ends[..nshards].to_vec();
+            let mut rows = vec![0u32; len];
+            for (r, &h) in hashes.iter().enumerate() {
+                let shard = h as usize & (nshards - 1);
+                rows[cursor[shard]] = (start + r) as u32;
+                cursor[shard] += 1;
+            }
+            (hashes, ends, rows)
+        })
+    };
+    let mut hashes = Vec::with_capacity(if keys.is_empty() { 0 } else { n });
+    let scatter = partitions
+        .into_iter()
+        .map(|(mut part, ends, rows)| {
+            hashes.append(&mut part);
+            (ends, rows)
+        })
+        .collect::<Vec<_>>();
+
+    let bound_func = WindowExpr::prefix_function(exprs);
+    let deferred_src = prefiltered
+        .as_deref()
+        .or(dense.as_deref())
+        .unwrap_or(input_batches.as_slice());
     let deferred = deferred.then(|| {
         let mut end = 0;
         DeferredInput {
-            batches,
-            ends: batches
+            batches: deferred_src,
+            ends: deferred_src
                 .iter()
                 .map(|b| {
                     end += b.active_rows();
                     end
                 })
                 .collect(),
-            selections: batches
+            selections: deferred_src
                 .iter()
                 .map(|b| b.selection.as_ref().map(|s| s.to_indices()))
                 .collect(),
@@ -675,8 +770,8 @@ fn execute_charged(
     let partition_workers = if keys.is_empty() { workers } else { 1 };
     let results = pool
         .map(nshards, workers, |i| -> exn::Result<_, ExecError> {
-            let rows: Vec<usize> = if keys.is_empty() {
-                (0..n).collect()
+            let rows: Vec<u32> = if keys.is_empty() {
+                (0..n as u32).collect()
             } else {
                 scatter
                     .iter()
@@ -685,7 +780,7 @@ fn execute_charged(
             };
             let mut output_charge = MemoryReservation::new(memory_pool.clone(), "WindowExec");
             if rows.is_empty() {
-                return Ok((Vec::new(), output_charge));
+                return Ok((Vec::new(), output_charge, 0u64, 0u64));
             }
             let (mut rows, offsets) = keys::groups(rows, &hashes, &keys);
             let mut cols = fields
@@ -693,7 +788,9 @@ fn execute_charged(
                 .zip(&prepared)
                 .map(|(f, w)| frames::Column::new(&f.data_type, w.expr, memory_pool.clone()))
                 .collect::<Vec<_>>();
-            let mut survivors = Vec::with_capacity(rows.len().min(4096));
+            let mut bounded_survivors = limit
+                .is_some()
+                .then(|| Vec::with_capacity(rows.len().min(4096)));
             let mut peers = Vec::new();
             for span in offsets.windows(2) {
                 check_cancelled()?;
@@ -711,8 +808,19 @@ fn execute_charged(
                 for (w, col) in prepared.iter().zip(&mut cols) {
                     frames::compute(w, &batch, kept, &peers, col)?;
                 }
-                survivors.extend(kept.iter().map(|&r| r as u32));
+                if let Some(surv) = &mut bounded_survivors {
+                    surv.extend_from_slice(kept);
+                }
             }
+            drop(offsets);
+            drop(peers);
+            let survivors = match bounded_survivors {
+                Some(surv) => {
+                    drop(rows);
+                    surv
+                }
+                None => rows,
+            };
             let columns = cols
                 .into_iter()
                 .zip(&prepared)
@@ -724,8 +832,9 @@ fn execute_charged(
                 })
                 .collect::<exn::Result<Vec<_>, ExecError>>()?;
             let size = config.batch_size.max(1);
-            let batches = pool
-                .map(survivors.len().div_ceil(size), partition_workers, |j| {
+            let num_chunks = survivors.len().div_ceil(size);
+            let chunk_results = pool
+                .map(num_chunks, partition_workers, |j| {
                     let kept = &survivors[j * size..((j + 1) * size).min(survivors.len())];
                     let mut out = if let Some(source) = &deferred {
                         source.gather(kept)?
@@ -738,25 +847,47 @@ fn execute_charged(
                             .map(|v| Arc::new(v.slice(j * size, kept.len()))),
                     );
                     out.schema = schema.clone();
-                    Ok(out)
+                    let pre_rows = out.active_rows() as u64;
+                    let filtered = match post_filter {
+                        Some(filter) => filter.process(out)?,
+                        None => Some(out),
+                    };
+                    Ok((filtered, pre_rows))
                 })
                 .into_iter()
                 .collect::<exn::Result<Vec<_>, ExecError>>()?;
-            Ok((batches, output_charge))
+            let mut batches = Vec::with_capacity(chunk_results.len());
+            let mut pre_rows = 0u64;
+            let pre_batches = chunk_results.len() as u64;
+            for (batch_opt, r) in chunk_results {
+                pre_rows += r;
+                if let Some(b) = batch_opt {
+                    batches.push(b);
+                }
+            }
+            Ok((batches, output_charge, pre_rows, pre_batches))
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let mut output = Vec::new();
-    for (batches, mut charge) in results {
+    let mut pre_filter_rows = 0u64;
+    let mut pre_filter_batches = 0u64;
+    for (batches, mut charge, r, b) in results {
         let bytes = charge.bytes();
         reservation.take_charge(&mut charge, bytes)?;
         output.extend(batches);
+        pre_filter_rows += r;
+        pre_filter_batches += b;
     }
-    Ok(output)
+    Ok(WindowOutput {
+        batches: output,
+        pre_filter_rows,
+        pre_filter_batches,
+    })
 }
 
 fn order_partition(
-    rows: &mut [usize],
+    rows: &mut [u32],
     first: &WindowExpr,
     bound_func: Option<WindowFunc>,
     limit: Option<usize>,
@@ -765,19 +896,19 @@ fn order_partition(
     workers: usize,
 ) -> usize {
     let mut len = rows.len();
-    let total_order = |a: &usize, b: &usize| compare(*a, *b).then_with(|| a.cmp(b));
+    let total_order = |a: &u32, b: &u32| compare(*a as usize, *b as usize).then_with(|| a.cmp(b));
     // The Kth row bounds RANK as well as ROW_NUMBER. RANK retains every peer
     // of that boundary. DENSE_RANK instead stops after K distinct keys.
     if let Some(k) = limit.filter(|k| *k > 0 && *k < rows.len()) {
         if matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber)) {
             let (_, boundary, _) = rows.select_nth_unstable_by(k - 1, total_order);
-            let boundary = *boundary;
+            let boundary = *boundary as usize;
             if bound_func == Some(WindowFunc::RowNumber) {
                 len = k;
             } else {
                 let mut kept = 0;
                 for pos in 0..rows.len() {
-                    if compare(rows[pos], boundary).is_le() {
+                    if compare(rows[pos] as usize, boundary).is_le() {
                         rows.swap(kept, pos);
                         kept += 1;
                     }
@@ -799,7 +930,9 @@ fn order_partition(
         }
         let start = pos;
         pos += 1;
-        while pos < rows.len() && compare(rows[start], rows[pos]) == Ordering::Equal {
+        while pos < rows.len()
+            && compare(rows[start] as usize, rows[pos] as usize) == Ordering::Equal
+        {
             pos += 1;
         }
         peers.push(start..pos);

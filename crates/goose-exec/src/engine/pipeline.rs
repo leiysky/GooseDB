@@ -1678,6 +1678,33 @@ fn build_pipeline_source<'plan>(
                         }
                     }
                 }
+                PhysicalPlan::Window {
+                    input,
+                    window_exprs,
+                    partition_limit,
+                    schema,
+                } if !super::steps::streams_row_numbers(other) => {
+                    let post_filter = match steps.first() {
+                        Some(StreamStep::Filter { op, .. })
+                            if op.can_filter_final_groups(schema) =>
+                        {
+                            match steps.remove(0) {
+                                StreamStep::Filter { op, name } => Some((op, name)),
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => None,
+                    };
+                    super::execute_window(
+                        other,
+                        input,
+                        window_exprs,
+                        *partition_limit,
+                        schema,
+                        post_filter,
+                        ctx,
+                    )?
+                }
                 _ => execute_node_stream(other, ctx, &mut None)?,
             };
             Ok(PipelineSource::replay(batches, other.schema(), child_prof))

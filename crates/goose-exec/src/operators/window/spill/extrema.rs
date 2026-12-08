@@ -322,6 +322,7 @@ mod tests {
             pool: Some(pool.clone()),
             runtime: Some(runtime.clone()),
             metrics: metrics.clone(),
+            post_filter: None,
             cancelled: None,
             parent_cancelled: None,
             check_cancelled: &|| Ok(()),
