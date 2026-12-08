@@ -3715,8 +3715,10 @@ fn materialize_dict_vector(
 ) -> Vector {
     let nulls = nulls.filter(|bits| !bits.all_set());
     let flat_width = match dict_vec.as_ref() {
+        // Preserve DictionaryVector for Utf8 (avoids StringView/slab copies and enables
+        // dictionary-pair grouping in HashAggExec). Materialize Decimal128 to flat so
+        // fused_decimal and vectorized decimal arithmetic kernels stay on their dense fast path.
         Vector::Flat(FlatVector::Utf8 { .. }) => std::mem::size_of::<goose_vector::StringView>(),
-        Vector::Flat(FlatVector::Decimal128 { .. }) => std::mem::size_of::<i128>(),
         _ => 0,
     };
     if flat_width > 0 && dict_vec.len() < indices.len() {

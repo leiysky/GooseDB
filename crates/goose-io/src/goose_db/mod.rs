@@ -2858,14 +2858,31 @@ impl GooseTableSource {
                 .collect();
             let mut batch = RowVector::new_with_rows(morsel.output_schema.clone(), cols, p_rows)
                 .map_err(IoError::from_vector)?;
+            let mut emit_direct = false;
             if let Some(s) = sel {
-                if s.active_count() < p_rows {
-                    batch.selection = Some(s);
-                    batch = batch.compact();
+                let active = s.active_count();
+                if active == 0 {
+                    continue;
+                }
+                if active < p_rows {
+                    batch = batch.with_selection(s);
+                    if active.saturating_mul(4) < p_rows {
+                        // Sparse page (<25% selectivity): compact and coalesce with adjacent
+                        // sparse pages to avoid emitting tiny batches downstream.
+                        batch = batch.compact();
+                    } else {
+                        // High-selectivity page (>=25%): emit zero-copy with SelectionVector
+                        // (matching Parquet), preserving DictionaryVector encodings and avoiding
+                        // full-page compact() + RowVector::concat() copies.
+                        emit_direct = true;
+                    }
                 }
             }
-            if batch.num_rows > 0 {
-                if pending.is_empty() && batch.num_rows >= target_batch_rows {
+            if batch.active_rows() > 0 {
+                if emit_direct || (pending.is_empty() && batch.num_rows >= target_batch_rows) {
+                    if !flush_pending(&mut pending, &mut pending_rows, on_batch)? {
+                        return Ok(());
+                    }
                     if !crate::table_source::emit_window(batch, batch_size.max(1), on_batch)? {
                         return Ok(());
                     }

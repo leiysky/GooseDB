@@ -2983,6 +2983,131 @@ fn bench_4096_x_1mib_large_binary_sub_blocks() {
 }
 
 #[test]
+fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_decimal() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("high_sel.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("dt", DataType::Int32, false),
+        Field::new("flag", DataType::Utf8, false),
+        Field::new("disc", DataType::Decimal(15, 2), false),
+    ]));
+    let rows = 8_192usize;
+    let dts: Vec<i32> = (0..rows as i32).map(|i| i % 100).collect();
+    let mut flags = StringViewBuilder::with_capacity(rows);
+    let mut discs = Vec::with_capacity(rows);
+    for i in 0..rows {
+        flags
+            .try_append_str(match i % 3 {
+                0 => "A",
+                1 => "N",
+                _ => "R",
+            })
+            .unwrap();
+        discs.push(i128::from((i % 11) as i64));
+    }
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&dts),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(flags.finish())),
+            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&discs),
+                precision: 15,
+                scale: 2,
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "lineitem", &schema, &[batch]).unwrap();
+
+    let db = inspect(&path);
+    let src = db.open_table("lineitem", Some("lineitem")).unwrap();
+    // 95% selectivity (dt < 95): must emit zero-copy SelectionVector, keep Utf8 as Dictionary,
+    // and materialize Decimal128 to Flat so fused_decimal kernels stay on their dense fast path.
+    let filter_high = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "dt".into(),
+            data_type: DataType::Int32,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int32(95))),
+        data_type: DataType::Boolean,
+    };
+    let (morsels, _) = src
+        .plan_morsels(Some(&[1, 2]), &[filter_high], READ_BATCH_ROWS)
+        .unwrap();
+    let mut high_batches = Vec::new();
+    for m in &morsels {
+        src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+            high_batches.push(b);
+            Ok(true)
+        })
+        .unwrap();
+    }
+    assert!(!high_batches.is_empty());
+    let high_rows: usize = high_batches.iter().map(RowVector::active_rows).sum();
+    let expected_high = dts.iter().filter(|&&v| v < 95).count();
+    assert_eq!(high_rows, expected_high);
+    assert!(
+        high_batches.iter().any(|b| b.selection.is_some()),
+        "high-selectivity filtered scan should preserve SelectionVector without compacting"
+    );
+    for b in &high_batches {
+        assert!(
+            matches!(b.column(0).as_ref(), Vector::Dictionary(_)),
+            "low-cardinality Utf8 column should stay DictionaryVector"
+        );
+        assert!(
+            matches!(
+                b.column(1).as_ref(),
+                Vector::Flat(FlatVector::Decimal128 { .. })
+            ),
+            "Decimal128 column should materialize to FlatVector::Decimal128"
+        );
+    }
+
+    // 5% selectivity (dt < 5): sparse pages (<25%) must still compact and produce exact rows.
+    let filter_low = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "dt".into(),
+            data_type: DataType::Int32,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int32(5))),
+        data_type: DataType::Boolean,
+    };
+    let (morsels_low, _) = src
+        .plan_morsels(Some(&[1, 2]), &[filter_low], READ_BATCH_ROWS)
+        .unwrap();
+    let mut low_batches = Vec::new();
+    for m in &morsels_low {
+        src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+            low_batches.push(b);
+            Ok(true)
+        })
+        .unwrap();
+    }
+    let low_rows: usize = low_batches.iter().map(RowVector::active_rows).sum();
+    let expected_low = dts.iter().filter(|&&v| v < 5).count();
+    assert_eq!(low_rows, expected_low);
+    assert!(low_batches.iter().all(|b| b.selection.is_none()));
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
