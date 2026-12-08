@@ -16,6 +16,7 @@
 mod clocks;
 mod counters;
 pub(crate) mod export;
+mod memory;
 mod recorder;
 mod samples;
 mod scheduler;
@@ -51,6 +52,18 @@ pub(crate) struct Args {
     /// Also write a static vector image of the query timeline and sampled CPU stacks.
     #[arg(long)]
     svg: bool,
+    /// Sample process RSS and jemalloc statistics on a background thread aligned with the query
+    /// timeline.
+    #[arg(long, conflicts_with = "endpoint")]
+    memory: bool,
+    /// Memory sampling interval in milliseconds (default 15, clamped to 5..=1000).
+    #[arg(
+        long,
+        value_name = "MS",
+        requires = "memory",
+        conflicts_with = "endpoint"
+    )]
+    memory_interval_ms: Option<u64>,
     /// Omit SQL text and SQL details in operator labels from the report.
     #[arg(long)]
     no_sql: bool,
@@ -204,8 +217,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     } else {
         return Err(io::Error::other("CPU sampling requires Linux or macOS"));
     }
-    let status = cmd
-        .arg(exe)
+    cmd.arg(exe)
         .args(&sql_args)
         .env(CAPTURE_DIR, &out)
         .env(
@@ -215,6 +227,15 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         .env_remove("GOOSE_ENDPOINT")
         .env_remove("GOOSE_CONNECTION")
         .env_remove("GOOSE_CONFIG")
+        .env_remove(memory::ENABLE_ENV)
+        .env_remove(memory::INTERVAL_MS_ENV);
+    if args.memory {
+        cmd.env(memory::ENABLE_ENV, "1");
+        if let Some(ms) = args.memory_interval_ms {
+            cmd.env(memory::INTERVAL_MS_ENV, ms.to_string());
+        }
+    }
+    let status = cmd
         .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
         .status()?;
     if !status.success() || !out.join("trace.json").is_file() {
@@ -245,6 +266,10 @@ fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> i
         out.join("trace.json").display(),
         out.join("cpu.json").display()
     )?;
+    let mem_path = out.join("memory.json");
+    if mem_path.is_file() {
+        writeln!(log, "Memory timeline: {}", mem_path.display())?;
+    }
     for name in ["profile.html", "profile.svg"] {
         if name == "profile.svg" && !svg {
             continue;

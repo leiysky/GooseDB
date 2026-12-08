@@ -218,14 +218,196 @@ fn xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(super) fn write_svg(mut out: impl Write, charts: &[Chart]) -> io::Result<()> {
-    let height: usize = charts.iter().map(|chart| 60 + chart.lanes.len() * 22).sum();
+fn fmt_mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+pub(super) fn write_svg(
+    mut out: impl Write,
+    charts: &[Chart],
+    memory: Option<&super::memory::MemoryReport>,
+) -> io::Result<()> {
+    let mem_height = memory.map_or(0, |m| {
+        if m.samples.is_empty() {
+            0
+        } else if m.between_samples_warning {
+            260
+        } else {
+            240
+        }
+    });
+    let height: usize = charts
+        .iter()
+        .map(|chart| 60 + chart.lanes.len() * 22)
+        .sum::<usize>()
+        + mem_height;
 
     writeln!(
         out,
         r##"<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 1200 {height}"><title>GooseDB query profile</title><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#18181b">"##
     )?;
     let mut y = 0;
+    if let Some(mem) = memory.filter(|m| !m.samples.is_empty()) {
+        y += 30;
+        let peak_label = match (mem.sampled_peak_rss_bytes, mem.vm_hwm_bytes) {
+            (Some(s), Some(h)) => format!(
+                "Memory timeline · sampled peak RSS {} · VmHWM {} ({} ms interval)",
+                fmt_mib(s),
+                fmt_mib(h),
+                mem.interval_ms
+            ),
+            (Some(s), None) => format!(
+                "Memory timeline · sampled peak RSS {} ({} ms interval)",
+                fmt_mib(s),
+                mem.interval_ms
+            ),
+            _ => format!("Memory timeline ({} ms interval)", mem.interval_ms),
+        };
+        writeln!(
+            out,
+            r#"<text x="10" y="{y}" font-size="19">{}</text>"#,
+            xml(&peak_label)
+        )?;
+        y += 18;
+        if mem.between_samples_warning {
+            let warn = format!(
+                "Warning: Peak may have occurred between samples (VmHWM {} vs sampled peak RSS {}, +{:.1}%)",
+                fmt_mib(mem.vm_hwm_bytes.unwrap_or(0)),
+                fmt_mib(mem.sampled_peak_rss_bytes.unwrap_or(0)),
+                mem.vm_hwm_gap_pct.unwrap_or(0.0)
+            );
+            writeln!(
+                out,
+                r##"<text x="10" y="{y}" font-size="12" fill="#b45309">{}</text>"##,
+                xml(&warn)
+            )?;
+            y += 18;
+        }
+        let plot_x = 220.0;
+        let plot_w = 970.0;
+        let plot_y = y as f64;
+        let plot_h = 130.0;
+        let max_bytes = mem
+            .samples
+            .iter()
+            .flat_map(|s| {
+                [
+                    s.rss_bytes,
+                    s.allocated_bytes,
+                    s.active_bytes,
+                    s.resident_bytes,
+                    s.retained_bytes,
+                ]
+            })
+            .flatten()
+            .chain(mem.vm_hwm_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let extent = mem.extent_us.max(1.0);
+        writeln!(
+            out,
+            r##"<rect x="{plot_x:.1}" y="{plot_y:.1}" width="{plot_w:.1}" height="{plot_h:.1}" fill="#fafafa" stroke="#d4d4d8"/>"##
+        )?;
+        writeln!(
+            out,
+            r##"<text x="212" y="{:.1}" font-size="11" text-anchor="end" fill="#52525b">{}</text>"##,
+            plot_y + 12.0,
+            xml(&fmt_mib(max_bytes as u64))
+        )?;
+        writeln!(
+            out,
+            r##"<text x="212" y="{:.1}" font-size="11" text-anchor="end" fill="#52525b">0 MiB</text>"##,
+            plot_y + plot_h
+        )?;
+        if let Some(hwm) = mem.vm_hwm_bytes {
+            let hy = plot_y + plot_h - (hwm as f64 / max_bytes) * plot_h;
+            writeln!(
+                out,
+                r##"<line x1="{plot_x:.1}" y1="{hy:.2}" x2="{:.1}" y2="{hy:.2}" stroke="#dc2626" stroke-dasharray="4 3" stroke-width="1"/>"##,
+                plot_x + plot_w
+            )?;
+        }
+        type MemorySeries = (
+            &'static str,
+            &'static str,
+            fn(&super::memory::MemoryPoint) -> Option<u64>,
+        );
+        let series: [MemorySeries; 5] = [
+            ("OS RSS", "#18181b", |s| s.rss_bytes),
+            ("jemalloc resident", "#2563eb", |s| s.resident_bytes),
+            ("jemalloc active", "#0d9488", |s| s.active_bytes),
+            ("jemalloc allocated", "#16a34a", |s| s.allocated_bytes),
+            ("jemalloc retained", "#9333ea", |s| s.retained_bytes),
+        ];
+        for (idx, (label, color, extract)) in series.iter().enumerate() {
+            let mut pts = String::new();
+            for s in &mem.samples {
+                if let Some(v) = extract(s) {
+                    let sx = plot_x + (s.t_us / extent).clamp(0.0, 1.0) * plot_w;
+                    let sy = plot_y + plot_h - (v as f64 / max_bytes) * plot_h;
+                    if !pts.is_empty() {
+                        pts.push(' ');
+                    }
+                    pts.push_str(&format!("{sx:.1},{sy:.1}"));
+                }
+            }
+            if !pts.is_empty() {
+                writeln!(
+                    out,
+                    r#"<polyline fill="none" stroke="{color}" stroke-width="1.6" points="{pts}"><title>{}</title></polyline>"#,
+                    xml(label)
+                )?;
+                let ly = plot_y + 16.0 + idx as f64 * 16.0;
+                writeln!(
+                    out,
+                    r#"<line x1="12" y1="{:.1}" x2="28" y2="{:.1}" stroke="{color}" stroke-width="2"/><text x="34" y="{:.1}" font-size="11">{}</text>"#,
+                    ly - 4.0,
+                    ly - 4.0,
+                    ly,
+                    xml(label)
+                )?;
+            }
+        }
+        if let Some(peak) = &mem.peak_rss {
+            let px = plot_x + (peak.t_us / extent).clamp(0.0, 1.0) * plot_w;
+            writeln!(
+                out,
+                r##"<line x1="{px:.1}" y1="{plot_y:.1}" x2="{px:.1}" y2="{:.1}" stroke="#dc2626" stroke-dasharray="3 3" stroke-width="1.2"/>"##,
+                plot_y + plot_h
+            )?;
+            let mut summary = format!("Peak RSS at {:.1} ms", peak.t_us / 1000.0);
+            if let Some(bd) = &peak.breakdown {
+                summary.push_str(&format!(
+                    ": allocated {}, slab {}, dirty {}, non-jemalloc RSS {}",
+                    fmt_mib(bd.allocated_bytes),
+                    fmt_mib(bd.slab_overhead_bytes),
+                    fmt_mib(bd.dirty_pages_bytes),
+                    fmt_mib(bd.non_jemalloc_rss_bytes),
+                ));
+            }
+            if !peak.active_operators.is_empty() {
+                let ops: Vec<String> = peak
+                    .active_operators
+                    .iter()
+                    .take(3)
+                    .map(|op| match &op.phase {
+                        Some(p) => format!("{} / {} ({}t)", op.operator, p, op.threads),
+                        None => format!("{} ({}t)", op.operator, op.threads),
+                    })
+                    .collect();
+                summary.push_str(" · active: ");
+                summary.push_str(&ops.join(", "));
+            }
+            writeln!(
+                out,
+                r##"<text x="{plot_x:.1}" y="{:.1}" font-size="11" fill="#3f3f46">{}</text>"##,
+                plot_y + plot_h + 18.0,
+                xml(&summary)
+            )?;
+        }
+        y = (plot_y + plot_h + 36.0) as usize;
+    }
     for chart in charts {
         y += 34;
         writeln!(

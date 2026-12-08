@@ -46,6 +46,7 @@ struct Capture {
     scheduler_start: super::scheduler::Snapshot,
     origin: Instant,
     counters: Option<super::counters::Counts>,
+    memory: Mutex<Option<super::memory::Sampler>>,
     data: Mutex<Data>,
 }
 #[derive(Default)]
@@ -142,12 +143,16 @@ struct Lane {
 
 pub(crate) fn start() -> Result<(), &'static str> {
     let scheduler_start = super::scheduler::Snapshot::read();
+    let origin = Instant::now();
+    let memory = super::memory::Sampler::start(origin)
+        .map_err(|_| "could not start memory sampler thread")?;
     CAPTURE
         .set(Capture {
             scheduler_start,
             clock_start: super::clocks::Clock::now(),
-            origin: Instant::now(),
+            origin,
             counters: super::counters::read(),
+            memory: Mutex::new(memory),
             data: Mutex::default(),
         })
         .map_err(|_| "a capture is already active")?;
@@ -393,6 +398,9 @@ pub(crate) fn finish(
     shuffle: Option<&goose_control::ShuffleProfileDto>,
 ) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
+    if let Some(sampler) = capture.memory.lock().unwrap().take() {
+        sampler.finish(dir)?;
+    }
     let clock_end = super::clocks::Clock::now();
     let counters = super::counters::read()
         .zip(capture.counters)

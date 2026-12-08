@@ -14,6 +14,53 @@ interface Focus { bar: Bar; lane: number }
 
 interface Lane { name: string; bars: Bar[] }
 interface Chart { title: string; unit: string; extent: number; lanes: Lane[] }
+interface ActiveOperator {
+  operator: string;
+  operator_id?: string;
+  phase?: string;
+  state: string;
+  threads: number;
+}
+interface RssBreakdown {
+  allocated_bytes: number;
+  slab_overhead_bytes: number;
+  dirty_pages_bytes: number;
+  non_jemalloc_rss_bytes: number;
+  retained_bytes?: number;
+}
+interface MemoryPeak {
+  t_us: number;
+  rss_bytes?: number;
+  allocated_bytes?: number;
+  active_bytes?: number;
+  resident_bytes?: number;
+  retained_bytes?: number;
+  mapped_bytes?: number;
+  breakdown?: RssBreakdown;
+  active_operators: ActiveOperator[];
+}
+interface MemoryPoint {
+  t_us: number;
+  rss_bytes?: number;
+  allocated_bytes?: number;
+  active_bytes?: number;
+  resident_bytes?: number;
+  retained_bytes?: number;
+  mapped_bytes?: number;
+  top_ops?: string[];
+}
+interface MemoryReport {
+  interval_ms: number;
+  extent_us: number;
+  vm_hwm_bytes?: number;
+  sampled_peak_rss_bytes?: number;
+  vm_hwm_gap_pct?: number;
+  between_samples_warning: boolean;
+  peak_rss?: MemoryPeak;
+  peak_allocated?: MemoryPeak;
+  peak_resident?: MemoryPeak;
+  samples: MemoryPoint[];
+}
 export interface OfflineReport {
   query_id: string;
   sql: string | null;
@@ -23,6 +70,7 @@ export interface OfflineReport {
   wall_ms: number;
   profile: ProfileNodeDto | null;
   charts: Chart[];
+  memory?: MemoryReport;
   dropped_intervals: number;
 }
 
@@ -227,6 +275,251 @@ function StageTails({stage}: {stage: TaskStage}) {
   </details>;
 }
 
+function fmtBytes(bytes: number | null | undefined) {
+  if (bytes == null) return "–";
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (gib >= 1) return `${gib.toFixed(2)} GiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+const memSeries: { key: keyof MemoryPoint; label: string; color: string }[] = [
+  { key: "rss_bytes", label: "OS RSS", color: "#18181b" },
+  { key: "resident_bytes", label: "jemalloc resident", color: "#2563eb" },
+  { key: "active_bytes", label: "jemalloc active", color: "#0d9488" },
+  { key: "allocated_bytes", label: "jemalloc allocated", color: "#16a34a" },
+  { key: "retained_bytes", label: "jemalloc retained", color: "#9333ea" },
+];
+
+function MemoryTimeline({ memory }: { memory: MemoryReport }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const [pixels, setPixels] = useState(800);
+  const [window, setWindow] = useState<[number, number]>([0, memory.extent_us]);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [start, end] = window;
+  const duration = end - start;
+  const margin = Math.min(190, Math.floor(pixels * .28));
+  const plotWidth = Math.max(1, pixels - margin);
+  const plotHeight = 190;
+  const topPad = 14;
+  const bottomPad = 24;
+  const height = topPad + plotHeight + bottomPad;
+
+  const maxBytes = Math.max(
+    1,
+    memory.vm_hwm_bytes ?? 0,
+    ...memory.samples.flatMap(s => [
+      s.rss_bytes ?? 0,
+      s.allocated_bytes ?? 0,
+      s.active_bytes ?? 0,
+      s.resident_bytes ?? 0,
+      s.retained_bytes ?? 0,
+    ]),
+  );
+
+  useEffect(() => {
+    if (!container.current) return;
+    const observer = new ResizeObserver(([entry]) => setPixels(Math.max(1, Math.floor(entry.contentRect.width))));
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el || duration <= 0) return;
+    const scale = globalThis.devicePixelRatio || 1;
+    el.width = Math.round(pixels * scale);
+    el.height = Math.round(height * scale);
+    const ctx = el.getContext("2d");
+    if (!ctx) return;
+    ctx.scale(scale, scale);
+    ctx.font = "11px sans-serif";
+
+    ctx.fillStyle = "#fafafa";
+    ctx.fillRect(margin, topPad, plotWidth, plotHeight);
+    ctx.strokeStyle = "#d4d4d8";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(margin, topPad, plotWidth, plotHeight);
+
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const y = topPad + plotHeight - frac * plotHeight;
+      ctx.strokeStyle = "#e4e4e7";
+      ctx.beginPath();
+      ctx.moveTo(margin, y);
+      ctx.lineTo(margin + plotWidth, y);
+      ctx.stroke();
+      ctx.fillStyle = "#52525b";
+      ctx.textAlign = "right";
+      ctx.fillText(fmtBytes(maxBytes * frac), margin - 8, y + 4);
+    }
+    ctx.textAlign = "left";
+
+    if (memory.vm_hwm_bytes != null) {
+      const hy = topPad + plotHeight - (memory.vm_hwm_bytes / maxBytes) * plotHeight;
+      ctx.save();
+      ctx.strokeStyle = "#dc2626";
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(margin, hy);
+      ctx.lineTo(margin + plotWidth, hy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const toX = (tUs: number) => margin + (tUs - start) * plotWidth / duration;
+    const toY = (bytes: number) => topPad + plotHeight - (bytes / maxBytes) * plotHeight;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(margin, topPad, plotWidth, plotHeight);
+    ctx.clip();
+    for (const s of memSeries) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.key === "rss_bytes" ? 2 : 1.5;
+      ctx.beginPath();
+      let started = false;
+      for (const pt of memory.samples) {
+        const val = pt[s.key];
+        if (typeof val !== "number") continue;
+        const x = toX(pt.t_us);
+        const y = toY(val);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      if (started) ctx.stroke();
+    }
+
+    if (memory.peak_rss && memory.peak_rss.t_us >= start && memory.peak_rss.t_us <= end) {
+      const px = toX(memory.peak_rss.t_us);
+      ctx.save();
+      ctx.strokeStyle = "#dc2626";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(px, topPad);
+      ctx.lineTo(px, topPad + plotHeight);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (hoverIdx != null && memory.samples[hoverIdx]) {
+      const hx = toX(memory.samples[hoverIdx].t_us);
+      ctx.strokeStyle = "#71717a";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, topPad);
+      ctx.lineTo(hx, topPad + plotHeight);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.fillStyle = "#52525b";
+    ctx.fillText(`${(start / 1000).toFixed(1)} ms`, margin, height - 6);
+    ctx.textAlign = "right";
+    ctx.fillText(`${(end / 1000).toFixed(1)} ms`, margin + plotWidth, height - 6);
+    ctx.textAlign = "left";
+  }, [duration, end, height, hoverIdx, margin, maxBytes, memory, pixels, plotHeight, plotWidth, start]);
+
+  function nearest(event: React.MouseEvent<HTMLCanvasElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    if (x < margin || memory.samples.length === 0) return null;
+    const tUs = start + (x - margin) * duration / plotWidth;
+    let best = 0;
+    let bestDist = Math.abs(memory.samples[0].t_us - tUs);
+    for (let i = 1; i < memory.samples.length; i++) {
+      const d = Math.abs(memory.samples[i].t_us - tUs);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
+  }
+
+  function zoom(factor: number) {
+    const size = Math.min(memory.extent_us, Math.max(duration * factor, memory.extent_us / 1_000_000));
+    const left = Math.max(0, Math.min(memory.extent_us - size, start + (duration - size) / 2));
+    setWindow([left, left + size]);
+  }
+
+  const hovered = hoverIdx != null ? memory.samples[hoverIdx] : null;
+  const peak = memory.peak_rss;
+
+  return <section className="offline-chart">
+    <h2>Memory timeline</h2>
+    <p>
+      Interval {memory.interval_ms} ms · {memory.samples.length} samples
+      {memory.sampled_peak_rss_bytes != null && <> · Sampled peak RSS <strong>{fmtBytes(memory.sampled_peak_rss_bytes)}</strong></>}
+      {memory.vm_hwm_bytes != null && <> · Kernel VmHWM <strong>{fmtBytes(memory.vm_hwm_bytes)}</strong></>}
+      {peak && <> · Peak RSS at <strong>{(peak.t_us / 1000).toFixed(1)} ms</strong></>}
+      {memory.peak_allocated?.allocated_bytes != null && <> · Peak jemalloc allocated <strong>{fmtBytes(memory.peak_allocated.allocated_bytes)}</strong> at {(memory.peak_allocated.t_us / 1000).toFixed(1)} ms</>}
+    </p>
+    {memory.between_samples_warning && <p role="alert" style={{ color: "#92400e", background: "#fef3c7", padding: "6px 10px", borderRadius: 4 }}>
+      峰值可能落在两次采样之间 / Peak may have occurred between samples: Kernel VmHWM ({fmtBytes(memory.vm_hwm_bytes)}) exceeds sampled peak RSS ({fmtBytes(memory.sampled_peak_rss_bytes)}) by +{memory.vm_hwm_gap_pct?.toFixed(1)}%.
+    </p>}
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "12px", fontSize: 12, marginBottom: 6 }}>
+      {memSeries.map(s => <span key={s.key} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <span style={{ display: "inline-block", width: 12, height: 3, background: s.color }} />{s.label}
+      </span>)}
+      {memory.vm_hwm_bytes != null && <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <span style={{ display: "inline-block", width: 12, borderTop: "2px dashed #dc2626" }} />VmHWM
+      </span>}
+    </div>
+    {memory.samples.length > 0 && memory.extent_us > 0 && <>
+      <div className="offline-tools">
+        <button type="button" onClick={() => zoom(.5)}>Zoom in</button>
+        <button type="button" disabled={duration >= memory.extent_us} onClick={() => zoom(2)}>Zoom out</button>
+        <button type="button" disabled={duration >= memory.extent_us} onClick={() => setWindow([0, memory.extent_us])}>Reset</button>
+        <span>{(start / 1000).toFixed(1)}–{(end / 1000).toFixed(1)} ms</span>
+        {duration < memory.extent_us && <input type="range" aria-label="Pan Memory timeline" min="0" max={memory.extent_us - duration} step="any" value={start} onChange={(e) => {
+          const left = Number(e.target.value);
+          setWindow([left, left + duration]);
+        }} />}
+      </div>
+      <div ref={container}>
+        <canvas ref={canvas} style={{ width: "100%", height }} aria-label="Memory timeline"
+          onMouseMove={(e) => setHoverIdx(nearest(e))}
+          onMouseLeave={() => setHoverIdx(null)} />
+      </div>
+      <p className="offline-caption">
+        {hovered
+          ? `t=${(hovered.t_us / 1000).toFixed(1)} ms · RSS ${fmtBytes(hovered.rss_bytes)} · resident ${fmtBytes(hovered.resident_bytes)} · active ${fmtBytes(hovered.active_bytes)} · allocated ${fmtBytes(hovered.allocated_bytes)} · retained ${fmtBytes(hovered.retained_bytes)}${hovered.top_ops?.length ? ` · active: ${hovered.top_ops.join(", ")}` : ""}`
+          : "Point to the memory timeline to inspect OS RSS, jemalloc counters, and active operators."}
+      </p>
+    </>}
+    {peak?.breakdown && <details open>
+      <summary>Peak RSS breakdown at {(peak.t_us / 1000).toFixed(1)} ms ({fmtBytes(peak.rss_bytes)})</summary>
+      <table className="goose-table">
+        <thead><tr><th>Component</th><th>Size</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><th>jemalloc allocated</th><td>{fmtBytes(peak.breakdown.allocated_bytes)}</td><td>Live heap allocations tracked by jemalloc (<code>stats.allocated</code>)</td></tr>
+          <tr><th>jemalloc slab / size-class overhead</th><td>{fmtBytes(peak.breakdown.slab_overhead_bytes)}</td><td>Internal fragmentation inside active pages (<code>active − allocated</code>)</td></tr>
+          <tr><th>jemalloc dirty / muzzy pages</th><td>{fmtBytes(peak.breakdown.dirty_pages_bytes)}</td><td>Freed pages still resident in jemalloc before decay purge (<code>resident − active</code>)</td></tr>
+          <tr><th>Non-jemalloc RSS</th><td>{fmtBytes(peak.breakdown.non_jemalloc_rss_bytes)}</td><td>OS RSS outside jemalloc (<code>rss − resident</code>): binary text/data, thread stacks, glibc/libc allocations, mmap&apos;d file pages, and foreign Arrow buffers</td></tr>
+          <tr><th>jemalloc retained (virtual)</th><td>{fmtBytes(peak.breakdown.retained_bytes)}</td><td>Virtual address space retained for reuse (<code>stats.retained</code>, not necessarily RSS)</td></tr>
+        </tbody>
+      </table>
+      {peak.active_operators.length > 0 && <>
+        <h4>Active operators at peak RSS ({(peak.t_us / 1000).toFixed(1)} ms)</h4>
+        <table className="goose-table">
+          <thead><tr><th>Operator</th><th>Phase</th><th>State</th><th>Instance</th><th>Active threads</th></tr></thead>
+          <tbody>{peak.active_operators.map((op, i) => <tr key={i}>
+            <td>{op.operator}</td><td>{op.phase ?? "–"}</td><td>{op.state}</td><td>{op.operator_id ?? "–"}</td><td>{op.threads}</td>
+          </tr>)}</tbody>
+        </table>
+      </>}
+      {memory.peak_allocated && memory.peak_allocated.t_us !== peak.t_us && memory.peak_allocated.active_operators.length > 0 && <>
+        <h4>Active operators at peak jemalloc allocated ({(memory.peak_allocated.t_us / 1000).toFixed(1)} ms, {fmtBytes(memory.peak_allocated.allocated_bytes)})</h4>
+        <table className="goose-table">
+          <thead><tr><th>Operator</th><th>Phase</th><th>State</th><th>Instance</th><th>Active threads</th></tr></thead>
+          <tbody>{memory.peak_allocated.active_operators.map((op, i) => <tr key={i}>
+            <td>{op.operator}</td><td>{op.phase ?? "–"}</td><td>{op.state}</td><td>{op.operator_id ?? "–"}</td><td>{op.threads}</td>
+          </tr>)}</tbody>
+        </table>
+      </>}
+    </details>}
+  </section>;
+}
+
 export function OfflineProfile({ report }: { report: OfflineReport }) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [focus, setFocus] = useState<Focus>();
@@ -280,6 +573,7 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
       <tbody>{report.driver_intervals.map((d,i) => <tr key={i}><td>{d.pipeline}</td><td>{d.driver}</td><td>{d.state}</td><td>{number(d.wall_ns/1e6)}</td></tr>)}</tbody></table></details>}
     {report.dropped_intervals > 0 && <p>{number(report.dropped_intervals)} intervals dropped during capture. Operator summaries include their time.</p>}
     {grouped > 0 && <p>{number(grouped)} recorded intervals grouped for export in {number(report.window_us)} µs windows. Operator summaries retain their original values.</p>}
+    {report.memory && <MemoryTimeline memory={report.memory} />}
     {report.charts.map(chart => <ProfileChart chart={chart} key={chart.title} onSelect={choose} focus={chart === timeline ? focus : undefined} />)}
   </main>;
 }

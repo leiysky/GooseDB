@@ -308,6 +308,236 @@ fn events<'de, D: Deserializer<'de>>(de: D) -> Result<Tracks, D::Error> {
     de.deserialize_seq(Events)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct ActiveOperator {
+    pub(super) operator: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) operator_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) phase: Option<String>,
+    pub(super) state: String,
+    pub(super) threads: usize,
+}
+
+type ActiveKey = (String, Option<String>, Option<String>, String);
+
+/// Streams `trace.json` once without retaining events and returns the active worker operators
+/// overlapping each sorted timestamp in `timestamps_us`.
+///
+/// When a sample lands inside a brief pipeline barrier (`scheduler idle` across workers) so no
+/// operator is active at the exact instant `t_us`, falls back to operators that ran during the
+/// preceding sampling interval `[prev_t_us, t_us]` ranked by overlapping core time.
+pub(super) fn sample_active_operators(
+    trace_path: &std::path::Path,
+    target_pid: u64,
+    timestamps_us: &[f64],
+) -> io::Result<Vec<Vec<ActiveOperator>>> {
+    if timestamps_us.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file = std::fs::File::open(trace_path)?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+
+    #[derive(Default)]
+    struct SlotAccum {
+        exact: BTreeMap<ActiveKey, usize>,
+        // Window fallback `[prev_t_us, t_us]`: `(core_us, distinct_tids)`
+        window: BTreeMap<ActiveKey, (f64, std::collections::BTreeSet<u64>)>,
+    }
+
+    struct TraceFile<'a> {
+        target_pid: u64,
+        timestamps_us: &'a [f64],
+        slots: Vec<SlotAccum>,
+    }
+
+    struct EventsSeed<'a> {
+        target_pid: u64,
+        timestamps_us: &'a [f64],
+        slots: &'a mut [SlotAccum],
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for EventsSeed<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct EventsVisitor<'a> {
+                target_pid: u64,
+                timestamps_us: &'a [f64],
+                slots: &'a mut [SlotAccum],
+            }
+            impl<'de> Visitor<'de> for EventsVisitor<'_> {
+                type Value = ();
+                fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    out.write_str("a sequence of trace events")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    while let Some(event) = seq.next_element::<Event>()? {
+                        if event.ph != "X" || event.pid != self.target_pid {
+                            continue;
+                        }
+                        let (Some(start), Some(width)) = (event.ts, event.dur) else {
+                            continue;
+                        };
+                        let end = start + width;
+                        if !start.is_finite() || !end.is_finite() || width < 0.0 {
+                            continue;
+                        }
+                        let state = event.cat.unwrap_or_default();
+                        if matches!(state.as_str(), "scheduler idle" | "unattributed") {
+                            continue;
+                        }
+                        let exact_lo = self.timestamps_us.partition_point(|&t| t < start);
+                        let exact_hi = self.timestamps_us.partition_point(|&t| t <= end);
+                        // Window `[prev_t, t]` overlaps `[start, end]` iff `t >= start` and
+                        // `prev_t <= end`. Because `timestamps_us` is sorted, `prev_t <= end`
+                        // holds for all `idx <= exact_hi` (clamped to `len`).
+                        let win_hi = (exact_hi + 1).min(self.timestamps_us.len());
+                        if exact_lo >= win_hi {
+                            continue;
+                        }
+                        let key = (
+                            event.name,
+                            event.args.details.operator_id,
+                            event.args.phase,
+                            state,
+                        );
+                        for slot in &mut self.slots[exact_lo..exact_hi] {
+                            *slot.exact.entry(key.clone()).or_insert(0) += 1;
+                        }
+                        for (offset, slot) in self.slots[exact_lo..win_hi].iter_mut().enumerate() {
+                            let idx = exact_lo + offset;
+                            let win_start = if idx == 0 {
+                                0.0
+                            } else {
+                                self.timestamps_us[idx - 1]
+                            };
+                            let win_end = self.timestamps_us[idx];
+                            let overlap = end.min(win_end) - start.max(win_start);
+                            if overlap > 0.0 {
+                                let entry = slot.window.entry(key.clone()).or_default();
+                                entry.0 += overlap;
+                                entry.1.insert(event.tid);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_seq(EventsVisitor {
+                target_pid: self.target_pid,
+                timestamps_us: self.timestamps_us,
+                slots: self.slots,
+            })
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for TraceFile<'_> {
+        type Value = Vec<SlotAccum>;
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct MapVisitor<'a>(TraceFile<'a>);
+            impl<'de> Visitor<'de> for MapVisitor<'_> {
+                type Value = Vec<SlotAccum>;
+                fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    out.write_str("a trace.json object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    mut self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "traceEvents" {
+                            map.next_value_seed(EventsSeed {
+                                target_pid: self.0.target_pid,
+                                timestamps_us: self.0.timestamps_us,
+                                slots: &mut self.0.slots,
+                            })?;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(self.0.slots)
+                }
+            }
+            deserializer.deserialize_map(MapVisitor(self))
+        }
+    }
+
+    let mut slots = Vec::with_capacity(timestamps_us.len());
+    slots.resize_with(timestamps_us.len(), SlotAccum::default);
+    let slots = serde::de::DeserializeSeed::deserialize(
+        TraceFile {
+            target_pid,
+            timestamps_us,
+            slots,
+        },
+        &mut de,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let state_rank = |s: &str| match s {
+        "compute" => 0u8,
+        "spill" => 1u8,
+        _ => 2u8,
+    };
+
+    Ok(slots
+        .into_iter()
+        .map(|slot| {
+            if !slot.exact.is_empty() {
+                let mut ops: Vec<ActiveOperator> = slot
+                    .exact
+                    .into_iter()
+                    .map(
+                        |((operator, operator_id, phase, state), threads)| ActiveOperator {
+                            operator,
+                            operator_id,
+                            phase,
+                            state,
+                            threads,
+                        },
+                    )
+                    .collect();
+                ops.sort_by(|a, b| {
+                    state_rank(&a.state)
+                        .cmp(&state_rank(&b.state))
+                        .then_with(|| b.threads.cmp(&a.threads))
+                        .then_with(|| a.operator.cmp(&b.operator))
+                        .then_with(|| a.phase.cmp(&b.phase))
+                });
+                ops
+            } else {
+                let mut weighted: Vec<(f64, ActiveOperator)> = slot
+                    .window
+                    .into_iter()
+                    .map(|((operator, operator_id, phase, state), (core_us, tids))| {
+                        (
+                            core_us,
+                            ActiveOperator {
+                                operator,
+                                operator_id,
+                                phase,
+                                state,
+                                threads: tids.len(),
+                            },
+                        )
+                    })
+                    .collect();
+                weighted.sort_by(|(wa, a), (wb, b)| {
+                    state_rank(&a.state)
+                        .cmp(&state_rank(&b.state))
+                        .then_with(|| wb.total_cmp(wa))
+                        .then_with(|| b.threads.cmp(&a.threads))
+                        .then_with(|| a.operator.cmp(&b.operator))
+                });
+                weighted.into_iter().map(|(_, op)| op).collect()
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

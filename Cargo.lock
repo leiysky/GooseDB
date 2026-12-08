@@ -1330,6 +1330,7 @@ dependencies = [
  "serde_json",
  "strsim",
  "tempfile",
+ "tikv-jemalloc-sys",
  "tokio",
  "toml",
  "unicode-width",

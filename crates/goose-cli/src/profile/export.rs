@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod charts;
+mod memory;
 mod timeline;
 
 use std::fs::File;
@@ -81,6 +82,8 @@ struct Report {
     wall_ms: f64,
     profile: Option<ProfileNodeDto>,
     charts: Vec<Chart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<memory::MemoryReport>,
     groups: Vec<Group>,
     driver_intervals: Vec<Driver>,
     dropped_intervals: u64,
@@ -194,10 +197,23 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
         &summary.query_id,
         summary.query_wall_ns as f64 / 1000.0,
     )?;
+    let timeline_extent_us = timeline.extent;
     let mut charts = vec![timeline];
     if let Some(cpu) = optional(read(&dir.join("cpu.json")))? {
         charts.push(charts::flame(cpu, summary.pid)?);
     }
+    let memory = if let Some(mem_cap) = optional(read::<crate::profile::memory::MemoryCapture>(
+        &dir.join("memory.json"),
+    ))? {
+        Some(memory::build_report(
+            mem_cap,
+            summary.pid,
+            timeline_extent_us,
+            &dir.join("trace.json"),
+        )?)
+    } else {
+        None
+    };
     let result: Option<ResultProfile> = optional(read(&dir.join("result.json")))?;
     let mut profile = None;
     if let Some(result) = result {
@@ -224,6 +240,7 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
             wall_ms: summary.query_wall_ns as f64 / 1e6,
             profile,
             charts,
+            memory,
             groups: summary.groups,
             driver_intervals: summary.driver_intervals,
             dropped_intervals,
@@ -278,7 +295,7 @@ fn write_report(path: &Path, mut report: Report, svg: bool) -> io::Result<()> {
     loop {
         let mut bytes = Limited { data: Vec::new() };
         let result = if svg {
-            charts::write_svg(&mut bytes, &report.charts)
+            charts::write_svg(&mut bytes, &report.charts, report.memory.as_ref())
         } else {
             write_html(&mut bytes, &report)
         };
@@ -360,7 +377,7 @@ fn oversize_message(report: &Report, svg: bool) -> io::Result<String> {
     for chart in &report.charts {
         let size = if svg {
             let mut count = ByteCount::default();
-            charts::write_svg(&mut count, std::slice::from_ref(chart))?;
+            charts::write_svg(&mut count, std::slice::from_ref(chart), None)?;
             count.0
         } else {
             json_size(chart)?
@@ -614,5 +631,63 @@ mod tests {
         std::fs::remove_file(dir.join("result.json")).unwrap();
         from_capture(dir, &out, true).unwrap();
         assert!(payload()["profile"].is_null());
+    }
+
+    #[test]
+    fn exports_memory_timeline_with_vm_hwm_warning_to_html_and_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let put = |name, value| {
+            std::fs::write(dir.join(name), serde_json::to_vec(&value).unwrap()).unwrap()
+        };
+        put(
+            "profile.json",
+            json!({"pid":7,"query_id":"7-mem","query_wall_ns":20_000_000,"groups":[]}),
+        );
+        put(
+            "trace.json",
+            json!({"traceEvents":[
+                {"ph":"M","name":"process_name","pid":7,"tid":0,"args":{"name":"SQL 7-mem"}},
+                {"ph":"X","name":"HashAgg","cat":"compute","pid":7,"tid":1,"ts":5000.0,"dur":10000.0,"args":{"operator_id":5,"phase":"radix_finalize"}}
+            ],"dropped":0}),
+        );
+        let mib = 1024u64 * 1024;
+        put(
+            "memory.json",
+            json!({
+                "pid": 7,
+                "interval_ms": 15,
+                "vm_hwm_bytes": 120 * mib,
+                "samples": [
+                    {"t_ns": 0, "rss_bytes": 40 * mib, "allocated_bytes": 20 * mib, "active_bytes": 22 * mib, "resident_bytes": 30 * mib, "retained_bytes": 50 * mib},
+                    {"t_ns": 10_000_000, "rss_bytes": 100 * mib, "allocated_bytes": 60 * mib, "active_bytes": 65 * mib, "resident_bytes": 80 * mib, "retained_bytes": 110 * mib}
+                ]
+            }),
+        );
+        let html_path = dir.join("out.html");
+        let svg_path = dir.join("out.svg");
+        from_capture(dir, &html_path, true).unwrap();
+        from_capture(dir, &svg_path, true).unwrap();
+
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        let (_, tail) = html
+            .split_once("<script id=\"goose-profile\" type=\"application/json\">")
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(tail.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(data["memory"]["between_samples_warning"], true);
+        assert_eq!(
+            data["memory"]["peak_rss"]["breakdown"]["non_jemalloc_rss_bytes"],
+            20 * mib
+        );
+        assert_eq!(
+            data["memory"]["peak_rss"]["active_operators"][0]["operator"],
+            "HashAgg"
+        );
+
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg.contains("Memory timeline"));
+        assert!(svg.contains("Peak may have occurred between samples"));
+        assert!(svg.contains("HashAgg / radix_finalize (1t)"));
     }
 }
