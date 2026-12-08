@@ -24,6 +24,7 @@ use goose_function::FunctionError;
 use goose_ir::days_from_civil;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::PathSegment;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
@@ -430,7 +431,15 @@ fn utf8_to_decimal_accepts_sql_numeric_text_only() {
     }
     for overflow in ["1e2147483647", "1e99999999999", "1000000", "-999999.99995"] {
         assert_eq!(cast_text(overflow, &d104), None, "{overflow:?}");
+        let error = reg()
+            .eval_cast(&single(&utf8(overflow)), None, &d104)
+            .expect_err(overflow);
+        assert_eq!(error.code, ErrorCode::Overflow, "{overflow:?}");
     }
+    let error = reg()
+        .eval_cast(&single(&utf8("1e+-5")), None, &d104)
+        .expect_err("malformed exponent");
+    assert_ne!(error.code, ErrorCode::Overflow);
 }
 
 #[test]
@@ -1096,20 +1105,21 @@ fn variant_get(doc: &Vector, path: &str) -> ScalarValue {
 #[test]
 fn variant_paths_decode_escaped_quoted_keys() {
     let doc = parse_json(r#"{"é":1,"a\nb":2,"\t":3,"":4,"a.b":5,"a\"b":6,"a":7,"🦀":8}"#);
-    for (path, expected) in [
-        (r#"$["é"]"#, "1"),
-        (r#"$["\u00e9"]"#, "1"),
-        (r#"$['\u00E9']"#, "1"),
-        (r#"$["a\nb"]"#, "2"),
-        (r#"$["\t"]"#, "3"),
-        (r#"$[""]"#, "4"),
-        (r#"$['a.b']"#, "5"),
-        (r#"$["a\"b"]"#, "6"),
-        (r#"$['a"b']"#, "6"),
-        ("$.a", "7"),
-        ("a", "7"),
-        (r#"$["\uD83E\uDD80"]"#, "8"),
-        ("$.🦀", "8"),
+    // The last column records whether the strict JSON path grammar accepts the path.
+    for (path, expected, strict_ok) in [
+        (r#"$["é"]"#, "1", true),
+        (r#"$["\u00e9"]"#, "1", true),
+        (r#"$['\u00E9']"#, "1", true),
+        (r#"$["a\nb"]"#, "2", true),
+        (r#"$["\t"]"#, "3", true),
+        (r#"$[""]"#, "4", true),
+        (r#"$['a.b']"#, "5", true),
+        (r#"$["a\"b"]"#, "6", true),
+        (r#"$['a"b']"#, "6", true),
+        ("$.a", "7", true),
+        ("a", "7", false),
+        (r#"$["\uD83E\uDD80"]"#, "8", true),
+        ("$.🦀", "8", false),
     ] {
         assert_eq!(variant_get(&doc, path), utf8(expected), "{path}");
         let strict = reg()
@@ -1121,8 +1131,10 @@ fn variant_paths_decode_escaped_quoted_keys() {
                 1,
             )
             .map(|v| v.get_scalar(0));
-        if let Ok(strict) = strict {
-            assert_eq!(strict, utf8(expected), "strict {path}");
+        if strict_ok {
+            assert_eq!(strict.ok(), Some(utf8(expected)), "strict {path}");
+        } else {
+            assert!(strict.is_err(), "strict {path} should be rejected");
         }
     }
     assert_eq!(
@@ -1295,26 +1307,42 @@ type Kernel<'a> = &'a dyn Fn(&[&Vector], Option<&SelectivityVector>, usize) -> E
 type Generator<'a> = &'a dyn Fn(&mut Rng) -> ScalarValue;
 type ScalarCase<'a> = (ScalarFunc, DataType, Vec<(DataType, Generator<'a>)>);
 
+const LAYOUTS: [Layout; 4] = [
+    Layout::Flat,
+    Layout::Sliced,
+    Layout::Dictionary,
+    Layout::Constant,
+];
+
+/// Builds a selection over `bits` from a bitmap sliced at a non-zero offset.
+fn sliced_selection(rng: &mut Rng, bits: &[bool]) -> SelectivityVector {
+    let offset = 1 + rng.below(50) as usize;
+    let mut padded = vec![true; offset];
+    padded.extend_from_slice(bits);
+    SelectivityVector::from_bitmap(Bitmap::from_bools(&padded).slice(offset, bits.len()))
+}
+
 /// Compares a batch evaluation over mixed layouts and a sparse selection with the
 /// same kernel applied to each selected row on its own.
+///
+/// Each case runs twice over the same inputs. The first selection is random and may
+/// select a failing row, so the batch must fail exactly when some selected row fails.
+/// The second selection drops every failing row, leaving it in the input as unselected
+/// poison, so the batch must succeed and match row by row. Every argument must reach a
+/// successful comparison in each of the four layouts.
 fn assert_layout_invariant(
     name: &str,
     rng: &mut Rng,
     args: &[(DataType, Generator<'_>)],
     kernel: Kernel<'_>,
 ) {
-    for case in 0..24 {
+    let mut verified = vec![[false; LAYOUTS.len()]; args.len()];
+    let mut values_compared = 0usize;
+    for case in 0..32 {
         let n = 1 + rng.below(130) as usize;
-        let layouts: Vec<Layout> = args
-            .iter()
-            .map(|_| {
-                rng.pick(&[
-                    Layout::Flat,
-                    Layout::Sliced,
-                    Layout::Dictionary,
-                    Layout::Constant,
-                ])
-            })
+        // Rotate layouts so each argument meets every layout next to every other.
+        let layouts: Vec<Layout> = (0..args.len())
+            .map(|k| LAYOUTS[(case + k * (1 + case / 4)) % LAYOUTS.len()])
             .collect();
         let rows: Vec<Vec<ScalarValue>> = args
             .iter()
@@ -1342,69 +1370,81 @@ fn assert_layout_invariant(
             .map(|(((dt, _), values), layout)| with_layout(rng, dt, values, *layout))
             .collect();
         let refs: Vec<&Vector> = vectors.iter().collect();
-        let active = (rng.below(4) != 0).then(|| {
-            let offset = rng.below(50) as usize;
-            let mut bits = vec![false; offset];
-            bits.extend((0..n).map(|_| rng.below(3) != 0));
-            SelectivityVector::from_bitmap(Bitmap::from_bools(&bits).slice(offset, n))
-        });
-        let selected = |r: usize| active.as_ref().is_none_or(|s| s.is_selected(r));
-        let mut expected = Vec::with_capacity(n);
-        let mut row_error = None;
-        for r in 0..n {
-            if !selected(r) {
-                expected.push(None);
-                continue;
-            }
-            let one: Vec<Vector> = args
-                .iter()
-                .zip(&rows)
-                .map(|((dt, _), v)| column(dt, &v[r..=r]))
-                .collect();
-            let one: Vec<&Vector> = one.iter().collect();
-            match kernel(&one, None, 1) {
-                Ok(v) => expected.push(Some(v.get_scalar(0))),
-                Err(_) => {
-                    row_error.get_or_insert(r);
-                    expected.push(None);
-                }
-            }
-        }
-        let context = || format!("{name} case {case} layouts {layouts:?}");
-        match (kernel(&refs, active.as_ref(), n), row_error) {
-            (Err(error), None) => panic!(
-                "{}: batch error {error:?} but every selected row succeeds",
-                context()
-            ),
-            (Ok(_), Some(r)) => {
-                let args: Vec<_> = rows.iter().map(|v| v[r].clone()).collect();
-                panic!(
-                    "{}: row {r} {args:?} fails alone but the batch succeeds",
+        // `None` marks a row whose evaluation fails on its own.
+        let alone: Vec<Option<ScalarValue>> = (0..n)
+            .map(|r| {
+                let one: Vec<Vector> = args
+                    .iter()
+                    .zip(&rows)
+                    .map(|((dt, _), v)| column(dt, &v[r..=r]))
+                    .collect();
+                let one: Vec<&Vector> = one.iter().collect();
+                kernel(&one, None, 1).ok().map(|v| v.get_scalar(0))
+            })
+            .collect();
+        let random: Vec<bool> = (0..n).map(|_| case % 4 == 0 || rng.below(3) != 0).collect();
+        let valid: Vec<bool> = random
+            .iter()
+            .zip(&alone)
+            .map(|(&selected, result)| selected && result.is_some())
+            .collect();
+        for (pass, bits) in [("random", random), ("valid", valid)] {
+            // Every fourth case passes no selection at all when every row is selected.
+            let active =
+                (case % 4 != 0 || bits.contains(&false)).then(|| sliced_selection(rng, &bits));
+            let context = || format!("{name} case {case} {pass} selection, layouts {layouts:?}");
+            let first_error = (0..n).find(|&r| bits[r] && alone[r].is_none());
+            match (kernel(&refs, active.as_ref(), n), first_error) {
+                (Err(error), None) => panic!(
+                    "{}: batch error {error:?} but every selected row succeeds",
                     context()
-                );
-            }
-            (Err(_), Some(_)) => {}
-            (Ok(batch), None) => {
-                assert_eq!(batch.len(), n, "{}", context());
-                for (r, expected) in expected.iter().enumerate() {
-                    let got = batch.get_scalar(r);
-                    match expected {
-                        Some(value) => assert!(
-                            &got == value && got.is_null() == value.is_null(),
-                            "{}: row {r} {:?} gives {got:?}, alone {value:?}",
-                            context(),
-                            rows.iter().map(|v| v[r].clone()).collect::<Vec<_>>()
-                        ),
-                        None => assert!(
-                            got.is_null(),
-                            "{}: unselected row {r} gives {got:?}",
-                            context()
-                        ),
+                ),
+                (Ok(_), Some(r)) => {
+                    let args: Vec<_> = rows.iter().map(|v| v[r].clone()).collect();
+                    panic!(
+                        "{}: row {r} {args:?} fails alone but the batch succeeds",
+                        context()
+                    );
+                }
+                (Err(_), Some(_)) => {}
+                (Ok(batch), None) => {
+                    assert_eq!(batch.len(), n, "{}", context());
+                    for (r, expected) in alone.iter().enumerate() {
+                        let got = batch.get_scalar(r);
+                        match expected {
+                            Some(value) if bits[r] => {
+                                assert!(
+                                    &got == value && got.is_null() == value.is_null(),
+                                    "{}: row {r} {:?} gives {got:?}, alone {value:?}",
+                                    context(),
+                                    rows.iter().map(|v| v[r].clone()).collect::<Vec<_>>()
+                                );
+                                values_compared += usize::from(!value.is_null());
+                            }
+                            _ => assert!(
+                                got.is_null(),
+                                "{}: unselected row {r} gives {got:?}",
+                                context()
+                            ),
+                        }
+                    }
+                    if bits.contains(&true) {
+                        for (seen, layout) in verified.iter_mut().zip(&layouts) {
+                            seen[*layout as usize] = true;
+                        }
                     }
                 }
             }
         }
     }
+    assert!(
+        verified.iter().all(|seen| seen.iter().all(|&ok| ok)),
+        "{name}: a layout never reached a successful batch: {verified:?}"
+    );
+    assert!(
+        values_compared > 0,
+        "{name}: no non-NULL result was compared"
+    );
 }
 
 #[test]
@@ -1455,6 +1495,11 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
             "2023-02-29",
             "1.5e-3",
             "[1]",
+            "2024-01-31",
+            "true",
+            "0",
+            "-0.0001",
+            "{\"a\":1}",
         ]))
     };
     let dates: Generator<'_> =
@@ -1482,6 +1527,34 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
         ]))
     };
     let bools: Generator<'_> = &|r| ScalarValue::Boolean(r.below(2) == 0);
+    const DOCUMENTS: [&str; 5] = [
+        r#"{"a":1,"é":"x","a\nb":[1,2],"k":{"z":null},"":"empty"}"#,
+        r#"{"a":"s","é":2.5,"a\nb":[3],"k":{"z":true}}"#,
+        r#"[10,{"a":-1}]"#,
+        r#"{"k":{"z":[{"a":"deep"}]}}"#,
+        "not json",
+    ];
+    let json_text: Generator<'_> = &|r| utf8(r.pick(&DOCUMENTS));
+    let documents: Vec<ScalarValue> = DOCUMENTS[..4]
+        .iter()
+        .map(|text| parse_json(text).get_scalar(0))
+        .collect();
+    let json_values: Generator<'_> = &|r| r.pick(&documents);
+    let json_paths: Generator<'_> = &|r| {
+        utf8(r.pick(&[
+            "$.a",
+            r#"$["\u00e9"]"#,
+            r#"$["a\nb"][1]"#,
+            r#"$['a\nb'][0]"#,
+            "$.k.z",
+            "$.k.z[0].a",
+            r#"$[""]"#,
+            "$[1].a",
+            "$.missing",
+            "a",
+            "$['a']b",
+        ]))
+    };
 
     let i64t = DataType::Int64;
     let d102 = DataType::Decimal(10, 2);
@@ -1790,7 +1863,17 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
         (
             ScalarFunc::VariantGetStr,
             text.clone(),
-            vec![(text.clone(), numeric_text), (text.clone(), words)],
+            vec![(text.clone(), json_text), (text.clone(), json_paths)],
+        ),
+        (
+            ScalarFunc::VariantGetStr,
+            text.clone(),
+            vec![(DataType::Variant, json_values), (text.clone(), json_paths)],
+        ),
+        (
+            ScalarFunc::VariantGet,
+            DataType::Variant,
+            vec![(DataType::Variant, json_values), (text.clone(), json_paths)],
         ),
     ];
     for (func, out, args) in &scalar_cases {
@@ -1939,24 +2022,52 @@ fn masked_rows_never_raise_division_cast_or_overflow_errors() {
             utf8(""),
         ],
     );
-    for target in [
-        DataType::Decimal(5, 2),
-        DataType::Float64,
-        DataType::Date32,
-        DataType::Boolean,
-        DataType::Int32,
-        DataType::Variant,
+    for (target, valid, expected) in [
+        (DataType::Decimal(5, 2), "2", dec(200, 5, 2)),
+        (DataType::Float64, "2", ScalarValue::Float64(2.0)),
+        (DataType::Int32, "2", ScalarValue::Int32(2)),
+        (DataType::Date32, "2024-02-29", date(2024, 2, 29)),
+        (DataType::Boolean, "true", ScalarValue::Boolean(true)),
+        (
+            DataType::Variant,
+            "2",
+            utf8("2").cast_to(&DataType::Variant).unwrap(),
+        ),
     ] {
         let rows = selection(&[false, false, false, false, false]);
         let result = reg().eval_cast(&texts, Some(&rows), &target).unwrap();
         assert!((0..5).all(|r| result.is_null(r)), "{target}");
-        let one = selection(&[false, false, true, false, false]);
-        if let Ok(result) = reg().eval_cast(&texts, Some(&one), &target) {
-            assert!(
-                !result.is_null(2) && [0, 1, 3, 4].iter().all(|&r| result.is_null(r)),
-                "{target}"
-            );
-        }
+        // One valid row among rows that cannot be cast to any of these targets
+        // except VARIANT.
+        let mixed = column(
+            &DataType::Utf8,
+            &[
+                utf8("1.5x"),
+                utf8("oops"),
+                utf8(valid),
+                utf8("2023-02-29"),
+                utf8(""),
+            ],
+        );
+        let result = reg()
+            .eval_cast(
+                &mixed,
+                Some(&selection(&[false, false, true, false, false])),
+                &target,
+            )
+            .expect("only the valid row is selected");
+        assert_eq!(result.get_scalar(2), expected, "{target}");
+        assert!([0, 1, 3, 4].iter().all(|&r| result.is_null(r)), "{target}");
+        // The same through a slice that starts at the valid row.
+        let sliced = reg()
+            .eval_cast(
+                &mixed.slice(2, 3),
+                Some(&selection(&[true, false, false])),
+                &target,
+            )
+            .expect("only the valid row is selected");
+        assert_eq!(sliced.get_scalar(0), expected, "{target}");
+        assert!(sliced.is_null(1) && sliced.is_null(2), "{target}");
     }
     let units = Vector::new_constant(utf8("month"), 3);
     let counts = column(&DataType::Int64, &[int(1), int(i64::MAX), int(i64::MIN)]);

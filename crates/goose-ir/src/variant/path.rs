@@ -342,4 +342,49 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn lenient_quoted_keys_decode_json_escapes() {
+        let field = |text: &str| PathSegment::Field(text.into());
+        for (input, key) in [
+            (r#"$["\u00e9"]"#, "\u{e9}"),
+            (r#"$['a\nb']"#, "a\nb"),
+            (r#"$["\b\f\r\t"]"#, "\x08\x0c\r\t"),
+            (r#"$["\uD83E\uDD80"]"#, "\u{1f980}"),
+            (r#"$["a\"b"]"#, "a\"b"),
+            (r#"$['it\'s']"#, "it's"),
+            (r#"$["\\\/"]"#, "\\/"),
+            (r#"$['a\.b']"#, "a.b"),
+        ] {
+            assert_eq!(
+                VariantPath::parse(input).unwrap().segments(),
+                &[field(key)],
+                "{input}"
+            );
+        }
+        for invalid in [
+            r#"$["\uD800"]"#,
+            r#"$["\uDC00"]"#,
+            r#"$["\u12"]"#,
+            r#"$["\uZZZZ"]"#,
+        ] {
+            assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn lenient_paths_require_a_separator_after_a_bracket() {
+        for invalid in ["$['a']b", "$[0]a", "a[0]b", r#"$["a"]x.y"#] {
+            assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            VariantPath::parse("a[0]['b'].c").unwrap().segments(),
+            &[
+                PathSegment::Field("a".into()),
+                PathSegment::Index(0),
+                PathSegment::Field("b".into()),
+                PathSegment::Field("c".into()),
+            ]
+        );
+    }
 }

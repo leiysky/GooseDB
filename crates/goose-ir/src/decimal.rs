@@ -526,4 +526,30 @@ mod tests {
         }
     }
     const V_ONE: ScalarValue = ScalarValue::Int64(1);
+
+    #[test]
+    fn exponents_beyond_32_bits_saturate_to_zero_or_overflow() {
+        for zero in ["0e99999999999", "1e-99999999999999999999", "-5E-2147483649"] {
+            assert_eq!(parse_coefficient(zero, 10, 4).unwrap(), 0, "{zero}");
+        }
+        for overflow in ["1e99999999999", "1e+99999999999999999999"] {
+            assert!(
+                matches!(
+                    parse_coefficient(overflow, 38, 0),
+                    Err(IrError::Overflow(_))
+                ),
+                "{overflow}"
+            );
+        }
+        for invalid in ["1e", "1e+", "1e+-5", "1e5.5", "1e 5", "1e٣"] {
+            assert!(
+                matches!(
+                    parse_coefficient(invalid, 10, 4),
+                    Err(IrError::InvalidDecimal(_))
+                ),
+                "{invalid}"
+            );
+        }
+        assert_eq!(parse_coefficient("-1.5e-3", 10, 4).unwrap(), -15);
+    }
 }
