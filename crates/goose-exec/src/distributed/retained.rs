@@ -250,6 +250,25 @@ impl RetainedFrames {
         self.pool.limit_bytes()
     }
 
+    /// Returns the total in-memory bytes currently pinned by hot retained frames for `job`.
+    pub(super) fn job_hot_bytes(&self, job: u64) -> usize {
+        let jobs = self.jobs.lock();
+        let Some(map) = jobs.get(&job) else {
+            return 0;
+        };
+        map.values()
+            .map(|frame| match frame.as_ref() {
+                Frame::Hot(bytes) => bytes.len(),
+                Frame::Rows {
+                    _charge,
+                    wire_charge,
+                    ..
+                } => _charge.bytes().saturating_add(wire_charge.lock().bytes()),
+                Frame::Spilled { .. } => 0,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     pub(super) fn force_spill(&self) -> bool {
         self.force_spill
     }

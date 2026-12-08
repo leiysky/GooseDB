@@ -181,28 +181,20 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        let host_budget = super::super::slots::worker_memory_budget();
-        let root_limit = match (host_budget, config.memory_limit_bytes) {
-            (Some(host), Some(limit)) => host.min(limit),
-            (Some(host), None) => host,
-            (None, Some(limit)) => limit,
-            (None, None) => usize::MAX,
-        };
-        let memory = MemoryPool::new(root_limit);
-        let shuffle_cap = if root_limit == usize::MAX {
-            usize::MAX
-        } else {
-            (root_limit / 2).max(1)
-        };
+        let memory =
+            MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
+        let stage_shuffle_cap = config
+            .memory_limit_bytes
+            .map_or(usize::MAX, |limit| (limit / 2).max(1));
         let shuffle_limit =
             if config.worker_inbox_limit_bytes == crate::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES {
-                if shuffle_cap != usize::MAX {
-                    shuffle_cap
+                if stage_shuffle_cap != usize::MAX {
+                    stage_shuffle_cap
                 } else {
                     config.worker_inbox_limit_bytes
                 }
             } else {
-                config.worker_inbox_limit_bytes.min(shuffle_cap)
+                config.worker_inbox_limit_bytes.min(stage_shuffle_cap)
             };
         let shuffle_pool = memory.child(shuffle_limit);
         let listener = TcpListener::bind(bind_addr).map_err(|e| {
@@ -974,8 +966,17 @@ fn prepare_worker_stage_env(
             headroom = crate::distributed::shuffle::encode_headroom(limit, local_cfg.num_drivers);
         }
     }
-    let operator_pool = if headroom > 0 {
-        pool.child(limit - headroom)
+    // Deduct hot retained frames already pinned by earlier committed stages of this job so
+    // `RetainedFrames + operator_pool + headroom` stays inside the worker's per-stage limit
+    // without starving `ShuffleDecode` headroom or concurrent pipelined stages.
+    let retained_hot = if limit != usize::MAX {
+        let avail = limit.saturating_sub(headroom);
+        state.retained.job_hot_bytes(params.job_id).min(avail / 2)
+    } else {
+        0
+    };
+    let operator_pool = if headroom > 0 || retained_hot > 0 {
+        pool.child(limit.saturating_sub(headroom).saturating_sub(retained_hot))
     } else {
         pool.clone()
     };
@@ -1449,27 +1450,30 @@ mod tests {
             .cgroup_memory_limit_bytes(Some(16 * 1024 * MIB))
             .build();
         let _host = host.enter();
-        // Per-worker root pool caps combined operator + shuffle memory at explicit memory_limit,
-        // reserving at most half for shuffle inbox (25% hot retention) so large operators keep
-        // headroom inside the worker budget.
+        // Shuffle pool scales to half the explicit stage memory limit (25% hot retention) while
+        // keeping the worker root at the host budget so concurrent pipelined stages retain full
+        // decode headroom.
         let cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
         let worker = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
         let (root, shuffle, stage) = worker.memory_limits();
-        assert_eq!(root, 6 * 1024 * MIB);
+        assert_eq!(root, 8 * 1024 * MIB);
         assert_eq!(stage, 6 * 1024 * MIB);
         assert_eq!(shuffle, 3 * 1024 * MIB);
-        // Stage and shuffle pools share the single 6 GiB worker root ceiling.
-        let stage_pool = worker.state.stage_pool(None);
-        stage_pool.try_reserve(5 * 1024 * MIB, "rollup").unwrap();
-        assert!(worker.state.memory.available_bytes() == 1024 * MIB);
-        drop(stage_pool);
+        let cancelled = AtomicBool::new(false);
+        worker
+            .state
+            .retained
+            .write(7, (1, 0, 0), Arc::new(vec![0u8; 4 * MIB]), None, &cancelled)
+            .unwrap();
+        assert_eq!(worker.state.retained.job_hot_bytes(7), 4 * MIB);
+        worker.state.retained.clear(7);
+        assert_eq!(worker.state.retained.job_hot_bytes(7), 0);
 
-        // Explicit non-default worker_inbox_limit_bytes below half the root limit is preserved.
+        // Explicit non-default worker_inbox_limit_bytes below half the stage limit is preserved.
         let mut custom = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
         custom.worker_inbox_limit_bytes = 256 * MIB;
         let worker2 = WorkerNode::start("127.0.0.1:0", custom).unwrap();
-        let (root2, shuffle2, stage2) = worker2.memory_limits();
-        assert_eq!(root2, 6 * 1024 * MIB);
+        let (_, shuffle2, stage2) = worker2.memory_limits();
         assert_eq!(stage2, 6 * 1024 * MIB);
         assert_eq!(shuffle2, 256 * MIB);
     }
