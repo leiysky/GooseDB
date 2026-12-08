@@ -432,25 +432,34 @@ fn primitive_word<const JSON: bool>(raw: &str, dt: &DataType) -> Option<u128> {
         DataType::UInt16 => integer!(u16),
         DataType::UInt32 => integer!(u32),
         DataType::UInt64 => integer!(u64),
+        // JSON number syntax is a subset of the correctly rounded standard float
+        // grammar. JSON has no spelling for a non-finite value.
         DataType::Float32 => {
+            let value = raw.parse::<f32>().ok()?;
             let value = if JSON {
-                let v = number()?.as_f64()? as f32;
-                v.is_finite().then_some(v)?
+                value.is_finite().then_some(value)?
             } else {
-                raw.parse::<f32>().ok()?
+                finite_or_spelled(raw, value, f32::is_finite)?
             };
             u128::from(value.to_bits())
         }
         DataType::Float64 => {
+            let value = raw.parse::<f64>().ok()?;
             let value = if JSON {
-                number()?.as_f64()?
+                value.is_finite().then_some(value)?
             } else {
-                raw.parse::<f64>().ok()?
+                finite_or_spelled(raw, value, f64::is_finite)?
             };
             u128::from(value.to_bits())
         }
         _ => return None,
     })
+}
+
+/// Decimal digits that round to infinity overflow the type, like an out-of-range
+/// integer. Only the literal spellings `inf`, `infinity` and `NaN` are non-finite.
+fn finite_or_spelled<F: Copy>(raw: &str, value: F, is_finite: fn(F) -> bool) -> Option<F> {
+    (is_finite(value) || !raw.bytes().any(|b| b.is_ascii_digit())).then_some(value)
 }
 
 fn temporal_or_decimal(raw: &str, dt: &DataType) -> Option<u128> {

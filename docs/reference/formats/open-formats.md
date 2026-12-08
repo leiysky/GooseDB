@@ -57,7 +57,7 @@ SELECT payload ->> 'route' AS route, COUNT(*) FROM read_json('./events.jsonl') G
 | `all_varchar` | CSV, TSV | `false` | Read all fields as strings |
 | `null_padding` | CSV, TSV | `false` | Fill missing trailing columns with NULL |
 | `header` | CSV, TSV | `true` | `false` names columns `column0`, `column1`, ... |
-| `nullstr` / `null` | CSV, TSV | `""` & `"null"` | Single string or list of extra NULL markers |
+| `nullstr` / `null` | CSV, TSV | `""` & `"null"` | Single string or list of extra NULL markers; a quoted field of a string column is always text |
 | `ignore_errors` | CSV, TSV, JSONL | `false` | Skip malformed rows or invalid JSON lines |
 | `filename` | Parquet, CSV, TSV, JSONL | `false` | Add virtual `filename` column |
 

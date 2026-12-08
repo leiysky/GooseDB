@@ -36,6 +36,7 @@ use evolution::adapted_rg_stats;
 use evolution::build_file_column_mapping;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use morsel::stream_adapted_iceberg_morsel;
@@ -2054,7 +2055,8 @@ pub(crate) struct TrackedFile {
 pub(crate) fn pos_delete_applies(delete: &TrackedFile, data: &TrackedFile) -> bool {
     data.sequence_number <= delete.sequence_number
         && data.spec_id == delete.spec_id
-        && (delete.legacy_mixed_manifest || data.file.partition == delete.file.partition)
+        && (delete.legacy_mixed_manifest
+            || same_partition(&data.file.partition, &delete.file.partition))
 }
 
 pub(crate) fn eq_delete_applies(
@@ -2067,13 +2069,37 @@ pub(crate) fn eq_delete_applies(
     if data.sequence_number >= delete.sequence_number {
         return false;
     }
-    let delete_unpartitioned = partition_specs
-        .get(&delete.spec_id)
-        .is_none_or(|spec| spec.fields.is_empty());
+    // A spec whose fields all use the `void` transform records no partition, so its deletes
+    // are global just like those of a spec without fields.
+    let delete_unpartitioned = partition_specs.get(&delete.spec_id).is_none_or(|spec| {
+        spec.fields
+            .iter()
+            .all(|field| field.transform.eq_ignore_ascii_case("void"))
+    });
     if delete_unpartitioned {
         return true;
     }
-    data.spec_id == delete.spec_id && data.file.partition == delete.file.partition
+    data.spec_id == delete.spec_id && same_partition(&data.file.partition, &delete.file.partition)
+}
+
+/// Manifests written before and after a source column's type promotion record the same
+/// partition value in the old and the promoted type. Compare those values in the wider type.
+fn same_partition(
+    a: &HashMap<String, Option<ScalarValue>>,
+    b: &HashMap<String, Option<ScalarValue>>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(name, x)| {
+            b.get(name).is_some_and(|y| match (x, y) {
+                (Some(ScalarValue::Int32(n)), Some(ScalarValue::Int64(w)))
+                | (Some(ScalarValue::Int64(w)), Some(ScalarValue::Int32(n))) => i64::from(*n) == *w,
+                (Some(ScalarValue::Float32(n)), Some(ScalarValue::Float64(w)))
+                | (Some(ScalarValue::Float64(w)), Some(ScalarValue::Float32(n))) => {
+                    ScalarValue::Float64(f64::from(*n)) == ScalarValue::Float64(*w)
+                }
+                _ => x == y,
+            })
+        })
 }
 
 pub(crate) fn data_file_key(

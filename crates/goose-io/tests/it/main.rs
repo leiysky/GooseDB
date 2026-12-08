@@ -15,6 +15,7 @@
 mod common;
 mod disk_spill;
 mod etl_hardening;
+mod format_edge_cases;
 mod format_spi;
 mod iceberg_compaction;
 mod iceberg_interop;

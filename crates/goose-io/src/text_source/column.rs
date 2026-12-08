@@ -163,14 +163,17 @@ impl Column {
         Ok(())
     }
 
+    /// A quoted field is never a null marker for a string column, so `""`
+    /// reads as an empty string and `"NULL"` as the text `NULL`.
     pub(super) fn csv(
         &mut self,
         raw: Option<&str>,
+        quoted: bool,
         dt: &DataType,
         opts: &TextScanOptions,
     ) -> exn::Result<(), IoError> {
         if let Self::Strings(b) = self {
-            if let Some(raw) = raw.filter(|s| !is_null_text_with(s, opts)) {
+            if let Some(raw) = raw.filter(|s| quoted || !is_null_text_with(s, opts)) {
                 b.try_append_str(raw).map_err(IoError::from_vector)?;
             } else {
                 b.append_null();
