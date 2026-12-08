@@ -35,6 +35,19 @@ fn strict(e: &Expr, s: &Schema) -> bool {
         Expr::BinaryExpr {
             left, op, right, ..
         } if op.is_arithmetic() || op.is_comparison() => strict(left, s) || strict(right, s),
+        Expr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => {
+            let null_when_s_null =
+                |e: &Expr| matches!(e, Expr::Literal(v) if v.is_null()) || strict(e, s);
+            let refs_s = when_then.iter().any(|(_, t)| strict(t, s))
+                || else_expr.as_deref().is_some_and(|e| strict(e, s));
+            refs_s
+                && when_then.iter().all(|(_, t)| null_when_s_null(t))
+                && else_expr.as_deref().is_none_or(null_when_s_null)
+        }
         _ => false,
     }
 }
@@ -635,5 +648,70 @@ mod tests {
             inner_below_left(inner_join_y).is_none(),
             "c referencing y_v must not push past the inner Left where y is nullable"
         );
+    }
+
+    #[test]
+    fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side() {
+        let right = Schema::new(vec![
+            Field::new("r_val", DataType::Float64, true),
+            Field::new("r_flag", DataType::Boolean, true),
+        ]);
+        let null_f64 = Expr::Literal(goose_ir::ScalarValue::Null(DataType::Float64));
+
+        // Correlated scalar-subquery pattern (e.g. TPC-DS Q01/Q06/Q30/Q32/Q81/Q92, TPC-H Q20):
+        // l_val > CASE WHEN true THEN CASE WHEN (r_flag IS NULL) THEN NULL ELSE r_val END ELSE NULL
+        // END
+        let inner_case = Expr::Case {
+            operand: None,
+            when_then: vec![(Expr::IsNull(Box::new(col("r_flag"))), null_f64.clone())],
+            else_expr: Some(Box::new(col("r_val"))),
+            data_type: DataType::Float64,
+        };
+        let outer_case = Expr::Case {
+            operand: None,
+            when_then: vec![(lit(true), inner_case)],
+            else_expr: Some(Box::new(null_f64.clone())),
+            data_type: DataType::Float64,
+        };
+        let cmp = Expr::BinaryExpr {
+            left: Box::new(col("l_val")),
+            op: BinaryOp::Gt,
+            right: Box::new(outer_case),
+            data_type: DataType::Boolean,
+        };
+        assert!(rejects(&cmp, &right));
+
+        // COUNT(*) decorrelation pattern (THEN 0 ELSE r_val) is NOT null-rejecting.
+        let count_case = Expr::Case {
+            operand: None,
+            when_then: vec![(Expr::IsNull(Box::new(col("r_flag"))), lit(0.0_f64))],
+            else_expr: Some(Box::new(col("r_val"))),
+            data_type: DataType::Float64,
+        };
+        let count_cmp = Expr::BinaryExpr {
+            left: Box::new(col("l_val")),
+            op: BinaryOp::Gt,
+            right: Box::new(count_case),
+            data_type: DataType::Boolean,
+        };
+        assert!(!rejects(&count_cmp, &right));
+
+        // CASE with only literal NULL arms (no reference to `right`) is not strict in `right`.
+        let const_null_case = Expr::Case {
+            operand: None,
+            when_then: vec![(lit(true), null_f64.clone())],
+            else_expr: Some(Box::new(null_f64)),
+            data_type: DataType::Float64,
+        };
+        assert!(!strict(&const_null_case, &right));
+
+        // CASE whose ELSE returns a non-strict left column must not reject right null-extension.
+        let left_fallback_case = Expr::Case {
+            operand: None,
+            when_then: vec![(lit(true), col("r_val"))],
+            else_expr: Some(Box::new(col("l_fallback"))),
+            data_type: DataType::Float64,
+        };
+        assert!(!strict(&left_fallback_case, &right));
     }
 }
