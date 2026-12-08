@@ -64,12 +64,17 @@ pub(crate) fn resolve_worker_config(
     )?
     .map(crate::config::ByteSize::as_usize)
     .transpose()?;
-    // Inside a cgroup, keep the container memory envelope so shuffle retention cannot push
-    // the worker past its cgroup limit. Outside a cgroup, scale shuffle retention with the
-    // configured stage memory limit when set.
-    let shuffle_inbox_limit_bytes = detect_cgroup_memory_limit_bytes()
-        .map(|b| derive_memory_envelope(b).1)
-        .or(memory_limit_bytes);
+    // Bound worker shuffle retention by both the container cgroup memory envelope (15% of
+    // cgroup limit) and the per-worker `--memory-limit` so neither a single container nor
+    // multiple workers sharing one larger cgroup can oversubscribe memory.
+    let cgroup_inbox_limit =
+        detect_cgroup_memory_limit_bytes().map(|b| derive_memory_envelope(b).1);
+    let shuffle_inbox_limit_bytes = match (cgroup_inbox_limit, memory_limit_bytes) {
+        (Some(cgroup), Some(limit)) => Some(cgroup.min(limit)),
+        (Some(cgroup), None) => Some(cgroup),
+        (None, Some(limit)) => Some(limit),
+        (None, None) => None,
+    };
     let shuffle_force_spill = config::non_empty_env("GOOSE_SHUFFLE_FORCE_SPILL").is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),

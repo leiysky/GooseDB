@@ -548,8 +548,25 @@ scale_out_threshold = "32MiB"
     assert_eq!(resolved_worker.shuffle_inbox_limit_bytes, Some(150_000_000));
     assert_eq!(resolved_worker.threads, 4);
 
-    // Outside a cgroup, worker shuffle retention scales with the configured stage memory limit.
+    // Multiple workers sharing a large cgroup cap shuffle retention at per-worker memory_limit.
     drop(_context);
+    let host_large_cgroup = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(96usize << 30))
+        .env("GOOSE_MEMORY_LIMIT", "12GiB")
+        .build();
+    let _large_cgroup_ctx = host_large_cgroup.enter();
+    let resolved_shared_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    assert_eq!(
+        resolved_shared_worker.memory_limit_bytes,
+        Some(12usize << 30)
+    );
+    assert_eq!(
+        resolved_shared_worker.shuffle_inbox_limit_bytes,
+        Some(12usize << 30)
+    );
+    drop(_large_cgroup_ctx);
+
+    // Outside a cgroup, worker shuffle retention scales with the configured stage memory limit.
     let host_no_cgroup = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(None)
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
