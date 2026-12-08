@@ -4547,3 +4547,125 @@ fn preagg_bailout_charges_the_folded_table_to_a_bounded_pool() {
     assert!(folded, "expected a pre-aggregation bailout");
     assert_eq!(bailed, expected);
 }
+
+#[test]
+fn released_probe_scratch_invalidates_the_dictionary_group_cache() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        output,
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let words = ["a", "b", "c", "d"].map(|w| ScalarValue::Utf8(w.into()));
+    let values = Arc::clone(scalar_batch(schema.clone(), &[&words]).column(0));
+    let batch = |indices: [u32; 8]| {
+        let keys = Vector::Dictionary(goose_vector::DictionaryVector {
+            indices: indices.to_vec().into(),
+            values: Arc::clone(&values),
+            nulls: None,
+        });
+        RowVector::new(schema.clone(), vec![Arc::new(keys)]).unwrap()
+    };
+    let mut state = agg.new_driver_state();
+    let mut driver = MemoryReservation::new(None, "driver");
+    agg.ingest_driver_batch(&mut state, &batch([0, 1, 2, 3, 0, 1, 2, 3]), None)
+        .unwrap();
+    state.finish_ingest(&mut driver).unwrap();
+    // The same dictionary arrives again after the cached code-to-group map was freed.
+    agg.ingest_driver_batch(&mut state, &batch([3, 2, 1, 0, 3, 2, 1, 0]), None)
+        .unwrap();
+    let batches = agg.finalize_parallel(vec![state], 1, 128).unwrap();
+    let mut counts = HashMap::new();
+    for b in &batches {
+        for row in 0..b.num_rows {
+            counts.insert(b.column(0).get_scalar(row), b.column(1).get_scalar(row));
+        }
+    }
+    assert_eq!(counts.len(), 4, "{counts:?}");
+    assert!(
+        counts.values().all(|n| *n == ScalarValue::Int64(4)),
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn default_groups_ignore_rows_outside_the_selection() {
+    use crate::spill_buffer::BatchStream;
+    use crate::spill_buffer::SpillableBatchBuffer;
+    let input = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("set_id", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        input.field(0).clone(),
+        input.field(1).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k"), col("set_id")],
+        &[count_star()],
+        &input,
+        HashAggMode::Single,
+        output.clone(),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    // The first row equals the grand-total key but a filter deselected it.
+    let batch = scalar_batch(
+        output,
+        &[
+            &[ScalarValue::Null(DataType::Int64), ScalarValue::Int64(3)],
+            &[ScalarValue::Int64(1), ScalarValue::Int64(0)],
+            &[ScalarValue::Int64(5), ScalarValue::Int64(2)],
+        ],
+    )
+    .with_selection(goose_vector::SelectivityVector::from_bitmap(
+        Bitmap::from_bools(&[false, true]),
+    ));
+    let defaults = [vec![
+        ScalarValue::Null(DataType::Int64),
+        ScalarValue::Int64(1),
+    ]];
+    let mut out = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "defaults");
+    agg.append_missing_groups(
+        BatchStream::from_references(vec![batch]),
+        &mut out,
+        &defaults,
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    let stream = out.finish().unwrap();
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        let batch = batch.compact();
+        rows.extend((0..batch.num_rows).map(|r| batch.get_row(r)));
+    }
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(0),
+                ScalarValue::Int64(2)
+            ],
+            vec![
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(0)
+            ],
+        ]
+    );
+}

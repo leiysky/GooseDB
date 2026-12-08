@@ -575,7 +575,7 @@ impl HashAggExec {
             .all(|k| k[..width - 1].iter().all(ScalarValue::is_null));
         while let Some(batch) = batches.next_batch()? {
             if !missing.is_empty() {
-                for row in 0..batch.num_rows {
+                for row in batch.active_indices() {
                     if null_prefix && batch.columns[..width - 1].iter().any(|v| !v.is_null(row)) {
                         continue;
                     }
@@ -1168,11 +1168,14 @@ impl HashAggExec {
         ) = (key_vec, &mut *adaptive)
         {
             let codes = dict.values.len();
-            let same_dictionary = table
-                .keys
-                .dictionary
-                .upgrade()
-                .is_some_and(|previous| Arc::ptr_eq(&previous, &dict.values));
+            // `hash_buf` caches `[hashes | code_to_gid]` for the last dictionary. Released
+            // probe scratch drops that cache, so its length must still match to reuse it.
+            let same_dictionary = hash_buf.len() == codes * 2
+                && table
+                    .keys
+                    .dictionary
+                    .upgrade()
+                    .is_some_and(|previous| Arc::ptr_eq(&previous, &dict.values));
             if same_dictionary || codes < active_n {
                 let owned;
                 let flat = match dict.values.as_ref() {

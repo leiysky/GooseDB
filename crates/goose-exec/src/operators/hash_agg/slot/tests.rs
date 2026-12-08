@@ -1,0 +1,298 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::Vector;
+
+use super::AggSlot;
+use super::AggSpec;
+use super::ColumnarAccs;
+use super::HashAggMode;
+use super::TypedAccCol;
+
+#[test]
+fn centered_moment_reservations_match_owned_slots() {
+    // Non-distinct integer centered stddev uses columnar flat arrays (no Box<ExtendedAgg>).
+    let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+    let expr_int = Expr::Aggregate {
+        func: AggFunc::StddevSampCentered,
+        args: vec![goose_ir::col("v")],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Float64,
+    };
+    let spec_int = AggSpec::from_expr(&expr_int, &int_schema).unwrap();
+    let mut col_int = TypedAccCol::new(&spec_int);
+    for g in 0..5 {
+        col_int.push_default(&spec_int);
+        for n in 0..g {
+            col_int.add_scalar_at(g, &ScalarValue::Int64(n as i64));
+        }
+    }
+    let TypedAccCol::Numeric(col) = &col_int else {
+        unreachable!("integer centered stddev should use columnar NumericAcc")
+    };
+    assert_eq!(
+        col_int.approx_memory_bytes(&spec_int),
+        col.approx_memory_bytes()
+    );
+    assert!(col.approx_memory_bytes() >= 5 * 32);
+
+    // Distinct integer and Decimal centered stddev keep Fallback(AggSlot) accounting.
+    for (dt, distinct, is_decimal) in [
+        (DataType::Int64, true, false),
+        (DataType::Decimal(20, 0), false, true),
+    ] {
+        let schema = Schema::new(vec![Field::new("v", dt, true)]);
+        let expr = Expr::Aggregate {
+            func: AggFunc::StddevSampCentered,
+            args: vec![goose_ir::col("v")],
+            distinct,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Float64,
+        };
+        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        let mut col = TypedAccCol::new(&spec);
+        for g in 0..5 {
+            col.push_default(&spec);
+            for n in 0..g {
+                let sv = if is_decimal {
+                    ScalarValue::Decimal128(n as i128, 20, 0)
+                } else {
+                    ScalarValue::Int64(n as i64)
+                };
+                col.add_scalar_at(g, &sv);
+            }
+        }
+        let TypedAccCol::Fallback(slots) = &col else {
+            unreachable!()
+        };
+        let expected = slots.capacity() * size_of::<AggSlot>()
+            + slots
+                .iter()
+                .map(AggSlot::approx_memory_bytes)
+                .sum::<usize>();
+        assert_eq!(col.approx_memory_bytes(&spec), expected);
+    }
+}
+
+#[test]
+fn decimal_totals_survive_every_merge_order() {
+    let ty = DataType::Decimal(38, 0);
+    let schema = Schema::new(vec![Field::new("v", ty.clone(), true)]);
+    let max = 10i128.pow(38) - 1;
+    for expr in [
+        goose_ir::sum(goose_ir::col("v")),
+        goose_ir::avg(goose_ir::col("v")),
+    ] {
+        let mut spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        for distinct in [false, true] {
+            spec.distinct = distinct;
+            for sign in [1, -1] {
+                let values = [sign * max, sign * (max - 1), -sign * max];
+                let parts = values.map(|v| {
+                    let mut slot = AggSlot::new(&spec);
+                    slot.add_scalar(&ScalarValue::Decimal128(v, 38, 0));
+                    slot
+                });
+                for order in [
+                    [0, 1, 2],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [2, 1, 0],
+                ] {
+                    let mut total = AggSlot::new(&spec);
+                    for index in order {
+                        total.merge(&parts[index]);
+                    }
+                    let expected = match spec.func {
+                        AggFunc::Sum => ScalarValue::Decimal128(values[1], 38, 0),
+                        AggFunc::Avg => ScalarValue::Float64(values[1] as f64 / 3.0),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(total.finalize(&spec.output_type).unwrap(), expected);
+                }
+                if spec.func == AggFunc::Sum {
+                    for order in [[0, 1], [1, 0]] {
+                        let mut total = AggSlot::new(&spec);
+                        for index in order {
+                            total.merge(&parts[index]);
+                        }
+                        assert_eq!(
+                            total.finalize(&ty).unwrap_err().code,
+                            goose_ir::ErrorCode::Overflow
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_sum_checks_emission_after_combining_wide_accumulators() {
+    let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+    let spec = AggSpec::from_expr(&goose_ir::sum(goose_ir::col("v")), &schema).unwrap();
+    let max = ScalarValue::Int64(i64::MAX);
+    let plus = ScalarValue::Int64(5);
+    let minus = ScalarValue::Int64(-5);
+
+    let mut scalar = AggSlot::new(&spec);
+    let mut cancelling = AggSlot::new(&spec);
+    scalar.add_scalar(&max);
+    scalar.add_scalar(&plus);
+    assert_eq!(
+        scalar.finalize(&DataType::Int64).unwrap_err().code,
+        goose_ir::ErrorCode::Overflow
+    );
+    cancelling.add_scalar(&minus);
+    scalar.merge(&cancelling);
+    assert_eq!(scalar.finalize(&DataType::Int64).unwrap(), max);
+
+    let specs = Arc::new(vec![spec]);
+    let partial = |values: &[ScalarValue], groups: &[u32], count| {
+        let mut accs = ColumnarAccs::new(Arc::clone(&specs));
+        for _ in 0..count {
+            accs.push_group();
+        }
+        let values = Vector::from_scalars(&DataType::Int64, values).unwrap();
+        accs.cols[0].update_grouped(&specs[0], groups, &[], Some(&values));
+        accs
+    };
+    let min = ScalarValue::Int64(i64::MIN);
+    let null = ScalarValue::Null(DataType::Int64);
+    let states = partial(
+        &[
+            max.clone(),
+            ScalarValue::Int64(5),
+            min.clone(),
+            ScalarValue::Int64(-5),
+        ],
+        &[0, 0, 1, 1],
+        3,
+    );
+    let cancel = partial(&[ScalarValue::Int64(-5), ScalarValue::Int64(5)], &[0, 1], 2)
+        .emit_columns(0, 2, HashAggMode::Partial)
+        .unwrap();
+    assert_eq!(
+        states
+            .emit_columns(0, 3, HashAggMode::Single)
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::Overflow
+    );
+    let encoded = states.emit_columns(0, 3, HashAggMode::Partial).unwrap();
+    assert_eq!(encoded.len(), 2);
+    assert_eq!(encoded[0].get_scalar(0), ScalarValue::Int64(i64::MIN + 4));
+    assert_eq!(encoded[1].get_scalar(0), ScalarValue::Int64(0));
+    assert_eq!(encoded[0].get_scalar(1), ScalarValue::Int64(i64::MAX - 4));
+    assert_eq!(encoded[1].get_scalar(1), ScalarValue::Int64(-1));
+    assert_eq!(encoded[0].get_scalar(2), null);
+    assert_eq!(encoded[1].get_scalar(2), null);
+
+    let mut dst = ColumnarAccs::new(Arc::clone(&specs));
+    for _ in 0..3 {
+        dst.push_group();
+    }
+    dst.merge_partials(&[0, 1, 2], &[], &encoded).unwrap();
+    for group in 0..2 {
+        assert_eq!(
+            dst.emit_columns(group, 1, HashAggMode::Final)
+                .unwrap_err()
+                .code,
+            goose_ir::ErrorCode::Overflow
+        );
+    }
+    dst.merge_partials(&[0, 1], &[], &cancel).unwrap();
+    let output = dst.emit_columns(0, 3, HashAggMode::Final).unwrap();
+    assert_eq!(output[0].get_scalar(0), max);
+    assert_eq!(output[0].get_scalar(1), min);
+    assert_eq!(output[0].get_scalar(2), null);
+}
+
+#[test]
+fn merge_partials_rejects_negative_count() {
+    let specs = Arc::new(vec![AggSpec {
+        func: AggFunc::Count,
+        arg_expr: None,
+        extra_arg: None,
+        extra_type: DataType::Null,
+        filter_expr: None,
+        order_by: Default::default(),
+        input_type: DataType::Int64,
+        output_type: DataType::Int64,
+        wide_decimal_sum: false,
+        distinct: false,
+        name: "c".into(),
+    }]);
+    let mut accs = ColumnarAccs::new(specs);
+    accs.push_group();
+    let bad = Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap());
+    let err = accs.merge_partials(&[0], &[], &[bad]).unwrap_err();
+    assert!(err.message.contains("Negative partial aggregate count"));
+}
+
+#[test]
+fn signed_sum_emits_its_declared_width() {
+    let spec = AggSpec {
+        func: AggFunc::Sum,
+        arg_expr: Some(goose_ir::col("v")),
+        extra_arg: None,
+        extra_type: DataType::Null,
+        filter_expr: None,
+        order_by: Default::default(),
+        input_type: DataType::Int32,
+        output_type: DataType::Int32,
+        wide_decimal_sum: false,
+        distinct: false,
+        name: "s".into(),
+    };
+    let mut slot = AggSlot::new(&spec);
+    slot.add_scalar(&ScalarValue::Int32(7));
+    slot.add_scalar(&ScalarValue::Int32(-2));
+    assert_eq!(
+        slot.finalize(&DataType::Int32).unwrap(),
+        ScalarValue::Int32(5)
+    );
+    slot.add_scalar(&ScalarValue::Int32(i32::MAX));
+    assert_eq!(
+        slot.finalize(&DataType::Int32).unwrap_err().code,
+        goose_ir::ErrorCode::Overflow
+    );
+    let col = TypedAccCol::SumI64 {
+        sums: vec![5, 0, i128::from(i32::MAX) + 1],
+        has_val: vec![1, 0, 1],
+    };
+    let out = col.emit_slice(0, 2, &spec, HashAggMode::Single).unwrap();
+    assert_eq!(out[0].data_type(), DataType::Int32);
+    assert_eq!(out[0].get_scalar(0), ScalarValue::Int32(5));
+    assert_eq!(out[0].get_scalar(1), ScalarValue::Null(DataType::Int32));
+    assert_eq!(
+        col.emit_slice(2, 1, &spec, HashAggMode::Single)
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::Overflow
+    );
+}

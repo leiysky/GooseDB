@@ -1,0 +1,540 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Row-at-a-time aggregate state used by window frames, empty ROLLUP groups and
+//! aggregates without a columnar accumulator.
+
+use goose_ir::hash::TableSet;
+use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+
+use super::scalar_as_f64;
+use super::scalar_as_i64;
+use super::scalar_heap_bytes;
+use super::signed_sum_scalar;
+use super::AggSpec;
+use crate::error::ExecError;
+use crate::operators::hash_agg::extended;
+use crate::operators::hash_agg::numeric::add_variance;
+use crate::operators::hash_agg::numeric::merge_variance;
+use crate::operators::hash_agg::numeric::WideDecimal;
+
+/// Exact coefficient sum and count for a decimal average.
+#[derive(Clone, Debug)]
+pub struct DecimalAverage {
+    pub(in crate::operators::hash_agg) total: WideDecimal,
+    pub(in crate::operators::hash_agg) count: u64,
+    pub(in crate::operators::hash_agg) scale: i8,
+}
+
+impl DecimalAverage {
+    fn add(&mut self, coefficient: i128) {
+        self.total.add(coefficient);
+        self.count += 1;
+    }
+
+    fn merge(&mut self, total: WideDecimal, count: u64) {
+        self.total.merge(total);
+        self.count += count;
+    }
+
+    fn finish(&self) -> ScalarValue {
+        self.value()
+            .map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64)
+    }
+
+    pub(in crate::operators::hash_agg) fn value(&self) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+        Some(self.total.coefficient() / (self.count as f64 * 10f64.powi(self.scale.into())))
+    }
+}
+
+fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool) {
+    let extra = has_extra.then(|| row.get(1).cloned()).flatten();
+    let keys = usize::from(extra.is_some()) + 1;
+    inner.add_row(
+        row[0].clone(),
+        extra,
+        row.get(keys..).unwrap_or(&[]).to_vec(),
+    );
+}
+
+#[derive(Clone, Debug)]
+pub enum AggSlot {
+    Extended(Box<extended::ExtendedAgg>),
+    Count(u64),
+    CountDistinct(TableSet<ScalarValue>),
+    Distinct {
+        seen: TableSet<ScalarValue>,
+        inner: Box<AggSlot>,
+    },
+    /// DISTINCT over the argument tuple `[value, extra?, sort keys...]`. Every sort key
+    /// is itself an argument, so the tuple has the same distinct rows as the arguments.
+    DistinctRows {
+        seen: TableSet<Box<[ScalarValue]>>,
+        inner: Box<AggSlot>,
+        has_extra: bool,
+    },
+    DecimalAvg(DecimalAverage),
+    DecimalSum {
+        sum: WideDecimal,
+        seen: bool,
+    },
+    Stddev {
+        n: u64,
+        mean: f64,
+        m2: f64,
+    },
+    SumU64 {
+        sum: u128,
+        has_val: bool,
+    },
+    SumI64 {
+        sum: i128,
+        has_val: bool,
+    },
+    SumF64 {
+        sum: f64,
+        has_val: bool,
+    },
+    IntAvg {
+        sum: i128,
+        count: u64,
+    },
+    Avg {
+        sum: f64,
+        count: u64,
+    },
+    MinMaxScalar {
+        val: Option<ScalarValue>,
+        is_min: bool,
+        dt: DataType,
+    },
+}
+
+impl AggSlot {
+    pub fn new(spec: &AggSpec) -> Self {
+        if spec.distinct && spec.func != AggFunc::Count {
+            let inner = Box::new(Self::new(&spec.after_dedup()));
+            let has_row_extra = spec.extra_arg.is_some() && !spec.capabilities().config_extra_arg;
+            if has_row_extra || !spec.ordering().is_empty() {
+                return Self::DistinctRows {
+                    seen: TableSet::default(),
+                    inner,
+                    has_extra: has_row_extra,
+                };
+            }
+            return Self::Distinct {
+                seen: TableSet::default(),
+                inner,
+            };
+        }
+        match spec.func {
+            AggFunc::StddevSamp => Self::Stddev {
+                n: 0,
+                mean: 0.0,
+                m2: 0.0,
+            },
+            AggFunc::Count if spec.distinct => Self::CountDistinct(TableSet::default()),
+            AggFunc::Count => Self::Count(0),
+            AggFunc::Sum => match spec.output_type {
+                DataType::UInt64 => Self::SumU64 {
+                    sum: 0,
+                    has_val: false,
+                },
+                DataType::Int32 | DataType::Int64 => Self::SumI64 {
+                    sum: 0,
+                    has_val: false,
+                },
+                DataType::Decimal(..) => Self::DecimalSum {
+                    sum: WideDecimal::default(),
+                    seen: false,
+                },
+                _ => Self::SumF64 {
+                    sum: 0.0,
+                    has_val: false,
+                },
+            },
+            AggFunc::Avg => match spec.input_type {
+                DataType::Decimal(_, scale) => Self::DecimalAvg(DecimalAverage {
+                    total: WideDecimal::default(),
+                    count: 0,
+                    scale,
+                }),
+                ref dt if AggSpec::is_int_avg_input(dt) => Self::IntAvg { sum: 0, count: 0 },
+                _ => Self::Avg { sum: 0.0, count: 0 },
+            },
+            AggFunc::Min | AggFunc::Max => Self::MinMaxScalar {
+                val: None,
+                is_min: spec.func == AggFunc::Min,
+                dt: spec.output_type.clone(),
+            },
+            _ => Self::Extended(Box::new(extended::ExtendedAgg::new(spec))),
+        }
+    }
+
+    #[inline]
+    pub(super) fn approx_memory_bytes(&self) -> usize {
+        fn set_bytes(set: &TableSet<ScalarValue>) -> usize {
+            let entry_bytes = std::mem::size_of::<ScalarValue>().saturating_add(1);
+            let heap = set
+                .iter()
+                .fold(0usize, |acc, v| acc.saturating_add(scalar_heap_bytes(v)));
+            set.capacity()
+                .saturating_mul(entry_bytes)
+                .saturating_add(heap)
+        }
+        match self {
+            Self::Extended(state) => state.memory_bytes(),
+            Self::CountDistinct(set) => set_bytes(set),
+            Self::Distinct { seen, inner } => set_bytes(seen)
+                .saturating_add(std::mem::size_of::<AggSlot>())
+                .saturating_add(inner.approx_memory_bytes()),
+            Self::DistinctRows { seen, inner, .. } => {
+                let entry_bytes = std::mem::size_of::<Box<[ScalarValue]>>().saturating_add(1);
+                let heap = seen
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .fold(0usize, |acc, v| {
+                        acc.saturating_add(std::mem::size_of::<ScalarValue>())
+                            .saturating_add(scalar_heap_bytes(v))
+                    });
+                seen.capacity()
+                    .saturating_mul(entry_bytes)
+                    .saturating_add(heap)
+                    .saturating_add(std::mem::size_of::<AggSlot>())
+                    .saturating_add(inner.approx_memory_bytes())
+            }
+            Self::MinMaxScalar { val: Some(v), .. } => scalar_heap_bytes(v),
+            _ => 0,
+        }
+    }
+
+    /// Adds one row of an extended aggregate together with its extra argument and the
+    /// ORDER BY keys returned by [`AggSpec::ordering`].
+    pub(in crate::operators::hash_agg) fn add_row(
+        &mut self,
+        value: ScalarValue,
+        extra: Option<ScalarValue>,
+        keys: Vec<ScalarValue>,
+    ) {
+        match self {
+            Self::Extended(state) if keys.is_empty() => state.add(&value, extra.as_ref()),
+            Self::Extended(state) => state.add_ordered(value, extra, keys),
+            Self::Distinct { seen, inner } => {
+                if seen.insert(value.clone()) {
+                    inner.add_row(value, extra, keys);
+                }
+            }
+            Self::DistinctRows {
+                seen,
+                inner,
+                has_extra,
+            } => {
+                let row: Box<[ScalarValue]> =
+                    std::iter::once(value).chain(extra).chain(keys).collect();
+                if !seen.contains(&row) {
+                    replay_distinct_row(inner, &row, *has_extra);
+                    seen.insert(row);
+                }
+            }
+            other => other.add_scalar(&value),
+        }
+    }
+
+    #[inline]
+    pub fn add_scalar(&mut self, sv: &ScalarValue) {
+        let keeps_null = match self {
+            Self::Extended(_) => true,
+            // ARRAY_AGG(DISTINCT x) keeps one NULL like ARRAY_AGG(x) keeps every NULL.
+            Self::Distinct { inner, .. } => matches!(**inner, Self::Extended(_)),
+            _ => false,
+        };
+        if sv.is_null() && !keeps_null {
+            return;
+        }
+        match self {
+            Self::Extended(state) => state.add(sv, None),
+            Self::Distinct { seen, inner } => {
+                if seen.insert(sv.clone()) {
+                    inner.add_scalar(sv);
+                }
+            }
+            Self::DistinctRows { .. } => self.add_row(sv.clone(), None, Vec::new()),
+            Self::DecimalAvg(avg) => {
+                if let ScalarValue::Decimal128(v, ..) = sv {
+                    avg.add(*v);
+                }
+            }
+            Self::DecimalSum { sum, seen } => {
+                if let ScalarValue::Decimal128(v, ..) = sv {
+                    sum.add(*v);
+                    *seen = true;
+                }
+            }
+            Self::Stddev { n, mean, m2 } => {
+                if let Ok(ScalarValue::Float64(x)) = sv.cast_to(&DataType::Float64) {
+                    add_variance(n, mean, m2, x);
+                }
+            }
+            Self::Count(c) => *c += 1,
+            Self::CountDistinct(set) => {
+                set.insert(sv.clone());
+            }
+            Self::MinMaxScalar { val, is_min, .. } => {
+                update_minmax_scalar(val, sv, *is_min);
+            }
+            Self::SumU64 { sum, has_val } => {
+                if let Some(v) = sv.as_integer().and_then(|n| u64::try_from(n).ok()) {
+                    *sum = sum.saturating_add(u128::from(v));
+                    *has_val = true;
+                }
+            }
+            Self::SumI64 { sum, has_val } => {
+                if let Some(v) = scalar_as_i64(sv) {
+                    *sum = sum.saturating_add(i128::from(v));
+                    *has_val = true;
+                }
+            }
+            Self::SumF64 { sum, has_val } => {
+                if let Some(v) = scalar_as_f64(sv) {
+                    *sum += v;
+                    *has_val = true;
+                }
+            }
+            Self::IntAvg { sum, count } => {
+                if let Some(v) = sv.as_integer() {
+                    *sum = sum.wrapping_add(v);
+                    *count += 1;
+                }
+            }
+            Self::Avg { sum, count } => {
+                if let Some(v) = scalar_as_f64(sv) {
+                    *sum += v;
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &AggSlot) {
+        match (self, other) {
+            (Self::Extended(left), Self::Extended(right)) => left.merge(right),
+            (Self::Distinct { seen, inner }, Self::Distinct { seen: other, .. }) => {
+                for v in other {
+                    if seen.insert(v.clone()) {
+                        inner.add_scalar(v);
+                    }
+                }
+            }
+            (
+                Self::DistinctRows {
+                    seen,
+                    inner,
+                    has_extra,
+                },
+                Self::DistinctRows { seen: other, .. },
+            ) => {
+                for row in other {
+                    if seen.insert(row.clone()) {
+                        replay_distinct_row(inner, row, *has_extra);
+                    }
+                }
+            }
+            (
+                Self::SumU64 { sum, has_val },
+                Self::SumU64 {
+                    sum: other,
+                    has_val: present,
+                },
+            ) => {
+                *sum = sum.saturating_add(*other);
+                *has_val |= *present;
+            }
+            (Self::DecimalAvg(a), Self::DecimalAvg(b)) => a.merge(b.total, b.count),
+            (Self::DecimalSum { sum, seen }, Self::DecimalSum { sum: b, seen: hb }) => {
+                *seen |= hb;
+                sum.merge(*b);
+            }
+            (
+                Self::Stddev { n, mean, m2 },
+                Self::Stddev {
+                    n: b,
+                    mean: bm,
+                    m2: bs,
+                },
+            ) => merge_variance(n, mean, m2, *b, *bm, *bs),
+            (Self::Count(a), Self::Count(b)) => *a += *b,
+            (Self::CountDistinct(a), Self::CountDistinct(b)) => {
+                for item in b {
+                    a.insert(item.clone());
+                }
+            }
+            (
+                Self::SumI64 {
+                    sum: a,
+                    has_val: ha,
+                },
+                Self::SumI64 {
+                    sum: b,
+                    has_val: hb,
+                },
+            ) if *hb => {
+                *a = a.saturating_add(*b);
+                *ha = true;
+            }
+            (
+                Self::SumF64 {
+                    sum: a,
+                    has_val: ha,
+                },
+                Self::SumF64 {
+                    sum: b,
+                    has_val: hb,
+                },
+            ) if *hb => {
+                *a += *b;
+                *ha = true;
+            }
+            (Self::IntAvg { sum: sa, count: ca }, Self::IntAvg { sum: sb, count: cb }) => {
+                *sa = sa.wrapping_add(*sb);
+                *ca += *cb;
+            }
+            (Self::Avg { sum: sa, count: ca }, Self::Avg { sum: sb, count: cb }) => {
+                *sa += *sb;
+                *ca += *cb;
+            }
+            (
+                Self::MinMaxScalar { val: a, is_min, .. },
+                Self::MinMaxScalar { val: Some(bv), .. },
+            ) => update_minmax_scalar(a, bv, *is_min),
+            _ => {}
+        }
+    }
+
+    pub fn finalize(&self, output_type: &DataType) -> exn::Result<ScalarValue, ExecError> {
+        Ok(match self {
+            Self::Extended(state) => return state.finish(output_type),
+            Self::Distinct { inner, .. } | Self::DistinctRows { inner, .. } => {
+                return inner.finalize(output_type)
+            }
+            Self::DecimalAvg(avg) => avg.finish(),
+            Self::DecimalSum { sum, seen } => {
+                if !seen {
+                    ScalarValue::Null(output_type.clone())
+                } else {
+                    let DataType::Decimal(p, s) = output_type else {
+                        return Err(exn::Exn::new(ExecError::type_mismatch(
+                            "Decimal SUM type mismatch",
+                        )));
+                    };
+                    return goose_ir::decimal::checked(sum.sum()?, *p, *s)
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)));
+                }
+            }
+            Self::Stddev { n, m2, .. } => {
+                if *n < 2 {
+                    ScalarValue::Null(DataType::Float64)
+                } else {
+                    ScalarValue::Float64(
+                        crate::operators::hash_agg::numeric::nonnegative_variance(
+                            m2 / ((*n - 1) as f64),
+                        )
+                        .sqrt(),
+                    )
+                }
+            }
+            Self::Count(c) => ScalarValue::Int64(*c as i64),
+            Self::CountDistinct(s) => ScalarValue::Int64(s.len() as i64),
+            Self::SumU64 { sum, has_val } => {
+                if *has_val {
+                    ScalarValue::UInt64(
+                        u64::try_from(*sum)
+                            .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
+                    )
+                } else {
+                    ScalarValue::Null(DataType::UInt64)
+                }
+            }
+            Self::SumI64 { sum, has_val } => {
+                if *has_val {
+                    signed_sum_scalar(*sum, output_type)?
+                } else {
+                    ScalarValue::Null(output_type.clone())
+                }
+            }
+            Self::SumF64 { sum, has_val } => {
+                if *has_val {
+                    ScalarValue::Float64(*sum)
+                } else {
+                    ScalarValue::Null(output_type.clone())
+                }
+            }
+            Self::IntAvg { sum, count } => {
+                if *count == 0 {
+                    ScalarValue::Null(DataType::Float64)
+                } else {
+                    ScalarValue::Float64(*sum as f64 / (*count as f64))
+                }
+            }
+            Self::Avg { sum, count } => {
+                if *count == 0 {
+                    ScalarValue::Null(DataType::Float64)
+                } else {
+                    ScalarValue::Float64(*sum / (*count as f64))
+                }
+            }
+            Self::MinMaxScalar { val, dt, .. } => match val {
+                Some(v) => v.clone(),
+                None => ScalarValue::Null(dt.clone()),
+            },
+        })
+    }
+}
+
+#[inline]
+fn update_minmax_scalar(slot: &mut Option<ScalarValue>, sv: &ScalarValue, is_min: bool) {
+    if slot
+        .as_ref()
+        .is_none_or(|prev| if is_min { sv < prev } else { sv > prev })
+    {
+        *slot = Some(sv.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_average_keeps_the_exact_sum_before_division() {
+        let mut avg = DecimalAverage {
+            total: WideDecimal::default(),
+            count: 0,
+            scale: 0,
+        };
+        for _ in 0..20 {
+            avg.add(i128::from(i64::MAX));
+        }
+        assert_eq!(avg.total.sum().unwrap(), 184_467_440_737_095_516_140);
+        for _ in 0..20 {
+            avg.add(i128::from(i64::MIN));
+        }
+        assert_eq!(avg.total.sum().unwrap(), -20);
+        assert_eq!(avg.value(), Some(-0.5));
+    }
+}

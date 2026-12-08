@@ -258,7 +258,7 @@ fn aggregate_level(
         partial_schema,
         config.num_drivers,
         rollup_memory_limit(pool, config),
-        false,
+        spill_runtime.is_some(),
     );
     if input.num_rows() > 0 {
         agg.size_rollup_partitions(input.num_rows(), count);

@@ -1,0 +1,240 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-operator set of typed accumulators, one column per aggregate.
+
+use std::sync::Arc;
+
+use goose_ir::AggFunc;
+use goose_vector::FlatVector;
+use goose_vector::Vector;
+
+use super::signed_sum_from_parts;
+use super::AggSlot;
+use super::AggSpec;
+use super::HashAggMode;
+use super::TypedAccCol;
+use crate::error::ExecError;
+use crate::operators::hash_agg::count_distinct::DistinctCounts;
+
+pub struct ColumnarAccs {
+    pub(in crate::operators::hash_agg) cols: Vec<TypedAccCol>,
+    pub(in crate::operators::hash_agg) specs: Arc<Vec<AggSpec>>,
+    pub(in crate::operators::hash_agg) decimal_pairs: Vec<(usize, usize)>,
+}
+
+impl ColumnarAccs {
+    pub(in crate::operators::hash_agg) fn new(specs: Arc<Vec<AggSpec>>) -> Self {
+        Self::with_columns(specs, TypedAccCol::new)
+    }
+
+    pub(in crate::operators::hash_agg) fn grouped(specs: Arc<Vec<AggSpec>>) -> Self {
+        Self::with_columns(specs, |spec| {
+            if spec.distinct && spec.func == AggFunc::Count {
+                TypedAccCol::Distinct(DistinctCounts::grouped(&spec.input_type))
+            } else {
+                TypedAccCol::new(spec)
+            }
+        })
+    }
+
+    fn with_columns(specs: Arc<Vec<AggSpec>>, init: impl Fn(&AggSpec) -> TypedAccCol) -> Self {
+        let cols = specs.iter().map(init).collect();
+        let decimal_pairs = crate::operators::hash_agg::filtered::decimal_pairs(&specs);
+        Self {
+            cols,
+            specs,
+            decimal_pairs,
+        }
+    }
+
+    #[inline]
+    pub(in crate::operators::hash_agg) fn push_group(&mut self) {
+        for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
+            col.push_default(spec);
+        }
+    }
+
+    pub(in crate::operators::hash_agg) fn reserve(&mut self, extra: usize) {
+        for col in &mut self.cols {
+            col.reserve(extra);
+        }
+    }
+
+    #[inline]
+    pub(in crate::operators::hash_agg) fn merge_group_from(
+        &mut self,
+        dst_gid: usize,
+        src: &ColumnarAccs,
+        src_gid: usize,
+    ) {
+        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
+            dst_col.merge_entry_from(dst_gid, src_col, src_gid);
+        }
+    }
+
+    /// Partial state columns have already been flattened once for the input batch.
+    pub(in crate::operators::hash_agg) fn merge_partials(
+        &mut self,
+        gids: &[u32],
+        selected: &[usize],
+        columns: &[Arc<Vector>],
+    ) -> exn::Result<(), ExecError> {
+        let mut offset = 0;
+        for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
+            let states = &columns[offset..];
+            let pairs = gids.iter().enumerate().map(|(i, &g)| {
+                (
+                    g as usize,
+                    if selected.is_empty() { i } else { selected[i] },
+                )
+            });
+            let flat = |i: usize| match states.get(i).map(Arc::as_ref) {
+                Some(Vector::Flat(f)) => Ok(f),
+                _ => Err(ExecError::internal("Missing flat aggregate partial state")),
+            };
+            offset += match col {
+                TypedAccCol::Count(counts) => {
+                    let FlatVector::Int64 { values, nulls } = flat(0)? else {
+                        return Err(exn::Exn::new(ExecError::invalid_sql(
+                            "Invalid partial COUNT",
+                        )));
+                    };
+                    for (g, r) in pairs {
+                        if nulls.as_ref().is_none_or(|n| n.is_set(r)) {
+                            let partial = u64::try_from(values[r]).map_err(|_| {
+                                ExecError::internal("Negative partial aggregate count")
+                            })?;
+                            counts[g] += partial;
+                        }
+                    }
+                    1
+                }
+                TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
+                    let (
+                        FlatVector::Int64 {
+                            values: low,
+                            nulls: low_valid,
+                        },
+                        FlatVector::Int64 {
+                            values: high,
+                            nulls: high_valid,
+                        },
+                    ) = (flat(0)?, flat(1)?)
+                    else {
+                        exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
+                    };
+                    for (group, row) in pairs {
+                        let valid = low_valid.as_ref().is_none_or(|mask| mask.is_set(row));
+                        if valid != high_valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
+                            exn::bail!(ExecError::invalid_sql(
+                                "Inconsistent signed SUM partial validity"
+                            ));
+                        }
+                        if valid {
+                            sums[group] = sums[group]
+                                .checked_add(signed_sum_from_parts(low[row], high[row]))
+                                .ok_or_else(|| {
+                                    ExecError::overflow("Signed SUM partial state exceeds 128 bits")
+                                })?;
+                            has_val[group] = 1;
+                        }
+                    }
+                    2
+                }
+                TypedAccCol::Avg { sums, counts } => {
+                    let (
+                        FlatVector::Float64 {
+                            values: s,
+                            nulls: sn,
+                        },
+                        FlatVector::Int64 {
+                            values: c,
+                            nulls: cn,
+                        },
+                    ) = (flat(0)?, flat(1)?)
+                    else {
+                        return Err(exn::Exn::new(ExecError::invalid_sql("Invalid partial AVG")));
+                    };
+                    for (g, r) in pairs {
+                        if sn.as_ref().is_none_or(|n| n.is_set(r))
+                            && cn.as_ref().is_none_or(|n| n.is_set(r))
+                        {
+                            let partial = u64::try_from(c[r]).map_err(|_| {
+                                ExecError::internal("Negative partial aggregate count")
+                            })?;
+                            sums[g] += s[r];
+                            counts[g] += partial;
+                        }
+                    }
+                    2
+                }
+                TypedAccCol::Fallback(slots) if spec.func.is_extended() => {
+                    let width = spec.partial_col_count();
+                    let first = flat(0)?;
+                    let second = if width == 2 { Some(flat(1)?) } else { None };
+                    for (group, row) in pairs {
+                        let AggSlot::Extended(state) = &mut slots[group] else {
+                            unreachable!()
+                        };
+                        state.merge_partial(
+                            first.get_scalar(row),
+                            second.map(|v| v.get_scalar(row)),
+                        )?;
+                    }
+                    width
+                }
+                TypedAccCol::Numeric(col) => col.merge_partials(states, pairs)?,
+                _ if matches!(spec.func, AggFunc::Min | AggFunc::Max | AggFunc::Sum) => {
+                    flat(0)?;
+                    col.update_grouped(spec, gids, selected, Some(states[0].as_ref()));
+                    1
+                }
+                _ => {
+                    return Err(exn::Exn::new(ExecError::invalid_sql(
+                        "Unsupported partial aggregate state",
+                    )));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    pub(in crate::operators::hash_agg) fn approx_memory_bytes(&self) -> usize {
+        let pair_bytes = self
+            .decimal_pairs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, usize)>());
+        self.cols.iter().zip(self.specs.iter()).fold(
+            self.cols
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TypedAccCol>())
+                .saturating_add(pair_bytes),
+            |acc, (c, spec)| acc.saturating_add(c.approx_memory_bytes(spec)),
+        )
+    }
+
+    pub(in crate::operators::hash_agg) fn emit_columns(
+        &self,
+        start: usize,
+        len: usize,
+        mode: HashAggMode,
+    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+        let mut out = Vec::with_capacity(self.specs.len() * 2);
+        for (col, spec) in self.cols.iter().zip(self.specs.iter()) {
+            out.extend(col.emit_slice(start, len, spec, mode.clone())?);
+        }
+        Ok(out)
+    }
+}
