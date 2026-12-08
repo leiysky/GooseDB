@@ -174,12 +174,13 @@ async fn handle_http_connection(
     let mut first = true;
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
-        let requires_bearer = if path.starts_with("/api/v1/internal/worker/") {
+        let internal = path.starts_with("/api/v1/internal/worker/");
+        let requires_bearer = if internal {
             options.cluster_auth.is_some() || options.requires_auth()
         } else {
             options.requires_auth() && (path.starts_with("/api/v1/") || path == "/metrics")
         };
-        requires_bearer && !options.may_authenticate(authorization)
+        requires_bearer && !options.may_authenticate(internal, authorization)
     };
     loop {
         let (resp, keep_alive, chunked) = match tokio::time::timeout(

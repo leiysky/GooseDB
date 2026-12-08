@@ -790,7 +790,7 @@ mod distributed {
 
     #[test]
     fn edge_shaped_queries_match_local_results_across_workers() {
-        let dir = Scratch::new("fault-hunt-edges");
+        let dir = Scratch::new("dist-fault-edges");
         write_tables(&dir);
         let local = coordinator(&dir);
         let dist = coordinator(&dir);
@@ -830,7 +830,9 @@ mod distributed {
     pub(crate) struct FaultyRelay {
         pub(crate) addr: String,
         tripped: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
         connections: Arc<Mutex<Vec<TcpStream>>>,
+        acceptor: Option<std::thread::JoinHandle<()>>,
     }
 
     impl FaultyRelay {
@@ -839,14 +841,20 @@ mod distributed {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let tripped = Arc::new(AtomicBool::new(false));
+            let closed = Arc::new(AtomicBool::new(false));
             let connections = Arc::new(Mutex::new(Vec::new()));
-            let relay = Self {
+            let mut relay = Self {
                 addr,
                 tripped: tripped.clone(),
+                closed: closed.clone(),
                 connections: connections.clone(),
+                acceptor: None,
             };
-            std::thread::spawn(move || {
+            relay.acceptor = Some(std::thread::spawn(move || {
                 for client in listener.incoming() {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
                     let Ok(client) = client else { continue };
                     if tripped.load(Ordering::Acquire) {
                         let _ = client.shutdown(Shutdown::Both);
@@ -890,7 +898,7 @@ mod distributed {
                     );
                     pump(server, client, false);
                 }
-            });
+            }));
             relay
         }
 
@@ -913,6 +921,12 @@ mod distributed {
     impl Drop for FaultyRelay {
         fn drop(&mut self) {
             self.trip();
+            // Wake the blocked acceptor with a final connection so it observes the close.
+            self.closed.store(true, Ordering::Release);
+            let _ = TcpStream::connect(&self.addr);
+            if let Some(acceptor) = self.acceptor.take() {
+                acceptor.join().unwrap();
+            }
         }
     }
 
@@ -921,7 +935,7 @@ mod distributed {
 
     #[test]
     fn worker_lost_mid_stage_fails_fast_or_recovers_and_leaks_nothing() {
-        let dir = Scratch::new("fault-hunt-loss");
+        let dir = Scratch::new("dist-fault-loss");
         write_tables(&dir);
         let (expected, _) = sorted_rows(&coordinator(&dir), HEAVY_QUERY);
         let healthy: Vec<_> = (0..2).map(|_| worker()).collect();
@@ -979,7 +993,7 @@ mod distributed {
 
     #[test]
     fn cancellation_storm_terminates_every_query_and_drains_workers() {
-        let dir = Scratch::new("fault-hunt-cancel");
+        let dir = Scratch::new("dist-fault-cancel");
         write_tables(&dir);
         let (expected, _) = sorted_rows(&coordinator(&dir), HEAVY_QUERY);
         let workers: Vec<_> = (0..3).map(|_| worker()).collect();
@@ -1066,7 +1080,7 @@ mod http {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
 
-    const TOKEN: &str = "fault-hunt-token";
+    const TOKEN: &str = "dist-fault-token";
 
     struct Server {
         addr: std::net::SocketAddr,
@@ -1077,7 +1091,7 @@ mod http {
 
     impl Server {
         async fn start() -> Self {
-            let dir = super::distributed::Scratch::new("fault-hunt-http");
+            let dir = super::distributed::Scratch::new("dist-fault-http");
             let control = ControlPlane::new(ControlPlaneConfig {
                 num_threads: 2,
                 ..Default::default()
@@ -1297,6 +1311,17 @@ mod http {
             lines[1..].contains(&"42") && lines[1..].contains(&"43"),
             "{body:?}"
         );
+        // An HTTP/1.0 peer asking to keep the connection alive still gets a close-delimited
+        // stream: the server downgrades to `Connection: close` and closes the socket, which
+        // `raw` observes as end of input within its deadline.
+        let keep_alive = request("HTTP/1.0").replace("Connection: close", "Connection: keep-alive");
+        let response = server.raw(keep_alive.as_bytes()).await;
+        assert_eq!(status(&response), 200, "{response}");
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("connection: close"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        assert_eq!(body, plain.split_once("\r\n\r\n").unwrap().1);
         server.stop().await;
     }
 
@@ -1364,56 +1389,57 @@ mod http {
         Arc::try_unwrap(server).ok().unwrap().stop().await;
     }
 
-    /// Runs only inside a child process whose descriptor limit is lowered by the parent test.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "spawned by accept_failures_do_not_stop_the_server with a low descriptor limit"]
-    async fn accept_failure_child() {
-        if goose_ir::GlobalContext::global()
-            .env_var_os("GOOSE_FAULT_HUNT_FD_CHILD")
-            .is_none()
-        {
-            return;
-        }
-        let server = Server::start().await;
-        server.healthy().await;
-        // Exhaust the descriptor table, free one slot for the client socket, and connect:
-        // the server's accept then fails with a descriptor-limit error.
-        let mut held = Vec::new();
-        while let Ok(file) = std::fs::File::open("/dev/null") {
-            held.push(file);
-        }
-        assert!(!held.is_empty());
-        held.pop();
-        let pending = std::net::TcpStream::connect(server.addr).unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            !server.task.is_finished(),
-            "an accept error stopped the server"
-        );
-        drop(held);
-        drop(pending);
-        server.healthy().await;
-        server.stop().await;
-    }
-
+    /// Exhausting descriptors would disturb tests running in parallel, so this test re-runs
+    /// itself in a child process with a lowered descriptor limit.
+    #[cfg(target_os = "linux")]
     #[test]
     fn accept_failures_do_not_stop_the_server() {
-        if !cfg!(target_os = "linux") {
+        const CHILD: &str = "GOOSE_HTTP_ACCEPT_FD_CHILD";
+        if goose_ir::GlobalContext::current()
+            .env_var_os(CHILD)
+            .is_none()
+        {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(r#"ulimit -n 256 && exec "$0" --exact distributed_faults::http::accept_failures_do_not_stop_the_server --nocapture --test-threads 1"#)
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(r#"ulimit -n 256 && exec "$0" --exact http::accept_failure_child --ignored --nocapture --test-threads 1"#)
-            .arg(exe)
-            .env("GOOSE_FAULT_HUNT_FD_CHILD", "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let server = Server::start().await;
+                server.healthy().await;
+                // Exhaust the descriptor table, free one slot for the client socket, and
+                // connect: the server's accept then fails with a descriptor-limit error.
+                let mut held = Vec::new();
+                while let Ok(file) = std::fs::File::open("/dev/null") {
+                    held.push(file);
+                }
+                assert!(!held.is_empty());
+                held.pop();
+                let pending = std::net::TcpStream::connect(server.addr).unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(
+                    !server.task.is_finished(),
+                    "an accept error stopped the server"
+                );
+                drop(held);
+                drop(pending);
+                server.healthy().await;
+                server.stop().await;
+            });
     }
 }

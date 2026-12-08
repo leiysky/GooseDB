@@ -704,3 +704,78 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
     assert_eq!(record.state, JobState::Succeeded);
     assert!(record.source_versions.iter().any(|v| v.table == "gated"));
 }
+
+#[test]
+fn pre_body_credential_check_mirrors_route_authorization() {
+    let token = |secret: &str| Some(BearerToken::new(secret.into()).unwrap());
+    let bearer = |secret: &str| format!("Bearer {secret}");
+    let cluster = bearer("cluster-secret");
+    let client = bearer("client-secret");
+
+    // Cluster token only: internal routes need exactly that token; public routes are open.
+    let cluster_only = JobOptions {
+        cluster_auth: token("cluster-secret"),
+        ..Default::default()
+    };
+    assert!(cluster_only.may_authenticate(true, Some(&cluster)));
+    assert!(!cluster_only.may_authenticate(true, Some(&client)));
+    assert!(!cluster_only.may_authenticate(true, Some("Bearer guessed")));
+    assert!(!cluster_only.may_authenticate(true, None));
+    assert!(cluster_only.may_authenticate(false, None));
+
+    // Client token and cluster token never stand in for each other.
+    let both = JobOptions {
+        auth: token("client-secret"),
+        cluster_auth: token("cluster-secret"),
+        ..Default::default()
+    };
+    assert!(both.may_authenticate(false, Some(&client)));
+    assert!(!both.may_authenticate(false, Some(&cluster)));
+    assert!(!both.may_authenticate(false, Some("Bearer ")));
+    assert!(both.may_authenticate(true, Some(&cluster)));
+    assert!(!both.may_authenticate(true, Some(&client)));
+
+    // Without a cluster token, internal routes follow whether client auth is configured.
+    let client_only = JobOptions {
+        auth: token("client-secret"),
+        ..Default::default()
+    };
+    assert!(!client_only.may_authenticate(true, Some(&client)));
+    assert!(JobOptions::default().may_authenticate(true, None));
+
+    // A signed token is verified after the body arrives, but internal routes still need the
+    // cluster token and the cluster token is not a client credential.
+    let policy = goose_io::auth::JwtClaimsPolicy {
+        issuer: "urn:goose:test".into(),
+        audience: "goose".into(),
+        tenant_claim: "tenant".into(),
+    };
+    let jwt = JobOptions {
+        authenticator: Some(Authenticator::Jwt(
+            goose_io::auth::JwtVerifier::hmac(policy, &[23; 32]).unwrap(),
+        )),
+        cluster_auth: token("cluster-secret"),
+        ..Default::default()
+    };
+    assert!(jwt.may_authenticate(false, Some("Bearer header.payload.signature")));
+    assert!(!jwt.may_authenticate(false, None));
+    assert!(!jwt.may_authenticate(true, Some("Bearer header.payload.signature")));
+    assert!(jwt.may_authenticate(true, Some(&cluster)));
+    let jwt_without_cluster = JobOptions {
+        cluster_auth: None,
+        ..jwt
+    };
+    assert!(!jwt_without_cluster.may_authenticate(true, Some(&cluster)));
+
+    let mut table = goose_io::auth::StaticTokens::default();
+    table
+        .add("client-secret", goose_io::auth::Principal::operator())
+        .unwrap();
+    let table = JobOptions {
+        authenticator: Some(Authenticator::Static(table)),
+        cluster_auth: token("cluster-secret"),
+        ..Default::default()
+    };
+    assert!(table.may_authenticate(false, Some(&client)));
+    assert!(!table.may_authenticate(false, Some(&cluster)));
+}

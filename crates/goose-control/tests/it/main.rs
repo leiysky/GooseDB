@@ -20,6 +20,7 @@ mod catalog_refresh;
 mod common;
 mod console_e2e;
 mod control_plane_e2e;
+mod distributed_faults;
 mod external_spill_e2e;
 mod format_spi_e2e;
 mod gateway_drain_and_s2z_e2e;

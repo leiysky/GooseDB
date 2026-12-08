@@ -84,18 +84,27 @@ struct Window {
     total_rows: Option<usize>,
     source_total_rows: Option<usize>,
 }
-/// Encodes a result window on a blocking thread. Any failure, including a panic in the encoder,
-/// reaches the response as a stream error, so the client never receives a truncated body that is
-/// terminated as if it were complete.
+/// Encodes a result window on a blocking thread.
 fn spawn_result_stream(
     source: crate::jobs::ResultData,
     format: Format,
     window: Window,
 ) -> crate::jobs::live::Body {
+    spawn_chunk_producer(move |writer| stream_results(source, format, window, writer))
+}
+
+/// Runs `produce` on a blocking thread. Any failure, including a panic, reaches the response as
+/// a stream error, so the client never receives a truncated body terminated as if complete.
+fn spawn_chunk_producer<E>(
+    produce: impl FnOnce(ChunkWriter) -> Result<(), E> + Send + 'static,
+) -> crate::jobs::live::Body
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (send, recv) = asyncband::mpsc::bounded(2);
     crate::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            stream_results(source, format, window, ChunkWriter(send.clone()))
+            produce(ChunkWriter(send.clone()))
         }));
         let error = match outcome {
             Ok(Ok(())) => return,
@@ -511,5 +520,40 @@ async fn query_column_stats(
         Ok(Ok(stats)) => HttpOut::json(200, &stats),
         Ok(Err(e)) => HttpOut::error(&e),
         Err(e) => error(500, format!("Column stats task failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_result_encoder_never_terminates_the_body() {
+        for panics in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            let (client, server) = tokio::join!(client, listener.accept());
+            let mut client = client.unwrap();
+            let (mut server, _) = server.unwrap();
+            let mut out = HttpOut::empty(200);
+            out.stream = Some(spawn_chunk_producer(move |mut writer| {
+                writer.write_all(b"partial,")?;
+                if panics {
+                    panic!("encoder failure");
+                }
+                writer.write_all(b"rest")
+            }));
+            let written =
+                crate::http_protocol::write_http_response(&mut server, out, false, true).await;
+            assert_eq!(written.is_ok(), !panics);
+            drop(server);
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("partial,"), "{text}");
+            assert_eq!(text.ends_with("0\r\n\r\n"), !panics, "{text}");
+        }
     }
 }

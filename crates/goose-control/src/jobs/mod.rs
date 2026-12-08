@@ -500,22 +500,25 @@ impl JobOptions {
         self.auth.is_some() || self.authenticator.is_some()
     }
 
-    /// Checks a bearer credential without I/O before a large request body is read. Only a
-    /// credential that cannot match a static token is refused; a signed token is verified once
-    /// the body has arrived, and `caller` always makes the final decision.
-    pub(crate) fn may_authenticate(&self, header: Option<&str>) -> bool {
+    /// Checks a bearer credential without I/O before a large request body is read. It mirrors
+    /// the route authorization: internal worker routes accept only the cluster token, and other
+    /// routes accept only client credentials. A signed token is verified once the body has
+    /// arrived, so any non-empty bearer value passes here; `caller` makes the final decision.
+    pub(crate) fn may_authenticate(&self, internal: bool, header: Option<&str>) -> bool {
+        if internal {
+            return self
+                .cluster_auth
+                .as_ref()
+                .map_or(!self.requires_auth(), |token| token.authenticate(header));
+        }
+        if !self.requires_auth() {
+            return true;
+        }
         let Some((scheme, value)) = header.and_then(|header| header.split_once(' ')) else {
             return false;
         };
         if !scheme.eq_ignore_ascii_case("Bearer") || value.is_empty() {
             return false;
-        }
-        if self
-            .cluster_auth
-            .as_ref()
-            .is_some_and(|token| token.verify_secret(value))
-        {
-            return true;
         }
         match &self.authenticator {
             Some(Authenticator::Static(table)) => table.verify(value).is_some(),
@@ -523,7 +526,7 @@ impl JobOptions {
             None => self
                 .auth
                 .as_ref()
-                .is_none_or(|token| token.verify_secret(value)),
+                .is_some_and(|token| token.verify_secret(value)),
         }
     }
 
