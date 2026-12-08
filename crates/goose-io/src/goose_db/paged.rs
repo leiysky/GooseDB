@@ -51,9 +51,11 @@ use super::encoding::fixed_bytes;
 use super::encoding::lane_payload;
 use super::encoding::ColumnEncoding;
 use super::encoding::EncodingChoice;
+use super::fsst::decode_utf8_fsst_selected_to_vector;
 use super::fsst::decode_utf8_fsst_to_vector;
 use super::fsst::encode_utf8_fsst_rows;
 use super::fsst::eval_fsst_eq_page;
+use super::fsst::eval_fsst_like_page;
 use super::fsst::eval_fsst_prefix_page;
 use super::fsst::literal_like_prefix;
 use super::fsst::FsstTable;
@@ -804,6 +806,58 @@ pub(super) fn unpack_u64_lanes(src: &[u8], count: usize, bw: u8, dst: &mut Vec<u
     }
 }
 
+/// Unpacks ONLY the row positions named in `rows` from a tightly bit-packed LE stream.
+pub(super) fn unpack_u64_selected(src: &[u8], rows: &[u32], bw: u8, dst: &mut Vec<u64>) {
+    dst.clear();
+    dst.reserve(rows.len());
+    if bw == 0 {
+        dst.resize(rows.len(), 0);
+        return;
+    }
+    let src_len = src.len();
+    if bw == 64 {
+        for &r in rows {
+            let byte_idx = (r as usize).saturating_mul(8);
+            let val = if byte_idx + 8 <= src_len {
+                u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap())
+            } else {
+                0
+            };
+            dst.push(val);
+        }
+        return;
+    }
+    let bw_usize = usize::from(bw);
+    let mask = (1u64 << bw) - 1;
+    for &r in rows {
+        let bit_pos = (r as usize) * bw_usize;
+        let byte_idx = bit_pos >> 3;
+        let bit_off = bit_pos & 7;
+        let val = if byte_idx + 8 <= src_len {
+            let word = u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap());
+            let low = word >> bit_off;
+            if bit_off + bw_usize <= 64 {
+                low & mask
+            } else if byte_idx + 8 < src_len {
+                let high = u64::from(src[byte_idx + 8]) << (64 - bit_off);
+                (low | high) & mask
+            } else {
+                low & mask
+            }
+        } else if byte_idx < src_len {
+            let mut acc = 0u128;
+            let end = (byte_idx + 9).min(src_len);
+            for (k, &b) in src[byte_idx..end].iter().enumerate() {
+                acc |= u128::from(b) << (k * 8);
+            }
+            ((acc >> bit_off) as u64) & mask
+        } else {
+            0
+        };
+        dst.push(val);
+    }
+}
+
 #[inline]
 fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
     while v >= 0x80 {
@@ -914,6 +968,53 @@ fn decode_null_header(
                 .ok_or_else(|| IoError::data_corruption("Truncated Goose v2 null bitmap"))?;
             let bm = bitmap_from_le_bytes(&raw[1..end], num_rows);
             Ok((Some(bm), end, false))
+        }
+        _ => exn::bail!(IoError::data_corruption(
+            "Invalid Goose v2 null header mode"
+        )),
+    }
+}
+
+/// Decodes the page null header for ONLY the rows named in `active_rows`, returning
+/// `(dense_nulls, body_start, all_selected_null)`.
+fn decode_null_header_selected(
+    raw: &[u8],
+    num_rows: usize,
+    active_rows: &[u32],
+) -> Result<(Option<Bitmap>, usize, bool), IoError> {
+    if raw.is_empty() {
+        exn::bail!(IoError::data_corruption("Empty Goose v2 page"));
+    }
+    match raw[0] {
+        0 => Ok((None, 1, false)),
+        1 => Ok((Some(Bitmap::new_all_unset(active_rows.len())), 1, true)),
+        2 => {
+            let nbytes = num_rows.div_ceil(8);
+            let end = 1usize
+                .checked_add(nbytes)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose v2 null bitmap"))?;
+            let bm_bytes = &raw[1..end];
+            let mut out = MutableBitmap::with_capacity(active_rows.len());
+            let mut any_null = false;
+            let mut any_valid = false;
+            for &r in active_rows {
+                let idx = r as usize;
+                let valid = (bm_bytes[idx >> 3] & (1u8 << (idx & 7))) != 0;
+                out.push(valid);
+                if valid {
+                    any_valid = true;
+                } else {
+                    any_null = true;
+                }
+            }
+            if !any_null {
+                Ok((None, end, false))
+            } else if !any_valid {
+                Ok((Some(out.freeze()), end, true))
+            } else {
+                Ok((Some(out.freeze()), end, false))
+            }
         }
         _ => exn::bail!(IoError::data_corruption(
             "Invalid Goose v2 null header mode"
@@ -3583,6 +3684,43 @@ fn decode_dict_codes(
     Ok(buf.freeze())
 }
 
+fn decode_dict_codes_selected(
+    body: &[u8],
+    num_rows: usize,
+    dict_len: usize,
+    active_rows: &[u32],
+    tmp: &mut Vec<u64>,
+) -> Result<AlignedBuffer<u32>, IoError> {
+    if body.is_empty() {
+        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
+    }
+    let bw = body[0];
+    if bw > 32 {
+        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
+    }
+    let needed = if bw == 0 {
+        0
+    } else {
+        num_rows
+            .checked_mul(usize::from(bw))
+            .ok_or_else(|| IoError::data_corruption("DictBitPack bit count overflow"))?
+            .div_ceil(8)
+    };
+    if 1 + needed > body.len() {
+        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
+    }
+    unpack_u64_selected(&body[1..], active_rows, bw, tmp);
+    let mut buf = MutableBuffer::<u32>::with_capacity(active_rows.len());
+    buf.resize(active_rows.len(), 0);
+    for (dst, &code) in buf.iter_mut().zip(tmp.iter()) {
+        if code as usize >= dict_len {
+            exn::bail!(IoError::data_corruption("DictBitPack code out of bounds"));
+        }
+        *dst = code as u32;
+    }
+    Ok(buf.freeze())
+}
+
 fn decode_plain_bytes_to_vector(
     body: &[u8],
     num_rows: usize,
@@ -3696,6 +3834,8 @@ fn decode_plain_bytes_to_vector(
 pub(super) struct PageDecodeScratch {
     pub(super) tmp_u64: Vec<u64>,
     pub(super) tmp_i64: Vec<i64>,
+    pub(super) fsst_slab: Vec<u8>,
+    pub(super) fsst_spans: Vec<(usize, usize, usize)>,
 }
 
 impl PageDecodeScratch {
@@ -3703,6 +3843,8 @@ impl PageDecodeScratch {
         Self {
             tmp_u64: Vec::with_capacity(V2_PAGE_ROWS),
             tmp_i64: Vec::with_capacity(V2_PAGE_ROWS),
+            fsst_slab: Vec::new(),
+            fsst_spans: Vec::with_capacity(V2_PAGE_ROWS),
         }
     }
 }
@@ -4221,9 +4363,400 @@ pub(super) fn decode_v2_page(
     }
 }
 
+/// Decodes ONLY the sorted row positions in `active_rows` from an uncompressed Goose v2 page
+/// directly into a dense `active_rows.len()`-row `goose_vector::Vector`.
+///
+/// For random-access encodings (`Constant`, `DictBitPack`, `ForBitPack`, `Plain` fixed-width/bool,
+/// `Fsst`), skips unpacking and materializing filtered-out rows. Sequential encodings
+/// (`DeltaBitPack`, `Rle`, `SubBlocks`, `Frame`, and plain variable-width) decode the page and
+/// gather `active_rows`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Selective page decoder mirrors decode_v2_page with explicit active row indices"
+)]
+pub(super) fn decode_v2_page_selected(
+    raw: &[u8],
+    entry: &PageEntry,
+    field: &Field,
+    narrow_decimal_i64: bool,
+    dict: Option<&Arc<Vector>>,
+    fsst: Option<&FsstTable>,
+    active_rows: &[u32],
+    scratch: &mut PageDecodeScratch,
+) -> Result<Vector, IoError> {
+    let num_rows = entry.num_rows as usize;
+    let out_rows = active_rows.len();
+    if matches!(
+        entry.encoding,
+        PageEncoding::DeltaBitPack
+            | PageEncoding::Rle
+            | PageEncoding::SubBlocks
+            | PageEncoding::Frame
+    ) {
+        let full = decode_v2_page(raw, entry, field, narrow_decimal_i64, dict, fsst, scratch)?;
+        return Ok(full.take(active_rows));
+    }
+
+    let (nulls, body_start, all_null) = decode_null_header_selected(raw, num_rows, active_rows)?;
+    if all_null {
+        return Ok(Vector::Constant(ConstantVector {
+            value: ScalarValue::Null(field.data_type.clone()),
+            len: out_rows,
+        }));
+    }
+    let body = &raw[body_start..];
+    let int_kind = match &field.data_type {
+        DataType::Decimal(p, s) if narrow_decimal_i64 => Some(IntLikeKind::NarrowDecimal(*p, *s)),
+        dt => IntLikeKind::from_data_type(dt),
+    };
+
+    match entry.encoding {
+        PageEncoding::Constant => {
+            if let Some(kind) = int_kind {
+                if body.len() < 8 {
+                    exn::bail!(IoError::data_corruption("Truncated Constant int page"));
+                }
+                let v = i64::from_le_bytes(body[0..8].try_into().unwrap());
+                if nulls.is_none() {
+                    return Ok(Vector::Constant(ConstantVector {
+                        value: kind.to_scalar(v),
+                        len: out_rows,
+                    }));
+                }
+                scratch.tmp_i64.clear();
+                scratch.tmp_i64.resize(out_rows, v);
+                return Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls));
+            }
+            match &field.data_type {
+                DataType::Decimal(p, s) => {
+                    if body.len() < 16 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Decimal page"));
+                    }
+                    let v = i128::from_le_bytes(body[0..16].try_into().unwrap());
+                    if nulls.is_none() {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Decimal128(v, *p, *s),
+                            len: out_rows,
+                        }))
+                    } else {
+                        let mut b = MutableBuffer::<i128>::with_capacity(out_rows);
+                        b.resize(out_rows, v);
+                        Ok(Vector::Flat(FlatVector::Decimal128 {
+                            values: b.freeze(),
+                            precision: *p,
+                            scale: *s,
+                            nulls,
+                        }))
+                    }
+                }
+                DataType::UInt64 => {
+                    if body.len() < 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant UInt64 page"));
+                    }
+                    let v = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    if nulls.is_none() {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::UInt64(v),
+                            len: out_rows,
+                        }))
+                    } else {
+                        let mut b = MutableBuffer::<u64>::with_capacity(out_rows);
+                        b.resize(out_rows, v);
+                        Ok(Vector::Flat(FlatVector::UInt64 {
+                            values: b.freeze(),
+                            nulls,
+                        }))
+                    }
+                }
+                DataType::Float32 => {
+                    if body.len() < 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Float32 page"));
+                    }
+                    let v =
+                        f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap())) as f32;
+                    if nulls.is_none() {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Float32(v),
+                            len: out_rows,
+                        }))
+                    } else {
+                        let mut b = MutableBuffer::<f32>::with_capacity(out_rows);
+                        b.resize(out_rows, v);
+                        Ok(Vector::Flat(FlatVector::Float32 {
+                            values: b.freeze(),
+                            nulls,
+                        }))
+                    }
+                }
+                DataType::Float64 => {
+                    if body.len() < 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Float64 page"));
+                    }
+                    let v = f64::from_bits(u64::from_le_bytes(body[0..8].try_into().unwrap()));
+                    if nulls.is_none() {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Float64(v),
+                            len: out_rows,
+                        }))
+                    } else {
+                        let mut b = MutableBuffer::<f64>::with_capacity(out_rows);
+                        b.resize(out_rows, v);
+                        Ok(Vector::Flat(FlatVector::Float64 {
+                            values: b.freeze(),
+                            nulls,
+                        }))
+                    }
+                }
+                DataType::Boolean => {
+                    if body.is_empty() {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Bool page"));
+                    }
+                    let v = body[0] != 0;
+                    if nulls.is_none() {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Boolean(v),
+                            len: out_rows,
+                        }))
+                    } else {
+                        let bm = if v {
+                            Bitmap::new_all_set(out_rows)
+                        } else {
+                            Bitmap::new_all_unset(out_rows)
+                        };
+                        Ok(Vector::Flat(FlatVector::Boolean {
+                            values: bm,
+                            nulls,
+                            len: out_rows,
+                        }))
+                    }
+                }
+                DataType::Utf8 => {
+                    if body.len() < 4 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Utf8 page"));
+                    }
+                    let slen = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                    if 4 + slen > body.len() {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Utf8 payload"));
+                    }
+                    let s = std::str::from_utf8(&body[4..4 + slen])
+                        .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Constant page"))?;
+                    if let Some(bm) = &nulls {
+                        let mut b = StringViewBuilder::with_capacity(out_rows);
+                        for i in 0..out_rows {
+                            if bm.is_set(i) {
+                                b.try_append_str(s).map_err(IoError::from_vector)?;
+                            } else {
+                                b.append_null();
+                            }
+                        }
+                        Ok(Vector::Flat(b.finish()))
+                    } else {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Utf8(s.to_owned()),
+                            len: out_rows,
+                        }))
+                    }
+                }
+                DataType::Binary => {
+                    if body.len() < 4 {
+                        exn::bail!(IoError::data_corruption("Truncated Constant Binary page"));
+                    }
+                    let slen = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                    if 4 + slen > body.len() {
+                        exn::bail!(IoError::data_corruption(
+                            "Truncated Constant Binary payload"
+                        ));
+                    }
+                    let bytes = &body[4..4 + slen];
+                    if let Some(bm) = &nulls {
+                        let mut b = BinaryViewBuilder::with_capacity(out_rows);
+                        for i in 0..out_rows {
+                            if bm.is_set(i) {
+                                b.try_append(bytes).map_err(IoError::from_vector)?;
+                            } else {
+                                b.append_null();
+                            }
+                        }
+                        Ok(Vector::Flat(b.finish()))
+                    } else {
+                        Ok(Vector::Constant(ConstantVector {
+                            value: ScalarValue::Binary(bytes.to_vec()),
+                            len: out_rows,
+                        }))
+                    }
+                }
+                _ => exn::bail!(IoError::data_corruption("Unsupported Constant page type")),
+            }
+        }
+        PageEncoding::DictBitPack => {
+            let dict_vec = dict.ok_or_else(|| {
+                IoError::data_corruption("Missing dictionary for DictBitPack page")
+            })?;
+            let indices = decode_dict_codes_selected(
+                body,
+                num_rows,
+                dict_vec.len(),
+                active_rows,
+                &mut scratch.tmp_u64,
+            )?;
+            Ok(materialize_dict_vector(dict_vec, indices, nulls))
+        }
+        PageEncoding::ForBitPack => {
+            if field.data_type == DataType::UInt64 {
+                if body.len() < 9 {
+                    exn::bail!(IoError::data_corruption("Truncated UInt64 FOR page"));
+                }
+                let min_v = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let bw = body[8];
+                if bw > 64 {
+                    exn::bail!(IoError::data_corruption("Invalid UInt64 FOR bit width"));
+                }
+                check_packed_bytes(body.len(), 9, num_rows, bw)?;
+                unpack_u64_selected(&body[9..], active_rows, bw, &mut scratch.tmp_u64);
+                let mut b = MutableBuffer::<u64>::with_capacity(out_rows);
+                b.resize(out_rows, 0);
+                for (d, &delta) in b.iter_mut().zip(scratch.tmp_u64.iter()) {
+                    *d = min_v.wrapping_add(delta);
+                }
+                return Ok(Vector::Flat(FlatVector::UInt64 {
+                    values: b.freeze(),
+                    nulls,
+                }));
+            }
+            let kind = int_kind
+                .ok_or_else(|| IoError::data_corruption("ForBitPack page on non-integer type"))?;
+            if body.len() < 9 {
+                exn::bail!(IoError::data_corruption("Truncated FOR page header"));
+            }
+            let min_v = i64::from_le_bytes(body[0..8].try_into().unwrap());
+            let bw = body[8];
+            if bw > 64 {
+                exn::bail!(IoError::data_corruption("Invalid FOR bit width"));
+            }
+            check_packed_bytes(body.len(), 9, num_rows, bw)?;
+            unpack_u64_selected(&body[9..], active_rows, bw, &mut scratch.tmp_u64);
+            scratch.tmp_i64.clear();
+            scratch.tmp_i64.extend(
+                scratch
+                    .tmp_u64
+                    .iter()
+                    .map(|&d| (min_v as u64).wrapping_add(d) as i64),
+            );
+            Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls))
+        }
+        PageEncoding::Fsst => {
+            if field.data_type != DataType::Utf8 {
+                exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
+            }
+            let tbl =
+                fsst.ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
+            decode_utf8_fsst_selected_to_vector(
+                body,
+                num_rows,
+                nulls,
+                active_rows,
+                tbl,
+                &mut scratch.tmp_u64,
+            )
+        }
+        PageEncoding::Plain => {
+            if let Some(kind) = int_kind {
+                if body.len() < num_rows * 8 {
+                    exn::bail!(IoError::data_corruption("Truncated Plain int page"));
+                }
+                scratch.tmp_i64.clear();
+                scratch.tmp_i64.reserve(out_rows);
+                for &r in active_rows {
+                    let off = (r as usize) * 8;
+                    scratch
+                        .tmp_i64
+                        .push(i64::from_le_bytes(body[off..off + 8].try_into().unwrap()));
+                }
+                return Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls));
+            }
+            match &field.data_type {
+                DataType::Decimal(p, s) => {
+                    if body.len() < num_rows * 16 {
+                        exn::bail!(IoError::data_corruption("Truncated Plain Decimal page"));
+                    }
+                    let mut b = MutableBuffer::<i128>::with_capacity(out_rows);
+                    b.resize(out_rows, 0);
+                    for (dst, &r) in b.iter_mut().zip(active_rows) {
+                        let off = (r as usize) * 16;
+                        *dst = i128::from_le_bytes(body[off..off + 16].try_into().unwrap());
+                    }
+                    Ok(Vector::Flat(FlatVector::Decimal128 {
+                        values: b.freeze(),
+                        precision: *p,
+                        scale: *s,
+                        nulls,
+                    }))
+                }
+                DataType::Float32 => {
+                    if body.len() < num_rows * 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Plain Float32 page"));
+                    }
+                    let mut b = MutableBuffer::<f32>::with_capacity(out_rows);
+                    b.resize(out_rows, 0.0);
+                    for (dst, &r) in b.iter_mut().zip(active_rows) {
+                        let off = (r as usize) * 8;
+                        *dst = f64::from_le_bytes(body[off..off + 8].try_into().unwrap()) as f32;
+                    }
+                    Ok(Vector::Flat(FlatVector::Float32 {
+                        values: b.freeze(),
+                        nulls,
+                    }))
+                }
+                DataType::Float64 => {
+                    if body.len() < num_rows * 8 {
+                        exn::bail!(IoError::data_corruption("Truncated Plain Float64 page"));
+                    }
+                    let mut b = MutableBuffer::<f64>::with_capacity(out_rows);
+                    b.resize(out_rows, 0.0);
+                    for (dst, &r) in b.iter_mut().zip(active_rows) {
+                        let off = (r as usize) * 8;
+                        *dst = f64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+                    }
+                    Ok(Vector::Flat(FlatVector::Float64 {
+                        values: b.freeze(),
+                        nulls,
+                    }))
+                }
+                DataType::Boolean => {
+                    let nbytes = num_rows.div_ceil(8);
+                    if body.len() < nbytes {
+                        exn::bail!(IoError::data_corruption("Truncated Plain Bool page"));
+                    }
+                    let mut bm = MutableBitmap::with_capacity(out_rows);
+                    for &r in active_rows {
+                        let idx = r as usize;
+                        bm.push((body[idx >> 3] & (1u8 << (idx & 7))) != 0);
+                    }
+                    Ok(Vector::Flat(FlatVector::Boolean {
+                        values: bm.freeze(),
+                        nulls,
+                        len: out_rows,
+                    }))
+                }
+                DataType::Utf8 | DataType::Binary => {
+                    let full =
+                        decode_v2_page(raw, entry, field, narrow_decimal_i64, dict, fsst, scratch)?;
+                    Ok(full.take(active_rows))
+                }
+                _ => exn::bail!(IoError::data_corruption("Unsupported Plain page type")),
+            }
+        }
+        PageEncoding::DeltaBitPack
+        | PageEncoding::Rle
+        | PageEncoding::SubBlocks
+        | PageEncoding::Frame => unreachable!("handled above"),
+    }
+}
+
 /// Evaluates `EarlyPredicate`s on a Goose v2 page, using encoded-domain fast paths for FSST
-/// (`Eq` and prefix `Like`) and DictBitPack (dictionary-level bitmask cached per stripe) before
-/// falling back to full page decode. Returns `(selection, optional_decoded_vector)`.
+/// (`Eq`, prefix `Like`, and slab-matched `Like`/`NotLike`) and DictBitPack (dictionary-level
+/// bitmask cached per stripe, with sparse active-row unpacking) before falling back to selective
+/// or full page decode. Returns `(selection, optional_decoded_vector)`.
 #[expect(
     clippy::too_many_arguments,
     reason = "Page predicate evaluator takes explicit metadata and scratch buffers without extra allocation"
@@ -4243,7 +4776,7 @@ pub(super) fn eval_v2_page_predicates(
 ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
     let num_rows = entry.num_rows as usize;
 
-    // Fast path 1: FSST encoded-domain Eq & prefix LIKE without decoding strings!
+    // Fast path 1: FSST encoded-domain Eq, prefix LIKE, and zero-StringView slab LIKE/NOT LIKE.
     if entry.encoding == PageEncoding::Fsst && field.data_type == DataType::Utf8 {
         if let Some(tbl) = fsst {
             let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
@@ -4286,9 +4819,44 @@ pub(super) fn eval_v2_page_predicates(
                                     return Ok((next, None));
                                 }
                                 cur_sel = Some(next);
+                            } else if !need_output_vector {
+                                let next = eval_fsst_like_page(
+                                    body,
+                                    num_rows,
+                                    nulls.as_ref(),
+                                    cur_sel.as_ref(),
+                                    tbl,
+                                    pat,
+                                    false,
+                                    &mut scratch.tmp_u64,
+                                    &mut scratch.fsst_slab,
+                                    &mut scratch.fsst_spans,
+                                )?;
+                                if next.active_count() == 0 {
+                                    return Ok((next, None));
+                                }
+                                cur_sel = Some(next);
                             } else {
                                 residual.push(pred);
                             }
+                        }
+                        EarlyPredicate::NotLike(pat) if !need_output_vector => {
+                            let next = eval_fsst_like_page(
+                                body,
+                                num_rows,
+                                nulls.as_ref(),
+                                cur_sel.as_ref(),
+                                tbl,
+                                pat,
+                                true,
+                                &mut scratch.tmp_u64,
+                                &mut scratch.fsst_slab,
+                                &mut scratch.fsst_spans,
+                            )?;
+                            if next.active_count() == 0 {
+                                return Ok((next, None));
+                            }
+                            cur_sel = Some(next);
                         }
                         _ => residual.push(pred),
                     }
@@ -4323,6 +4891,65 @@ pub(super) fn eval_v2_page_predicates(
             let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
             if !all_null {
                 let body = &raw[body_start..];
+                if !need_output_vector {
+                    if body.is_empty() {
+                        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
+                    }
+                    let bw = body[0];
+                    if bw > 32 {
+                        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
+                    }
+                    let needed = if bw == 0 {
+                        0
+                    } else {
+                        num_rows
+                            .checked_mul(usize::from(bw))
+                            .ok_or_else(|| {
+                                IoError::data_corruption("DictBitPack bit count overflow")
+                            })?
+                            .div_ceil(8)
+                    };
+                    if 1 + needed > body.len() {
+                        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
+                    }
+                    let dict_len = dict_vec.len();
+                    let mut bits = MutableBitmap::new_all_unset(num_rows);
+                    if let Some(active) =
+                        initial_active.filter(|s| s.active_count().saturating_mul(4) < num_rows)
+                    {
+                        let active_rows = active.to_indices();
+                        unpack_u64_selected(&body[1..], &active_rows, bw, &mut scratch.tmp_u64);
+                        for (&r, &code) in active_rows.iter().zip(scratch.tmp_u64.iter()) {
+                            let c = code as usize;
+                            if c >= dict_len {
+                                exn::bail!(IoError::data_corruption(
+                                    "DictBitPack code out of bounds"
+                                ));
+                            }
+                            let idx = r as usize;
+                            if nulls.as_ref().is_none_or(|n| n.is_set(idx)) && mask[c] {
+                                bits.set(idx);
+                            }
+                        }
+                    } else {
+                        unpack_u64_lanes(&body[1..], num_rows, bw, &mut scratch.tmp_u64);
+                        for (i, &code) in scratch.tmp_u64.iter().enumerate() {
+                            let c = code as usize;
+                            if c >= dict_len {
+                                exn::bail!(IoError::data_corruption(
+                                    "DictBitPack code out of bounds"
+                                ));
+                            }
+                            if initial_active.is_none_or(|s| s.is_selected(i))
+                                && nulls.as_ref().is_none_or(|n| n.is_set(i))
+                                && mask[c]
+                            {
+                                bits.set(i);
+                            }
+                        }
+                    }
+                    return Ok((SelectivityVector::from_bitmap(bits.freeze()), None));
+                }
                 let indices =
                     decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
                 let mut bits = MutableBitmap::new_all_unset(num_rows);
@@ -4335,12 +4962,43 @@ pub(super) fn eval_v2_page_predicates(
                     }
                 }
                 let sel = SelectivityVector::from_bitmap(bits.freeze());
-                let vec = if need_output_vector && sel.active_count() > 0 {
+                let vec = if sel.active_count() > 0 {
                     Some(materialize_dict_vector(dict_vec, indices, nulls))
                 } else {
                     None
                 };
                 return Ok((sel, vec));
+            }
+        }
+    }
+
+    // Fast path 3: Unprojected sparse predicate evaluation — decode ONLY active rows.
+    if !need_output_vector {
+        if let Some(active) = initial_active {
+            let active_cnt = active.active_count();
+            if active_cnt == 0 {
+                return Ok((SelectivityVector::empty(num_rows), None));
+            }
+            if active_cnt.saturating_mul(4) < num_rows {
+                let active_rows = active.to_indices();
+                let dense_vec = decode_v2_page_selected(
+                    raw,
+                    entry,
+                    field,
+                    narrow_decimal_i64,
+                    dict,
+                    fsst,
+                    &active_rows,
+                    scratch,
+                )?;
+                let dense_sel = eval_early_predicates(preds, &dense_vec, None)?;
+                let mut bits = MutableBitmap::new_all_unset(num_rows);
+                for (slot, &row_idx) in active_rows.iter().enumerate() {
+                    if dense_sel.is_selected(slot) {
+                        bits.set(row_idx as usize);
+                    }
+                }
+                return Ok((SelectivityVector::from_bitmap(bits.freeze()), None));
             }
         }
     }

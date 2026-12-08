@@ -100,6 +100,7 @@ use fsst::FsstTable;
 use paged::decode_dict_vector;
 use paged::decode_sub_block_raw;
 use paged::decode_v2_page;
+use paged::decode_v2_page_selected;
 use paged::eval_v2_page_predicates;
 use paged::page_pruned_by_predicates;
 use paged::precompute_dict_pred_mask;
@@ -2765,6 +2766,13 @@ impl GooseTableSource {
 
         for (slot, (p_idx, sel, mut decoded_cols)) in active_pages.into_iter().enumerate() {
             let (row_start, p_rows) = page_row_starts[p_idx];
+            if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
+                continue;
+            }
+            let sparse_indices: Option<Vec<u32>> = sel.as_ref().and_then(|s| {
+                let active = s.active_count();
+                (active < p_rows && active.saturating_mul(4) < p_rows).then(|| s.to_indices())
+            });
             for &col_idx in &payload_cols {
                 if let Some(meta) = &mut col_metas[col_idx] {
                     let entry = &meta.index.pages[p_idx];
@@ -2783,18 +2791,31 @@ impl GooseTableSource {
                                     entry.codec,
                                 )?
                             };
-                            let vec = decode_v2_page(
-                                raw,
-                                entry,
-                                field,
-                                meta.narrow_decimal_i64,
-                                meta.dict.as_ref(),
-                                meta.fsst.as_deref(),
-                                &mut scratch,
-                            )?;
+                            let vec = if let Some(active_rows) = sparse_indices.as_deref() {
+                                decode_v2_page_selected(
+                                    raw,
+                                    entry,
+                                    field,
+                                    meta.narrow_decimal_i64,
+                                    meta.dict.as_ref(),
+                                    meta.fsst.as_deref(),
+                                    active_rows,
+                                    &mut scratch,
+                                )?
+                            } else {
+                                decode_v2_page(
+                                    raw,
+                                    entry,
+                                    field,
+                                    meta.narrow_decimal_i64,
+                                    meta.dict.as_ref(),
+                                    meta.fsst.as_deref(),
+                                    &mut scratch,
+                                )?
+                            };
                             if !field.nullable
                                 && vec.may_have_nulls()
-                                && (0..entry.num_rows as usize).any(|r| vec.is_null(r))
+                                && (0..vec.len()).any(|r| vec.is_null(r))
                             {
                                 exn::bail!(IoError::data_corruption(
                                     "Invalid null in a nonnullable Goose column"
@@ -2836,48 +2857,74 @@ impl GooseTableSource {
                                     ));
                                 }
                             }
-                            if parts.len() == 1 {
+                            let combined = if parts.len() == 1 {
                                 parts.pop().unwrap()
                             } else {
                                 let refs: Vec<&goose_vector::Vector> = parts.iter().collect();
                                 goose_vector::Vector::concat(&field.data_type, &refs)
                                     .map_err(IoError::from_vector)?
+                            };
+                            if let Some(active_rows) = sparse_indices.as_deref() {
+                                combined.take(active_rows)
+                            } else {
+                                combined
                             }
                         }
                     };
                     decoded_cols[col_idx] = Some(Arc::new(vec));
                 } else {
                     let full = legacy_cols[col_idx].as_ref().unwrap();
-                    decoded_cols[col_idx] = Some(Arc::new(full.slice(row_start, p_rows)));
+                    let sub = full.slice(row_start, p_rows);
+                    let vec = if let Some(active_rows) = sparse_indices.as_deref() {
+                        sub.take(active_rows)
+                    } else {
+                        sub
+                    };
+                    decoded_cols[col_idx] = Some(Arc::new(vec));
                 }
             }
-            let cols = morsel
-                .projection
-                .iter()
-                .map(|&i| decoded_cols[i].as_ref().expect("decoded column").clone())
-                .collect();
-            let mut batch = RowVector::new_with_rows(morsel.output_schema.clone(), cols, p_rows)
-                .map_err(IoError::from_vector)?;
-            let mut emit_direct = false;
-            if let Some(s) = sel {
-                let active = s.active_count();
-                if active == 0 {
-                    continue;
-                }
-                if active < p_rows {
-                    batch = batch.with_selection(s);
-                    if active.saturating_mul(4) < p_rows {
-                        // Sparse page (<25% selectivity): compact and coalesce with adjacent
-                        // sparse pages to avoid emitting tiny batches downstream.
-                        batch = batch.compact();
-                    } else {
+            let (batch, emit_direct) = if let Some(active_rows) = sparse_indices.as_deref() {
+                // Sparse page (<25% selectivity): payload columns are already decoded densely
+                // for `active_rows`; gather any already-decoded filter columns without building
+                // a full-page batch or calling `batch.compact()`.
+                let cols = morsel
+                    .projection
+                    .iter()
+                    .map(|&i| {
+                        let col = decoded_cols[i].as_ref().expect("decoded column");
+                        if evaluated_col[i] {
+                            Arc::new(col.take(active_rows))
+                        } else {
+                            col.clone()
+                        }
+                    })
+                    .collect();
+                let dense =
+                    RowVector::new_with_rows(morsel.output_schema.clone(), cols, active_rows.len())
+                        .map_err(IoError::from_vector)?;
+                (dense, false)
+            } else {
+                let cols = morsel
+                    .projection
+                    .iter()
+                    .map(|&i| decoded_cols[i].as_ref().expect("decoded column").clone())
+                    .collect();
+                let mut batch =
+                    RowVector::new_with_rows(morsel.output_schema.clone(), cols, p_rows)
+                        .map_err(IoError::from_vector)?;
+                let mut emit_direct = false;
+                if let Some(s) = sel {
+                    let active = s.active_count();
+                    if active < p_rows {
                         // High-selectivity page (>=25%): emit zero-copy with SelectionVector
                         // (matching Parquet), preserving DictionaryVector encodings and avoiding
                         // full-page compact() + RowVector::concat() copies.
+                        batch = batch.with_selection(s);
                         emit_direct = true;
                     }
                 }
-            }
+                (batch, emit_direct)
+            };
             if batch.active_rows() > 0 {
                 if emit_direct || (pending.is_empty() && batch.num_rows >= target_batch_rows) {
                     if !flush_pending(&mut pending, &mut pending_rows, on_batch)? {

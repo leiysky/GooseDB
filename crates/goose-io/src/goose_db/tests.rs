@@ -3108,6 +3108,392 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
 }
 
 #[test]
+fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::MutableBitmap;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("sparse_sel.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("filter_key", DataType::Int32, false),
+        Field::new("filter_dict", DataType::Utf8, false),
+        Field::new("for_i64", DataType::Int64, true),
+        Field::new("for_dec", DataType::Decimal(15, 2), true),
+        Field::new("for_u64", DataType::UInt64, false),
+        Field::new("dict_str", DataType::Utf8, true),
+        Field::new("dict_dec", DataType::Decimal(15, 2), false),
+        Field::new("fsst_str", DataType::Utf8, true),
+        Field::new("plain_f64", DataType::Float64, true),
+        Field::new("plain_bool", DataType::Boolean, true),
+        Field::new("const_i64", DataType::Int64, false),
+    ]));
+    let rows = 8_500usize;
+    let mut filter_keys = Vec::with_capacity(rows);
+    let mut filter_dicts = StringViewBuilder::with_capacity(rows);
+    let mut for_i64s = Vec::with_capacity(rows);
+    let mut for_i64_nulls = MutableBitmap::with_capacity(rows);
+    let mut for_decs = Vec::with_capacity(rows);
+    let mut for_dec_nulls = MutableBitmap::with_capacity(rows);
+    let mut for_u64s = Vec::with_capacity(rows);
+    let mut dict_strs = StringViewBuilder::with_capacity(rows);
+    let mut dict_decs = Vec::with_capacity(rows);
+    let mut fsst_strs = StringViewBuilder::with_capacity(rows);
+    let mut plain_f64s = Vec::with_capacity(rows);
+    let mut plain_f64_nulls = MutableBitmap::with_capacity(rows);
+    let mut plain_bools = MutableBitmap::with_capacity(rows);
+    let mut plain_bool_nulls = MutableBitmap::with_capacity(rows);
+    let mut const_i64s = Vec::with_capacity(rows);
+
+    for i in 0..rows {
+        filter_keys.push((i % 100) as i32);
+        filter_dicts
+            .try_append_str(match i % 3 {
+                0 => "MAIL",
+                1 => "SHIP",
+                _ => "AIR",
+            })
+            .unwrap();
+        let is_valid = i % 7 != 0;
+        for_i64_nulls.push(is_valid);
+        for_i64s.push(10_000 + ((i * 37) % 50_000) as i64);
+        for_dec_nulls.push(i % 11 != 0);
+        for_decs.push(i128::from(100_000 + ((i * 19) % 90_000) as i64));
+        for_u64s.push(1_000_000 + ((i * 13) % 40_000) as u64);
+        if i % 9 == 0 {
+            dict_strs.append_null();
+        } else {
+            dict_strs
+                .try_append_str(match i % 4 {
+                    0 => "URGENT",
+                    1 => "HIGH",
+                    2 => "MEDIUM",
+                    _ => "LOW",
+                })
+                .unwrap();
+        }
+        dict_decs.push(i128::from((i % 11) as i64));
+        if i % 13 == 0 {
+            fsst_strs.append_null();
+        } else if i % 5 == 0 {
+            fsst_strs.try_append_str("tiny").unwrap();
+        } else if i % 17 == 0 {
+            fsst_strs
+                .try_append_str(&format!("café résumé special order comment #{i:05}"))
+                .unwrap();
+        } else {
+            fsst_strs
+                .try_append_str(&format!(
+                    "furiously regular packages wake carefully along special requests #{i:05}"
+                ))
+                .unwrap();
+        }
+        plain_f64_nulls.push(i % 5 != 0);
+        plain_f64s.push((i as f64) * 1.25 + 0.5);
+        plain_bool_nulls.push(i % 6 != 0);
+        plain_bools.push(i % 2 == 0);
+        const_i64s.push(42);
+    }
+
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&filter_keys),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(filter_dicts.finish())),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&for_i64s),
+                nulls: Some(for_i64_nulls.freeze()),
+            })),
+            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&for_decs),
+                precision: 15,
+                scale: 2,
+                nulls: Some(for_dec_nulls.freeze()),
+            })),
+            Arc::new(Vector::Flat(FlatVector::UInt64 {
+                values: AlignedBuffer::from_slice(&for_u64s),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(dict_strs.finish())),
+            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&dict_decs),
+                precision: 15,
+                scale: 2,
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(fsst_strs.finish())),
+            Arc::new(Vector::Flat(FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(&plain_f64s),
+                nulls: Some(plain_f64_nulls.freeze()),
+            })),
+            Arc::new(Vector::Flat(FlatVector::Boolean {
+                values: plain_bools.freeze(),
+                nulls: Some(plain_bool_nulls.freeze()),
+                len: rows,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&const_i64s),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "mixed", &schema, std::slice::from_ref(&batch)).unwrap();
+
+    let db = inspect(&path);
+    let src = db.open_table("mixed", Some("mixed")).unwrap();
+    // ~1.3% selectivity across two predicates (filter_key < 4 AND filter_dict = 'MAIL'),
+    // projecting BOTH a filter column (`filter_dict`) and every payload encoding.
+    let f1 = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "filter_key".into(),
+            data_type: DataType::Int32,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int32(4))),
+        data_type: DataType::Boolean,
+    };
+    let f2 = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "filter_dict".into(),
+            data_type: DataType::Utf8,
+        }),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Utf8("MAIL".into()))),
+        data_type: DataType::Boolean,
+    };
+    let proj: Vec<usize> = (1..schema.len()).collect();
+    let (morsels, _) = src
+        .plan_morsels(Some(&proj), &[f1, f2], READ_BATCH_ROWS)
+        .unwrap();
+    let mut out_batches = Vec::new();
+    for m in &morsels {
+        src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+            assert!(
+                b.selection.is_none(),
+                "sparse selective decode should emit dense batches directly"
+            );
+            out_batches.push(b);
+            Ok(true)
+        })
+        .unwrap();
+    }
+    let expected_indices: Vec<usize> = (0..rows)
+        .filter(|&i| filter_keys[i] < 4 && i % 3 == 0)
+        .collect();
+    let mut actual_row = 0usize;
+    for b in &out_batches {
+        for r in 0..b.num_rows {
+            let src_idx = expected_indices[actual_row];
+            for (out_c, &src_c) in proj.iter().enumerate() {
+                assert_eq!(
+                    b.column(out_c).get_scalar(r),
+                    batch.column(src_c).get_scalar(src_idx),
+                    "mismatch at filtered row {actual_row} (src={src_idx}) col={src_c}"
+                );
+            }
+            actual_row += 1;
+        }
+    }
+    assert_eq!(actual_row, expected_indices.len());
+}
+
+#[test]
+fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("fsst_like.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("o_orderkey", DataType::Int64, false),
+        Field::new("o_comment", DataType::Utf8, true),
+    ]));
+    let rows = 4_500usize;
+    let mut keys = Vec::with_capacity(rows);
+    let mut comments = StringViewBuilder::with_capacity(rows);
+    let mut expected_like = Vec::new();
+    let mut expected_not_like = Vec::new();
+    for i in 0..rows {
+        let k = (i as i64) + 1;
+        keys.push(k);
+        if i % 29 == 0 {
+            comments.append_null();
+        } else if i % 17 == 0 {
+            let s = format!("unusual special pending requests for order #{i:05}");
+            comments.try_append_str(&s).unwrap();
+            expected_like.push(k);
+        } else if i % 23 == 0 {
+            let s = format!("café special naïve requests #{i:05}");
+            comments.try_append_str(&s).unwrap();
+            expected_like.push(k);
+        } else if i % 31 == 0 {
+            comments.try_append_str("short").unwrap();
+            expected_not_like.push(k);
+        } else {
+            let s = format!("regularly slyly ironic accounts wake carefully #{i:05}");
+            comments.try_append_str(&s).unwrap();
+            expected_not_like.push(k);
+        }
+    }
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&keys),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(comments.finish())),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "orders", &schema, &[batch]).unwrap();
+
+    let db = inspect(&path);
+    let src = db.open_table("orders", Some("orders")).unwrap();
+    let col_expr = || Expr::Column {
+        id: Default::default(),
+        qualifier: None,
+        name: "o_comment".into(),
+        data_type: DataType::Utf8,
+    };
+
+    // Unprojected LIKE '%special%requests%' hits eval_fsst_like_page (negated=false).
+    let like = Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            col_expr(),
+            Expr::Literal(ScalarValue::Utf8("%special%requests%".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    // Unprojected NOT LIKE '%special%requests%' (Q13 pattern) hits eval_fsst_like_page.
+    let not_like = Expr::UnaryExpr {
+        op: goose_ir::UnaryOp::Not,
+        expr: Box::new(like.clone()),
+        data_type: DataType::Boolean,
+    };
+    let (morsels, _) = src
+        .plan_morsels(Some(&[0]), &[not_like], READ_BATCH_ROWS)
+        .unwrap();
+    let mut got_not_like = Vec::new();
+    for m in &morsels {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_not_like.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(got_not_like, expected_not_like);
+
+    let (morsels_like, _) = src
+        .plan_morsels(Some(&[0]), std::slice::from_ref(&like), READ_BATCH_ROWS)
+        .unwrap();
+    let mut got_like = Vec::new();
+    for m in &morsels_like {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_like.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(got_like, expected_like);
+
+    // Projected LIKE '%special%requests%' verifies full decode + residual evaluation parity.
+    let (morsels_proj, _) = src
+        .plan_morsels(Some(&[0, 1]), &[like], READ_BATCH_ROWS)
+        .unwrap();
+    let mut got_proj = Vec::new();
+    for m in &morsels_proj {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_proj.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(got_proj, expected_like);
+
+    // Direct FsstTable::deserialize roundtrip without encoder tables: encode_one +
+    // eval_fsst_eq_page and invalid UTF-8 corruption rejection.
+    let samples: Vec<&[u8]> = (0..128)
+        .map(|i| {
+            if i % 2 == 0 {
+                b"regularly slyly ironic accounts wake carefully".as_slice()
+            } else {
+                b"unusual special pending requests for order".as_slice()
+            }
+        })
+        .collect();
+    let trained = fsst::FsstTable::train(&samples).expect("FSST train");
+    let raw_tbl = trained.serialize();
+    let deser = fsst::FsstTable::deserialize(&raw_tbl).expect("FSST deserialize");
+    let mut body = Vec::new();
+    let rows_in = [
+        b"unusual special pending requests for order".as_slice(),
+        b"regularly slyly ironic accounts wake carefully".as_slice(),
+    ];
+    fsst::encode_utf8_fsst_rows(rows_in.len(), |i| Some(rows_in[i]), &trained, &mut body);
+    let mut tmp = Vec::new();
+    let eq_sel = fsst::eval_fsst_eq_page(
+        &body,
+        rows_in.len(),
+        None,
+        None,
+        &deser,
+        rows_in[0],
+        &mut tmp,
+    )
+    .unwrap();
+    assert!(eq_sel.is_selected(0));
+    assert!(!eq_sel.is_selected(1));
+
+    // Invalid UTF-8 bytes encoded in FSST must return DataCorruption on decode & LIKE.
+    let mut bad_body = Vec::new();
+    let bad_rows = [b"\xFF\xFEinvalid".as_slice()];
+    fsst::encode_utf8_fsst_rows(1, |i| Some(bad_rows[i]), &trained, &mut bad_body);
+    let err = fsst::decode_utf8_fsst_to_vector(&bad_body, 1, None, &deser, &mut tmp)
+        .expect_err("invalid UTF-8 must error");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    let mut slab = Vec::new();
+    let mut spans = Vec::new();
+    let like_err = fsst::eval_fsst_like_page(
+        &bad_body,
+        1,
+        None,
+        None,
+        &deser,
+        "%invalid%",
+        false,
+        &mut tmp,
+        &mut slab,
+        &mut spans,
+    )
+    .expect_err("invalid UTF-8 in LIKE must error");
+    assert_eq!(like_err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
