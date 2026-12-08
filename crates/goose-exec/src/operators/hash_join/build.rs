@@ -476,60 +476,156 @@ fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVecto
     if workers <= 1 || batches.len() < 4 {
         return batches
             .into_iter()
-            .map(|b| b.compact())
+            .map(RowVector::into_compact)
             .filter(|b| b.num_rows > 0)
             .collect();
     }
+    // Move each batch out of its slot before compacting so uncompacted backing buffers
+    // are released as each worker finishes rather than remaining pinned until the whole map ends.
+    let slots: Vec<Mutex<Option<RowVector>>> =
+        batches.into_iter().map(|b| Mutex::new(Some(b))).collect();
     MorselThreadPool::global()
-        .map(batches.len(), workers, |i| batches[i].compact())
+        .map(slots.len(), workers, |i| {
+            slots[i]
+                .lock()
+                .take()
+                .expect("each batch slot visited once")
+                .into_compact()
+        })
         .into_iter()
         .filter(|b| b.num_rows > 0)
         .collect()
 }
 
-fn concat_projected_columns(
-    compacted: &[RowVector],
+fn concat_projected_columns_owned(
+    col_vecs: &mut [Vec<Arc<Vector>>],
     out_schema: Arc<Schema>,
     orig_cols: &[usize],
+    num_batches: usize,
     total_rows: usize,
     drivers: usize,
 ) -> exn::Result<RowVector, ExecError> {
     let workers = MorselThreadPool::effective_workers(total_rows, 8, drivers).min(orig_cols.len());
-    let concat = |slot: usize, drivers| {
-        let dt = &out_schema.field(slot).data_type;
-        let inputs: Vec<_> = compacted
-            .iter()
-            .map(|b| b.columns[orig_cols[slot]].as_ref())
-            .collect();
-        concat_column_fast(dt, &inputs, total_rows, drivers).map(Arc::new)
-    };
     // Prefer full within-column parallelism across all `drivers` when there are enough batches and
     // every column type supports `concat_column_fast` (saturating all cores even for 2-7 column
-    // tables with mixed Flat/Dictionary inputs without multiplying dictionary workspaces). Fall
-    // back to column-level parallelism for Flat-only tables with fewer batches than columns or
-    // unsupported types.
+    // tables with mixed Flat/Dictionary inputs without multiplying dictionary workspaces). This
+    // also frees each column's input buffers immediately after concatenation so peak memory adds
+    // only one column in flight instead of duplicating the entire build table.
     let all_within_parallel = (0..orig_cols.len())
         .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
     let use_column_parallel = workers > 1
-        && (!all_within_parallel || compacted.len() < workers)
-        && compacted.iter().all(|b| {
-            orig_cols
+        && (!all_within_parallel || num_batches < workers)
+        && orig_cols.iter().all(|&col| {
+            col_vecs[col]
                 .iter()
-                .all(|&col| matches!(b.columns[col].as_ref(), Vector::Flat(_)))
+                .all(|v| matches!(v.as_ref(), Vector::Flat(_)))
         });
     let cols = if use_column_parallel {
+        let slots: Vec<Mutex<Vec<Arc<Vector>>>> = orig_cols
+            .iter()
+            .map(|&col| Mutex::new(std::mem::take(&mut col_vecs[col])))
+            .collect();
         MorselThreadPool::global()
-            .map(orig_cols.len(), workers, |slot| concat(slot, 1))
+            .map(orig_cols.len(), workers, |slot| {
+                let dt = &out_schema.field(slot).data_type;
+                let inputs = std::mem::take(&mut *slots[slot].lock());
+                let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
+                let out = concat_column_fast(dt, &refs, total_rows, 1).map(Arc::new);
+                drop(refs);
+                drop(inputs);
+                out
+            })
             .into_iter()
             .collect::<exn::Result<_, _>>()?
     } else {
-        (0..orig_cols.len())
-            .map(|slot| concat(slot, drivers))
-            .collect::<exn::Result<_, _>>()?
+        let col_drivers = if MorselThreadPool::effective_workers(total_rows, 8, drivers) > 1 {
+            drivers
+        } else {
+            1
+        };
+        let mut cols = Vec::with_capacity(orig_cols.len());
+        for (slot, &orig) in orig_cols.iter().enumerate() {
+            let dt = &out_schema.field(slot).data_type;
+            let inputs = std::mem::take(&mut col_vecs[orig]);
+            let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
+            let out = concat_column_fast(dt, &refs, total_rows, col_drivers).map(Arc::new)?;
+            drop(refs);
+            drop(inputs);
+            cols.push(out);
+        }
+        cols
     };
     RowVector::new_with_rows(out_schema, cols, total_rows).map_err(ExecError::from_vector)
 }
 
+struct RightOutputPlan {
+    kept_orig: Vec<usize>,
+    right_col_map: Option<Vec<usize>>,
+    kept_schema: Arc<Schema>,
+}
+
+fn plan_right_output_columns(
+    build_schema: &Arc<Schema>,
+    right_output_indices: Option<&[usize]>,
+) -> exn::Result<RightOutputPlan, ExecError> {
+    let Some(r_idxs) = right_output_indices else {
+        let all_cols: Vec<usize> = (0..build_schema.len()).collect();
+        return Ok(RightOutputPlan {
+            kept_orig: all_cols,
+            right_col_map: None,
+            kept_schema: Arc::clone(build_schema),
+        });
+    };
+    let mut slot_map = vec![usize::MAX; build_schema.len()];
+    let mut kept_orig = Vec::new();
+    for &orig in r_idxs {
+        if orig < build_schema.len() && slot_map[orig] == usize::MAX {
+            slot_map[orig] = kept_orig.len();
+            kept_orig.push(orig);
+        }
+    }
+    let kept_schema = Arc::new(build_schema.project(&kept_orig).map_err(ExecError::from)?);
+    Ok(RightOutputPlan {
+        kept_orig,
+        right_col_map: Some(slot_map),
+        kept_schema,
+    })
+}
+
+fn transpose_needed_columns(
+    compacted: Vec<RowVector>,
+    num_cols: usize,
+    kept_orig: &[usize],
+    extra_key_cols: &[usize],
+) -> Vec<Vec<Arc<Vector>>> {
+    let num_batches = compacted.len();
+    let mut needed = vec![false; num_cols];
+    for &c in kept_orig {
+        needed[c] = true;
+    }
+    for &c in extra_key_cols {
+        needed[c] = true;
+    }
+    let mut col_vecs: Vec<Vec<Arc<Vector>>> = (0..num_cols)
+        .map(|c| {
+            if needed[c] {
+                Vec::with_capacity(num_batches)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    for batch in compacted {
+        for (c, vec) in batch.columns.into_iter().enumerate() {
+            if needed[c] {
+                col_vecs[c].push(vec);
+            }
+        }
+    }
+    col_vecs
+}
+
+#[cfg(test)]
 fn build_pruned_right_batch(
     compacted: &[RowVector],
     build_schema: &Arc<Schema>,
@@ -540,56 +636,40 @@ fn build_pruned_right_batch(
         rows.checked_add(batch.num_rows)
             .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
     })?;
-    // u32::MAX is the chain terminator and must never identify a row.
     if total_rows > super::EMPTY_BUCKET as usize {
         return Err(exn::Exn::new(ExecError::overflow(
             "Hash join build has too many rows for its row IDs",
         )));
     }
-    let Some(r_idxs) = right_output_indices else {
-        let build_batch = if compacted.is_empty() {
-            RowVector::empty(Arc::clone(build_schema))
-        } else if compacted.len() == 1 {
-            compacted[0].clone()
-        } else if MorselThreadPool::effective_workers(total_rows, 8, drivers) > 1 {
-            let all_cols: Vec<usize> = (0..build_schema.len()).collect();
-            concat_projected_columns(
-                compacted,
-                Arc::clone(build_schema),
-                &all_cols,
-                total_rows,
-                drivers,
-            )?
-        } else {
-            RowVector::concat(Arc::clone(build_schema), compacted)
-                .map_err(ExecError::from_vector)?
-        };
-        return Ok((build_batch, None, total_rows));
-    };
-
-    let mut slot_map = vec![usize::MAX; build_schema.len()];
-    let mut kept_orig = Vec::new();
-    for &orig in r_idxs {
-        if orig < build_schema.len() && slot_map[orig] == usize::MAX {
-            slot_map[orig] = kept_orig.len();
-            kept_orig.push(orig);
-        }
-    }
-    let kept_schema = Arc::new(build_schema.project(&kept_orig).map_err(ExecError::from)?);
+    let RightOutputPlan {
+        kept_orig,
+        right_col_map,
+        kept_schema,
+    } = plan_right_output_columns(build_schema, right_output_indices)?;
+    let num_batches = compacted.len();
     let build_batch = if total_rows == 0 {
         RowVector::empty(kept_schema)
     } else if kept_orig.is_empty() {
         RowVector::new_with_rows(kept_schema, vec![], total_rows).map_err(ExecError::from_vector)?
-    } else if compacted.len() == 1 {
+    } else if num_batches == 1 {
         let cols: Vec<Arc<Vector>> = kept_orig
             .iter()
             .map(|&ci| Arc::clone(&compacted[0].columns[ci]))
             .collect();
         RowVector::new_with_rows(kept_schema, cols, total_rows).map_err(ExecError::from_vector)?
     } else {
-        concat_projected_columns(compacted, kept_schema, &kept_orig, total_rows, drivers)?
+        let mut col_vecs =
+            transpose_needed_columns(compacted.to_vec(), build_schema.len(), &kept_orig, &[]);
+        concat_projected_columns_owned(
+            &mut col_vecs,
+            kept_schema,
+            &kept_orig,
+            num_batches,
+            total_rows,
+            drivers,
+        )?
     };
-    Ok((build_batch, Some(slot_map), total_rows))
+    Ok((build_batch, right_col_map, total_rows))
 }
 
 fn try_build_typed_exact_rf(
@@ -1052,9 +1132,163 @@ impl HashJoinTable {
             let _phase = goose_ir::timeline::phase("compact input");
             compact_batches_fast(batches, drivers)
         };
-        let (build_batch, right_col_map, n) = {
-            let _phase = goose_ir::timeline::phase("copy build columns");
-            build_pruned_right_batch(&compacted, &build_schema, right_output_indices, drivers)?
+        let n = compacted.iter().try_fold(0usize, |rows, batch| {
+            rows.checked_add(batch.num_rows)
+                .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
+        })?;
+        // u32::MAX is the chain terminator and must never identify a row.
+        if n > super::EMPTY_BUCKET as usize {
+            return Err(exn::Exn::new(ExecError::overflow(
+                "Hash join build has too many rows for its row IDs",
+            )));
+        }
+
+        let key_ordinal = |key: &Expr| {
+            let expr = match key {
+                Expr::Alias { expr, .. } => expr.as_ref(),
+                other => other,
+            };
+            if let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = expr
+            {
+                build_schema.resolve_column(*id, qualifier.as_deref(), name)
+            } else {
+                None
+            }
+        };
+        let build_key_col = match build_key_exprs {
+            [key] => key_ordinal(key),
+            _ => None,
+        };
+        let RightOutputPlan {
+            kept_orig,
+            right_col_map,
+            kept_schema,
+        } = plan_right_output_columns(&build_schema, right_output_indices)?;
+
+        let needs_keys = n > 0 && join_type != JoinType::Cross;
+        let key_ordinals: Vec<Option<usize>> = if needs_keys {
+            build_key_exprs.iter().map(key_ordinal).collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pre-evaluate only non-column key expressions (rare) before draining `compacted`
+        // column-by-column. Bare-column keys either reuse `build_batch` or drain directly
+        // from `col_vecs` without keeping the full `compacted` table alive.
+        let mut pre_eval_keys: Vec<Option<Arc<Vector>>> = vec![None; key_ordinals.len()];
+        if needs_keys && key_ordinals.iter().any(Option::is_none) {
+            let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+            let pool = MorselThreadPool::global();
+            let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
+            for (ki, ke) in build_key_exprs.iter().enumerate() {
+                if key_ordinals[ki].is_some() {
+                    continue;
+                }
+                let vec = if compacted.len() == 1 {
+                    eval_expr(ke, &compacted[0])?
+                } else {
+                    let parts = pool
+                        .map(compacted.len(), key_drivers, |i| {
+                            eval_expr(ke, &compacted[i])
+                        })
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let dt = parts[0].data_type();
+                    let refs: Vec<&Vector> = parts.iter().map(|v| v.as_ref()).collect();
+                    Arc::new(concat_column_fast(&dt, &refs, n, drivers)?)
+                };
+                pre_eval_keys[ki] = Some(vec);
+            }
+        }
+
+        // Bare-column build keys not retained in `build_batch` (pruned from output).
+        let mut extra_key_cols: Vec<usize> = Vec::new();
+        for &ord in &key_ordinals {
+            if let Some(orig) = ord {
+                let in_output = right_col_map
+                    .as_ref()
+                    .map_or(orig < build_schema.len(), |map| map[orig] != usize::MAX);
+                if !in_output && !extra_key_cols.contains(&orig) {
+                    extra_key_cols.push(orig);
+                }
+            }
+        }
+
+        let num_batches = compacted.len();
+        let (build_batch, extra_key_map) = if n == 0 {
+            drop(compacted);
+            (RowVector::empty(kept_schema), TableMap::default())
+        } else if num_batches == 1 {
+            let single = compacted.into_iter().next().expect("single batch");
+            let build_batch = if right_col_map.is_none() {
+                single.clone()
+            } else if kept_orig.is_empty() {
+                RowVector::new_with_rows(kept_schema, vec![], n).map_err(ExecError::from_vector)?
+            } else {
+                let cols: Vec<Arc<Vector>> = kept_orig
+                    .iter()
+                    .map(|&ci| Arc::clone(&single.columns[ci]))
+                    .collect();
+                RowVector::new_with_rows(kept_schema, cols, n).map_err(ExecError::from_vector)?
+            };
+            let mut extra =
+                TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
+            for orig in extra_key_cols {
+                extra.insert(orig, Arc::clone(&single.columns[orig]));
+            }
+            (build_batch, extra)
+        } else {
+            // Consume `compacted` into independent column vectors, immediately dropping unused
+            // columns, then drain each output and pruned-key column one at a time so input
+            // buffers are freed column-by-column instead of holding two full table copies.
+            let mut col_vecs = transpose_needed_columns(
+                compacted,
+                build_schema.len(),
+                &kept_orig,
+                &extra_key_cols,
+            );
+            let build_batch = {
+                let _phase = goose_ir::timeline::phase("copy build columns");
+                if kept_orig.is_empty() {
+                    RowVector::new_with_rows(kept_schema, vec![], n)
+                        .map_err(ExecError::from_vector)?
+                } else {
+                    concat_projected_columns_owned(
+                        &mut col_vecs,
+                        kept_schema,
+                        &kept_orig,
+                        num_batches,
+                        n,
+                        drivers,
+                    )?
+                }
+            };
+            let mut extra =
+                TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
+            if !extra_key_cols.is_empty() {
+                let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                let key_drivers = if MorselThreadPool::effective_workers(n, 8, drivers) > 1 {
+                    drivers
+                } else {
+                    1
+                };
+                for orig in extra_key_cols {
+                    let dt = &build_schema.field(orig).data_type;
+                    let inputs = std::mem::take(&mut col_vecs[orig]);
+                    let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
+                    let out = Arc::new(concat_column_fast(dt, &refs, n, key_drivers)?);
+                    drop(refs);
+                    drop(inputs);
+                    extra.insert(orig, out);
+                }
+            }
+            drop(col_vecs);
+            (build_batch, extra)
         };
 
         let matched_bytes = if matches!(join_type, JoinType::Right | JoinType::Full) {
@@ -1073,7 +1307,7 @@ impl HashJoinTable {
             Vec::new()
         };
 
-        if n == 0 || join_type == JoinType::Cross {
+        if !needs_keys {
             let reservation = reservation.finish(payload_bytes)?;
             if flow_build_bytes != 0 {
                 metrics.add_bytes_in(flow_build_bytes);
@@ -1099,52 +1333,24 @@ impl HashJoinTable {
             });
         }
 
-        let key_ordinal = |key: &Expr| {
-            let expr = match key {
-                Expr::Alias { expr, .. } => expr.as_ref(),
-                other => other,
-            };
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = expr
-            {
-                build_schema.resolve_column(*id, qualifier.as_deref(), name)
-            } else {
-                None
-            }
-        };
-        let build_key_col = match build_key_exprs {
-            [key] => key_ordinal(key),
-            _ => None,
-        };
-
-        let keys_phase = goose_ir::timeline::phase("evaluate build keys");
         let mut build_keys = Vec::with_capacity(build_key_exprs.len());
-        for ke in build_key_exprs {
-            let slot = key_ordinal(ke).map(|i| right_col_map.as_ref().map_or(i, |map| map[i]));
-            if let Some(col) = slot.and_then(|slot| build_batch.columns.get(slot)) {
-                build_keys.push(Arc::clone(col));
-            } else if compacted.len() == 1 {
-                build_keys.push(eval_expr(ke, &compacted[0])?);
+        for (ki, ord) in key_ordinals.into_iter().enumerate() {
+            if let Some(vec) = pre_eval_keys[ki].take() {
+                build_keys.push(vec);
             } else {
-                let pool = MorselThreadPool::global();
-                let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
-                let parts = pool
-                    .map(compacted.len(), key_drivers, |i| {
-                        eval_expr(ke, &compacted[i])
-                    })
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?;
-                let dt = parts[0].data_type();
-                let refs: Vec<&Vector> = parts.iter().map(|v| v.as_ref()).collect();
-                build_keys.push(Arc::new(concat_column_fast(&dt, &refs, n, drivers)?));
+                let orig = ord.expect("column key ordinal");
+                let slot = right_col_map.as_ref().map_or(orig, |map| map[orig]);
+                if let Some(col) = build_batch.columns.get(slot) {
+                    build_keys.push(Arc::clone(col));
+                } else {
+                    let col = extra_key_map
+                        .get(&orig)
+                        .expect("pruned key column concatenated");
+                    build_keys.push(Arc::clone(col));
+                }
             }
         }
-        drop(compacted);
-        drop(keys_phase);
+        drop(extra_key_map);
         let lookup = {
             let _phase = goose_ir::timeline::phase("construct lookup");
             Lookup::build_reserved(

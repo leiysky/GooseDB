@@ -2845,3 +2845,250 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
     );
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[test]
+fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_modes() {
+    use goose_vector::Bitmap;
+    use goose_vector::SelectivityVector;
+
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+        Field::new("v0", DataType::Int64, false),
+        Field::new("v1", DataType::Decimal(15, 2), false),
+        Field::new("dead", DataType::Int64, false),
+    ]));
+
+    let make_batches = |with_selection: bool| {
+        let mut batches = Vec::new();
+        let mut weaks = Vec::new();
+        for b in 0..8_i32 {
+            let mut k0 = Vec::with_capacity(256);
+            let mut k1 = Vec::with_capacity(256);
+            let mut v0 = Vec::with_capacity(256);
+            let mut v1 = Vec::with_capacity(256);
+            let mut dead = Vec::with_capacity(256);
+            for r in 0..256_i32 {
+                let id = b * 256 + r;
+                k0.push(ScalarValue::Int32(id));
+                k1.push(ScalarValue::Int32(id * 3));
+                v0.push(ScalarValue::Int64(i64::from(id) * 10));
+                v1.push(ScalarValue::Decimal128(i128::from(id) * 100, 15, 2));
+                dead.push(ScalarValue::Int64(-i64::from(id)));
+            }
+            let cols: Vec<Arc<Vector>> = vec![
+                Arc::new(Vector::from_scalars(&DataType::Int32, &k0).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int32, &k1).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &v0).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Decimal(15, 2), &v1).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Int64, &dead).unwrap()),
+            ];
+            for c in &cols {
+                weaks.push(Arc::downgrade(c));
+            }
+            let mut rv = RowVector::new(build_schema.clone(), cols).unwrap();
+            if with_selection && b % 2 == 1 {
+                let mask: Vec<bool> = (0..256).map(|i| i % 2 == 0).collect();
+                rv = rv.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&mask)));
+            }
+            batches.push(rv);
+        }
+        (batches, weaks)
+    };
+
+    // 1. Multi-batch Right join with pruned key columns (k0, k1), unused column (dead), and mixed
+    //    SelectionVectors: verifies all input batch column Arcs are dropped and probe matches exact
+    //    rows.
+    let (batches, weaks) = make_batches(true);
+    let pool = MemoryPool::new(64 * 1024 * 1024);
+    let table = HashJoinTable::build_with_drivers_and_pool(
+        batches,
+        build_schema.clone(),
+        &[col("k0"), col("k1")],
+        JoinType::Right,
+        Some(&[2, 3]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(pool.clone()),
+        &[false, false],
+    )
+    .unwrap();
+    assert!(
+        weaks.iter().all(|w| w.strong_count() == 0),
+        "all multi-batch input column Arcs must be released after column-by-column drain"
+    );
+    assert_eq!(table.build_batch.columns.len(), 2);
+    assert_eq!(table.build_batch.num_rows, 4 * 256 + 4 * 128);
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("pk0", DataType::Int32, false),
+        Field::new("pk1", DataType::Int32, false),
+    ]));
+    // id=0 (in batch 0, kept), id=256 (batch 1 r=0, even -> kept), id=257 (batch 1 r=1, filtered).
+    let probe_batch = RowVector::new(
+        probe_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &[
+                        ScalarValue::Int32(0),
+                        ScalarValue::Int32(256),
+                        ScalarValue::Int32(257),
+                    ],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &[
+                        ScalarValue::Int32(0),
+                        ScalarValue::Int32(256 * 3),
+                        ScalarValue::Int32(257 * 3),
+                    ],
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("pk0", DataType::Int32, true),
+        Field::new("v0", DataType::Int64, true),
+        Field::new("v1", DataType::Decimal(15, 2), true),
+    ]));
+    let out_proj = (vec![0], vec![2, 3]);
+    let spec = ProbeSpec {
+        probe_keys: &[col("pk0"), col("pk1")],
+        residual_filter: None,
+        output_schema: &out_schema,
+        output_projection: Some(&out_proj),
+        batch_size: 4096,
+    };
+    let mut got = Vec::new();
+    let mut scratch = JoinProbeScratch::default();
+    table
+        .probe_with_scratch(&probe_batch, &spec, &mut scratch, |out| {
+            for r in out.active_indices() {
+                got.push((
+                    out.column(0).get_scalar(r),
+                    out.column(1).get_scalar(r),
+                    out.column(2).get_scalar(r),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (
+                ScalarValue::Int32(0),
+                ScalarValue::Int64(0),
+                ScalarValue::Decimal128(0, 15, 2),
+            ),
+            (
+                ScalarValue::Int32(256),
+                ScalarValue::Int64(2560),
+                ScalarValue::Decimal128(25600, 15, 2),
+            ),
+        ]
+    );
+    drop(table);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // 2. Duplicate pruned bare-column key (`k0` used twice) must deduplicate cleanly without
+    //    double-taking `col_vecs[0]`.
+    let (dup_batches, dup_weaks) = make_batches(false);
+    let dup_table = HashJoinTable::build_with_drivers_and_pool(
+        dup_batches,
+        build_schema.clone(),
+        &[col("k0"), col("k0")],
+        JoinType::Inner,
+        Some(&[2]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(pool.clone()),
+        &[false, false],
+    )
+    .unwrap();
+    assert!(dup_weaks.iter().all(|w| w.strong_count() == 0));
+    assert_eq!(dup_table.build_batch.num_rows, 8 * 256);
+    drop(dup_table);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // 3. Mixed computed expression key (`k0 + 1`) + bare pruned column key (`k1`).
+    let (expr_batches, expr_weaks) = make_batches(false);
+    let expr_key = Expr::BinaryExpr {
+        left: Box::new(col("k0")),
+        op: goose_ir::BinaryOp::Add,
+        right: Box::new(Expr::Literal(ScalarValue::Int32(1))),
+        data_type: DataType::Int32,
+    };
+    let expr_table = HashJoinTable::build_with_drivers_and_pool(
+        expr_batches,
+        build_schema.clone(),
+        &[expr_key, col("k1")],
+        JoinType::Inner,
+        Some(&[2]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(pool.clone()),
+        &[false, false],
+    )
+    .unwrap();
+    assert!(expr_weaks.iter().all(|w| w.strong_count() == 0));
+    let expr_probe = RowVector::new(
+        probe_schema,
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(11)]).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(30)]).unwrap()),
+        ],
+    )
+    .unwrap();
+    let expr_out_schema = Arc::new(Schema::new(vec![
+        Field::new("pk0", DataType::Int32, true),
+        Field::new("v0", DataType::Int64, true),
+    ]));
+    let expr_proj = (vec![0], vec![2]);
+    let expr_spec = ProbeSpec {
+        probe_keys: &[col("pk0"), col("pk1")],
+        residual_filter: None,
+        output_schema: &expr_out_schema,
+        output_projection: Some(&expr_proj),
+        batch_size: 4096,
+    };
+    let mut expr_got = Vec::new();
+    expr_table
+        .probe_with_scratch(&expr_probe, &expr_spec, &mut scratch, |out| {
+            for r in out.active_indices() {
+                expr_got.push(out.column(1).get_scalar(r));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(expr_got, vec![ScalarValue::Int64(100)]);
+    drop(expr_table);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // 4. Cross join with pruned columns skips key evaluation and drains cleanly.
+    let (cross_batches, cross_weaks) = make_batches(false);
+    let cross_table = HashJoinTable::build_with_drivers_and_pool(
+        cross_batches,
+        build_schema,
+        &[],
+        JoinType::Cross,
+        Some(&[2]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(pool.clone()),
+        &[],
+    )
+    .unwrap();
+    assert!(cross_weaks.iter().all(|w| w.strong_count() == 0));
+    assert_eq!(cross_table.build_batch.columns.len(), 1);
+    assert_eq!(cross_table.build_batch.num_rows, 8 * 256);
+    drop(cross_table);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
