@@ -694,6 +694,48 @@ mod tests {
     }
 
     #[test]
+    fn nan_and_infinite_bounds_stay_sound_through_neg_abs_cast_and_not_equal() {
+        let f64_range = |lo: f64, hi: f64| {
+            DataRange::Float64(NullRange::new((OrderedF64(lo), OrderedF64(hi)), false))
+        };
+        // A bound that may be NaN cannot be negated or folded through ABS.
+        assert_eq!(eval_range_neg(&f64_range(1.0, f64::NAN)), None);
+        assert_eq!(eval_range_abs(&f64_range(1.0, f64::NAN)), None);
+        // Infinite bounds negate and fold exactly, and a signed-zero interval folds to zero.
+        assert_eq!(
+            eval_range_neg(&f64_range(f64::NEG_INFINITY, 2.0)),
+            Some(f64_range(-2.0, f64::INFINITY))
+        );
+        assert_eq!(
+            eval_range_abs(&f64_range(f64::NEG_INFINITY, -1.0)),
+            Some(f64_range(1.0, f64::INFINITY))
+        );
+        assert_eq!(
+            eval_range_abs(&f64_range(-0.0, 0.0)),
+            Some(f64_range(0.0, 0.0))
+        );
+        // Widening keeps a NaN upper bound, so `x > 10` is still possible after the cast.
+        let maybe_nan = DataRange::Float32(NullRange::new(
+            (OrderedF32(1.0), OrderedF32(f32::NAN)),
+            false,
+        ));
+        let widened = eval_range_cast(&maybe_nan, &DataType::Float64).unwrap();
+        let ten = DataRange::from_scalar(&ScalarValue::Float64(10.0));
+        let gt = eval_range_cmp(BinaryOp::Gt, &widened, &ten).unwrap();
+        assert!(!gt.is_always_false_or_null());
+        // Float `<>` never prunes, and float `=` on equal singletons is never proven true,
+        // because statistics may omit NaN values.
+        assert_eq!(
+            eval_range_cmp(BinaryOp::NotEq, &f64_range(1.0, 2.0), &f64_range(5.0, 6.0)),
+            Some(bool_range(true, true, false))
+        );
+        assert_eq!(
+            eval_range_cmp(BinaryOp::Eq, &f64_range(3.0, 3.0), &f64_range(3.0, 3.0)),
+            Some(bool_range(true, true, false))
+        );
+    }
+
+    #[test]
     fn float_ranges_that_may_hold_nan_keep_greater_and_equal_matches() {
         let ten = DataRange::from_scalar(&ScalarValue::Float64(10.0));
         let nan = DataRange::from_scalar(&ScalarValue::Float64(f64::NAN));

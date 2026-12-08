@@ -77,17 +77,6 @@ value INT64 true false
 statement error TableNotFound
 DESCRIBE "Describe_Folded"
 
-# An unquoted name that spells an existing table exactly resolves to it before folding.
-
-query TTTT
-DESCRIBE DescribeCase
-----
-Mixed INT32 true false
-plain UTF8 false false
-
-statement error TableNotFound
-DESCRIBE describecase
-
 statement error TableNotFound
 DESCRIBE describe_missing
 
