@@ -2023,13 +2023,26 @@ where
             let groups_before = tbl.num_groups;
             let n = piece.part.num_rows;
             let piece_final_stage = piece.final_stage;
-            if seen_pieces == 0 && !piece_final_stage {
-                // Raw-row Radix carries a measured Phase-1 uniqueness ratio (>= 0.75);
-                // pre-aggregated pieces (`piece_final_stage`) may contain repeated
-                // medium-cardinality groups across drivers, so let piece 0 grow
-                // organically and measure true cross-driver marginal growth on piece 1.
-                let hint = ((n as f64) * p1_unique_ratio * 1.1).ceil().min(n as f64) as usize;
-                tbl.reserve_for_additional(hint);
+            if seen_pieces == 0 {
+                if !piece_final_stage {
+                    // Raw-row Radix carries a measured Phase-1 uniqueness ratio (>= 0.75).
+                    let hint = ((n as f64) * p1_unique_ratio * 1.1).ceil().min(n as f64) as usize;
+                    tbl.reserve_for_additional(hint);
+                } else if tbl.num_groups == 0 {
+                    // Pre-aggregated pieces (`piece_final_stage`) may still carry cross-flush
+                    // duplicates within a driver and cross-driver duplicates across pieces, so
+                    // reserve a bounded initial fraction of piece 0's staged row count `n`
+                    // (capped at 16,384 groups) to avoid 7-8 doubling rehashes from cap=16
+                    // before piece 1 measures true cross-driver marginal growth.
+                    let hint = n.saturating_mul(3) / 4;
+                    let hint = hint.min(16_384);
+                    if hint > 0
+                        && (params.pool.is_none()
+                            || charge.try_grow(hint.saturating_mul(entry_bytes)).is_ok())
+                    {
+                        tbl.reserve_for_additional(hint);
+                    }
+                }
             }
             let arg_utf8_bufs = Arc::clone(&piece.arg_utf8_bufs);
             let done_part = probe_piece(&mut tbl, &mut gids, piece);

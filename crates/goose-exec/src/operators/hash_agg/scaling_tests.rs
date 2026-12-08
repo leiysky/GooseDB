@@ -3001,11 +3001,26 @@ fn preagg_radix_triggers_on_basket_clustered_growth_and_skips_uniform_streams() 
     let (expected_rows, ref_note) = run_once(true);
     let (preagg_rows, preagg_note) = run_once(false);
     assert!(ref_note.is_none(), "reference must stay in Partitioned");
+    let preagg_note = preagg_note.expect("expected preagg stats in radix_finalize_note");
     assert!(
-        preagg_note
-            .as_deref()
-            .is_some_and(|n| n.contains("preagg_flushes=") && n.contains("preagg_groups=")),
+        preagg_note.contains("preagg_flushes=") && preagg_note.contains("preagg_groups="),
         "expected preagg stats in radix_finalize_note, got {preagg_note:?}"
+    );
+    // Piece-0 bounded pre-sizing avoids repeated doubling rehashes from cap=16 across
+    // pre-aggregated partitions (`parts=256`); average rehashes per partition stays <= 3.
+    let parse_stat = |key: &str| -> u64 {
+        preagg_note
+            .split(key)
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("missing {key} in {preagg_note:?}"))
+    };
+    let parts = parse_stat("parts=");
+    let rehashes = parse_stat("rehashes=");
+    assert!(
+        rehashes <= parts.saturating_mul(3),
+        "expected bounded piece-0 pre-sizing to keep rehashes <= 3/part, got {preagg_note}"
     );
     assert_eq!(preagg_rows, expected_rows);
 

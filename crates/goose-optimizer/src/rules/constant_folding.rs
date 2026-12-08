@@ -88,6 +88,15 @@ fn fold_bounded(reg: &FuncRegistry, node: &Expr) -> Option<ScalarValue> {
                 .then(|| reg.eval_constant_expr(node).filter(small))
                 .flatten();
         }
+        Expr::InList { expr, list, .. } => {
+            let safe = matches!(expr.as_ref(), Expr::Literal(value) if small(value))
+                && list
+                    .iter()
+                    .all(|item| matches!(item, Expr::Literal(value) if small(value)));
+            return safe
+                .then(|| reg.eval_constant_expr(node).filter(small))
+                .flatten();
+        }
         _ => &[],
     };
     if children
@@ -147,6 +156,11 @@ pub(super) fn fold_expr(
             }),
             Expr::ScalarFunction { args, .. } => {
                 !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Literal(_)))
+            }
+            Expr::InList { expr, list, .. } => {
+                !list.is_empty()
+                    && matches!(expr.as_ref(), Expr::Literal(_))
+                    && list.iter().all(|item| matches!(item, Expr::Literal(_)))
             }
             _ => false,
         };
@@ -246,4 +260,147 @@ fn is_one_lit(expr: &Expr) -> bool {
         expr,
         Expr::Literal(ScalarValue::Int32(1) | ScalarValue::Int64(1))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    use super::*;
+
+    fn lit_str(s: &str) -> Expr {
+        Expr::Literal(ScalarValue::Utf8(s.into()))
+    }
+
+    fn lit_i32(v: i32) -> Expr {
+        Expr::Literal(ScalarValue::Int32(v))
+    }
+
+    fn fold(expr: Expr, schema: &Schema) -> Expr {
+        fold_expr(expr, schema).unwrap().data
+    }
+
+    #[test]
+    fn folds_literal_in_list_with_three_valued_null_semantics() {
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let null_str = Expr::Literal(ScalarValue::Null(DataType::Utf8));
+        let null_i32 = Expr::Literal(ScalarValue::Null(DataType::Int32));
+
+        // 1. Literal hit & miss (IN / NOT IN).
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_str("s")),
+                    list: vec![lit_str("s"), lit_str("w")],
+                    negated: false,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(true))
+        );
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_str("x")),
+                    list: vec![lit_str("s"), lit_str("w")],
+                    negated: false,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(false))
+        );
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_str("s")),
+                    list: vec![lit_str("s"), lit_str("w")],
+                    negated: true,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(false))
+        );
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_str("x")),
+                    list: vec![lit_str("s"), lit_str("w")],
+                    negated: true,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(true))
+        );
+
+        // 2. NULL lhs -> NULL for both IN and NOT IN.
+        for negated in [false, true] {
+            assert_eq!(
+                fold(
+                    Expr::InList {
+                        expr: Box::new(null_str.clone()),
+                        list: vec![lit_str("s"), lit_str("w")],
+                        negated,
+                    },
+                    &schema,
+                ),
+                Expr::Literal(ScalarValue::Null(DataType::Boolean))
+            );
+        }
+
+        // 3. List containing NULL: miss -> NULL (for both IN and NOT IN); hit -> true/false.
+        for negated in [false, true] {
+            assert_eq!(
+                fold(
+                    Expr::InList {
+                        expr: Box::new(lit_i32(3)),
+                        list: vec![lit_i32(1), null_i32.clone()],
+                        negated,
+                    },
+                    &schema,
+                ),
+                Expr::Literal(ScalarValue::Null(DataType::Boolean))
+            );
+        }
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_i32(1)),
+                    list: vec![lit_i32(1), null_i32.clone()],
+                    negated: false,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(true))
+        );
+        assert_eq!(
+            fold(
+                Expr::InList {
+                    expr: Box::new(lit_i32(1)),
+                    list: vec![lit_i32(1), null_i32],
+                    negated: true,
+                },
+                &schema,
+            ),
+            Expr::Literal(ScalarValue::Boolean(false))
+        );
+
+        // 4. Composes with boolean identity (`x > 0 AND ('s' IN ('s', 'w'))` -> `x > 0`), while
+        //    non-literal lhs is left untouched.
+        let pred = col("x").gt(lit_i32(0)).and(Expr::InList {
+            expr: Box::new(lit_str("s")),
+            list: vec![lit_str("s"), lit_str("w")],
+            negated: false,
+        });
+        assert_eq!(fold(pred, &schema), col("x").gt(lit_i32(0)));
+
+        let col_in = Expr::InList {
+            expr: Box::new(col("x")),
+            list: vec![lit_i32(1), lit_i32(2)],
+            negated: false,
+        };
+        assert_eq!(fold(col_in.clone(), &schema), col_in);
+    }
 }

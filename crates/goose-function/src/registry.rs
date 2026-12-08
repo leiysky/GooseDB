@@ -1144,6 +1144,40 @@ impl FuncRegistry {
             }
             Expr::IsNull(inner) => goose_vector::eval_is_null(&child!(inner), false),
             Expr::IsNotNull(inner) => goose_vector::eval_is_null(&child!(inner), true),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } if !list.is_empty() => {
+                let lhs = child!(expr);
+                if lhs.get_scalar(0).is_null() {
+                    Vector::new_null(DataType::Boolean, n)
+                } else {
+                    let mut found = false;
+                    let mut saw_null = false;
+                    for item in list {
+                        let rhs = child!(item);
+                        let eq =
+                            self.eval_binary(BinaryOp::Eq, &lhs, &rhs, None, &DataType::Boolean)?;
+                        match eq.get_scalar(0) {
+                            ScalarValue::Boolean(true) => {
+                                found = true;
+                                break;
+                            }
+                            ScalarValue::Null(_) => saw_null = true,
+                            _ => {}
+                        }
+                    }
+                    let out = if found {
+                        ScalarValue::Boolean(!*negated)
+                    } else if saw_null {
+                        ScalarValue::Null(DataType::Boolean)
+                    } else {
+                        ScalarValue::Boolean(*negated)
+                    };
+                    Vector::new_constant(out, n)
+                }
+            }
             Expr::ScalarFunction {
                 func: ScalarFunc::Coalesce,
                 args,
