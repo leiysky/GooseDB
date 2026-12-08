@@ -445,40 +445,201 @@ body .VPLocalSearchBox .shell {
 .console-home {
   max-width: 1120px;
   margin: 0 auto;
-  padding: clamp(32px, 5vw, 68px) clamp(18px, 4vw, 36px) 64px;
+  padding: clamp(12px, 1.8vw, 20px) clamp(16px, 3.6vw, 36px) 56px;
 }
 
-.home-intro {
+.VPContent:has(.console-home) { overflow-x: clip; }
+
+.home-hero {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.15fr);
-  align-items: center;
-  gap: clamp(24px, 4vw, 48px);
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 392px);
+  align-items: end;
+  gap: 16px 24px;
+  padding: 2px 0 0;
 }
 
-.home-badges,
-.home-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+.hero-main {
+  position: relative;
+  z-index: 1;
+  padding-bottom: 14px;
+}
+
+.hero-kicker {
+  position: relative;
+  z-index: 1;
+  margin: 0;
+  color: var(--brand-text);
+  font: 700 11px/1.3 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .home-hero h1 {
-  margin: 14px 0 12px;
+  position: relative;
+  z-index: 1;
+  margin: 4px 0 6px;
   color: var(--ink);
-  font: 800 clamp(44px, 5.6vw, 64px)/1.05 var(--font-display);
-  letter-spacing: -0.02em;
+  font: 800 clamp(50px, 6.2vw, 82px)/0.92 var(--font-display);
+  letter-spacing: -0.04em;
+  text-shadow: 2px 0 0 var(--bg), -2px 0 0 var(--bg), 0 2px 0 var(--bg), 0 -2px 0 var(--bg);
 }
 
 .home-lead {
-  max-width: 46ch;
+  position: relative;
+  z-index: 1;
+  max-width: 36ch;
   margin: 0;
   color: var(--ink-2);
-  font-size: 16.5px;
-  line-height: 1.65;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
   letter-spacing: normal;
 }
 
-.home-actions { margin-top: 22px; }
+.hero-install {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 9px;
+  font: 700 13px/1.4 var(--font-mono);
+}
+
+.hero-install code { color: var(--ink); white-space: nowrap; }
+.hero-install code span { color: var(--ink-muted); }
+
+.hero-copy {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--brand-text);
+  font: 700 11.5px/1.4 var(--font-mono);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.hero-copy:hover { color: var(--ink); }
+
+.home-actions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* Logo-style peeking goose: solid brand teal silhouette peeking out behind
+   "GooseDB" and rising from behind the benchmark card's top border. */
+.hero-goose-wrap {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.hero-goose {
+  position: absolute;
+  right: 8px;
+  bottom: -20px;
+  width: clamp(210px, 23vw, 256px);
+  height: auto;
+  color: var(--vp-c-brand-1);
+}
+
+/* Borderless hairline quick-try strip on the right side of the hero */
+.hero-try {
+  position: relative;
+  z-index: 1;
+  align-self: center;
+  margin-bottom: 14px;
+  border-left: 2px solid var(--border-soft);
+  padding: 2px 0 2px 18px;
+}
+
+.hero-try-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.hero-try-tabs {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+}
+
+.hero-try-tab {
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-muted);
+  font: 700 11.5px/1.4 var(--font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hero-try-tab.active {
+  border-bottom-color: var(--accent);
+  color: var(--ink);
+}
+
+.hero-try-tab:hover { color: var(--ink); }
+
+.hero-try-panel {
+  padding-top: 8px;
+}
+
+.hero-try-panel pre {
+  min-height: 112px;
+  margin: 0;
+  overflow: auto;
+  color: var(--ink);
+  font: 500 12px/1.52 var(--font-mono);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Benchmark card acts as the crisp ledge the goose peeks behind. */
+.home-bench {
+  position: relative;
+  z-index: 1;
+  margin-top: 0;
+}
+
+/* Compact homepage density so hero + entire 121q interactive chart fit above the fold. */
+.bench-widget.is-compact .bench-hd { padding: 8px 14px; }
+.bench-widget.is-compact .bench-kpi { padding: 8px 14px; }
+.bench-widget.is-compact .bench-kpi-val { margin-top: 2px; font-size: 20px; }
+.bench-widget.is-compact .bench-kpi-note { margin-top: 2px; font-size: 11px; }
+.bench-widget.is-compact .bench-body { gap: 10px; padding: 10px 14px; }
+.bench-widget.is-compact .panel-hd { margin-bottom: 6px; }
+.bench-widget.is-compact .wall-bars { gap: 10px; }
+.bench-widget.is-compact .wall-row { padding: 7px 10px; }
+.bench-widget.is-compact .wall-meta { margin-bottom: 5px; }
+.bench-widget.is-compact .wall-tracks { gap: 4px; }
+.bench-widget.is-compact .track-bg { height: 9px; }
+.bench-widget.is-compact .ratio-readout { margin-top: 6px; padding: 6px 10px; font-size: 11.5px; }
+.bench-widget.is-compact .bench-foot { padding: 7px 14px; }
 
 .console-home .btn {
   display: inline-flex;
@@ -1471,8 +1632,26 @@ html.dark {
   .VPNavBar .DocSearch-Button .DocSearch-Button-Placeholder { display: none; }
 }
 
+@media (max-width: 1060px) {
+  .home-hero { grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); }
+  .hero-goose { right: 0; bottom: -18px; width: clamp(180px, 19vw, 224px); }
+}
+
 @media (max-width: 959px) {
-  .home-intro { grid-template-columns: 1fr; }
+  .home-hero { grid-template-columns: 1fr; padding-bottom: 12px; gap: 0; }
+  .hero-main { padding-bottom: 16px; }
+  .hero-goose {
+    right: 2px;
+    bottom: -14px;
+    width: 168px;
+  }
+  .hero-try {
+    margin-bottom: 0;
+    border-left: 0;
+    border-top: 1px solid var(--border-soft);
+    padding: 10px 0 0;
+    background: var(--bg);
+  }
   .bench-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bench-kpi:nth-child(2n) { border-right: 0; }
   .bench-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }
@@ -1494,6 +1673,9 @@ html.dark {
 }
 
 @media (max-width: 480px) {
+  .home-hero h1 { font-size: 52px; }
+  .home-lead { max-width: 24ch; font-size: 14px; }
+  .hero-goose { right: -8px; bottom: -14px; width: 148px; }
   .bench-kpis { grid-template-columns: 1fr; }
   .bench-kpi { border-right: 0; border-bottom: 1px solid var(--border-soft); }
   .bench-kpi:last-child { border-bottom: 0; }

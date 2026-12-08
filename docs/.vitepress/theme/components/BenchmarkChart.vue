@@ -16,11 +16,14 @@ const props = withDefaults(
     showTableLink?: boolean
     /** Follow the run picked in BenchmarkHistory instead of always showing the latest run. */
     followHistory?: boolean
+    /** Tighter vertical density for the homepage first screen. */
+    compact?: boolean
   }>(),
   {
     lang: 'en',
     showTableLink: true,
     followHistory: false,
+    compact: false,
   },
 )
 
@@ -109,24 +112,24 @@ const totalRows = computed(() => {
 
 const maxWall = computed(() => Math.max(summary.value.all.duck_total_s, summary.value.all.goose_total_s))
 
-// Panel B geometry (SVG viewBox: 0 0 920 220)
+// Panel B geometry (SVG viewBox: 920 × 220, or 166 in compact homepage mode)
 const SVG_W = 920
-const SVG_H = 220
+const SVG_H = computed(() => (props.compact ? 166 : 220))
 const PAD_L = 46
 const PAD_R = 16
-const PAD_T = 20
-const PAD_B = 28
+const PAD_T = computed(() => (props.compact ? 16 : 20))
+const PAD_B = computed(() => (props.compact ? 22 : 28))
 const PLOT_W = SVG_W - PAD_L - PAD_R
-const PLOT_H = SVG_H - PAD_T - PAD_B
+const PLOT_H = computed(() => SVG_H.value - PAD_T.value - PAD_B.value)
 const Y_MIN = 0.0
 const Y_MAX = 1.5
 
 function yForRatio(r: number): number {
   const clamped = Math.max(Y_MIN, Math.min(Y_MAX, r))
-  return PAD_T + ((Y_MAX - clamped) / (Y_MAX - Y_MIN)) * PLOT_H
+  return PAD_T.value + ((Y_MAX - clamped) / (Y_MAX - Y_MIN)) * PLOT_H.value
 }
 
-const baselineY = yForRatio(1.0)
+const baselineY = computed(() => yForRatio(1.0))
 const yTicks = [1.5, 1.25, 1.0, 0.75, 0.5, 0.25]
 
 const bars = computed(() => {
@@ -135,11 +138,12 @@ const bars = computed(() => {
   if (n === 0) return []
   const step = PLOT_W / n
   const barW = Math.max(2.4, Math.min(28, step * 0.74))
+  const baseY = baselineY.value
   return list.map((q, idx) => {
     const x = PAD_L + idx * step + (step - barW) / 2
     const yVal = yForRatio(q.ratio)
-    const y = Math.min(yVal, baselineY)
-    const h = Math.max(1.5, Math.abs(baselineY - yVal))
+    const y = Math.min(yVal, baseY)
+    const h = Math.max(1.5, Math.abs(baseY - yVal))
     return { q, idx, x, y, w: barW, h, step, hitX: PAD_L + idx * step }
   })
 })
@@ -242,7 +246,7 @@ const reproHref = computed(() =>
 </script>
 
 <template>
-  <section class="bench-widget card" aria-labelledby="bench-widget-title">
+  <section class="bench-widget card" :class="{ 'is-compact': compact }" aria-labelledby="bench-widget-title">
     <header class="card-hd bench-hd">
       <div>
         <h2 id="bench-widget-title" class="card-title">

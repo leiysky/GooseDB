@@ -15,35 +15,44 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
+const installCmd = 'pip install pygoose'
+const installCopyStatus = ref('')
+
+async function copyInstall() {
+  try {
+    await navigator.clipboard.writeText(installCmd)
+    installCopyStatus.value = isZh.value ? '已复制' : 'Copied'
+  } catch {
+    installCopyStatus.value = isZh.value ? '请手动选中复制' : 'Select text to copy'
+  }
+}
+
 const examples = computed(() => [
   {
     label: 'CLI',
     language: 'Shell',
-    code: `# Run built-in TPC-H sample data — no files needed
+    code: `# Built-in TPC-H sample — no files needed
 goose "CALL tpch(6)"
 
-# Query Parquet and JSONL directly where they live
-goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
-goose "SELECT payload ->> 'service' AS svc, COUNT(*)
-       FROM read_json('./logs/*.jsonl') GROUP BY 1"`,
+# Query Parquet & JSONL in place
+goose "SELECT COUNT(*)
+  FROM read_parquet('./events/*.parquet')"`,
   },
   {
     label: 'Python',
     language: 'Python',
-    code: `# pip install pygoose  (Python 3.10+, zero Python deps)
-import pygoose
-
+    code: `import pygoose
 pygoose.sql("CALL tpch(6)").show()
 
 with pygoose.connect("app.goose") as db:
     df = db.sql(
-        "SELECT * FROM read_parquet('./events/*.parquet')"
+      "SELECT * FROM read_parquet('./events/*.parquet')"
     ).to_polars()`,
   },
   {
     label: '.goose',
     language: 'Shell',
-    code: `# Persist a local working set in one append-only container
+    code: `# Persist a local working set in one file
 goose app.goose -c "CREATE TABLE daily_events AS
   SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
 goose app.goose "SELECT COUNT(*) FROM daily_events"`,
@@ -51,7 +60,7 @@ goose app.goose "SELECT COUNT(*) FROM daily_events"`,
   {
     label: 'Goosefile',
     language: 'Goosefile',
-    code: `# Relative paths resolve against this Goosefile's directory
+    code: `# Relative paths resolve from this Goosefile
 use work
 mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }`,
@@ -225,59 +234,71 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Minimal positioning hero + compact runnable snippet -->
-    <div class="home-intro">
-      <section class="home-hero" aria-labelledby="home-heading">
-        <div class="home-badges">
-          <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
-          <span class="pill">Rust · Apache-2.0 · v0.1</span>
+    <!-- 1. Dense editorial hero + logo-style peeking goose + low-chrome quick-try -->
+    <section class="home-hero" aria-labelledby="home-heading">
+      <div class="hero-main">
+        <div class="hero-goose-wrap" aria-hidden="true">
+          <svg class="hero-goose" viewBox="0 0 260 200" focusable="false">
+            <path
+              fill="currentColor"
+              fill-rule="evenodd"
+              d="M 14 66 C 10 64.5 10 59.8 14 57 L 40 39.5 C 46 30 56 23.5 69 22.5 C 85.5 21.2 99 31.5 102 47 C 104.5 59.5 103 71 108 87 C 114.5 106 130 123 156 132 C 182 141 211 141 236 134 C 242 132.4 245.5 134 246 138 C 246.8 145 242 159 230 174 C 219 187 207 195 198 200 L 46 200 C 47.5 174 55 151 67 133 C 77.5 117 81 101 77.5 85 C 74 70.5 64.5 62.5 50 61.5 L 18 66.8 C 16 67 15 66.6 14 66 Z M 68.5 39.5 a 5.8 5.8 0 1 0 0.01 0 Z"
+            />
+          </svg>
         </div>
+
+        <p class="hero-kicker">
+          {{ isZh ? '开源分析型 SQL 引擎 · Rust · Apache-2.0 · v0.1' : 'Open-source SQL engine · Rust · Apache-2.0 · v0.1' }}
+        </p>
         <h1 id="home-heading">GooseDB</h1>
         <p class="home-lead">
           {{
             isZh
-              ? '数据放在哪里，就在哪里查——Parquet、Iceberg、CSV 与 JSON 都行；可嵌进程序、命令行运行，也可以扩展成无状态集群。'
-              : 'Query Parquet, Iceberg, CSV, and JSON files where they live — embedded in your app, from the command line, or across a stateless cluster.'
+              ? '原地查询 Parquet、Iceberg、CSV 与 JSON，支持嵌入、CLI 与集群。'
+              : 'SQL on Parquet, Iceberg, CSV & JSON — embedded, CLI, or cluster.'
           }}
         </p>
+        <div class="hero-install">
+          <code><span>$</span> {{ installCmd }}</code>
+          <button class="hero-copy" type="button" @click="copyInstall">
+            {{ installCopyStatus || (isZh ? '复制' : 'Copy') }}
+          </button>
+        </div>
         <div class="home-actions">
           <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
             {{ isZh ? '快速上手' : 'Quickstart' }} <span aria-hidden="true">→</span>
           </a>
-          <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="btn btn-primary">
-            {{ isZh ? '复现跑分' : 'Reproduce benchmark' }}
-          </a>
-          <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">
-            GitHub
+          <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="btn btn-primary">
+            {{ isZh ? '基准测试' : 'Benchmarks' }}
           </a>
         </div>
-      </section>
+      </div>
 
-      <section class="card example-card" aria-labelledby="examples-heading">
-        <header class="card-hd">
-          <h2 id="examples-heading" class="card-title">
-            {{ isZh ? '30 秒上手' : 'Try in 30 seconds' }}
+      <aside class="hero-try" aria-labelledby="examples-heading">
+        <div class="hero-try-bar">
+          <h2 id="examples-heading" class="sr-only">
+            {{ isZh ? '快速示例' : 'Quick examples' }}
           </h2>
-          <button class="btn btn-sm" type="button" @click="copyExample">
+          <div ref="tabs" class="hero-try-tabs" role="tablist" aria-label="GooseDB quick examples">
+            <button
+              v-for="(example, index) in examples"
+              :id="`docs-example-tab-${index}`"
+              :key="example.label"
+              type="button"
+              class="hero-try-tab"
+              :class="{ active: active === index }"
+              role="tab"
+              :aria-selected="active === index"
+              :aria-controls="`docs-example-panel-${index}`"
+              :tabindex="active === index ? 0 : -1"
+              @click="selectExample(index)"
+              @keydown="moveTab($event, index)"
+            >
+              {{ example.label }}
+            </button>
+          </div>
+          <button class="hero-copy" type="button" @click="copyExample">
             {{ copyStatus || (isZh ? '复制' : 'Copy') }}
-          </button>
-        </header>
-        <div ref="tabs" class="tabs" role="tablist" aria-label="GooseDB quick examples">
-          <button
-            v-for="(example, index) in examples"
-            :id="`docs-example-tab-${index}`"
-            :key="example.label"
-            type="button"
-            class="tab-btn"
-            :class="{ active: active === index }"
-            role="tab"
-            :aria-selected="active === index"
-            :aria-controls="`docs-example-panel-${index}`"
-            :tabindex="active === index ? 0 : -1"
-            @click="selectExample(index)"
-            @keydown="moveTab($event, index)"
-          >
-            {{ example.label }}
           </button>
         </div>
         <div
@@ -285,20 +306,19 @@ async function copyRepro() {
           v-show="active === index"
           :id="`docs-example-panel-${index}`"
           :key="example.label"
-          class="example-panel"
+          class="hero-try-panel"
           role="tabpanel"
           :aria-labelledby="`docs-example-tab-${index}`"
           tabindex="0"
         >
-          <span class="example-language">{{ example.language }}</span>
           <pre><code>{{ example.code }}</code></pre>
         </div>
-      </section>
-    </div>
+      </aside>
+    </section>
 
-    <!-- 2. Benchmark chart (121q SF100) -->
-    <div class="home-section">
-      <BenchmarkChart :lang="lang" :show-table-link="true" />
+    <!-- 2. Live SF100 benchmark chart (above the fold on desktop; ledge for the goose) -->
+    <div class="home-bench">
+      <BenchmarkChart :lang="lang" :show-table-link="true" :compact="true" />
     </div>
 
     <!-- 3. Reproduce -->
