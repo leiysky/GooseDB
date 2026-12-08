@@ -17,6 +17,7 @@ mod count_distinct;
 mod exec;
 mod extended;
 mod filtered;
+mod fused_decimal;
 mod index_budget;
 #[cfg(test)]
 mod index_budget_bench;

@@ -2119,6 +2119,71 @@ impl HashAggExec {
             active_indices.extend(selected.iter_selected());
         }
 
+        if !final_stage {
+            if let Some(fused) = self
+                .prepared_args
+                .as_ref()
+                .and_then(|p| p.fused_decimal_plan(&self.agg_specs))
+            {
+                match state {
+                    DriverAggState::Global { accs, has_rows } => {
+                        if super::fused_decimal::try_update(
+                            fused,
+                            accs,
+                            1,
+                            batch,
+                            None,
+                            &active_indices,
+                            active_n,
+                        ) {
+                            *has_rows = true;
+                            return Ok(());
+                        }
+                    }
+                    DriverAggState::Row(AdaptiveState::Local {
+                        table,
+                        gids_buf,
+                        rows_seen,
+                        ..
+                    }) => {
+                        if table
+                            .dictionary_pairs(key_vecs, &active_indices, active_n, gids_buf)
+                            .is_some()
+                        {
+                            let num_groups = table.num_groups;
+                            if super::fused_decimal::try_update(
+                                fused,
+                                &mut table.accs,
+                                num_groups,
+                                batch,
+                                Some(gids_buf.as_slice()),
+                                &active_indices,
+                                active_n,
+                            ) {
+                                *rows_seen += active_n;
+                                return Ok(());
+                            }
+                            let args = filtered::arguments_for_execution(
+                                &self.agg_specs,
+                                batch,
+                                self.prepared_args.as_ref(),
+                            )?;
+                            *rows_seen += active_n;
+                            filtered::update(
+                                &mut table.accs,
+                                active_n,
+                                Some(gids_buf),
+                                &active_indices,
+                                &args,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let num_keys = key_vecs.len();
         let values_in = if final_stage {
             IngestValues::Final(
