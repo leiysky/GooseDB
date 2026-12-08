@@ -98,9 +98,13 @@ impl VariantPath {
                         while i < bytes.len() {
                             let b = bytes[i];
                             if b == b'\\' && i + 1 < bytes.len() {
-                                let escaped = trimmed[i + 1..].chars().next().unwrap();
-                                field.push(escaped);
-                                i += 1 + escaped.len_utf8();
+                                let mut rest = &trimmed[i + 1..];
+                                field.push(lenient_escape(&mut rest).ok_or_else(|| {
+                                    IrError::invalid_sql(format!(
+                                        "Invalid escape in variant path '{input}'"
+                                    ))
+                                })?);
+                                i = trimmed.len() - rest.len();
                                 continue;
                             }
                             if b == quote {
@@ -138,6 +142,12 @@ impl VariantPath {
                         i += 1;
                         segments.push(PathSegment::Index(idx));
                     }
+                }
+                // A bare key may begin the path. After `]` a segment must start with `.` or `[`.
+                _ if i > 0 && bytes[i - 1] == b']' => {
+                    return Err(IrError::invalid_sql(format!(
+                        "Expected '.' or '[' after ']' in variant path '{input}'"
+                    )));
                 }
                 _ => {
                     let start = i;
@@ -219,6 +229,23 @@ fn strict_quoted_field(mut remaining: &str, quote: char) -> Option<(String, &str
         }
     }
     None
+}
+
+/// Decodes one escape after `\` in a quoted key of [`VariantPath::parse`]. JSON escapes
+/// decode as in object keys, so `$["a\nb"]` and `$["\u00e9"]` name the keys a parsed
+/// document stores. Any other character stands for itself, as in `\'` and `\.`.
+fn lenient_escape(remaining: &mut &str) -> Option<char> {
+    let escaped = remaining.chars().next()?;
+    *remaining = &remaining[escaped.len_utf8()..];
+    Some(match escaped {
+        'b' => '\x08',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => strict_unicode(remaining)?,
+        other => other,
+    })
 }
 
 fn strict_unicode(remaining: &mut &str) -> Option<char> {

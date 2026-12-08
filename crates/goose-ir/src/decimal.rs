@@ -131,7 +131,7 @@ pub fn parse_coefficient(text: &str, p: u8, s: i8) -> Result<i128, IrError> {
     let (mantissa, exp) = match unsigned.split_once(['e', 'E']) {
         Some((m, e)) => (
             m,
-            e.parse::<i32>().map_err(|_| {
+            parse_exponent(e).ok_or_else(|| {
                 IrError::invalid_decimal(format!("Invalid decimal exponent in '{text}'"))
             })?,
         ),
@@ -152,7 +152,7 @@ pub fn parse_coefficient(text: &str, p: u8, s: i8) -> Result<i128, IrError> {
     let Some(first) = digits.clone().position(|d| d != b'0') else {
         return checked_coefficient(0, p, s);
     };
-    let keep = whole.len() as i64 + i64::from(exp) + i64::from(s) - first as i64;
+    let keep = whole.len() as i64 + exp + i64::from(s) - first as i64;
     if keep < 0 {
         return checked_coefficient(0, p, s);
     }
@@ -168,6 +168,26 @@ pub fn parse_coefficient(text: &str, p: u8, s: i8) -> Result<i128, IrError> {
         value += 1;
     }
     checked_coefficient(if negative { -value } else { value }, p, s)
+}
+
+/// Exponent magnitudes beyond this bound shift every digit of any input outside 38 digits,
+/// so they saturate here and still yield an overflow error or a zero coefficient.
+const MAX_EXPONENT_MAGNITUDE: i64 = 1 << 40;
+
+/// Parses a signed decimal exponent of ASCII digits, saturating its magnitude.
+fn parse_exponent(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let magnitude = digits
+        .parse::<i64>()
+        .map_or(MAX_EXPONENT_MAGNITUDE, |n| n.min(MAX_EXPONENT_MAGNITUDE));
+    Some(if text.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
 }
 
 pub fn parts(dt: &DataType) -> Option<(u8, i8)> {
