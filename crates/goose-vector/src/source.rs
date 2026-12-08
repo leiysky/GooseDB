@@ -911,6 +911,20 @@ pub trait WireChunkCompression: Send + Sync {
 
     /// Decompresses `src` into an exact byte buffer of length `uncompressed_len`.
     fn decompress(&self, src: &[u8], uncompressed_len: usize) -> exn::Result<Vec<u8>, VectorError>;
+
+    /// Decompresses `src` directly into `dst`, avoiding per-frame allocation and zero-fill.
+    fn decompress_into(&self, src: &[u8], dst: &mut [u8]) -> exn::Result<(), VectorError> {
+        let bytes = self.decompress(src, dst.len())?;
+        if bytes.len() != dst.len() {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Decompressed wire chunk length {} does not match expected {}",
+                bytes.len(),
+                dst.len()
+            )));
+        }
+        dst.copy_from_slice(&bytes);
+        Ok(())
+    }
 }
 
 struct WireCodec(Arc<dyn WireChunkCompression>);

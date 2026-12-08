@@ -104,7 +104,18 @@ impl WireChunkCompression for Lz4WireChunkCompression {
             )));
         }
         let mut out = vec![0u8; uncompressed_len];
-        let written = lz4_flex::block::decompress_into(src, &mut out).map_err(|e| {
+        self.decompress_into(src, &mut out)?;
+        Ok(out)
+    }
+
+    fn decompress_into(&self, src: &[u8], dst: &mut [u8]) -> exn::Result<(), VectorError> {
+        let uncompressed_len = dst.len();
+        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+            )));
+        }
+        let written = lz4_flex::block::decompress_into(src, dst).map_err(|e| {
             exn::Exn::new(VectorError::data_corruption(format!(
                 "LZ4 wire chunk decompression failed: {e}"
             )))
@@ -114,7 +125,7 @@ impl WireChunkCompression for Lz4WireChunkCompression {
                 "LZ4 wire chunk decompressed {written} bytes, expected {uncompressed_len}"
             )));
         }
-        Ok(out)
+        Ok(())
     }
 }
 

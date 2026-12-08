@@ -181,15 +181,28 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        let memory =
-            MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
+        let host_budget = super::super::slots::worker_memory_budget();
+        let root_limit = match (host_budget, config.memory_limit_bytes) {
+            (Some(host), Some(limit)) => host.min(limit),
+            (Some(host), None) => host,
+            (None, Some(limit)) => limit,
+            (None, None) => usize::MAX,
+        };
+        let memory = MemoryPool::new(root_limit);
+        let shuffle_cap = if root_limit == usize::MAX {
+            usize::MAX
+        } else {
+            (root_limit / 2).max(1)
+        };
         let shuffle_limit =
             if config.worker_inbox_limit_bytes == crate::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES {
-                config
-                    .memory_limit_bytes
-                    .unwrap_or(config.worker_inbox_limit_bytes)
+                if shuffle_cap != usize::MAX {
+                    shuffle_cap
+                } else {
+                    config.worker_inbox_limit_bytes
+                }
             } else {
-                config.worker_inbox_limit_bytes
+                config.worker_inbox_limit_bytes.min(shuffle_cap)
             };
         let shuffle_pool = memory.child(shuffle_limit);
         let listener = TcpListener::bind(bind_addr).map_err(|e| {
@@ -653,6 +666,35 @@ fn dispatch_worker_request(
                     WireMessage::CommittedChunk { bytes }
                 }
                 Ok(None) => WireMessage::error(
+                    ErrorCode::Transport,
+                    "Committed producer output is unavailable",
+                ),
+                Err(e) => wire_err(e),
+            }
+        }
+        WireMessage::ReadCommittedChunks { route, job, keys } => {
+            const MAX_REMOTE_BATCH_CHUNKS: usize = 64;
+            const MAX_REMOTE_BATCH_BYTES: usize = 4 << 20;
+            let peer = route.and_then(|(exchange, sender, receiver)| {
+                state.inbox.shuffle_profile(job).map(|recorder| {
+                    recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+                        exchange,
+                        sender: Some(sender),
+                        receiver: Some(receiver),
+                    })
+                })
+            });
+            let capped_keys = &keys[..keys.len().min(MAX_REMOTE_BATCH_CHUNKS)];
+            let max_bytes = MAX_REMOTE_BATCH_BYTES.min((state.retained.limit_bytes() / 8).max(1));
+            match state
+                .retained
+                .read_batch_bounded(job, capped_keys, max_bytes, peer.as_ref())
+            {
+                Ok(chunks) if !chunks.is_empty() => WireMessage::CommittedChunks {
+                    chunks,
+                    send_profile: peer,
+                },
+                Ok(_) => WireMessage::error(
                     ErrorCode::Transport,
                     "Committed producer output is unavailable",
                 ),
@@ -1407,19 +1449,27 @@ mod tests {
             .cgroup_memory_limit_bytes(Some(16 * 1024 * MIB))
             .build();
         let _host = host.enter();
-        // Default worker_inbox_limit_bytes scales up to explicit stage memory (bounded by worker
-        // root).
+        // Per-worker root pool caps combined operator + shuffle memory at explicit memory_limit,
+        // reserving at most half for shuffle inbox (25% hot retention) so large operators keep
+        // headroom inside the worker budget.
         let cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
         let worker = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
-        let (_, shuffle, stage) = worker.memory_limits();
+        let (root, shuffle, stage) = worker.memory_limits();
+        assert_eq!(root, 6 * 1024 * MIB);
         assert_eq!(stage, 6 * 1024 * MIB);
-        assert_eq!(shuffle, 6 * 1024 * MIB);
+        assert_eq!(shuffle, 3 * 1024 * MIB);
+        // Stage and shuffle pools share the single 6 GiB worker root ceiling.
+        let stage_pool = worker.state.stage_pool(None);
+        stage_pool.try_reserve(5 * 1024 * MIB, "rollup").unwrap();
+        assert!(worker.state.memory.available_bytes() == 1024 * MIB);
+        drop(stage_pool);
 
-        // Explicit non-default worker_inbox_limit_bytes is preserved verbatim.
+        // Explicit non-default worker_inbox_limit_bytes below half the root limit is preserved.
         let mut custom = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
         custom.worker_inbox_limit_bytes = 256 * MIB;
         let worker2 = WorkerNode::start("127.0.0.1:0", custom).unwrap();
-        let (_, shuffle2, stage2) = worker2.memory_limits();
+        let (root2, shuffle2, stage2) = worker2.memory_limits();
+        assert_eq!(root2, 6 * 1024 * MIB);
         assert_eq!(stage2, 6 * 1024 * MIB);
         assert_eq!(shuffle2, 256 * MIB);
     }

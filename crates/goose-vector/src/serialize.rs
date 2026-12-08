@@ -233,34 +233,13 @@ pub fn row_vector_chunk_decode_reservation(data: &[u8]) -> exn::Result<usize, Ve
         .saturating_add(h.count.saturating_mul(std::mem::size_of::<RowVector>())))
 }
 
-pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, VectorError> {
-    let h = chunk_header(data)?;
-    let count = h.count;
-    let pos = h.offset;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let decompressed_buf: Vec<u8>;
-    let payload: &[u8] = if h.compressed {
-        let uncompressed_len = h.decoded;
-        let codec = crate::source::wire_chunk_compression().ok_or_else(|| {
-            VectorError::data_corruption(
-                "Compressed wire chunk received without WireChunkCompression installed",
-            )
-        })?;
-        let compressed_bytes = &data[pos..];
-        decompressed_buf = codec.decompress(compressed_bytes, uncompressed_len)?;
-        if decompressed_buf.len() != uncompressed_len {
-            exn::bail!(VectorError::data_corruption(format!(
-                "Decompressed wire chunk length {} does not match expected {uncompressed_len}",
-                decompressed_buf.len()
-            )));
-        }
-        &decompressed_buf
-    } else {
-        &data[pos..]
-    };
+const MAX_RETAINED_DECODE_SCRATCH: usize = 2 << 20;
 
+thread_local! {
+    static DECODE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn mount_chunk_frames(payload: &[u8], count: usize) -> exn::Result<Vec<RowVector>, VectorError> {
     let mut fpos = 0usize;
     let mut shared_schema: Option<Arc<Schema>> = None;
     let mut batches = Vec::with_capacity(count);
@@ -278,6 +257,43 @@ pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, Vecto
         exn::bail!(VectorError::data_corruption("Trailing chunk bytes"));
     }
     Ok(batches)
+}
+
+pub fn decode_row_vector_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, VectorError> {
+    let h = chunk_header(data)?;
+    let count = h.count;
+    let pos = h.offset;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if !h.compressed {
+        return mount_chunk_frames(&data[pos..], count);
+    }
+    let uncompressed_len = h.decoded;
+    let codec = crate::source::wire_chunk_compression().ok_or_else(|| {
+        VectorError::data_corruption(
+            "Compressed wire chunk received without WireChunkCompression installed",
+        )
+    })?;
+    let compressed_bytes = &data[pos..];
+    if uncompressed_len > MAX_RETAINED_DECODE_SCRATCH {
+        let decompressed = codec.decompress(compressed_bytes, uncompressed_len)?;
+        if decompressed.len() != uncompressed_len {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Decompressed wire chunk length {} does not match expected {uncompressed_len}",
+                decompressed.len()
+            )));
+        }
+        return mount_chunk_frames(&decompressed, count);
+    }
+    DECODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < uncompressed_len {
+            scratch.resize(uncompressed_len, 0);
+        }
+        codec.decompress_into(compressed_bytes, &mut scratch[..uncompressed_len])?;
+        mount_chunk_frames(&scratch[..uncompressed_len], count)
+    })
 }
 
 #[cfg(test)]

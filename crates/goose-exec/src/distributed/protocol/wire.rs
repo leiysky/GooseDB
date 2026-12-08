@@ -43,16 +43,32 @@ pub struct ChunkPayload {
     pub(in crate::distributed) send_profile: Option<crate::metrics::shuffle::PeerCounters>,
     owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
     offset: usize,
+    len: usize,
 }
 
 impl ChunkPayload {
     pub(in crate::distributed) fn from_owner(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Self {
+        let len = owner.as_ref().len();
         Self {
             owner: Arc::new(owner),
             send_profile: None,
             offset: 0,
+            len,
+        }
+    }
+
+    fn from_arc_slice(
+        owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        offset: usize,
+        len: usize,
+    ) -> Self {
+        Self {
+            owner,
+            send_profile: None,
+            offset,
+            len,
         }
     }
 }
@@ -67,7 +83,7 @@ impl Deref for ChunkPayload {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.owner.as_ref().as_ref()[self.offset..]
+        &self.owner.as_ref().as_ref()[self.offset..self.offset + self.len]
     }
 }
 
@@ -518,6 +534,15 @@ pub enum WireMessage {
     },
     CommittedChunk {
         bytes: ChunkPayload,
+    },
+    ReadCommittedChunks {
+        route: Option<(u64, u32, u32)>,
+        job: u64,
+        keys: Vec<(u64, u16, u64)>,
+    },
+    CommittedChunks {
+        chunks: Vec<ChunkPayload>,
+        send_profile: Option<crate::metrics::shuffle::PeerCounters>,
     },
     PreparePipelineStage {
         job_id: u64,
@@ -1179,7 +1204,10 @@ impl WireMessage {
 
     /// These leaf handlers can wait for a bulk transfer.
     pub(in crate::distributed) fn transfers_shuffle(&self) -> bool {
-        matches!(self, Self::ReadCommittedChunk { .. })
+        matches!(
+            self,
+            Self::ReadCommittedChunk { .. } | Self::ReadCommittedChunks { .. }
+        )
     }
     pub(in crate::distributed) fn drains_job(&self) -> bool {
         matches!(self, Self::CancelJob { .. } | Self::ClearJob { .. })
@@ -1258,6 +1286,8 @@ impl WireMessage {
     const WORKER_SLOTS_TAG: u8 = 58;
     const READ_COMMITTED_CHUNK_TAG: u8 = 59;
     pub(crate) const COMMITTED_CHUNK_TAG: u8 = 60;
+    const READ_COMMITTED_CHUNKS_TAG: u8 = 83;
+    pub(crate) const COMMITTED_CHUNKS_TAG: u8 = 84;
     const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
     const PIPELINE_BUSY_TAG: u8 = 62;
     const CHARGE_SCAN_BYTES_TAG: u8 = 64;
@@ -1281,6 +1311,51 @@ impl WireMessage {
     ) -> exn::Result<Self, DistributedError> {
         let payload = owner.as_ref();
         let tag = payload.first().copied();
+        if tag == Some(Self::COMMITTED_CHUNKS_TAG) {
+            if payload.len() < 5 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Truncated committed chunks batch header"
+                ));
+            }
+            let count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+            let mut pos = 5usize;
+            if count > (payload.len() - pos) / 4 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid committed chunks batch count"
+                ));
+            }
+            let mut spans = Vec::with_capacity(count);
+            for _ in 0..count {
+                if payload.len().saturating_sub(pos) < 4 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Truncated committed chunks item length"
+                    ));
+                }
+                let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if payload.len().saturating_sub(pos) < len {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid committed chunks batch length"
+                    ));
+                }
+                spans.push((pos, len));
+                pos += len;
+            }
+            if pos != payload.len() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Trailing bytes in committed chunks batch"
+                ));
+            }
+            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
+            let chunks = spans
+                .into_iter()
+                .map(|(offset, len)| ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len))
+                .collect();
+            return Ok(Self::CommittedChunks {
+                chunks,
+                send_profile: None,
+            });
+        }
         if !matches!(
             tag,
             Some(Self::COMMITTED_CHUNK_TAG | Self::RESULT_BATCH_TAG)
@@ -1288,16 +1363,13 @@ impl WireMessage {
             return Self::decode(payload);
         }
         let mut header = BufReader::new(&payload[1..]);
-        if header.u32()? as usize != header.remaining() {
+        let len = header.u32()? as usize;
+        if len != header.remaining() {
             exn::bail!(DistributedError::data_corruption(
                 "Invalid committed chunk length"
             ));
         }
-        let bytes = ChunkPayload {
-            owner: Arc::new(owner),
-            send_profile: None,
-            offset: 5,
-        };
+        let bytes = ChunkPayload::from_arc_slice(Arc::new(owner), 5, len);
         Ok(if tag == Some(Self::RESULT_BATCH_TAG) {
             Self::StageResultBatch { bytes }
         } else {
@@ -1556,6 +1628,28 @@ impl WireMessage {
             WireMessage::CommittedChunk { bytes } => {
                 w.u8(Self::COMMITTED_CHUNK_TAG);
                 w.bytes(bytes);
+            }
+            WireMessage::ReadCommittedChunks { route, job, keys } => {
+                w.u8(Self::READ_COMMITTED_CHUNKS_TAG);
+                w.write_opt(*route, |w, (e, s, d)| {
+                    w.u64(e);
+                    w.u32(s);
+                    w.u32(d);
+                });
+                w.u64(*job);
+                w.u32(keys.len() as u32);
+                for &(attempt, bucket, seq) in keys {
+                    w.u64(attempt);
+                    w.u16(bucket);
+                    w.u64(seq);
+                }
+            }
+            WireMessage::CommittedChunks { chunks, .. } => {
+                w.u8(Self::COMMITTED_CHUNKS_TAG);
+                w.u32(chunks.len() as u32);
+                for chunk in chunks {
+                    w.bytes(chunk);
+                }
             }
             WireMessage::ReadWorkerSlots { after } => {
                 w.u8(Self::READ_WORKER_SLOTS_TAG);
@@ -1942,6 +2036,27 @@ impl WireMessage {
             Self::COMMITTED_CHUNK_TAG => Ok(WireMessage::CommittedChunk {
                 bytes: r.bytes()?.into(),
             }),
+            Self::READ_COMMITTED_CHUNKS_TAG => {
+                let route = r.read_opt(|r| Ok((r.u64()?, r.u32()?, r.u32()?)))?;
+                let job = r.u64()?;
+                let count = r.collection_len()?;
+                let mut keys = Vec::with_capacity(count);
+                for _ in 0..count {
+                    keys.push((r.u64()?, r.u16()?, r.u64()?));
+                }
+                Ok(WireMessage::ReadCommittedChunks { route, job, keys })
+            }
+            Self::COMMITTED_CHUNKS_TAG => {
+                let count = r.collection_len()?;
+                let mut chunks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    chunks.push(r.bytes()?.into());
+                }
+                Ok(WireMessage::CommittedChunks {
+                    chunks,
+                    send_profile: None,
+                })
+            }
             Self::READ_WORKER_SLOTS_TAG => Ok(WireMessage::ReadWorkerSlots { after: r.u64()? }),
             Self::WORKER_SLOTS_TAG => {
                 use crate::distributed::slots::SlotEvent;

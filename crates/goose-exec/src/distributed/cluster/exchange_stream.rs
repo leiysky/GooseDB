@@ -53,8 +53,9 @@ pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>
 const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
 const PREFETCH_MIN_CHUNKS: u64 = 8;
 const PREFETCH_WORKERS: usize = 2;
-const PREFETCH_MAX_CHUNKS: usize = 8;
+const PREFETCH_MAX_CHUNKS: usize = 24;
 const LOCAL_COALESCE_CHUNKS: usize = 4;
+const REMOTE_COALESCE_CHUNKS: usize = 16;
 
 struct CommittedCursor {
     chunks: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
@@ -100,7 +101,7 @@ fn committed_chunks_rotated(
         ranges.push((run, first, stride));
     }
     let producers = spec.producer_addrs.len() as u32;
-    if producers > 1 && worker_id > 0 {
+    if producers > 1 {
         let shift = worker_id % producers;
         ranges
             .sort_by_key(|(run, _, _)| (run.fragment % producers + producers - shift) % producers);
@@ -241,12 +242,115 @@ impl ChunkSource {
             }
         }
     }
+
+    fn read_remote_batch(
+        &self,
+        job: u64,
+        route: Option<(u64, u32, u32)>,
+        peer: Option<&shuffle::PeerCounters>,
+        fragment: u32,
+        keys: &[(u64, u16, u64)],
+    ) -> exn::Result<Vec<ChunkPayload>, ExecError> {
+        use crate::distributed::protocol::WireMessage;
+        use crate::distributed::transport;
+        let Self::Worker {
+            reads, addrs, auth, ..
+        } = self
+        else {
+            unreachable!()
+        };
+        let addr = addrs
+            .get(fragment as usize)
+            .ok_or_else(|| ExecError::internal("Missing committed fragment location"))?;
+        let _auth = transport::RpcAuthScope::enter(auth.as_ref());
+        let mut out = Vec::with_capacity(keys.len());
+        let mut offset = 0usize;
+        while offset < keys.len() {
+            let remaining = &keys[offset..];
+            let msg = if remaining.len() == 1 {
+                let (attempt, bucket, seq) = remaining[0];
+                WireMessage::ReadCommittedChunk {
+                    route,
+                    job,
+                    attempt,
+                    bucket,
+                    seq,
+                }
+            } else {
+                WireMessage::ReadCommittedChunks {
+                    route,
+                    job,
+                    keys: remaining.to_vec(),
+                }
+            };
+            let _read = reads.begin();
+            let clock = peer.and_then(|_| shuffle::cpu_now());
+            let since = peer.map(|_| fastant::Instant::now());
+            let response = {
+                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
+            };
+            match response {
+                WireMessage::CommittedChunk { bytes } => {
+                    if let (Some(peer), Some(since)) = (peer, since) {
+                        shuffle::record(
+                            peer,
+                            &[
+                                (M::ReceivedFrames, 1),
+                                (M::ReceivedBytes, bytes.len() as u64),
+                                (M::ReceivedWireBytes, bytes.len() as u64 + 9),
+                                (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
+                            ],
+                        );
+                    }
+                    reads.0.lock().payload += bytes.len() as u64;
+                    out.push(bytes);
+                    offset += 1;
+                }
+                WireMessage::CommittedChunks { chunks, .. } => {
+                    if chunks.is_empty() || chunks.len() > remaining.len() {
+                        return Err(ExecError::internal(format!(
+                            "Worker {addr}: invalid committed chunks batch size"
+                        ))
+                        .into());
+                    }
+                    let count = chunks.len();
+                    let payload_bytes: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+                    let wire_bytes = 9 + (count as u64) * 4 + payload_bytes;
+                    if let (Some(peer), Some(since)) = (peer, since) {
+                        shuffle::record(
+                            peer,
+                            &[
+                                (M::ReceivedFrames, count as u64),
+                                (M::ReceivedBytes, payload_bytes),
+                                (M::ReceivedWireBytes, wire_bytes),
+                                (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
+                            ],
+                        );
+                    }
+                    reads.0.lock().payload += payload_bytes;
+                    out.extend(chunks);
+                    offset += count;
+                }
+                _ => {
+                    return Err(ExecError::internal(format!(
+                        "Worker {addr}: unexpected committed shuffle response"
+                    ))
+                    .into());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 enum ReadRequest {
     Buffered(u32, ChunkPayload),
     Single(ChunkRun, u64),
     LocalBatch(u32, Vec<(u64, u16, u64)>),
+    RemoteBatch(u32, Vec<(u64, u16, u64)>),
     Packed(ChunkRun, Vec<std::ops::Range<u64>>, MemoryReservation),
 }
 
@@ -266,7 +370,10 @@ impl ChunkSource {
         };
         let Self::Store { segments, .. } = self else {
             cursor.chunks.next();
-            if let Self::Worker { retained, .. } = self {
+            if let Self::Worker {
+                retained, addrs, ..
+            } = self
+            {
                 if run.fragment == local_worker_id
                     && retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                     && retained.has_spilled_frame(job, (run.attempt, run.bucket, seq))
@@ -290,6 +397,24 @@ impl ChunkSource {
                     }
                     if keys.len() > 1 {
                         return Ok(Some(ReadRequest::LocalBatch(run.fragment, keys)));
+                    }
+                } else if run.fragment != local_worker_id
+                    && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
+                    && (run.fragment as usize) < addrs.len()
+                {
+                    let mut keys = vec![(run.attempt, run.bucket, seq)];
+                    while keys.len() < REMOTE_COALESCE_CHUNKS {
+                        let Some(&(next_run, next_seq)) = cursor.chunks.peek() else {
+                            break;
+                        };
+                        if next_run.fragment != run.fragment {
+                            break;
+                        }
+                        keys.push((next_run.attempt, next_run.bucket, next_seq));
+                        cursor.chunks.next();
+                    }
+                    if keys.len() > 1 {
+                        return Ok(Some(ReadRequest::RemoteBatch(run.fragment, keys)));
                     }
                 }
             }
@@ -425,7 +550,10 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     return;
                 };
                 cur.chunks.next();
-                if let ChunkSource::Worker { retained, .. } = &inner.source {
+                if let ChunkSource::Worker {
+                    retained, addrs, ..
+                } = &inner.source
+                {
                     if run.fragment == inner.route.1
                         && retained.has_spilled_frame(inner.job, (run.attempt, run.bucket, seq))
                     {
@@ -449,6 +577,24 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         let count = keys.len();
                         cur.prefetch_in_flight += count;
                         break (count, ReadRequest::LocalBatch(run.fragment, keys));
+                    } else if run.fragment != inner.route.1 && (run.fragment as usize) < addrs.len()
+                    {
+                        let mut keys = vec![(run.attempt, run.bucket, seq)];
+                        while keys.len() < REMOTE_COALESCE_CHUNKS {
+                            let Some(&(next_run, next_seq)) = cur.chunks.peek() else {
+                                break;
+                            };
+                            if next_run.fragment != run.fragment {
+                                break;
+                            }
+                            keys.push((next_run.attempt, next_run.bucket, next_seq));
+                            cur.chunks.next();
+                        }
+                        if keys.len() > 1 {
+                            let count = keys.len();
+                            cur.prefetch_in_flight += count;
+                            break (count, ReadRequest::RemoteBatch(run.fragment, keys));
+                        }
                     }
                 }
                 cur.prefetch_in_flight += 1;
@@ -493,6 +639,35 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     }
                     Err(err) => {
                         inner.cursor.lock().prefetch_error.get_or_insert(err);
+                        return;
+                    }
+                }
+            }
+            ReadRequest::RemoteBatch(fragment, keys) => {
+                let peer = inner.peers.get(&fragment);
+                match inner.source.read_remote_batch(
+                    inner.job,
+                    peer.map(|_| (inner.route.0, fragment, inner.route.1)),
+                    peer,
+                    fragment,
+                    &keys,
+                ) {
+                    Ok(chunks) => {
+                        let mut cur = inner.cursor.lock();
+                        if inner.prefetch_stopped.load(Ordering::Acquire) {
+                            drop(cur);
+                            return;
+                        }
+                        for chunk in chunks {
+                            cur.encoded.push_back((fragment, chunk));
+                        }
+                    }
+                    Err(err) => {
+                        inner
+                            .cursor
+                            .lock()
+                            .prefetch_error
+                            .get_or_insert_with(|| (*err).clone());
                         return;
                     }
                 }
@@ -631,9 +806,9 @@ impl ExchangeBatchStream for CommittedStream {
             };
             let decode_guard = DecodeGuard(inner);
             let fragment = match &request {
-                ReadRequest::Buffered(fragment, _) | ReadRequest::LocalBatch(fragment, _) => {
-                    *fragment
-                }
+                ReadRequest::Buffered(fragment, _)
+                | ReadRequest::LocalBatch(fragment, _)
+                | ReadRequest::RemoteBatch(fragment, _) => *fragment,
                 ReadRequest::Single(run, _) | ReadRequest::Packed(run, ..) => run.fragment,
             };
             let peer = inner.peers.get(&fragment);
@@ -661,6 +836,29 @@ impl ExchangeBatchStream for CommittedStream {
                                 "Committed local producer output is unavailable",
                             )
                         })?;
+                        cur.encoded.push_back((fragment, chunk));
+                    }
+                    first
+                }
+                ReadRequest::RemoteBatch(fragment, keys) => {
+                    let mut items = inner
+                        .source
+                        .read_remote_batch(
+                            inner.job,
+                            peer.map(|_| (inner.route.0, fragment, inner.route.1)),
+                            peer,
+                            fragment,
+                            &keys,
+                        )?
+                        .into_iter();
+                    let first = items.next().ok_or_else(|| {
+                        ExecError::new(
+                            goose_ir::ErrorCode::Transport,
+                            "Committed remote producer output is unavailable",
+                        )
+                    })?;
+                    let mut cur = inner.cursor.lock();
+                    for chunk in items {
                         cur.encoded.push_back((fragment, chunk));
                     }
                     first
@@ -1690,5 +1888,113 @@ mod replay_tests {
         assert_eq!(shuffle_pool.reserved_bytes(), 0);
         retained.clear(1);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_batch_pull_coalesces_rpcs_handles_prefix_cap_and_preserves_order() {
+        use crate::distributed::protocol::WireMessage;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stopped = Arc::new(AtomicBool::default());
+        let rpc_count = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let schema = Arc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)]));
+        let payloads: Arc<Vec<ChunkPayload>> = Arc::new(
+            (0..16i64)
+                .map(|seq| {
+                    let batch = RowVector::new(
+                        schema.clone(),
+                        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(seq), 1))],
+                    )
+                    .unwrap();
+                    ChunkPayload::from(goose_vector::encode_row_vector_chunk(&[batch]))
+                })
+                .collect(),
+        );
+        let worker =
+            crate::distributed::transport::start_listener(listener, stopped.clone(), false, {
+                let rpc_count = rpc_count.clone();
+                let payloads = payloads.clone();
+                move |request| {
+                    rpc_count.fetch_add(1, Ordering::Relaxed);
+                    match request {
+                        WireMessage::ReadCommittedChunk { seq, .. } => {
+                            WireMessage::CommittedChunk {
+                                bytes: payloads[seq as usize].clone(),
+                            }
+                        }
+                        WireMessage::ReadCommittedChunks { keys, .. } => {
+                            // Cap each response at 3 chunks to test partial-prefix continuation.
+                            let chunks = keys
+                                .iter()
+                                .take(3)
+                                .map(|&(_, _, seq)| payloads[seq as usize].clone())
+                                .collect();
+                            WireMessage::CommittedChunks {
+                                chunks,
+                                send_profile: None,
+                            }
+                        }
+                        _ => WireMessage::error(goose_ir::ErrorCode::Internal, "unexpected"),
+                    }
+                }
+            })
+            .unwrap();
+        let stage_pool = MemoryPool::new(128 << 20);
+        let retained = Arc::new(RetainedFrames::new(MemoryPool::new(128 << 20)));
+        let chunks = (0..16u64).map(|seq| {
+            (
+                ChunkRun {
+                    attempt: 3,
+                    fragment: 1,
+                    bucket: 0,
+                    count: 16,
+                },
+                seq,
+            )
+        });
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (1, 0),
+                pool: stage_pool.clone(),
+                job: 1,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cv: Default::default(),
+                enable_prefetch: false,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Worker {
+                    reads: Default::default(),
+                    addrs: vec!["127.0.0.1:1".into(), addr],
+                    retained,
+                    auth: None,
+                },
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    encoded: Default::default(),
+                    ready: Default::default(),
+                    in_flight: 0,
+                    prefetch_in_flight: 0,
+                    delivered: 0,
+                    prefetch_started: false,
+                    prefetch_error: None,
+                }),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+        let mut seen = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            seen.push(match batch.get_row(0)[0] {
+                ScalarValue::Int64(v) => v,
+                ref other => panic!("unexpected value {other:?}"),
+            });
+        }
+        assert_eq!(seen, (0..16i64).collect::<Vec<_>>());
+        // One 16-chunk batch capped to 3 chunks per reply => 3+3+3+3+3+1 = 6 RPCs vs 16 unbatched.
+        assert_eq!(rpc_count.load(Ordering::Relaxed), 6);
+        drop(stream);
+        assert_eq!(stage_pool.reserved_bytes(), 0);
+        stopped.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
     }
 }

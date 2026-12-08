@@ -89,6 +89,27 @@ pub(super) fn time_remaining(deadline: Instant) -> io::Result<Duration> {
 pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(), DistributedError> {
     use crate::metrics::shuffle::ShuffleMetric as M;
     use crate::metrics::shuffle::{self};
+    if let WireMessage::CommittedChunks {
+        chunks,
+        send_profile,
+    } = msg
+    {
+        let peer = send_profile.as_ref();
+        let start = peer.and_then(|_| shuffle::cpu_now());
+        let (payload_bytes, wire_bytes) = write_committed_chunks_vectored(stream, chunks)?;
+        if let Some(peer) = peer {
+            shuffle::record(
+                peer,
+                &[
+                    (M::SentFrames, chunks.len() as u64),
+                    (M::SentBytes, payload_bytes as u64),
+                    (M::SentWireBytes, wire_bytes as u64),
+                    shuffle::cpu_delta(M::PullSendCpuNs, start),
+                ],
+            );
+        }
+        return Ok(());
+    }
     let peer = match msg {
         WireMessage::CommittedChunk { bytes } => bytes.send_profile.as_ref(),
         _ => None,
@@ -106,6 +127,85 @@ pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(),
                 shuffle::cpu_delta(M::PullSendCpuNs, start),
             ],
         );
+    }
+    Ok(())
+}
+
+fn write_committed_chunks_vectored(
+    stream: &mut TcpStream,
+    chunks: &[super::protocol::ChunkPayload],
+) -> exn::Result<(usize, usize), DistributedError> {
+    let mut payload_bytes = 0usize;
+    let mut frame_len = 1usize + 4usize; // tag + count
+    let mut chunk_lens = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let len = chunk.len();
+        payload_bytes = payload_bytes.saturating_add(len);
+        frame_len = frame_len.saturating_add(4).saturating_add(len);
+        chunk_lens.push((len as u32).to_le_bytes());
+    }
+    if frame_len > MAX_FRAME_BYTES {
+        exn::bail!(DistributedError::transport(format!(
+            "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
+        )));
+    }
+    let mut header = [0u8; 9];
+    header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+    header[4] = WireMessage::COMMITTED_CHUNKS_TAG;
+    header[5..9].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len() * 2);
+    slices.push(&header);
+    for (len_bytes, chunk) in chunk_lens.iter().zip(chunks.iter()) {
+        slices.push(len_bytes);
+        if !chunk.is_empty() {
+            slices.push(chunk);
+        }
+    }
+    with_scheduled_write(Some(WireMessage::COMMITTED_CHUNKS_TAG), frame_len, || {
+        let timeout = rpc_timeout(FRAME_TIMEOUT)?;
+        let deadline = Instant::now() + timeout;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| DistributedError::transport(format!("TCP write timeout error: {e}")))?;
+        write_slices_before(stream, &mut slices, deadline)
+            .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
+    })?;
+    Ok((payload_bytes, 4 + frame_len))
+}
+
+fn write_slices_before(
+    stream: &mut TcpStream,
+    slices: &mut [&[u8]],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < slices.len() {
+        if slices[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        stream.set_write_timeout(Some(time_remaining(deadline)?))?;
+        let mut io_slices = [IoSlice::new(&[]); 32];
+        let count = (slices.len() - idx).min(io_slices.len());
+        for (dst, src) in io_slices.iter_mut().zip(&slices[idx..idx + count]) {
+            *dst = IoSlice::new(src);
+        }
+        match stream.write_vectored(&io_slices[..count]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(mut n) => {
+                while n > 0 && idx < slices.len() {
+                    if n >= slices[idx].len() {
+                        n -= slices[idx].len();
+                        idx += 1;
+                    } else {
+                        slices[idx] = &slices[idx][n..];
+                        n = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -129,6 +229,7 @@ fn is_bulk_tag(tag: u8) -> bool {
             | WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG
             | WireMessage::CREDITED_CHUNK_TAG
             | WireMessage::COMMITTED_CHUNK_TAG
+            | WireMessage::COMMITTED_CHUNKS_TAG
             | WireMessage::RESULT_BATCH_TAG
     )
 }

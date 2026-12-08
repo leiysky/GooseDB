@@ -398,8 +398,14 @@ fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
                     }
                     .fetch_add(1, Ordering::Relaxed);
                 }
-                if matches!(&msg, WireMessage::ReadCommittedChunk { .. }) {
-                    hash.fetch_add(1, Ordering::Relaxed);
+                match &msg {
+                    WireMessage::ReadCommittedChunk { .. } => {
+                        hash.fetch_add(1, Ordering::Relaxed);
+                    }
+                    WireMessage::ReadCommittedChunks { keys, .. } => {
+                        hash.fetch_add(keys.len(), Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
                 handle_worker_request(msg, &st, &sh)
             })
@@ -1114,8 +1120,15 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                         }
                     }
                 }
-                if let WireMessage::ReadCommittedChunk { job, attempt, .. } = &msg {
-                    let identity = (id, *job, *attempt);
+                let committed_pull = match &msg {
+                    WireMessage::ReadCommittedChunk { job, attempt, .. } => Some((*job, *attempt)),
+                    WireMessage::ReadCommittedChunks { job, keys, .. } => {
+                        keys.first().map(|&(attempt, _, _)| (*job, attempt))
+                    }
+                    _ => None,
+                };
+                if let Some((job, attempt)) = committed_pull {
+                    let identity = (id, job, attempt);
                     if first_run.get() == Some(&identity)
                         && (case != ProducerLoss::Published
                             || delivered.load(Ordering::Acquire) > 0)
@@ -1124,9 +1137,17 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                         shutting_down.store(true, Ordering::Release);
                         return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
                     }
+                    if first_run.get().is_none() {
+                        if let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg {
+                            keys.truncate(1);
+                        }
+                    }
                     let reply =
                         super::worker::handle_stage_request(msg, &state, &shutting_down, stream);
-                    if matches!(reply, WireMessage::CommittedChunk { .. }) {
+                    if matches!(
+                        reply,
+                        WireMessage::CommittedChunk { .. } | WireMessage::CommittedChunks { .. }
+                    ) {
                         first_run.get_or_init(|| identity);
                     }
                     return reply;

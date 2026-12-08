@@ -580,8 +580,71 @@ impl RetainedFrames {
         job: u64,
         keys: &[FrameKey],
     ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
+        self.read_batch_profiled(job, keys, None)
+    }
+
+    /// Reads a non-empty prefix of `keys` whose estimated payload stays within `max_bytes`
+    /// (always reading at least `keys[0]` if present), coalescing consecutive cold frames that
+    /// share one spill file into a single sequential positional read.
+    pub(super) fn read_batch_bounded(
+        &self,
+        job: u64,
+        keys: &[FrameKey],
+        max_bytes: usize,
+        peer: Option<&crate::metrics::shuffle::PeerCounters>,
+    ) -> Result<Vec<ChunkPayload>, DistributedError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let take = {
+            let jobs = self.jobs.lock();
+            let Some(map) = jobs.get(&job) else {
+                return Ok(Vec::new());
+            };
+            let mut acc = 0usize;
+            let mut count = 0usize;
+            for key in keys {
+                let Some(frame) = map.get(key) else {
+                    break;
+                };
+                let est = match frame.as_ref() {
+                    Frame::Hot(bytes) => bytes.len(),
+                    Frame::Spilled { len, .. } => *len,
+                    Frame::Rows { batch, .. } => batch.approx_memory_bytes().max(1),
+                };
+                if count > 0 && acc.saturating_add(est) > max_bytes {
+                    break;
+                }
+                acc = acc.saturating_add(est);
+                count += 1;
+            }
+            count
+        };
+        if take == 0 {
+            return Ok(Vec::new());
+        }
+        let items = self.read_batch_profiled(job, &keys[..take], peer)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(chunk) = item else {
+                break;
+            };
+            out.push(chunk);
+        }
+        Ok(out)
+    }
+
+    fn read_batch_profiled(
+        &self,
+        job: u64,
+        keys: &[FrameKey],
+        peer: Option<&crate::metrics::shuffle::PeerCounters>,
+    ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
         if keys.len() <= 1 {
-            return keys.iter().map(|&k| self.read(job, k)).collect();
+            return keys
+                .iter()
+                .map(|&k| self.read_profiled(job, k, peer))
+                .collect();
         }
         let frames: Vec<Option<Arc<Frame>>> = {
             let jobs = self.jobs.lock();
@@ -604,7 +667,7 @@ impl RetainedFrames {
                 len: first_len,
             } = first_frame.as_ref()
             else {
-                out.push(self.read(job, keys[i])?);
+                out.push(self.read_profiled(job, keys[i], peer)?);
                 i += 1;
                 continue;
             };
@@ -635,7 +698,7 @@ impl RetainedFrames {
                 break;
             }
             if indices.len() == 1 {
-                out.push(self.read(job, keys[i])?);
+                out.push(self.read_profiled(job, keys[i], peer)?);
                 i += 1;
                 continue;
             }
@@ -645,7 +708,7 @@ impl RetainedFrames {
             let peak = total_bytes.saturating_add(indices.len().saturating_mul(64 * 1024));
             if peak > self.pool.limit_bytes() / 4 {
                 for &k in &keys[i..end] {
-                    out.push(self.read(job, k)?);
+                    out.push(self.read_profiled(job, k, peer)?);
                 }
                 i = end;
                 continue;
