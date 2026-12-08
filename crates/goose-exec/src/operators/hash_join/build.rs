@@ -784,7 +784,7 @@ fn try_build_existence_int_bitset(
     }
 
     let span = min_k.abs_diff(max_k);
-    let max_bitset_bytes = max_direct_bytes.min(64 * 1024 * 1024);
+    let max_bitset_bytes = max_direct_bytes.min(super::lookup::DEFAULT_MAX_DIRECT_BYTES);
     let max_words = max_bitset_bytes / 8;
     if max_words == 0 || span / 64 >= max_words as u64 {
         return Ok(None);

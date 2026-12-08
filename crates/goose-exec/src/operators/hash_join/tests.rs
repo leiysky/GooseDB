@@ -2572,3 +2572,276 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
         .int_bitset_info()
         .is_none());
 }
+
+#[test]
+fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
+    let i64_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    // Single 16K-row chunk shallow-cloned across batches keeps test input allocation tiny (~128
+    // KiB) while driving realistic SF100-scale active row counts (9.5M) over a 600M integer
+    // span (~71.5 MiB).
+    let chunk_vals: Vec<ScalarValue> = (1_i64..=16_384).map(ScalarValue::Int64).collect();
+    let chunk_batch = RowVector::new(
+        i64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &chunk_vals).unwrap(),
+        )],
+    )
+    .unwrap();
+    let span: i64 = 600_000_000;
+    let bounds_batch = RowVector::new(
+        i64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(1), ScalarValue::Int64(1 + span)],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let expected_bitset_bytes = ((span as usize) / 64 + 1) * std::mem::size_of::<u64>();
+    assert!(
+        expected_bitset_bytes > 64 * 1024 * 1024,
+        "test domain must exceed the legacy 64 MiB cap"
+    );
+
+    let probe_batch = RowVector::new(
+        i64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(42),
+                    ScalarValue::Int64(16_385),
+                    ScalarValue::Int64(span),
+                    ScalarValue::Int64(1 + span),
+                    ScalarValue::Int64(2 + span),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let probe_spec = ProbeSpec {
+        probe_keys: &[col("k")],
+        residual_filter: None,
+        output_schema: &i64_schema,
+        output_projection: None,
+        batch_size: 4096,
+    };
+    let run_probe = |table: &HashJoinTable| {
+        let mut got = Vec::new();
+        let mut scratch = JoinProbeScratch::default();
+        table
+            .probe_with_scratch(&probe_batch, &probe_spec, &mut scratch, |out| {
+                for r in out.active_indices() {
+                    got.push(out.column(0).get_scalar(r));
+                }
+                Ok(())
+            })
+            .unwrap();
+        got
+    };
+    let expected_hits = vec![
+        ScalarValue::Int64(1),
+        ScalarValue::Int64(42),
+        ScalarValue::Int64(1 + span),
+    ];
+
+    // 1. Dense >64 MiB domain (9.5M active rows => density_cap ~76 MiB > 71.5 MiB) is admitted into
+    //    IntBitset, accounts for the full bitset in MemoryPool reservation & peak_bytes, and probes
+    //    identically.
+    let mut dense_batches = vec![chunk_batch.clone(); 580];
+    dense_batches.push(bounds_batch.clone());
+    let wide_pool = MemoryPool::new(512 * 1024 * 1024);
+    let wide_table = HashJoinTable::build_with_drivers_and_pool(
+        dense_batches.clone(),
+        i64_schema.clone(),
+        &[col("k")],
+        JoinType::LeftSemi,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(wide_pool.clone()),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        wide_table
+            .index
+            .as_ref()
+            .unwrap()
+            .int_bitset_info()
+            .is_some(),
+        "dense 600M-span LeftSemi build should use IntBitset under DEFAULT_MAX_DIRECT_BYTES"
+    );
+    assert!(
+        wide_pool.reserved_bytes() >= expected_bitset_bytes,
+        "retained pool reservation ({}) must reflect the 71.5 MiB bitset ({expected_bitset_bytes})",
+        wide_pool.reserved_bytes()
+    );
+    assert!(
+        wide_pool.peak_bytes() >= expected_bitset_bytes,
+        "pool peak_bytes ({}) must reflect the 71.5 MiB bitset ({expected_bitset_bytes})",
+        wide_pool.peak_bytes()
+    );
+    assert_eq!(run_probe(&wide_table), expected_hits);
+    drop(wide_table);
+    assert_eq!(wide_pool.reserved_bytes(), 0);
+
+    // 2. Sparse 600M domain (~1M rows => density_cap ~8 MiB << 71.5 MiB) is rejected by density_cap
+    //    and falls back cleanly to general lookup.
+    let mut sparse_batches = vec![chunk_batch.clone(); 61];
+    sparse_batches.push(bounds_batch);
+    let sparse_pool = MemoryPool::new(512 * 1024 * 1024);
+    let sparse_table = HashJoinTable::build_with_drivers_and_pool(
+        sparse_batches,
+        i64_schema.clone(),
+        &[col("k")],
+        JoinType::LeftSemi,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(sparse_pool.clone()),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        sparse_table
+            .index
+            .as_ref()
+            .unwrap()
+            .int_bitset_info()
+            .is_none(),
+        "sparse 600M-span build with ~1M rows must be rejected by density_cap"
+    );
+    assert_eq!(run_probe(&sparse_table), expected_hits);
+    drop(sparse_table);
+    assert_eq!(sparse_pool.reserved_bytes(), 0);
+
+    // 3. Tight MemoryPool (128 MiB => max_direct_bytes = 64 MiB < 71.5 MiB) refuses IntBitset and
+    //    triggers MemoryLimitExceeded cleanly (allowing build_one_join to Grace-spill) with zero
+    //    leaked reservation.
+    let tight_pool = MemoryPool::new(128 * 1024 * 1024);
+    let tight_err = match HashJoinTable::build_with_drivers_and_pool(
+        dense_batches,
+        i64_schema,
+        &[col("k")],
+        JoinType::LeftSemi,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(tight_pool.clone()),
+        &[],
+    ) {
+        Ok(_) => panic!("128 MiB pool must reject 71.5 MiB bitset via pool/2 guard and fail fallback build cleanly for Grace spill"),
+        Err(err) => err,
+    };
+    assert_eq!(tight_err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(tight_pool.reserved_bytes(), 0);
+
+    // 4. End-to-end execution through `build_one_join`: when a tight memory pool (`pool / 2`)
+    //    rejects `IntBitset` and the fallback build hits `MemoryLimitExceeded`, `build_one_join`
+    //    catches the error and completes via Grace hash-join spill with exact output parity.
+    let e2e_span: i64 = 32_000_000; // ~3.81 MiB bitset
+    let e2e_bounds = RowVector::new(
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)])),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(1), ScalarValue::Int64(1 + e2e_span)],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let e2e_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    // 37 × 16,384 ≈ 606K rows => density_cap ≈ 4.6 MiB > 3.81 MiB bitset;
+    // 6 MiB pool => max_direct_bytes ≈ 3 MiB < 3.81 MiB (rejects IntBitset, triggers Grace spill).
+    let mut e2e_build_batches = vec![chunk_batch; 37];
+    e2e_build_batches.push(e2e_bounds);
+    let e2e_probe_batch = RowVector::new(
+        e2e_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(42),
+                    ScalarValue::Int64(16_385),
+                    ScalarValue::Int64(1 + e2e_span),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let mut catalog: std::collections::HashMap<String, Arc<dyn goose_vector::TableSource>> =
+        std::collections::HashMap::new();
+    catalog.insert(
+        "probe_t".to_string(),
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "probe_t",
+            e2e_schema.as_ref().clone(),
+            vec![e2e_probe_batch],
+        )),
+    );
+    catalog.insert(
+        "build_t".to_string(),
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "build_t",
+            e2e_schema.as_ref().clone(),
+            e2e_build_batches,
+        )),
+    );
+    let plan = crate::planner::PhysicalPlan::HashJoin {
+        left: Box::new(crate::planner::PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("probe_t", e2e_schema.as_ref().clone()),
+        }),
+        right: Box::new(crate::planner::PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("build_t", e2e_schema.as_ref().clone()),
+        }),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: e2e_schema.as_ref().clone(),
+        output_projection: Some((vec![0], vec![])),
+        build_side: Default::default(),
+    };
+    let spill_dir = std::env::temp_dir().join(format!(
+        "goose_existence_bitset_grace_spill_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&spill_dir);
+    let spill_cfg = crate::ExecutionConfig {
+        num_drivers: 4,
+        memory_limit_bytes: Some(6 * 1024 * 1024),
+        ..Default::default()
+    };
+    let mut spill_ctx = crate::ExecutionContext::local(&spill_cfg, &catalog);
+    spill_ctx.memory_pool = Some(MemoryPool::new(6 * 1024 * 1024));
+    spill_ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+    let (out_batches, profile) = crate::execute_physical_plan(&plan, &spill_ctx).unwrap();
+    let mut got_e2e = Vec::new();
+    for b in &out_batches {
+        for r in b.active_indices() {
+            match b.column(0).get_scalar(r) {
+                ScalarValue::Int64(v) => got_e2e.push(v),
+                other => panic!("unexpected scalar {other:?}"),
+            }
+        }
+    }
+    got_e2e.sort_unstable();
+    assert_eq!(got_e2e, vec![1, 42, 1 + e2e_span]);
+    assert!(
+        profile.root.as_ref().unwrap().metrics.spilled_bytes > 0,
+        "tight memory budget should complete via Grace hash-join spill"
+    );
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
