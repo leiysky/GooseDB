@@ -34,6 +34,25 @@ import (
 // Bound the diagnostic JSON read from a peer. Read one extra byte to detect truncation.
 const maxErrorBodyBytes = 64 * 1024
 
+// Error reports a non-2xx coordinator response. Code and Message are empty when the
+// body is not a JSON error document within maxErrorBodyBytes.
+type Error struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *Error) Error() string {
+	msg := fmt.Sprintf("Goose HTTP %d", e.StatusCode)
+	if e.Message != "" {
+		if e.Code != "" {
+			msg += " [" + e.Code + "]"
+		}
+		msg += ": " + e.Message
+	}
+	return msg
+}
+
 type Client struct {
 	endpoint    string
 	headers     http.Header
@@ -51,7 +70,8 @@ func WithWorkspace(spec any) Option { return func(c *Client) { c.workspace = spe
 func WithHeaders(h http.Header) Option {
 	return func(c *Client) {
 		for k, v := range h {
-			c.headers[k] = append([]string(nil), v...)
+			// A literal map may hold non-canonical keys; canonical keys let later options replace them.
+			c.headers[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 		}
 	}
 }
@@ -151,15 +171,12 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 			Error string
 			Code  string `json:"error_code"`
 		}
-		msg := fmt.Sprintf("Goose HTTP %d", res.StatusCode)
+		e := &Error{StatusCode: res.StatusCode}
 		data, err := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyBytes+1))
 		if err == nil && len(data) <= maxErrorBodyBytes && json.Unmarshal(data, &detail) == nil && detail.Error != "" {
-			if detail.Code != "" {
-				msg += " [" + detail.Code + "]"
-			}
-			msg += ": " + detail.Error
+			e.Code, e.Message = detail.Code, detail.Error
 		}
-		return nil, errors.New(msg)
+		return nil, e
 	}
 	if id != "" {
 		c.mu.Lock()
@@ -218,10 +235,31 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	if err != nil {
 		return nil, err
 	}
-	// An acknowledged ID lets a cancellation during submission clean up the remote job.
-	ack, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer done()
-	r, err := c.record(ack, "POST", "", body, "")
+	// The acknowledgement outlives ctx so that a cancellation during submission can still
+	// learn the job ID and cancel the remote job. The caller does not wait for it.
+	type ack struct {
+		r   Record
+		err error
+	}
+	acked := make(chan ack, 1)
+	go func() {
+		actx, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer done()
+		r, err := c.record(actx, "POST", "", body, "")
+		acked <- ack{r, err}
+	}()
+	var a ack
+	select {
+	case a = <-acked:
+	case <-ctx.Done():
+		go func() {
+			if a := <-acked; a.err == nil && !terminal(a.r.State) {
+				(&Job{client: c, record: a.r, id: a.r.JobID, coord: a.r.Coordinator}).cleanup(ctx)
+			}
+		}()
+		return nil, ctx.Err()
+	}
+	r, err := a.r, a.err
 	if err != nil {
 		return nil, err
 	}
@@ -383,6 +421,10 @@ func (r *Rows) Next() bool {
 				row[k], r.err = strconv.ParseUint(raw, 10, 64)
 			case strings.HasPrefix(t, "DECIMAL("):
 				row[k] = raw
+			case t == "FLOAT64" || t == "FLOAT32":
+				// The coordinator sends non-finite floats as "NaN", "Infinity" and "-Infinity";
+				// as json.Number they decode with Float64 like every other value in the column.
+				row[k] = json.Number(raw)
 			}
 			if r.err != nil {
 				break

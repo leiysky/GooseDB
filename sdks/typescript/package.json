@@ -6,7 +6,7 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test goose.test.ts"
+    "test": "node --test goose.test.ts edge.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

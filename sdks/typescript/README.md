@@ -21,7 +21,8 @@ for await (const row of db.sql(
 ```
 
 - **Typed decoding**: `INT64`/`UINT64` decode to `bigint`; `DECIMAL(...)` preserves exact strings; `bigint` parameters serialize losslessly.
-- **Jobs & cancellation**: `query()` collects rows; `submit()` returns a `JobHandle` (`jobId`, `state`, `progress()`, `wait()`, `result()`, `cancel()`) with UUID idempotency, coordinator pinning, and `AbortSignal` cancellation.
+- **Errors**: a non-2xx response throws `GooseHttpError` (`status`, `code`, `detail`). Float columns decode `NaN` and `±Infinity` to numbers.
+- **Jobs & cancellation**: `query()` collects rows; `submit()` returns a `JobHandle` (`jobId`, `state`, `progress()`, `wait()`, `result()`, `cancel()`) with UUID idempotency, coordinator pinning, and `AbortSignal` cancellation; an abort during `submit()` rejects at once and cancels the job once the coordinator acknowledges it.
 
 ```sh
 node --test

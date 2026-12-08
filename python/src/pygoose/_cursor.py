@@ -38,7 +38,7 @@ class Cursor:
     def execute(self, operation, parameters=None):
         if self.connection is None:
             raise GooseError("Cursor is closed")
-        self._rows = None
+        self._release()
         self.description = None
         result = self.connection.sql(operation, parameters)
         self.description = [(f.name, f.format, None, None, None, None, f.nullable)
@@ -49,7 +49,8 @@ class Cursor:
     def executemany(self, operation, seq_of_parameters):
         if self.connection is None:
             raise GooseError("Cursor is closed")
-        self._rows = self.description = None
+        self._release()
+        self.description = None
         for parameters in seq_of_parameters:
             self.execute(operation, parameters)
             for _ in self._rows:
@@ -57,6 +58,8 @@ class Cursor:
         return self
 
     def _query(self):
+        if self.connection is None:
+            raise GooseError("Cursor is closed")
         if self._rows is None:
             raise GooseError("Cursor has no current result")
         return self._rows
@@ -73,6 +76,13 @@ class Cursor:
     def __iter__(self):
         return iter(self.fetchone, None)
 
+    def _release(self):
+        # Closing a started row generator releases its Arrow stream (and any HTTP response)
+        # now rather than whenever the garbage collector reaches it.
+        rows, self._rows = self._rows, None
+        if rows is not None:
+            rows.close()
+
     def close(self):
-        self._rows = None
+        self._release()
         self.connection = None

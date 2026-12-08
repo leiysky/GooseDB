@@ -1,0 +1,451 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package goose
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fixture serves a single succeeded job whose results come from the results handler.
+type fixture struct {
+	schema  string
+	results http.HandlerFunc
+	deletes atomic.Int32
+	submits atomic.Int32
+}
+
+func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/results") {
+		f.results(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		f.submits.Add(1)
+	case http.MethodDelete:
+		f.deletes.Add(1)
+	}
+	fmt.Fprintf(w, `{"state":"SUCCEEDED","job_id":3,"schema":%s}`, f.schema)
+}
+
+func ndjson(lines ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		for _, l := range lines {
+			io.WriteString(w, l)
+		}
+	}
+}
+
+func serve(t *testing.T, h http.Handler) *Client {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c, err := Connect(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func collect(t *testing.T, rows *Rows) []map[string]any {
+	t.Helper()
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		out = append(out, rows.Row())
+	}
+	return out
+}
+
+func TestTypedValuesNullsAndNonFiniteFloats(t *testing.T) {
+	f := &fixture{
+		schema: `[{"name":"i","data_type":"INT64"},{"name":"u","data_type":"UINT64"},{"name":"f","data_type":"FLOAT64"},` +
+			`{"name":"g","data_type":"FLOAT32"},{"name":"d","data_type":"DECIMAL(38,10)"},{"name":"ts","data_type":"TIMESTAMP"},` +
+			`{"name":"b","data_type":"BINARY"},{"name":"s","data_type":"UTF8"}]`,
+		results: ndjson(
+			`{"i":-9223372036854775808,"u":0,"f":"NaN","g":"-Infinity","d":"-0.0000000001","ts":"2024-02-29 23:59:59.999999","b":"00ff","s":"é中🪿"}`+"\n",
+			`{"i":null,"u":null,"f":null,"g":"Infinity","d":null,"ts":null,"b":null,"s":null}`+"\n",
+			`{"i":"9007199254740993","u":"18446744073709551615","f":1.5e300,"g":-0.0,"d":"12345678901234567890.1234567890","ts":"1970-01-01 00:00:00","b":"","s":"<script>&amp;"}`+"\n",
+		),
+	}
+	rows, err := serve(t, f).Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collect(t, rows)
+	if err := rows.Err(); err != nil || len(got) != 3 {
+		t.Fatal(len(got), err)
+	}
+	float := func(v any) float64 {
+		n, ok := v.(json.Number)
+		if !ok {
+			t.Fatalf("float column decoded as %T", v)
+		}
+		x, err := n.Float64()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	}
+	first, nulls, last := got[0], got[1], got[2]
+	if first["i"] != int64(math.MinInt64) || first["u"] != uint64(0) || !math.IsNaN(float(first["f"])) || !math.IsInf(float(first["g"]), -1) {
+		t.Fatal(first)
+	}
+	// Timestamps, binary hex and text pass through unchanged; the SDK does not reinterpret zones.
+	if first["d"] != "-0.0000000001" || first["ts"] != "2024-02-29 23:59:59.999999" || first["b"] != "00ff" || first["s"] != "é中🪿" {
+		t.Fatal(first)
+	}
+	for k, v := range nulls {
+		if v != nil && k != "g" {
+			t.Fatalf("%s = %#v, want SQL NULL", k, v)
+		}
+	}
+	if !math.IsInf(float(nulls["g"]), 1) {
+		t.Fatal(nulls["g"])
+	}
+	if last["i"] != int64(9007199254740993) || last["u"] != uint64(math.MaxUint64) || float(last["f"]) != 1.5e300 || last["s"] != "<script>&amp;" {
+		t.Fatal(last)
+	}
+}
+
+func TestEmptyAndLargeResults(t *testing.T) {
+	schema := `[{"name":"n","data_type":"INT64"}]`
+	empty := &fixture{schema: schema, results: ndjson()}
+	rows, err := serve(t, empty).Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collect(t, rows); len(got) != 0 || rows.Err() != nil {
+		t.Fatal(got, rows.Err())
+	}
+
+	const n = 200_000
+	large := &fixture{schema: schema, results: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(w, "{\"n\":%d}\n", int64(i)<<20)
+		}
+	}}
+	rows, err = serve(t, large).Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		if rows.Row()["n"] != int64(count)<<20 {
+			t.Fatal(count, rows.Row())
+		}
+		count++
+	}
+	if rows.Err() != nil || count != n {
+		t.Fatal(count, rows.Err())
+	}
+}
+
+func TestMalformedAndTruncatedStreams(t *testing.T) {
+	schema := `[{"name":"n","data_type":"INT64"}]`
+	for name, body := range map[string]string{
+		"truncated object": `{"n":1}` + "\n" + `{"n":`,
+		"not JSON":         `{"n":1}` + "\nnot json\n",
+		"array row":        `[1]` + "\n",
+		"null row":         "null\n",
+		"fractional int":   `{"n":1.5}` + "\n",
+		"empty int text":   `{"n":""}` + "\n",
+		"int overflow":     `{"n":"9223372036854775808"}` + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fixture{schema: schema, results: ndjson(body)}
+			rows, err := serve(t, f).Query(context.Background(), "select")
+			if err != nil {
+				t.Fatal(err)
+			}
+			collect(t, rows)
+			if rows.Err() == nil {
+				t.Fatal("malformed stream reported success")
+			}
+			if rows.Next() {
+				t.Fatal("Next after a stream error")
+			}
+		})
+	}
+	wrongType := &fixture{schema: schema, results: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"rows":[]}`)
+	}}
+	if _, err := serve(t, wrongType).Query(context.Background(), "select"); err == nil || !strings.Contains(err.Error(), "NDJSON") {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPErrors(t *testing.T) {
+	cases := []struct {
+		status  int
+		body    string
+		code    string
+		message string
+		text    string
+	}{
+		{400, `{"error":"bad <sql>","error_code":"invalid_sql"}`, "invalid_sql", "bad <sql>", "Goose HTTP 400 [invalid_sql]: bad <sql>"},
+		{401, `{"error":"missing token"}`, "", "missing token", "Goose HTTP 401: missing token"},
+		{502, `<html>bad gateway</html>`, "", "", "Goose HTTP 502"},
+		{503, `{"error":`, "", "", "Goose HTTP 503"},
+		{500, `{"error":"` + strings.Repeat("x", maxErrorBodyBytes) + `"}`, "", "", "Goose HTTP 500"},
+		{307, ``, "", "", "Goose HTTP 307"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status == 307 {
+					// Redirects are never followed: credentials must not leak to another origin.
+					w.Header().Set("Location", "http://example.invalid/")
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			_, err := c.Submit(context.Background(), "select")
+			var e *Error
+			if !errors.As(err, &e) || e.StatusCode != tc.status || e.Code != tc.code || e.Message != tc.message || err.Error() != tc.text {
+				t.Fatalf("%#v %v", e, err)
+			}
+		})
+	}
+}
+
+func TestMalformedJobRecords(t *testing.T) {
+	for _, body := range []string{``, `{"job_id":1`, `{"job_id":1}`, `null`, `[]`, `{"job_id":"x","state":"RUNNING"}`} {
+		c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+		if _, err := c.Submit(context.Background(), "select"); err == nil {
+			t.Fatalf("accepted job record %q", body)
+		}
+	}
+}
+
+func TestCoordinatorChangeIsRejected(t *testing.T) {
+	var polls atomic.Int32
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := "a"
+		if r.Method == http.MethodGet && polls.Add(1) > 0 {
+			id = "b"
+		}
+		w.Header().Set("X-Goose-Coordinator-Id", id)
+		io.WriteString(w, `{"job_id":1,"state":"RUNNING"}`)
+	}))
+	job, err := c.Submit(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Wait(context.Background()); err == nil || !strings.Contains(err.Error(), "coordinator changed") {
+		t.Fatal(err)
+	}
+}
+
+// Cancelling during submission returns promptly, then cancels the job once acknowledged.
+func TestCancelDuringSubmission(t *testing.T) {
+	release := make(chan struct{})
+	deleted := make(chan string, 1)
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			<-release
+			io.WriteString(w, `{"job_id":11,"state":"RUNNING"}`)
+		case http.MethodDelete:
+			deleted <- r.URL.Path
+			io.WriteString(w, `{"job_id":11,"state":"CANCELLED"}`)
+		default:
+			t.Errorf("unexpected %s", r.Method)
+		}
+	}))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.Submit(ctx, "select"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Submit waited %v after its context ended", elapsed)
+	}
+	close(release)
+	select {
+	case path := <-deleted:
+		if !strings.HasSuffix(path, "/api/v1/jobs/11") {
+			t.Fatal(path)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("acknowledged job was not cancelled")
+	}
+}
+
+func TestCancelMidStream(t *testing.T) {
+	handlerDone := make(chan struct{})
+	f := &fixture{schema: `[{"name":"n","data_type":"INT32"}]`}
+	f.results = func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		io.WriteString(w, "{\"n\":1}\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rows, err := serve(t, f).Query(ctx, "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	cancel()
+	if rows.Next() {
+		t.Fatal("row after cancellation")
+	}
+	if !errors.Is(rows.Err(), context.Canceled) {
+		t.Fatal(rows.Err())
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the result connection stayed open after cancellation")
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Closing before the end releases the connection without reading the rest of the stream.
+func TestEarlyCloseReleasesStream(t *testing.T) {
+	handlerDone := make(chan error, 1)
+	f := &fixture{schema: `[{"name":"n","data_type":"INT64"}]`}
+	f.results = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		var err error
+		for i := 0; err == nil && r.Context().Err() == nil; i++ {
+			_, err = fmt.Fprintf(w, "{\"n\":%d}\n", i)
+		}
+		handlerDone <- err
+	}
+	rows, err := serve(t, f).Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() || rows.Row()["n"] != int64(0) {
+		t.Fatal(rows.Err())
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal("second Close:", err)
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatal("Next after Close", rows.Err())
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server kept streaming to a closed result")
+	}
+	if f.deletes.Load() != 0 {
+		t.Fatal("closing a finished job's result must not cancel it")
+	}
+}
+
+func TestConcurrentQueriesShareClient(t *testing.T) {
+	f := &fixture{schema: `[{"name":"n","data_type":"INT64"}]`, results: ndjson("{\"n\":1}\n{\"n\":2}\n")}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Goose-Coordinator-Id", "c1")
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c, err := Connect(srv.URL+"/", WithHeaders(http.Header{"authorization": {"Bearer a"}}), WithToken("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.headers.Values("Authorization"); len(got) != 1 || got[0] != "Bearer b" {
+		t.Fatal(got)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			job, err := c.Submit(context.Background(), "select")
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = job.State()
+			rows, err := job.Rows(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer rows.Close()
+			sum := int64(0)
+			for rows.Next() {
+				sum += rows.Row()["n"].(int64)
+			}
+			if rows.Err() != nil || sum != 3 {
+				errs <- fmt.Errorf("sum %d: %v", sum, rows.Err())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if f.submits.Load() != 32 {
+		t.Fatal(f.submits.Load())
+	}
+}
+
+func TestFailedJobAndCancelledContext(t *testing.T) {
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"job_id":4,"state":"FAILED","error":"division by zero"}`)
+	}))
+	if _, err := c.Query(context.Background(), "select 1/0"); err == nil || err.Error() != "job FAILED: division by zero" {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Submit(ctx, "select"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectRejectsInvalidEndpoints(t *testing.T) {
+	for _, endpoint := range []string{"", "ftp://h", "http://", "http://u:p@h", "http://h/?q=1", "http://h/#f", "://"} {
+		if _, err := Connect(endpoint); err == nil {
+			t.Fatalf("accepted %q", endpoint)
+		}
+	}
+	if _, err := Connect("http://h", WithHTTPClient(nil)); err == nil {
+		t.Fatal("accepted a nil HTTP client")
+	}
+}

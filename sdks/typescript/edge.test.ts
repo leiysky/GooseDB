@@ -1,0 +1,251 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import assert from "node:assert/strict";
+import http from "node:http";
+import {getEventListeners, once} from "node:events";
+import {setImmediate as tick} from "node:timers/promises";
+import test, {type TestContext} from "node:test";
+import {connect, GooseHttpError, type Client} from "./goose.ts";
+
+type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
+
+async function serve(t: TestContext, handler: Handler): Promise<Client> {
+  const server = http.createServer((req, res) => { void handler(req, res); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return connect({endpoint: "http://127.0.0.1:" + (server.address() as {port: number}).port});
+}
+
+const record = (schema: {name: string; data_type: string}[], state = "SUCCEEDED") =>
+  JSON.stringify({job_id: 5, state, progress: {}, schema});
+
+// A succeeded job whose NDJSON body is produced by `write`.
+function job(schema: {name: string; data_type: string}[], write: (res: http.ServerResponse, req: http.IncomingMessage) => unknown): Handler {
+  return async (req, res) => {
+    if (req.url!.endsWith("/results")) {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      await write(res, req);
+      return;
+    }
+    res.end(record(schema));
+  };
+}
+
+test("decodes NULL, non-finite floats, 64-bit integers and exact decimals", async t => {
+  const schema = [{name: "i", data_type: "INT64"}, {name: "u", data_type: "UINT64"}, {name: "f", data_type: "FLOAT64"},
+    {name: "g", data_type: "FLOAT32"}, {name: "d", data_type: "DECIMAL(38,10)"}, {name: "s", data_type: "UTF8"},
+    {name: "ts", data_type: "TIMESTAMP"}, {name: "n", data_type: "INT32"}];
+  const client = await serve(t, job(schema, res => res.end([
+    '{"i":-9223372036854775808,"u":"18446744073709551615","f":"NaN","g":"-Infinity","d":"-0.0000000001","s":"<b>&\'\\"","ts":"2024-02-29 23:59:59.999999","n":-1}',
+    '{"i":null,"u":null,"f":null,"g":"Infinity","d":null,"s":null,"ts":null,"n":null}',
+    '{"i":"9007199254740993","u":0,"f":1.5e300,"g":-0.0,"d":"12345678901234567890.1234567890","s":"NaN","ts":"1970-01-01 00:00:00","n":2147483647}',
+    "",
+  ].join("\n"))));
+  const [first, nulls, last] = await client.query("select");
+  assert.deepEqual(first, {i: -9223372036854775808n, u: 18446744073709551615n, f: NaN, g: -Infinity, d: "-0.0000000001",
+    s: "<b>&'\"", ts: "2024-02-29 23:59:59.999999", n: -1});
+  assert.deepEqual(nulls, {i: null, u: null, f: null, g: Infinity, d: null, s: null, ts: null, n: null});
+  // Only float columns reinterpret the non-finite spellings; text stays text.
+  assert.deepEqual(last, {i: 9007199254740993n, u: 0n, f: 1.5e300, g: -0, d: "12345678901234567890.1234567890",
+    s: "NaN", ts: "1970-01-01 00:00:00", n: 2147483647});
+});
+
+test("rejects integer results that are not plain decimal integers", async t => {
+  for (const value of ['""', '" 1"', '"0x10"', '"1e3"', '1.5', "true"]) {
+    const client = await serve(t, job([{name: "i", data_type: "INT64"}], res => res.end(`{"i":${value}}\n`)));
+    await assert.rejects(client.query("select"), /Invalid (integer|numeric) result|Cannot convert/, value);
+  }
+});
+
+test("reassembles rows and multi-byte UTF-8 split across arbitrary chunks", async t => {
+  const text = "ü€𝄞🪿中文\u0000 ";
+  const rows = Array.from({length: 40}, (_, i) => ({id: i, s: text.repeat(i % 3), d: String(i) + ".5"}));
+  const payload = Buffer.from(rows.map(r => JSON.stringify({id: r.id, s: r.s, d: r.d})).join("\r\n") + "\r\n");
+  const client = await serve(t, job([{name: "id", data_type: "INT64"}, {name: "s", data_type: "UTF8"},
+    {name: "d", data_type: "DECIMAL(9,1)"}], async res => {
+    // Single bytes and odd strides cut every code point and every line at some offset.
+    for (let i = 0, stride = 1; i < payload.length; i += stride, stride = stride % 7 + 1) {
+      res.write(payload.subarray(i, i + stride));
+      await tick();
+    }
+    res.end();
+  }));
+  assert.deepEqual(await client.query("select"), rows.map(r => ({id: BigInt(r.id), s: r.s, d: r.d})));
+});
+
+test("returns no rows for an empty stream and streams a large result", async t => {
+  const empty = await serve(t, job([{name: "n", data_type: "INT64"}], res => res.end()));
+  assert.deepEqual(await empty.query("select"), []);
+  const count = 100_000;
+  const large = await serve(t, job([{name: "n", data_type: "INT64"}], async res => {
+    for (let i = 0; i < count; i += 1000) {
+      let chunk = "";
+      for (let j = i; j < i + 1000; j++) chunk += `{"n":${j * 2 ** 21}}\n`;
+      if (!res.write(chunk)) await once(res, "drain");
+    }
+    res.end();
+  }));
+  let seen = 0;
+  for await (const row of large.sql("select")) {
+    assert.equal(row.n, BigInt(seen) * 2n ** 21n);
+    seen++;
+  }
+  assert.equal(seen, count);
+});
+
+test("rejects malformed, truncated and mislabelled result bodies", async t => {
+  const schema = [{name: "n", data_type: "INT32"}];
+  for (const body of ['{"n":1}\n{"n":', '{"n":1}\nnot json\n', "[1]\n", "null\n", "7\n"]) {
+    const client = await serve(t, job(schema, res => res.end(body)));
+    await assert.rejects(client.query("select"), (e: unknown) => e instanceof SyntaxError || /Invalid NDJSON row/.test(String(e)), body);
+  }
+  const invalidUtf8 = await serve(t, job(schema, res => res.end(Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d, 0x0a]))));
+  await assert.rejects(invalidUtf8.query("select"), TypeError);
+  const json = await serve(t, async (req, res) => {
+    if (req.url!.endsWith("/results")) { res.setHeader("Content-Type", "application/json"); res.end("[]"); return; }
+    res.end(record(schema));
+  });
+  await assert.rejects(json.query("select"), /Expected an NDJSON result stream/);
+});
+
+test("reports HTTP failures as GooseHttpError and never follows redirects", async t => {
+  const cases: [number, string, string | undefined, string | undefined, RegExp][] = [
+    [400, JSON.stringify({error: "bad <sql>", error_code: "invalid_sql"}), "invalid_sql", "bad <sql>", /^Goose HTTP 400 \[invalid_sql\]: bad <sql>$/],
+    [401, JSON.stringify({error: "missing token"}), undefined, "missing token", /^Goose HTTP 401: missing token$/],
+    [502, "<html>bad gateway</html>", undefined, undefined, /^Goose HTTP 502$/],
+    [503, '{"error":', undefined, undefined, /^Goose HTTP 503$/],
+    [500, JSON.stringify({error: "x".repeat(70 * 1024)}), undefined, undefined, /^Goose HTTP 500$/],
+  ];
+  for (const [status, body, code, detail, message] of cases) {
+    const client = await serve(t, (_req, res) => { res.writeHead(status).end(body); });
+    const error = await client.submit("select").then(() => assert.fail("accepted"), (e: unknown) => e);
+    assert.ok(error instanceof GooseHttpError, String(error));
+    assert.equal(error.status, status);
+    assert.equal(error.code, code);
+    assert.equal(error.detail, detail);
+    assert.match(error.message, message);
+  }
+  const redirect = await serve(t, (_req, res) => { res.writeHead(307, {Location: "http://example.invalid/"}).end(); });
+  await assert.rejects(redirect.submit("select"), TypeError);
+});
+
+test("rejects malformed job records instead of polling forever", async t => {
+  for (const body of ["", "{", "null", "[]", "{}", '{"job_id":"x","state":"RUNNING"}', '{"job_id":1,"state":7}']) {
+    const client = await serve(t, (_req, res) => { res.end(body); });
+    await assert.rejects(client.submit("select"), /Invalid job record/, body);
+  }
+  let polls = 0;
+  const client = await serve(t, (req, res) => {
+    if (req.method === "POST") { res.end(record([], "RUNNING")); return; }
+    polls++;
+    res.end('{"job_id":5}');
+  });
+  const handle = await client.submit("select");
+  await assert.rejects(handle.wait(), /Invalid job record/);
+  assert.equal(polls, 1);
+});
+
+test("an abort during submission returns at once and cancels the acknowledged job", async t => {
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  let deleted!: (path: string) => void;
+  const deletion = new Promise<string>(resolve => { deleted = resolve; });
+  const client = await serve(t, async (req, res) => {
+    if (req.method === "POST") { await released; res.end(record([], "RUNNING")); return; }
+    if (req.method === "DELETE") deleted(req.url!);
+    res.end(record([], "CANCELLED"));
+  });
+  const ac = new AbortController();
+  const submitted = client.submit("select", {signal: ac.signal});
+  setTimeout(() => ac.abort(), 20);
+  const started = Date.now();
+  await assert.rejects(submitted, {name: "AbortError"});
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  release();
+  assert.equal(await deletion, "/api/v1/jobs/5");
+});
+
+test("an abort mid-stream closes the result and cancels the job", async t => {
+  let closed!: () => void;
+  const connectionClosed = new Promise<void>(resolve => { closed = resolve; });
+  let deletes = 0;
+  const client = await serve(t, async (req, res) => {
+    if (req.url!.endsWith("/results")) {
+      res.setHeader("Content-Type", "application/x-ndjson");
+      res.on("close", closed);
+      res.write('{"n":1}\n');
+      return;
+    }
+    if (req.method === "DELETE") deletes++;
+    res.end(record([{name: "n", data_type: "INT64"}]));
+  });
+  const ac = new AbortController();
+  const rows: unknown[] = [];
+  await assert.rejects((async () => {
+    for await (const row of client.sql("select", {signal: ac.signal})) {
+      rows.push(row);
+      ac.abort();
+    }
+  })(), {name: "AbortError"});
+  assert.deepEqual(rows, [{n: 1n}]);
+  await connectionClosed;
+  assert.equal(deletes, 1);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+});
+
+test("breaking out of a result closes the stream without cancelling the job", async t => {
+  let closed!: () => void;
+  const connectionClosed = new Promise<void>(resolve => { closed = resolve; });
+  let deletes = 0;
+  const client = await serve(t, async (req, res) => {
+    if (req.url!.endsWith("/results")) {
+      res.setHeader("Content-Type", "application/x-ndjson");
+      res.on("close", closed);
+      for (let i = 0; !res.destroyed; i++) {
+        if (!res.write(`{"n":${i}}\n`)) await Promise.race([once(res, "drain"), once(res, "close")]);
+      }
+      return;
+    }
+    if (req.method === "DELETE") deletes++;
+    res.end(record([{name: "n", data_type: "INT64"}], req.method === "POST" ? "RUNNING" : "SUCCEEDED"));
+  });
+  const ac = new AbortController();
+  const handle = await client.submit("select", {signal: ac.signal});
+  const onAbort = (handle as unknown as {onAbort: () => void}).onAbort;
+  assert.ok(getEventListeners(ac.signal, "abort").includes(onAbort));
+  for await (const row of handle.result()) {
+    assert.equal(row.n, 0n);
+    break;
+  }
+  await connectionClosed;
+  assert.equal(deletes, 0);
+  // A long-lived signal keeps no reference to the finished job.
+  assert.ok(!getEventListeners(ac.signal, "abort").includes(onAbort));
+});
+
+test("a failed job reports its error and an already-aborted signal submits nothing", async t => {
+  let submits = 0;
+  const client = await serve(t, (_req, res) => {
+    submits++;
+    res.end(JSON.stringify({job_id: 3, state: "FAILED", error: "division by zero", progress: {}, schema: []}));
+  });
+  await assert.rejects(client.query("select 1/0"), /^Error: division by zero$/);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(client.submit("select", {signal: ac.signal}), {name: "AbortError"});
+  assert.equal(submits, 1);
+});
