@@ -21,6 +21,7 @@ mod ranks;
 
 use std::sync::atomic::AtomicBool;
 
+use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -37,6 +38,7 @@ use crate::operators::sort::compare_vector_row_to_scalar;
 use crate::operators::sort::finish_sort_states;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
+use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::finish_spill_partitions;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
@@ -45,6 +47,21 @@ use crate::spill_buffer::SpillableBatchBuffer;
 const MAX_SPILL_DEPTH: usize = 6;
 const PARTITION_BITS: usize = 3;
 const PARTITIONS: usize = 1 << PARTITION_BITS;
+
+fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
+    let mut total = size_of::<RowVector>().saturating_add(
+        batch
+            .columns
+            .capacity()
+            .saturating_mul(size_of::<Arc<Vector>>()),
+    );
+    batch.visit_allocations(|id, bytes| {
+        if seen.insert(id) {
+            total = total.saturating_add(bytes);
+        }
+    });
+    total
+}
 
 struct WindowStage<'a> {
     input_schema: Arc<Schema>,
@@ -121,7 +138,9 @@ impl WindowStage<'_> {
             "WindowExec",
         );
         let mut buffered = Vec::new();
-        let mut input_charge = self.charge();
+        let mut input_charges: Vec<MemoryReservation> = Vec::new();
+        let mut seen_slabs = TableSet::default();
+        let mut buffered_bytes = 0usize;
         let compact_rank = self.compact_ranking();
         let cap = if self.runtime.is_some() {
             self.available() / if compact_rank { 2 } else { 3 }
@@ -153,44 +172,67 @@ impl WindowStage<'_> {
         let mut compact_at = stride;
         let mut rows = 0usize;
         let mut spill = false;
-        while let Some(batch) = input.next_batch()? {
+        while let Some((batch, existing_charge)) =
+            input.next_batch_preserving_charge(&|| self.check())?
+        {
             self.check()?;
-            let bytes = self
+            let delta = self
                 .pool
                 .as_ref()
-                .map_or(0, |_| batch.approx_memory_bytes());
+                .map_or(0, |_| batch_unique_bytes(&batch, &mut seen_slabs));
             rows = rows.saturating_add(batch.active_rows());
-            buffered.push(batch);
-            if self.runtime.is_some() && input_charge.bytes().saturating_add(bytes) > cap {
+            let same_pool_charge = existing_charge.filter(|res| {
+                res.pool()
+                    .zip(self.pool.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            if self.runtime.is_some() && buffered_bytes.saturating_add(delta) > cap {
+                buffered.push(batch);
+                if let Some(res) = same_pool_charge {
+                    input_charges.push(res);
+                }
                 spill = true;
                 break;
             }
-            match input_charge.try_grow(bytes) {
-                Ok(()) => {}
-                Err(err)
-                    if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>
-                {
-                    spill = true;
-                    break;
+            let charge = if let Some(res) = same_pool_charge {
+                res
+            } else {
+                match charge_batch(&batch, self.pool.clone(), "WindowExec", None) {
+                    Ok(res) => res,
+                    Err(err)
+                        if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>
+                    {
+                        buffered.push(batch);
+                        spill = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
-            }
+            };
+            buffered.push(batch);
+            input_charges.push(charge);
+            buffered_bytes = buffered_bytes.saturating_add(delta);
             if let Some((k, func)) =
-                prefix.filter(|_| rows >= compact_at || input_charge.bytes() >= compact_bytes)
+                prefix.filter(|_| rows >= compact_at || buffered_bytes >= compact_bytes)
             {
-                if self.compact_prefix(&mut buffered, &mut input_charge, k, func)? {
+                if self.compact_prefix(
+                    &mut buffered,
+                    &mut input_charges,
+                    &mut seen_slabs,
+                    &mut buffered_bytes,
+                    k,
+                    func,
+                )? {
                     rows = buffered.iter().map(RowVector::active_rows).sum();
                 }
-                compact_bytes = input_charge
-                    .bytes()
-                    .saturating_add(watermark.max(input_charge.bytes()));
+                compact_bytes = buffered_bytes.saturating_add(watermark.max(buffered_bytes));
                 // Back off when distinct partitions or peer ties retain most rows.
                 compact_at = rows.saturating_add(stride.max(rows));
             }
         }
         if !spill {
-            let input_bytes = input_charge.bytes();
-            let mut result = self.memory_result(&buffered, &mut input_charge);
+            let mut work_charge = self.charge();
+            let mut result = self.memory_result(&buffered, &mut work_charge);
             if result
                 .as_ref()
                 .is_err_and(|err| err.code == ErrorCode::MemoryLimitExceeded)
@@ -198,19 +240,23 @@ impl WindowStage<'_> {
                 && rows <= u32::MAX as usize
                 && buffered.iter().all(|batch| batch.selection.is_none())
             {
-                input_charge.try_resize(input_bytes)?;
-                result = self.rank_in_place(&buffered, &mut input_charge, self.config.num_drivers);
+                work_charge.clear();
+                result = self.rank_in_place(&buffered, &mut work_charge, self.config.num_drivers);
             }
             match result {
                 Ok(result) => {
                     drop(buffered);
-                    self.emit(result, &mut out, &mut input_charge)?;
+                    // Both `memory_result` (e.g. `unordered::decimal_window` or dictionary/view
+                    // gathers) and `rank_in_place` can reuse input `Arc` slabs in `result`. Keep
+                    // `input_charges` alive until `emit` transfers shared slab leases into `out`.
+                    self.emit(result, &mut out, &mut work_charge)?;
+                    drop(input_charges);
                     return out.finish();
                 }
                 Err(err)
                     if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>
                 {
-                    input_charge.try_resize(input_bytes)?;
+                    drop(work_charge);
                 }
                 Err(err) => return Err(err),
             }
@@ -232,19 +278,19 @@ impl WindowStage<'_> {
                 partitions.ingest_charged(batch, keys, 0)
             }
         };
-        let charged_len = buffered.len().saturating_sub(usize::from(spill));
-        for (idx, batch) in buffered.into_iter().enumerate() {
-            let bytes = batch.approx_memory_bytes();
-            let _spill_guard = (idx >= charged_len)
-                .then(|| self.hold_spill_input_charge(bytes))
-                .transpose()?;
+        let mut charges = input_charges.into_iter();
+        for batch in buffered {
+            let existing = charges.next();
+            let _spill_guard = if existing.is_none() {
+                Some(self.hold_spill_input_charge(batch.approx_memory_bytes())?)
+            } else {
+                None
+            };
             write(&batch)?;
             drop(batch);
-            if idx < charged_len {
-                input_charge.shrink(bytes);
-            }
+            drop(existing);
         }
-        drop(input_charge);
+        drop(charges);
         while let Some(batch) = input.next_batch()? {
             let bytes = batch.approx_memory_bytes();
             let _spill_guard = self.hold_spill_input_charge(bytes)?;
@@ -261,7 +307,9 @@ impl WindowStage<'_> {
     fn compact_prefix(
         &self,
         batches: &mut Vec<RowVector>,
-        charge: &mut MemoryReservation,
+        charges: &mut Vec<MemoryReservation>,
+        seen_slabs: &mut TableSet<usize>,
+        buffered_bytes: &mut usize,
         k: usize,
         func: WindowFunc,
     ) -> exn::Result<bool, ExecError> {
@@ -270,7 +318,7 @@ impl WindowStage<'_> {
         }
         let mut scratch = self.charge();
         // A failed optional compaction leaves the original batches available to spill.
-        if scratch.try_grow(charge.bytes()).is_err() {
+        if scratch.try_grow(*buffered_bytes).is_err() {
             return Ok(false);
         }
         let compact = {
@@ -294,8 +342,11 @@ impl WindowStage<'_> {
             let dense = if source.len() == 1 {
                 source[0].clone()
             } else {
-                RowVector::concat(self.input_schema.clone(), source)
-                    .map_err(ExecError::from_vector)?
+                concat_batches(
+                    self.input_schema.clone(),
+                    source,
+                    self.config.num_drivers.max(1),
+                )?
             };
             let compact = streaming_bounded_rank_prefilter(
                 std::slice::from_ref(&dense),
@@ -308,16 +359,32 @@ impl WindowStage<'_> {
             )?;
             compact.or(local)
         };
-        drop(scratch);
         let Some(mut compact) = compact else {
             return Ok(false);
         };
-        let bytes: usize = compact.iter().map(RowVector::approx_memory_bytes).sum();
-        if bytes > charge.bytes() {
+        let mut next_seen = TableSet::default();
+        let next_bytes: usize = compact
+            .iter()
+            .map(|b| batch_unique_bytes(b, &mut next_seen))
+            .sum();
+        if next_bytes > *buffered_bytes {
             return Ok(false);
         }
-        charge.shrink(charge.bytes() - bytes);
+        let mut next_charges = Vec::with_capacity(compact.len());
+        for batch in &compact {
+            let Ok(charge) =
+                charge_batch(batch, self.pool.clone(), "WindowExec", Some(&mut scratch))
+            else {
+                return Ok(false);
+            };
+            next_charges.push(charge);
+        }
+        drop(scratch);
         std::mem::swap(batches, &mut compact);
+        drop(compact);
+        *charges = next_charges;
+        *seen_slabs = next_seen;
+        *buffered_bytes = next_bytes;
         Ok(true)
     }
 
@@ -2148,5 +2215,306 @@ mod tests {
         )
         .unwrap();
         assert!(output.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_dictionary_input_batches_deduplicate_label_slab_charge() {
+        let label_count = 4_096usize;
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..label_count)
+                    .map(|i| {
+                        ScalarValue::Utf8(format!(
+                            "shared_dictionary_product_label_payload_{i:06}_padding_0123456789"
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("metric", DataType::Int64, false),
+        ]));
+        let num_batches = 32usize;
+        let rows_per_batch = 64usize;
+        let pool = MemoryPool::new(2 << 20);
+        let mut upstream = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "RollupOutput",
+        );
+        let mut source = Vec::with_capacity(num_batches);
+        let mut naive_sum = 0usize;
+        for b in 0..num_batches {
+            let grps: Vec<_> = (0..rows_per_batch)
+                .map(|r| ScalarValue::Int64(((b * rows_per_batch + r) % 4) as i64))
+                .collect();
+            let indices: Vec<u32> = (0..rows_per_batch)
+                .map(|r| ((b * rows_per_batch + r) % label_count) as u32)
+                .collect();
+            let metrics: Vec<_> = (0..rows_per_batch)
+                .map(|r| ScalarValue::Int64((b * rows_per_batch + r) as i64))
+                .collect();
+            let batch = RowVector::new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &grps).unwrap()),
+                    Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                        indices: goose_vector::AlignedBuffer::from_slice(&indices),
+                        values: Arc::clone(&labels),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &metrics).unwrap()),
+                ],
+            )
+            .unwrap();
+            naive_sum += batch.approx_memory_bytes();
+            upstream.push(batch.clone()).unwrap();
+            source.push(batch);
+        }
+        // Without shared-slab deduplication, 32 batches x ~320 KiB labels exceeds 8 MiB
+        // and would spuriously trigger spilling inside a 2 MiB pool.
+        assert!(naive_sum > pool.limit_bytes() * 4);
+        let stream = upstream.finish().unwrap();
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("metric"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }];
+        let limit = Some(10);
+        let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, limit, &input_schema).unwrap());
+        let config = ExecutionConfig::default().with_num_drivers(2);
+        let actual = execute_stream(
+            stream,
+            Arc::clone(&input_schema),
+            &exprs,
+            limit,
+            Arc::clone(&out_schema),
+            &config,
+            Some(pool.clone()),
+            Some(Arc::new(EmptyRuntime)),
+            OperatorMetrics::new_arc(),
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        let expected =
+            execute_batches(&source, &input_schema, &exprs, limit, &out_schema, &config).unwrap();
+        let mut actual_rows: Vec<_> = actual
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)))
+            .collect();
+        let mut expected_rows: Vec<_> = expected
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)))
+            .collect();
+        actual_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        expected_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(actual_rows, expected_rows);
+        assert!(
+            pool.peak_bytes() < pool.limit_bytes(),
+            "peak={} limit={}",
+            pool.peak_bytes(),
+            pool.limit_bytes()
+        );
+        drop(actual);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
+        let label_count = 4_096usize;
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..label_count)
+                    .map(|i| {
+                        ScalarValue::Utf8(format!(
+                            "shared_slab_survivor_payload_{i:06}_padding_0123456789abcdef"
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let mut slab_bytes = 0usize;
+        labels.visit_allocations(&mut |_, bytes| slab_bytes += bytes);
+        assert!(slab_bytes > 200 * 1024);
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("metric", DataType::Int64, false),
+        ]));
+        let mk_batch = |metric_base: i64| {
+            let rows = 64usize;
+            let grps = vec![ScalarValue::Int64(0); rows];
+            let indices: Vec<u32> = (0..rows).map(|r| (r % label_count) as u32).collect();
+            let metrics: Vec<_> = (0..rows)
+                .map(|r| ScalarValue::Int64(metric_base + r as i64))
+                .collect();
+            RowVector::new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &grps).unwrap()),
+                    Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                        indices: goose_vector::AlignedBuffer::from_slice(&indices),
+                        values: Arc::clone(&labels),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::from_scalars(&DataType::Int64, &metrics).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+
+        // 1. Dropping earlier batches and their reservations while later batches still hold the
+        //    shared `Arc` slab must keep `pool.reserved_bytes() >= slab_bytes` until the very last
+        //    surviving owner drops.
+        let pool = MemoryPool::new(4 << 20);
+        let mut batches = vec![mk_batch(0), mk_batch(1_000), mk_batch(2_000)];
+        let mut charges: Vec<MemoryReservation> = batches
+            .iter()
+            .map(|b| charge_batch(b, Some(pool.clone()), "WindowExec", None).unwrap())
+            .collect();
+        let charged_all = pool.reserved_bytes();
+        assert!(charged_all >= slab_bytes);
+        assert!(charged_all < slab_bytes * 2);
+        assert_eq!(Arc::strong_count(&labels), 4); // test local + 3 batches
+
+        batches.remove(0);
+        charges.remove(0);
+        assert_eq!(Arc::strong_count(&labels), 3);
+        assert!(
+            pool.reserved_bytes() >= slab_bytes,
+            "dropping batch 0 must not release shared slab held by surviving batches: reserved={} slab={}",
+            pool.reserved_bytes(),
+            slab_bytes
+        );
+
+        batches.remove(0);
+        charges.remove(0);
+        assert_eq!(Arc::strong_count(&labels), 2);
+        assert!(
+            pool.reserved_bytes() >= slab_bytes,
+            "dropping batch 1 must not release shared slab held by final surviving batch: reserved={} slab={}",
+            pool.reserved_bytes(),
+            slab_bytes
+        );
+
+        // 2. Running `compact_prefix` on both a single batch (where `take` may retain `labels`) and
+        //    multiple batches (where `RowVector::concat` materializes the surviving rows into fresh
+        //    flat strings and releases `labels`): whenever any surviving batch still holds `labels`
+        //    (`strong_count > 1`), both `pool.reserved_bytes()` and `buffered_bytes` must stay >=
+        //    `slab_bytes`; when all references are released (`strong_count == 1`), reservation
+        //    tracks the materialized survivors accurately.
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("metric"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }];
+        let out_schema =
+            Arc::new(WindowExpr::stage_schema(&exprs, Some(4), &input_schema).unwrap());
+        let config = ExecutionConfig::default().with_num_drivers(2);
+        let check = || Ok(());
+        let stage = WindowStage {
+            input_schema: Arc::clone(&input_schema),
+            exprs: &exprs,
+            limit: Some(4),
+            schema: out_schema,
+            config: &config,
+            pool: Some(pool.clone()),
+            runtime: None,
+            metrics: OperatorMetrics::new_arc(),
+            cancelled: None,
+            parent_cancelled: None,
+            check_cancelled: &check,
+        };
+
+        let mut single_seen = TableSet::default();
+        let mut single_bytes: usize = batches
+            .iter()
+            .map(|b| batch_unique_bytes(b, &mut single_seen))
+            .sum();
+        assert!(stage
+            .compact_prefix(
+                &mut batches,
+                &mut charges,
+                &mut single_seen,
+                &mut single_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap());
+        assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 4);
+        if Arc::strong_count(&labels) > 1 {
+            assert!(
+                pool.reserved_bytes() >= slab_bytes && single_bytes >= slab_bytes,
+                "retained dictionary slab must remain charged: reserved={} buffered={} slab={}",
+                pool.reserved_bytes(),
+                single_bytes,
+                slab_bytes
+            );
+        } else {
+            assert!(pool.reserved_bytes() >= single_bytes);
+        }
+        drop(charges);
+        drop(batches);
+        assert_eq!(Arc::strong_count(&labels), 1);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        let mut multi_batches = vec![mk_batch(1_000), mk_batch(2_000)];
+        let mut multi_charges: Vec<_> = multi_batches
+            .iter()
+            .map(|b| charge_batch(b, Some(pool.clone()), "WindowExec", None).unwrap())
+            .collect();
+        let mut seen = TableSet::default();
+        let mut buffered_bytes: usize = multi_batches
+            .iter()
+            .map(|b| batch_unique_bytes(b, &mut seen))
+            .sum();
+        assert!(stage
+            .compact_prefix(
+                &mut multi_batches,
+                &mut multi_charges,
+                &mut seen,
+                &mut buffered_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap());
+        assert_eq!(
+            multi_batches
+                .iter()
+                .map(RowVector::active_rows)
+                .sum::<usize>(),
+            4
+        );
+        if Arc::strong_count(&labels) > 1 {
+            assert!(pool.reserved_bytes() >= slab_bytes && buffered_bytes >= slab_bytes);
+        } else {
+            assert!(pool.reserved_bytes() >= buffered_bytes);
+        }
+        drop(multi_charges);
+        drop(multi_batches);
+        assert_eq!(Arc::strong_count(&labels), 1);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

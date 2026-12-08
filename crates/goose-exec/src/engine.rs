@@ -19,6 +19,7 @@ pub(crate) use filter_lineage::partial_group_targets;
 pub(crate) use filter_lineage::published_group_key;
 mod grouped_topk;
 mod grouping;
+pub(crate) use grouping::dictionary::decode_column as decode_dict_column;
 mod not_in;
 mod pipeline;
 mod pull;
@@ -899,11 +900,94 @@ fn execute_cascading_rollup(
         }
         _ => false,
     };
-    let (source, profile) = execute_node_stream(input, ctx, sink_summary)?;
+    let (mut source, profile, child_dicts) = match input.as_ref() {
+        PhysicalPlan::HashAgg {
+            default_key_positions,
+            default_groups: child_defaults,
+            input: child_in,
+            group_exprs: child_groups,
+            aggr_exprs: child_aggs,
+            mode: child_mode @ (HashAggMode::Partial | HashAggMode::Single),
+            schema: child_schema,
+        } if level0_grouped
+            && ctx.worker_shard.is_none()
+            && child_defaults.is_empty()
+            && !matches!(mode, HashAggMode::RollupPartial(_)) =>
+        {
+            grouping::execute_grouping_keep_dicts(
+                GroupingRequest {
+                    plan: Some(input.as_ref()),
+                    input: child_in,
+                    group_exprs: child_groups.clone(),
+                    aggr_exprs: child_aggs,
+                    mode: child_mode.clone(),
+                    schema: child_schema,
+                    default_groups: child_defaults,
+                    default_key_positions,
+                    operator: format!("HashAggExec ({child_mode:?})"),
+                    needed_output_cols: None,
+                    positional_input: None,
+                },
+                ctx,
+            )?
+        }
+        _ => {
+            let (s, p) = execute_node_stream(input, ctx, sink_summary)?;
+            (s, p, Vec::new())
+        }
+    };
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
     let start = Instant::now();
+
+    let mut rollup_input_schema = input.schema();
+    let mut kept_dicts = Vec::new();
+    let mut decode_slots: Vec<Option<Arc<Vector>>> = vec![None; group_exprs.len()];
+    if !child_dicts.is_empty() {
+        let orig_child_schema = input.schema();
+        let n = group_exprs.len();
+        let mut decode_now = Vec::new();
+        for mut dict in child_dicts {
+            let child_slot = dict.group_slot;
+            let mut matching = projections[0][..n]
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| bare_column_index(e, &orig_child_schema) == Some(child_slot))
+                .map(|(j, _)| j);
+            let rollup_slot = matching.next().filter(|_| matching.next().is_none());
+            let used_in_states = projections[0][n..]
+                .iter()
+                .any(|e| bare_column_index(e, &orig_child_schema) == Some(child_slot));
+            let passthrough_ok = rollup_slot.is_some_and(|slot| {
+                !used_in_states
+                    && projections.iter().all(|set| {
+                        bare_column_index(&set[slot], &orig_child_schema) == Some(child_slot)
+                            || matches!(&set[slot], Expr::Literal(v) if v.is_null())
+                    })
+                    && default_groups.iter().all(|row| row[slot].is_null())
+            });
+            if passthrough_ok {
+                let slot = rollup_slot.unwrap();
+                rollup_input_schema.fields[child_slot].data_type = dict.code_type.clone();
+                decode_slots[slot] = Some(Arc::clone(dict.labels()));
+                dict.group_slot = slot;
+                kept_dicts.push(dict);
+            } else {
+                decode_now.push(dict);
+            }
+        }
+        if !decode_now.is_empty() {
+            source = grouping::dictionary::decode_all(
+                &mut decode_now,
+                source,
+                &rollup_input_schema,
+                ctx,
+                &metrics,
+            )?;
+        }
+    }
+
     let mut batches = Vec::new();
     while let Some((batch, charge)) = source.next_charged_batch_checking(
         ctx.memory_pool.clone(),
@@ -921,7 +1005,7 @@ fn execute_cascading_rollup(
     );
     rollup::execute(
         batches,
-        input.schema(),
+        rollup_input_schema,
         projections,
         group_exprs,
         aggr_exprs,
@@ -931,6 +1015,7 @@ fn execute_cascading_rollup(
             HashAggMode::RollupPartial(types) => Some(types),
             _ => None,
         },
+        &decode_slots,
         level0_grouped,
         ctx.config,
         ctx.worker_shard,
@@ -938,6 +1023,8 @@ fn execute_cascading_rollup(
         ctx.spill_runtime.as_ref(),
         &mut output,
     )?;
+    // Keep dictionary label reservations alive while `output` acquires shared slab leases.
+    drop(kept_dicts);
     let out = output.finish()?;
     metrics.add_rows_out(out.num_rows() as u64);
     metrics.add_wall_ns(start.elapsed().as_nanos() as u64);

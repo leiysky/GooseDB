@@ -42,9 +42,33 @@ pub(crate) struct Layout {
     bits: u32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct U192([u64; 3]);
+
+impl U192 {
+    #[inline]
+    fn to_le_bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
+        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
+        out
+    }
+}
+
+impl std::ops::BitOrAssign for U192 {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0[0] |= rhs.0[0];
+        self.0[1] |= rhs.0[1];
+        self.0[2] |= rhs.0[2];
+    }
+}
+
 pub(super) enum Words {
     Small(Vec<u64>),
     Large(Vec<u128>),
+    Wide(Vec<U192>),
 }
 
 pub(super) struct Packed {
@@ -159,25 +183,29 @@ impl Layout {
         if types.len() < 2 {
             return None;
         }
+        let max_bits = if types.len() >= 3 { 192 } else { 128 };
         let mut fields = Vec::with_capacity(types.len());
         let mut bits = 0u32;
+        let mut min_dynamic_bits = 0u32;
         for ty in types {
-            let width = match ty {
-                DataType::Boolean => 1,
-                DataType::Int8 | DataType::UInt8 => 8,
-                DataType::Int16 | DataType::UInt16 => 16,
-                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => 32,
-                DataType::Int64
-                | DataType::UInt64
-                | DataType::TimestampMicros
-                | DataType::Float64 => 64,
+            let (width, min_width) = match ty {
+                DataType::Boolean => (1, 1),
+                DataType::Int8 | DataType::UInt8 => (8, 8),
+                DataType::Int16 | DataType::UInt16 => (16, 16),
+                DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => {
+                    (32, 32)
+                }
+                DataType::Int64 | DataType::TimestampMicros => (64, 8),
+                DataType::UInt64 | DataType::Float64 => (64, 64),
+                DataType::Decimal(..) => (128, 128),
                 _ => return None,
             };
             let offset = bits;
             bits += width;
+            min_dynamic_bits += min_width;
             let null_bit = Some(bits);
             bits += 1;
-            if bits > 128 {
+            if bits > max_bits {
                 return None;
             }
             fields.push(FieldBits {
@@ -189,10 +217,27 @@ impl Layout {
         if types.len() == 2 && bits > 64 {
             return None;
         }
+        // Only emit a >128-bit static layout when even dynamically narrowed non-null
+        // keys cannot fit in 128 bits (`Words::Large`). Otherwise defer to dynamic
+        // `Layout::new` so narrow `Int64` keys stay on the 128-bit `Words::Large` path.
+        if bits > 128 && min_dynamic_bits <= 128 {
+            return None;
+        }
         Some(Self { fields, bits })
     }
 
     pub(super) fn hash_readers_row(&self, readers: &[KeyColReader<'_>], row: usize) -> u64 {
+        if self.bits > 128 {
+            let mut word = U192::default();
+            for (&field, reader) in self.fields.iter().zip(readers) {
+                debug_assert!(matches!(field.enc, IntEnc::Full));
+                word |= match reader.word(row) {
+                    Some(bits) => U192::shifted(bits, field.offset),
+                    None => U192::shifted(1, field.null_bit.expect("static layout has null bits")),
+                };
+            }
+            return goose_ir::hash::hash_bytes(&word.to_le_bytes());
+        }
         let mut word = 0u128;
         for (&field, reader) in self.fields.iter().zip(readers) {
             debug_assert!(matches!(field.enc, IntEnc::Full));
@@ -205,6 +250,18 @@ impl Layout {
     }
 
     pub(super) fn hash_input_row(&self, columns: &[Arc<Vector>], row: usize) -> u64 {
+        if self.bits > 128 {
+            let mut word = U192::default();
+            for (&field, column) in self.fields.iter().zip(columns) {
+                debug_assert!(matches!(field.enc, IntEnc::Full));
+                let (reader, pos) = KeyColReader::cell(column, row);
+                word |= match reader.word(pos) {
+                    Some(bits) => U192::shifted(bits, field.offset),
+                    None => U192::shifted(1, field.null_bit.expect("static layout has null bits")),
+                };
+            }
+            return goose_ir::hash::hash_bytes(&word.to_le_bytes());
+        }
         let mut word = 0u128;
         for (&field, column) in self.fields.iter().zip(columns) {
             debug_assert!(matches!(field.enc, IntEnc::Full));
@@ -307,11 +364,12 @@ impl Layout {
                 StoredKeyCol::Fixed { values, .. } => values.has_null(),
                 StoredKeyCol::Bytes { has_null, .. } => *has_null,
             });
+            let max_bits = if types.len() >= 3 { 192 } else { 128 };
             let offset = bits;
             bits += width;
             let null_bit = nullable.then_some(bits);
             bits += u32::from(nullable);
-            if bits > 128 {
+            if bits > max_bits {
                 return None;
             }
             fields.push(FieldBits {
@@ -369,8 +427,10 @@ impl Layout {
     }
 }
 
-trait Word: Copy + Default + std::ops::BitOrAssign {
+trait Word: Copy + Eq + Default + std::ops::BitOrAssign {
     fn shifted(v: u128, shift: u32) -> Self;
+    fn bit_set(self, bit: u32) -> bool;
+    fn extract(self, offset: u32, width: u32) -> u128;
 }
 
 impl Word for u64 {
@@ -378,11 +438,94 @@ impl Word for u64 {
     fn shifted(v: u128, shift: u32) -> Self {
         (v as u64) << shift
     }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        self & (1u64 << bit) != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let mask = u64::MAX >> (64 - width);
+        u128::from((self >> offset) & mask)
+    }
 }
 impl Word for u128 {
     #[inline]
     fn shifted(v: u128, shift: u32) -> Self {
         v << shift
+    }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        self & (1u128 << bit) != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let mask = u128::MAX >> (128 - width);
+        (self >> offset) & mask
+    }
+}
+impl Word for U192 {
+    #[inline]
+    fn shifted(v: u128, shift: u32) -> Self {
+        let lo = v as u64;
+        let hi = (v >> 64) as u64;
+        let word_idx = (shift / 64) as usize;
+        let bit_off = shift % 64;
+        let mut out = [0u64; 3];
+        if word_idx < 3 {
+            out[word_idx] |= lo << bit_off;
+            if bit_off > 0 && word_idx + 1 < 3 {
+                out[word_idx + 1] |= lo >> (64 - bit_off);
+            }
+            if hi != 0 && word_idx + 1 < 3 {
+                out[word_idx + 1] |= hi << bit_off;
+                if bit_off > 0 && word_idx + 2 < 3 {
+                    out[word_idx + 2] |= hi >> (64 - bit_off);
+                }
+            }
+        }
+        Self(out)
+    }
+    #[inline]
+    fn bit_set(self, bit: u32) -> bool {
+        (self.0[(bit / 64) as usize] >> (bit % 64)) & 1 != 0
+    }
+    #[inline]
+    fn extract(self, offset: u32, width: u32) -> u128 {
+        let w = (offset / 64) as usize;
+        let b = offset % 64;
+        let lo = if b == 0 {
+            self.0[w]
+        } else {
+            let hi_part = if w + 1 < 3 {
+                self.0[w + 1] << (64 - b)
+            } else {
+                0
+            };
+            (self.0[w] >> b) | hi_part
+        };
+        let hi = if width <= 64 {
+            0u64
+        } else if b == 0 {
+            if w + 1 < 3 {
+                self.0[w + 1]
+            } else {
+                0
+            }
+        } else {
+            let mid = if w + 1 < 3 { self.0[w + 1] >> b } else { 0 };
+            let top = if w + 2 < 3 {
+                self.0[w + 2] << (64 - b)
+            } else {
+                0
+            };
+            mid | top
+        };
+        let raw = u128::from(lo) | (u128::from(hi) << 64);
+        if width >= 128 {
+            raw
+        } else {
+            raw & ((1u128 << width) - 1)
+        }
     }
 }
 
@@ -484,6 +627,7 @@ impl Packed {
             + match &self.words {
                 Words::Small(words) => words.capacity() * size_of::<u64>(),
                 Words::Large(words) => words.capacity() * size_of::<u128>(),
+                Words::Wide(words) => words.capacity() * size_of::<U192>(),
             }
     }
 
@@ -494,8 +638,10 @@ impl Packed {
     fn empty(layout: Layout) -> Self {
         let words = if layout.bits <= 64 {
             Words::Small(vec![])
-        } else {
+        } else if layout.bits <= 128 {
             Words::Large(vec![])
+        } else {
+            Words::Wide(vec![])
         };
         Self { layout, words }
     }
@@ -515,6 +661,7 @@ impl Packed {
         match &mut self.words {
             Words::Small(v) => append(v, &self.layout, n, readers),
             Words::Large(v) => append(v, &self.layout, n, readers),
+            Words::Wide(v) => append(v, &self.layout, n, readers),
         }
     }
     pub(super) fn compatible(&self, other: &Self) -> bool {
@@ -527,18 +674,21 @@ impl Packed {
         match &self.words {
             Words::Small(w) => w.len(),
             Words::Large(w) => w.len(),
+            Words::Wide(w) => w.len(),
         }
     }
     pub(super) fn reserve(&mut self, extra: usize) {
         match &mut self.words {
             Words::Small(w) => w.reserve(extra),
             Words::Large(w) => w.reserve(extra),
+            Words::Wide(w) => w.reserve(extra),
         }
     }
     pub(super) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
         match (&self.words, &other.words) {
             (Words::Small(a), Words::Small(b)) => a[i] == b[j],
             (Words::Large(a), Words::Large(b)) => a[i] == b[j],
+            (Words::Wide(a), Words::Wide(b)) => a[i] == b[j],
             _ => unreachable!(),
         }
     }
@@ -546,7 +696,41 @@ impl Packed {
         match (&mut self.words, &other.words) {
             (Words::Small(a), Words::Small(b)) => a.push(b[i]),
             (Words::Large(a), Words::Large(b)) => a.push(b[i]),
+            (Words::Wide(a), Words::Wide(b)) => a.push(b[i]),
             _ => unreachable!(),
+        }
+    }
+    fn reuse_or_empty(layout: Layout, words: Option<Words>) -> Self {
+        let kind = if layout.bits <= 64 {
+            0u8
+        } else if layout.bits <= 128 {
+            1u8
+        } else {
+            2u8
+        };
+        match (words, kind) {
+            (Some(Words::Small(mut v)), 0) => {
+                v.clear();
+                Self {
+                    layout,
+                    words: Words::Small(v),
+                }
+            }
+            (Some(Words::Large(mut v)), 1) => {
+                v.clear();
+                Self {
+                    layout,
+                    words: Words::Large(v),
+                }
+            }
+            (Some(Words::Wide(mut v)), 2) => {
+                v.clear();
+                Self {
+                    layout,
+                    words: Words::Wide(v),
+                }
+            }
+            _ => Self::empty(layout),
         }
     }
     pub(super) fn batch_static(
@@ -555,24 +739,7 @@ impl Packed {
         n: usize,
         scratch: Option<Self>,
     ) -> Self {
-        let words = scratch.map(|s| s.words);
-        let mut batch = match (words, layout.bits <= 64) {
-            (Some(Words::Small(mut v)), true) => {
-                v.clear();
-                Self {
-                    layout,
-                    words: Words::Small(v),
-                }
-            }
-            (Some(Words::Large(mut v)), false) => {
-                v.clear();
-                Self {
-                    layout,
-                    words: Words::Large(v),
-                }
-            }
-            _ => Self::empty(layout),
-        };
+        let mut batch = Self::reuse_or_empty(layout, scratch.map(|s| s.words));
         batch.append(n, readers);
         batch
     }
@@ -585,6 +752,12 @@ impl Packed {
                 }
             }
             Words::Large(words) => {
+                hashes.resize(words.len(), 0);
+                for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
+                    *dst = goose_ir::hash::hash_bytes(&word.to_le_bytes());
+                }
+            }
+            Words::Wide(words) => {
                 hashes.resize(words.len(), 0);
                 for (dst, &word) in hashes.iter_mut().zip(words.iter()) {
                     *dst = goose_ir::hash::hash_bytes(&word.to_le_bytes());
@@ -606,23 +779,7 @@ impl Packed {
             .map(|s| (s.layout.fields, Some(s.words)))
             .unwrap_or_default();
         let layout = Layout::new(types, readers, tables, fields)?;
-        let mut batch = match (words, layout.bits <= 64) {
-            (Some(Words::Small(mut v)), true) => {
-                v.clear();
-                Self {
-                    layout,
-                    words: Words::Small(v),
-                }
-            }
-            (Some(Words::Large(mut v)), false) => {
-                v.clear();
-                Self {
-                    layout,
-                    words: Words::Large(v),
-                }
-            }
-            _ => Self::empty(layout),
-        };
+        let mut batch = Self::reuse_or_empty(layout, words);
         batch.append(n, readers);
         Some(batch)
     }
@@ -717,6 +874,7 @@ impl GenericAggTable {
             match &mut cache.words {
                 Words::Small(v) => refill(v, self.num_groups, &self.keys.key_cols, &cache.layout),
                 Words::Large(v) => refill(v, self.num_groups, &self.keys.key_cols, &cache.layout),
+                Words::Wide(v) => refill(v, self.num_groups, &self.keys.key_cols, &cache.layout),
             }
         }
         match (&mut cache.words, &batch.words) {
@@ -726,11 +884,14 @@ impl GenericAggTable {
             (Words::Large(stored), Words::Large(keys)) => {
                 self.probe_words(stored, keys, &batch.layout, hashes, rows, gids)
             }
+            (Words::Wide(stored), Words::Wide(keys)) => {
+                self.probe_words(stored, keys, &batch.layout, hashes, rows, gids)
+            }
             _ => unreachable!(),
         }
         self.keys.packed = Some(cache);
     }
-    fn probe_words<T: Copy + Eq + Into<u128>>(
+    fn probe_words<T: Word>(
         &mut self,
         stored: &mut Vec<T>,
         keys: &[T],
@@ -791,13 +952,12 @@ impl GenericAggTable {
             let end = field
                 .null_bit
                 .unwrap_or_else(|| layout.fields.get(i + 1).map_or(layout.bits, |f| f.offset));
-            let mask = u128::MAX >> (128 - (end - field.offset));
-            let words = new.iter().map(|word| {
-                let word = (*word).into();
-                if field.null_bit.is_some_and(|bit| word & (1 << bit) != 0) {
+            let width = end - field.offset;
+            let words = new.iter().map(|&word| {
+                if field.null_bit.is_some_and(|bit| word.bit_set(bit)) {
                     return None;
                 }
-                let mut key = (word >> field.offset) & mask;
+                let mut key = word.extract(field.offset, width);
                 if field.enc == IntEnc::I32 {
                     key = u128::from(key as i32 as i64 as u64);
                 }
@@ -881,6 +1041,11 @@ mod tests {
             (vec![Int32, Int64], 64),
             (vec![TimestampMicros, Float64], 128),
             (vec![Int32, Float32, Int32, Date32], 128),
+            (
+                vec![UInt8, UInt8, UInt16, UInt32, Int32, Int32, Int32, UInt16],
+                192,
+            ),
+            (vec![UInt16, UInt16, UInt8, UInt8, Decimal(7, 2)], 192),
             (vec![Boolean, Int32], 64),
             (vec![Int8, Int16, UInt8, UInt16], 64),
             (vec![UInt32, UInt64], 128),
@@ -924,6 +1089,7 @@ mod tests {
                     let size = packed.as_ref().map_or(0, |v| match v.words {
                         Words::Small(_) => 64,
                         Words::Large(_) => 128,
+                        Words::Wide(_) => 192,
                     });
                     assert_eq!(size, width);
                 }
@@ -1007,6 +1173,7 @@ mod tests {
             let actual_bits = packed.as_ref().map(|p| match p.words {
                 Words::Small(_) => 64,
                 Words::Large(_) => 128,
+                Words::Wide(_) => 192,
             });
             assert_eq!(actual_bits, expected_bits);
             let hashes = vec![99; rows_data.len()];
@@ -1150,6 +1317,13 @@ mod tests {
         assert!(Layout::static_fixed(&[UInt8, Int32]).is_some());
         let types = [UInt8, UInt16, UInt8, Int32, Int32];
         assert!(Layout::static_fixed(&types).is_some());
+        // Narrowable Int64 schemas that exceed 128 static bits (e.g. DS57/DS47) must
+        // defer to dynamic `Layout::new` (`Words::Large`), while schemas whose minimum
+        // dynamic width still exceeds 128 bits qualify for 192-bit static `Words::Wide`.
+        assert!(Layout::static_fixed(&[UInt8, UInt16, UInt8, Int64, Int64]).is_none());
+        assert!(Layout::static_fixed(&[UInt8, UInt16, UInt8, UInt8, Int64, Int64]).is_none());
+        let wide_fixed = Layout::static_fixed(&[Int32, Int32, Int32, Int32, Int32]).unwrap();
+        assert!(wide_fixed.bits > 128 && wide_fixed.bits <= 192);
 
         // Same non-null row with nulls=None vs nulls=Some(mixed) vs Constant must hash identically.
         let batch_no_nulls = vec![
