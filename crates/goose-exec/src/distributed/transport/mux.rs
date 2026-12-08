@@ -14,6 +14,7 @@
 
 //! Dedicated full-duplex sockets; regular job and stage RPCs stay on the control listener.
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::net::Shutdown;
 use std::sync::atomic::AtomicUsize;
@@ -100,11 +101,46 @@ impl Replies {
     }
 }
 
+/// Streams awaiting receiver credit, served round-robin. A stream occupies at
+/// most one slot, so repeated grant requests coalesce instead of growing the
+/// queue and taking extra funding turns.
+#[derive(Default)]
+struct CreditQueue {
+    order: VecDeque<ShuffleStreamId>,
+    queued: HashSet<ShuffleStreamId>,
+}
+impl CreditQueue {
+    fn push(&mut self, id: ShuffleStreamId) {
+        if self.queued.insert(id) {
+            self.order.push_back(id);
+        }
+    }
+    fn pop(&mut self) -> Option<ShuffleStreamId> {
+        let id = self.order.pop_front()?;
+        self.queued.remove(&id);
+        Some(id)
+    }
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// A peer's receive thread and a handle to its socket, so shutdown can
+/// unblock a pending read and then join the thread.
+struct PeerThread {
+    socket: TcpStream,
+    handle: JoinHandle<()>,
+}
+
 pub(crate) struct MuxServer {
     inbox: Arc<WorkerInbox>,
     limit: usize,
     window: usize,
     peers: AtomicUsize,
+    threads: Mutex<Vec<PeerThread>>,
 }
 struct PeerPermit(Arc<MuxServer>);
 impl Drop for PeerPermit {
@@ -123,9 +159,16 @@ impl MuxServer {
             limit,
             window,
             peers: AtomicUsize::new(0),
+            threads: Mutex::new(Vec::new()),
         })
     }
     pub(super) fn accept(self: &Arc<Self>, mut socket: TcpStream, shutdown: Arc<AtomicBool>) {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(control) = socket.try_clone() else {
+            return;
+        };
         if self
             .peers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -137,7 +180,7 @@ impl MuxServer {
         }
         let server = self.clone();
         let permit = PeerPermit(self.clone());
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("goose-shuffle-mux-rx".into())
             .spawn(crate::global::with_current(move || {
                 let _permit = permit;
@@ -165,6 +208,34 @@ impl MuxServer {
                 };
                 let _ = run();
             }));
+        if let Ok(handle) = spawned {
+            let mut threads = self.threads.lock();
+            // Reap peers that already disconnected so the list tracks live sockets only.
+            let (done, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *threads)
+                .into_iter()
+                .partition(|peer| peer.handle.is_finished());
+            *threads = live;
+            threads.push(PeerThread {
+                socket: control,
+                handle,
+            });
+            drop(threads);
+            for peer in done {
+                let _ = peer.handle.join();
+            }
+        }
+    }
+
+    /// Closes every peer socket and joins its receive thread. The listener calls this
+    /// after its own workers stop, so no new peer can be accepted concurrently.
+    pub(super) fn close(&self) {
+        let peers = std::mem::take(&mut *self.threads.lock());
+        for peer in &peers {
+            let _ = peer.socket.shutdown(Shutdown::Both);
+        }
+        for peer in peers {
+            let _ = peer.handle.join();
+        }
     }
 
     fn read(
@@ -174,7 +245,7 @@ impl MuxServer {
         replies: &Arc<Replies>,
     ) -> exn::Result<(), DistributedError> {
         let mut streams: HashMap<ShuffleStreamId, (Arc<ReceiveWindow>, u64)> = HashMap::new();
-        let mut pending = VecDeque::new();
+        let mut pending = CreditQueue::default();
         let mut last_reap = Instant::now();
         while !shutdown.load(Ordering::Acquire) {
             if last_reap.elapsed() >= Duration::from_millis(100) {
@@ -193,12 +264,12 @@ impl MuxServer {
             }
             // A new request always enters at the back; a blocked sender yields its turn.
             for _ in 0..pending.len() {
-                let key = pending.pop_front().expect("pending credit");
+                let key = pending.pop().expect("pending credit");
                 let Some((window, _)) = streams.get(&key) else {
                     continue;
                 };
                 match window.fund(&self.inbox) {
-                    Ok(true) => pending.push_back(key),
+                    Ok(true) => pending.push(key),
                     Ok(false) => {}
                     Err(error) => {
                         streams.remove(&key);
@@ -382,7 +453,7 @@ impl MuxServer {
                             })
                             .and_then(|(w, _)| w.request(first_frame_bytes, credit_bytes));
                         if r.is_ok() {
-                            pending.push_back(stream);
+                            pending.push(stream);
                         }
                         (stream, r)
                     }
@@ -430,5 +501,77 @@ impl MuxServer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::memory_pool::MemoryPool;
+
+    fn id(producer: u16) -> ShuffleStreamId {
+        ShuffleStreamId {
+            job: 7,
+            exchange: 3,
+            producer,
+        }
+    }
+
+    #[test]
+    fn repeated_credit_requests_occupy_one_queue_slot() {
+        let mut queue = CreditQueue::default();
+        for _ in 0..1000 {
+            queue.push(id(1));
+        }
+        queue.push(id(2));
+        queue.push(id(1));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(), Some(id(1)));
+        // A served stream may queue again behind the others.
+        queue.push(id(1));
+        assert_eq!(queue.pop(), Some(id(2)));
+        assert_eq!(queue.pop(), Some(id(1)));
+        assert_eq!(queue.pop(), None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn close_unblocks_and_joins_peer_threads() {
+        let inbox = Arc::new(WorkerInbox::with_pool(MemoryPool::new(1 << 20)));
+        let server = MuxServer::new(inbox, 1 << 20, 1 << 16);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            server.accept(socket, shutdown.clone());
+            assert!(matches!(
+                super::super::read_frame(&mut client).unwrap(),
+                WireMessage::OpenShuffleMuxAck
+            ));
+            clients.push(client);
+        }
+        assert_eq!(server.peers.load(Ordering::Acquire), 3);
+        // The shutdown flag is never raised: closing the sockets alone must end each peer.
+        server.close();
+        assert_eq!(server.peers.load(Ordering::Acquire), 0);
+        assert!(server.threads.lock().is_empty());
+        for mut client in clients {
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert!(matches!(client.read(&mut [0]), Ok(0) | Err(_)));
+        }
+        // A late peer after shutdown is refused without spawning a thread.
+        shutdown.store(true, Ordering::Release);
+        let _client = TcpStream::connect(addr).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        server.accept(socket, shutdown);
+        assert_eq!(server.peers.load(Ordering::Acquire), 0);
+        assert!(server.threads.lock().is_empty());
     }
 }

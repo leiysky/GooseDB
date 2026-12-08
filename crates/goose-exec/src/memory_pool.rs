@@ -219,32 +219,37 @@ impl MemoryPool {
             return Ok(());
         }
         if let Some(parent) = &self.parent {
-            self.reserve_query(bytes, operator)?;
+            // Record the peak only once every ancestor admits the bytes. A refused
+            // reservation was never held, so it must not raise this pool's peak.
+            let next = self.reserve_query(bytes, operator)?;
             if let Err(error) = parent.try_reserve(bytes, operator) {
                 self.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
                 return Err(error);
             }
+            self.peak_bytes.fetch_max(next, Ordering::Relaxed);
             return Ok(());
         }
         if let Some(container) = &self.container {
             container
                 .try_reserve(bytes, operator)
                 .map_err(ExecError::from_vector)?;
-            if let Err(error) = self.reserve_query(bytes, operator) {
-                container.release(bytes);
-                return Err(error);
-            }
-            return Ok(());
-        }
-        self.reserve_query(bytes, operator)
-    }
-
-    fn reserve_query(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
-        if self.limit_bytes == usize::MAX {
-            let prev = self.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
-            let next = prev.saturating_add(bytes);
+            let next = self
+                .reserve_query(bytes, operator)
+                .inspect_err(|_| container.release(bytes))?;
             self.peak_bytes.fetch_max(next, Ordering::Relaxed);
             return Ok(());
+        }
+        let next = self.reserve_query(bytes, operator)?;
+        self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Adds `bytes` to this pool's own counter and returns the new total. The caller
+    /// records the peak after all enclosing budgets admit the reservation.
+    fn reserve_query(&self, bytes: usize, operator: &str) -> exn::Result<usize, ExecError> {
+        if self.limit_bytes == usize::MAX {
+            let prev = self.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
+            return Ok(prev.saturating_add(bytes));
         }
         let mut cur = self.reserved_bytes.load(Ordering::Acquire);
         loop {
@@ -266,10 +271,7 @@ impl MemoryPool {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => {
-                    self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                    return Ok(());
-                }
+                Ok(_) => return Ok(next),
                 Err(actual) => cur = actual,
             }
         }
@@ -611,16 +613,20 @@ impl MemoryReservation {
         slabs: SharedSlabs,
         donor: Option<&mut Self>,
     ) -> exn::Result<(), ExecError> {
-        debug_assert!(self.bytes == 0 && self.slabs.is_empty());
+        // Overwriting a live lease would leak its bytes and slab references for the
+        // rest of the query, so this is checked in every build.
+        if self.bytes != 0 || !self.slabs.is_empty() {
+            exn::bail!(ExecError::internal(format!(
+                "{} charged a batch into a reservation that already holds {} bytes",
+                self.label, self.bytes
+            )));
+        }
         let Some(pool) = &self.pool else {
             return Ok(());
         };
-        if let Some(donor) = &donor {
-            debug_assert!(donor
-                .pool
-                .as_ref()
-                .is_some_and(|source| Arc::ptr_eq(pool, source)));
-        }
+        // Only a lease from the same pool can hand over its charge. Moving bytes out of
+        // another pool's lease would strand them there and undercharge this pool.
+        let donor = donor.filter(|donor| self.same_pool(donor));
         if slabs.is_empty() {
             let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(private));
             pool.try_reserve(private - transfer, self.label)?;
@@ -1076,5 +1082,76 @@ mod tests {
         assert!(pool.peak_bytes() <= limit);
         assert_eq!(pool.reserved_bytes(), 0);
         assert_eq!(pool.live_slab_count(), 0);
+    }
+
+    #[test]
+    fn refused_parent_reservation_does_not_raise_child_peak() {
+        let parent = MemoryPool::new(100);
+        let child = parent.child(80);
+        parent.try_reserve(60, "sibling").unwrap();
+        // The child admits 50 locally, but the parent only has 40 left.
+        assert!(child.try_reserve(50, "operator").is_err());
+        assert_eq!(child.reserved_bytes(), 0);
+        assert_eq!(child.peak_bytes(), 0);
+        assert_eq!(parent.reserved_bytes(), 60);
+        assert_eq!(parent.peak_bytes(), 60);
+
+        child.try_reserve(30, "operator").unwrap();
+        assert_eq!(child.peak_bytes(), 30);
+        assert_eq!(parent.peak_bytes(), 90);
+        // A local refusal leaves both peaks unchanged as well.
+        assert!(child.try_reserve(60, "operator").is_err());
+        assert_eq!(child.peak_bytes(), 30);
+        assert_eq!(parent.peak_bytes(), 90);
+        child.release(30);
+        parent.release(60);
+        assert_eq!(parent.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn charge_batch_rejects_live_lease_and_ignores_foreign_donor() {
+        let pool = MemoryPool::new(1_000);
+        let mut lease = MemoryReservation::new(Some(pool.clone()), "lease");
+        lease
+            .charge_batch(10, SharedSlabs::from_iter([((1, 40), 40)]), None)
+            .unwrap();
+        assert_eq!(pool.reserved_bytes(), 50);
+        // Charging again would overwrite the held bytes and slab and leak them.
+        let error = lease
+            .charge_batch(5, SharedSlabs::from_iter([((2, 30), 30)]), None)
+            .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
+        assert_eq!(pool.reserved_bytes(), 50);
+        assert_eq!(lease.bytes(), 10);
+        drop(lease);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(pool.live_slab_count(), 0);
+
+        // A donor from another pool cannot hand over its charge.
+        let other = MemoryPool::new(1_000);
+        let mut donor = MemoryReservation::new(Some(other.clone()), "donor");
+        donor.try_grow(20).unwrap();
+        let mut lease = MemoryReservation::new(Some(pool.clone()), "lease");
+        lease
+            .charge_batch(20, SharedSlabs::default(), Some(&mut donor))
+            .unwrap();
+        assert_eq!(pool.reserved_bytes(), 20);
+        assert_eq!(donor.bytes(), 20);
+        drop(donor);
+        drop(lease);
+        assert_eq!(other.reserved_bytes(), 0);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // An unattached lease charges nothing and leaves a donor's charge with the donor.
+        let mut donor = MemoryReservation::new(Some(pool.clone()), "donor");
+        donor.try_grow(20).unwrap();
+        let mut detached = MemoryReservation::new(None, "detached");
+        detached
+            .charge_batch(20, SharedSlabs::default(), Some(&mut donor))
+            .unwrap();
+        assert_eq!(detached.bytes(), 0);
+        assert_eq!(donor.bytes(), 20);
+        drop(donor);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

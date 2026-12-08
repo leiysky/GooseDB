@@ -1087,7 +1087,9 @@ fn chunked_join(
                 };
                 table.probe_with_scratch(&tagged_batch, &spec, &mut scratch, |result| {
                     if track {
-                        for r in 0..result.num_rows {
+                        // A semi chunk returns its whole probe batch with only the
+                        // matched rows selected, so only active rows record a match.
+                        for r in result.active_indices() {
                             let ScalarValue::Int64(index) =
                                 result.column(probe_width).get_scalar(r)
                             else {

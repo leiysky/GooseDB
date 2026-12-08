@@ -1445,6 +1445,9 @@ pub(crate) fn start_stage_listener(
             for handle in workers {
                 let _ = handle.join();
             }
+            if let Some(mux) = &policy.mux {
+                mux.close();
+            }
         })
 }
 
