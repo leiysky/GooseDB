@@ -717,13 +717,21 @@ mod tests {
     fn puffin_writer_accepts_a_bare_relative_file_name() {
         // A bare name has an empty parent; it must resolve to the working directory
         // instead of failing to create a directory named "".
+        struct RemoveOnDrop<'a>(&'a Path);
+        impl Drop for RemoveOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+
         let name = format!(".{}-deletes.puffin", crate::new_run_id());
         let path = Path::new(&name);
+        // Removes the file from the working directory even if a step below panics.
+        let _cleanup = RemoveOnDrop(path);
         let written = write_puffin_deletion_vectors(path, 1, 1, &[("a".into(), vec![4, 2])]);
         let read = written.as_ref().map(|dvs| {
             read_puffin_deletion_vector(path, dvs[0].content_offset, dvs[0].content_size_in_bytes)
         });
-        let _ = std::fs::remove_file(path);
         let expected: RoaringTreemap = [2u64, 4].into_iter().collect();
         assert_eq!(read.unwrap().unwrap(), expected);
     }

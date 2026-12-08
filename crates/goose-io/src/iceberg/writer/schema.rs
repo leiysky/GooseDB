@@ -142,8 +142,16 @@ pub(super) fn evolve_overwrite_schema(
 ) -> exn::Result<IcebergSchema, IoError> {
     let prev_ice_schema = updated.current_schema()?.clone();
     if reuse_matching {
+        // A nested column reads as Variant, but `overwrite_reusable_field` keeps only
+        // primitive fields. Reuse the whole schema only when every field would be kept,
+        // so the committed IDs match those embedded in staged files.
         let (prev_ir_schema, _) = iceberg_schema_to_ir(&prev_ice_schema)?;
-        if prev_ir_schema.same_layout(schema) {
+        if prev_ir_schema.same_layout(schema)
+            && prev_ice_schema
+                .fields
+                .iter()
+                .all(|field| field.primitive_type().is_some())
+        {
             return Ok(prev_ice_schema);
         }
     }
