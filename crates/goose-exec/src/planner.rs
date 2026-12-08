@@ -21,7 +21,7 @@ mod prune;
 use aggregate::plan_distinct;
 pub use physical::PhysicalCteDef;
 pub use physical::PhysicalPlan;
-use prune::prune_join_outputs;
+pub(crate) use prune::prune_join_outputs;
 pub(crate) mod build_side;
 mod eager;
 pub use build_side::BuildSide;

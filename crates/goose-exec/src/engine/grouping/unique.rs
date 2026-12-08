@@ -1163,4 +1163,417 @@ mod tests {
             "late 2nd NULL past prefix must fall back cleanly: {ops:?}"
         );
     }
+
+    #[test]
+    fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
+        use std::sync::Mutex;
+
+        use goose_ir::col_ref;
+        use goose_ir::next_column_id;
+        use goose_ir::TableScanSpec;
+        use goose_vector::IoMorsel;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::ScanPlanStats;
+        use goose_vector::TableSource;
+
+        struct RecordingDimTable {
+            inner: MemoryTableSource,
+            recorded_projections: Arc<Mutex<Vec<Option<Vec<usize>>>>>,
+        }
+
+        impl TableSource for RecordingDimTable {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn schema(&self) -> &Schema {
+                self.inner.schema()
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                self.inner.estimated_size_bytes()
+            }
+            fn supports_unprojected_filters(&self) -> bool {
+                true
+            }
+            fn plan_morsels(
+                &self,
+                projection: Option<&[usize]>,
+                filters: &[Expr],
+                target_batch_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+                self.recorded_projections
+                    .lock()
+                    .unwrap()
+                    .push(projection.map(|p| p.to_vec()));
+                self.inner
+                    .plan_morsels(projection, filters, target_batch_size)
+            }
+            fn read_morsel(
+                &self,
+                morsel: &IoMorsel,
+                target_batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+                self.inner.read_morsel(morsel, target_batch_size)
+            }
+        }
+
+        let make_field =
+            |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
+        let collect_profile_ops = |node: &ExecutionProfileNode| -> Vec<String> {
+            let mut out = Vec::new();
+            fn walk(n: &ExecutionProfileNode, out: &mut Vec<String>) {
+                out.push(n.operator.clone());
+                for ch in &n.children {
+                    walk(ch, out);
+                }
+            }
+            walk(node, &mut out);
+            out
+        };
+        type OutRow = (Option<String>, i32, i64);
+        let collect_results = |batches: &[RowVector], include_id: bool| -> Vec<OutRow> {
+            let mut rows = Vec::new();
+            for b in batches {
+                let b = b.compact();
+                for r in 0..b.num_rows {
+                    let (id, yr_col, sum_col) = if include_id {
+                        let id = match b.column(0).get_scalar(r) {
+                            ScalarValue::Null(_) => None,
+                            ScalarValue::Utf8(s) => Some(s),
+                            other => panic!("unexpected id {other:?}"),
+                        };
+                        (id, 1, 2)
+                    } else {
+                        (None, 0, 1)
+                    };
+                    let yr = match b.column(yr_col).get_scalar(r) {
+                        ScalarValue::Int32(v) => v,
+                        other => panic!("unexpected yr {other:?}"),
+                    };
+                    let sum = match b.column(sum_col).get_scalar(r) {
+                        ScalarValue::Float64(v) => v as i64,
+                        other => panic!("unexpected sum {other:?}"),
+                    };
+                    rows.push((id, yr, sum));
+                }
+            }
+            rows.sort();
+            rows
+        };
+
+        // Dim rows: (sk, id, first_name, email)
+        let run_case = |fact_rows: Vec<(i32, i32, i64)>,
+                        dim_rows: Vec<(i32, Option<&str>, &str, &str)>,
+                        project_id: bool|
+         -> (Vec<OutRow>, Vec<String>, Vec<Option<Vec<usize>>>) {
+            let f_sk = make_field("ss_customer_sk", DataType::Int32);
+            let f_yr = make_field("d_year", DataType::Int32);
+            let f_amt = make_field("amt", DataType::Float64);
+            let fact_schema = Schema::new(vec![f_sk.clone(), f_yr.clone(), f_amt.clone()]);
+
+            let d_sk = make_field("c_customer_sk", DataType::Int32);
+            let d_id = make_field("c_customer_id", DataType::Utf8);
+            let d_first = make_field("c_first_name", DataType::Utf8);
+            let d_email = make_field("c_email_address", DataType::Utf8);
+            let dim_schema = Schema::new(vec![
+                d_sk.clone(),
+                d_id.clone(),
+                d_first.clone(),
+                d_email.clone(),
+            ]);
+
+            let num_dim = dim_rows.len();
+            let sk_vec = Vector::from_scalars(
+                &DataType::Int32,
+                &dim_rows
+                    .iter()
+                    .map(|(sk, _, _, _)| ScalarValue::Int32(*sk))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let id_vec = Vector::from_scalars(
+                &DataType::Utf8,
+                &dim_rows
+                    .iter()
+                    .map(|(_, id, _, _)| {
+                        id.map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                            ScalarValue::Utf8(s.into())
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let first_vec = Vector::from_scalars(
+                &DataType::Utf8,
+                &dim_rows
+                    .iter()
+                    .map(|(_, _, f, _)| ScalarValue::Utf8((*f).into()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let email_vec = Vector::from_scalars(
+                &DataType::Utf8,
+                &dim_rows
+                    .iter()
+                    .map(|(_, _, _, e)| ScalarValue::Utf8((*e).into()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let dim_batch = RowVector::new_with_rows(
+                Arc::new(dim_schema.clone()),
+                vec![
+                    Arc::new(sk_vec),
+                    Arc::new(id_vec),
+                    Arc::new(first_vec),
+                    Arc::new(email_vec),
+                ],
+                num_dim,
+            )
+            .unwrap();
+
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let table: Arc<dyn TableSource> = Arc::new(RecordingDimTable {
+                inner: MemoryTableSource::new(
+                    "recording_customer",
+                    dim_schema.clone(),
+                    vec![dim_batch],
+                ),
+                recorded_projections: Arc::clone(&recorded),
+            });
+
+            let p_sum = make_field("partial_sum", DataType::Float64);
+            let partial_schema = Schema::new(vec![f_sk.clone(), f_yr.clone(), p_sum.clone()]);
+            let join_schema = Schema::new(vec![
+                f_sk.clone(),
+                f_yr.clone(),
+                p_sum.clone(),
+                d_sk.clone(),
+                d_id.clone(),
+                d_first.clone(),
+                d_email.clone(),
+            ]);
+            let inner_proj_schema = Schema::new(vec![
+                d_id.clone(),
+                d_first.clone(),
+                d_email.clone(),
+                f_yr.clone(),
+                p_sum.clone(),
+            ]);
+            let final_sum = make_field("total", DataType::Float64);
+            let final_schema = Schema::new(vec![
+                d_id.clone(),
+                d_first.clone(),
+                d_email.clone(),
+                f_yr.clone(),
+                final_sum.clone(),
+            ]);
+
+            let sum_expr = goose_ir::sum(col_ref(&f_amt));
+            let partial_plan = PhysicalPlan::HashAgg {
+                input: Box::new(PhysicalPlan::Values {
+                    schema: fact_schema,
+                    rows: fact_rows
+                        .into_iter()
+                        .map(|(sk, yr, amt)| {
+                            vec![
+                                ScalarValue::Int32(sk),
+                                ScalarValue::Int32(yr),
+                                ScalarValue::Float64(amt as f64),
+                            ]
+                        })
+                        .collect(),
+                }),
+                group_exprs: vec![col_ref(&f_sk), col_ref(&f_yr)],
+                aggr_exprs: vec![sum_expr.clone()],
+                mode: HashAggMode::Partial,
+                default_groups: vec![],
+                default_key_positions: vec![],
+                schema: partial_schema,
+            };
+            let mut dim_spec = TableScanSpec::new("recording_customer", dim_schema);
+            dim_spec.projection = Some(vec![0, 1, 2, 3]);
+            let dim_scan = PhysicalPlan::Scan { spec: dim_spec };
+            let join_plan = PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(partial_plan),
+                right: Box::new(dim_scan),
+                join_type: JoinType::Inner,
+                on: vec![(col_ref(&f_sk), col_ref(&d_sk))],
+                null_equals_null: vec![false],
+                filter: None,
+                schema: join_schema,
+                output_projection: None,
+            };
+            let inner_proj = PhysicalPlan::Project {
+                input: Box::new(join_plan),
+                exprs: vec![
+                    col_ref(&d_id),
+                    col_ref(&d_first),
+                    col_ref(&d_email),
+                    col_ref(&f_yr),
+                    col_ref(&p_sum),
+                ],
+                schema: inner_proj_schema,
+            };
+            let final_plan = PhysicalPlan::HashAgg {
+                input: Box::new(inner_proj),
+                group_exprs: vec![
+                    col_ref(&d_id),
+                    col_ref(&d_first),
+                    col_ref(&d_email),
+                    col_ref(&f_yr),
+                ],
+                aggr_exprs: vec![sum_expr],
+                mode: HashAggMode::Final,
+                default_groups: vec![],
+                default_key_positions: vec![],
+                schema: final_schema,
+            };
+            // Outer Project drops dead group keys c_first_name and c_email_address (and optionally
+            // c_customer_id).
+            let (outer_exprs, outer_schema) = if project_id {
+                (
+                    vec![col_ref(&d_id), col_ref(&f_yr), col_ref(&final_sum)],
+                    Schema::new(vec![d_id.clone(), f_yr.clone(), final_sum.clone()]),
+                )
+            } else {
+                (
+                    vec![col_ref(&f_yr), col_ref(&final_sum)],
+                    Schema::new(vec![f_yr.clone(), final_sum.clone()]),
+                )
+            };
+            let top_plan = PhysicalPlan::Project {
+                input: Box::new(final_plan),
+                exprs: outer_exprs,
+                schema: outer_schema,
+            };
+
+            let cfg = crate::ExecutionConfig::default()
+                .with_num_drivers(4)
+                .with_memory_limit_bytes(Some(256 * 1024 * 1024));
+            let catalog = std::collections::HashMap::from([("recording_customer".into(), table)]);
+            let ctx = ExecutionContext::local(&cfg, &catalog);
+            let (batches, profile) = crate::engine::execute_physical_plan(&top_plan, &ctx).unwrap();
+            let projs = recorded.lock().unwrap().clone();
+            (
+                collect_results(&batches, project_id),
+                collect_profile_ops(profile.root.as_ref().unwrap()),
+                projs,
+            )
+        };
+
+        // Case 1: Unique c_customer_id -> speculative pruning drops c_first_name (2) and
+        // c_email_address (3) from the TableSource scan projection and proves unique_bypass.
+        let (rows, ops, projs) = run_case(
+            vec![(1, 2001, 10), (1, 2001, 15), (2, 2002, 7)],
+            vec![
+                (1, Some("C1"), "Alice", "a@example.com"),
+                (2, Some("C2"), "Bob", "b@example.com"),
+                (3, None, "NullId", "n@example.com"),
+            ],
+            true,
+        );
+        assert_eq!(
+            rows,
+            vec![(Some("C1".into()), 2001, 25), (Some("C2".into()), 2002, 7)]
+        );
+        assert!(
+            ops.iter()
+                .any(|op| op.contains("unique_bypass=proved") && op.contains("pruned_cols=")),
+            "expected speculative pruned unique_bypass=proved: {ops:?}"
+        );
+        assert_eq!(
+            projs,
+            vec![Some(vec![0, 1])],
+            "dead columns (2, 3) must never be requested from TableSource"
+        );
+
+        // Case 2: Duplicate c_customer_id with DISTINCT dead c_email_address -> speculative
+        // attempt falls back cleanly to unpruned scan so distinct emails stay separate groups.
+        let (rows, _ops, projs) = run_case(
+            vec![(1, 2001, 10), (2, 2001, 20), (3, 2001, 5)],
+            vec![
+                (1, Some("DUP"), "Same", "a@example.com"),
+                (2, Some("DUP"), "Same", "b@example.com"),
+                (3, Some("UNIQ"), "Other", "c@example.com"),
+            ],
+            true,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                (Some("DUP".into()), 2001, 10),
+                (Some("DUP".into()), 2001, 20),
+                (Some("UNIQ".into()), 2001, 5),
+            ]
+        );
+        assert_eq!(
+            projs,
+            vec![Some(vec![0, 1]), Some(vec![0, 1, 2, 3])],
+            "expected speculative pruned scan followed by full unpruned fallback scan"
+        );
+
+        // Case 3: Duplicate c_customer_id AND duplicate dead columns -> fallback merges groups.
+        let (rows, ops, _projs) = run_case(
+            vec![(1, 2001, 10), (2, 2001, 20), (3, 2001, 5)],
+            vec![
+                (1, Some("DUP"), "Same", "same@example.com"),
+                (2, Some("DUP"), "Same", "same@example.com"),
+                (3, Some("UNIQ"), "Other", "c@example.com"),
+            ],
+            true,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                (Some("DUP".into()), 2001, 30),
+                (Some("UNIQ".into()), 2001, 5),
+            ]
+        );
+        assert!(
+            ops.iter()
+                .any(|op| op.contains("unique_bypass=fallback(duplicate)")),
+            "expected fallback(duplicate) when all build keys have duplicates: {ops:?}"
+        );
+
+        // Case 4: >1 NULL in c_customer_id with distinct dead c_email_address -> fallback keeps
+        // them as separate groups rather than merging them.
+        let (rows, _ops, projs) = run_case(
+            vec![(1, 2001, 11), (2, 2001, 22), (3, 2001, 33)],
+            vec![
+                (1, None, "NullA", "a@example.com"),
+                (2, None, "NullB", "b@example.com"),
+                (3, Some("OK"), "Ok", "c@example.com"),
+            ],
+            true,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                (None, 2001, 11),
+                (None, 2001, 22),
+                (Some("OK".into()), 2001, 33),
+            ]
+        );
+        assert_eq!(projs, vec![Some(vec![0, 1]), Some(vec![0, 1, 2, 3])]);
+
+        // Case 5: Outer Project drops ALL build columns (including c_customer_id) -> static
+        // eligibility check declines speculation up front (single scan, zero wasted work).
+        let (rows, _ops, projs) = run_case(
+            vec![(1, 2001, 10), (2, 2001, 20)],
+            vec![
+                (1, Some("C1"), "Alice", "a@example.com"),
+                (2, Some("C2"), "Bob", "b@example.com"),
+            ],
+            false,
+        );
+        assert_eq!(rows, vec![(None, 2001, 10), (None, 2001, 20)]);
+        assert_eq!(
+            projs,
+            vec![Some(vec![0, 1, 2, 3])],
+            "static pre-check must skip speculation when no build key survives"
+        );
+    }
 }
