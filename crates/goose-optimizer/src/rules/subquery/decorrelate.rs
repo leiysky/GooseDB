@@ -743,19 +743,31 @@ impl Rewrite {
         let mut lifted = l.predicates;
         lifted.extend(r.predicates);
         let mut keys = Vec::new();
+        let mut correlated = false;
         for (a, b) in std::mem::take(on) {
             if has_outer(&a) || has_outer(&b) {
                 lifted.push(a.eq(b));
+                correlated = true;
             } else {
                 keys.push((a, b));
             }
         }
-        let (outer, local): (Vec<_>, _) = residual
+        let (outer, mut local): (Vec<_>, Vec<_>) = residual
             .take()
             .into_iter()
             .flat_map(split_conjunction)
             .partition(has_outer);
+        correlated |= !outer.is_empty();
         lifted.extend(outer);
+        // Under a binding domain, a fallible residual runs only on rows that match it.
+        let deferred = if self.guarded_domain && correlated {
+            let (fallible, total): (Vec<_>, Vec<_>) =
+                local.into_iter().partition(|p| !p.is_infallible());
+            local = total;
+            fallible
+        } else {
+            Vec::new()
+        };
         let schema = l.plan.schema().merge(&r.plan.schema());
         let plan = LogicalPlan::Join {
             left: Box::new(l.plan),
@@ -765,12 +777,21 @@ impl Rewrite {
             filter: combine_conjunction(local),
             schema,
         };
-        Ok(Pulled {
+        let mut pulled = Pulled {
             plan,
             predicates: lifted,
             empty: None,
             valid: None,
-        })
+        };
+        if self.guarded_domain && correlated {
+            let matches = self.join_binding_domain(&mut pulled)?;
+            let deferred = deferred
+                .into_iter()
+                .map(|p| conditional(matches.clone(), p, lit(false)))
+                .collect();
+            pulled.plan = wrap_filter(pulled.plan.take(), deferred);
+        }
+        Ok(pulled)
     }
 
     fn pull_preserving_join(

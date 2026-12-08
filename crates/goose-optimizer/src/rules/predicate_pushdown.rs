@@ -511,8 +511,10 @@ fn push_filter_through(
             }
             let group_map = build_pushdown_map(schema, group_exprs, &agg_input.schema());
             // Grouping merges -0.0 with 0.0, so aggregates see members a filter could split.
-            let coarse = schema.fields[..group_exprs.len()]
+            let coarse = schema
+                .fields
                 .iter()
+                .take(group_exprs.len())
                 .filter(|f| !goose_ir::properties::is_substitutable_eq_type(&f.data_type))
                 .map(goose_ir::Field::key)
                 .collect();

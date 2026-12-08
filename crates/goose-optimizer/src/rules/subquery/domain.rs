@@ -57,32 +57,33 @@ pub(super) fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
 
 /// Whether the subquery can fail while reading an inner row before aggregation
 /// reduces the rows to groups. Only the inputs of an aggregate function count, and
-/// constant subexpressions are folded first; expressions over finished groups are
-/// not checked.
-#[stacksafe::stacksafe]
+/// constant subexpressions are folded first. Expressions on the unary operators
+/// directly above an aggregate see finished groups and are not checked.
 fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
+    /// Returns whether `plan` reads rows fallibly and whether its output rows are
+    /// the groups of an aggregate.
     #[stacksafe::stacksafe]
-    fn has_aggregate(plan: &LogicalPlan) -> bool {
-        matches!(plan, LogicalPlan::Aggregate { .. })
-            || plan.children().into_iter().any(has_aggregate)
-    }
-    let schema = match plan.children().as_slice() {
-        [one] => one.schema(),
-        [left, right] => left.schema().merge(&right.schema()),
-        _ => plan.schema(),
-    };
-    let fallible = |e: &Expr| {
-        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
-            .map_or_else(|_| e.clone(), |folded| folded.data);
-        !folded.is_infallible_with(None, true, &goose_function::scalar_is_total, None)
-    };
-    let own = match plan {
-        LogicalPlan::Aggregate {
+    fn walk(plan: &LogicalPlan) -> (bool, bool) {
+        let children = plan.children();
+        let results: Vec<_> = children.iter().map(|child| walk(child)).collect();
+        let below = results.iter().any(|(fallible, _)| *fallible);
+        let schema = match children.as_slice() {
+            [one] => one.schema(),
+            [left, right] => left.schema().merge(&right.schema()),
+            _ => plan.schema(),
+        };
+        let fallible = |e: &Expr| {
+            let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
+                .map_or_else(|_| e.clone(), |folded| folded.data);
+            !folded.is_infallible_with(Some(&schema), true, &goose_function::scalar_is_total, None)
+        };
+        if let LogicalPlan::Aggregate {
             group_exprs,
             aggr_exprs,
             ..
-        } => {
-            group_exprs.iter().any(fallible)
+        } = plan
+        {
+            let own = group_exprs.iter().any(fallible)
                 || aggr_exprs.iter().any(|agg| match unalias(agg) {
                     Expr::Aggregate {
                         args,
@@ -95,26 +96,32 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
                         .chain(order_by.iter().map(|key| &key.expr))
                         .any(fallible),
                     other => fallible(other),
-                })
+                });
+            return (below || own, true);
         }
-        _ if has_aggregate(plan) => false,
-        LogicalPlan::Filter { predicate, .. } => fallible(predicate),
-        LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
-        LogicalPlan::Join { on, filter, .. } => {
-            on.iter().any(|(l, r)| fallible(l) || fallible(r))
-                || filter.as_ref().is_some_and(fallible)
+        if let [(_, true)] = results.as_slice() {
+            return (below, true);
         }
-        LogicalPlan::Sort { exprs, .. } | LogicalPlan::TopN { exprs, .. } => {
-            exprs.iter().any(|key| fallible(&key.expr))
-        }
-        LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
-        LogicalPlan::Window { window_exprs, .. } => window_exprs
-            .iter()
-            .flat_map(|w| w.expressions())
-            .any(fallible),
-        other => other.any_direct_expr(&mut |e| fallible(e)),
-    };
-    own || plan.children().into_iter().any(reads_rows_fallibly)
+        let own = match plan {
+            LogicalPlan::Filter { predicate, .. } => fallible(predicate),
+            LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
+            LogicalPlan::Join { on, filter, .. } => {
+                on.iter().any(|(l, r)| fallible(l) || fallible(r))
+                    || filter.as_ref().is_some_and(fallible)
+            }
+            LogicalPlan::Sort { exprs, .. } | LogicalPlan::TopN { exprs, .. } => {
+                exprs.iter().any(|key| fallible(&key.expr))
+            }
+            LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
+            LogicalPlan::Window { window_exprs, .. } => window_exprs
+                .iter()
+                .flat_map(|w| w.expressions())
+                .any(fallible),
+            other => other.any_direct_expr(&mut |e| fallible(e)),
+        };
+        (below || own, false)
+    }
+    walk(plan).0
 }
 
 #[stacksafe::stacksafe]

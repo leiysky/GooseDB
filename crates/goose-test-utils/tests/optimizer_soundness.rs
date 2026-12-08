@@ -26,6 +26,7 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -44,14 +45,16 @@ const JAN_1_2024: i32 = 19_723;
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Rows(Vec<Vec<String>>),
-    Error(String),
+    Error(ErrorCode, String),
 }
 
 impl Outcome {
+    /// Rows must match exactly and errors must share an error code, so an
+    /// internal planning failure cannot stand in for the expected SQL error.
     fn same_kind(&self, other: &Self) -> bool {
         match (self, other) {
             (Outcome::Rows(a), Outcome::Rows(b)) => a == b,
-            (Outcome::Error(_), Outcome::Error(_)) => true,
+            (Outcome::Error(a, _), Outcome::Error(b, _)) => a == b,
             _ => false,
         }
     }
@@ -241,7 +244,7 @@ impl Suite {
         match eval_oracle(plan, ctx) {
             Ok(rows) if sorted => Outcome::Rows(normalize_rows(rows)),
             Ok(rows) => Outcome::Rows(normalize_for_plan(plan, rows)),
-            Err(error) => Outcome::Error(format!("{error:?}")),
+            Err(error) => Outcome::Error(error.code, format!("{error:?}")),
         }
     }
 
@@ -251,7 +254,7 @@ impl Suite {
             .unwrap_or_else(|error| panic!("binding failed for {sql}: {error:?}"));
         let batches = match query.collect() {
             Ok(batches) => batches,
-            Err(error) => return Outcome::Error(format!("{error:?}")),
+            Err(error) => return Outcome::Error(error.code, format!("{error:?}")),
         };
         let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
         if sorted {
@@ -316,7 +319,7 @@ impl Suite {
     fn fails(&mut self, sql: &str) {
         let expected = self.oracle(sql, false);
         assert!(
-            matches!(expected, Outcome::Error(_)),
+            matches!(expected, Outcome::Error(..)),
             "the interpreter should reject {sql}, got {expected:?}"
         );
         self.compare(sql, &expected, false);
@@ -514,6 +517,19 @@ fn decorrelated_subqueries_match_per_row_evaluation() {
     s.same("SELECT l.k, l.v IN (SELECT 10 / (r.w - 60) FROM r WHERE r.k = l.k) AS x FROM l");
     s.fails("SELECT l.k, (SELECT SUM(10 / r.w) FROM r WHERE r.k = l.k) AS x FROM l");
     s.same(
+        "SELECT l.k, (SELECT SUM(10 / (r.w - 60)) FROM r JOIN r r2 ON r.k = r2.k AND r.k = l.k)
+         AS x FROM l",
+    );
+    s.same(
+        "SELECT l.k, (SELECT 10 / (r.w - 60) FROM r
+         LEFT JOIN (SELECT k, COUNT(*) AS c FROM e GROUP BY k) g ON r.k = g.k
+         WHERE r.k = l.k AND r.w IS NOT NULL) AS x FROM l",
+    );
+    s.same(
+        "SELECT l.k, SUM((SELECT r.w FROM r WHERE r.k = l.k)) FILTER (WHERE l.k <> 1) OVER ()
+         AS x FROM l",
+    );
+    s.same(
         "SELECT l.k, (SELECT COUNT(*) FROM r WHERE r.k = l.k AND r.w < CAST('50' AS BIGINT)) AS x
          FROM l",
     );
@@ -664,6 +680,26 @@ fn limit_distinct_and_pruning_keep_row_identity() {
     );
     s.same("SELECT COUNT(*) FROM (SELECT f FROM l UNION ALL SELECT g FROM r) t WHERE CAST(f AS VARCHAR) = '0'");
     s.fails("WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT k FROM c");
+    // A shared CTE keeps every column a kept fallible consumer output reads.
+    for (source, ok) in [("l WHERE v <> 0", true), ("l", false)] {
+        for (consumer, shared) in [
+            "SELECT k, 10 / v AS q FROM c",
+            "SELECT k, SUM(10 / v) AS q FROM c GROUP BY k",
+        ]
+        .into_iter()
+        .flat_map(|consumer| [(consumer, ""), (consumer, "MATERIALIZED ")])
+        {
+            let sql = format!(
+                "WITH c AS {shared}(SELECT k, v FROM {source}) SELECT a.k FROM ({consumer}) a
+                 JOIN (SELECT k FROM c) b ON a.k = b.k"
+            );
+            if ok {
+                s.same(&sql);
+            } else {
+                s.fails(&sql);
+            }
+        }
+    }
     s.fails("WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT a.k FROM c a JOIN c b ON a.k = b.k");
     s.same("SELECT k FROM l INTERSECT SELECT k FROM r");
     s.same("SELECT k FROM l EXCEPT SELECT k FROM r");
