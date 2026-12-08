@@ -86,18 +86,67 @@ pub(super) fn decode_all(
     let start = Instant::now();
     // Encoding reservations stay live through recovery. The output buffer also
     // charges shared label slabs once while it holds any resident decoded batches.
-    let result = map_group_output(batches, ctx, metrics, |mut batch| {
+    let decode_batch = |mut batch: RowVector| -> exn::Result<RowVector, ExecError> {
         for dict in dictionaries.iter() {
             let (values, nulls) = widen_indices(&batch.columns[dict.group_slot])?;
-            batch.columns[dict.group_slot] = Arc::new(Vector::Dictionary(DictionaryVector {
-                indices: values,
-                values: dict.labels.clone(),
-                nulls,
-            }));
+            if dict.labels.len() > SMALL_BUILD_LABEL_CAP {
+                // Materialize high-cardinality dictionaries per output batch so downstream
+                // retaining operators (e.g. WindowExec / CascadingRollupExec) do not retain
+                // or repeatedly charge the full label slab on every small partition batch.
+                let mut gathered = match dict.labels.as_ref() {
+                    Vector::Flat(flat) => flat.take(values.as_slice()),
+                    other => other.to_flat().take(values.as_slice()),
+                };
+                if nulls.is_some() {
+                    gathered = gathered.with_validity(nulls);
+                }
+                batch.columns[dict.group_slot] = Arc::new(Vector::Flat(gathered));
+            } else {
+                batch.columns[dict.group_slot] = Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: values,
+                    values: dict.labels.clone(),
+                    nulls,
+                }));
+            }
         }
         batch.schema = schema.clone();
         Ok(batch)
-    })?;
+    };
+    let workers = crate::pool::MorselThreadPool::effective_workers(
+        batches.num_rows(),
+        16,
+        ctx.config.num_drivers,
+    )
+    .min(batches.num_batches());
+    let result = if workers > 1
+        && !batches.has_disk_segments()
+        && batches.num_rows() >= 16_384
+        && dictionaries
+            .iter()
+            .any(|d| d.labels.len() > SMALL_BUILD_LABEL_CAP)
+    {
+        let ranges = batches.into_ordered_ranges(workers);
+        let decoded = crate::pool::MorselThreadPool::global()
+            .map(ranges.len(), workers, |idx| {
+                let mut out = SpillableBatchBuffer::new(
+                    ctx.memory_pool.clone(),
+                    ctx.spill_runtime.clone(),
+                    metrics.clone(),
+                    "HashAggRecoveredOutput",
+                )
+                .split_budget(workers);
+                while let Some(batch) = ranges[idx].next_batch()? {
+                    ctx.check_cancelled()?;
+                    out.push(decode_batch(batch)?)?;
+                }
+                out.finish()
+            })
+            .into_iter()
+            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        BatchStream::concat(decoded)
+    } else {
+        map_group_output(batches, ctx, metrics, decode_batch)?
+    };
     let decode_us = start.elapsed().as_micros();
     if let Some(last) = dictionaries.last_mut() {
         last.description
@@ -564,8 +613,10 @@ pub(super) fn prepare(
     req: &GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
 ) -> Vec<GroupDictionary> {
-    if req.mode != HashAggMode::Single
-        || !req.default_groups.is_empty()
+    if !matches!(
+        req.mode,
+        HashAggMode::Single | HashAggMode::Partial | HashAggMode::RollupPartial(_)
+    ) || !req.default_groups.is_empty()
         || ctx.worker_shard.is_some()
         || !req
             .schema
@@ -662,14 +713,22 @@ pub(super) fn prepare(
             if build_rows == 0 || build_rows > estimate / MIN_PROBE_ROWS_PER_BUILD_ROW {
                 continue;
             }
-            let build_cap = if build_rows <= SMALL_BUILD_LABEL_CAP {
-                build_rows
+            const HIGH_REUSE_PROBE_PER_BUILD_ROW: usize = 16;
+            const HIGH_REUSE_MAX_BUILD_ROWS: usize = 512 * 1024;
+            let max_labels = if build_rows <= HIGH_REUSE_MAX_BUILD_ROWS
+                && build_rows <= estimate / HIGH_REUSE_PROBE_PER_BUILD_ROW
+            {
+                build_rows.min(u32::MAX as usize)
             } else {
-                (build_rows / MIN_BUILD_ROWS_PER_LABEL).max(SMALL_BUILD_LABEL_CAP)
+                let build_cap = if build_rows <= SMALL_BUILD_LABEL_CAP {
+                    build_rows
+                } else {
+                    (build_rows / MIN_BUILD_ROWS_PER_LABEL).max(SMALL_BUILD_LABEL_CAP)
+                };
+                (estimate / MIN_PROBE_ROWS_PER_LABEL)
+                    .min(build_cap)
+                    .min(u32::MAX as usize)
             };
-            let max_labels = (estimate / MIN_PROBE_ROWS_PER_LABEL)
-                .min(build_cap)
-                .min(u32::MAX as usize);
             let allow_inline = build_rows <= estimate / MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
             let packed = if output_projection.is_some() {
                 table.right_col_map.as_ref().map_or(right, |m| m[right])
@@ -1060,5 +1119,227 @@ mod tests {
         assert!(encode(&const_ool, 4, false, Some(tight.clone())).is_none());
         assert_eq!(tight.reserved_bytes(), 0);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn partial_mode_and_high_reuse_parallel_flat_decode_preserve_exact_values() {
+        use goose_ir::col_ref;
+        use goose_ir::next_column_id;
+        use goose_ir::Field;
+        use goose_ir::TableScanSpec;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::TableSource;
+
+        // 1. High-cardinality (> SMALL_BUILD_LABEL_CAP) parallel flat decode preserves exact values
+        //    + NULLs, materializes Flat vectors (not Dictionary), and leaks 0 pool bytes.
+        let n_labels = SMALL_BUILD_LABEL_CAP + 512;
+        let label_scalars: Vec<ScalarValue> = (0..n_labels)
+            .map(|i| ScalarValue::Utf8(format!("high_cardinality_product_name_{i:05}")))
+            .collect();
+        let labels = Arc::new(Vector::from_scalars(&DataType::Utf8, &label_scalars).unwrap());
+        let pool = crate::MemoryPool::new(64 * 1024 * 1024);
+        let config = crate::ExecutionConfig::default().with_num_drivers(4);
+        let catalog = std::collections::HashMap::new();
+        let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+        let metrics = OperatorMetrics::new_arc();
+
+        let code_schema = Arc::new(Schema::new(vec![Field::new(
+            "prod",
+            DataType::UInt16,
+            true,
+        )]));
+        let out_schema = Schema::new(vec![Field::new("prod", DataType::Utf8, true)]);
+        let mut buf = SpillableBatchBuffer::new(Some(pool.clone()), None, metrics.clone(), "in");
+        let mut expected = Vec::new();
+        // 20 batches * 1024 rows = 20,480 rows (>= 16,384 parallel threshold).
+        for b in 0..20usize {
+            let mut codes = Vec::with_capacity(1024);
+            let mut validity = MutableBitmap::with_capacity(1024);
+            for r in 0..1024usize {
+                let row_idx = b * 1024 + r;
+                if row_idx % 97 == 0 {
+                    codes.push(0u16);
+                    validity.push(false);
+                    expected.push(ScalarValue::Null(DataType::Utf8));
+                } else {
+                    let lbl = (row_idx * 13) % n_labels;
+                    codes.push(lbl as u16);
+                    validity.push(true);
+                    expected.push(label_scalars[lbl].clone());
+                }
+            }
+            let vec = Vector::Flat(FlatVector::UInt16 {
+                values: goose_vector::AlignedBuffer::from_slice(&codes),
+                nulls: Some(validity.freeze()),
+            });
+            buf.push(RowVector::new(Arc::clone(&code_schema), vec![Arc::new(vec)]).unwrap())
+                .unwrap();
+        }
+        let mut dicts = vec![GroupDictionary {
+            input_slot: 0,
+            group_slot: 0,
+            code_type: DataType::UInt16,
+            description: "dictionary group key=prod".into(),
+            labels,
+            _reservation: MemoryReservation::new(Some(pool.clone()), "test"),
+        }];
+        let decoded = decode_all(
+            &mut dicts,
+            buf.finish().unwrap(),
+            &out_schema,
+            &ctx,
+            &metrics,
+        )
+        .unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = decoded.next_batch().unwrap() {
+            assert!(
+                matches!(
+                    batch.column(0).as_ref(),
+                    Vector::Flat(FlatVector::Utf8 { .. })
+                ),
+                "high-cardinality decoded column must materialize Flat Utf8 per batch"
+            );
+            for r in 0..batch.num_rows {
+                actual.push(batch.column(0).get_scalar(r));
+            }
+        }
+        assert_eq!(actual, expected);
+        drop((decoded, dicts));
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // 2. HashAggMode::Partial (local single-node) activates build-side dictionary encoding and
+        //    decodes exact SQL groups.
+        let make_field =
+            |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
+        let f_sk = make_field("ss_item_sk", DataType::Int32);
+        let f_amt = make_field("amt", DataType::Float64);
+        let fact_schema = Schema::new(vec![f_sk.clone(), f_amt.clone()]);
+
+        let d_sk = make_field("i_item_sk", DataType::Int32);
+        let d_cat = make_field("i_category", DataType::Utf8);
+        let dim_schema = Schema::new(vec![d_sk.clone(), d_cat.clone()]);
+
+        // 256 fact rows vs 4 dim rows (64x probe/build ratio -> qualifies for dictionary encoding).
+        let fact_rows: Vec<ScalarValue> = (0..256).map(|i| ScalarValue::Int32(i % 4)).collect();
+        let fact_amts: Vec<ScalarValue> = vec![ScalarValue::Float64(1.0); 256];
+        let fact_batch = RowVector::new(
+            Arc::new(fact_schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int32, &fact_rows).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Float64, &fact_amts).unwrap()),
+            ],
+        )
+        .unwrap();
+        let dim_batch = RowVector::new(
+            Arc::new(dim_schema.clone()),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int32,
+                        &[0, 1, 2, 3]
+                            .into_iter()
+                            .map(ScalarValue::Int32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &[
+                            ScalarValue::Utf8("Electronics_Category_Long".into()),
+                            ScalarValue::Utf8("Books_Category_Long_Label".into()),
+                            ScalarValue::Utf8("Electronics_Category_Long".into()),
+                            ScalarValue::Null(DataType::Utf8),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let fact_tbl: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+            "fact_sales",
+            fact_schema.clone(),
+            vec![fact_batch],
+        ));
+        let dim_tbl: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+            "dim_item",
+            dim_schema.clone(),
+            vec![dim_batch],
+        ));
+        let catalog: std::collections::HashMap<String, Arc<dyn TableSource>> =
+            std::collections::HashMap::from([
+                ("fact_sales".into(), fact_tbl),
+                ("dim_item".into(), dim_tbl),
+            ]);
+        let join_schema = Schema::new(vec![
+            f_sk.clone(),
+            f_amt.clone(),
+            d_sk.clone(),
+            d_cat.clone(),
+        ]);
+        let agg_out = make_field("sum_amt", DataType::Float64);
+        let partial_plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("fact_sales", fact_schema),
+                }),
+                right: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("dim_item", dim_schema),
+                }),
+                join_type: JoinType::Inner,
+                on: vec![(col_ref(&f_sk), col_ref(&d_sk))],
+                null_equals_null: vec![false],
+                filter: None,
+                schema: join_schema,
+                output_projection: None,
+            }),
+            group_exprs: vec![col_ref(&d_cat)],
+            aggr_exprs: vec![goose_ir::sum(col_ref(&f_amt))],
+            mode: HashAggMode::Partial,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(vec![d_cat, agg_out]),
+        };
+        let ctx = ExecutionContext::local(&config, &catalog);
+        let (batches, profile) = crate::engine::execute_physical_plan(&partial_plan, &ctx).unwrap();
+        assert!(
+            profile
+                .root
+                .as_ref()
+                .unwrap()
+                .operator
+                .contains("dictionary group key=i_category"),
+            "expected HashAggMode::Partial to trigger dictionary encoding: {}",
+            profile.root.as_ref().unwrap().operator
+        );
+        let mut results: Vec<(Option<String>, i64)> = Vec::new();
+        for b in batches {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                let k = match b.column(0).get_scalar(r) {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Utf8(s) => Some(s),
+                    other => panic!("unexpected key {other:?}"),
+                };
+                let v = match b.column(1).get_scalar(r) {
+                    ScalarValue::Float64(n) => n as i64,
+                    other => panic!("unexpected sum {other:?}"),
+                };
+                results.push((k, v));
+            }
+        }
+        results.sort();
+        assert_eq!(
+            results,
+            vec![
+                (None, 64),
+                (Some("Books_Category_Long_Label".into()), 64),
+                (Some("Electronics_Category_Long".into()), 128),
+            ]
+        );
     }
 }
