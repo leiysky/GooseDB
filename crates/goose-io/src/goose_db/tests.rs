@@ -3585,6 +3585,22 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         src_8.scan_metrics().bytes_read,
         bytes_1_unfiltered
     );
+    // Verify the last sibling morsel clears `SharedStripeMeta` eagerly so prefetched column
+    // buffers are released before the full scan's morsel vector drops.
+    if let Some(gm) = m8[0].downcast_custom::<GooseMorsel>() {
+        if let Some(shared) = &gm.shared_meta {
+            assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
+            assert!(
+                shared
+                    .cols
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|slot| slot.is_none()),
+                "SharedStripeMeta should release cached columns once all sibling morsels finish"
+            );
+        }
+    }
 
     // 2. Filtered range scan (`k < 10_000`) splits and preserves exact rows & pruned_pages.
     let range_pred = Expr::BinaryExpr {
@@ -3670,6 +3686,209 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         meq.len(),
         1,
         "single-stripe equality point lookup should not multiply metadata reads across drivers"
+    );
+}
+
+#[test]
+fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corruption() {
+    use goose_ir::BinaryOp;
+    use goose_vector::BinaryViewBuilder;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("strings.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("fixed_ascii", DataType::Utf8, false),
+        Field::new("fixed_inline", DataType::Utf8, false),
+        Field::new("var_utf8", DataType::Utf8, false),
+        Field::new("nullable_utf8", DataType::Utf8, true),
+        Field::new("bin_col", DataType::Binary, true),
+    ]));
+
+    // Exceeds MAX_DICT_CARD (4096) so every string/binary column encodes as Plain + Zstd.
+    let rows = 10_000usize;
+    let ids: Vec<i64> = (0..rows as i64).collect();
+    let mut fixed_ascii = StringViewBuilder::with_capacity(rows);
+    let mut fixed_inline = StringViewBuilder::with_capacity(rows);
+    let mut var_utf8 = StringViewBuilder::with_capacity(rows);
+    let mut nullable_utf8 = StringViewBuilder::with_capacity(rows);
+    let mut bin_col = BinaryViewBuilder::with_capacity(rows);
+
+    let mut exp_fixed_ascii = Vec::with_capacity(rows);
+    let mut exp_fixed_inline = Vec::with_capacity(rows);
+    let mut exp_var_utf8 = Vec::with_capacity(rows);
+    let mut exp_nullable_utf8 = Vec::with_capacity(rows);
+    let mut exp_bin = Vec::with_capacity(rows);
+
+    for i in 0..rows {
+        let fa = format!("Clerk#{i:09}"); // fixed 15 bytes (> INLINE_MAX)
+        let fi = format!("K{i:06}"); // fixed 7 bytes (<= INLINE_MAX)
+        let vu = if i % 3 == 0 {
+            format!("short-{i}")
+        } else if i % 3 == 1 {
+            format!("日本語-café-🚀-row-{i:06}-payload")
+        } else {
+            format!("ascii-long-comment-row-{i:06}-extra-text")
+        };
+        fixed_ascii.try_append_str(&fa).unwrap();
+        fixed_inline.try_append_str(&fi).unwrap();
+        var_utf8.try_append_str(&vu).unwrap();
+        exp_fixed_ascii.push(fa);
+        exp_fixed_inline.push(fi);
+        exp_var_utf8.push(vu);
+
+        if i % 7 == 0 {
+            nullable_utf8.append_null();
+            exp_nullable_utf8.push(None);
+            bin_col.append_null();
+            exp_bin.push(None);
+        } else {
+            let nu = format!("über-nullable-row-{i:05}");
+            nullable_utf8.try_append_str(&nu).unwrap();
+            exp_nullable_utf8.push(Some(nu));
+            let b = vec![
+                (i & 0xff) as u8,
+                0xff,
+                0xfe,
+                0x00,
+                ((i >> 8) & 0xff) as u8,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+            ];
+            bin_col.try_append(&b).unwrap();
+            exp_bin.push(Some(b));
+        }
+    }
+
+    let batch = RowVector::new_with_rows(
+        schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: ids.into(),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(fixed_ascii.finish())),
+            Arc::new(Vector::Flat(fixed_inline.finish())),
+            Arc::new(Vector::Flat(var_utf8.finish())),
+            Arc::new(Vector::Flat(nullable_utf8.finish())),
+            Arc::new(Vector::Flat(bin_col.finish())),
+        ],
+        rows,
+    )
+    .unwrap();
+
+    GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+
+    // 1. Full scan exercises zero-copy `decode_v2_plain_bytes_owned` + pooled `V2StripeDecomp`.
+    let db = inspect(&path);
+    let src = db.open_table("t", Some("t")).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let mut seen = 0usize;
+    for m in &morsels {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            for r in 0..b.num_rows {
+                let idx = seen;
+                assert_eq!(
+                    b.column(1).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_ascii[idx].clone())
+                );
+                assert_eq!(
+                    b.column(2).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_inline[idx].clone())
+                );
+                assert_eq!(
+                    b.column(3).get_scalar(r),
+                    ScalarValue::Utf8(exp_var_utf8[idx].clone())
+                );
+                match &exp_nullable_utf8[idx] {
+                    Some(s) => assert_eq!(b.column(4).get_scalar(r), ScalarValue::Utf8(s.clone())),
+                    None => assert!(b.column(4).is_null(r)),
+                }
+                match &exp_bin[idx] {
+                    Some(v) => {
+                        assert_eq!(b.column(5).get_scalar(r), ScalarValue::Binary(v.clone()))
+                    }
+                    None => assert!(b.column(5).is_null(r)),
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, rows);
+
+    // 2. Sparse (<25%) filtered scan exercises `decode_plain_bytes_selected_to_vector`.
+    let sparse_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "id".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(250))),
+        data_type: DataType::Boolean,
+    };
+    let (fmorsels, _) = src
+        .plan_morsels(None, &[sparse_pred], READ_BATCH_ROWS)
+        .unwrap();
+    let mut sparse_seen = 0usize;
+    for m in &fmorsels {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                let ScalarValue::Int64(id) = b.column(0).get_scalar(r) else {
+                    panic!("expected Int64 id");
+                };
+                let idx = id as usize;
+                assert_eq!(
+                    b.column(1).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_ascii[idx].clone())
+                );
+                assert_eq!(
+                    b.column(2).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_inline[idx].clone())
+                );
+                assert_eq!(
+                    b.column(3).get_scalar(r),
+                    ScalarValue::Utf8(exp_var_utf8[idx].clone())
+                );
+                match &exp_nullable_utf8[idx] {
+                    Some(s) => assert_eq!(b.column(4).get_scalar(r), ScalarValue::Utf8(s.clone())),
+                    None => assert!(b.column(4).is_null(r)),
+                }
+                match &exp_bin[idx] {
+                    Some(v) => {
+                        assert_eq!(b.column(5).get_scalar(r), ScalarValue::Binary(v.clone()))
+                    }
+                    None => assert!(b.column(5).is_null(r)),
+                }
+                sparse_seen += 1;
+            }
+        }
+    }
+    assert_eq!(sparse_seen, 250);
+
+    // 3. Whole-page valid UTF-8 whose row boundary splits a multi-byte char must be rejected.
+    // "é" is [0xC3, 0xA9]; split into two 1-byte rows [0xC3] and [0xA9].
+    let mut bad_raw = Vec::new();
+    bad_raw.push(0u8); // null header: no nulls
+    bad_raw.extend_from_slice(&1u32.to_le_bytes()); // min_l = 1
+    bad_raw.push(0u8); // bw = 0 (fixed length 1)
+    bad_raw.extend_from_slice("é".as_bytes());
+    let mut scratch = PageDecodeScratch::new();
+    let err = decode_v2_plain_bytes_owned(bad_raw, 2, &DataType::Utf8, &mut scratch).unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid UTF-8"),
+        "expected split multi-byte UTF-8 rejection, got: {err}"
     );
 }
 

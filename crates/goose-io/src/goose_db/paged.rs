@@ -29,6 +29,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::AlignedBuffer;
+use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::ConstantVector;
@@ -41,6 +42,8 @@ use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 use goose_vector::SelectivityVector;
+use goose_vector::StringBuffer;
+use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
@@ -1050,10 +1053,37 @@ fn compress_page(
     }
 }
 
-pub(super) struct V2PageDecompressor {
+/// Reusable per-driver decompression state shared across all columns of a stripe and pooled on
+/// `GooseTableSource`, avoiding per-column/per-stripe `ZSTD_createDCtx` allocations and buffer
+/// zero-fills.
+pub(super) struct V2StripeDecomp {
     zstd: Option<zstd::bulk::Decompressor<'static>>,
-    zstd_dict: Option<zstd::bulk::Decompressor<'static>>,
     scratch: Vec<u8>,
+}
+
+impl V2StripeDecomp {
+    pub(super) fn new() -> Self {
+        Self {
+            zstd: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn ensure_zstd(&mut self) -> Result<(), IoError> {
+        if self.zstd.is_none() {
+            let mut dec = zstd::bulk::Decompressor::new()
+                .map_err(|e| IoError::internal(format!("Failed to init Zstd decompressor: {e}")))?;
+            let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                MAX_ZSTD_WINDOW_LOG,
+            ));
+            self.zstd = Some(dec);
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct V2PageDecompressor {
+    zstd_dict: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl V2PageDecompressor {
@@ -1070,18 +1100,15 @@ impl V2PageDecompressor {
             }
             None => None,
         };
-        Ok(Self {
-            zstd: None,
-            zstd_dict,
-            scratch: Vec::new(),
-        })
+        Ok(Self { zstd_dict })
     }
 
     pub(super) fn decompress<'a>(
-        &'a mut self,
+        &mut self,
         src: &'a [u8],
         uncompressed_len: usize,
         codec: PageCodec,
+        ctx: &'a mut V2StripeDecomp,
     ) -> Result<&'a [u8], IoError> {
         match codec {
             PageCodec::None => {
@@ -1093,33 +1120,29 @@ impl V2PageDecompressor {
                 Ok(src)
             }
             PageCodec::Lz4 => {
-                self.scratch.resize(uncompressed_len, 0);
-                let n = lz4_flex::block::decompress_into(src, &mut self.scratch).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Goose v2 LZ4 page: {e}"))
-                })?;
+                if ctx.scratch.len() < uncompressed_len {
+                    ctx.scratch.resize(uncompressed_len, 0);
+                }
+                let n = lz4_flex::block::decompress_into(src, &mut ctx.scratch[..uncompressed_len])
+                    .map_err(|e| {
+                        IoError::data_corruption(format!("Invalid Goose v2 LZ4 page: {e}"))
+                    })?;
                 if n != uncompressed_len {
                     exn::bail!(IoError::data_corruption(
                         "Goose v2 LZ4 page decoded length mismatch"
                     ));
                 }
-                Ok(&self.scratch[..uncompressed_len])
+                Ok(&ctx.scratch[..uncompressed_len])
             }
             PageCodec::Zstd => {
-                if self.zstd.is_none() {
-                    let mut dec = zstd::bulk::Decompressor::new().map_err(|e| {
-                        IoError::internal(format!("Failed to init Zstd decompressor: {e}"))
-                    })?;
-                    let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
-                        MAX_ZSTD_WINDOW_LOG,
-                    ));
-                    self.zstd = Some(dec);
-                }
-                self.scratch.resize(uncompressed_len, 0);
-                let n = self
+                ctx.ensure_zstd()?;
+                ctx.scratch.clear();
+                ctx.scratch.reserve(uncompressed_len);
+                let n = ctx
                     .zstd
                     .as_mut()
                     .unwrap()
-                    .decompress_to_buffer(src, &mut self.scratch)
+                    .decompress_to_buffer(src, &mut ctx.scratch)
                     .map_err(|e| {
                         IoError::data_corruption(format!("Invalid Goose v2 Zstd page: {e}"))
                     })?;
@@ -1128,15 +1151,16 @@ impl V2PageDecompressor {
                         "Goose v2 Zstd page decoded length mismatch"
                     ));
                 }
-                Ok(&self.scratch[..uncompressed_len])
+                Ok(&ctx.scratch[..uncompressed_len])
             }
             PageCodec::ZstdDict => {
                 let dec = self.zstd_dict.as_mut().ok_or_else(|| {
                     IoError::data_corruption("Missing Zstd dictionary for ZstdDict page")
                 })?;
-                self.scratch.resize(uncompressed_len, 0);
+                ctx.scratch.clear();
+                ctx.scratch.reserve(uncompressed_len);
                 let n = dec
-                    .decompress_to_buffer(src, &mut self.scratch)
+                    .decompress_to_buffer(src, &mut ctx.scratch)
                     .map_err(|e| {
                         IoError::data_corruption(format!("Invalid Goose v2 ZstdDict page: {e}"))
                     })?;
@@ -1145,7 +1169,74 @@ impl V2PageDecompressor {
                         "Goose v2 ZstdDict page decoded length mismatch"
                     ));
                 }
-                Ok(&self.scratch[..uncompressed_len])
+                Ok(&ctx.scratch[..uncompressed_len])
+            }
+        }
+    }
+
+    /// Decompresses directly into a freshly allocated owned `Vec<u8>` without zero-filling
+    /// (for Zstd/ZstdDict), enabling zero-copy `StringBuffer::Owned` handoff on plain
+    /// variable-width pages.
+    pub(super) fn decompress_owned(
+        &mut self,
+        src: &[u8],
+        uncompressed_len: usize,
+        codec: PageCodec,
+        ctx: &mut V2StripeDecomp,
+    ) -> Result<Vec<u8>, IoError> {
+        match codec {
+            PageCodec::None => {
+                if src.len() != uncompressed_len {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose v2 uncompressed page length mismatch"
+                    ));
+                }
+                Ok(src.to_vec())
+            }
+            PageCodec::Lz4 => {
+                let mut out = vec![0u8; uncompressed_len];
+                let n = lz4_flex::block::decompress_into(src, &mut out).map_err(|e| {
+                    IoError::data_corruption(format!("Invalid Goose v2 LZ4 page: {e}"))
+                })?;
+                if n != uncompressed_len {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose v2 LZ4 page decoded length mismatch"
+                    ));
+                }
+                Ok(out)
+            }
+            PageCodec::Zstd => {
+                ctx.ensure_zstd()?;
+                let mut out = Vec::with_capacity(uncompressed_len);
+                let n = ctx
+                    .zstd
+                    .as_mut()
+                    .unwrap()
+                    .decompress_to_buffer(src, &mut out)
+                    .map_err(|e| {
+                        IoError::data_corruption(format!("Invalid Goose v2 Zstd page: {e}"))
+                    })?;
+                if n != uncompressed_len {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose v2 Zstd page decoded length mismatch"
+                    ));
+                }
+                Ok(out)
+            }
+            PageCodec::ZstdDict => {
+                let dec = self.zstd_dict.as_mut().ok_or_else(|| {
+                    IoError::data_corruption("Missing Zstd dictionary for ZstdDict page")
+                })?;
+                let mut out = Vec::with_capacity(uncompressed_len);
+                let n = dec.decompress_to_buffer(src, &mut out).map_err(|e| {
+                    IoError::data_corruption(format!("Invalid Goose v2 ZstdDict page: {e}"))
+                })?;
+                if n != uncompressed_len {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose v2 ZstdDict page decoded length mismatch"
+                    ));
+                }
+                Ok(out)
             }
         }
     }
@@ -3721,13 +3812,9 @@ fn decode_dict_codes_selected(
     Ok(buf.freeze())
 }
 
-fn decode_plain_bytes_to_vector(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<Bitmap>,
-    is_utf8: bool,
-    tmp: &mut Vec<u64>,
-) -> Result<Vector, IoError> {
+/// Parses a plain variable-width byte page header `(min_l, bw, data_start)` and validates length.
+#[inline]
+fn parse_plain_bytes_header(body: &[u8], num_rows: usize) -> Result<(usize, u8, usize), IoError> {
     if body.len() < 5 {
         exn::bail!(IoError::data_corruption(
             "Truncated plain string page header"
@@ -3752,27 +3839,120 @@ fn decode_plain_bytes_to_vector(
         .checked_add(packed_bytes)
         .filter(|&e| e <= body.len())
         .ok_or_else(|| IoError::data_corruption("Truncated plain string lengths"))?;
+    Ok((min_l, bw, data_start))
+}
+
+/// Validates UTF-8 (once on the whole buffer via SWAR `is_ascii()` / `from_utf8` when non-null)
+/// and builds `StringView`s pointing at `slab_base + pos` without per-row copies.
+/// Returns `(views, data_start, used_out_of_line_slab)`.
+fn build_plain_byte_views(
+    body: &[u8],
+    slab_base: usize,
+    num_rows: usize,
+    nulls: Option<&Bitmap>,
+    is_utf8: bool,
+    tmp: &mut Vec<u64>,
+) -> Result<(AlignedBuffer<StringView>, usize, bool), IoError> {
+    let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let data = &body[data_start..];
+    // UTF-8 validation mode:
+    //   0 = already guaranteed valid (Binary or whole-page ASCII)
+    //   1 = whole `data` validated as UTF-8 once; only check char boundary at each slice end
+    //   2 = per-row UTF-8 check (only when nulls exist and page contains non-ASCII)
+    let utf8_mode: u8 = if !is_utf8 || data.is_ascii() {
+        0
+    } else if nulls.is_none() {
+        std::str::from_utf8(data)
+            .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 page"))?;
+        1
+    } else {
+        2
+    };
+
+    let mut views = MutableBuffer::<StringView>::with_capacity(num_rows);
+    let mut used_slab = false;
     let mut pos = 0usize;
-    if is_utf8 {
-        let mut b = StringViewBuilder::with_capacity_and_bytes(num_rows, data.len());
-        if bw == 0 {
+
+    if bw == 0 {
+        let total_needed = num_rows
+            .checked_mul(min_l)
+            .filter(|&n| n <= data.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
+        let _ = total_needed;
+        if nulls.is_none() && utf8_mode == 0 {
+            if min_l <= StringView::INLINE_MAX {
+                for _ in 0..num_rows {
+                    let end = pos + min_l;
+                    views.push(StringView::new_inline(&data[pos..end]));
+                    pos = end;
+                }
+            } else {
+                used_slab = num_rows > 0;
+                for _ in 0..num_rows {
+                    let end = pos + min_l;
+                    let off = u32::try_from(slab_base + pos)
+                        .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
+                    views.push(
+                        StringView::try_new_out_of_line(&data[pos..end], 0, off)
+                            .map_err(IoError::from_vector)?,
+                    );
+                    pos = end;
+                }
+            }
+        } else {
             for i in 0..num_rows {
+                let end = pos + min_l;
+                if nulls.is_some_and(|n| !n.is_set(i)) {
+                    views.push(StringView::default());
+                } else {
+                    if utf8_mode == 1 {
+                        if end < data.len() && (data[end] & 0xC0) == 0x80 {
+                            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                        }
+                    } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
+                        exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                    }
+                    if min_l <= StringView::INLINE_MAX {
+                        views.push(StringView::new_inline(&data[pos..end]));
+                    } else {
+                        used_slab = true;
+                        let off = u32::try_from(slab_base + pos).map_err(|_| {
+                            IoError::overflow("Plain string buffer offset exceeds u32")
+                        })?;
+                        views.push(
+                            StringView::try_new_out_of_line(&data[pos..end], 0, off)
+                                .map_err(IoError::from_vector)?,
+                        );
+                    }
+                }
+                pos = end;
+            }
+        }
+    } else {
+        unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
+        if nulls.is_none() && utf8_mode == 0 {
+            for &d in tmp.iter() {
+                let slen = min_l
+                    .checked_add(d as usize)
+                    .ok_or_else(|| IoError::data_corruption("Plain string length overflow"))?;
                 let end = pos
-                    .checked_add(min_l)
+                    .checked_add(slen)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                    b.append_null();
+                if slen <= StringView::INLINE_MAX {
+                    views.push(StringView::new_inline(&data[pos..end]));
                 } else {
-                    let s = std::str::from_utf8(&data[pos..end])
-                        .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 page"))?;
-                    b.try_append_str(s).map_err(IoError::from_vector)?;
+                    used_slab = true;
+                    let off = u32::try_from(slab_base + pos)
+                        .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
+                    views.push(
+                        StringView::try_new_out_of_line(&data[pos..end], 0, off)
+                            .map_err(IoError::from_vector)?,
+                    );
                 }
                 pos = end;
             }
         } else {
-            unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
             for (i, &d) in tmp.iter().enumerate() {
                 let slen = min_l
                     .checked_add(d as usize)
@@ -3781,54 +3961,204 @@ fn decode_plain_bytes_to_vector(
                     .checked_add(slen)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                    b.append_null();
+                if nulls.is_some_and(|n| !n.is_set(i)) {
+                    views.push(StringView::default());
                 } else {
-                    let s = std::str::from_utf8(&data[pos..end])
-                        .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 page"))?;
-                    b.try_append_str(s).map_err(IoError::from_vector)?;
+                    if utf8_mode == 1 {
+                        if end < data.len() && (data[end] & 0xC0) == 0x80 {
+                            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                        }
+                    } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
+                        exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                    }
+                    if slen <= StringView::INLINE_MAX {
+                        views.push(StringView::new_inline(&data[pos..end]));
+                    } else {
+                        used_slab = true;
+                        let off = u32::try_from(slab_base + pos).map_err(|_| {
+                            IoError::overflow("Plain string buffer offset exceeds u32")
+                        })?;
+                        views.push(
+                            StringView::try_new_out_of_line(&data[pos..end], 0, off)
+                                .map_err(IoError::from_vector)?,
+                        );
+                    }
                 }
                 pos = end;
             }
         }
-        Ok(Vector::Flat(b.finish()))
-    } else {
-        let mut b = BinaryViewBuilder::with_capacity_and_bytes(num_rows, data.len());
-        if bw == 0 {
-            for i in 0..num_rows {
-                let end = pos
-                    .checked_add(min_l)
-                    .filter(|&e| e <= data.len())
-                    .ok_or_else(|| IoError::data_corruption("Truncated plain binary payload"))?;
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                    b.append_null();
-                } else {
-                    b.try_append(&data[pos..end])
-                        .map_err(IoError::from_vector)?;
-                }
-                pos = end;
-            }
-        } else {
-            unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
-            for (i, &d) in tmp.iter().enumerate() {
-                let slen = min_l
-                    .checked_add(d as usize)
-                    .ok_or_else(|| IoError::data_corruption("Plain binary length overflow"))?;
-                let end = pos
-                    .checked_add(slen)
-                    .filter(|&e| e <= data.len())
-                    .ok_or_else(|| IoError::data_corruption("Truncated plain binary payload"))?;
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                    b.append_null();
-                } else {
-                    b.try_append(&data[pos..end])
-                        .map_err(IoError::from_vector)?;
-                }
-                pos = end;
-            }
-        }
-        Ok(Vector::Flat(b.finish()))
     }
+    Ok((views.freeze(), data_start, used_slab))
+}
+
+fn finish_byte_views_vector(
+    views: AlignedBuffer<StringView>,
+    buffers: Arc<Vec<StringBuffer>>,
+    nulls: Option<Bitmap>,
+    is_utf8: bool,
+) -> Vector {
+    if is_utf8 {
+        Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        })
+    } else {
+        let mut bviews = MutableBuffer::<BinaryView>::with_capacity(views.len());
+        for &v in views.as_slice() {
+            bviews.push(BinaryView(v));
+        }
+        Vector::Flat(FlatVector::Binary {
+            views: bviews.freeze(),
+            buffers,
+            nulls,
+        })
+    }
+}
+
+fn decode_plain_bytes_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    is_utf8: bool,
+    tmp: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let (views, data_start, used_slab) =
+        build_plain_byte_views(body, 0, num_rows, nulls.as_ref(), is_utf8, tmp)?;
+    let buffers = if used_slab {
+        Arc::new(vec![StringBuffer::Owned(Arc::new(
+            body[data_start..].to_vec(),
+        ))])
+    } else {
+        Arc::new(Vec::new())
+    };
+    Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
+}
+
+/// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary page: transfers
+/// ownership of `raw` directly into `StringBuffer::Owned` with zero payload copying.
+pub(super) fn decode_v2_plain_bytes_owned(
+    raw: Vec<u8>,
+    num_rows: usize,
+    data_type: &DataType,
+    scratch: &mut PageDecodeScratch,
+) -> Result<Vector, IoError> {
+    let is_utf8 = match data_type {
+        DataType::Utf8 => true,
+        DataType::Binary => false,
+        _ => exn::bail!(IoError::data_corruption(
+            "Plain owned byte decoder called on non-bytes column"
+        )),
+    };
+    let (nulls, body_start, all_null) = decode_null_header(&raw, num_rows)?;
+    if all_null {
+        return Ok(Vector::Constant(ConstantVector {
+            value: ScalarValue::Null(data_type.clone()),
+            len: num_rows,
+        }));
+    }
+    let body = &raw[body_start..];
+    let (_, _, data_start) = parse_plain_bytes_header(body, num_rows)?;
+    let (views, _, used_slab) = build_plain_byte_views(
+        body,
+        body_start + data_start,
+        num_rows,
+        nulls.as_ref(),
+        is_utf8,
+        &mut scratch.tmp_u64,
+    )?;
+    let buffers = if used_slab {
+        Arc::new(vec![StringBuffer::Owned(Arc::new(raw))])
+    } else {
+        Arc::new(Vec::new())
+    };
+    Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
+}
+
+/// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and
+/// materialization of inactive rows, packing only surviving out-of-line bytes into a compact slab.
+fn decode_plain_bytes_selected_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    active_rows: &[u32],
+    is_utf8: bool,
+    tmp: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
+    let data = &body[data_start..];
+    let whole_ascii = !is_utf8 || data.is_ascii();
+    let out_rows = active_rows.len();
+    let mut views = MutableBuffer::<StringView>::with_capacity(out_rows);
+    let mut slab: Vec<u8> = Vec::new();
+
+    macro_rules! push_slice {
+        ($out_idx:expr, $slice:expr) => {{
+            if nulls.as_ref().is_some_and(|n| !n.is_set($out_idx)) {
+                views.push(StringView::default());
+            } else {
+                let s: &[u8] = $slice;
+                if !whole_ascii && std::str::from_utf8(s).is_err() {
+                    exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                }
+                if s.len() <= StringView::INLINE_MAX {
+                    views.push(StringView::new_inline(s));
+                } else {
+                    let off = u32::try_from(slab.len()).map_err(|_| {
+                        IoError::overflow("Selective string buffer offset exceeds u32")
+                    })?;
+                    slab.extend_from_slice(s);
+                    views.push(
+                        StringView::try_new_out_of_line(s, 0, off).map_err(IoError::from_vector)?,
+                    );
+                }
+            }
+        }};
+    }
+
+    if bw == 0 {
+        let _ = num_rows
+            .checked_mul(min_l)
+            .filter(|&n| n <= data.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
+        if min_l > StringView::INLINE_MAX {
+            slab.reserve(out_rows.saturating_mul(min_l));
+        }
+        for (out_idx, &r) in active_rows.iter().enumerate() {
+            let pos = (r as usize) * min_l;
+            push_slice!(out_idx, &data[pos..pos + min_l]);
+        }
+    } else {
+        unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
+        let mut pos = 0usize;
+        let mut ai = 0usize;
+        for (row_idx, &d) in tmp.iter().enumerate() {
+            let slen = min_l
+                .checked_add(d as usize)
+                .ok_or_else(|| IoError::data_corruption("Plain string length overflow"))?;
+            let end = pos
+                .checked_add(slen)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
+            if ai < out_rows && active_rows[ai] as usize == row_idx {
+                push_slice!(ai, &data[pos..end]);
+                ai += 1;
+            }
+            pos = end;
+        }
+    }
+
+    let buffers = if slab.is_empty() {
+        Arc::new(Vec::new())
+    } else {
+        Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
+    };
+    Ok(finish_byte_views_vector(
+        views.freeze(),
+        buffers,
+        nulls,
+        is_utf8,
+    ))
 }
 
 pub(super) struct PageDecodeScratch {
@@ -3948,36 +4278,26 @@ pub(super) fn decode_sub_block_raw(
     sb: &SubBlockEntry,
     field: &Field,
     decomp: &mut V2PageDecompressor,
+    decomp_ctx: &mut V2StripeDecomp,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    let is_utf8 = match field.data_type {
-        DataType::Utf8 => true,
-        DataType::Binary => false,
-        _ => exn::bail!(IoError::data_corruption(
+    if !matches!(field.data_type, DataType::Utf8 | DataType::Binary) {
+        exn::bail!(IoError::data_corruption(
             "SubBlocks page on non-bytes column"
-        )),
-    };
+        ));
+    }
     if crc32fast::hash(compressed) != sb.crc32 {
         exn::bail!(IoError::data_corruption(
             "Goose sub-block checksum mismatch"
         ));
     }
-    let raw = decomp.decompress(compressed, sb.uncompressed_len as usize, sb.codec)?;
-    let num_rows = sb.num_rows as usize;
-    let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
-    if all_null {
-        return Ok(Vector::Constant(ConstantVector {
-            value: ScalarValue::Null(field.data_type.clone()),
-            len: num_rows,
-        }));
-    }
-    decode_plain_bytes_to_vector(
-        &raw[body_start..],
-        num_rows,
-        nulls,
-        is_utf8,
-        &mut scratch.tmp_u64,
-    )
+    let raw = decomp.decompress_owned(
+        compressed,
+        sb.uncompressed_len as usize,
+        sb.codec,
+        decomp_ctx,
+    )?;
+    decode_v2_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
 }
 
 pub(super) fn decode_v2_page(
@@ -3992,6 +4312,7 @@ pub(super) fn decode_v2_page(
     let num_rows = entry.num_rows as usize;
     if entry.encoding == PageEncoding::SubBlocks {
         let mut decomp = V2PageDecompressor::new(None)?;
+        let mut decomp_ctx = V2StripeDecomp::new();
         let mut parts = Vec::with_capacity(entry.sub_blocks.len());
         for sb in &entry.sub_blocks {
             let start = sb.rel_offset as usize;
@@ -4004,6 +4325,7 @@ pub(super) fn decode_v2_page(
                 sb,
                 field,
                 &mut decomp,
+                &mut decomp_ctx,
                 scratch,
             )?);
         }
@@ -4738,11 +5060,22 @@ pub(super) fn decode_v2_page_selected(
                         len: out_rows,
                     }))
                 }
-                DataType::Utf8 | DataType::Binary => {
-                    let full =
-                        decode_v2_page(raw, entry, field, narrow_decimal_i64, dict, fsst, scratch)?;
-                    Ok(full.take(active_rows))
-                }
+                DataType::Utf8 => decode_plain_bytes_selected_to_vector(
+                    body,
+                    num_rows,
+                    nulls,
+                    active_rows,
+                    true,
+                    &mut scratch.tmp_u64,
+                ),
+                DataType::Binary => decode_plain_bytes_selected_to_vector(
+                    body,
+                    num_rows,
+                    nulls,
+                    active_rows,
+                    false,
+                    &mut scratch.tmp_u64,
+                ),
                 _ => exn::bail!(IoError::data_corruption("Unsupported Plain page type")),
             }
         }

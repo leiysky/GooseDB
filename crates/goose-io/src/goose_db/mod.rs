@@ -101,14 +101,17 @@ use paged::decode_dict_vector;
 use paged::decode_sub_block_raw;
 use paged::decode_v2_page;
 use paged::decode_v2_page_selected;
+use paged::decode_v2_plain_bytes_owned;
 use paged::eval_v2_page_predicates;
 use paged::page_pruned_by_predicates;
 use paged::precompute_dict_pred_mask;
+use paged::PageCodec;
 use paged::PageDecodeScratch;
 use paged::PageEncoding;
 use paged::PageIndex;
 use paged::PagedColumnMeta;
 use paged::V2PageDecompressor;
+use paged::V2StripeDecomp;
 use schema::TableHll;
 use stripe::BlockSpan;
 use stripe::ColumnChunkMeta;
@@ -1182,6 +1185,7 @@ impl GooseDb {
             scan_metrics: Arc::new(GooseScanCounters::default()),
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
+            scratch_pool: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1761,6 +1765,7 @@ pub struct GooseTableSource {
     scan_metrics: Arc<GooseScanCounters>,
     stats_cache: Vec<OnceLock<Option<goose_ir::ColumnStatistics>>>,
     ndv_cache: Vec<OnceLock<Option<CachedNdv>>>,
+    scratch_pool: std::sync::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
 }
 
 /// Immutable per-column stripe metadata (`PGI1` page index, dictionary, FSST table, and raw
@@ -1779,6 +1784,7 @@ struct SharedColMeta {
 
 struct SharedStripeMeta {
     cols: std::sync::Mutex<Vec<Option<Arc<SharedColMeta>>>>,
+    remaining_morsels: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for SharedStripeMeta {
@@ -1932,6 +1938,7 @@ impl GooseTableSource {
             scan_metrics: Arc::new(GooseScanCounters::default()),
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
+            scratch_pool: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -2215,6 +2222,35 @@ impl GooseTableSource {
                 "Goose morsel belongs to another database"
             ));
         }
+        struct SharedStripeReleaseGuard<'a>(Option<&'a SharedStripeMeta>);
+        impl Drop for SharedStripeReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(shared) = self.0 {
+                    let mut cur = shared.remaining_morsels.load(Ordering::Acquire);
+                    while cur > 0 {
+                        match shared.remaining_morsels.compare_exchange_weak(
+                            cur,
+                            cur - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                if cur == 1 {
+                                    shared
+                                        .cols
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .fill(None);
+                                }
+                                break;
+                            }
+                            Err(next) => cur = next,
+                        }
+                    }
+                }
+            }
+        }
+        let _shared_release_guard = SharedStripeReleaseGuard(morsel.shared_meta.as_deref());
         let col_count = columns.len();
         if col_count == 0 {
             if morsel.num_rows > 0 {
@@ -2580,7 +2616,28 @@ impl GooseTableSource {
             return Ok(());
         }
 
-        let mut scratch = PageDecodeScratch::new();
+        struct PooledStripeState<'a> {
+            pool: &'a std::sync::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
+            state: Option<(PageDecodeScratch, V2StripeDecomp)>,
+        }
+        impl Drop for PooledStripeState<'_> {
+            fn drop(&mut self) {
+                if let Some(st) = self.state.take() {
+                    self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(st);
+                }
+            }
+        }
+        let mut pooled = PooledStripeState {
+            pool: &self.scratch_pool,
+            state: Some(
+                self.scratch_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .unwrap_or_else(|| (PageDecodeScratch::new(), V2StripeDecomp::new())),
+            ),
+        };
+        let (scratch, decomp_ctx) = pooled.state.as_mut().unwrap();
         let projected_set: Vec<bool> = {
             let mut s = vec![false; col_count];
             for &p in &morsel.projection {
@@ -2657,25 +2714,42 @@ impl GooseTableSource {
                         if crc32fast::hash(slice) != entry.crc32 {
                             exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                         }
-                        let raw = if entry.encoding == PageEncoding::SubBlocks {
-                            slice
-                        } else {
-                            meta.decomp.decompress(
+                        let field = morsel.schema.field(i);
+                        let vec = if entry.encoding == PageEncoding::Plain
+                            && matches!(
+                                field.data_type,
+                                goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
+                            )
+                            && entry.codec != PageCodec::None
+                        {
+                            let owned = meta.decomp.decompress_owned(
                                 slice,
                                 entry.uncompressed_len as usize,
                                 entry.codec,
+                                decomp_ctx,
+                            )?;
+                            decode_v2_plain_bytes_owned(owned, p_rows, &field.data_type, scratch)?
+                        } else {
+                            let raw = if entry.encoding == PageEncoding::SubBlocks {
+                                slice
+                            } else {
+                                meta.decomp.decompress(
+                                    slice,
+                                    entry.uncompressed_len as usize,
+                                    entry.codec,
+                                    decomp_ctx,
+                                )?
+                            };
+                            decode_v2_page(
+                                raw,
+                                entry,
+                                field,
+                                meta.shared.narrow_decimal_i64,
+                                meta.shared.dict.as_ref(),
+                                meta.shared.fsst.as_deref(),
+                                scratch,
                             )?
                         };
-                        let vec = decode_v2_page(
-                            raw,
-                            entry,
-                            morsel.schema.field(i),
-                            meta.shared.narrow_decimal_i64,
-                            meta.shared.dict.as_ref(),
-                            meta.shared.fsst.as_deref(),
-                            &mut scratch,
-                        )?;
-                        let field = morsel.schema.field(i);
                         if !field.nullable
                             && vec.may_have_nulls()
                             && (0..p_rows).any(|r| vec.is_null(r))
@@ -2781,6 +2855,7 @@ impl GooseTableSource {
                             &bytes,
                             entry.uncompressed_len as usize,
                             entry.codec,
+                            decomp_ctx,
                         )?
                     };
                     let (sel, opt_vec) = eval_v2_page_predicates(
@@ -2794,7 +2869,7 @@ impl GooseTableSource {
                         preds,
                         cur_sel.as_ref(),
                         need_out,
-                        &mut scratch,
+                        scratch,
                     )?;
                     if sel.active_count() > 0 {
                         if let Some(v) = opt_vec {
@@ -3103,16 +3178,17 @@ impl GooseTableSource {
                             if crc32fast::hash(bytes) != entry.crc32 {
                                 exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                             }
-                            let raw = if entry.encoding == PageEncoding::SubBlocks {
-                                bytes.as_ref()
-                            } else {
-                                meta.decomp.decompress(
-                                    bytes,
-                                    entry.uncompressed_len as usize,
-                                    entry.codec,
-                                )?
-                            };
                             let vec = if let Some(active_rows) = sparse_indices.as_deref() {
+                                let raw = if entry.encoding == PageEncoding::SubBlocks {
+                                    bytes.as_ref()
+                                } else {
+                                    meta.decomp.decompress(
+                                        bytes,
+                                        entry.uncompressed_len as usize,
+                                        entry.codec,
+                                        decomp_ctx,
+                                    )?
+                                };
                                 decode_v2_page_selected(
                                     raw,
                                     entry,
@@ -3121,9 +3197,38 @@ impl GooseTableSource {
                                     meta.shared.dict.as_ref(),
                                     meta.shared.fsst.as_deref(),
                                     active_rows,
-                                    &mut scratch,
+                                    scratch,
+                                )?
+                            } else if entry.encoding == PageEncoding::Plain
+                                && matches!(
+                                    field.data_type,
+                                    goose_ir::DataType::Utf8 | goose_ir::DataType::Binary
+                                )
+                                && entry.codec != PageCodec::None
+                            {
+                                let owned = meta.decomp.decompress_owned(
+                                    bytes,
+                                    entry.uncompressed_len as usize,
+                                    entry.codec,
+                                    decomp_ctx,
+                                )?;
+                                decode_v2_plain_bytes_owned(
+                                    owned,
+                                    entry.num_rows as usize,
+                                    &field.data_type,
+                                    scratch,
                                 )?
                             } else {
+                                let raw = if entry.encoding == PageEncoding::SubBlocks {
+                                    bytes.as_ref()
+                                } else {
+                                    meta.decomp.decompress(
+                                        bytes,
+                                        entry.uncompressed_len as usize,
+                                        entry.codec,
+                                        decomp_ctx,
+                                    )?
+                                };
                                 decode_v2_page(
                                     raw,
                                     entry,
@@ -3131,7 +3236,7 @@ impl GooseTableSource {
                                     meta.shared.narrow_decimal_i64,
                                     meta.shared.dict.as_ref(),
                                     meta.shared.fsst.as_deref(),
-                                    &mut scratch,
+                                    scratch,
                                 )?
                             };
                             if !field.nullable
@@ -3156,7 +3261,8 @@ impl GooseTableSource {
                                         sb,
                                         field,
                                         &mut meta.decomp,
-                                        &mut scratch,
+                                        decomp_ctx,
+                                        scratch,
                                     )?;
                                     if !field.nullable
                                         && part.may_have_nulls()
@@ -3932,6 +4038,9 @@ impl TableSource for GooseTableSource {
                 if p_cnt > stride {
                     let shared_meta = Arc::new(SharedStripeMeta {
                         cols: std::sync::Mutex::new(vec![None; needed.len()]),
+                        remaining_morsels: std::sync::atomic::AtomicUsize::new(
+                            p_cnt.div_ceil(stride),
+                        ),
                     });
                     let mut p_start = 0usize;
                     while p_start < p_cnt {
