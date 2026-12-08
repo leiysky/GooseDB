@@ -43,8 +43,8 @@ the pinned s1 service. `scripts/verify-wheel.sh` installs the same s1 tag and
 runs the Parquet and Iceberg request budgets against the installed wheel. Set
 `GOOSE_TEST_S3_BIN` to use an existing s1 binary when reproducing the gate locally.
 
-To upgrade s1, update the tag in `crates/goose-test-s3/Cargo.toml` and
-`scripts/verify-wheel.sh` in the same PR, refresh the workspace lockfile, and
+To upgrade s1, update the `s1` tag under `[workspace.dependencies]` in the root
+`Cargo.toml` and in `scripts/verify-wheel.sh` in the same PR, refresh the workspace lockfile, and
 run both checks.
 
 ## Regression Benchmarks
@@ -156,7 +156,7 @@ difference.
 
 ## Crate Dependency Boundaries
 
-Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
+Enforced mechanically across all 13 workspace crates by `xtask/src/policy.rs`. `IO_ONLY` is `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, and `zstd`.
 
 - `goose-ir`: `hashcrew`, `stacksafe` only.
 - `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
@@ -164,10 +164,13 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
 - `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` only.
 - `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
-- Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd`.
-- `goose-io`: Exclusively owns `arrow-ipc`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd` (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
+- `goose-dataframe`: `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `tikv-jemallocator` only.
+- `goose-control`: `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` only.
+- Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`, and every `IO_ONLY` crate.
+- `goose-io`: Exclusively owns the `IO_ONLY` crates (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 - `goose-dataframe` owns the Rust allocator shared by the CLI and embedded library. Linux glibc on x86-64 and arm64 uses prefixed jemalloc. macOS and other targets use the system allocator. This crate must not depend on `goose-control` or `goose-cli`.
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
+- Test-only fixtures in `goose-io` (`SimulatedObjectStore`, the credential rotation fixture) compile only under `cfg(test)` or the `test-utils` / `credential-test-fixtures` features. Enable those features from `[dev-dependencies]`, or from `goose-bench`, never from a crate that ships. Workspace test runs enable them through dev-dependencies; run `cargo test -p goose-io --features test-utils` to include the simulated-store integration suites when testing `goose-io` alone.
 - `goose-cli`: Must not depend on `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
 
 ## Query engine design

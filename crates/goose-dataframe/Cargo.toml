@@ -57,5 +57,8 @@ rustix = { version = "1", features = ["thread"] }
 tikv-jemalloc-sys = "0.7"
 
 [dev-dependencies]
-goose-io = { workspace = true, features = ["credential-test-fixtures"] }
+goose-io = { workspace = true, features = [
+  "credential-test-fixtures",
+  "test-utils",
+] }
 insta.workspace = true

@@ -18,6 +18,7 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 name = "goose-test-s3"
+publish = false
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true

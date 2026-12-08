@@ -72,7 +72,7 @@ The rule behind the split: **the engine core never touches the outside world.** 
 
 ## Terms
 
-Short definitions of the terms used here are in the [glossary](docs/architecture/glossary.md). All topic pages are listed in the [architecture overview](docs/architecture/overview.md).
+Short definitions of the terms used here are in the [glossary](docs/reference/glossary.md). All topic pages are listed in the [architecture overview](docs/architecture/index.md).
 
 ## Verifying changes
 

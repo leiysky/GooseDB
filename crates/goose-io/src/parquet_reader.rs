@@ -690,7 +690,7 @@ impl ParquetTableSource {
     }
 
     /// Opens a Parquet table backed by an async `ObjectStore` (e.g. `OpenDalObjectStore`,
-    /// `CachingObjectStore`, or `SimulatedObjectStore`) from local `PathBuf` keys.
+    /// `CachingObjectStore`, or a test simulator) from local `PathBuf` keys.
     pub fn open_with_object_store(
         name: impl Into<String>,
         paths: Vec<PathBuf>,

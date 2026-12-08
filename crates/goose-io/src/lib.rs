@@ -163,7 +163,11 @@ pub use object_store::ObjectReadMetadata;
 pub use object_store::ObjectStore;
 pub use object_store::ObjectStoreMetrics;
 pub use object_store::ObjectStoreMetricsSnapshot;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub use object_store::SimulatedObjectStore;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use opendal_store::canonicalize_remote_uri;
 pub use opendal_store::child_uri;

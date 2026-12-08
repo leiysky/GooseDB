@@ -38,11 +38,16 @@ use parquet::file::reader::SerializedFileReader;
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
 
+#[cfg(any(test, feature = "test-utils"))]
 mod sim;
 #[cfg(test)]
 mod tests;
 mod wire_reads;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub use sim::SimulatedObjectStore;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 pub use sim::SimulatedObjectStoreConfig;
 pub use wire_reads::WireReadSnapshot;
 pub use wire_reads::WireReads;
@@ -528,7 +533,6 @@ pub(crate) fn split_span_stripes(
 
 pub(crate) struct CoalescedPlan {
     pub(crate) spans: Vec<CoalescedSpan>,
-    pub(crate) stripe_counts: Vec<usize>,
     pub(crate) requests: Vec<(usize, usize, u64, usize)>,
 }
 
@@ -552,11 +556,9 @@ pub(crate) fn prepare_coalesced_requests(
         }
     }
     let mut requests = Vec::new();
-    let mut stripe_counts = vec![0usize; spans.len()];
     let mut striped_total = 0u64;
     for (span_idx, span) in spans.iter().enumerate() {
         let stripes = split_span_stripes(span.start, span.end, opts.stripe_size_bytes);
-        stripe_counts[span_idx] = stripes.len();
         if stripes.len() > 1 {
             striped_total += stripes.len() as u64;
         }
@@ -570,11 +572,7 @@ pub(crate) fn prepare_coalesced_requests(
                 .fetch_add(striped_total, Ordering::Relaxed);
         }
     }
-    Ok(Some(CoalescedPlan {
-        spans,
-        stripe_counts,
-        requests,
-    }))
+    Ok(Some(CoalescedPlan { spans, requests }))
 }
 
 /// Reassembles original input ranges from one span's fetched stripe buffers with zero-copy slicing

@@ -442,6 +442,10 @@ impl ObjectStore for SimulatedObjectStore {
             }
 
             // Parallel multi-stream dispatch via tokio::task::JoinSet (auto-aborts on drop/cancel!)
+            let mut per_span: Vec<Vec<Option<(u64, Bytes)>>> = vec![Vec::new(); plan.spans.len()];
+            for &(span_idx, ..) in &plan.requests {
+                per_span[span_idx].push(None);
+            }
             let mut join_set: JoinSet<exn::Result<(usize, usize, u64, Bytes), IoError>> =
                 JoinSet::new();
             for (span_idx, stripe_idx, s_start, s_len) in plan.requests {
@@ -454,12 +458,6 @@ impl ObjectStore for SimulatedObjectStore {
                     Ok((span_idx, stripe_idx, s_start, buf))
                 }));
             }
-
-            let mut per_span: Vec<Vec<Option<(u64, Bytes)>>> = plan
-                .stripe_counts
-                .into_iter()
-                .map(|c| (0..c).map(|_| None).collect())
-                .collect();
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {

@@ -297,7 +297,7 @@ impl Resolver {
         }
     }
 
-    #[cfg(feature = "credential-test-fixtures")]
+    #[cfg(any(test, feature = "credential-test-fixtures"))]
     pub(super) fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.now = Box::new(now);
         self

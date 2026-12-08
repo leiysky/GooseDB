@@ -407,6 +407,69 @@ fn after_pair(tokens: &[Token<'_>], start: usize, open: &str, close: &str) -> us
     tokens.len()
 }
 
+/// Splits the tokens between a predicate's parentheses at top-level commas.
+fn cfg_arguments<'t, 'a>(tokens: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
+    let mut arguments = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.text {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                arguments.push(&tokens[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    arguments.push(&tokens[start..]);
+    arguments.retain(|argument| !argument.is_empty());
+    arguments
+}
+
+/// Returns whether a `cfg` predicate can hold only when compiling tests.
+///
+/// `all(..)` is test-only when any argument is; `any(..)` only when every argument is.
+/// `any(test, feature = "x")` therefore stays production code, because enabling the
+/// feature compiles it into a normal build.
+fn cfg_test_only(predicate: &[Token<'_>]) -> bool {
+    match predicate {
+        [single] => single.text == "test",
+        [operator, open, inner @ .., close] if open.text == "(" && close.text == ")" => {
+            let arguments = cfg_arguments(inner);
+            match operator.text {
+                "all" => arguments.iter().any(|argument| cfg_test_only(argument)),
+                "any" => {
+                    !arguments.is_empty()
+                        && arguments.iter().all(|argument| cfg_test_only(argument))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Matches a `#[cfg(..)]` or `#![cfg(..)]` attribute whose predicate is test-only.
+/// Returns the attribute's token length and whether it is an inner attribute.
+fn test_cfg(tokens: &[Token<'_>]) -> Option<(usize, bool)> {
+    let inner = starts_with(tokens, &["#", "!"]);
+    let open = 1 + usize::from(inner);
+    if !starts_with(tokens, &["#"]) || !starts_with(tokens.get(open..)?, &["[", "cfg", "("]) {
+        return None;
+    }
+    let close = after_pair(tokens, open + 2, "(", ")");
+    if tokens.get(close)?.text != "]" {
+        return None;
+    }
+    cfg_test_only(&tokens[open + 3..close - 1]).then_some((close + 1, inner))
+}
+
+fn is_async_test_attribute(tokens: &[Token<'_>]) -> bool {
+    starts_with(tokens, &["#", "[", "tokio", ":", ":", "test"])
+}
+
 fn production_tokens(source: &str) -> Vec<Token<'_>> {
     let raw = rust_tokens(source, false);
     let mut production = Vec::with_capacity(raw.len());
@@ -414,7 +477,8 @@ fn production_tokens(source: &str) -> Vec<Token<'_>> {
     let mut index = 0;
     while index < raw.len() {
         let remaining = &raw[index..];
-        if starts_with(remaining, &["#", "!", "[", "cfg", "(", "test", ")", "]"]) {
+        let cfg = test_cfg(remaining);
+        if let Some((_, true)) = cfg {
             let Some((block_start, output_start)) = blocks.pop() else {
                 return Vec::new();
             };
@@ -422,8 +486,8 @@ fn production_tokens(source: &str) -> Vec<Token<'_>> {
             index = after_pair(&raw, block_start, "{", "}");
             continue;
         }
-        let attribute_len = if starts_with(remaining, &["#", "[", "cfg", "(", "test", ")", "]"]) {
-            7
+        let attribute_len = if let Some((len, false)) = cfg {
+            len
         } else if starts_with(remaining, &["#", "[", "test", "]"]) {
             4
         } else {
@@ -536,8 +600,8 @@ fn check_host_source(path: &str, source: &str) -> Result<(), String> {
                 Some("host calls must use GlobalContext")
             }
             _ if token.text.contains(&cgroup) => Some("cgroup paths belong in GlobalContext"),
-            _ if token.text == "disallowed_methods" => {
-                Some("disallowed method suppressions belong in the host boundary")
+            _ if matches!(token.text, "disallowed_methods" | "disallowed_types") => {
+                Some("disallowed method and type suppressions belong in the host boundary")
             }
             _ => None,
         };
@@ -548,7 +612,14 @@ fn check_host_source(path: &str, source: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn check_source(path: &str, source: &str) -> Result<(), String> {
+    check_file(path, source, false)
+}
+
+/// Checks one Rust source. A `test_only` file is declared by a test-only module, so the
+/// library rules skip it; the host rules still apply.
+fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     let mut parts = path.split('/');
     if parts.next() != Some("crates") {
         return Ok(());
@@ -559,7 +630,7 @@ fn check_source(path: &str, source: &str) -> Result<(), String> {
     let Some(package) = parts.next() else {
         return Ok(());
     };
-    if !LIBRARIES.contains(&package) || parts.next() != Some("src") {
+    if test_only || !LIBRARIES.contains(&package) || parts.next() != Some("src") {
         return Ok(());
     }
     let tokens = production_tokens(source);
@@ -572,6 +643,9 @@ fn check_source(path: &str, source: &str) -> Result<(), String> {
                 Some("library output must use a return value or structured logging")
             }
             _ if has_string_error(remaining) => Some("library errors must use a typed error"),
+            _ if is_async_test_attribute(remaining) => {
+                Some("async tests in library sources belong in a test-only module")
+            }
             _ => None,
         };
         if let Some(violation) = violation {
@@ -608,18 +682,105 @@ fn git_files(args: &[&str]) -> Result<Vec<String>, String> {
     Ok(paths.split_terminator('\0').map(str::to_owned).collect())
 }
 
+/// Directory that holds the files of child modules declared in `path`.
+fn module_directory(path: &str) -> String {
+    let (directory, file) = path.rsplit_once('/').unwrap_or(("", path));
+    if matches!(file, "lib.rs" | "main.rs" | "mod.rs") || directory.ends_with("/src/bin") {
+        directory.to_owned()
+    } else {
+        format!("{directory}/{}", file.trim_end_matches(".rs"))
+    }
+}
+
+/// Files and directory prefixes (ending in `/`) of the top-level `mod name;` declarations
+/// in `source` that are compiled only for tests.
+fn test_module_paths(path: &str, source: &str) -> Vec<String> {
+    let tokens = rust_tokens(source, true);
+    let mut found = Vec::new();
+    let mut depth = 0_usize;
+    let mut index = 0;
+    while index < tokens.len() {
+        if depth > 0 || !starts_with(&tokens[index..], &["#", "["]) {
+            match tokens[index].text {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        let mut test_only = false;
+        let mut file = None;
+        while starts_with(&tokens[index..], &["#", "["]) {
+            let end = after_pair(&tokens, index + 1, "[", "]");
+            let attribute = &tokens[index..end];
+            test_only |= test_cfg(attribute).is_some_and(|(len, _)| len == attribute.len());
+            if let [_, _, name, equals, value, _] = attribute {
+                if name.text == "path" && equals.text == "=" {
+                    file = value
+                        .text
+                        .strip_prefix('"')
+                        .and_then(|value| value.strip_suffix('"'));
+                }
+            }
+            index = end;
+        }
+        if tokens.get(index).is_some_and(|token| token.text == "pub") {
+            index += 1;
+            if tokens.get(index).is_some_and(|token| token.text == "(") {
+                index = after_pair(&tokens, index, "(", ")");
+            }
+        }
+        if let [keyword, name, semicolon, ..] = &tokens[index.min(tokens.len())..] {
+            if test_only && keyword.text == "mod" && semicolon.text == ";" {
+                match file {
+                    Some(file) => {
+                        let directory =
+                            path.rsplit_once('/').map_or("", |(directory, _)| directory);
+                        found.push(format!("{directory}/{file}"));
+                    }
+                    None => {
+                        let directory = module_directory(path);
+                        found.push(format!("{directory}/{}.rs", name.text));
+                        found.push(format!("{directory}/{}/", name.text));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 fn check_repository() -> Result<(), String> {
     if std::path::Path::new("docs/rfcs").exists() {
         return Err("Clean-sheet source must not include docs/rfcs".to_owned());
     }
+    let mut sources = Vec::new();
     for path in git_files(&["--cached", "--others", "--exclude-standard", "--", "crates"])? {
         if path.ends_with(".rs") && std::path::Path::new(&path).exists() {
             let source =
                 std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
-            check_source(&path, &source)?;
+            sources.push((path, source));
         }
     }
-    for path in git_files(&["--", "*.rs", "*.md"])? {
+    let test_modules: Vec<_> = sources
+        .iter()
+        .flat_map(|(path, source)| test_module_paths(path, source))
+        .collect();
+    for (path, source) in &sources {
+        let test_only = test_modules.iter().any(|module| {
+            module == path || (module.ends_with('/') && path.starts_with(module.as_str()))
+        });
+        check_file(path, source, test_only)?;
+    }
+    for path in git_files(&[
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "*.rs",
+        "*.md",
+    ])? {
         if !std::path::Path::new(&path).exists() {
             continue;
         }
@@ -706,6 +867,110 @@ mod tests {
             assert!(check_source("crates/goose-cli/src/main.rs", source).is_ok());
         }
         assert!(check_source(LIB, "fn run() -> Result<String, TypedError> { todo!() }").is_ok());
+    }
+
+    #[test]
+    fn classifies_compound_test_cfg_predicates() {
+        for (predicate, test_only) in [
+            ("test", true),
+            ("all(test, unix)", true),
+            ("all(target_os = \"linux\", test)", true),
+            ("all(test, any(unix, windows),)", true),
+            ("any(test, all(test, unix))", true),
+            ("any(test, feature = \"test-utils\")", false),
+            ("not(test)", false),
+            ("all(not(test), unix)", false),
+            ("any()", false),
+            ("unix", false),
+        ] {
+            let tokens = rust_tokens(predicate, false);
+            assert_eq!(cfg_test_only(&tokens), test_only, "{predicate}");
+        }
+    }
+
+    #[test]
+    fn strips_compound_test_scopes_but_keeps_feature_gated_code() {
+        for source in [
+            "#[cfg(all(test, unix))] mod tests { fn f() { println!(\"ok\"); } }",
+            "#[cfg(any(test, all(test, unix)))] fn f() { println!(\"ok\"); }",
+            "#![cfg(all(test, target_os = \"linux\"))]\nfn f() { println!(\"ok\"); }",
+            "mod m { #![cfg(all(unix, test))] fn f() { println!(\"ok\"); } }",
+        ] {
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+        for source in [
+            "#[cfg(any(test, feature = \"test-utils\"))] fn f() { println!(\"no\"); }",
+            "#[cfg(not(test))] fn f() { println!(\"no\"); }",
+            "mod m { #![cfg(any(test, unix))] fn f() { println!(\"no\"); } }",
+        ] {
+            assert!(check_source(LIB, source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_async_tests_outside_test_scopes_in_library_sources() {
+        let stray = "#[tokio::test(flavor = \"multi_thread\")] async fn probe() {}";
+        assert!(check_source(LIB, stray).is_err());
+        assert!(check_source(LIB, "#[tokio::test] async fn probe() {}").is_err());
+        assert!(check_source("crates/goose-cli/src/main.rs", stray).is_ok());
+        assert!(check_source("crates/goose-exec/tests/a.rs", stray).is_ok());
+        assert!(check_file(LIB, stray, true).is_ok());
+        for scope in ["cfg(test)", "cfg(all(test, unix))"] {
+            let source = format!("#[{scope}] mod tests {{ {stray} }}");
+            assert!(check_source(LIB, &source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_disallowed_type_suppressions_outside_the_host_boundary() {
+        for source in [
+            "#[allow(clippy::disallowed_types)] fn f() {}",
+            "#[expect(clippy::disallowed_types, reason = \"test\")] fn f() {}",
+        ] {
+            assert!(check_source(LIB, source).is_err(), "{source}");
+            assert!(check_source("crates/goose-exec/tests/a.rs", source).is_err());
+            for path in HOST_BOUNDARIES {
+                assert!(check_source(path, source).is_ok(), "{path}: {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_test_only_module_files() {
+        let source = r#"
+            #[cfg(test)]
+            mod tests;
+            #[cfg(all(test, unix))]
+            pub(crate) mod unix_tests;
+            #[cfg(test)]
+            #[path = "fixtures/data.rs"]
+            mod data;
+            #[cfg(any(test, feature = "test-utils"))]
+            pub mod sim;
+            mod production;
+            mod inline { #[cfg(test)] mod nested; }
+        "#;
+        assert_eq!(
+            test_module_paths("crates/goose-io/src/lib.rs", source),
+            [
+                "crates/goose-io/src/tests.rs",
+                "crates/goose-io/src/tests/",
+                "crates/goose-io/src/unix_tests.rs",
+                "crates/goose-io/src/unix_tests/",
+                "crates/goose-io/src/fixtures/data.rs",
+            ]
+        );
+        assert_eq!(
+            test_module_paths("crates/goose-io/src/caching.rs", "#[cfg(test)] mod tests;"),
+            [
+                "crates/goose-io/src/caching/tests.rs",
+                "crates/goose-io/src/caching/tests/"
+            ]
+        );
+        assert_eq!(
+            module_directory("crates/goose-io/src/object_store/mod.rs"),
+            "crates/goose-io/src/object_store"
+        );
     }
 
     #[test]
