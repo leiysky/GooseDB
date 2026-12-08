@@ -419,6 +419,9 @@ pub(super) fn build_aggregate_plan(
         .transpose()?;
 
     let aggr_exprs: Vec<Expr> = extracted_aggs.iter().map(|(_, e)| e.clone()).collect();
+    // Extended grouping drops input columns that no aggregate reads, so correlated
+    // references are checked against the relation before expansion.
+    let pre_expand_schema = plan.schema();
     let (expanded, group_exprs, default_groups) = grouping.expand(plan, &aggr_exprs)?;
     plan = expanded;
     let input_schema = plan.schema();
@@ -458,7 +461,7 @@ pub(super) fn build_aggregate_plan(
     let agg_schema = Schema::new(agg_fields);
     let resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
         let resolved = grouping.resolve(expr, &group_ids)?;
-        require_grouped(&resolved, &input_schema, &agg_schema, clause)?;
+        require_grouped(&resolved, &pre_expand_schema, &agg_schema, clause)?;
         Ok(resolved)
     };
     let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
@@ -588,49 +591,66 @@ fn require_grouped(
 /// Finds a correlated reference to a pre-aggregation input column that the
 /// aggregate does not output. Column ids are unique per bound relation, so the
 /// check is independent of how many subquery or LATERAL levels separate them.
-/// An outer column inside a subquery's aggregate is an aggregate argument of the
-/// outer query, which dependent-join planning reports on its own.
 #[stacksafe::stacksafe]
 fn ungrouped_outer_reference(
     plan: &LogicalPlan,
     input: &Schema,
     grouped: &Schema,
 ) -> Option<String> {
-    let mut aggregated = HashSet::new();
-    plan.any_expr(&mut |e| {
-        if matches!(e, Expr::Aggregate { .. }) {
-            e.any_expr(&mut |arg| {
-                if let Expr::OuterColumn { id, .. } = arg {
-                    aggregated.insert(*id);
-                }
+    // The plan walk visits each operator expression in pre-order. Each root is
+    // checked top-down by `expr_ungrouped_outer`, so its descendants are skipped.
+    let mut skip = 0usize;
+    let mut found = None;
+    plan.any_expr(&mut |expr| {
+        if skip > 0 {
+            skip -= 1;
+            return false;
+        }
+        found = expr_ungrouped_outer(expr, input, grouped);
+        expr.any_child(|child| {
+            child.any_expr(&mut |_| {
+                skip += 1;
                 false
             });
-        }
-        false
+            false
+        });
+        found.is_some()
     });
-    let mut found = None;
-    plan.any_expr(&mut |e| match e {
+    found
+}
+
+/// An outer column inside a subquery's aggregate is an aggregate argument of the
+/// outer query, which dependent-join planning reports on its own; only that
+/// aggregate's arguments are exempt, not other uses of the same column.
+#[stacksafe::stacksafe]
+fn expr_ungrouped_outer(expr: &Expr, input: &Schema, grouped: &Schema) -> Option<String> {
+    match expr {
+        Expr::Aggregate { .. } => return None,
         Expr::OuterColumn {
             id,
             qualifier,
             name,
             ..
-        } if !aggregated.contains(id)
-            && input.index_of_id(*id).is_some()
+        } if input.index_of_id(*id).is_some()
             && grouped
                 .resolve_column(*id, qualifier.as_deref(), name)
                 .is_none() =>
         {
-            found = Some(name.clone());
-            true
+            return Some(name.clone());
         }
         Expr::ScalarSubquery(plan)
         | Expr::Exists { subquery: plan, .. }
         | Expr::InSubquery { subquery: plan, .. } => {
-            found = ungrouped_outer_reference(plan, input, grouped);
-            found.is_some()
+            if let Some(name) = ungrouped_outer_reference(plan, input, grouped) {
+                return Some(name);
+            }
         }
-        _ => false,
+        _ => {}
+    }
+    let mut found = None;
+    expr.any_child(|child| {
+        found = expr_ungrouped_outer(child, input, grouped);
+        found.is_some()
     });
     found
 }

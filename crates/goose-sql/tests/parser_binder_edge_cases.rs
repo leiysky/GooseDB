@@ -670,6 +670,21 @@ fn column_alias_lists_are_distinct_and_fit_the_relation() {
             "names 2 columns, but the relation has 1",
             "y",
         ),
+        (
+            "SELECT * FROM UNNEST([1], [2]) s(x, x)",
+            "Duplicate column alias 'x'",
+            "x",
+        ),
+        (
+            "SELECT * FROM UNNEST([1]) WITH ORDINALITY s(x, n, extra)",
+            "names 3 columns, but the relation has 2",
+            "extra",
+        ),
+        (
+            "SELECT * FROM t, UNNEST([1]) s(x, y)",
+            "names 2 columns, but the relation has 1",
+            "y",
+        ),
     ] {
         let error = assert_rejected(sql, needle);
         assert_eq!(spanned_text(sql, &error), token, "{sql}");
@@ -734,7 +749,55 @@ fn aggregates_reject_ungrouped_columns_by_clause() {
             "b",
             "QUALIFY",
         ),
-        // A correlated subquery reads the aggregate's output, not its input rows.
+        // A correlated subquery reads the aggregate's output, not its input rows,
+        // including under extended grouping, which drops unread input columns.
+        (
+            "SELECT a, (SELECT max(d) FROM u WHERE u.a = t.c) FROM t GROUP BY ROLLUP (a)",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT a, (SELECT max(d) FROM u WHERE u.a = t.c) FROM t GROUP BY CUBE (a)",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT a, (SELECT max(d) FROM u WHERE u.a = t.c) FROM t GROUP BY GROUPING SETS ((a), ())",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT (SELECT max(d) FROM u WHERE u.a = t.c) FROM t GROUP BY ()",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT a FROM t GROUP BY ROLLUP (a) HAVING (SELECT b) IS NULL",
+            "b",
+            "HAVING",
+        ),
+        // Later operator expressions are checked after earlier ones are skipped.
+        (
+            "SELECT a, (SELECT max(u.d) FROM u JOIN u u2 ON u.a = u2.a AND u2.d IS NULL AND u2.a = t.c) FROM t GROUP BY a",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT a, (SELECT count(*) FROM u WHERE u.a > 0 GROUP BY u.d HAVING max(u.a) > t.c) FROM t GROUP BY a",
+            "c",
+            "SELECT",
+        ),
+        // Only the subquery aggregate's own argument reads the outer group.
+        (
+            "SELECT a, (SELECT sum(t.c) FROM u WHERE u.a = t.c) FROM t GROUP BY a",
+            "c",
+            "SELECT",
+        ),
+        (
+            "SELECT a, (SELECT sum(t.c) + t.c FROM u) FROM t GROUP BY a",
+            "c",
+            "SELECT",
+        ),
         (
             "SELECT a, (SELECT max(d) FROM u WHERE u.a = t.c) FROM t GROUP BY a",
             "c",
@@ -801,7 +864,12 @@ fn aggregates_reject_ungrouped_columns_by_clause() {
     // A relation may legitimately expose no columns.
     assert!(names("SELECT * FROM empty").is_empty());
     // An outer column aggregated inside a subquery is left to dependent-join planning.
-    bind("SELECT a, (SELECT sum(t.c)) FROM t GROUP BY a").unwrap();
+    for sql in [
+        "SELECT a, (SELECT sum(t.c)) FROM t GROUP BY a",
+        "SELECT a, (SELECT sum(t.c) FROM u WHERE u.a = t.a) FROM t GROUP BY ROLLUP (a)",
+    ] {
+        bind(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
 }
 
 #[test]
@@ -915,6 +983,10 @@ fn ordinals_aliases_and_set_operation_ordering() {
 
 #[test]
 fn wildcard_modifiers_named_windows_and_qualify() {
+    for sql in ["SELECT 1, *", "SELECT 1, * EXCLUDE (a)"] {
+        let error = assert_rejected(sql, "SELECT * requires a FROM clause");
+        assert!(spanned_text(sql, &error).starts_with('*'), "{sql}");
+    }
     assert_eq!(names("SELECT * EXCLUDE (a) FROM t"), ["b", "c"]);
     assert_eq!(names("SELECT * EXCLUDE (A) FROM t"), ["b", "c"]);
     assert_eq!(
@@ -1170,6 +1242,10 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         ),
         (
             "CREATE TABLE x (a INT) WITH (format = 'parquet') STORED AS parquet",
+            "Duplicate CREATE TABLE option 'format'",
+        ),
+        (
+            "CREATE ICEBERG TABLE x (a INT) WITH (format = 'parquet')",
             "Duplicate CREATE TABLE option 'format'",
         ),
         (

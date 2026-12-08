@@ -595,13 +595,15 @@ fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
             exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
         }
     };
-    if select.from.is_empty()
-        && select
-            .projection
-            .iter()
-            .any(|item| matches!(item, SelectItem::Wildcard(_)))
-    {
-        exn::bail!(SqlError::invalid_sql("SELECT * requires a FROM clause"));
+    if select.from.is_empty() {
+        if let Some(opts) = select.projection.iter().find_map(|item| match item {
+            SelectItem::Wildcard(opts) => Some(opts),
+            _ => None,
+        }) {
+            exn::bail!(
+                SqlError::invalid_sql("SELECT * requires a FROM clause").with_span(opts.span)
+            );
+        }
     }
     Ok(distinct)
 }

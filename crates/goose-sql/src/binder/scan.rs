@@ -204,9 +204,7 @@ impl SqlBinder<'_> {
         };
         let columns = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
         let outputs = array_exprs.len() + usize::from(*with_ordinality);
-        if columns.len() > outputs {
-            exn::bail!(SqlError::invalid_sql("Invalid UNNEST column aliases"));
-        }
+        validate_column_aliases(columns, outputs)?;
         let qualifier = alias
             .as_ref()
             .map_or_else(|| "unnest".into(), |a| declared_name(&a.name));
@@ -306,13 +304,7 @@ impl SqlBinder<'_> {
             .ok_or_else(|| SqlError::table_not_found(self.provider.missing_table_message(&name)))?
             .with_global_ids();
         let aliases = alias.map_or(&[][..], |a| a.columns.as_slice());
-        if aliases.len() > visible_len {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Column alias list names {} columns, but the relation has {visible_len}",
-                aliases.len()
-            ))
-            .with_span(aliases[visible_len].name.span));
-        }
+        validate_column_aliases(aliases, visible_len)?;
         let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
         let scan = rename_table_columns(scan, aliases)?;
         let schema = scan.schema();
@@ -1127,21 +1119,17 @@ fn build_table_function_scan_uri(
     Ok(out)
 }
 
-pub(super) fn rename_table_columns(
-    plan: LogicalPlan,
+/// A column alias list may rename a prefix of the relation's columns, each to a distinct name.
+fn validate_column_aliases(
     names: &[ast::TableAliasColumnDef],
-) -> exn::Result<LogicalPlan, SqlError> {
-    if names.is_empty() {
-        return Ok(plan);
-    }
-    let input = plan.schema();
-    if names.len() > input.len() {
+    available: usize,
+) -> exn::Result<(), SqlError> {
+    if let Some(extra) = names.get(available) {
         exn::bail!(SqlError::invalid_sql(format!(
-            "Column alias list names {} columns, but the relation has {}",
-            names.len(),
-            input.len()
+            "Column alias list names {} columns, but the relation has {available}",
+            names.len()
         ))
-        .with_span(names[input.len()].name.span));
+        .with_span(extra.name.span));
     }
     let mut declared = std::collections::HashSet::new();
     for alias in names {
@@ -1153,6 +1141,18 @@ pub(super) fn rename_table_columns(
             );
         }
     }
+    Ok(())
+}
+
+pub(super) fn rename_table_columns(
+    plan: LogicalPlan,
+    names: &[ast::TableAliasColumnDef],
+) -> exn::Result<LogicalPlan, SqlError> {
+    if names.is_empty() {
+        return Ok(plan);
+    }
+    let input = plan.schema();
+    validate_column_aliases(names, input.len())?;
     let mut fields = input.fields.clone();
     let mut exprs = Vec::with_capacity(fields.len());
     for (i, f) in fields.iter_mut().enumerate() {

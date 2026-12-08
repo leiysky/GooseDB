@@ -413,6 +413,10 @@ impl EtlOptionBuilder {
         statement: &str,
     ) -> exn::Result<(), SqlError> {
         let mut assigned = std::collections::HashSet::new();
+        // A format fixed by the statement itself counts as already assigned.
+        if self.format_explicit {
+            assigned.insert("format");
+        }
         for option in options {
             let key = option.key_text().into_owned();
             if option.member.is_none() {
