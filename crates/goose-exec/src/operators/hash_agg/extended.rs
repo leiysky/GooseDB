@@ -135,7 +135,8 @@ impl ExtendedAgg {
         keys: Vec<ScalarValue>,
     ) {
         let State::Collection(state) = &mut self.state else {
-            unreachable!()
+            // Order-insensitive aggregates accumulate the same state without sort keys.
+            return self.add(&value, separator.as_ref());
         };
         if self.func == AggFunc::PercentileDisc
             && separator.as_ref().is_some_and(ScalarValue::is_null)

@@ -58,7 +58,7 @@ const MAX_SPILL_DEPTH: u8 = 6;
 use goose_ir::hash::hash_u64;
 
 #[inline]
-fn check_cancelled(
+pub(super) fn check_cancelled(
     cancelled: Option<&AtomicBool>,
     parent_cancelled: Option<&AtomicBool>,
 ) -> exn::Result<(), ExecError> {
@@ -827,7 +827,7 @@ impl DistinctAggregation<'_> {
             .map(|v| Arc::new(Vector::new_constant(v.clone(), 1)))
             .collect::<Vec<_>>();
         for original in self.exec.agg_specs.iter() {
-            if original.func.is_holistic() {
+            if original.func.is_holistic() && !original.distinct {
                 let sample = match original.func {
                     goose_ir::AggFunc::Mode | goose_ir::AggFunc::PercentileDisc => {
                         self.spilled_ordered_set(raw, original)?
@@ -842,11 +842,27 @@ impl DistinctAggregation<'_> {
             accs.push_group();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggReplay");
             if original.distinct {
-                let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
-                    "value",
-                    original.input_type.clone(),
-                    true,
-                )]));
+                // Deduplicate the argument tuple (value, extra argument, ORDER BY keys),
+                // then replay it through the ordinary accumulator.
+                if original.arg_expr.is_none() {
+                    exn::bail!(ExecError::internal("Missing distinct argument"));
+                }
+                let exprs = original
+                    .arg_expr
+                    .iter()
+                    .chain(&original.extra_arg)
+                    .chain(original.ordering().iter().map(|s| &s.expr))
+                    .collect::<Vec<_>>();
+                let tuple_schema = |types: Vec<DataType>| {
+                    Arc::new(Schema::new(
+                        types
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, dt)| goose_ir::Field::new(format!("__distinct{i}"), dt, true))
+                            .collect(),
+                    ))
+                };
+                let mut schema = None;
                 let mut values = self.resources.collector(1);
                 raw.visit_batches(self.resources.pool.as_ref(), |b| {
                     check_cancelled(self.cancelled, self.parent_cancelled)?;
@@ -854,16 +870,61 @@ impl DistinctAggregation<'_> {
                     if b.num_rows == 0 {
                         return Ok(());
                     }
-                    let expr = original
-                        .arg_expr
-                        .as_ref()
-                        .ok_or_else(|| ExecError::internal("Missing distinct argument"))?;
-                    let arg = crate::expr_eval::eval_expr(expr, &b)?;
+                    let columns = exprs
+                        .iter()
+                        .map(|expr| {
+                            let column = crate::expr_eval::eval_expr(expr, &b)?;
+                            Ok(match column.as_ref() {
+                                Vector::Flat(_) => column,
+                                other => Arc::new(Vector::Flat(other.to_flat())),
+                            })
+                        })
+                        .collect::<exn::Result<Vec<_>, ExecError>>()?;
+                    let schema = schema.get_or_insert_with(|| {
+                        tuple_schema(columns.iter().map(|c| c.data_type()).collect())
+                    });
                     values.push(
-                        RowVector::new(schema.clone(), vec![arg])
+                        RowVector::new_with_rows(schema.clone(), columns, b.num_rows)
                             .map_err(ExecError::from_vector)?,
                     )
                 })?;
+                let schema = schema.unwrap_or_else(|| {
+                    tuple_schema(
+                        std::iter::once(original.input_type.clone())
+                            .chain(
+                                original
+                                    .extra_arg
+                                    .as_ref()
+                                    .map(|_| original.extra_type.clone()),
+                            )
+                            .chain(original.ordering().iter().map(|s| s.expr.get_type()))
+                            .collect(),
+                    )
+                });
+                let fields = &schema.fields;
+                let mut spec = original.after_dedup();
+                spec.filter_expr = None;
+                spec.arg_expr = Some(goose_ir::col_ref(&fields[0]));
+                let keys = if spec.extra_arg.is_some() {
+                    spec.extra_arg = Some(goose_ir::col_ref(&fields[1]));
+                    2
+                } else {
+                    1
+                };
+                if !spec.ordering().is_empty() {
+                    spec.order_by = spec
+                        .order_by
+                        .iter()
+                        .zip(&fields[keys..])
+                        .map(|(sort, field)| {
+                            goose_ir::SortExpr::new(
+                                goose_ir::col_ref(field),
+                                sort.asc,
+                                sort.nulls_first,
+                            )
+                        })
+                        .collect();
+                }
                 let dedup = SetOperation {
                     cancelled: self.cancelled,
                     parent_cancelled: self.parent_cancelled,
@@ -874,14 +935,15 @@ impl DistinctAggregation<'_> {
                     batch_size: self.batch_size,
                 };
                 let empty = self.resources.collector(1).finish()?;
-                let spec = original.after_dedup();
-                accs = super::ColumnarAccs::new(Arc::new(vec![spec.clone()]));
+                accs = super::ColumnarAccs::new(Arc::new(vec![spec]));
                 accs.push_group();
                 dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(
                     self.resources.pool.as_ref(),
                     |b| {
                         check_cancelled(self.cancelled, self.parent_cancelled)?;
-                        accs.cols[0].update_global(&spec, b.num_rows, &[], Some(b.column(0)));
+                        let b = b.compact();
+                        let args = super::filtered::arguments(&accs.specs, &b)?;
+                        super::filtered::update(&mut accs, b.num_rows, None, &[], &args);
                         charge.try_resize(accs.approx_memory_bytes())
                     },
                 )?;
@@ -1205,5 +1267,210 @@ mod tests {
         );
         drop(out);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
+        use goose_ir::SortExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Utf8, true),
+            Field::new("y", DataType::Int64, true),
+            Field::new("z", DataType::Float64, true),
+            Field::new("w", DataType::Int64, true),
+        ]));
+        let xs = ["b", "a", "", "b", "c", "a", "", "c"];
+        let ys = [2i64, 1, 5, 2, 3, 0, 7, 3];
+        let zs = [4.0, 2.0, 10.0, 4.0, 6.5, 1.0, 14.0, 6.5];
+        let ws = [1i64, 1, 1, 1, 2, 3, 4, 5];
+        let batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &xs.iter()
+                            .map(|x| {
+                                if x.is_empty() {
+                                    ScalarValue::Null(DataType::Utf8)
+                                } else {
+                                    ScalarValue::Utf8((*x).into())
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &ys.map(ScalarValue::Int64)).unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Float64, &zs.map(ScalarValue::Float64))
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &ws.map(ScalarValue::Int64)).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let by_x = || vec![SortExpr::new(col("x"), true, false)];
+        let distinct = |func, args: Vec<Expr>, order_by, data_type| Expr::Aggregate {
+            func,
+            args,
+            distinct: true,
+            filter: None,
+            order_by,
+            data_type,
+        };
+        let separator = goose_ir::lit(ScalarValue::Utf8(" | ".into()));
+        let aggs = [
+            distinct(AggFunc::ArrayAgg, vec![col("x")], by_x(), DataType::Variant),
+            distinct(
+                AggFunc::StringAgg,
+                vec![col("x"), separator.clone()],
+                by_x(),
+                DataType::Utf8,
+            ),
+            distinct(
+                AggFunc::StringAgg,
+                vec![col("x"), separator],
+                vec![],
+                DataType::Utf8,
+            ),
+            distinct(AggFunc::ArrayAgg, vec![col("x")], vec![], DataType::Variant),
+            distinct(
+                AggFunc::ArgMin,
+                vec![col("x"), col("y")],
+                vec![],
+                DataType::Utf8,
+            ),
+            distinct(
+                AggFunc::ArgMax,
+                vec![col("x"), col("y")],
+                vec![],
+                DataType::Utf8,
+            ),
+            distinct(
+                AggFunc::Corr,
+                vec![col("y"), col("z")],
+                vec![],
+                DataType::Float64,
+            ),
+            distinct(AggFunc::Median, vec![col("w")], vec![], DataType::Float64),
+        ];
+        let out_schema = Arc::new(Schema::new(
+            aggs.iter()
+                .enumerate()
+                .map(|(i, agg)| Field::new(format!("a{i}"), agg.get_type(), true))
+                .collect(),
+        ));
+        let exec = HashAggExec::new(
+            vec![],
+            &aggs,
+            &schema,
+            HashAggMode::Single,
+            out_schema,
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        // Pearson correlation of the six distinct (y, z) pairs.
+        let pairs = [
+            (2.0, 4.0),
+            (1.0, 2.0),
+            (5.0, 10.0),
+            (3.0, 6.5),
+            (0.0, 1.0),
+            (7.0, 14.0),
+        ];
+        let n = pairs.len() as f64;
+        let (my, mz) = (
+            pairs.iter().map(|p| p.0).sum::<f64>() / n,
+            pairs.iter().map(|p| p.1).sum::<f64>() / n,
+        );
+        let cov: f64 = pairs.iter().map(|p| (p.0 - my) * (p.1 - mz)).sum();
+        let vy: f64 = pairs.iter().map(|p| (p.0 - my).powi(2)).sum();
+        let vz: f64 = pairs.iter().map(|p| (p.1 - mz).powi(2)).sum();
+        let corr = cov / (vy * vz).sqrt();
+        let check = |row: &RowVector| {
+            let json = |i: usize| match row.column(i).get_scalar(0) {
+                ScalarValue::Variant(v) => v.to_json_string().replace(' ', ""),
+                other => panic!("expected an array, got {other:?}"),
+            };
+            assert_eq!(json(0), r#"["a","b","c",null]"#);
+            assert_eq!(
+                row.column(1).get_scalar(0),
+                ScalarValue::Utf8("a | b | c".into())
+            );
+            let ScalarValue::Utf8(unordered) = row.column(2).get_scalar(0) else {
+                panic!("expected STRING_AGG text");
+            };
+            let mut parts = unordered.split(" | ").collect::<Vec<_>>();
+            parts.sort_unstable();
+            assert_eq!(parts, ["a", "b", "c"]);
+            let mut values = json(3)
+                .trim_matches(['[', ']'])
+                .split(',')
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, [r#""a""#, r#""b""#, r#""c""#, "null"]);
+            assert_eq!(row.column(4).get_scalar(0), ScalarValue::Utf8("a".into()));
+            assert_eq!(row.column(5).get_scalar(0), ScalarValue::Utf8("c".into()));
+            let ScalarValue::Float64(got) = row.column(6).get_scalar(0) else {
+                panic!("DISTINCT CORR must not be NULL");
+            };
+            assert!((got - corr).abs() < 1e-12, "{got} != {corr}");
+            assert_eq!(row.column(7).get_scalar(0), ScalarValue::Float64(3.0));
+        };
+        let pool = MemoryPool::unbounded();
+        let input = || {
+            let mut buffer = SpillableBatchBuffer::new(
+                Some(pool.clone()),
+                None,
+                OperatorMetrics::new_arc(),
+                "DistinctInput",
+            );
+            buffer.push(batch.slice(0, 3)).unwrap();
+            buffer.push(batch.slice(3, 5)).unwrap();
+            buffer.finish().unwrap()
+        };
+        let distinct = DistinctAggregation {
+            exec: &exec,
+            resources: crate::operators::distinct::SetResources {
+                pool: Some(pool.clone()),
+                spill: None,
+                metrics: OperatorMetrics::new_arc(),
+            },
+            batch_size: 2,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        // One driver, merged driver states, and the external replay of the raw input.
+        for drivers in [1, 2] {
+            let out = distinct
+                .evaluate(input(), drivers)
+                .unwrap()
+                .into_batches()
+                .unwrap();
+            assert_eq!(out.len(), 1);
+            check(&out[0]);
+        }
+        check(&distinct.finish_group(&input(), &[]).unwrap());
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // An ORDER BY key outside the argument list has no single position per value.
+        let ambiguous = Expr::Aggregate {
+            func: AggFunc::ArrayAgg,
+            args: vec![col("x")],
+            distinct: true,
+            filter: None,
+            order_by: vec![SortExpr::new(col("y"), true, false)],
+            data_type: DataType::Variant,
+        };
+        let err = super::super::AggSpec::from_expr(&ambiguous, &schema).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+        assert!(err.message.contains("ORDER BY"), "{err}");
     }
 }

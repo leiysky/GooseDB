@@ -14,7 +14,12 @@
 
 //! A strict prefix chain can merge the preceding level's distinct groups.
 //! Carry partial states across every level and finalize a separate output row per group.
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use goose_ir::hash::TableSet;
+use goose_ir::ErrorCode;
 use goose_ir::Field;
 
 use super::*;
@@ -22,8 +27,8 @@ use crate::config::ExecutionConfig;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::try_precharge_batch;
+use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 pub(crate) fn prefix_chain(sets: &[Vec<Expr>], n: usize) -> bool {
@@ -85,16 +90,95 @@ fn rollup_memory_limit(pool: Option<&Arc<MemoryPool>>, config: &ExecutionConfig)
         .or(config.memory_limit_bytes)
 }
 
-fn ingest_rollup_driver<'a>(
+/// Cancellation flags observed between batches, levels and emitted windows.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RollupCancel<'a> {
+    pub(crate) cancelled: Option<&'a AtomicBool>,
+    pub(crate) parent_cancelled: Option<&'a AtomicBool>,
+}
+
+impl RollupCancel<'_> {
+    fn check(&self) -> exn::Result<(), ExecError> {
+        spill::check_cancelled(self.cancelled, self.parent_cancelled)
+    }
+}
+
+/// Flushes the driver's groups to the radix spill files and starts an empty table.
+fn spill_rollup_state(
+    agg: &HashAggExec,
+    state: &mut DriverAggState,
+    charge: &mut MemoryReservation,
+    spill: &spill::AggSpillCoordinator,
+) -> exn::Result<(), ExecError> {
+    let full = std::mem::replace(state, agg.new_driver_state());
+    spill.spill_driver_state(full, charge, None)?;
+    charge.clear();
+    Ok(())
+}
+
+/// A denied batch leaves the accumulators intact, so it is replayed after the
+/// driver spills its groups, or split when an empty table still cannot admit it.
+fn ingest_or_spill(
+    agg: &HashAggExec,
+    state: &mut DriverAggState,
+    batch: &RowVector,
+    charge: &mut MemoryReservation,
+    spill: Option<&spill::AggSpillCoordinator>,
+    record_input: bool,
+) -> exn::Result<(), ExecError> {
+    if let Ingest::Denied(error) =
+        agg.try_ingest_batch(state, batch, true, record_input, true, Some(&mut *charge))?
+    {
+        let Some(spill) = spill else {
+            return Err(error);
+        };
+        if state.has_groups() {
+            spill_rollup_state(agg, state, charge, spill)?;
+            return ingest_or_spill(agg, state, batch, charge, Some(spill), false);
+        }
+        if batch.num_rows <= 1 {
+            return Err(error);
+        }
+        let mid = batch.num_rows / 2;
+        ingest_or_spill(agg, state, &batch.slice(0, mid), charge, Some(spill), false)?;
+        let rest = batch.slice(mid, batch.num_rows - mid);
+        return ingest_or_spill(agg, state, &rest, charge, Some(spill), false);
+    }
+    match state.charge_to(charge) {
+        Err(error)
+            if error.code == ErrorCode::MemoryLimitExceeded
+                && spill.is_some()
+                && state.has_groups() =>
+        {
+            spill_rollup_state(agg, state, charge, spill.expect("checked above"))
+        }
+        result => result,
+    }
+}
+
+/// Each driver claims batches from the shared input, so at most one input batch per
+/// driver is resident next to its table and every claimed batch is released after use.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "A rollup driver shares its level layout, spill files, budget and cancellation"
+)]
+fn ingest_rollup_driver(
     agg: &HashAggExec,
     partial_schema: &Arc<Schema>,
     indices: &[usize],
-    batches: impl Iterator<Item = &'a RowVector>,
+    input: &BatchStream,
+    spill: Option<&spill::AggSpillCoordinator>,
     pool: Option<&Arc<MemoryPool>>,
+    cancel: RollupCancel<'_>,
+    rows: &AtomicUsize,
 ) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {
     let mut state = agg.new_driver_state();
     let mut charge = MemoryReservation::new(pool.cloned(), "CascadingRollupState");
-    for b in batches {
+    let check = || cancel.check();
+    while let Some((b, input_charge)) =
+        input.next_charged_batch_checking(pool.cloned(), "CascadingRollupInput", &check)?
+    {
+        rows.fetch_add(b.active_rows(), Ordering::Relaxed);
         let mut projected = RowVector::new_with_rows(
             Arc::clone(partial_schema),
             indices.iter().map(|&i| b.column(i).clone()).collect(),
@@ -102,11 +186,141 @@ fn ingest_rollup_driver<'a>(
         )
         .map_err(ExecError::from_vector)?;
         projected.selection = b.selection.clone();
-        agg.ingest_driver_batch(&mut state, &projected, Some(&mut charge))?;
-        state.charge_to(&mut charge)?;
+        drop(b);
+        ingest_or_spill(agg, &mut state, &projected, &mut charge, spill, true)?;
+        drop(input_charge);
     }
     state.finish_ingest(&mut charge)?;
     Ok((state, charge))
+}
+
+/// Input already grouped on the finest keys is that level's partial state. Project it
+/// into a spillable buffer instead of rebuilding a hash table.
+fn project_grouped_level(
+    input: BatchStream,
+    partial_schema: &Arc<Schema>,
+    indices: &[usize],
+    width: usize,
+    mut out: SpillableBatchBuffer,
+    cancel: RollupCancel<'_>,
+) -> exn::Result<(BatchStream, usize), ExecError> {
+    let swaps = permutation_swaps(indices, width);
+    let check = || cancel.check();
+    let mut rows = 0usize;
+    while let Some((b, mut charge)) =
+        input.next_charged_batch_checking(out.pool(), "CascadingRollupInput", &check)?
+    {
+        if b.active_rows() == 0 {
+            continue;
+        }
+        rows += b.active_rows();
+        let b = if b.selection.is_some() {
+            b.compact()
+        } else {
+            b
+        };
+        let columns = match &swaps {
+            Some(swaps) => {
+                let mut columns = b.columns;
+                for &(left, right) in swaps {
+                    columns.swap(left, right);
+                }
+                columns
+            }
+            None => indices.iter().map(|&i| b.column(i).clone()).collect(),
+        };
+        let projected = RowVector::new_with_rows(partial_schema.clone(), columns, b.num_rows)
+            .map_err(ExecError::from_vector)?;
+        out.push_with_charge(projected, Some(&mut charge))?;
+    }
+    Ok((out.finish()?, rows))
+}
+
+/// Merges one level's input states into combined partial states for the next level and
+/// this level's output. Under a bounded pool with a spill runtime, drivers flush their
+/// tables to radix partitions whenever a batch would exceed the budget.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "A rollup level combines its layout with the driver budget, spill and cancellation"
+)]
+fn aggregate_level(
+    mut agg: HashAggExec,
+    input: BatchStream,
+    partial_schema: &Arc<Schema>,
+    indices: &[usize],
+    count: usize,
+    config: &ExecutionConfig,
+    pool: Option<&Arc<MemoryPool>>,
+    spill_runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
+    cancel: RollupCancel<'_>,
+) -> exn::Result<(BatchStream, usize), ExecError> {
+    agg.enable_shared_partitions(
+        partial_schema,
+        config.num_drivers,
+        rollup_memory_limit(pool, config),
+        false,
+    );
+    if input.num_rows() > 0 {
+        agg.size_rollup_partitions(input.num_rows(), count);
+    }
+    let batch_size = config.batch_size.max(1);
+    // Ingestion uses Final to merge state columns. Both the next level and this
+    // level's output consume the combined states without evaluating raw arguments.
+    let mut combine = agg.clone();
+    combine.mode = HashAggMode::Partial;
+    combine.output_schema = partial_schema.clone();
+    let combine = Arc::new(combine);
+    let spill = spill_runtime
+        .filter(|_| agg.memory_limit().is_some() && agg.can_spill())
+        .map(|runtime| {
+            spill::AggSpillCoordinator::new(
+                Arc::clone(&combine),
+                runtime.clone(),
+                batch_size,
+                pool.map(Arc::as_ref),
+                count,
+            )
+        });
+    let rows = AtomicUsize::new(0);
+    let states = run_partition_merge_tasks((0..count).collect(), count, |_| {
+        Ok(vec![ingest_rollup_driver(
+            &agg,
+            partial_schema,
+            indices,
+            &input,
+            spill.as_ref(),
+            pool,
+            cancel,
+            &rows,
+        )?])
+    })?;
+    drop(input);
+    cancel.check()?;
+    let partials = if let Some(coord) = &spill {
+        coord.finalize(
+            states,
+            None,
+            pool.cloned(),
+            cancel.cancelled,
+            cancel.parent_cancelled,
+        )?
+    } else {
+        let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+        let batches = combine.finalize_parallel(states, count, batch_size)?;
+        drop(charges);
+        let mut out = SpillableBatchBuffer::new(
+            pool.cloned(),
+            spill_runtime.cloned(),
+            combine.metrics.clone(),
+            "CascadingRollupPartial",
+        );
+        for batch in batches {
+            cancel.check()?;
+            out.push(batch)?;
+        }
+        out.finish()?
+    };
+    Ok((partials, rows.into_inner()))
 }
 
 #[expect(
@@ -114,7 +328,7 @@ fn ingest_rollup_driver<'a>(
     reason = "The executor consumes the grouping operator inputs and driver configuration"
 )]
 pub(crate) fn execute(
-    mut batches: Vec<(RowVector, MemoryReservation)>,
+    mut current: BatchStream,
     mut input: Schema,
     sets: &[Vec<Expr>],
     groups: &[Expr],
@@ -128,6 +342,7 @@ pub(crate) fn execute(
     shard: Option<(usize, usize)>,
     pool: Option<&Arc<MemoryPool>>,
     spill_runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
+    cancel: RollupCancel<'_>,
     output: &mut SpillableBatchBuffer,
 ) -> exn::Result<(), ExecError> {
     let n = groups.len();
@@ -147,11 +362,8 @@ pub(crate) fn execute(
         .map_err(ExecError::from)?;
     let metrics = OperatorMetrics::new_arc();
     let out_schema = Arc::new(schema.clone());
-    let charge_partial = |batch: RowVector| {
-        let charge = charge_batch(&batch, pool.cloned(), "CascadingRollupPartial", None)?;
-        Ok::<_, exn::Exn<ExecError>>((batch, charge))
-    };
     for (level_idx, set) in sets.iter().enumerate() {
+        cancel.check()?;
         let keys: Vec<_> = set[..n]
             .iter()
             .filter(|e| matches!(e, Expr::Column { .. }))
@@ -177,7 +389,7 @@ pub(crate) fn execute(
         } else {
             output_fields.extend_from_slice(&schema.fields[n..]);
         }
-        let mut agg = HashAggExec::new(
+        let agg = HashAggExec::new(
             keys.clone(),
             args,
             &partial_schema,
@@ -188,7 +400,46 @@ pub(crate) fn execute(
         )?
         .with_memory_pool(pool);
         let specs = agg.agg_specs.clone();
-        let rows = batches.iter().map(|(batch, _)| batch.active_rows()).sum();
+        let indices = keys
+            .iter()
+            .chain(&set[n..])
+            .map(|e| {
+                let Expr::Column {
+                    id,
+                    name,
+                    qualifier,
+                    ..
+                } = e
+                else {
+                    return Err(ExecError::invalid_sql("Invalid rollup state expression"));
+                };
+                input
+                    .resolve_column(*id, qualifier.as_deref(), name)
+                    .ok_or_else(|| ExecError::internal(format!("Missing rollup input {name}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = config.num_drivers.max(1).min(current.num_batches().max(1));
+        let (partials, rows) = if level_idx == 0 && level0_grouped {
+            let out = SpillableBatchBuffer::new(
+                pool.cloned(),
+                spill_runtime.cloned(),
+                metrics.clone(),
+                "CascadingRollupPartial",
+            );
+            project_grouped_level(current, &partial_schema, &indices, input.len(), out, cancel)?
+        } else {
+            aggregate_level(
+                agg,
+                current,
+                &partial_schema,
+                &indices,
+                count,
+                config,
+                pool,
+                spill_runtime,
+                cancel,
+            )?
+        };
         if rows == 0 {
             if partial_result_types.is_some() || shard.is_some_and(|(id, _)| id != 0) {
                 return Ok(());
@@ -211,139 +462,6 @@ pub(crate) fn execute(
                 )?;
             }
             return Ok(());
-        }
-        let indices = keys
-            .iter()
-            .chain(&set[n..])
-            .map(|e| {
-                let Expr::Column {
-                    id,
-                    name,
-                    qualifier,
-                    ..
-                } = e
-                else {
-                    return Err(ExecError::invalid_sql("Invalid rollup state expression"));
-                };
-                input
-                    .resolve_column(*id, qualifier.as_deref(), name)
-                    .ok_or_else(|| ExecError::internal(format!("Missing rollup input {name}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let count = config.num_drivers.max(1).min(batches.len());
-        if level_idx == 0 && level0_grouped {
-            // Input batches were already finalized by an upstream HashAgg on the exact same
-            // finest-level keys, so every Level-0 key is unique across all batches. Project
-            // directly without a redundant full hash-table rebuild and merge.
-            let swaps = permutation_swaps(&indices, input.len());
-            batches = run_partition_merge_tasks(batches, count, |(mut b, charge)| {
-                if b.active_rows() == 0 {
-                    return Ok(vec![]);
-                }
-                // Reordering handles in their original Vec preserves both its private
-                // capacity and every backing allocation registered with the input pool.
-                let same_pool = charge.pool().map(Arc::as_ptr) == pool.map(Arc::as_ptr);
-                if let Some(swaps) = swaps
-                    .as_ref()
-                    .filter(|_| b.selection.is_none() && same_pool)
-                {
-                    for &(a, b_col) in swaps {
-                        b.columns.swap(a, b_col);
-                    }
-                    let projected =
-                        RowVector::new_with_rows(partial_schema.clone(), b.columns, b.num_rows)
-                            .map_err(ExecError::from_vector)?;
-                    return Ok(vec![(projected, charge)]);
-                }
-                let b = if b.selection.is_some() {
-                    b.compact()
-                } else {
-                    b
-                };
-                let projected = RowVector::new_with_rows(
-                    partial_schema.clone(),
-                    indices.iter().map(|&i| b.column(i).clone()).collect(),
-                    b.num_rows,
-                )
-                .map_err(ExecError::from_vector)?;
-                Ok(vec![charge_partial(projected)?])
-            })?;
-        } else {
-            agg.enable_shared_partitions(
-                &partial_schema,
-                config.num_drivers,
-                rollup_memory_limit(pool, config),
-                false,
-            );
-            agg.size_rollup_partitions(rows, count);
-            let tasks = (0..count).collect::<Vec<_>>();
-            let states = run_partition_merge_tasks(tasks, count, |d| {
-                Ok(vec![ingest_rollup_driver(
-                    &agg,
-                    &partial_schema,
-                    &indices,
-                    batches.iter().skip(d).step_by(count).map(|(b, _)| b),
-                    pool,
-                )?])
-            })?;
-            // Ingestion used Final to merge state columns. Both the next level and
-            // this level's output consume the combined states without evaluating raw arguments.
-            agg.mode = HashAggMode::Partial;
-            agg.output_schema = partial_schema.clone();
-            if batches.len() >= count.saturating_mul(2) && count > 1 {
-                let chunk_size = batches.len().div_ceil(count);
-                let mut drop_chunks = Vec::with_capacity(count);
-                while !batches.is_empty() {
-                    let at = batches.len().saturating_sub(chunk_size);
-                    drop_chunks.push(batches.split_off(at));
-                }
-                let _ = run_partition_merge_tasks(drop_chunks, count, |chunk| {
-                    drop(chunk);
-                    Ok(Vec::<()>::new())
-                });
-            } else {
-                drop(batches);
-            }
-            let batch_size = config.batch_size.max(1);
-            let spill = spill_runtime
-                .filter(|_| agg.memory_limit().is_some() && agg.can_spill() && count > 1);
-            if let Some(runtime) = spill {
-                let coord = spill::AggSpillCoordinator::new(
-                    Arc::new(agg),
-                    runtime.clone(),
-                    batch_size,
-                    pool.map(Arc::as_ref),
-                    count,
-                );
-                let stream = coord.finalize(states, None, pool.cloned(), None, None)?;
-                batches = Vec::new();
-                while let Some(pair) =
-                    stream.next_charged_batch(pool.cloned(), "CascadingRollupPartial")?
-                {
-                    batches.push(pair);
-                }
-            } else {
-                let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
-                let partials = agg.finalize_parallel(states, count, batch_size)?;
-                if charges.len() > 1 && count > 1 {
-                    let _ = run_partition_merge_tasks(charges, count, |charge| {
-                        drop(charge);
-                        Ok(Vec::<()>::new())
-                    });
-                } else {
-                    drop(charges);
-                }
-                batches = if partials.len() >= count && count > 1 && pool.is_some() {
-                    run_partition_merge_tasks(partials, count, |batch| {
-                        Ok(vec![charge_partial(batch)?])
-                    })?
-                } else {
-                    partials
-                        .into_iter()
-                        .map(charge_partial)
-                        .collect::<Result<_, _>>()?
-                };
-            }
         }
         let widths = specs
             .iter()
@@ -380,11 +498,23 @@ pub(crate) fn execute(
             RowVector::new_with_rows(Arc::clone(&out_schema), cols, b.num_rows)
                 .map_err(ExecError::from_vector)
         };
+        // The partial states stay in their buffer for the next level, so emission replays
+        // resident batches in parallel and spilled batches one frame at a time.
+        let Some(batches) = partials.memory_batches() else {
+            partials.visit_batches(pool, |b| {
+                cancel.check()?;
+                output.push(emit(&b)?)
+            })?;
+            current = partials;
+            input = (*partial_schema).clone();
+            continue;
+        };
         let out_pool = output.pool();
         let out_label = output.label();
         let out_allow_spill = output.has_spill_runtime();
         let mut offset = 0usize;
         while offset < batches.len() {
+            cancel.check()?;
             let precharge = !output.is_spilling();
             let emit_window = if precharge && count > 1 {
                 count.saturating_mul(16).max(64)
@@ -396,27 +526,29 @@ pub(crate) fn execute(
             let headroom = output.soft_limit_headroom();
             let wave_budget = (precharge && headroom < usize::MAX)
                 .then(|| std::sync::atomic::AtomicUsize::new(headroom));
-            let emitted =
-                run_partition_merge_tasks(window.iter().collect(), count, |(batch, _)| {
-                    let row_batch = emit(batch)?;
-                    let precharged = if precharge && row_batch.active_rows() > 0 {
-                        try_precharge_batch(
-                            &row_batch,
-                            out_pool.clone(),
-                            out_label,
-                            out_allow_spill,
-                            wave_budget.as_ref(),
-                        )?
-                    } else {
-                        None
-                    };
-                    Ok(vec![(row_batch, precharged)])
-                })?;
+            let emitted = run_partition_merge_tasks(window.iter().collect(), count, |batch| {
+                cancel.check()?;
+                let row_batch = emit(batch)?;
+                let precharged = if precharge && row_batch.active_rows() > 0 {
+                    try_precharge_batch(
+                        &row_batch,
+                        out_pool.clone(),
+                        out_label,
+                        out_allow_spill,
+                        wave_budget.as_ref(),
+                    )?
+                } else {
+                    None
+                };
+                Ok(vec![(row_batch, precharged)])
+            })?;
             for (row_batch, precharged) in emitted {
                 output.push_precharged(row_batch, precharged)?;
             }
             offset = end;
         }
+        drop(batches);
+        current = partials;
         input = (*partial_schema).clone();
     }
     Ok(())
@@ -716,15 +848,8 @@ mod tests {
                 OperatorMetrics::new_arc(),
                 "RollupOutput",
             );
-            let batches = rows
-                .into_iter()
-                .map(|batch| {
-                    let charge = charge_batch(&batch, pool.cloned(), "RollupInput", None)?;
-                    Ok((batch, charge))
-                })
-                .collect::<exn::Result<Vec<_>, ExecError>>()?;
             execute(
-                batches,
+                BatchStream::from_references(rows),
                 (*input_schema).clone(),
                 &sets,
                 &groups,
@@ -738,6 +863,7 @@ mod tests {
                 None,
                 pool,
                 None,
+                RollupCancel::default(),
                 &mut buffer,
             )?;
             buffer.finish()?.into_batches()
@@ -747,20 +873,10 @@ mod tests {
         let grouped = collect(run(batches.clone(), true, Some(&pool)).unwrap());
         assert!(pool.peak_bytes() > 0);
         assert_eq!(pool.reserved_bytes(), 0);
-        // The input fits exactly. The first driver's live grouping state needs more.
-        let input_charges = batches
-            .iter()
-            .map(|b| charge_batch(b, Some(pool.clone()), "RollupInput", None).unwrap())
-            .collect::<Vec<_>>();
-        let limited = MemoryPool::new(pool.reserved_bytes());
-        drop(input_charges);
+        // Without a spill runtime, a claimed batch that exceeds the budget is an error.
+        let limited = MemoryPool::new(64);
         let err = run(batches, false, Some(&limited)).unwrap_err();
-        assert!(
-            err.message.contains("CascadingRollupState")
-                || err.message.contains("HashAggRowIndices"),
-            "{err}"
-        );
-        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded, "{err}");
         assert_eq!(limited.reserved_bytes(), 0);
         assert_eq!(grouped, ungrouped);
         assert_eq!(grouped.len(), 10); // 6 level-0 + 3 level-1 + 1 grand total
@@ -815,8 +931,20 @@ mod tests {
             .unwrap()
         };
         let batches = [mk_batch(0, 20_000), mk_batch(20_000, 20_000)];
-        let (state, charge) =
-            ingest_rollup_driver(&agg, &schema, &[0, 1], batches.iter(), Some(&unbounded)).unwrap();
+        let input = BatchStream::from_references(batches.to_vec());
+        let rows = AtomicUsize::new(0);
+        let (state, charge) = ingest_rollup_driver(
+            &agg,
+            &schema,
+            &[0, 1],
+            &input,
+            None,
+            Some(&unbounded),
+            RollupCancel::default(),
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(rows.into_inner(), 40_000);
         let DriverAggState::Radix(stage) = state else {
             panic!("expected radix driver state after exceeding local threshold");
         };
@@ -955,9 +1083,8 @@ mod tests {
         let groups = vec![col("a"), col("b"), col("gid")];
         let mut buffer = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "Out");
         let cfg = ExecutionConfig::default().with_num_drivers(2);
-        let charge = charge_batch(&batch, None, "RollupInput", None).unwrap();
         execute(
-            vec![(batch, charge)],
+            BatchStream::from_references(vec![batch]),
             (*input_schema).clone(),
             &sets,
             &groups,
@@ -971,6 +1098,7 @@ mod tests {
             None,
             None,
             None,
+            RollupCancel::default(),
             &mut buffer,
         )
         .unwrap();
@@ -1123,9 +1251,8 @@ mod tests {
             OperatorMetrics::new_arc(),
             "RollupOut",
         );
-        let enc_charge = charge_batch(&enc_batch, Some(pool.clone()), "RollupIn", None).unwrap();
         execute(
-            vec![(enc_batch, enc_charge)],
+            BatchStream::from_references(vec![enc_batch]),
             (*encoded_schema).clone(),
             &sets,
             &groups,
@@ -1139,6 +1266,7 @@ mod tests {
             None,
             Some(&pool),
             None,
+            RollupCancel::default(),
             &mut enc_out,
         )
         .unwrap();
@@ -1156,7 +1284,7 @@ mod tests {
         let mut plain_out =
             SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "RollupPlain");
         execute(
-            vec![(plain_batch, MemoryReservation::new(None, "RollupPlain"))],
+            BatchStream::from_references(vec![plain_batch]),
             (*plain_schema).clone(),
             &sets,
             &groups,
@@ -1170,6 +1298,7 @@ mod tests {
             None,
             None,
             None,
+            RollupCancel::default(),
             &mut plain_out,
         )
         .unwrap();
@@ -1187,5 +1316,182 @@ mod tests {
         assert_eq!(collect(&enc_batches).len(), 8); // 4 level-0 + 3 level-1 + 1 grand total
         drop(enc_batches);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// `(k, j, c)` rows with a unique finest key and `groups` distinct prefixes, plus
+    /// the three-level rollup that merges `c` as a COUNT partial state.
+    fn count_rollup(rows: usize, groups: usize) -> (Vec<RowVector>, Schema, Vec<Vec<Expr>>) {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("j", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let column = |f: &dyn Fn(i64) -> i64, range: std::ops::Range<usize>| {
+            let values = range
+                .map(|i| ScalarValue::Int64(f(i as i64)))
+                .collect::<Vec<_>>();
+            Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap())
+        };
+        let batches = (0..rows)
+            .step_by(4096)
+            .map(|start| {
+                let range = start..(start + 4096).min(rows);
+                RowVector::new(
+                    Arc::clone(&input),
+                    vec![
+                        column(&|i| i % groups as i64, range.clone()),
+                        column(&|i| i, range.clone()),
+                        column(&|_| 1, range),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let null = lit(ScalarValue::Null(DataType::Int64));
+        let sets = vec![
+            vec![col("k"), col("j"), lit(0i64), col("c")],
+            vec![col("k"), null.clone(), lit(1i64), col("c")],
+            vec![null.clone(), null, lit(3i64), col("c")],
+        ];
+        (batches, (*input).clone(), sets)
+    }
+
+    fn run_count_rollup(
+        batches: Vec<RowVector>,
+        input: &Schema,
+        sets: &[Vec<Expr>],
+        drivers: usize,
+        pool: Option<&Arc<MemoryPool>>,
+        runtime: Option<&Arc<dyn goose_vector::SpillRuntime>>,
+        cancel: RollupCancel<'_>,
+    ) -> exn::Result<std::collections::BTreeMap<i64, (usize, i64)>, ExecError> {
+        let out_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("j", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
+            Field::new("n", DataType::Int64, true),
+        ]);
+        let mut output = SpillableBatchBuffer::new(
+            pool.cloned(),
+            runtime.cloned(),
+            OperatorMetrics::new_arc(),
+            "RollupOutput",
+        );
+        execute(
+            BatchStream::from_references(batches),
+            input.clone(),
+            sets,
+            &[col("k"), col("j"), col("gid")],
+            &[goose_ir::count(col("c"))],
+            &out_schema,
+            &[],
+            None,
+            &[],
+            false,
+            &ExecutionConfig::default()
+                .with_num_drivers(drivers)
+                .with_batch_size(1024),
+            None,
+            pool,
+            runtime,
+            cancel,
+            &mut output,
+        )?;
+        // Per level: number of groups and the total of their counts.
+        let mut levels = std::collections::BTreeMap::new();
+        let out = output.finish()?;
+        while let Some(batch) = out.next_batch()? {
+            for r in 0..batch.num_rows {
+                let ScalarValue::Int64(gid) = batch.column(2).get_scalar(r) else {
+                    panic!("grouping id")
+                };
+                let ScalarValue::Int64(n) = batch.column(3).get_scalar(r) else {
+                    panic!("count")
+                };
+                let entry = levels.entry(gid).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += n;
+            }
+        }
+        Ok(levels)
+    }
+
+    #[test]
+    fn cascading_rollup_spills_levels_under_a_bounded_pool() {
+        const ROWS: usize = 120_000;
+        let (batches, input, sets) = count_rollup(ROWS, 3000);
+        let expected = std::collections::BTreeMap::from([
+            (0, (ROWS, ROWS as i64)),
+            (1, (3000, ROWS as i64)),
+            (3, (1, ROWS as i64)),
+        ]);
+        let unbounded = run_count_rollup(
+            batches.clone(),
+            &input,
+            &sets,
+            2,
+            None,
+            None,
+            RollupCancel::default(),
+        )
+        .unwrap();
+        assert_eq!(unbounded, expected);
+        for drivers in [1, 2] {
+            let pool = MemoryPool::new(4 << 20);
+            let scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+            let runtime: Arc<dyn goose_vector::SpillRuntime> = scratch.clone();
+            let got = run_count_rollup(
+                batches.clone(),
+                &input,
+                &sets,
+                drivers,
+                Some(&pool),
+                Some(&runtime),
+                RollupCancel::default(),
+            )
+            .unwrap();
+            assert_eq!(got, expected, "drivers={drivers}");
+            assert!(runtime.bytes_spilled() > 0, "drivers={drivers}");
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+        // The same budget without a spill runtime reports the overflow.
+        let pool = MemoryPool::new(4 << 20);
+        let err = run_count_rollup(
+            batches,
+            &input,
+            &sets,
+            1,
+            Some(&pool),
+            None,
+            RollupCancel::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded, "{err}");
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn cascading_rollup_observes_cancellation() {
+        let (batches, input, sets) = count_rollup(10_000, 10);
+        for parent in [false, true] {
+            let flag = AtomicBool::new(true);
+            let cancel = if parent {
+                RollupCancel {
+                    cancelled: None,
+                    parent_cancelled: Some(&flag),
+                }
+            } else {
+                RollupCancel {
+                    cancelled: Some(&flag),
+                    parent_cancelled: None,
+                }
+            };
+            let pool = MemoryPool::unbounded();
+            let err =
+                run_count_rollup(batches.clone(), &input, &sets, 2, Some(&pool), None, cancel)
+                    .unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::Cancelled, "{err}");
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
     }
 }

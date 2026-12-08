@@ -19,6 +19,7 @@ use fastant::Instant;
 use goose_ir::hash::TableSet;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Partitioning;
@@ -1058,6 +1059,7 @@ impl HashAggExec {
         self.ingest_driver_batch(state, batch, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest_driver_batch(
         &self,
         state: &mut DriverAggState,
@@ -1682,12 +1684,26 @@ impl HashAggExec {
             let DriverAggState::Radix(stage) = std::mem::replace(state, placeholder) else {
                 unreachable!("Radix state present");
             };
-            *state = stage.into_partitioned_state(target_partitions, sample, &self.agg_specs)?;
+            // The fold can briefly hold staged rows and destination tables together, so
+            // its slot growth is admitted by the query pool rather than left unaccounted.
+            let mut merge = MemoryReservation::new(self.memory_pool.clone(), "PreAggBailMerge");
+            *state = stage.into_partitioned_state(
+                target_partitions,
+                sample,
+                &self.agg_specs,
+                &mut merge,
+            )?;
             self.radix_finalize_stats.record_preagg_bail();
             if let Some(retained) = retained {
                 let (private, slabs) = state.memory_breakdown();
                 if private < retained.bytes() {
                     retained.shrink_to(private, slabs);
+                } else if let Err(error) = retained.try_adopt(&mut merge, private) {
+                    // Reuse bytes admitted for the fold. If the remainder does not fit, the
+                    // caller's state charge reports it and can spill the folded groups.
+                    if error.code != ErrorCode::MemoryLimitExceeded {
+                        return Err(error);
+                    }
                 }
             }
         }

@@ -945,11 +945,15 @@ impl DriverRadixStage {
     /// partition by destination partition (`d in 0..target_partitions`), dropping each
     /// consumed `StagePart` immediately so live memory transitions monotonically without
     /// double-buffering staged and partitioned tables simultaneously.
+    ///
+    /// Slot growth in the destination tables is admitted against `merge`, which the
+    /// caller attaches to the query pool and reconciles with the driver charge.
     pub(super) fn into_partitioned_state(
         mut self,
         target_partitions: usize,
         sample: PreAggBailSample,
         specs: &Arc<Vec<AggSpec>>,
+        merge: &mut MemoryReservation,
     ) -> exn::Result<DriverAggState, ExecError> {
         let target_partitions = target_partitions.max(1).next_power_of_two();
         let direct_map = self.num_partitions >= target_partitions;
@@ -986,7 +990,6 @@ impl DriverRadixStage {
             sampled_by_part[sp] = Some(s_tbl);
         }
         let mut gids = Vec::new();
-        let mut no_pool = MemoryReservation::new(None, "PreAggBailMerge");
 
         match pre_agg {
             PreAggBuffer::I64(AdaptiveState::Local { table, .. }) => {
@@ -996,7 +999,7 @@ impl DriverRadixStage {
                         for p in (d..self.num_partitions).step_by(target_partitions) {
                             if let Some(CompactedTable::I64(mut s_tbl)) = sampled_by_part[p].take()
                             {
-                                dst.merge_from(&mut s_tbl, &mut no_pool)?;
+                                dst.merge_from(&mut s_tbl, merge)?;
                                 continue;
                             }
                             let mut pieces = std::mem::take(&mut sealed_by_part[p]);
@@ -1018,7 +1021,7 @@ impl DriverRadixStage {
                                 p,
                                 false,
                                 dst_mask,
-                                &mut no_pool,
+                                merge,
                             )?;
                             continue;
                         }
@@ -1037,7 +1040,7 @@ impl DriverRadixStage {
                             p,
                             false,
                             dst_mask,
-                            &mut no_pool,
+                            merge,
                         )?;
                     }
                 }
@@ -1060,7 +1063,7 @@ impl DriverRadixStage {
                         for p in (d..self.num_partitions).step_by(target_partitions) {
                             if let Some(CompactedTable::Utf8(mut s_tbl)) = sampled_by_part[p].take()
                             {
-                                dst.merge_from(&mut s_tbl, &mut no_pool)?;
+                                dst.merge_from(&mut s_tbl, merge)?;
                                 continue;
                             }
                             let mut pieces = std::mem::take(&mut sealed_by_part[p]);
@@ -1088,7 +1091,7 @@ impl DriverRadixStage {
                                 p,
                                 false,
                                 dst_mask,
-                                &mut no_pool,
+                                merge,
                             )?;
                             continue;
                         }
@@ -1114,7 +1117,7 @@ impl DriverRadixStage {
                             p,
                             false,
                             dst_mask,
-                            &mut no_pool,
+                            merge,
                         )?;
                     }
                 }
@@ -1138,7 +1141,7 @@ impl DriverRadixStage {
                         for p in (d..self.num_partitions).step_by(target_partitions) {
                             if let Some(CompactedTable::Row(mut s_tbl)) = sampled_by_part[p].take()
                             {
-                                dst.merge_from(&mut s_tbl, &mut no_pool)?;
+                                dst.merge_from(&mut s_tbl, merge)?;
                                 continue;
                             }
                             let mut pieces = std::mem::take(&mut sealed_by_part[p]);
@@ -1175,7 +1178,7 @@ impl DriverRadixStage {
                                 p,
                                 false,
                                 dst_mask,
-                                &mut no_pool,
+                                merge,
                             )?;
                             continue;
                         }
@@ -1206,7 +1209,7 @@ impl DriverRadixStage {
                             p,
                             false,
                             dst_mask,
-                            &mut no_pool,
+                            merge,
                         )?;
                     }
                 }
@@ -1602,13 +1605,13 @@ fn merge_table_into_partitions<K: GroupKeyStore>(
     src_part: usize,
     direct_map: bool,
     dst_mask: usize,
-    no_pool: &mut MemoryReservation,
+    merge: &mut MemoryReservation,
 ) -> exn::Result<(), ExecError> {
     if donor.num_groups == 0 {
         return Ok(());
     }
     if direct_map {
-        partitions[src_part & dst_mask].merge_from(&mut donor, no_pool)?;
+        partitions[src_part & dst_mask].merge_from(&mut donor, merge)?;
     } else {
         for (q, mut sub) in donor
             .split_into_partitions(partitions.len())
@@ -1616,7 +1619,7 @@ fn merge_table_into_partitions<K: GroupKeyStore>(
             .enumerate()
         {
             if sub.num_groups > 0 {
-                partitions[q].merge_from(&mut sub, no_pool)?;
+                partitions[q].merge_from(&mut sub, merge)?;
             }
         }
     }

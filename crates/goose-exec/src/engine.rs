@@ -1005,15 +1005,18 @@ fn execute_cascading_rollup(
         }
     }
 
-    let mut batches = Vec::new();
-    while let Some((batch, charge)) = source.next_charged_batch_checking(
-        ctx.memory_pool.clone(),
-        "CascadingRollupInput",
+    // Drain the child on this thread into a spillable buffer. Rollup drivers then claim
+    // charged batches from it and release each one after ingestion.
+    let input = source.into_buffer(
+        SpillableBatchBuffer::new(
+            ctx.memory_pool.clone(),
+            ctx.spill_runtime.clone(),
+            metrics.clone(),
+            "CascadingRollupInput",
+        ),
         &|| ctx.check_cancelled(),
-    )? {
-        metrics.add_rows_in(batch.active_rows() as u64);
-        batches.push((batch, charge));
-    }
+    )?;
+    metrics.add_rows_in(input.num_rows() as u64);
     let mut output = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
@@ -1021,7 +1024,7 @@ fn execute_cascading_rollup(
         "RollupOutput",
     );
     rollup::execute(
-        batches,
+        input,
         rollup_input_schema,
         projections,
         group_exprs,
@@ -1038,6 +1041,10 @@ fn execute_cascading_rollup(
         ctx.worker_shard,
         ctx.memory_pool.as_ref(),
         ctx.spill_runtime.as_ref(),
+        rollup::RollupCancel {
+            cancelled: ctx.effective_cancelled(),
+            parent_cancelled: ctx.parent_cancelled,
+        },
         &mut output,
     )?;
     // Keep dictionary label reservations alive while `output` acquires shared slab leases.

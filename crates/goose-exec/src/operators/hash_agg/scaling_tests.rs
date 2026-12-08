@@ -4420,3 +4420,130 @@ fn preagg_radix_width_crossover_release_bench() {
     build_and_run("2k-5dec-dense", 2, 5, false, 768, 768 * 4096 / 10, &mid_us);
     build_and_run("2k-7dec-dense", 2, 7, false, 732, 732 * 4096 / 10, &mid_us);
 }
+
+#[test]
+fn preagg_bailout_charges_the_folded_table_to_a_bounded_pool() {
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("d0", DataType::Decimal(7, 2), true),
+        Field::new("d1", DataType::Decimal(7, 2), true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("wk", DataType::Int32, false),
+        Field::new("st", DataType::Int32, false),
+        Field::new("s0", DataType::Decimal(38, 2), true),
+        Field::new("s1", DataType::Decimal(38, 2), true),
+    ]));
+    let aggs = [goose_ir::sum(col("d0")), goose_ir::sum(col("d1"))];
+    // Medium-cardinality keys with one of two SUM columns NULL per run of ten rows.
+    let drivers: Vec<Vec<RowVector>> = (0..2u64)
+        .map(|d| {
+            let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (d + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (0..64)
+                .map(|_| {
+                    let mut cols: [Vec<ScalarValue>; 4] = Default::default();
+                    let (mut group, mut day) = (0i32, 0usize);
+                    for i in 0..4_096usize {
+                        if i.is_multiple_of(10) {
+                            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            group = ((rng >> 33) as i32) % 6_000;
+                            day = ((rng >> 29) as usize) % 2;
+                        }
+                        cols[0].push(ScalarValue::Int32(group / 60));
+                        cols[1].push(ScalarValue::Int32(group % 60));
+                        for slot in 0..2 {
+                            cols[2 + slot].push(if slot == day {
+                                ScalarValue::Decimal128(100 + (i % 50) as i128, 7, 2)
+                            } else {
+                                ScalarValue::Null(DataType::Decimal(7, 2))
+                            });
+                        }
+                    }
+                    let cols = cols.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    scalar_batch(schema.clone(), &cols)
+                })
+                .collect()
+        })
+        .collect();
+    let run = |trigger: &str, compact_bytes: &str| {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS", trigger)
+            .env("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS", "256")
+            .env("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES", compact_bytes)
+            .build();
+        let _g = host.enter();
+        let pool = MemoryPool::new(256 << 20);
+        let mut agg = HashAggExec::new(
+            vec![col("wk"), col("st")],
+            &aggs,
+            &schema,
+            HashAggMode::Partial,
+            output.clone(),
+            16,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        agg.enable_shared_partitions(&schema, 2, None, false);
+        let bails = |agg: &HashAggExec| {
+            agg.radix_finalize_note()
+                .and_then(|note| {
+                    let tail = note.split("preagg_bails=").nth(1)?;
+                    let digits = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+                    digits.parse::<u64>().ok()
+                })
+                .unwrap_or(0)
+        };
+        let mut folded = false;
+        let mut states = Vec::new();
+        let mut charges = Vec::new();
+        for driver in &drivers {
+            let mut state = agg.new_driver_state();
+            let mut charge = MemoryReservation::new(Some(Arc::clone(&pool)), "driver");
+            for batch in driver {
+                let before = bails(&agg);
+                agg.ingest_driver_batch(&mut state, batch, Some(&mut charge))
+                    .unwrap();
+                if bails(&agg) > before {
+                    // The fold reconciles the driver charge with the partitioned table it
+                    // built, before the caller's next state charge.
+                    let (private, _) = state.memory_breakdown();
+                    assert!(
+                        charge.bytes() >= private,
+                        "driver charge {} must cover folded table {private}",
+                        charge.bytes()
+                    );
+                    assert!(pool.reserved_bytes() >= charge.bytes());
+                    folded = true;
+                }
+                state.charge_to(&mut charge).unwrap();
+            }
+            state.finish_ingest(&mut charge).unwrap();
+            states.push(state);
+            charges.push(charge);
+        }
+        let out = agg.finalize_parallel(states, 2, 4_096).unwrap();
+        drop(charges);
+        let mut sums = std::collections::BTreeMap::new();
+        for b in &out {
+            for r in 0..b.num_rows {
+                let key = (b.column(0).get_scalar(r), b.column(1).get_scalar(r));
+                let value = (b.column(2).get_scalar(r), b.column(3).get_scalar(r));
+                assert!(sums
+                    .insert(format!("{key:?}"), format!("{value:?}"))
+                    .is_none());
+            }
+        }
+        drop(out);
+        assert_eq!(pool.reserved_bytes(), 0);
+        (sums, folded)
+    };
+    let (expected, _) = run("0", "0");
+    let (bailed, folded) = run("1500", "262144");
+    assert!(folded, "expected a pre-aggregation bailout");
+    assert_eq!(bailed, expected);
+}

@@ -140,6 +140,15 @@ impl AggSpec {
         }
     }
 
+    /// Sort keys that determine this aggregate's result. Other aggregates ignore ORDER BY.
+    pub(super) fn ordering(&self) -> &[goose_ir::SortExpr] {
+        if self.func.accepts_order_by() {
+            &self.order_by
+        } else {
+            &[]
+        }
+    }
+
     fn unwrap_aggregate(expr: &Expr) -> exn::Result<(&Expr, String), ExecError> {
         let (inner, name) = match expr {
             Expr::Alias { expr: inner, name } => (inner.as_ref(), name.clone()),
@@ -205,6 +214,15 @@ impl AggSpec {
             .map_err(ExecError::from)?
             .unwrap_or(DataType::Null);
         let output_type = inner.data_type(input_schema).map_err(ExecError::from)?;
+        // Deduplicated argument tuples have one sort position only when every key is an argument.
+        if *distinct
+            && func.accepts_order_by()
+            && order_by.iter().any(|sort| !args.contains(&sort.expr))
+        {
+            exn::bail!(ExecError::invalid_sql(format!(
+                "{func} with DISTINCT requires every ORDER BY expression to be an aggregate argument"
+            )));
+        }
         Ok(Self {
             func: *func,
             arg_expr,
@@ -792,6 +810,15 @@ pub(super) fn f64_gt_sql(a: f64, b: f64) -> bool {
     sql_cmp_f64(a, b).is_gt()
 }
 
+fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool) {
+    let keys = usize::from(has_extra) + 1;
+    inner.add_row(
+        row[0].clone(),
+        has_extra.then(|| row[1].clone()),
+        row[keys..].to_vec(),
+    );
+}
+
 #[derive(Clone, Debug)]
 pub enum AggSlot {
     Extended(Box<extended::ExtendedAgg>),
@@ -800,6 +827,13 @@ pub enum AggSlot {
     Distinct {
         seen: TableSet<ScalarValue>,
         inner: Box<AggSlot>,
+    },
+    /// DISTINCT over the argument tuple `[value, extra?, sort keys...]`. Every sort key
+    /// is itself an argument, so the tuple has the same distinct rows as the arguments.
+    DistinctRows {
+        seen: TableSet<Box<[ScalarValue]>>,
+        inner: Box<AggSlot>,
+        has_extra: bool,
     },
     DecimalAvg(DecimalAverage),
     DecimalSum {
@@ -841,9 +875,17 @@ pub enum AggSlot {
 impl AggSlot {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct && spec.func != AggFunc::Count {
+            let inner = Box::new(Self::new(&spec.after_dedup()));
+            if spec.extra_arg.is_some() || !spec.ordering().is_empty() {
+                return Self::DistinctRows {
+                    seen: TableSet::default(),
+                    inner,
+                    has_extra: spec.extra_arg.is_some(),
+                };
+            }
             return Self::Distinct {
                 seen: TableSet::default(),
-                inner: Box::new(Self::new(&spec.after_dedup())),
+                inner,
             };
         }
         match spec.func {
@@ -907,14 +949,67 @@ impl AggSlot {
             Self::Distinct { seen, inner } => set_bytes(seen)
                 .saturating_add(std::mem::size_of::<AggSlot>())
                 .saturating_add(inner.approx_memory_bytes()),
+            Self::DistinctRows { seen, inner, .. } => {
+                let entry_bytes = std::mem::size_of::<Box<[ScalarValue]>>().saturating_add(1);
+                let heap = seen
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .fold(0usize, |acc, v| {
+                        acc.saturating_add(std::mem::size_of::<ScalarValue>())
+                            .saturating_add(scalar_heap_bytes(v))
+                    });
+                seen.capacity()
+                    .saturating_mul(entry_bytes)
+                    .saturating_add(heap)
+                    .saturating_add(std::mem::size_of::<AggSlot>())
+                    .saturating_add(inner.approx_memory_bytes())
+            }
             Self::MinMaxScalar { val: Some(v), .. } => scalar_heap_bytes(v),
             _ => 0,
         }
     }
 
+    /// Adds one row of an extended aggregate together with its extra argument and the
+    /// ORDER BY keys returned by [`AggSpec::ordering`].
+    pub(super) fn add_row(
+        &mut self,
+        value: ScalarValue,
+        extra: Option<ScalarValue>,
+        keys: Vec<ScalarValue>,
+    ) {
+        match self {
+            Self::Extended(state) if keys.is_empty() => state.add(&value, extra.as_ref()),
+            Self::Extended(state) => state.add_ordered(value, extra, keys),
+            Self::Distinct { seen, inner } => {
+                if seen.insert(value.clone()) {
+                    inner.add_row(value, extra, keys);
+                }
+            }
+            Self::DistinctRows {
+                seen,
+                inner,
+                has_extra,
+            } => {
+                let row: Box<[ScalarValue]> =
+                    std::iter::once(value).chain(extra).chain(keys).collect();
+                if !seen.contains(&row) {
+                    replay_distinct_row(inner, &row, *has_extra);
+                    seen.insert(row);
+                }
+            }
+            other => other.add_scalar(&value),
+        }
+    }
+
     #[inline]
     pub fn add_scalar(&mut self, sv: &ScalarValue) {
-        if sv.is_null() && !matches!(self, Self::Extended(_)) {
+        let keeps_null = match self {
+            Self::Extended(_) => true,
+            // ARRAY_AGG(DISTINCT x) keeps one NULL like ARRAY_AGG(x) keeps every NULL.
+            Self::Distinct { inner, .. } => matches!(**inner, Self::Extended(_)),
+            _ => false,
+        };
+        if sv.is_null() && !keeps_null {
             return;
         }
         match self {
@@ -924,6 +1019,7 @@ impl AggSlot {
                     inner.add_scalar(sv);
                 }
             }
+            Self::DistinctRows { .. } => self.add_row(sv.clone(), None, Vec::new()),
             Self::DecimalAvg(avg) => {
                 if let ScalarValue::Decimal128(v, ..) = sv {
                     avg.add(*v);
@@ -987,6 +1083,20 @@ impl AggSlot {
                 for v in other {
                     if seen.insert(v.clone()) {
                         inner.add_scalar(v);
+                    }
+                }
+            }
+            (
+                Self::DistinctRows {
+                    seen,
+                    inner,
+                    has_extra,
+                },
+                Self::DistinctRows { seen: other, .. },
+            ) => {
+                for row in other {
+                    if seen.insert(row.clone()) {
+                        replay_distinct_row(inner, row, *has_extra);
                     }
                 }
             }
@@ -1064,7 +1174,9 @@ impl AggSlot {
     pub fn finalize(&self, output_type: &DataType) -> exn::Result<ScalarValue, ExecError> {
         Ok(match self {
             Self::Extended(state) => return state.finish(output_type),
-            Self::Distinct { inner, .. } => return inner.finalize(output_type),
+            Self::Distinct { inner, .. } | Self::DistinctRows { inner, .. } => {
+                return inner.finalize(output_type)
+            }
             Self::DecimalAvg(avg) => avg.finish(),
             Self::DecimalSum { sum, seen } => {
                 if !seen {
@@ -1102,7 +1214,7 @@ impl AggSlot {
             }
             Self::SumI64 { sum, has_val } => {
                 if *has_val {
-                    ScalarValue::Int64(finish_signed_sum(*sum)?)
+                    signed_sum_scalar(*sum, output_type)?
                 } else {
                     ScalarValue::Null(output_type.clone())
                 }
@@ -1143,6 +1255,16 @@ pub(super) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
 
 fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
     i64::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
+}
+
+/// Signed SUM accumulates in `i128` and narrows to the declared result width.
+fn signed_sum_scalar(sum: i128, output_type: &DataType) -> Result<ScalarValue, ExecError> {
+    Ok(match output_type {
+        DataType::Int32 => ScalarValue::Int32(
+            i32::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))?,
+        ),
+        _ => ScalarValue::Int64(finish_signed_sum(sum)?),
+    })
 }
 
 #[inline]
@@ -2194,6 +2316,21 @@ impl TypedAccCol {
                         nulls: build_validity_from_flags(flags),
                     }))]);
                 }
+                if spec.output_type == DataType::Int32 {
+                    let mut values = MutableBuffer::with_capacity(len);
+                    for (&sum, &flag) in sums[start..end].iter().zip(flags) {
+                        values.push(if flag != 0 {
+                            i32::try_from(sum)
+                                .map_err(|_| ExecError::overflow("Integer SUM overflow"))?
+                        } else {
+                            0
+                        });
+                    }
+                    return Ok(vec![Arc::new(Vector::Flat(FlatVector::Int32 {
+                        values: values.freeze(),
+                        nulls: build_validity_from_flags(flags),
+                    }))]);
+                }
                 let mut values = MutableBuffer::with_capacity(len);
                 for (&sum, &flag) in sums[start..end].iter().zip(flags) {
                     values.push(if flag != 0 {
@@ -2792,5 +2929,48 @@ mod partial_merge_tests {
             Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap());
         let err = accs.merge_partials(&[0], &[], &[bad]).unwrap_err();
         assert!(err.message.contains("Negative partial aggregate count"));
+    }
+
+    #[test]
+    fn signed_sum_emits_its_declared_width() {
+        let spec = AggSpec {
+            func: AggFunc::Sum,
+            arg_expr: Some(goose_ir::col("v")),
+            extra_arg: None,
+            extra_type: DataType::Null,
+            filter_expr: None,
+            order_by: Default::default(),
+            input_type: DataType::Int32,
+            output_type: DataType::Int32,
+            wide_decimal_sum: false,
+            distinct: false,
+            name: "s".into(),
+        };
+        let mut slot = AggSlot::new(&spec);
+        slot.add_scalar(&ScalarValue::Int32(7));
+        slot.add_scalar(&ScalarValue::Int32(-2));
+        assert_eq!(
+            slot.finalize(&DataType::Int32).unwrap(),
+            ScalarValue::Int32(5)
+        );
+        slot.add_scalar(&ScalarValue::Int32(i32::MAX));
+        assert_eq!(
+            slot.finalize(&DataType::Int32).unwrap_err().code,
+            goose_ir::ErrorCode::Overflow
+        );
+        let col = TypedAccCol::SumI64 {
+            sums: vec![5, 0, i128::from(i32::MAX) + 1],
+            has_val: vec![1, 0, 1],
+        };
+        let out = col.emit_slice(0, 2, &spec, HashAggMode::Single).unwrap();
+        assert_eq!(out[0].data_type(), DataType::Int32);
+        assert_eq!(out[0].get_scalar(0), ScalarValue::Int32(5));
+        assert_eq!(out[0].get_scalar(1), ScalarValue::Null(DataType::Int32));
+        assert_eq!(
+            col.emit_slice(2, 1, &spec, HashAggMode::Single)
+                .unwrap_err()
+                .code,
+            goose_ir::ErrorCode::Overflow
+        );
     }
 }

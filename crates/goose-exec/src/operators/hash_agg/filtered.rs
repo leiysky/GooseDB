@@ -378,8 +378,9 @@ fn arguments_with_programs<'a>(
             .as_ref()
             .map(|pred| predicate_mask(pred, batch, &mut masks, &mut cache, specs, earlier))
             .transpose()?;
-        let extended =
-            spec.func.is_extended() && !spec.distinct && !spec.has_int_centered_stddev_state();
+        // DISTINCT extended aggregates deduplicate the argument tuple, so they need the
+        // extra argument and sort keys as well.
+        let extended = spec.func.is_extended() && !spec.has_int_centered_stddev_state();
         if extended || selected.is_some() {
             let value = |expr: Option<&Expr>, dt: &DataType| match (expr, &selected) {
                 (None, _) => Ok(Value::Literal(ScalarValue::Int64(1))),
@@ -401,7 +402,7 @@ fn arguments_with_programs<'a>(
                     .map(|expr| value(Some(expr), &spec.extra_type))
                     .transpose()?;
                 let order_keys = spec
-                    .order_by
+                    .ordering()
                     .iter()
                     .map(|s| value(Some(&s.expr), &s.expr.get_type()))
                     .collect::<exn::Result<_, ExecError>>()?;
@@ -664,20 +665,11 @@ pub(super) fn update(
                         continue;
                     }
                     let group = gids.map_or(0, |g| g[i] as usize);
-                    let AggSlot::Extended(slot) = &mut slots[group] else {
-                        unreachable!()
-                    };
-                    let v = value.scalar_at(row);
-                    let aux = extra.as_ref().map(|v| v.scalar_at(row));
-                    if order_keys.is_empty() {
-                        slot.add(&v, aux.as_ref());
-                    } else {
-                        slot.add_ordered(
-                            v,
-                            aux,
-                            order_keys.iter().map(|k| k.scalar_at(row)).collect(),
-                        );
-                    }
+                    slots[group].add_row(
+                        value.scalar_at(row),
+                        extra.as_ref().map(|v| v.scalar_at(row)),
+                        order_keys.iter().map(|k| k.scalar_at(row)).collect(),
+                    );
                 }
                 continue;
             }
