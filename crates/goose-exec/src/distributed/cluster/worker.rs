@@ -183,7 +183,15 @@ impl WorkerNode {
     ) -> exn::Result<Self, DistributedError> {
         let memory =
             MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
-        let shuffle_pool = memory.child(config.worker_inbox_limit_bytes);
+        let shuffle_limit =
+            if config.worker_inbox_limit_bytes == crate::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES {
+                config
+                    .memory_limit_bytes
+                    .unwrap_or(config.worker_inbox_limit_bytes)
+            } else {
+                config.worker_inbox_limit_bytes
+            };
+        let shuffle_pool = memory.child(shuffle_limit);
         let listener = TcpListener::bind(bind_addr).map_err(|e| {
             DistributedError::transport(format!("Worker bind error on {bind_addr}: {e}"))
         })?;
@@ -193,9 +201,12 @@ impl WorkerNode {
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(WorkerState {
             observer,
-            retained: Arc::new(crate::distributed::retained::RetainedFrames::new(
-                shuffle_pool.clone(),
-            )),
+            retained: Arc::new(
+                crate::distributed::retained::RetainedFrames::new_with_force_spill(
+                    shuffle_pool.clone(),
+                    config.shuffle_force_spill,
+                ),
+            ),
             slots: Arc::new(WorkerSlots::new(worker_capacity(
                 config.num_drivers,
                 config.memory_limit_bytes,
@@ -1198,6 +1209,78 @@ fn execute_worker_shuffle(
     let spilled = std::sync::atomic::AtomicU64::new(0);
     let files = std::sync::atomic::AtomicU64::new(0);
     let recorder = state.inbox.shuffle_profile(job_id);
+    let force_spill = state.retained.force_spill() && ctx.spill_runtime.is_some();
+    let num_spill_shards = if matches!(out.partitioning, goose_ir::Partitioning::Broadcast) {
+        1
+    } else {
+        out.target_addrs.len().max(1)
+    };
+    let attempt_writer = out
+        .attempt
+        .filter(|_| env.shuffle_writer_store.is_none())
+        .map(|attempt| {
+            state.retained.begin_attempt(
+                job_id,
+                attempt,
+                num_spill_shards,
+                ctx.spill_runtime.clone(),
+                &env.cancelled,
+            )
+        });
+    let retain_local_cb =
+        |bucket, seq: &std::sync::atomic::AtomicU64, batch: &goose_vector::RowVector| {
+            let attempt = out
+                .attempt
+                .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
+            state
+                .retained
+                .try_write_local(job_id, attempt, bucket, seq, batch, &env.cancelled)
+        };
+    let retain_cb = |bucket, seq, bytes| {
+        let outcome = if let Some(writer) = &attempt_writer {
+            let shard = out
+                .bucket_owners
+                .get(usize::from(bucket))
+                .map_or(0, |&owner| usize::from(owner));
+            writer.write(bucket, shard, seq, bytes)?
+        } else {
+            let attempt = out
+                .attempt
+                .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
+            let n = state.retained.write(
+                job_id,
+                (attempt, bucket, seq),
+                bytes,
+                ctx.spill_runtime.as_ref(),
+                &env.cancelled,
+            )?;
+            crate::distributed::retained::SpillWriteOutcome {
+                spilled_bytes: n,
+                created_file: n > 0,
+            }
+        };
+        if outcome.spilled_bytes > 0 {
+            if let Some(recorder) = &recorder {
+                let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+                    exchange: out.exchange_id,
+                    sender: Some(worker_id as u32),
+                    receiver: out.profile_receiver(usize::from(bucket)),
+                });
+                crate::metrics::shuffle::record(
+                    &peer,
+                    &[(
+                        crate::metrics::shuffle::ShuffleMetric::RetainedSpillBytes,
+                        outcome.spilled_bytes,
+                    )],
+                );
+            }
+            spilled.fetch_add(outcome.spilled_bytes, Ordering::Relaxed);
+        }
+        if outcome.created_file {
+            files.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    };
     let (mut profile, bucket_stats, sealed) = with_streaming_shuffle_with_transport(
         out,
         job_id,
@@ -1211,48 +1294,8 @@ fn execute_worker_shuffle(
             ),
             stage_limit: env.pool.limit_bytes(),
             pool: &env.pool,
-            retain_local: Some(&|bucket, seq, batch| {
-                let attempt = out
-                    .attempt
-                    .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
-                state
-                    .retained
-                    .try_write_local(job_id, attempt, bucket, seq, batch, &env.cancelled)
-            }),
-            retain: Some(&|bucket, seq, bytes| {
-                let attempt = out
-                    .attempt
-                    .ok_or_else(|| DistributedError::internal("Missing shuffle attempt"))?;
-                state
-                    .retained
-                    .write(
-                        job_id,
-                        (attempt, bucket, seq),
-                        bytes,
-                        ctx.spill_runtime.as_ref(),
-                        &env.cancelled,
-                    )
-                    .map(|n| {
-                        if n > 0 {
-                            if let Some(recorder) = &recorder {
-                                let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
-                                    exchange: out.exchange_id,
-                                    sender: Some(worker_id as u32),
-                                    receiver: out.profile_receiver(usize::from(bucket)),
-                                });
-                                crate::metrics::shuffle::record(
-                                    &peer,
-                                    &[(
-                                        crate::metrics::shuffle::ShuffleMetric::RetainedSpillBytes,
-                                        n,
-                                    )],
-                                );
-                            }
-                            spilled.fetch_add(n, Ordering::Relaxed);
-                            files.fetch_add(1, Ordering::Relaxed);
-                        }
-                    })
-            }),
+            retain_local: (!force_spill).then_some(&retain_local_cb),
+            retain: Some(&retain_cb),
             producer_worker_id: worker_id,
             shuffle_store: env.shuffle_writer_store.as_ref(),
         },
@@ -1267,6 +1310,9 @@ fn execute_worker_shuffle(
         },
         |stream| crate::engine::execute_streaming_stage(plan, ctx, stream),
     )?;
+    if let Some(writer) = attempt_writer {
+        writer.seal()?;
+    }
     profile.metrics.spilled_bytes = profile
         .metrics
         .spilled_bytes
@@ -1351,5 +1397,30 @@ mod tests {
         assert!(second.try_reserve(9 * MIB, "second").is_err());
         drop(second);
         assert_eq!(worker.state.memory.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn shuffle_pool_scales_with_stage_memory_limit_and_honors_explicit_inbox_limit() {
+        const MIB: usize = 1 << 20;
+        let host = goose_ir::GlobalContext::isolated()
+            .parallelism(4)
+            .cgroup_memory_limit_bytes(Some(16 * 1024 * MIB))
+            .build();
+        let _host = host.enter();
+        // Default worker_inbox_limit_bytes scales up to explicit stage memory (bounded by worker
+        // root).
+        let cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
+        let worker = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
+        let (_, shuffle, stage) = worker.memory_limits();
+        assert_eq!(stage, 6 * 1024 * MIB);
+        assert_eq!(shuffle, 6 * 1024 * MIB);
+
+        // Explicit non-default worker_inbox_limit_bytes is preserved verbatim.
+        let mut custom = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
+        custom.worker_inbox_limit_bytes = 256 * MIB;
+        let worker2 = WorkerNode::start("127.0.0.1:0", custom).unwrap();
+        let (_, shuffle2, stage2) = worker2.memory_limits();
+        assert_eq!(stage2, 6 * 1024 * MIB);
+        assert_eq!(shuffle2, 256 * MIB);
     }
 }

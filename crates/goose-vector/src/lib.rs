@@ -167,6 +167,7 @@ pub use source::SpillRuntime;
 pub use source::TableSource;
 pub use source::VariantLeaf;
 pub use source::WireChunkCompression;
+pub use source::WireChunkSpan;
 pub use source::WireGrantEntry;
 pub use source::WorkerStorageProvider;
 pub use source::STAGE_SOURCE_KIND_IO;

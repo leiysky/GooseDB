@@ -42,6 +42,7 @@ pub(crate) struct ResolvedWorkerConfig {
     pub(crate) threads: usize,
     pub(crate) memory_limit_bytes: Option<usize>,
     pub(crate) shuffle_inbox_limit_bytes: Option<usize>,
+    pub(crate) shuffle_force_spill: bool,
     pub(crate) idle_exit: Option<Duration>,
     drain_timeout: Duration,
 }
@@ -63,8 +64,16 @@ pub(crate) fn resolve_worker_config(
     )?
     .map(crate::config::ByteSize::as_usize)
     .transpose()?;
-    let shuffle_inbox_limit_bytes =
-        detect_cgroup_memory_limit_bytes().map(|b| derive_memory_envelope(b).1);
+    // Scale worker shuffle retention with the configured stage memory limit when set;
+    // otherwise fall back to the container memory envelope if running inside a cgroup.
+    let shuffle_inbox_limit_bytes = memory_limit_bytes
+        .or_else(|| detect_cgroup_memory_limit_bytes().map(|b| derive_memory_envelope(b).1));
+    let shuffle_force_spill = config::non_empty_env("GOOSE_SHUFFLE_FORCE_SPILL").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
     let idle_exit = resolve_idle_exit_secs(args.idle_exit_secs, file.server.idle_exit_secs)?
         .map(Duration::from_secs);
     let drain_timeout =
@@ -76,6 +85,7 @@ pub(crate) fn resolve_worker_config(
         threads,
         memory_limit_bytes,
         shuffle_inbox_limit_bytes,
+        shuffle_force_spill,
         idle_exit,
         drain_timeout,
     })
@@ -101,6 +111,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {
         exec_cfg.worker_inbox_limit_bytes = limit_bytes;
     }
+    exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
 
     let wid = args
         .id

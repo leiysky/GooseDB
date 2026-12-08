@@ -1117,6 +1117,12 @@ pub trait SpillFileWriter: Send {
 }
 
 /// Thread-safe random/sequential reader over a finalized operator spill file.
+/// Coalesced span of one or more wire chunks read in a single positional I/O call.
+pub struct WireChunkSpan {
+    pub bytes: Vec<u8>,
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
 pub trait SpillFileReader: Send + Sync {
     fn num_batches(&self) -> usize;
     /// Exact number of rows in the decoded batch, when indexed.
@@ -1143,6 +1149,21 @@ pub trait SpillFileReader: Send + Sync {
             }
         }
         exn::bail!(IoError::data_corruption("Invalid spilled wire chunk"))
+    }
+
+    /// Reads multiple opaque records written by `write_wire_chunk`, coalescing contiguous
+    /// or nearby on-disk ranges into zero-copy spans when supported by the backing reader.
+    fn read_wire_chunks(&self, indices: &[usize]) -> exn::Result<Vec<WireChunkSpan>, IoError> {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let bytes = self.read_wire_chunk(idx)?;
+            let len = bytes.len();
+            out.push(WireChunkSpan {
+                bytes,
+                ranges: std::iter::once(0..len).collect(),
+            });
+        }
+        Ok(out)
     }
 }
 

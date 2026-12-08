@@ -32,6 +32,7 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
+use goose_vector::WireChunkSpan;
 
 use crate::error::IoError;
 use crate::memory::IoMemoryCharge;
@@ -40,12 +41,19 @@ use crate::pread::PreadFile;
 /// Maximum uncompressed bytes per LZ4 compression block (`4 MiB`).
 const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
+/// Larger sequential buffer for coalesced exchange spill shards (bounded to <=8 open writers).
+const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 1024 * 1024;
+/// Bounded LRU cache of open positional readers per query spill directory. Keeps concurrent
+/// multi-partition shuffle readback free of open/close thrashing while bounding FDs.
+const MAX_READ_CACHE_FDS: usize = 16;
+const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
+const COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
 const SPILL_DIR_PREFIX: &str = ".goose-spill-";
 
 struct SpillQueryDir {
     dir: PathBuf,
-    last_read: Mutex<Option<(PathBuf, PreadFile)>>,
+    read_cache: Mutex<Vec<(PathBuf, PreadFile)>>,
     owner: Mutex<Option<SpillOwner>>,
     bytes_spilled: AtomicU64,
     live_bytes: AtomicU64,
@@ -113,16 +121,18 @@ struct ChunkIndex {
 }
 
 #[derive(Debug, Clone)]
-struct BatchIndex {
-    wire: bool,
-    rows: usize,
-    total_uncompressed_len: usize,
-    chunks: Vec<ChunkIndex>,
+enum BatchIndex {
+    Wire(ChunkIndex),
+    Rows {
+        rows: usize,
+        total_uncompressed_len: usize,
+        chunks: Vec<ChunkIndex>,
+    },
 }
 
 impl BatchIndex {
-    fn compressed_scratch_bytes(&self) -> usize {
-        self.chunks
+    fn compressed_scratch_bytes(chunks: &[ChunkIndex]) -> usize {
+        chunks
             .iter()
             .map(|c| c.compressed_len as usize)
             .max()
@@ -151,7 +161,7 @@ impl DiskSpillRuntime {
         Self {
             inner: Arc::new(SpillQueryDir {
                 dir,
-                last_read: Mutex::default(),
+                read_cache: Mutex::default(),
                 owner: Mutex::default(),
                 bytes_spilled: AtomicU64::new(0),
                 live_bytes: AtomicU64::new(0),
@@ -256,6 +266,8 @@ impl DiskSpillRuntime {
         // sequential buffer per partition and return larger frame buffers after use.
         let buffer_capacity = if budget.is_some() {
             64 << 10
+        } else if tag == "exchange" {
+            EXCHANGE_SPILL_BUF_WRITER_BYTES
         } else {
             SPILL_BUF_WRITER_BYTES
         };
@@ -317,39 +329,51 @@ struct SpillFile {
 }
 
 impl SpillFile {
-    // Consecutive blocks of a run share one descriptor. A concurrent read
-    // holds its own Arc even if another reader replaces this cache entry.
+    // Concurrent partition readers share a small bounded LRU cache of open descriptors.
+    // A concurrent read holds its own Arc even if another reader evicts its cache entry.
     fn reader(&self) -> exn::Result<PreadFile, IoError> {
-        let cache = &self.query_dir.last_read;
+        let cache = &self.query_dir.read_cache;
         {
-            let last = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((path, reader)) = last.as_ref() {
-                if path == &self.path {
-                    return Ok(reader.clone());
-                }
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
+                let entry = entries.remove(pos);
+                let reader = entry.1.clone();
+                entries.push(entry);
+                return Ok(reader);
             }
         }
         let reader = PreadFile::open(&self.path)?;
-        let previous = cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace((self.path.clone(), reader.clone()));
-        drop(previous);
+        let evicted = {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
+                let entry = entries.remove(pos);
+                let existing = entry.1.clone();
+                entries.push(entry);
+                return Ok(existing);
+            }
+            let evicted = (entries.len() >= MAX_READ_CACHE_FDS).then(|| entries.remove(0));
+            entries.push((self.path.clone(), reader.clone()));
+            evicted
+        };
+        drop(evicted);
         Ok(reader)
     }
 }
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        let mut last = self
-            .query_dir
-            .last_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if last.as_ref().is_some_and(|(path, _)| path == &self.path) {
-            *last = None;
-        }
-        drop(last);
+        let removed = {
+            let mut entries = self
+                .query_dir
+                .read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .position(|(path, _)| path == &self.path)
+                .map(|pos| entries.remove(pos))
+        };
+        drop(removed);
         if self.live_bytes != 0 {
             let n = self.live_bytes;
             let _ =
@@ -497,8 +521,7 @@ impl DiskSpillFileWriter {
         self.index_chunks_bytes = self
             .index_chunks_bytes
             .saturating_add(chunks.capacity() * size_of::<ChunkIndex>());
-        self.index.push(BatchIndex {
-            wire: false,
+        self.index.push(BatchIndex::Rows {
             rows: batch.active_rows(),
             total_uncompressed_len: total_uncompressed,
             chunks,
@@ -527,15 +550,7 @@ impl SpillFileWriter for DiskSpillFileWriter {
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill chunk exceeds u32::MAX"))?;
         let block = self.append_block(bytes, len)?;
-        self.index_chunks_bytes = self
-            .index_chunks_bytes
-            .saturating_add(size_of::<ChunkIndex>());
-        self.index.push(BatchIndex {
-            wire: true,
-            rows: 0,
-            total_uncompressed_len: bytes.len(),
-            chunks: vec![block],
-        });
+        self.index.push(BatchIndex::Wire(block));
         let written = u64::from(len);
         self.compressed_bytes += written;
         self.uncompressed_bytes += written;
@@ -571,36 +586,40 @@ impl SpillFileReader for DiskSpillFileReader {
     }
 
     fn batch_rows(&self, idx: usize) -> Option<usize> {
-        self.index
-            .get(idx)
-            .filter(|entry| !entry.wire)
-            .map(|entry| entry.rows)
+        match self.index.get(idx)? {
+            BatchIndex::Wire(_) => None,
+            BatchIndex::Rows { rows, .. } => Some(*rows),
+        }
     }
 
     fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
-        self.index
-            .get(idx)
-            .map(|entry| entry.total_uncompressed_len)
+        match self.index.get(idx)? {
+            BatchIndex::Wire(block) => Some(block.uncompressed_len as usize),
+            BatchIndex::Rows {
+                total_uncompressed_len,
+                ..
+            } => Some(*total_uncompressed_len),
+        }
     }
 
     fn read_working_bytes(&self, idx: usize) -> Option<usize> {
-        let entry = self.index.get(idx)?;
-        if entry.wire {
-            return Some(entry.total_uncompressed_len);
+        match self.index.get(idx)? {
+            BatchIndex::Wire(block) => Some(block.uncompressed_len as usize),
+            BatchIndex::Rows {
+                total_uncompressed_len,
+                chunks,
+                ..
+            } => Some(
+                total_uncompressed_len.saturating_add(BatchIndex::compressed_scratch_bytes(chunks)),
+            ),
         }
-        Some(
-            entry
-                .total_uncompressed_len
-                .saturating_add(entry.compressed_scratch_bytes()),
-        )
     }
 
     fn read_wire_chunk(&self, idx: usize) -> exn::Result<Vec<u8>, IoError> {
-        let Some(entry) = self.index.get(idx).filter(|entry| entry.wire) else {
+        let Some(BatchIndex::Wire(block)) = self.index.get(idx) else {
             exn::bail!(IoError::data_corruption("Invalid wire chunk spill index"));
         };
-        let block = &entry.chunks[0];
-        let mut bytes = vec![0; entry.total_uncompressed_len];
+        let mut bytes = vec![0; block.uncompressed_len as usize];
         {
             let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
             self.file
@@ -613,6 +632,74 @@ impl SpillFileReader for DiskSpillFileReader {
         Ok(bytes)
     }
 
+    fn read_wire_chunks(&self, indices: &[usize]) -> exn::Result<Vec<WireChunkSpan>, IoError> {
+        if indices.len() <= 1 {
+            return indices
+                .iter()
+                .map(|&idx| {
+                    let bytes = self.read_wire_chunk(idx)?;
+                    let len = bytes.len();
+                    Ok(WireChunkSpan {
+                        bytes,
+                        ranges: std::iter::once(0..len).collect(),
+                    })
+                })
+                .collect();
+        }
+        let mut blocks = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let Some(BatchIndex::Wire(block)) = self.index.get(idx) else {
+                exn::bail!(IoError::data_corruption("Invalid wire chunk spill index"));
+            };
+            blocks.push(*block);
+        }
+        let pread = self.file.reader()?;
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < blocks.len() {
+            let first = blocks[pos];
+            let span_start = first.file_offset;
+            let mut span_end = first
+                .file_offset
+                .saturating_add(u64::from(first.compressed_len));
+            let mut end = pos + 1;
+            while end < blocks.len() {
+                let next = blocks[end];
+                let next_end = next
+                    .file_offset
+                    .saturating_add(u64::from(next.compressed_len));
+                if next.file_offset < span_end
+                    || next.file_offset - span_end > COALESCE_MAX_GAP_BYTES
+                    || next_end.saturating_sub(span_start) > COALESCE_MAX_SPAN_BYTES
+                {
+                    break;
+                }
+                span_end = next_end;
+                end += 1;
+            }
+            let span_len = usize::try_from(span_end - span_start)
+                .map_err(|_| IoError::overflow("Coalesced spill read span overflow"))?;
+            let mut buf = vec![0; span_len];
+            {
+                let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                pread.read_exact_at(span_start, &mut buf)?;
+            }
+            let mut ranges = Vec::with_capacity(end - pos);
+            for block in &blocks[pos..end] {
+                let rel = (block.file_offset - span_start) as usize;
+                let len = block.uncompressed_len as usize;
+                let slice = &buf[rel..rel + len];
+                if crc32fast::hash(slice) != block.crc32 {
+                    exn::bail!(IoError::data_corruption("Spill wire chunk CRC32 mismatch"));
+                }
+                ranges.push(rel..rel + len);
+            }
+            out.push(WireChunkSpan { bytes: buf, ranges });
+            pos = end;
+        }
+        Ok(out)
+    }
+
     fn read_batch(&self, idx: usize) -> exn::Result<RowVector, IoError> {
         let Some(entry) = self.index.get(idx) else {
             exn::bail!(IoError::data_corruption(format!(
@@ -620,15 +707,20 @@ impl SpillFileReader for DiskSpillFileReader {
                 self.index.len()
             )));
         };
-        if entry.wire {
+        let BatchIndex::Rows {
+            total_uncompressed_len,
+            chunks,
+            ..
+        } = entry
+        else {
             exn::bail!(IoError::data_corruption("Expected a spilled batch"));
-        }
-        let mut slab = MutableAlignedSlab::zeroed(entry.total_uncompressed_len);
+        };
+        let mut slab = MutableAlignedSlab::zeroed(*total_uncompressed_len);
         let dst_all = slab.as_mut_slice();
         let mut dst_pos = 0usize;
-        let mut compressed = Vec::with_capacity(entry.compressed_scratch_bytes());
+        let mut compressed = Vec::with_capacity(BatchIndex::compressed_scratch_bytes(chunks));
         let pread = self.file.reader()?;
-        for chunk in &entry.chunks {
+        for chunk in chunks {
             let comp_len = chunk.compressed_len as usize;
             let ulen = chunk.uncompressed_len as usize;
             compressed.resize(comp_len, 0);
@@ -903,6 +995,42 @@ mod tests {
         drop(r2);
         assert_eq!(rt.live_bytes(), 0);
         assert_eq!(rt.bytes_spilled(), b1 + b2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coalesced_wire_chunks_read_into_zero_copy_spans_and_verify_crc32() {
+        let root = std::env::temp_dir().join(format!("goose_spill_wire_{}", crate::new_run_id()));
+        let rt = DiskSpillRuntime::new(&root);
+        let mut w = rt.create_disk_spill_file("exchange").unwrap();
+        let payloads: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i.wrapping_mul(37); 4096]).collect();
+        for p in &payloads {
+            w.write_wire_chunk(p).unwrap();
+        }
+        let r = w.finish_disk().unwrap();
+        assert_eq!(rt.files_created(), 1);
+        let spans = r.read_wire_chunks(&[0, 1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(
+            spans.len(),
+            1,
+            "contiguous chunks should coalesce into 1 read"
+        );
+        assert_eq!(spans[0].ranges.len(), 6);
+        for (i, range) in spans[0].ranges.iter().enumerate() {
+            assert_eq!(&spans[0].bytes[range.clone()], payloads[i].as_slice());
+        }
+        // Corrupt a byte inside chunk 3 and verify CRC32 fails the coalesced read.
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r.file_path())
+            .unwrap();
+        f.seek(SeekFrom::Start(4096 * 3 + 17)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        f.flush().unwrap();
+        let err = r.read_wire_chunks(&[2, 3, 4]).err().expect("corrupt chunk");
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+        drop(r);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

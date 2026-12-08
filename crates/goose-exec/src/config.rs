@@ -86,6 +86,9 @@ pub struct ExecutionConfig {
     pub hash_partitions: usize,
     pub compaction_threshold: f64,
     pub worker_inbox_limit_bytes: usize,
+    /// When true and a scratch directory is configured, force retained batch shuffle output to
+    /// spill directly to disk rather than staying hot in the worker shuffle pool.
+    pub shuffle_force_spill: bool,
     pub broadcast_threshold_bytes: u64,
     pub aqe_enabled: bool,
     pub aqe_broadcast_join_threshold_bytes: u64,
@@ -122,6 +125,9 @@ const MIN_DEFAULT_HASH_PARTITIONS: usize = 16;
 const MAX_DEFAULT_HASH_PARTITIONS: usize = 256;
 // Planning and adaptive join selection start with the same broadcast byte budget.
 const DEFAULT_BROADCAST_BYTES: u64 = 16 * 1024 * 1024;
+/// Default worker shuffle inbox/retention pool ceiling when no explicit stage memory limit or
+/// container memory envelope overrides it.
+pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
@@ -136,7 +142,8 @@ impl Default for ExecutionConfig {
                 .next_power_of_two()
                 .clamp(MIN_DEFAULT_HASH_PARTITIONS, MAX_DEFAULT_HASH_PARTITIONS),
             compaction_threshold: 0.25,
-            worker_inbox_limit_bytes: 2 * 1024 * 1024 * 1024,
+            worker_inbox_limit_bytes: DEFAULT_WORKER_INBOX_LIMIT_BYTES,
+            shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_enabled: true,
             aqe_broadcast_join_threshold_bytes: DEFAULT_BROADCAST_BYTES,

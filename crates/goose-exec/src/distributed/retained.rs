@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
+use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -30,8 +31,149 @@ use crate::distributed::protocol::ChunkPayload;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
+/// Maximum number of concurrent coalesced spill files per producer attempt (single digits per
+/// worker per exchange, aligned with 1 file per downstream consumer worker up to 8).
+pub(super) const MAX_SPILL_SHARDS: usize = 8;
+
 type FrameKey = (u64, u16, u64);
 type JobFrames = HashMap<FrameKey, Arc<Frame>>;
+
+pub(super) struct SpillWriteOutcome {
+    pub(super) spilled_bytes: u64,
+    pub(super) created_file: bool,
+}
+
+#[derive(Default)]
+struct ShardSpill {
+    writer: Option<Box<dyn SpillFileWriter>>,
+    staged: Vec<(FrameKey, usize, usize)>,
+}
+
+/// Coalesces spilled frames for a single producer stage attempt into at most `MAX_SPILL_SHARDS`
+/// sequential append-only spill files (one per target consumer partition shard) and seals them
+/// atomically before the stage commits its output.
+pub(super) struct AttemptSpillWriter<'a> {
+    retained: &'a RetainedFrames,
+    job: u64,
+    attempt: u64,
+    spill: Option<Arc<dyn SpillRuntime>>,
+    cancelled: &'a AtomicBool,
+    shards: Vec<Mutex<ShardSpill>>,
+}
+
+impl<'a> AttemptSpillWriter<'a> {
+    pub(super) fn write(
+        &self,
+        bucket: u16,
+        shard: usize,
+        seq: u64,
+        bytes: Arc<Vec<u8>>,
+    ) -> Result<SpillWriteOutcome, DistributedError> {
+        RetainedFrames::check_open(self.cancelled)?;
+        let key = (self.attempt, bucket, seq);
+        let len = bytes.len();
+        let force_spill = self.retained.force_spill && self.spill.is_some();
+        let mut reserved_err = None;
+        if !force_spill {
+            let mut reservation =
+                MemoryReservation::new(Some(self.retained.pool.clone()), "RetainedExchange");
+            match reservation.try_grow(bytes.capacity()) {
+                Ok(())
+                    if self.spill.is_none()
+                        || self.retained.pool.reserved_bytes()
+                            <= self.retained.pool.limit_bytes() / 2 =>
+                {
+                    let frame = Frame::Hot(ChunkPayload::from_owner(ChargedPayload {
+                        bytes,
+                        _reservation: reservation,
+                    }));
+                    self.retained
+                        .publish(self.job, key, frame, self.cancelled)?;
+                    return Ok(SpillWriteOutcome {
+                        spilled_bytes: 0,
+                        created_file: false,
+                    });
+                }
+                Ok(()) => drop(reservation),
+                Err(err) => {
+                    drop(reservation);
+                    reserved_err = Some(err);
+                }
+            }
+        }
+        let Some(spill) = self.spill.as_ref() else {
+            return Err(DistributedError::from_exec_value(
+                reserved_err
+                    .as_ref()
+                    .expect("hot reservation must fail when no spill runtime is present"),
+            ));
+        };
+        let shard_idx = shard % self.shards.len();
+        let mut state = self.shards[shard_idx].lock();
+        RetainedFrames::check_open(self.cancelled)?;
+        let mut created_file = false;
+        if state.writer.is_none() {
+            state.writer = Some(
+                spill
+                    .create_spill_file("exchange")
+                    .map_err(|e| DistributedError::from_io_value(&e))?,
+            );
+            created_file = true;
+        }
+        let writer = state.writer.as_mut().expect("opened shard spill writer");
+        let spilled_bytes = writer
+            .write_wire_chunk(&bytes)
+            .map_err(|e| DistributedError::from_io_value(&e))?;
+        let chunk_idx = state.staged.len();
+        state.staged.push((key, chunk_idx, len));
+        Ok(SpillWriteOutcome {
+            spilled_bytes,
+            created_file,
+        })
+    }
+
+    pub(super) fn seal(self) -> Result<(), DistributedError> {
+        let mut sealed = Vec::new();
+        for shard in self.shards {
+            let state = shard.into_inner();
+            let Some(writer) = state.writer else {
+                continue;
+            };
+            RetainedFrames::check_open(self.cancelled)?;
+            let reader: Arc<dyn SpillFileReader> = Arc::from(
+                writer
+                    .finish()
+                    .map_err(|e| DistributedError::from_io_value(&e))?,
+            );
+            sealed.push((reader, state.staged));
+        }
+        if sealed.is_empty() {
+            return Ok(());
+        }
+        let mut jobs = self.retained.jobs.lock();
+        RetainedFrames::check_open(self.cancelled)?;
+        let job_frames = jobs.entry(self.job).or_default();
+        for (reader, staged) in sealed {
+            for (key, chunk_idx, len) in staged {
+                match job_frames.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Arc::new(Frame::Spilled {
+                            reader: Arc::clone(&reader),
+                            chunk_idx,
+                            len,
+                        }));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        return Err(DistributedError::data_corruption(
+                            "Duplicate producer attempt chunk",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 enum Frame {
     Hot(ChunkPayload),
@@ -44,7 +186,8 @@ enum Frame {
         wire: Mutex<Option<Arc<Vec<u8>>>>,
     },
     Spilled {
-        reader: Box<dyn SpillFileReader>,
+        reader: Arc<dyn SpillFileReader>,
+        chunk_idx: usize,
         len: usize,
     },
 }
@@ -57,6 +200,22 @@ struct ChargedPayload<G> {
 impl<G> AsRef<[u8]> for ChargedPayload<G> {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_slice()
+    }
+}
+
+struct OwnedSpan {
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
+}
+
+struct SpanSlice {
+    span: Arc<OwnedSpan>,
+    range: std::ops::Range<usize>,
+}
+
+impl AsRef<[u8]> for SpanSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.span.bytes[self.range.clone()]
     }
 }
 
@@ -81,6 +240,7 @@ impl Drop for ReplayLease {
 
 pub(crate) struct RetainedFrames {
     pool: Arc<MemoryPool>,
+    force_spill: bool,
     jobs: Mutex<HashMap<u64, JobFrames>>,
     replays: Arc<Replays>,
 }
@@ -90,11 +250,40 @@ impl RetainedFrames {
         self.pool.limit_bytes()
     }
 
+    pub(super) fn force_spill(&self) -> bool {
+        self.force_spill
+    }
+
+    #[cfg(test)]
     pub(super) fn new(pool: Arc<MemoryPool>) -> Self {
+        Self::new_with_force_spill(pool, false)
+    }
+
+    pub(super) fn new_with_force_spill(pool: Arc<MemoryPool>, force_spill: bool) -> Self {
         Self {
             pool,
+            force_spill,
             jobs: Mutex::default(),
             replays: Arc::default(),
+        }
+    }
+
+    pub(super) fn begin_attempt<'a>(
+        &'a self,
+        job: u64,
+        attempt: u64,
+        num_shards: usize,
+        spill: Option<Arc<dyn SpillRuntime>>,
+        cancelled: &'a AtomicBool,
+    ) -> AttemptSpillWriter<'a> {
+        let count = num_shards.clamp(1, MAX_SPILL_SHARDS);
+        AttemptSpillWriter {
+            retained: self,
+            job,
+            attempt,
+            spill,
+            cancelled,
+            shards: (0..count).map(|_| Mutex::default()).collect(),
         }
     }
 
@@ -113,11 +302,17 @@ impl RetainedFrames {
         Self::check_open(cancelled)?;
         let len = bytes.len();
         let mut spilled = 0;
+        let force_spill = self.force_spill && spill.is_some();
         let mut reservation = MemoryReservation::new(Some(self.pool.clone()), "RetainedExchange");
-        let reserved = reservation.try_grow(bytes.capacity());
+        let reserved = if force_spill {
+            Ok(())
+        } else {
+            reservation.try_grow(bytes.capacity())
+        };
         // With scratch enabled, use at most half the shared worker pool for hot
         // retention. Leave room to read cold frames before this job is cleared.
-        let keep_hot = reserved.is_ok()
+        let keep_hot = !force_spill
+            && reserved.is_ok()
             && (spill.is_none() || self.pool.reserved_bytes() <= self.pool.limit_bytes() / 2);
         let frame = if keep_hot {
             Frame::Hot(ChunkPayload::from_owner(ChargedPayload {
@@ -136,9 +331,11 @@ impl RetainedFrames {
                 .write_wire_chunk(&bytes)
                 .map_err(|e| DistributedError::from_io_value(&e))?;
             Frame::Spilled {
-                reader: f
-                    .finish()
-                    .map_err(|e| DistributedError::from_io_value(&e))?,
+                reader: Arc::from(
+                    f.finish()
+                        .map_err(|e| DistributedError::from_io_value(&e))?,
+                ),
+                chunk_idx: 0,
                 len,
             }
         };
@@ -228,6 +425,14 @@ impl RetainedFrames {
             Frame::Rows { batch, .. } => Some(batch.clone()),
             _ => None,
         }
+    }
+
+    pub(super) fn has_spilled_frame(&self, job: u64, key: FrameKey) -> bool {
+        let jobs = self.jobs.lock();
+        matches!(
+            jobs.get(&job).and_then(|m| m.get(&key)).map(Arc::as_ref),
+            Some(Frame::Spilled { .. })
+        )
     }
 
     fn reserve_replay(
@@ -336,16 +541,20 @@ impl RetainedFrames {
                     _reservation: wire_charge.clone(),
                 })))
             }
-            Frame::Spilled { reader: f, len } => {
+            Frame::Spilled {
+                reader: f,
+                chunk_idx,
+                len,
+            } => {
                 // Row-only spill providers can materialize a returned binary value
                 // alongside their read workspace. Keep that copy inside the lease.
                 let peak = f
-                    .read_working_bytes(0)
+                    .read_working_bytes(*chunk_idx)
                     .unwrap_or(len.saturating_mul(2))
                     .saturating_add(*len);
                 let mut reservation = self.reserve_replay(job, key, &frame, peak)?;
                 let bytes = f
-                    .read_wire_chunk(0)
+                    .read_wire_chunk(*chunk_idx)
                     .map_err(|e| DistributedError::from_io_value(&e))?;
                 if bytes.len() != *len {
                     return Err(DistributedError::data_corruption(
@@ -362,6 +571,120 @@ impl RetainedFrames {
                 })))
             }
         }
+    }
+
+    /// Reads multiple frames for the same job, coalescing consecutive cold frames that share one
+    /// spill file into a single sequential positional read.
+    pub(super) fn read_batch(
+        &self,
+        job: u64,
+        keys: &[FrameKey],
+    ) -> Result<Vec<Option<ChunkPayload>>, DistributedError> {
+        if keys.len() <= 1 {
+            return keys.iter().map(|&k| self.read(job, k)).collect();
+        }
+        let frames: Vec<Option<Arc<Frame>>> = {
+            let jobs = self.jobs.lock();
+            match jobs.get(&job) {
+                Some(map) => keys.iter().map(|k| map.get(k).cloned()).collect(),
+                None => return Ok(vec![None; keys.len()]),
+            }
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        let mut i = 0;
+        while i < frames.len() {
+            let Some(first_frame) = frames[i].as_ref() else {
+                out.push(None);
+                i += 1;
+                continue;
+            };
+            let Frame::Spilled {
+                reader: first_reader,
+                chunk_idx: first_idx,
+                len: first_len,
+            } = first_frame.as_ref()
+            else {
+                out.push(self.read(job, keys[i])?);
+                i += 1;
+                continue;
+            };
+            // Gather consecutive spilled frames backed by the exact same spill file.
+            let mut end = i + 1;
+            let mut indices = vec![*first_idx];
+            let mut expected_lens = vec![*first_len];
+            let mut total_bytes = *first_len;
+            while end < frames.len() {
+                if let Some(next_frame) = frames[end].as_ref() {
+                    if let Frame::Spilled {
+                        reader: next_reader,
+                        chunk_idx: next_idx,
+                        len: next_len,
+                    } = next_frame.as_ref()
+                    {
+                        if Arc::ptr_eq(first_reader, next_reader)
+                            && total_bytes.saturating_add(*next_len) <= 2 * 1024 * 1024
+                        {
+                            indices.push(*next_idx);
+                            expected_lens.push(*next_len);
+                            total_bytes = total_bytes.saturating_add(*next_len);
+                            end += 1;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            if indices.len() == 1 {
+                out.push(self.read(job, keys[i])?);
+                i += 1;
+                continue;
+            }
+            // Reserve workspace for the coalesced zero-copy span inside the shuffle pool.
+            // Fall back to single-frame reads if the pool is too tight for the batch.
+            let peak = total_bytes.saturating_add(64 * 1024);
+            if peak > self.pool.limit_bytes() / 4 {
+                for &k in &keys[i..end] {
+                    out.push(self.read(job, k)?);
+                }
+                i = end;
+                continue;
+            }
+            let mut lease = self.reserve_replay(job, keys[i], first_frame, peak)?;
+            let spans = first_reader
+                .read_wire_chunks(&indices)
+                .map_err(|e| DistributedError::from_io_value(&e))?;
+            let total_ranges: usize = spans.iter().map(|s| s.ranges.len()).sum();
+            if total_ranges != expected_lens.len() {
+                return Err(DistributedError::data_corruption(
+                    "Invalid coalesced shuffle frame count",
+                ));
+            }
+            let mut len_iter = expected_lens.into_iter();
+            for span in spans {
+                let mut res = MemoryReservation::new(Some(self.pool.clone()), "RetainedReplay");
+                res.take_charge(&mut lease.memory, span.bytes.capacity())
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                let owned = Arc::new(OwnedSpan {
+                    bytes: span.bytes,
+                    _reservation: res,
+                });
+                for range in span.ranges {
+                    let expected_len = len_iter.next().expect("verified range count");
+                    if range.len() != expected_len {
+                        return Err(DistributedError::data_corruption(
+                            "Invalid retained shuffle frame length",
+                        ));
+                    }
+                    out.push(Some(ChunkPayload::from_owner(SpanSlice {
+                        span: Arc::clone(&owned),
+                        range,
+                    })));
+                }
+            }
+            drop(lease);
+            i = end;
+        }
+        Ok(out)
     }
 }
 
@@ -404,7 +727,7 @@ mod tests {
                     && path.extension().is_some_and(|ext| ext == "gsf")
             })
             .count();
-        assert!(open <= 1, "{open} open retained spill files");
+        assert!(open <= 16, "{open} open retained spill files");
         let key = (7, 1, 431);
         let inflight = store.jobs.lock()[&1][&key].clone();
         store.clear(1);
@@ -699,5 +1022,64 @@ mod tests {
         store.clear(1);
         assert_eq!(store.pool.reserved_bytes(), 0);
         assert!(store.read(1, key).unwrap().is_none());
+    }
+
+    #[test]
+    fn attempt_spill_writer_coalesces_shards_batch_reads_and_cleans_up_on_cancel() {
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        // Force spill even with a generous shuffle pool (64 MiB).
+        let pool = MemoryPool::new(64 << 20);
+        let store = RetainedFrames::new_with_force_spill(pool.clone(), true);
+        let cancelled = AtomicBool::new(false);
+
+        let writer = store.begin_attempt(1, 9, 8, Some(spill.clone()), &cancelled);
+        let mut created_files = 0usize;
+        for seq in 0..128u64 {
+            for shard in 0..8usize {
+                let bucket = (shard * 8 + (seq as usize % 8)) as u16;
+                let mut payload = vec![(shard as u8) ^ (seq as u8); 4096];
+                payload[..8].copy_from_slice(&seq.to_le_bytes());
+                let outcome = writer.write(bucket, shard, seq, Arc::new(payload)).unwrap();
+                assert!(outcome.spilled_bytes == 4096);
+                if outcome.created_file {
+                    created_files += 1;
+                }
+            }
+        }
+        // 1,024 spilled frames across 64 virtual buckets coalesce into exactly 8 shard files.
+        assert_eq!(created_files, 8);
+        assert_eq!(spill.files_created(), 8);
+        assert_eq!(pool.reserved_bytes(), 0);
+        writer.seal().unwrap();
+
+        // Coalesced batch read returns exact payloads and releases memory on drop.
+        let batch_keys: Vec<FrameKey> = (0..8u64).map(|s| (9, 0, s * 8)).collect();
+        let batch = store.read_batch(1, &batch_keys).unwrap();
+        assert_eq!(batch.len(), 8);
+        for (i, item) in batch.iter().enumerate() {
+            let bytes = item.as_ref().expect("spilled frame present");
+            let expected_seq = (i as u64) * 8;
+            assert_eq!(&bytes[..8], &expected_seq.to_le_bytes());
+            assert_eq!(bytes.len(), 4096);
+        }
+        drop(batch);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // Cancelled attempt drops partial spill files without publishing.
+        let cancel_flag = AtomicBool::new(false);
+        let aborted = store.begin_attempt(2, 10, 4, Some(spill.clone()), &cancel_flag);
+        aborted.write(0, 0, 0, Arc::new(vec![1; 512])).unwrap();
+        cancel_flag.store(true, Ordering::Release);
+        assert!(aborted.seal().is_err());
+        assert!(store.read(2, (10, 0, 0)).unwrap().is_none());
+
+        store.clear(1);
+        assert_eq!(std::fs::read_dir(disk.query_dir()).unwrap().count(), 0);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
