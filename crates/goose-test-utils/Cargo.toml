@@ -32,7 +32,8 @@ exn = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-function = { workspace = true }
-goose-io = { workspace = true }
+# `fuzz::goose_file` re-seals checksums through a `test-utils` hook.
+goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
@@ -40,5 +41,4 @@ goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
-goose-io = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true }

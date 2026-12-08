@@ -27,6 +27,11 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only hooks; production builds never enable this. `fuzz/` enables it for the in-memory
+# HTTP request parser entry point in `fuzzing`.
+test-utils = []
+
 [dependencies]
 asyncband = { workspace = true }
 blake3 = "1"

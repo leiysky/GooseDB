@@ -14,6 +14,8 @@
 
 //! Checks each reference function against the function registry on constant and column inputs.
 
+use std::cmp::Ordering;
+
 use goose_function::FuncRegistry;
 use goose_ir::scalar_fn;
 use goose_ir::DataType;
@@ -24,6 +26,7 @@ use goose_ir::ScalarValue;
 use goose_vector::Vector;
 
 use super::civil;
+use super::compare;
 use super::days_from_civil;
 use super::reference_cast;
 use crate::oracle::scalar_kernel_function;
@@ -327,6 +330,28 @@ fn comparison_functions_match_the_registry() {
     ];
     for (a, b) in pairs {
         check(NullIf, &[a, b]);
+    }
+}
+
+#[test]
+fn scale_zero_decimals_beyond_the_integer_range_compare_with_floats() {
+    let big = 10i128.pow(20);
+    for (decimal, float, expected) in [
+        (big, 1e20, Ordering::Equal),
+        (big, 1e19, Ordering::Greater),
+        (-big, -1e19, Ordering::Less),
+        (1 << 64, 2f64.powi(64), Ordering::Equal),
+        (10i128.pow(38) - 1, f64::INFINITY, Ordering::Less),
+        (big, f64::NAN, Ordering::Less),
+    ] {
+        let decimal = ScalarValue::Decimal128(decimal, 38, 0);
+        assert_eq!(
+            compare(&decimal, &f(float)),
+            Some(expected),
+            "{decimal:?} vs {float}"
+        );
+        assert_eq!(compare(&f(float), &decimal), Some(expected.reverse()));
+        check(ScalarFunc::NullIf, &[decimal, f(float)]);
     }
 }
 

@@ -340,8 +340,8 @@ fn compare(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
         _ if temporal_micros(a).is_some() => temporal_micros(a)?.cmp(&temporal_micros(b)?),
         _ => match (float(a), float(b)) {
             (Some(x), Some(y)) => float_order(x, y),
-            (None, Some(y)) => exact_float_order(exact(a)?, y),
-            (Some(x), None) => exact_float_order(exact(b)?, x).reverse(),
+            (None, Some(y)) => exact_float_order(a, y)?,
+            (Some(x), None) => exact_float_order(b, x)?.reverse(),
             (None, None) => exact_order(exact(a)?, exact(b)?),
         },
     })
@@ -377,26 +377,28 @@ fn exact_order((c1, s1): (i128, i8), (c2, s2): (i128, i8)) -> Ordering {
     split(c1, s1).cmp(&split(c2, s2))
 }
 
-/// Orders an integer exactly against a float, and a decimal as its nearest double.
-fn exact_float_order((c, s): (i128, i8), y: f64) -> Ordering {
-    if s != 0 {
+/// Orders an integer exactly against a float, and a decimal of any scale, including a scale-0
+/// coefficient beyond the integer range, as its nearest double.
+fn exact_float_order(value: &ScalarValue, y: f64) -> Option<Ordering> {
+    if let ScalarValue::Decimal128(c, _, s) = value {
         // Rust's float parser rounds decimal text to the nearest double.
         let x: f64 = format!("{c}e-{s}").parse().expect("decimal text");
-        return float_order(x, y);
+        return Some(float_order(x, y));
     }
+    let c = integer(value)?;
     // Every integer operand lies strictly inside +-2^64, where `floor` is exact.
     let limit = 2f64.powi(64);
     if y.is_nan() || y >= limit {
-        return Ordering::Less;
+        return Some(Ordering::Less);
     }
     if y <= -limit {
-        return Ordering::Greater;
+        return Some(Ordering::Greater);
     }
     let floor = y.floor();
-    match c.cmp(&(floor as i128)) {
+    Some(match c.cmp(&(floor as i128)) {
         Ordering::Equal if y > floor => Ordering::Less,
         order => order,
-    }
+    })
 }
 
 fn float_order(x: f64, y: f64) -> Ordering {

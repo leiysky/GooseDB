@@ -112,8 +112,11 @@ fn reseal_paged(image: &mut [u8], paged: &mut PagedColumnMeta) {
     ) {
         if let Ok(mut index) = PageIndex::decode(raw, paged.page_count, paged.data_len) {
             for page in &mut index.pages {
-                let start = paged.data_offset + u64::from(page.rel_offset);
-                let Some(bytes) = span(image, start, u64::from(page.compressed_len)) else {
+                let Some(bytes) = paged
+                    .data_offset
+                    .checked_add(u64::from(page.rel_offset))
+                    .and_then(|start| span(image, start, u64::from(page.compressed_len)))
+                else {
                     continue;
                 };
                 page.crc32 = crc32fast::hash(bytes);

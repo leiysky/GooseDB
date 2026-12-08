@@ -81,6 +81,7 @@ mod codec;
 mod encoding;
 mod fsst;
 mod paged;
+#[cfg(any(test, feature = "test-utils"))]
 mod reseal;
 mod schema;
 mod stripe;
@@ -119,6 +120,7 @@ use paged::PageIndex;
 use paged::PagedColumnMeta;
 use paged::V2PageDecompressor;
 use paged::V2StripeDecomp;
+#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use reseal::reseal_checksums;
 use schema::TableHll;
