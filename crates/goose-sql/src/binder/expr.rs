@@ -805,6 +805,12 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
                 let v = s.parse::<f64>().map_err(|e| {
                     SqlError::invalid_sql(format!("Invalid float literal '{s}': {e}"))
                 })?;
+                // Parsing saturates an out-of-range exponent to infinity.
+                if !v.is_finite() {
+                    exn::bail!(SqlError::overflow(format!(
+                        "Float literal '{s}' is out of range for DOUBLE"
+                    )));
+                }
                 Ok(UntypedExpr::Literal(ScalarValue::Float64(v)))
             } else {
                 let v = s.parse::<i64>().map_err(|e| {
@@ -813,9 +819,9 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
                 Ok(UntypedExpr::Literal(ScalarValue::Int64(v)))
             }
         }
-        Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) => {
-            Ok(UntypedExpr::Literal(ScalarValue::Utf8(s.clone())))
-        }
+        Value::SingleQuotedString(s)
+        | Value::EscapedStringLiteral(s)
+        | Value::DollarQuotedString(s) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(s.clone()))),
         Value::HexStringLiteral(s) => Ok(UntypedExpr::Literal(ScalarValue::Binary(
             goose_ir::types::decode_hex(s).map_err(|e| SqlError::invalid_sql(e.to_string()))?,
         ))),

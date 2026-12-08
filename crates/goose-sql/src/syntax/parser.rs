@@ -84,7 +84,7 @@ impl<'a> Grammar<'a> {
     #[stacksafe::stacksafe]
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.depth >= MAX_NESTING {
-            return Err(self.error("SQL nesting limit exceeded"));
+            return Err(SyntaxError::fatal(*self, "SQL nesting limit exceeded"));
         }
         self.depth += 1;
         let result = parse(self);

@@ -94,6 +94,7 @@ impl SqlBinder<'_> {
         self.bind_query_with_sites(query, None)
     }
 
+    #[stacksafe::stacksafe]
     fn bind_query_with_sites(
         &mut self,
         query: &Query,
@@ -384,8 +385,14 @@ impl SqlBinder<'_> {
             || bound_qualify.as_ref().is_some_and(Expr::contains_aggregate);
 
         let (projections, qualify) = if has_agg {
-            let (next_plan, projs, qualify) =
-                build_aggregate_plan(plan, grouping, proj_exprs, bound_having, bound_qualify)?;
+            let (next_plan, projs, qualify) = build_aggregate_plan(
+                plan,
+                grouping,
+                proj_exprs,
+                bound_having,
+                bound_qualify,
+                order.visible_len,
+            )?;
             plan = next_plan;
             (projs, qualify)
         } else {
@@ -588,6 +595,14 @@ fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
             exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
         }
     };
+    if select.from.is_empty()
+        && select
+            .projection
+            .iter()
+            .any(|item| matches!(item, SelectItem::Wildcard(_)))
+    {
+        exn::bail!(SqlError::invalid_sql("SELECT * requires a FROM clause"));
+    }
     Ok(distinct)
 }
 

@@ -307,7 +307,11 @@ impl SqlBinder<'_> {
             .with_global_ids();
         let aliases = alias.map_or(&[][..], |a| a.columns.as_slice());
         if aliases.len() > visible_len {
-            exn::bail!(SqlError::invalid_sql("Invalid column alias list"));
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Column alias list names {} columns, but the relation has {visible_len}",
+                aliases.len()
+            ))
+            .with_span(aliases[visible_len].name.span));
         }
         let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
         let scan = rename_table_columns(scan, aliases)?;
@@ -469,6 +473,7 @@ impl SqlBinder<'_> {
         })
     }
 
+    #[stacksafe::stacksafe]
     pub(super) fn bind_table_factor(
         &mut self,
         factor: &TableFactor,
@@ -1131,7 +1136,22 @@ pub(super) fn rename_table_columns(
     }
     let input = plan.schema();
     if names.len() > input.len() {
-        exn::bail!(SqlError::invalid_sql("Invalid column alias list"));
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Column alias list names {} columns, but the relation has {}",
+            names.len(),
+            input.len()
+        ))
+        .with_span(names[input.len()].name.span));
+    }
+    let mut declared = std::collections::HashSet::new();
+    for alias in names {
+        let name = declared_name(&alias.name);
+        if !declared.insert(name.clone()) {
+            exn::bail!(
+                SqlError::invalid_sql(format!("Duplicate column alias '{name}'"))
+                    .with_span(alias.name.span)
+            );
+        }
     }
     let mut fields = input.fields.clone();
     let mut exprs = Vec::with_capacity(fields.len());

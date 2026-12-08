@@ -299,6 +299,7 @@ macro_rules! word_choice {
     };
 }
 
+#[stacksafe::stacksafe]
 pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let Some(t) = i.peek() else {
         return Err(nom::Err::Error(i.error("Expected an expression")));

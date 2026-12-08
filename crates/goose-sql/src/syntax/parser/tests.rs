@@ -55,7 +55,7 @@ fn explain_copy_keeps_projection_precedence_and_original_spans() {
     let super::super::ddl::CopySource::Query(query) = copy.source else {
         panic!("expected COPY query")
     };
-    let SetExpr::Select(select) = *query.body else {
+    let SetExpr::Select(select) = query.body.as_ref() else {
         panic!("expected SELECT")
     };
     let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
@@ -303,7 +303,7 @@ fn explicit_aliases_disambiguate_clause_keywords() {
         let Statement::Query(q) = parse(&explicit).unwrap() else {
             panic!()
         };
-        let SetExpr::Select(s) = *q.body else {
+        let SetExpr::Select(s) = q.body.as_ref() else {
             panic!()
         };
         assert!(
@@ -423,7 +423,7 @@ fn temporal_literals_and_function_calls_have_distinct_trees() {
         let Statement::Query(q) = parse(&sql).unwrap() else {
             panic!("expected a query");
         };
-        let SetExpr::Select(s) = *q.body else {
+        let SetExpr::Select(s) = q.body.as_ref() else {
             panic!("expected SELECT");
         };
         let [SelectItem::UnnamedExpr(e)] = s.projection.as_slice() else {

@@ -304,6 +304,9 @@ pub(super) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
         .parse(i)
 }
 
+// One derived-table level spans several large parser frames; check the stack
+// within it as well as at the query boundary.
+#[stacksafe::stacksafe]
 fn group_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     let nested = production(|p| p.nested(|p| p.accept(joined)));
     let select = rule! {&#query_start ~ ^#query}.map(|(_, q)| TableWithJoins {

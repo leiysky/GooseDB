@@ -103,28 +103,24 @@ fn split_prefix_ranges(script: &str, eof: bool) -> (Vec<Range<usize>>, usize) {
                 }
                 (b'$', _) => {
                     has_sql = true;
-                    // A dollar quote tag starts with a letter or underscore, or is empty.
-                    let rest = &bytes[pos + 1..];
-                    if pos.checked_sub(1).is_none_or(|i| {
-                        let previous = bytes[i];
-                        !previous.is_ascii_alphanumeric()
-                            && !matches!(previous, b'_' | b'$')
-                            && previous.is_ascii()
-                    }) && rest
-                        .first()
-                        .is_some_and(|b| b.is_ascii_alphabetic() || matches!(*b, b'_' | b'$'))
+                    // A dollar quote tag starts with a letter or underscore, or is empty,
+                    // using the lexer's Unicode word rules.
+                    let rest = &script[pos + 1..];
+                    let tag = rest
+                        .char_indices()
+                        .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
+                        .map_or(rest.len(), |(i, _)| i);
+                    if script[..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+                        && rest[tag..].starts_with('$')
+                        && (tag == 0 || rest.starts_with(|c: char| c.is_alphabetic() || c == '_'))
                     {
-                        if let Some(end) = rest
-                            .iter()
-                            .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                        {
-                            if rest[end] == b'$' {
-                                let end = pos + end + 2;
-                                dollar = Some(&bytes[pos..end]);
-                                pos = end;
-                                continue;
-                            }
-                        }
+                        let end = pos + tag + 2;
+                        dollar = Some(&bytes[pos..end]);
+                        pos = end;
+                        continue;
                     }
                 }
                 (b';', _) => {

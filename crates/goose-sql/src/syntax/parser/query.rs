@@ -23,6 +23,7 @@ pub(super) fn expressions(i: Grammar<'_>) -> Parsed<'_, Vec<Expr>> {
 fn relations(i: Grammar<'_>) -> Parsed<'_, Vec<TableWithJoins>> {
     comma1(joined, true)(i)
 }
+#[stacksafe::stacksafe]
 fn cte(i: Grammar<'_>) -> Parsed<'_, Cte> {
     let (rest, (alias, _, hint, _, q, _)) = rule! {
         #table_alias ~ ^"AS" ~ ("NOT"? ~ "MATERIALIZED")? ~ ^"(" ~ ^#query ~ ^")" : "common table expression"
@@ -253,6 +254,7 @@ fn select_head(
     rule! {#select | #first}.parse(i)
 }
 
+#[stacksafe::stacksafe]
 fn set_atom(i: Grammar<'_>) -> Parsed<'_, SetExpr> {
     let row = || rule! {"(" ~ ^#expressions ~ ^")"}.map(|(_, r, _)| r);
     let values = rule! {"VALUES" ~ ^#comma1(row(),true)}.map(|(_, rs)| SetExpr::Values(rs));

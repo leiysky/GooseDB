@@ -404,6 +404,7 @@ pub(super) fn build_aggregate_plan(
     proj_exprs: Vec<Expr>,
     bound_having: Option<Expr>,
     bound_qualify: Option<Expr>,
+    visible_len: usize,
 ) -> exn::Result<(LogicalPlan, Vec<Expr>, Option<Expr>), SqlError> {
     let mut extracted_aggs: Vec<(ColumnId, Expr)> = Vec::new();
     let mut rewritten_projs = Vec::with_capacity(proj_exprs.len());
@@ -457,13 +458,24 @@ pub(super) fn build_aggregate_plan(
     let agg_schema = Schema::new(agg_fields);
     let resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
         let resolved = grouping.resolve(expr, &group_ids)?;
-        require_grouped(&resolved, &agg_schema, clause)?;
+        require_grouped(&resolved, &input_schema, &agg_schema, clause)?;
         Ok(resolved)
     };
     let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
     let qualify = rewritten_qualify
         .map(|q| resolve(q, "QUALIFY"))
         .transpose()?;
+
+    let mut final_projs = Vec::with_capacity(rewritten_projs.len());
+    for (idx, rp) in rewritten_projs.into_iter().enumerate() {
+        let name = rp.output_name();
+        let clause = if idx < visible_len {
+            "SELECT"
+        } else {
+            "ORDER BY"
+        };
+        final_projs.push(alias_if_renamed(resolve(rp, clause)?, &name));
+    }
 
     plan = LogicalPlan::Aggregate {
         default_groups,
@@ -480,11 +492,6 @@ pub(super) fn build_aggregate_plan(
         };
     }
 
-    let mut final_projs = Vec::with_capacity(rewritten_projs.len());
-    for rp in rewritten_projs {
-        let name = rp.output_name();
-        final_projs.push(alias_if_renamed(grouping.resolve(rp, &group_ids)?, &name));
-    }
     Ok((plan, final_projs, qualify))
 }
 
@@ -540,8 +547,14 @@ pub(in crate::binder) fn require_boolean(expr: &Expr, clause: &str) -> exn::Resu
     Ok(())
 }
 
-/// After aggregation a clause may read only grouping keys and aggregate results.
-fn require_grouped(expr: &Expr, schema: &Schema, clause: &str) -> exn::Result<(), SqlError> {
+/// After aggregation a clause may read only grouping keys and aggregate results,
+/// including through correlated references from nested subqueries.
+fn require_grouped(
+    expr: &Expr,
+    input: &Schema,
+    schema: &Schema,
+    clause: &str,
+) -> exn::Result<(), SqlError> {
     let mut ungrouped = None;
     expr.any_expr(&mut |e| match e {
         Expr::Column {
@@ -556,6 +569,12 @@ fn require_grouped(expr: &Expr, schema: &Schema, clause: &str) -> exn::Result<()
             ungrouped = Some(name.clone());
             true
         }
+        Expr::ScalarSubquery(plan)
+        | Expr::Exists { subquery: plan, .. }
+        | Expr::InSubquery { subquery: plan, .. } => {
+            ungrouped = ungrouped_outer_reference(plan, input, schema);
+            ungrouped.is_some()
+        }
         _ => false,
     });
     if let Some(name) = ungrouped {
@@ -564,6 +583,56 @@ fn require_grouped(expr: &Expr, schema: &Schema, clause: &str) -> exn::Result<()
         )));
     }
     Ok(())
+}
+
+/// Finds a correlated reference to a pre-aggregation input column that the
+/// aggregate does not output. Column ids are unique per bound relation, so the
+/// check is independent of how many subquery or LATERAL levels separate them.
+/// An outer column inside a subquery's aggregate is an aggregate argument of the
+/// outer query, which dependent-join planning reports on its own.
+#[stacksafe::stacksafe]
+fn ungrouped_outer_reference(
+    plan: &LogicalPlan,
+    input: &Schema,
+    grouped: &Schema,
+) -> Option<String> {
+    let mut aggregated = HashSet::new();
+    plan.any_expr(&mut |e| {
+        if matches!(e, Expr::Aggregate { .. }) {
+            e.any_expr(&mut |arg| {
+                if let Expr::OuterColumn { id, .. } = arg {
+                    aggregated.insert(*id);
+                }
+                false
+            });
+        }
+        false
+    });
+    let mut found = None;
+    plan.any_expr(&mut |e| match e {
+        Expr::OuterColumn {
+            id,
+            qualifier,
+            name,
+            ..
+        } if !aggregated.contains(id)
+            && input.index_of_id(*id).is_some()
+            && grouped
+                .resolve_column(*id, qualifier.as_deref(), name)
+                .is_none() =>
+        {
+            found = Some(name.clone());
+            true
+        }
+        Expr::ScalarSubquery(plan)
+        | Expr::Exists { subquery: plan, .. }
+        | Expr::InSubquery { subquery: plan, .. } => {
+            found = ungrouped_outer_reference(plan, input, grouped);
+            found.is_some()
+        }
+        _ => false,
+    });
+    found
 }
 
 fn extract_aggregates(

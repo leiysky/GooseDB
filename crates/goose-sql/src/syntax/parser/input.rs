@@ -96,6 +96,8 @@ struct Diagnostic {
 pub(super) struct SyntaxError {
     span: SourceSpan,
     detail: Option<Box<Diagnostic>>,
+    /// A resource limit, not a mismatch: no alternative production may recover from it.
+    fatal: bool,
 }
 
 impl SyntaxError {
@@ -106,6 +108,7 @@ impl SyntaxError {
                 message: Some(message),
                 ..Default::default()
             })),
+            fatal: false,
         }
     }
     fn new(i: Grammar<'_>) -> Self {
@@ -119,6 +122,13 @@ impl SyntaxError {
         Self {
             span,
             detail: i.diagnostics.then(Box::default),
+            fatal: false,
+        }
+    }
+    pub(super) fn fatal(i: Grammar<'_>, message: &'static str) -> Self {
+        Self {
+            fatal: true,
+            ..Self::message(i, message)
         }
     }
     pub(super) fn message(i: Grammar<'_>, message: &'static str) -> Self {
@@ -138,8 +148,15 @@ impl SyntaxError {
             None if detail.expected.is_empty() => "Unexpected token".into(),
             None => format!("Expected {}", detail.expected.join(" or ")),
         };
-        if !detail.context.is_empty() {
-            message.push_str(&format!(" while parsing {}", detail.context.join(" in ")));
+        // Recursive productions repeat their context once per nesting level.
+        let mut context = Vec::new();
+        for ctx in detail.context {
+            if !context.contains(&ctx) {
+                context.push(ctx);
+            }
+        }
+        if !context.is_empty() {
+            message.push_str(&format!(" while parsing {}", context.join(" in ")));
         }
         SqlError::invalid_sql(format!("SQL parse error: {message}")).at(sql, self.span)
     }
@@ -153,6 +170,9 @@ impl ParseError<Grammar<'_>> for SyntaxError {
         other
     }
     fn or(mut self, other: Self) -> Self {
+        if self.fatal != other.fatal {
+            return if self.fatal { self } else { other };
+        }
         match self.span.start.cmp(&other.span.start) {
             std::cmp::Ordering::Less => other,
             std::cmp::Ordering::Greater => self,
@@ -308,7 +328,13 @@ pub(super) fn production<'a, T>(
     mut parse: impl FnMut(&mut Grammar<'a>) -> Result<T>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, T> {
     move |mut i| {
-        let value = parse(&mut i).map_err(Err::Error)?;
+        let value = parse(&mut i).map_err(|e| {
+            if e.fatal {
+                Err::Failure(e)
+            } else {
+                Err::Error(e)
+            }
+        })?;
         Ok((i, value))
     }
 }

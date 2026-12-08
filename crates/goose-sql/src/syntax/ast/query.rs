@@ -49,6 +49,23 @@ pub enum SetExpr {
         set_quantifier: SetQuantifier,
     },
 }
+// A chain of set operators builds a left-deep tree; release it without recursion.
+impl Drop for SetExpr {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        let detach = |node: &mut SetExpr, pending: &mut Vec<SetExpr>| {
+            if let SetExpr::SetOperation { left, right, .. } = node {
+                for child in [left, right] {
+                    pending.push(std::mem::replace(&mut **child, SetExpr::Values(Vec::new())));
+                }
+            }
+        };
+        detach(self, &mut pending);
+        while let Some(mut node) = pending.pop() {
+            detach(&mut node, &mut pending);
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetOperator {
     Union,

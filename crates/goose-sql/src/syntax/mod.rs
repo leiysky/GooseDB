@@ -355,6 +355,19 @@ pub(super) fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, SqlError> {
             (input.len() - remaining.len(), kind)
         };
         let end = start + length;
+        // `1_000`, `0b1` or `2day` would otherwise read as a number and an alias.
+        if matches!(kind, Kind::Number | Kind::Hex) && sql[end..].starts_with(word_continue) {
+            let glued = sql[end..]
+                .find(|c| !word_continue(c))
+                .unwrap_or(sql.len() - end);
+            let span = SourceSpan {
+                start,
+                end: end + glued,
+            };
+            return Err(SqlError::invalid_sql("Invalid numeric literal")
+                .at(sql, span)
+                .into());
+        }
         result.push(Token {
             kind,
             text: &sql[start..end],

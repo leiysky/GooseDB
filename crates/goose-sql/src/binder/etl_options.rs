@@ -215,6 +215,26 @@ pub(crate) struct EtlOptionBuilder {
     unknown_options: BTreeMap<String, (String, SourceSpan)>,
 }
 
+/// Names the setting a table-level option assigns, so spellings that share a
+/// setting count as one option.
+fn option_slot(key: &str) -> Option<&'static str> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "format" => "format",
+        "table" => "table",
+        "profile" | "encoder_profile" => "profile",
+        "mode" | "write_mode" | "overwrite" => "mode",
+        "location" | "path" => "location",
+        "target_row_group_bytes" | "target_stripe_bytes" => "target_row_group_bytes",
+        "target_column_chunk_bytes" => "target_column_chunk_bytes",
+        "max_file_bytes" | "max_file_size_bytes" => "max_file_bytes",
+        "row_group_rows" | "stripe_rows" => "row_group_rows",
+        "compression" => "compression",
+        "format_version" | "iceberg_format_version" | "iceberg_version" => "format_version",
+        "partition_by" | "partition" => "partition_by",
+        _ => return None,
+    })
+}
+
 fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
     let val = raw.trim().parse::<u64>().map_err(|e| {
         SqlError::invalid_sql(format!(
@@ -308,6 +328,11 @@ impl EtlOptionBuilder {
                 };
             }
             "location" | "path" => {
+                if raw.trim().is_empty() {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "{ctx_name} location cannot be empty"
+                    )));
+                }
                 self.location = Some(raw.to_string());
             }
             "target_row_group_bytes" | "target_stripe_bytes" => {
@@ -387,8 +412,21 @@ impl EtlOptionBuilder {
         options: Vec<SqlOption>,
         statement: &str,
     ) -> exn::Result<(), SqlError> {
+        let mut assigned = std::collections::HashSet::new();
         for option in options {
             let key = option.key_text().into_owned();
+            if option.member.is_none() {
+                if let Some(slot) = option_slot(&key) {
+                    if !assigned.insert(slot) {
+                        let mut error = SqlError::invalid_sql(format!(
+                            "Duplicate {statement} option '{}'",
+                            key.to_ascii_lowercase()
+                        ));
+                        error.span = Some(option.span);
+                        exn::bail!(error);
+                    }
+                }
+            }
             let binding = (|| {
                 if let (Some(member), Some(setting)) = (option.member, column_setting(&option.key))
                 {

@@ -382,6 +382,7 @@ impl SqlBinder<'_> {
                 filter = goose_ir::combine_conjunction(residuals);
             }
             JoinConstraint::Using(cols) => {
+                let mut seen = HashSet::new();
                 for obj_name in cols {
                     let parts = ident_parts(obj_name);
                     let [col_name] = parts.as_slice() else {
@@ -392,6 +393,13 @@ impl SqlBinder<'_> {
                     let lc = left_scope
                         .resolve(None, *col_name)
                         .map_err(ResolveError::into_sql_error)?;
+                    if !seen.insert(lc.id) {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Column '{}' appears more than once in USING",
+                            col_name.value
+                        ))
+                        .with_span(obj_name.0.first().and_then(|id| id.span)));
+                    }
                     let rc = right_scope
                         .resolve(None, *col_name)
                         .map_err(ResolveError::into_sql_error)?;
