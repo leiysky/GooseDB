@@ -26,38 +26,86 @@ env:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Pull requests that only touch the documentation site skip the engine
+  # gates. Every gated job still runs and reports success, so the required
+  # check names (including the matrix ones) stay satisfied. Pushes to main
+  # always run everything.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # If the file list cannot be read, fall back to the full suite.
+          if ! gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > files.txt; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Site-only paths. Anything else, including workflow changes, runs the full suite.
+          if [ -s files.txt ] && ! grep -Ev '^docs/|^scripts/bench/export_site_json\.py$' files.txt > /dev/null; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Documentation-only change: engine gates skipped" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+          sed 's/^/  /' files.txt
+
   check:
+    needs: changes
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
         with:
           tool: hawkeye,cargo-deny,taplo-cli,typos-cli
-      - run: cargo x lint
-      - run: cargo x check
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo x lint
+      - name: Lint the documentation change
+        if: ${{ needs.changes.outputs.code != 'true' }}
+        run: |
+          typos
+          hawkeye check
+          cargo x policy
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo x check
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - name: Build the documentation site
         run: npm --prefix docs ci && npm --prefix docs run build
-      - run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       # The host wheel is a layout/API smoke test only: it is built against this
       # runner's glibc, so it cannot be tagged manylinux_2_28. The install gate
       # job below builds and installs the wheel the way releases are built.
       - name: Build and verify the installed Python wheel
+        if: ${{ needs.changes.outputs.code == 'true' }}
         env:
           GOOSE_LIB_PATH: ${{ github.workspace }}/target/debug/libgoose_dataframe.so
         run: |
@@ -65,9 +113,11 @@ jobs:
           scripts/verify-wheel.sh "$RUNNER_TEMP"/wheels/*.whl
           GOOSE_NO_BUNDLE_LIB=1 uv build --sdist --out-dir "$RUNNER_TEMP/sdist" python
           python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/sdist/*.tar.gz
-      - run: cargo x bench --quick
+      - if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo x bench --quick
 
   python-install-gate:
+    needs: changes
     name: Python install gate on ${{ matrix.image }}
     runs-on: ubuntu-24.04
     strategy:
@@ -75,11 +125,15 @@ jobs:
       matrix:
         image: ["debian:12", "ubuntu:22.04"]
     steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
       # Build the wheel in the same baseline the release uses, then install it
       # on distributions older than the runner: this is what keeps a newer
       # glibc from silently coming back.
       - name: Build the wheel in manylinux_2_28
+        if: ${{ needs.changes.outputs.code == 'true' }}
         shell: bash
         run: |
           docker run --rm \
@@ -100,6 +154,7 @@ jobs:
               uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist /tmp/wheels/*.whl
             '
       - name: Install and query in ${{ matrix.image }}
+        if: ${{ needs.changes.outputs.code == 'true' }}
         shell: bash
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euc '
@@ -115,6 +170,7 @@ jobs:
           '
 
   test:
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
@@ -125,26 +181,39 @@ jobs:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
       RUSTFLAGS: -D warnings
     steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Free disk for Rust test binaries
-        if: runner.os == 'Linux'
+        if: ${{ needs.changes.outputs.code == 'true' && runner.os == 'Linux' }}
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - run: rustup toolchain install "${{ matrix.rust }}" --profile minimal
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - run: cargo x test
+        if: ${{ needs.changes.outputs.code == 'true' }}
 
   allocator-arm64:
+    needs: changes
     name: Allocator policy on Linux arm64
     runs-on: ubuntu-24.04-arm
     steps:
+      - if: ${{ needs.changes.outputs.code != 'true' }}
+        run: echo "Documentation-only change, engine gate skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - run: rustup toolchain install stable --profile minimal
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - run: cargo +stable test --locked -p goose-dataframe --lib allocator::tests
+        if: ${{ needs.changes.outputs.code == 'true' }}
 
   required:
     if: ${{ always() }}
-    needs: [check, test, python-install-gate, allocator-arm64]
+    needs: [changes, check, test, python-install-gate, allocator-arm64]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass
