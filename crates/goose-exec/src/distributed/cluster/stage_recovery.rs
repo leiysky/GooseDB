@@ -453,7 +453,7 @@ impl<'a> StageRoster<'a> {
                 }
                 out.attempt = Some(attempt);
                 if replay {
-                    out.filter_key = None;
+                    out.filter_keys.clear();
                 }
                 out.local_target_idx = if out.object_store.is_none() {
                     out.target_addrs.iter().position(|target| target == &addr)
@@ -559,7 +559,7 @@ impl<'a> StageRoster<'a> {
                     output: bucket_stats
                         .iter()
                         .map(|s| BucketStat {
-                            key_range: None,
+                            key_ranges: Vec::new(),
                             ..*s
                         })
                         .collect(),

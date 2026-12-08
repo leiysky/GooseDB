@@ -104,7 +104,7 @@ pub struct ObjectStoreShuffleSpec {
 /// Per-bucket shuffle volume reported by a producer worker in `StageResult`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketStat {
-    pub key_range: Option<KeyRange>,
+    pub key_ranges: Vec<(u32, KeyRange)>,
     pub bucket_id: u16,
     pub rows: u64,
     pub bytes: u64,
@@ -134,6 +134,8 @@ impl Default for KeyRange {
 }
 
 impl KeyRange {
+    /// Maximum number of cross-stage filter columns summarized per exchange.
+    pub(crate) const MAX_FILTER_KEYS: usize = 8;
     /// A producer and its consumers agree on one bounded power-of-two word count.
     /// 1M 64-bit words (8 MiB, 67M bits) keeps large multi-million-key selective
     /// builds well below the 75% Bloom saturation cutoff while smaller builds
@@ -315,7 +317,9 @@ pub struct IncomingExchangeSpec {
 
 #[derive(Debug, Clone)]
 pub struct OutgoingExchange {
-    pub filter_key: Option<(u32, u32)>,
+    /// Columns to summarize during shuffle: `(column_slot, membership_words)`.
+    /// `membership_words == 0` tracks only `min`/`max`/presence for range bounds.
+    pub filter_keys: Vec<(u32, u32)>,
     pub attempt: Option<u64>,
     pub local_target_idx: Option<usize>,
     pub exchange_id: u64,
@@ -354,7 +358,7 @@ impl OutgoingExchange {
             .map(|b| (b as usize % num_targets) as u16)
             .collect();
         Self {
-            filter_key: None,
+            filter_keys: Vec::new(),
             attempt: None,
             local_target_idx: None,
             exchange_id,
@@ -798,7 +802,8 @@ fn read_task_path(
 fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
     w.write_slice(stats, |w, st| {
         w.write_opt(st.output.as_ref(), write_run);
-        w.write_opt(st.key_range.as_ref(), |w, key| {
+        w.write_slice(&st.key_ranges, |w, (slot, key)| {
+            w.u32(*slot);
             w.i64(key.min);
             w.i64(key.max);
             w.u64(key.mask);
@@ -829,51 +834,81 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
     // Each producer summarizes its stage once across all virtual buckets.
     let mut have_summary = false;
     r.read_vec(|r| {
-        Ok(BucketStat {
-            output: r.read_opt(read_run)?,
-            key_range: r.read_opt(|r| {
-                let min = r.i64()?;
-                let max = r.i64()?;
-                let mask = r.u64()?;
-                let capacity = r.u32()? as usize;
-                if have_summary
-                    || (mask != 0 && min > max)
-                    || capacity > KeyRange::MAX_WORDS
-                    || (capacity != 0 && !capacity.is_power_of_two())
-                {
-                    return Err(DistributedError::data_corruption(
-                        "Invalid integer membership range",
-                    )
-                    .into());
-                }
-                have_summary = true;
-                if mask == 0 {
-                    // An empty range sends no words and is never merged or converted into a
-                    // scan filter, so it must not reserve a ring from a claimed capacity.
-                    return Ok(KeyRange {
+        let output = r.read_opt(read_run)?;
+        let n_ranges = r.collection_len()?;
+        if n_ranges > KeyRange::MAX_FILTER_KEYS || (n_ranges > 0 && have_summary) {
+            return Err(
+                DistributedError::data_corruption("Invalid integer membership range").into(),
+            );
+        }
+        let mut key_ranges = Vec::with_capacity(n_ranges);
+        let mut total_capacity = 0usize;
+        if n_ranges > 0 {
+            have_summary = true;
+        }
+        for _ in 0..n_ranges {
+            let slot = r.u32()?;
+            if key_ranges.iter().any(|(seen, _)| *seen == slot) {
+                return Err(
+                    DistributedError::data_corruption("Duplicate integer membership key").into(),
+                );
+            }
+            let min = r.i64()?;
+            let max = r.i64()?;
+            let mask = r.u64()?;
+            let capacity = r.u32()? as usize;
+            if (mask != 0 && min > max)
+                || capacity > KeyRange::MAX_WORDS
+                || (capacity != 0 && !capacity.is_power_of_two())
+            {
+                return Err(
+                    DistributedError::data_corruption("Invalid integer membership range").into(),
+                );
+            }
+            if mask == 0 {
+                // An empty range sends no words and is never merged or converted into a
+                // scan filter, so it must not reserve a ring from a claimed capacity.
+                key_ranges.push((
+                    slot,
+                    KeyRange {
                         min,
                         max,
                         mask,
                         words: Vec::new(),
-                    });
-                }
-                let (start, count) = KeyRange::wire_span(min, max, mask, capacity);
-                if count > r.remaining() / 8 {
-                    return Err(
-                        DistributedError::data_corruption("Truncated integer membership").into(),
-                    );
-                }
-                let mut words = vec![0; capacity];
-                for i in 0..count {
-                    words[(start + i) & (capacity - 1)] = r.u64()?;
-                }
-                Ok(KeyRange {
+                    },
+                ));
+                continue;
+            }
+            total_capacity = total_capacity.saturating_add(capacity);
+            if total_capacity > KeyRange::MAX_WORDS {
+                return Err(DistributedError::data_corruption(
+                    "Excessive integer membership range",
+                )
+                .into());
+            }
+            let (start, count) = KeyRange::wire_span(min, max, mask, capacity);
+            if count > r.remaining() / 8 {
+                return Err(
+                    DistributedError::data_corruption("Truncated integer membership").into(),
+                );
+            }
+            let mut words = vec![0; capacity];
+            for i in 0..count {
+                words[(start + i) & (capacity - 1)] = r.u64()?;
+            }
+            key_ranges.push((
+                slot,
+                KeyRange {
                     min,
                     max,
                     mask,
                     words,
-                })
-            })?,
+                },
+            ));
+        }
+        Ok(BucketStat {
+            output,
+            key_ranges,
             bucket_id: r.u16()?,
             digest: r.u64()?,
             rows: r.u64()?,
@@ -887,7 +922,7 @@ fn write_outgoing_exchange(w: &mut BufWriter, outgoing: &Option<OutgoingExchange
         w.u32(out.local_target_idx.map_or(u32::MAX, |i| i as u32));
         w.u64(out.exchange_id);
         w.write_opt(out.attempt, |w, id| w.u64(id));
-        w.write_opt(out.filter_key, |w, (slot, words)| {
+        w.write_slice(&out.filter_keys, |w, &(slot, words)| {
             w.u32(slot);
             w.u32(words);
         });
@@ -908,16 +943,34 @@ fn read_outgoing_exchange(
         let local_idx = r.u32()?;
         let exchange_id = r.u64()?;
         let attempt = r.read_opt(BufReader::u64)?;
-        let filter_key = r.read_opt(|r| {
+        let n_keys = r.collection_len()?;
+        if n_keys > KeyRange::MAX_FILTER_KEYS {
+            return Err(DistributedError::data_corruption("Too many exchange filter keys").into());
+        }
+        let mut filter_keys = Vec::with_capacity(n_keys);
+        let mut total_words = 0usize;
+        for _ in 0..n_keys {
             let slot = r.u32()?;
             let words = r.u32()?;
+            if filter_keys.iter().any(|&(seen, _)| seen == slot) {
+                return Err(
+                    DistributedError::data_corruption("Duplicate exchange filter key").into(),
+                );
+            }
             if words != 0 && (!words.is_power_of_two() || words as usize > KeyRange::MAX_WORDS) {
                 return Err(
                     DistributedError::data_corruption("Invalid exchange filter capacity").into(),
                 );
             }
-            Ok((slot, words))
-        })?;
+            total_words = total_words.saturating_add(words as usize);
+            if total_words > KeyRange::MAX_WORDS {
+                return Err(DistributedError::data_corruption(
+                    "Excessive exchange filter capacity",
+                )
+                .into());
+            }
+            filter_keys.push((slot, words));
+        }
         let partitioning = decode_partitioning(r)?;
         let target_addrs = r.read_vec(BufReader::str)?;
         let n = target_addrs.len();
@@ -947,7 +1000,7 @@ fn read_outgoing_exchange(
         let stream_overlap = r.bool()?;
         let object_store = read_object_store_shuffle(r)?;
         Ok(OutgoingExchange {
-            filter_key,
+            filter_keys,
             attempt,
             local_target_idx: (local_idx != u32::MAX).then_some(local_idx as usize),
             exchange_id,

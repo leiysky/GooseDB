@@ -843,7 +843,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             }
         }
         let stats = vec![BucketStat {
-            key_range: Some(key.clone()),
+            key_ranges: vec![(0, key.clone())],
             bucket_id: 0,
             rows: 3,
             bytes: 24,
@@ -897,7 +897,8 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             })
         );
         assert_eq!(effective_memory_limit_bytes, Some(128 << 20));
-        let range = bucket_stats[0].key_range.take().unwrap();
+        let (slot, range) = bucket_stats[0].key_ranges.pop().unwrap();
+        assert_eq!(slot, 0);
         let Some(last) = last else {
             // An empty range never reserves its producer's ring on the receiving side.
             assert_eq!(
@@ -1057,10 +1058,13 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
         peak_memory_bytes: 0,
         effective_memory_limit_bytes: None,
         bucket_stats: vec![BucketStat {
-            key_range: Some(KeyRange {
-                words: vec![0; 64],
-                ..Default::default()
-            }),
+            key_ranges: vec![(
+                0,
+                KeyRange {
+                    words: vec![0; 64],
+                    ..Default::default()
+                },
+            )],
             bucket_id: 0,
             rows: 0,
             bytes: 0,
@@ -1088,7 +1092,194 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
     else {
         unreachable!()
     };
-    let range = bucket_stats[0].key_range.take().unwrap();
+    let (slot, range) = bucket_stats[0].key_ranges.pop().unwrap();
+    assert_eq!(slot, 0);
     assert_eq!(range.mask, 0);
     assert_eq!(range.words.capacity(), 0);
+}
+
+#[test]
+fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
+    let mut out = OutgoingExchange::for_targets(
+        7,
+        goose_ir::Partitioning::Hash(vec![goose_ir::col("a")], 4),
+        vec!["127.0.0.1:9000".into()],
+        4,
+        None,
+        false,
+    );
+    out.filter_keys = vec![(0, 64), (2, 128), (5, 0)];
+    let req = WireMessage::RunStage {
+        job_id: 1,
+        stage_id: 2,
+        worker_id: 0,
+        num_workers: 1,
+        plan: PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Default::default(),
+        },
+        stage_scans: vec![],
+        outgoing: Some(out.clone()),
+        incoming_shuffle: None,
+        incoming_exchanges: vec![],
+        stream_results: false,
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+    };
+    let WireMessage::RunStage {
+        outgoing: Some(decoded_out),
+        ..
+    } = WireMessage::decode(&req.encode()).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(decoded_out.filter_keys, vec![(0, 64), (2, 128), (5, 0)]);
+
+    // Duplicate slots or total capacity exceeding MAX_WORDS must be rejected on decode.
+    let mut dup_out = out.clone();
+    dup_out.filter_keys = vec![(1, 64), (1, 0)];
+    let dup_req = WireMessage::RunStage {
+        job_id: 1,
+        stage_id: 2,
+        worker_id: 0,
+        num_workers: 1,
+        plan: PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Default::default(),
+        },
+        stage_scans: vec![],
+        outgoing: Some(dup_out),
+        incoming_shuffle: None,
+        incoming_exchanges: vec![],
+        stream_results: false,
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+    };
+    assert!(WireMessage::decode(&dup_req.encode()).is_err());
+
+    let mut over_out = out;
+    over_out.filter_keys = vec![
+        (0, KeyRange::MAX_WORDS as u32),
+        (1, KeyRange::MAX_WORDS as u32),
+    ];
+    let over_req = WireMessage::RunStage {
+        job_id: 1,
+        stage_id: 2,
+        worker_id: 0,
+        num_workers: 1,
+        plan: PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Default::default(),
+        },
+        stage_scans: vec![],
+        outgoing: Some(over_out),
+        incoming_shuffle: None,
+        incoming_exchanges: vec![],
+        stream_results: false,
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+    };
+    assert!(WireMessage::decode(&over_req.encode()).is_err());
+
+    // BucketStat multi-key roundtrip (2 equality bitsets + 1 range-only key).
+    let mut k0 = KeyRange {
+        words: vec![0; 64],
+        ..Default::default()
+    };
+    k0.insert(10, None);
+    k0.insert(200, None);
+    let mut k2 = KeyRange {
+        words: vec![0; 64],
+        ..Default::default()
+    };
+    k2.insert(2451180, None);
+    k2.insert(2451544, None);
+    let mut k5 = KeyRange::default();
+    k5.insert(1, None);
+    k5.insert(100, None);
+    let resp = WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: ExecutionProfileNode {
+            kind: ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_ranges: vec![(0, k0.clone()), (2, k2.clone()), (5, k5.clone())],
+            bucket_id: 0,
+            rows: 2,
+            bytes: 32,
+            digest: 0,
+            output: None,
+        }],
+    };
+    let WireMessage::StageResult { bucket_stats, .. } =
+        WireMessage::decode(&resp.encode()).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(bucket_stats[0].key_ranges, vec![(0, k0), (2, k2), (5, k5)]);
+}
+
+#[test]
+fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::SortExpr;
+    use goose_ir::WindowExpr;
+    use goose_ir::WindowFunc;
+
+    let input_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let out_schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, false),
+        Field::new("rn", DataType::Int64, false),
+    ]);
+    let encode_and_decode = |order_by: Vec<SortExpr>, filter: Option<Box<goose_ir::Expr>>| {
+        let plan = PhysicalPlan::Window {
+            input: Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: input_schema.clone(),
+            }),
+            window_exprs: vec![WindowExpr {
+                func: WindowFunc::Rank,
+                args: vec![],
+                partition_by: vec![],
+                order_by,
+                frame: None,
+                filter,
+                output_name: "rn".into(),
+                data_type: DataType::Int64,
+            }],
+            partition_limit: Some(5),
+            partial: true,
+            schema: out_schema.clone(),
+        };
+        let mut w = BufWriter::new();
+        encode_physical_plan(&mut w, &plan);
+        decode_physical_plan(&mut BufReader::new(&w.buf))
+    };
+
+    // Valid ordered, unfiltered partial ranking Window roundtrips cleanly.
+    let order = vec![SortExpr::new(goose_ir::col("x"), true, false)];
+    assert!(encode_and_decode(order.clone(), None).is_ok());
+    // Empty order_by must be rejected on decode.
+    assert!(encode_and_decode(vec![], None).is_err());
+    // Filtered ranking Window must be rejected on decode.
+    assert!(encode_and_decode(order, Some(Box::new(goose_ir::lit(true)))).is_err());
 }

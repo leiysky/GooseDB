@@ -2838,3 +2838,223 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
     assert_eq!(expected_empty.len(), 1);
     assert_eq!(collect_formatted(&tcp, empty_rollup_sql), expected_empty);
 }
+
+#[test]
+fn distributed_hash_join_publishes_multi_key_and_non_equi_range_filters_for_row_group_pruning() {
+    let dir = TestDir::new("dist_multi_key_and_non_equi_rf");
+    let inv_schema = Arc::new(Schema::new(vec![
+        Field::new("inv_item_sk", DataType::Int32, false),
+        Field::new("inv_date_sk", DataType::Int32, false),
+        Field::new("inv_quantity_on_hand", DataType::Int32, true),
+    ]));
+    let cs_schema = Arc::new(Schema::new(vec![
+        Field::new("cs_item_sk", DataType::Int32, false),
+        Field::new("cs_date_sk", DataType::Int32, false),
+        Field::new("cs_quantity", DataType::Int64, true),
+        Field::new("cs_flag", DataType::Int32, false),
+    ]));
+
+    // Write `inventory` with 10 sorted date row groups (2,000 rows/RG = 20,000 rows).
+    // `inv_item_sk` spans 0..100 in EVERY row group (unsorted across RGs), while
+    // `inv_date_sk` is strictly partitioned by RG (`rg * 1000 .. rg * 1000 + 19`) and
+    // `inv_quantity_on_hand` spans 0..1000.
+    let mut inv_batches = Vec::new();
+    for rg in 0..10i32 {
+        let mut items = Vec::with_capacity(2_000);
+        let mut dates = Vec::with_capacity(2_000);
+        let mut qtys = Vec::with_capacity(2_000);
+        for i in 0..2_000i32 {
+            items.push(ScalarValue::Int32(i % 100));
+            dates.push(ScalarValue::Int32(rg * 1_000 + (i % 20)));
+            qtys.push(if i % 97 == 0 {
+                ScalarValue::Null(DataType::Int32)
+            } else {
+                ScalarValue::Int32(i % 1_000)
+            });
+        }
+        inv_batches.push(row_batch(&inv_schema, &[items, dates, qtys]));
+    }
+    let inv_path = dir.join("inventory.parquet");
+    write_parquet_file(&inv_path, &inv_schema, &inv_batches, 2_000).unwrap();
+
+    // `catalog_sales` has three partitions by `cs_flag`:
+    //   1 -> dates only in RG 3 (3000..3009) and cs_quantity in 1..=50 (5% of inv_qty)
+    //   2 -> all-NULL cs_quantity (must drop all probe rows on Inner, preserve on Left)
+    //   3 -> full range (unfiltered noise)
+    let mut cs_items = Vec::new();
+    let mut cs_dates = Vec::new();
+    let mut cs_qtys = Vec::new();
+    let mut cs_flags = Vec::new();
+    for i in 0..500i32 {
+        cs_items.push(ScalarValue::Int32(i % 100));
+        cs_dates.push(ScalarValue::Int32(3_000 + (i % 10)));
+        cs_qtys.push(ScalarValue::Int64(i64::from(1 + (i % 50))));
+        cs_flags.push(ScalarValue::Int32(1));
+    }
+    for i in 0..50i32 {
+        cs_items.push(ScalarValue::Int32(i % 100));
+        cs_dates.push(ScalarValue::Int32(3_000 + (i % 10)));
+        cs_qtys.push(ScalarValue::Null(DataType::Int64));
+        cs_flags.push(ScalarValue::Int32(2));
+    }
+    for i in 0..1_000i32 {
+        cs_items.push(ScalarValue::Int32(i % 100));
+        cs_dates.push(ScalarValue::Int32((i % 10) * 1_000 + (i % 20)));
+        cs_qtys.push(ScalarValue::Int64(i64::from(1 + (i % 900))));
+        cs_flags.push(ScalarValue::Int32(3));
+    }
+    let cs_path = dir.join("catalog_sales.parquet");
+    write_parquet_file(
+        &cs_path,
+        &cs_schema,
+        &[row_batch(
+            &cs_schema,
+            &[cs_items, cs_dates, cs_qtys, cs_flags],
+        )],
+        2_000,
+    )
+    .unwrap();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.broadcast_threshold_bytes = 0;
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg.clone());
+    local.register_parquet("inventory", vec![inv_path]).unwrap();
+    local
+        .register_parquet("catalog_sales", vec![cs_path])
+        .unwrap();
+    let tcp_cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: workers.addresses()[..4].to_vec(),
+    });
+    let mut tcp = SessionContext::with_config(tcp_cfg);
+    for (name, source) in local.catalog() {
+        tcp.register_table(name, source.clone());
+    }
+
+    let collect_tcp = |sql: &str| {
+        let (batches, profile) = tcp
+            .fixture_query(sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let rows = if batches.is_empty() {
+            Vec::new()
+        } else {
+            format_rows(concat_batches_to_rows(batches[0].schema.clone(), &batches).unwrap())
+        };
+        (rows, profile)
+    };
+
+    fn find_inv_scan(node: &goose_exec::ExecutionProfileNode) -> Option<(u64, u64)> {
+        if node.operator.contains("ScanExec (inventory)") {
+            return Some((node.metrics.morsels_processed, node.metrics.rows_out));
+        }
+        node.children.iter().find_map(find_inv_scan)
+    }
+
+    // 1. Inner join with 2 equi-keys + CAST(Int32 AS Int64) < Int64 non-equi filter.
+    let inner_sql = "SELECT inv_item_sk, inv_date_sk, COUNT(*) AS cnt, SUM(cs_quantity) AS sq \
+                     FROM inventory \
+                     JOIN catalog_sales \
+                       ON inv_item_sk = cs_item_sk \
+                      AND inv_date_sk = cs_date_sk \
+                     WHERE cs_flag = 1 \
+                       AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity \
+                     GROUP BY inv_item_sk, inv_date_sk \
+                     ORDER BY inv_item_sk, inv_date_sk";
+    let expected_inner = collect_formatted(&local, inner_sql);
+    assert!(!expected_inner.is_empty());
+    let (actual_inner, inner_prof) = collect_tcp(inner_sql);
+    assert_eq!(actual_inner, expected_inner);
+
+    let (inv_morsels, inv_rows) = inner_prof
+        .root
+        .as_ref()
+        .and_then(find_inv_scan)
+        .or_else(|| {
+            inner_prof
+                .exchange_profiles
+                .values()
+                .find_map(find_inv_scan)
+        })
+        .expect("inventory scan in distributed profile");
+    // Secondary equi-key `inv_date_sk` must prune 9 of 10 row groups, leaving only 1 morsel.
+    assert_eq!(
+        inv_morsels,
+        1,
+        "expected secondary equi-key inv_date_sk to prune 9/10 row groups, got {inv_morsels} morsels\n{}",
+        inner_prof.format_tree()
+    );
+    // Inside that 1 row group, 1,000 rows match `inv_date_sk` and all 100 `inv_item_sk` match;
+    // only the non-equi range bound `inv_quantity_on_hand <= 49` cuts 1,000 rows down to ~50-60.
+    assert!(
+        inv_rows < 150,
+        "expected multi-key + non-equi cross-stage RF to prune inventory from 20,000 rows to < 150 before shuffle, got {inv_rows}\n{}",
+        inner_prof.format_tree()
+    );
+
+    // 2. Empty build -> 0 rows with exact parity and 0 inventory rows scanned/shuffled.
+    let empty_sql = "SELECT COUNT(*) \
+                     FROM inventory \
+                     JOIN catalog_sales \
+                       ON inv_item_sk = cs_item_sk \
+                      AND inv_date_sk = cs_date_sk \
+                     WHERE cs_flag = -1 \
+                       AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity";
+    let (actual_empty, empty_prof) = collect_tcp(empty_sql);
+    assert_eq!(actual_empty, collect_formatted(&local, empty_sql));
+    let (_, empty_inv_rows) = empty_prof
+        .root
+        .as_ref()
+        .and_then(find_inv_scan)
+        .or_else(|| {
+            empty_prof
+                .exchange_profiles
+                .values()
+                .find_map(find_inv_scan)
+        })
+        .expect("inventory scan in empty build profile");
+    assert_eq!(empty_inv_rows, 0);
+
+    // 3. All-NULL build cs_quantity -> 0 matching rows, inventory pruned to 0 rows.
+    let null_sql = "SELECT COUNT(*) \
+                    FROM inventory \
+                    JOIN catalog_sales \
+                      ON inv_item_sk = cs_item_sk \
+                     AND inv_date_sk = cs_date_sk \
+                    WHERE cs_flag = 2 \
+                      AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity";
+    let (actual_null, null_prof) = collect_tcp(null_sql);
+    assert_eq!(actual_null, collect_formatted(&local, null_sql));
+    let (_, null_inv_rows) = null_prof
+        .root
+        .as_ref()
+        .and_then(find_inv_scan)
+        .or_else(|| null_prof.exchange_profiles.values().find_map(find_inv_scan))
+        .expect("inventory scan in all-null build profile");
+    assert_eq!(null_inv_rows, 0);
+
+    // 4. LEFT OUTER JOIN must preserve all inventory rows (must NOT push non-equi bound to left).
+    let left_sql = "SELECT COUNT(*), COUNT(cs_quantity) \
+                    FROM inventory \
+                    LEFT JOIN (SELECT * FROM catalog_sales WHERE cs_flag = 1) cs \
+                      ON inv_item_sk = cs_item_sk \
+                     AND inv_date_sk = cs_date_sk \
+                     AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity";
+    let (actual_left, _) = collect_tcp(left_sql);
+    assert_eq!(actual_left, collect_formatted(&local, left_sql));
+
+    // 5. RIGHT OUTER JOIN preserves all right rows (including all-NULL cs_quantity) while pruning
+    //    left.
+    let right_sql = "SELECT COUNT(*), COUNT(inv_quantity_on_hand) \
+                     FROM inventory \
+                     RIGHT JOIN (SELECT * FROM catalog_sales WHERE cs_flag IN (1, 2)) cs \
+                       ON inv_item_sk = cs_item_sk \
+                      AND inv_date_sk = cs_date_sk \
+                      AND CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity";
+    let (actual_right, _) = collect_tcp(right_sql);
+    assert_eq!(actual_right, collect_formatted(&local, right_sql));
+}

@@ -1718,10 +1718,12 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
             if partial
                 && (partition_limit.is_none_or(|k| k == 0)
                     || window_exprs.is_empty()
-                    || !window_exprs.iter().all(|w| w.func.is_rank()))
+                    || !window_exprs
+                        .iter()
+                        .all(|w| w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()))
             {
                 return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Partial Window requires a non-zero partition_limit and ranking functions",
+                    "Partial Window requires a non-zero partition_limit and ordered unfiltered ranking functions",
                 )));
             }
             let schema = decode_schema(r)?;

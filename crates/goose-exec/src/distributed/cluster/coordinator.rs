@@ -1314,17 +1314,23 @@ impl Coordinator {
         input: &PhysicalPlan,
         eid: u64,
         part: Partitioning,
-        filter_key: Option<u32>,
+        filter_keys: &[(u32, bool)],
         pipeline: Option<super::stage_dag::PipelineEdge>,
         push_estimate: Option<(u64, u64)>,
         env: &TcpExecEnv<'_>,
-    ) -> Result<KeyRange, DistributedError> {
+    ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
         let mut out =
             build_outgoing_exchange(eid, part.clone(), env.worker_addrs.to_vec(), env, false);
-        out.filter_key = filter_key.map(|slot| {
+        if !filter_keys.is_empty() {
             let rows = crate::engine::estimated_filter_rows(input, env.stages.catalog);
-            (slot, KeyRange::capacity(rows) as u32)
-        });
+            let default_words = KeyRange::capacity(rows) as u32;
+            out.filter_keys = filter_keys
+                .iter()
+                .map(|&(slot, want_membership)| {
+                    (slot, if want_membership { default_words } else { 0 })
+                })
+                .collect();
+        }
         let budget = env.direct_exchange_budget();
         let retain = env.stages.retain_after_input(input, budget);
         let paired = pipeline.is_some();
@@ -1338,10 +1344,15 @@ impl Coordinator {
         };
         let ((_, mut prof, mut bucket_stats), _) =
             Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None)?;
-        let key_range = bucket_stats
+        let key_ranges = bucket_stats
             .iter_mut()
-            .find_map(|s| s.key_range.take())
-            .unwrap_or_default();
+            .find_map(|s| (!s.key_ranges.is_empty()).then(|| std::mem::take(&mut s.key_ranges)))
+            .unwrap_or_else(|| {
+                filter_keys
+                    .iter()
+                    .map(|&(slot, _)| (slot, KeyRange::default()))
+                    .collect()
+            });
         let mut completed = CompletedExchange::from_stage_result(&part, &out, &bucket_stats);
         if let Some(estimate) = push_estimate.filter(|_| direct) {
             completed.check_direct_volume(estimate, env.worker_addrs.len(), budget);
@@ -1360,7 +1371,7 @@ impl Coordinator {
         completed.retain_next |= retain || (paired && env.stages.retain_after_input(input, budget));
         env.stages.record_exchange_profile(eid, prof);
         env.stages.record_completed_exchange(eid, completed);
-        Ok(key_range)
+        Ok(key_ranges)
     }
 
     fn can_overlap_pipeline(env: &TcpExecEnv<'_>) -> bool {
@@ -1608,7 +1619,7 @@ impl Coordinator {
                 &producer.plan,
                 producer.exchange,
                 producer.partition,
-                None,
+                &[],
                 None,
                 None,
                 &live,
@@ -1666,30 +1677,60 @@ impl Coordinator {
 
         let pool = env.stages.filter_state.lock().pool().cloned();
         let mut response_charge = MemoryReservation::new(pool, "Exchange filter responses");
-        if let Some((slot, words)) = outgoing.as_mut().and_then(|out| out.filter_key.as_mut()) {
-            if let Some(eid) = super::join_filter::key_source_exchange(stage_plan, *slot as usize) {
-                if let Some(source) = env.stages.completed_exchanges.lock().get(&eid) {
-                    *words = KeyRange::capacity(Some(source.total_rows as f64)) as u32;
+        if let Some(out) = outgoing.as_mut().filter(|out| !out.filter_keys.is_empty()) {
+            for (slot, words) in &mut out.filter_keys {
+                if *words == 0 {
+                    continue;
+                }
+                if let Some(eid) =
+                    super::join_filter::key_source_exchange(stage_plan, *slot as usize)
+                {
+                    if let Some(source) = env.stages.completed_exchanges.lock().get(&eid) {
+                        *words = KeyRange::capacity(Some(source.total_rows as f64)) as u32;
+                    }
                 }
             }
+            let total_words =
+                |keys: &[(u32, u32)]| -> usize { keys.iter().map(|&(_, w)| w as usize).sum() };
+            let shrink_largest = |keys: &mut [(u32, u32)]| -> bool {
+                if let Some((_, w)) = keys
+                    .iter_mut()
+                    .filter(|(_, w)| *w > 0)
+                    .max_by_key(|(_, w)| *w)
+                {
+                    *w /= 2;
+                    true
+                } else {
+                    false
+                }
+            };
+            while total_words(&out.filter_keys) > KeyRange::MAX_WORDS
+                && shrink_largest(&mut out.filter_keys)
+            {}
             let worker_budget = env.config.worker_inbox_limit_bytes.min(
                 env.config
                     .remote_stage_memory_limit_bytes
                     .unwrap_or(usize::MAX),
             ) / 4
                 / env.config.num_drivers.max(1);
-            while *words > 0 && (*words as usize * 8) > worker_budget {
-                *words /= 2;
-            }
+            while total_words(&out.filter_keys).saturating_mul(8) > worker_budget
+                && shrink_largest(&mut out.filter_keys)
+            {}
             // Each response can overlap its encoded frame. Merging two exact rings
             // may need a scratch ring to convert the observed keys to Bloom form.
             let copies = active_workers.saturating_mul(2).saturating_add(2);
-            while *words > 0
-                && response_charge
-                    .try_grow((*words as usize * 8).saturating_mul(copies))
-                    .is_err()
-            {
-                *words /= 2;
+            loop {
+                let tw = total_words(&out.filter_keys);
+                if tw == 0
+                    || response_charge
+                        .try_grow(tw.saturating_mul(8).saturating_mul(copies))
+                        .is_ok()
+                {
+                    break;
+                }
+                if !shrink_largest(&mut out.filter_keys) {
+                    break;
+                }
             }
         }
         let stage_t0 = Instant::now();
@@ -1712,7 +1753,17 @@ impl Coordinator {
                 // Keep the output of an interior live pair as immutable runs. Its
                 // consumer cannot be re-executed separately against drained input.
                 || ((input_plan.reserved_stage.is_some() || env.roster.owns_inboxes()) && outgoing.is_some()));
-        let merged_keys = Mutex::new(KeyRange::default());
+        let merged_keys = Mutex::new(
+            outgoing
+                .as_ref()
+                .map(|out| {
+                    out.filter_keys
+                        .iter()
+                        .map(|&(slot, _)| (slot, KeyRange::default()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
         let run = |wid, addr: &str| {
             let wt0 = Instant::now();
             let mut out_opt = outgoing.clone();
@@ -1820,8 +1871,19 @@ impl Coordinator {
                     )))
                 }
             };
-            for key in stats.iter_mut().filter_map(|stat| stat.key_range.take()) {
-                merged_keys.lock().merge(key, None);
+            let mut worker_ranges = Vec::new();
+            for stat in &mut stats {
+                if !stat.key_ranges.is_empty() {
+                    worker_ranges.extend(std::mem::take(&mut stat.key_ranges));
+                }
+            }
+            if !worker_ranges.is_empty() {
+                let mut merged = merged_keys.lock();
+                for (slot, key) in worker_ranges {
+                    if let Some((_, dst)) = merged.iter_mut().find(|(s, _)| *s == slot) {
+                        dst.merge(key, None);
+                    }
+                }
             }
             let mut sample =
                 worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
@@ -1855,14 +1917,14 @@ impl Coordinator {
         if let Some(first) = all_bucket_stats.first_mut().filter(|_| {
             outgoing
                 .as_ref()
-                .is_some_and(|out| out.filter_key.is_some())
+                .is_some_and(|out| !out.filter_keys.is_empty())
         }) {
-            let bytes = summary.words.capacity() * 8;
+            let bytes: usize = summary.iter().map(|(_, k)| k.words.capacity() * 8).sum();
             let mut state = env.stages.filter_state.lock();
             state
                 .take_charge(&mut response_charge, bytes)
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
-            first.key_range = Some(summary);
+            first.key_ranges = summary;
         }
         Ok((
             (

@@ -94,8 +94,8 @@ pub(crate) struct StreamingShuffle<'a> {
     retain_local: Option<&'a RetainLocal<'a>>,
     inline_retained: Option<&'a RetainFrame<'a>>,
     chunk_seq: &'a [AtomicU64],
-    key_range: Mutex<KeyRange>,
-    membership_words: usize,
+    key_ranges: Mutex<Vec<(u32, KeyRange)>>,
+    membership_words: Vec<usize>,
     exchange: &'a OutgoingExchange,
     producer_worker_id: usize,
     num_buckets: usize,
@@ -122,7 +122,7 @@ pub(crate) struct DriverShuffleWriter<'a> {
     pending: Vec<RowVector>,
     pending_rows: usize,
     scatter_charge: MemoryReservation,
-    key_range: KeyRange,
+    key_ranges: Vec<KeyRange>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
     chunks: Vec<Chunk>,
@@ -320,12 +320,23 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     );
     let mut summary_charge =
         MemoryReservation::new(Some(transport.pool.clone()), "Shuffle key summary");
-    let membership_words = exchange.filter_key.map_or(0, |(_, words)| words as usize);
-    let membership_words = if summary_charge.try_grow(membership_words * 8).is_ok() {
-        membership_words
-    } else {
-        0
-    };
+    let membership_words: Vec<usize> = exchange
+        .filter_keys
+        .iter()
+        .map(|&(_, words)| {
+            let w = words as usize;
+            if w > 0 && summary_charge.try_grow(w * 8).is_ok() {
+                w
+            } else {
+                0
+            }
+        })
+        .collect();
+    let initial_ranges: Vec<(u32, KeyRange)> = exchange
+        .filter_keys
+        .iter()
+        .map(|&(slot, _)| (slot, KeyRange::default()))
+        .collect();
     let result = std::thread::scope(|scope| {
         let failed = &failed;
         let error = &error;
@@ -348,7 +359,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             retain_local: transport.retain_local,
             inline_retained,
             chunk_seq: &chunk_seq,
-            key_range: Mutex::default(),
+            key_ranges: Mutex::new(initial_ranges),
             membership_words,
             exchange,
             producer_worker_id,
@@ -409,15 +420,18 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
                 (rows > 0 || bytes > 0).then_some(BucketStat {
                     bucket_id: b as u16,
                     output: None,
-                    key_range: None,
+                    key_ranges: Vec::new(),
                     digest: shuffle.bucket_digest[b].load(Ordering::Relaxed),
                     rows,
                     bytes,
                 })
             })
             .collect();
-        if let Some(stat) = stats.first_mut().filter(|_| exchange.filter_key.is_some()) {
-            stat.key_range = Some(std::mem::take(&mut *shuffle.key_range.lock()));
+        if let Some(stat) = stats
+            .first_mut()
+            .filter(|_| !exchange.filter_keys.is_empty())
+        {
+            stat.key_ranges = std::mem::take(&mut *shuffle.key_ranges.lock());
         }
         r.map(|val| (val, stats))
     });
@@ -467,10 +481,17 @@ impl StreamingShuffle<'_> {
     pub(crate) fn writer(&self) -> DriverShuffleWriter<'_> {
         let mut key_charge =
             MemoryReservation::new(Some(self.pool.clone()), "Shuffle key membership");
-        let mut key_range = KeyRange::default();
-        if key_charge.try_grow(self.membership_words * 8).is_ok() {
-            key_range.words = vec![0; self.membership_words];
-        }
+        let key_ranges: Vec<KeyRange> = self
+            .membership_words
+            .iter()
+            .map(|&words| {
+                let mut range = KeyRange::default();
+                if words > 0 && key_charge.try_grow(words * 8).is_ok() {
+                    range.words = vec![0; words];
+                }
+                range
+            })
+            .collect();
         DriverShuffleWriter {
             pending: Vec::new(),
             pending_rows: 0,
@@ -478,7 +499,7 @@ impl StreamingShuffle<'_> {
                 Some(self.scatter_pool.clone()),
                 "Shuffle scatter",
             ),
-            key_range,
+            key_ranges,
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,
@@ -679,25 +700,37 @@ impl DriverShuffleWriter<'_> {
 
     fn push_inner(&mut self, b: RowVector) -> Result<(), DistributedError> {
         let s = self.shuffle;
-        if let Some((index, _)) = s.exchange.filter_key {
+        for (&(index, _), key_range) in s.exchange.filter_keys.iter().zip(&mut self.key_ranges) {
             let column = b
                 .columns
                 .get(index as usize)
                 .ok_or_else(|| DistributedError::data_corruption("Invalid build key index"))?;
-            let mut add = |value| self.key_range.insert(value, Some(s.pool));
+            let mut add = |value| key_range.insert(value, Some(s.pool));
             match (column.as_ref(), &b.selection) {
                 (
-                    goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
-                        values,
-                        nulls: None,
-                    }),
+                    goose_vector::Vector::Flat(
+                        goose_vector::FlatVector::Int64 {
+                            values,
+                            nulls: None,
+                        }
+                        | goose_vector::FlatVector::TimestampMicros {
+                            values,
+                            nulls: None,
+                        },
+                    ),
                     None,
                 ) => values.as_slice().iter().copied().for_each(&mut add),
                 (
-                    goose_vector::Vector::Flat(goose_vector::FlatVector::Int32 {
-                        values,
-                        nulls: None,
-                    }),
+                    goose_vector::Vector::Flat(
+                        goose_vector::FlatVector::Int32 {
+                            values,
+                            nulls: None,
+                        }
+                        | goose_vector::FlatVector::Date32 {
+                            values,
+                            nulls: None,
+                        },
+                    ),
                     None,
                 ) => values
                     .as_slice()
@@ -707,13 +740,19 @@ impl DriverShuffleWriter<'_> {
                 _ => {
                     if !matches!(
                         column.data_type(),
-                        goose_ir::DataType::Int32 | goose_ir::DataType::Int64
+                        goose_ir::DataType::Int32
+                            | goose_ir::DataType::Int64
+                            | goose_ir::DataType::Date32
+                            | goose_ir::DataType::TimestampMicros
                     ) {
                         return Err(DistributedError::data_corruption("Invalid build key type"));
                     }
                     let observe = |row| match column.get_scalar(row) {
-                        goose_ir::ScalarValue::Int32(v) => add(i64::from(v)),
-                        goose_ir::ScalarValue::Int64(v) => add(v),
+                        goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
+                            add(i64::from(v))
+                        }
+                        goose_ir::ScalarValue::Int64(v)
+                        | goose_ir::ScalarValue::TimestampMicros(v) => add(v),
                         _ => {}
                     };
                     match &b.selection {
@@ -994,11 +1033,11 @@ impl DriverShuffleWriter<'_> {
 
     pub(crate) fn finish(mut self) -> exn::Result<(), ExecError> {
         self.flush_scatter().map_err(|e| self.map_shuffle_err(e))?;
-        if self.shuffle.exchange.filter_key.is_some() {
-            self.shuffle
-                .key_range
-                .lock()
-                .merge(std::mem::take(&mut self.key_range), Some(self.shuffle.pool));
+        if !self.key_ranges.is_empty() {
+            let mut shared = self.shuffle.key_ranges.lock();
+            for ((_, dst), src) in shared.iter_mut().zip(std::mem::take(&mut self.key_ranges)) {
+                dst.merge(src, Some(self.shuffle.pool));
+            }
         }
         for i in 0..self.chunks.len() {
             if let Err(e) = self.flush(i) {

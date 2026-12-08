@@ -19,7 +19,9 @@ use std::sync::mpsc;
 
 use goose_ir::Partitioning;
 
+use super::join_filter::FilterKind;
 use super::join_filter::ScanDomain;
+use super::stage_join::FilterKeySpec;
 use super::Coordinator;
 use super::StageExchanges;
 use super::TcpExecEnv;
@@ -42,7 +44,7 @@ struct StageSpec {
     partitioning: Partitioning,
     exchange: u64,
     inputs: Inputs,
-    key_slot: Option<u32>,
+    key_slots: Vec<FilterKeySpec>,
     observed_limit: Option<f64>,
     promote_from: Option<usize>,
     on_decline: Option<Alternate>,
@@ -53,7 +55,7 @@ impl StageSpec {
         !matches!(self.plan, PhysicalPlan::OrderedProducer { .. })
             && self.exchange & SHARED_EXCHANGE == 0
             && self.promote_from.is_none()
-            && self.key_slot.is_none()
+            && self.key_slots.is_empty()
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
     }
@@ -82,7 +84,7 @@ fn drains_barrier(mut plan: &PhysicalPlan) -> bool {
 struct Alternate {
     build: usize,
     promote: bool,
-    key: Option<u32>,
+    keys: Vec<FilterKeySpec>,
     filters: Vec<FilterEdge>,
 }
 
@@ -94,15 +96,17 @@ struct Inputs {
 }
 struct FilterEdge {
     producer: usize,
+    producer_slot: u32,
     scan: usize,
     column: usize,
+    kind: FilterKind,
 }
 
 #[derive(Default)]
 enum Output {
     #[default]
     Materialized,
-    Filter(ScanDomain),
+    Filters(Vec<(u32, ScanDomain)>),
     Inline(PhysicalPlan),
     Pipeline(PipelineEdge),
 }
@@ -127,8 +131,12 @@ impl Inputs {
             match p {
                 PhysicalPlan::Scan { spec } => {
                     for edge in edges.iter().filter(|edge| edge.scan == *ordinal) {
-                        if let Output::Filter(domain) = &outputs[edge.producer] {
-                            domain.attach(spec, edge.column);
+                        if let Output::Filters(domains) = &outputs[edge.producer] {
+                            if let Some((_, domain)) =
+                                domains.iter().find(|(slot, _)| *slot == edge.producer_slot)
+                            {
+                                domain.attach_kind(spec, edge.column, edge.kind);
+                            }
                         }
                     }
                     *ordinal += 1;
@@ -169,7 +177,7 @@ pub(super) struct StageDag {
     stages: Vec<StageSpec>,
     definitions: Vec<Definition>,
     local_ctes: Vec<PhysicalCteDef>,
-    scan_edges: HashMap<usize, Vec<(usize, usize)>>,
+    scan_edges: HashMap<usize, Vec<(usize, u32, usize, FilterKind)>>,
 }
 
 enum Definition {
@@ -267,7 +275,7 @@ impl StageDag {
         match node {
             PhysicalPlan::OrderedProducer { .. } => {}
             PhysicalPlan::Exchange { .. } => {
-                self.emit(node, inputs, None, None, None, None, false, build)?;
+                self.emit(node, inputs, None, Vec::new(), None, None, false, build)?;
             }
             PhysicalPlan::CteRef { id, .. } => {
                 let id = *id as usize;
@@ -300,7 +308,7 @@ impl StageDag {
                     node,
                     inputs,
                     Some(Partitioning::RoundRobin(build.workers)),
-                    None,
+                    Vec::new(),
                     None,
                     None,
                     true,
@@ -310,11 +318,13 @@ impl StageDag {
             }
             PhysicalPlan::Scan { spec } => {
                 if let Some(edges) = self.scan_edges.remove(&super::stage_join::scan_id(spec)) {
-                    for (stage, col) in edges {
+                    for (stage, producer_slot, col, kind) in edges {
                         inputs.filter_edges.push(FilterEdge {
                             producer: stage,
+                            producer_slot,
                             scan: inputs.scans,
                             column: col,
+                            kind,
                         });
                     }
                 }
@@ -352,37 +362,53 @@ impl StageDag {
                         producer,
                         inputs,
                         edge.partition,
-                        edge.key,
+                        edge.keys,
                         edge.observed_limit,
                         None,
                         false,
                         build,
                     )?;
-                    for (id, col) in edge.targets {
-                        self.scan_edges.entry(id).or_default().push((stage, col));
+                    for target in edge.targets {
+                        self.scan_edges.entry(target.scan_id).or_default().push((
+                            stage,
+                            target.producer_slot,
+                            target.column,
+                            target.kind,
+                        ));
                     }
                     if edge.promote {
-                        self.emit(peer, inputs, None, None, None, Some(stage), false, build)?;
+                        self.emit(
+                            peer,
+                            inputs,
+                            None,
+                            Vec::new(),
+                            None,
+                            Some(stage),
+                            false,
+                            build,
+                        )?;
                     } else if let Some(fallback) = edge.fallback {
                         let right =
-                            self.emit(peer, inputs, None, None, None, None, false, build)?;
+                            self.emit(peer, inputs, None, Vec::new(), None, None, false, build)?;
                         let left = &mut self.stages[stage];
                         let route =
                             fallback.route(&mut left.plan, build.tcp.expect("TCP filter edge"));
-                        if route.promote || route.key.is_some() {
+                        if route.promote || !route.keys.is_empty() {
                             let mut ordinal = 0;
                             let mut filters = Vec::new();
                             left.plan.visit(&mut |p| {
                                 if let PhysicalPlan::Scan { spec } = p {
                                     let id = super::stage_join::scan_id(spec);
                                     filters.extend(
-                                        route.targets.iter().filter(|(scan, _)| *scan == id).map(
-                                            |(_, column)| FilterEdge {
+                                        route.targets.iter().filter(|t| t.scan_id == id).map(|t| {
+                                            FilterEdge {
                                                 producer: right,
+                                                producer_slot: t.producer_slot,
                                                 scan: ordinal,
-                                                column: *column,
-                                            },
-                                        ),
+                                                column: t.column,
+                                                kind: t.kind,
+                                            }
+                                        }),
                                     );
                                     ordinal += 1;
                                 }
@@ -390,13 +416,13 @@ impl StageDag {
                             left.on_decline = Some(Alternate {
                                 build: right,
                                 promote: route.promote,
-                                key: route.key,
+                                keys: route.keys,
                                 filters,
                             });
                         }
                     } else if let Some(witness) = witness {
                         let consumer =
-                            self.emit(peer, inputs, None, None, None, None, false, build)?;
+                            self.emit(peer, inputs, None, Vec::new(), None, None, false, build)?;
                         self.stages[consumer].witness =
                             Some((self.stages[stage].exchange, witness));
                     } else {
@@ -454,7 +480,7 @@ impl StageDag {
         node: &mut PhysicalPlan,
         parent: &mut Inputs,
         extra: Option<Partitioning>,
-        key_slot: Option<u32>,
+        key_slots: Vec<FilterKeySpec>,
         observed_limit: Option<f64>,
         promote_from: Option<usize>,
         shared: bool,
@@ -496,7 +522,7 @@ impl StageDag {
             partitioning: part,
             exchange,
             inputs,
-            key_slot,
+            key_slots,
             observed_limit,
             promote_from,
             on_decline: None,
@@ -734,10 +760,13 @@ impl StageDag {
                             .filter_edges
                             .iter()
                             .filter_map(|edge| match &outputs[edge.producer] {
-                                Output::Filter(domain) => {
-                                    domain.attach(&mut scan, edge.column);
-                                    Some(domain)
-                                }
+                                Output::Filters(domains) => domains
+                                    .iter()
+                                    .find(|(slot, _)| *slot == edge.producer_slot)
+                                    .map(|(_, domain)| {
+                                        domain.attach_kind(&mut scan, edge.column, edge.kind);
+                                        domain
+                                    }),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
@@ -855,18 +884,26 @@ impl StageDag {
                         exchange: stage.exchange,
                     }));
                 }
-                let slot = stage.key_slot.filter(|_| publish);
-                let key = Coordinator::run_and_record_exchange(
+                let filter_keys: Vec<(u32, bool)> = if publish {
+                    stage
+                        .key_slots
+                        .iter()
+                        .map(|k| (k.slot, k.want_membership))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let keys = Coordinator::run_and_record_exchange(
                     &plan,
                     stage.exchange,
                     stage.partitioning,
-                    slot,
+                    &filter_keys,
                     pipeline,
                     pushes.get(&stage.exchange).copied(),
                     env,
                 )?;
-                Ok(if slot.is_some() {
-                    Output::Filter(key.into())
+                Ok(if !filter_keys.is_empty() {
+                    Output::Filters(keys.into_iter().map(|(s, k)| (s, k.into())).collect())
                 } else {
                     Output::Materialized
                 })
@@ -975,9 +1012,9 @@ impl StageDag {
                             let build = stages[fallback.build]
                                 .as_mut()
                                 .expect("right build awaits left decision");
-                            build.key_slot = fallback.key;
+                            build.key_slots = fallback.keys;
                             stage.observed_limit = None;
-                            stage.key_slot = None;
+                            stage.key_slots.clear();
                             stage.promote_from = fallback.promote.then_some(fallback.build);
                             stage.inputs.filter_edges.extend(fallback.filters);
                             stages[i] = Some(stage);
@@ -1108,7 +1145,7 @@ mod tests {
             inputs: Default::default(),
             pipeline_source: None,
             pipeline: None,
-            key_slot: None,
+            key_slots: Vec::new(),
             observed_limit: None,
             promote_from: None,
             on_decline: None,
@@ -1119,7 +1156,10 @@ mod tests {
         };
         graph.stages[1].on_decline = Some(Alternate {
             build: 0,
-            key: Some(2),
+            keys: vec![FilterKeySpec {
+                slot: 2,
+                want_membership: true,
+            }],
             promote: true,
             filters: vec![],
         });

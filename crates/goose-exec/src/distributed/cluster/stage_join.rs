@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
@@ -19,6 +20,7 @@ use goose_ir::TableScanSpec;
 
 use super::join_filter;
 use super::TcpExecEnv;
+use crate::distributed::protocol::KeyRange;
 use crate::planner::properties::probe_columns;
 use crate::planner::PhysicalPlan as P;
 
@@ -29,10 +31,93 @@ pub(super) fn scan_id(spec: &TableScanSpec) -> usize {
     std::ptr::from_ref(spec) as usize
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FilterKeySpec {
+    pub slot: u32,
+    pub want_membership: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScanTarget {
+    pub scan_id: usize,
+    pub column: usize,
+    pub producer_slot: u32,
+    pub kind: join_filter::FilterKind,
+}
+
+pub(super) fn register_filter_key(
+    keys: &mut Vec<FilterKeySpec>,
+    slot: u32,
+    want_membership: bool,
+) -> bool {
+    if let Some(existing) = keys.iter_mut().find(|k| k.slot == slot) {
+        existing.want_membership |= want_membership;
+        return true;
+    }
+    if keys.len() >= KeyRange::MAX_FILTER_KEYS {
+        return false;
+    }
+    keys.push(FilterKeySpec {
+        slot,
+        want_membership,
+    });
+    true
+}
+
+fn collect_targets(
+    consumer: &mut P,
+    eq_slots: &[(usize, usize)],
+    bounds: &[(usize, usize, BinaryOp)],
+    unfiltered_rows: Option<f64>,
+    allow_bounds_without_eq: bool,
+    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> (Vec<FilterKeySpec>, Vec<ScanTarget>) {
+    let mut keys = Vec::new();
+    let mut targets = Vec::new();
+    for &(consumer_slot, producer_slot) in eq_slots {
+        let Ok(prod) = u32::try_from(producer_slot) else {
+            continue;
+        };
+        let mut found = probe_columns(consumer, consumer_slot, true, false, catalog);
+        if let Some(rows) = unfiltered_rows {
+            join_filter::retain_selective_targets(&mut found, rows, catalog);
+        }
+        if !found.is_empty() && register_filter_key(&mut keys, prod, true) {
+            for (spec, column) in found {
+                targets.push(ScanTarget {
+                    scan_id: scan_id(spec),
+                    column,
+                    producer_slot: prod,
+                    kind: join_filter::FilterKind::Equality,
+                });
+            }
+        }
+    }
+    if allow_bounds_without_eq || !targets.is_empty() {
+        for &(consumer_slot, producer_slot, op) in bounds {
+            let Ok(prod) = u32::try_from(producer_slot) else {
+                continue;
+            };
+            let found = probe_columns(consumer, consumer_slot, true, false, catalog);
+            if !found.is_empty() && register_filter_key(&mut keys, prod, false) {
+                for (spec, column) in found {
+                    targets.push(ScanTarget {
+                        scan_id: scan_id(spec),
+                        column,
+                        producer_slot: prod,
+                        kind: join_filter::FilterKind::RangeBound(op),
+                    });
+                }
+            }
+        }
+    }
+    (keys, targets)
+}
+
 pub(super) struct JoinEdge {
     pub from_left: bool,
-    pub key: Option<u32>,
-    pub targets: Vec<(usize, usize)>,
+    pub keys: Vec<FilterKeySpec>,
+    pub targets: Vec<ScanTarget>,
     pub partition: Option<Partitioning>,
     pub promote: bool,
     pub keep_peer: bool,
@@ -44,36 +129,40 @@ pub(super) struct JoinEdge {
 /// left publication is declined on the actual predecessor cardinality.
 pub(super) struct RightBuild {
     pub promote: bool,
-    slots: Option<(usize, usize)>,
+    eq_slots: Vec<(usize, usize)>,
+    bounds: Vec<(usize, usize, BinaryOp)>,
     unfiltered_rows: Option<f64>,
 }
 
 impl RightBuild {
     pub(super) fn route(&self, probe: &mut P, env: &TcpExecEnv<'_>) -> JoinEdge {
-        let Some((left, right)) = self.slots else {
-            return JoinEdge::new(false, None, Vec::new(), self.promote, true);
-        };
-        let mut targets = probe_columns(probe, left, true, false, env.stages.catalog);
-        if let Some(rows) = self.unfiltered_rows {
-            join_filter::retain_selective_targets(&mut targets, rows, env.stages.catalog);
+        if self.eq_slots.is_empty() && self.bounds.is_empty() {
+            return JoinEdge::new(false, Vec::new(), Vec::new(), self.promote, true);
         }
-        let key = u32::try_from(right).ok().filter(|_| !targets.is_empty());
-        JoinEdge::new(false, key, targets, self.promote, true)
+        let (keys, targets) = collect_targets(
+            probe,
+            &self.eq_slots,
+            &self.bounds,
+            self.unfiltered_rows,
+            self.unfiltered_rows.is_none() || self.promote,
+            env.stages.catalog,
+        );
+        JoinEdge::new(false, keys, targets, self.promote, true)
     }
 }
 
 impl JoinEdge {
     pub(super) fn new(
         from_left: bool,
-        key: Option<u32>,
-        targets: Vec<(&mut TableScanSpec, usize)>,
+        keys: Vec<FilterKeySpec>,
+        targets: Vec<ScanTarget>,
         promote: bool,
         keep_peer: bool,
     ) -> Self {
         Self {
             from_left,
-            key,
-            targets: targets.into_iter().map(|(s, i)| (scan_id(s), i)).collect(),
+            keys,
+            targets,
             partition: None,
             promote,
             keep_peer,
@@ -123,7 +212,8 @@ enum Producer {
 fn selective(
     producer: &mut P,
     consumer: &mut P,
-    (from, to): (usize, usize),
+    eq_slots: &[(usize, usize)],
+    bounds: &[(usize, usize, BinaryOp)],
     side: Producer,
     incoming: &impl Fn(&TableScanSpec) -> bool,
     env: &TcpExecEnv<'_>,
@@ -201,13 +291,13 @@ fn selective(
         }
         Some(part)
     };
-    let targets = probe_columns(consumer, to, true, false, catalog);
+    let (keys, targets) = collect_targets(consumer, eq_slots, bounds, None, true, catalog);
     if targets.is_empty() {
         return None;
     }
     let mut edge = JoinEdge::new(
         matches!(side, Producer::Left { .. }),
-        Some(u32::try_from(from).ok()?),
+        keys,
         targets,
         matches!(side, Producer::Right { promote: true }),
         true,
@@ -229,6 +319,7 @@ pub(super) fn join_edge(
         join_type,
         on,
         null_equals_null,
+        filter,
         ..
     } = plan
     else {
@@ -247,27 +338,42 @@ pub(super) fn join_edge(
             return Some(edge);
         }
     }
-    let slots = join_filter::slots(left, right, on, null_equals_null);
+    let eq_slots = join_filter::all_slots(left, right, on, null_equals_null);
+    let bounds = join_filter::residual_bounds(left, right, on, filter.as_ref());
+    let right_can_filter = matches!(
+        join_type,
+        JoinType::Inner | JoinType::LeftSemi | JoinType::Right
+    );
     let right_build = |right: &P| RightBuild {
         promote: can_broadcast && (preserved || *join_type == JoinType::Inner),
-        slots: slots.filter(|_| {
-            matches!(
-                join_type,
-                JoinType::Inner | JoinType::LeftSemi | JoinType::Right
-            )
-        }),
+        eq_slots: if right_can_filter {
+            eq_slots.clone()
+        } else {
+            Vec::new()
+        },
+        bounds: if right_can_filter {
+            bounds.clone()
+        } else {
+            Vec::new()
+        },
         unfiltered_rows: if crate::engine::plan_has_filter_or_reduction(right) {
             None
         } else {
             crate::engine::estimated_filter_rows(right, env.stages.catalog)
         },
     };
-    if let Some((l, r)) = slots {
+    if !eq_slots.is_empty() || !bounds.is_empty() {
         if rh && (preserved || *join_type == JoinType::Inner) {
+            let flipped_eq: Vec<_> = eq_slots.iter().map(|&(l, r)| (r, l)).collect();
+            let flipped_bounds: Vec<_> = bounds
+                .iter()
+                .map(|&(l, r, op)| (r, l, op.flip_comparison().expect("inequality")))
+                .collect();
             if let Some(mut edge) = selective(
                 left,
                 right,
-                (l, r),
+                &flipped_eq,
+                &flipped_bounds,
                 Producer::Left { preserved },
                 incoming,
                 env,
@@ -278,17 +384,12 @@ pub(super) fn join_edge(
                 return Some(edge);
             }
         }
-        if lh
-            && !rh
-            && matches!(
-                join_type,
-                JoinType::Inner | JoinType::LeftSemi | JoinType::Right
-            )
-        {
+        if lh && !rh && right_can_filter {
             if let Some(edge) = selective(
                 right,
                 left,
-                (r, l),
+                &eq_slots,
+                &bounds,
                 Producer::Right {
                     promote: can_broadcast && *join_type != JoinType::Right,
                 },
@@ -301,7 +402,7 @@ pub(super) fn join_edge(
     }
     if lh && rh {
         let edge = right_build(right).route(left, env);
-        return (edge.promote || edge.key.is_some()).then_some(edge);
+        return (edge.promote || !edge.keys.is_empty()).then_some(edge);
     }
     if !matches!(
         right.as_ref(),
@@ -317,28 +418,31 @@ pub(super) fn join_edge(
             .config
             .aqe_target_stage_bytes_per_worker
             .saturating_mul(env.worker_addrs.len() as u64);
-        if let Some((slot, targets)) = join_filter::reversed_broadcast_targets(
+        if let Some((slot, keys, targets)) = join_filter::reversed_broadcast_targets(
             left,
             right,
             on,
             null_equals_null,
+            filter.as_ref(),
             env.stages.catalog,
             threshold,
         ) {
             let key = goose_ir::col_ref(left.schema().field(slot as usize));
-            let mut edge = JoinEdge::new(true, Some(slot), targets, false, false);
+            let mut edge = JoinEdge::new(true, keys, targets, false, false);
             edge.partition = Some(Partitioning::Hash(vec![key], env.worker_addrs.len()));
             return Some(edge);
         }
     }
-    if matches!(
-        join_type,
-        JoinType::Inner | JoinType::LeftSemi | JoinType::Right
-    ) {
-        if let Some((slot, targets)) =
-            join_filter::broadcast_targets(left, right, on, null_equals_null, env.stages.catalog)
-        {
-            return Some(JoinEdge::new(false, Some(slot), targets, false, keep));
+    if right_can_filter {
+        if let Some((keys, targets)) = join_filter::broadcast_targets(
+            left,
+            right,
+            on,
+            null_equals_null,
+            filter.as_ref(),
+            env.stages.catalog,
+        ) {
+            return Some(JoinEdge::new(false, keys, targets, false, keep));
         }
     }
     None
