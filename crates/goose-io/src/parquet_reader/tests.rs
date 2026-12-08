@@ -1237,9 +1237,10 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
         })
     );
 
-    // 3. Partial endpoint witnessing: 3 dense row groups witness 6 endpoints
-    // ({1, 3, 4, 6, 7, 9}); the non-dense (1, 15) group with distinct_count=3
-    // does not witness 15 -> lower bound raises point to 6.
+    // 3. Partial disjoint intervals + non-dense superset: 3 disjoint dense row
+    // groups ([1,3], [4,6], [7,9], each with distinct_count=3) prove 3+3+3 = 9
+    // distinct values via weighted interval scheduling, while the non-dense
+    // (1, 15) group does not witness 15 -> stays Capped(9, 15).
     let partial = [(1, 3), (4, 6), (7, 9), (1, 15), (1, 3)]
         .into_iter()
         .map(|(min, max)| {
@@ -1253,9 +1254,87 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
     assert_eq!(
         partial_table.equi_join_distinct_estimate("k"),
         Some(Estimate::Capped {
+            point: 9,
+            point_source: Provenance::Distribution,
+            limit: 15,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3b. Partial endpoint witnessing on overlapping dense groups: every pair
+    // among [1,4], [2,5], [3,6] overlaps (weighted interval scheduling alone
+    // gets 4), while their dense endpoints witness 6 distinct values
+    // ({1, 2, 3, 4, 5, 6}) -> lower bound raises point to 6.
+    let partial_overlap = [(1, 4), (2, 5), (3, 6), (1, 15)]
+        .into_iter()
+        .map(|(min, max)| {
+            (
+                100,
+                Statistics::int32(Some(min), Some(max), Some(4), Some(0), false),
+            )
+        })
+        .collect();
+    let partial_overlap_table = build_source("message root { OPTIONAL INT32 k; }", partial_overlap);
+    assert_eq!(
+        partial_overlap_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
             point: 6,
             point_source: Provenance::Distribution,
             limit: 15,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3c. Sliding-window overlapping row groups (e.g. `cs_ship_date_sk` when
+    // table is sorted by `cs_sold_date_sk`, plus unsorted file order):
+    // [1,100], [50,150], [105,205], [160,260], [210,310] each with
+    // distinct_count=80. Disjoint chain [1,100], [105,205], [210,310] proves
+    // 240 distinct values regardless of row-group order.
+    let sliding = [(105, 205), (1, 100), (210, 310), (50, 150), (160, 260)]
+        .into_iter()
+        .map(|(min, max)| {
+            (
+                1000,
+                Statistics::int32(Some(min), Some(max), Some(80), Some(0), false),
+            )
+        })
+        .collect();
+    let sliding_table = build_source("message root { OPTIONAL INT32 k; }", sliding);
+    assert_eq!(
+        sliding_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 240,
+            point_source: Provenance::Distribution,
+            limit: 310,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3d. Touching integer boundaries out of order: [20,30], [1,10], [10,20],
+    // [10,10] (constant) with distinct_count 8, 8, 8, 1 -> touching chain
+    // shares at most 1 value at 10 and 1 at 20 -> 8 + 7 + 7 = 22.
+    let touching = [
+        (20, 30, 8),
+        (1, 10, 8),
+        (10, 20, 8),
+        (10, 10, 1),
+        (1, 30, 8),
+    ]
+    .into_iter()
+    .map(|(min, max, dc)| {
+        (
+            100,
+            Statistics::int32(Some(min), Some(max), Some(dc), Some(0), false),
+        )
+    })
+    .collect();
+    let touching_table = build_source("message root { OPTIONAL INT32 k; }", touching);
+    assert_eq!(
+        touching_table.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 22,
+            point_source: Provenance::Distribution,
+            limit: 30,
             limit_source: Provenance::ParquetFooter,
         })
     );
@@ -1410,38 +1489,40 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
 
     // 6. Truncated byte-array bounds (is_min_value_exact = false, is_max_value_exact = false)
     // must NOT be counted as witnessed distinct values, while exact byte-array
-    // bounds do witness their endpoints.
+    // bounds do witness their endpoints. Use mutually overlapping ranges so
+    // disjoint interval scheduling alone yields 2.
     use parquet::data_type::ByteArray;
     use parquet::data_type::FixedLenByteArray;
     use parquet::file::statistics::ValueStatistics;
-    let build_byte_array_table = |exact: bool| {
-        let groups: Vec<_> = [
-            ("k1a", "k1z"),
-            ("k2a", "k2z"),
-            ("k3a", "k3z"),
-            ("k1a", "k1z"),
-        ]
-        .into_iter()
-        .map(|(lo, hi)| {
-            (
-                100,
-                Statistics::ByteArray(
-                    ValueStatistics::new(
-                        Some(ByteArray::from(lo)),
-                        Some(ByteArray::from(hi)),
-                        Some(2),
-                        Some(0),
-                        false,
-                    )
-                    .with_min_is_exact(exact)
-                    .with_max_is_exact(exact),
-                ),
-            )
-        })
-        .collect();
+    let build_byte_array_table = |ranges: &[(&str, &str)], exact: bool| {
+        let groups: Vec<_> = ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                (
+                    100,
+                    Statistics::ByteArray(
+                        ValueStatistics::new(
+                            Some(ByteArray::from(lo)),
+                            Some(ByteArray::from(hi)),
+                            Some(2),
+                            Some(0),
+                            false,
+                        )
+                        .with_min_is_exact(exact)
+                        .with_max_is_exact(exact),
+                    ),
+                )
+            })
+            .collect();
         build_source("message root { OPTIONAL BINARY s (UTF8); }", groups)
     };
-    let truncated_table = build_byte_array_table(false);
+    let overlap_str_ranges = [
+        ("k1a", "k2z"),
+        ("k1b", "k3a"),
+        ("k2a", "k3z"),
+        ("k1a", "k2z"),
+    ];
+    let truncated_table = build_byte_array_table(&overlap_str_ranges, false);
     assert_eq!(
         truncated_table.column_stats("s").and_then(|c| c.min_value),
         Some(goose_ir::ScalarValue::Utf8("k1a".to_string()))
@@ -1455,13 +1536,44 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
             limit_source: Provenance::ParquetFooter,
         })
     );
-    let exact_str_table = build_byte_array_table(true);
+    let exact_str_table = build_byte_array_table(&overlap_str_ranges, true);
     assert_eq!(
         exact_str_table.equi_join_distinct_estimate("s"),
         Some(Estimate::Capped {
             point: 6,
             point_source: Provenance::Distribution,
             limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    // 6b. Strictly disjoint truncated byte-array bounds still prove disjointness
+    // (`hi_a < lo_b` implies `true_max_a < true_min_b`), whereas touching
+    // non-integer bounds (`hi_a == lo_b`) must NOT merge.
+    let disjoint_trunc = build_byte_array_table(
+        &[
+            ("k1a", "k1z"),
+            ("k2a", "k2z"),
+            ("k3a", "k3z"),
+            ("k1a", "k1z"),
+        ],
+        false,
+    );
+    assert_eq!(
+        disjoint_trunc.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 6,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    let touching_trunc = build_byte_array_table(&[("k1a", "k1z"), ("k1z", "k2z")], false);
+    assert_eq!(
+        touching_trunc.equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 2,
+            point_source: Provenance::Distribution,
+            limit: 4,
             limit_source: Provenance::ParquetFooter,
         })
     );
@@ -1582,6 +1694,343 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
         ts_nanos_const.equi_join_distinct_estimate("ts"),
         Some(Estimate::Exact {
             value: 1,
+            source: Provenance::ParquetFooter,
+        })
+    );
+}
+
+#[test]
+fn weighted_interval_column_ndv_bounds_sliding_windows_and_fallbacks() {
+    use std::sync::Arc;
+
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+    use parquet::data_type::ByteArray;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::FileMetaData;
+    use parquet::file::metadata::ParquetMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::statistics::Statistics;
+    use parquet::file::statistics::ValueStatistics;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    use crate::TableSource;
+
+    let build_source = |parquet_schema: &str, col_stats: Vec<(i64, Statistics)>| {
+        let ty = parse_message_type(parquet_schema).unwrap();
+        let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+        let mut total_rows = 0i64;
+        let row_groups: Vec<RowGroupMetaData> = col_stats
+            .into_iter()
+            .map(|(rows, stats)| {
+                total_rows += rows;
+                let col = ColumnChunkMetaData::builder(desc.column(0))
+                    .set_num_values(rows)
+                    .set_statistics(stats)
+                    .build()
+                    .unwrap();
+                RowGroupMetaData::builder(desc.clone())
+                    .set_num_rows(rows)
+                    .set_column_metadata(vec![col])
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let col_order =
+            parquet::basic::ColumnOrder::TYPE_DEFINED_ORDER(desc.column(0).sort_order());
+        let file_meta = FileMetaData::new(2, total_rows, None, None, desc, Some(vec![col_order]));
+        let metadata = Arc::new(ParquetMetaData::new(file_meta, row_groups));
+        let cached = super::metadata::build_cached_parquet_file(
+            std::path::PathBuf::from("synthetic.parquet"),
+            "synthetic.parquet".to_string(),
+            None,
+            None,
+            metadata,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let schema = cached.file_schema.clone();
+        let total = cached.total_rows;
+        super::ParquetTableSource {
+            name: "synthetic".to_string(),
+            paths: vec![],
+            keys: vec!["synthetic.parquet".to_string()],
+            column_estimates: vec![super::ColumnEstimates::default(); schema.len()],
+            physical_schema: schema.clone(),
+            schema,
+            visible_schema: None,
+            hive: super::HivePartitionSpec::default(),
+            files: vec![cached],
+            lazy_files: vec![],
+            total_rows: Estimate::Exact {
+                value: total,
+                source: Provenance::ParquetFooter,
+            },
+            total_bytes: 0,
+            object_store: None,
+            object_store_opts: Default::default(),
+            storage_credentials: Default::default(),
+            pre_pruned_files: 0,
+        }
+    };
+
+    // 1. Fully disjoint integer ranges -> exact sum of per-group distinct counts.
+    let disjoint = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![
+            (
+                100,
+                Statistics::int32(Some(40), Some(50), Some(7), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(1), Some(10), Some(5), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(20), Some(30), Some(6), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        disjoint.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 18,
+            point_source: Provenance::Distribution,
+            limit: 18,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 2. Integer chain touching at boundaries: [1,10], [10,20], [20,30] (w=8 each)
+    // shares at most 1 value at each boundary -> 8 + 8 + 8 - 2 = 22.
+    let touching_int = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![
+            (
+                100,
+                Statistics::int32(Some(20), Some(30), Some(8), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(1), Some(10), Some(8), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(10), Some(20), Some(8), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        touching_int.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 22,
+            point_source: Provenance::Distribution,
+            limit: 24,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 3. Repeated single-value groups at the same point ([5,5] x 3) -> Exact(1),
+    // and alongside a broader interval [1,10] (w=4) never double-counts 5 -> 4.
+    let same_point = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        same_point.equi_join_distinct_estimate("k"),
+        Some(Estimate::Exact {
+            value: 1,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    let same_point_with_range = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![
+            (
+                50,
+                Statistics::int32(Some(1), Some(10), Some(4), Some(0), false),
+            ),
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+            (
+                50,
+                Statistics::int32(Some(5), Some(5), Some(1), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        same_point_with_range.equi_join_distinct_estimate("k"),
+        Some(Estimate::Capped {
+            point: 4,
+            point_source: Provenance::Distribution,
+            limit: 7,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 4. Sliding windows like `cs_ship_date_sk`: 5 overlapping row groups with
+    // w=90 each; optimal strictly disjoint chain [1,120], [121,240], [241,360]
+    // yields 90 * 3 = 270 (limit = min(span=360, distinct_sum=450) = 360).
+    let sliding_ship_date = build_source(
+        "message root { OPTIONAL INT32 cs_ship_date_sk; }",
+        [(121, 240), (1, 120), (241, 360), (60, 180), (180, 300)]
+            .into_iter()
+            .map(|(lo, hi)| {
+                (
+                    1000,
+                    Statistics::int32(Some(lo), Some(hi), Some(90), Some(0), false),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        sliding_ship_date.equi_join_distinct_estimate("cs_ship_date_sk"),
+        Some(Estimate::Capped {
+            point: 270,
+            point_source: Provenance::Distribution,
+            limit: 360,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 5. Touching Date32 ranges follow `integer()` (-1 at each shared boundary),
+    // while touching Utf8 ranges do NOT take the -1 path (truncated bounds may
+    // overlap on multiple strings sharing the prefix).
+    let touching_dates = build_source(
+        "message root { OPTIONAL INT32 d (DATE); }",
+        vec![
+            (
+                100,
+                Statistics::int32(Some(1), Some(10), Some(8), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(10), Some(20), Some(8), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(20), Some(30), Some(8), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        touching_dates.equi_join_distinct_estimate("d"),
+        Some(Estimate::Capped {
+            point: 22,
+            point_source: Provenance::Distribution,
+            limit: 24,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    let make_utf8 = |ranges: &[(&str, &str)]| {
+        build_source(
+            "message root { OPTIONAL BINARY s (UTF8); }",
+            ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    (
+                        100,
+                        Statistics::ByteArray(
+                            ValueStatistics::new(
+                                Some(ByteArray::from(lo)),
+                                Some(ByteArray::from(hi)),
+                                Some(4),
+                                Some(0),
+                                false,
+                            )
+                            .with_min_is_exact(false)
+                            .with_max_is_exact(false),
+                        ),
+                    )
+                })
+                .collect(),
+        )
+    };
+    assert_eq!(
+        make_utf8(&[("a1", "a9"), ("a9", "b9")]).equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 4,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+    assert_eq!(
+        make_utf8(&[("a1", "a9"), ("b1", "b9")]).equi_join_distinct_estimate("s"),
+        Some(Estimate::Capped {
+            point: 8,
+            point_source: Provenance::Distribution,
+            limit: 8,
+            limit_source: Provenance::ParquetFooter,
+        })
+    );
+
+    // 6. Fallbacks: missing `distinct_count` on any row group leaves only the
+    // Upper ceiling; float columns never run interval scheduling.
+    let missing_dc = build_source(
+        "message root { OPTIONAL INT32 k; }",
+        vec![
+            (
+                100,
+                Statistics::int32(Some(1), Some(10), Some(5), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(20), Some(30), None, Some(0), false),
+            ),
+            (
+                100,
+                Statistics::int32(Some(40), Some(50), Some(5), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        missing_dc.equi_join_distinct_estimate("k"),
+        Some(Estimate::Upper {
+            limit: 50,
+            source: Provenance::ParquetFooter,
+        })
+    );
+    let float_col = build_source(
+        "message root { OPTIONAL DOUBLE x; }",
+        vec![
+            (
+                100,
+                Statistics::double(Some(1.0), Some(10.0), Some(5), Some(0), false),
+            ),
+            (
+                100,
+                Statistics::double(Some(20.0), Some(30.0), Some(6), Some(0), false),
+            ),
+        ],
+    );
+    assert_eq!(
+        float_col.equi_join_distinct_estimate("x"),
+        Some(Estimate::Upper {
+            limit: 11,
             source: Provenance::ParquetFooter,
         })
     );

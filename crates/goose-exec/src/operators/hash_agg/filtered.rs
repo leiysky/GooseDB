@@ -146,16 +146,50 @@ fn compact_value(
     Ok(Value::Compact { vector, offsets })
 }
 
+/// Returns `true` if `expr` cannot fail on `batch.selection` because every fallible
+/// sub-expression has already succeeded and been cached on `batch.selection`.
+#[stacksafe::stacksafe]
+fn is_cached_infallible(expr: &Expr, cache: &[(&Expr, Arc<Vector>)]) -> bool {
+    if expr.is_infallible() || cache.iter().any(|(key, _)| *key == expr) {
+        return true;
+    }
+    match expr {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() || op.is_logical() => {
+            is_cached_infallible(left, cache) && is_cached_infallible(right, cache)
+        }
+        Expr::UnaryExpr {
+            op: goose_ir::UnaryOp::Not,
+            expr,
+            ..
+        }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => is_cached_infallible(expr, cache),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            is_cached_infallible(expr, cache)
+                && is_cached_infallible(low, cache)
+                && is_cached_infallible(high, cache)
+        }
+        Expr::InList { expr, list, .. } => {
+            is_cached_infallible(expr, cache) && list.iter().all(|e| is_cached_infallible(e, cache))
+        }
+        _ => false,
+    }
+}
+
 /// The cache contains masks on the original active domain. A fallible right
 /// conjunct still evaluates only on rows selected by its left conjunct.
+#[stacksafe::stacksafe]
 fn predicate_mask<'a>(
     expr: &'a Expr,
     batch: &RowVector,
     masks: &mut Vec<(&'a Expr, SelectivityVector)>,
-    evaluate: &mut impl FnMut(
-        &'a Expr,
-        Option<&SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError>,
+    cache: &mut Vec<(&'a Expr, Arc<Vector>)>,
+    specs: &'a [AggSpec],
+    earlier: &[Argument],
 ) -> exn::Result<SelectivityVector, ExecError> {
     if let Some((_, mask)) = masks.iter().find(|(key, _)| *key == expr) {
         return Ok(mask.clone());
@@ -167,22 +201,66 @@ fn predicate_mask<'a>(
             right,
             ..
         } => {
-            let left = predicate_mask(left, batch, masks, evaluate)?;
+            let left = predicate_mask(left, batch, masks, cache, specs, earlier)?;
             if left.active_count() == 0 {
                 left
-            } else if right.is_infallible() {
-                left.intersect(&predicate_mask(right, batch, masks, evaluate)?)
+            } else if is_cached_infallible(right, cache) {
+                left.intersect(&predicate_mask(right, batch, masks, cache, specs, earlier)?)
             } else {
-                filter_with(right, batch, Some(&left), evaluate)?
+                let mut evaluate = |e: &'a Expr, active: Option<&SelectivityVector>| {
+                    eval_cached_arg(e, batch, active, cache, specs, earlier)
+                };
+                filter_with(right, batch, Some(&left), &mut evaluate)?
             }
         }
         _ if simple_predicate(expr) => {
-            filter_with(expr, batch, batch.selection.as_ref(), evaluate)?
+            let mut evaluate = |e: &'a Expr, active: Option<&SelectivityVector>| {
+                eval_cached_arg(e, batch, active, cache, specs, earlier)
+            };
+            filter_with(expr, batch, batch.selection.as_ref(), &mut evaluate)?
         }
         _ => strict_selection(expr, batch)?,
     };
     masks.push((expr, mask.clone()));
     Ok(mask)
+}
+
+fn eval_cached_arg<'a>(
+    e: &'a Expr,
+    batch: &RowVector,
+    active: Option<&SelectivityVector>,
+    cache: &mut Vec<(&'a Expr, Arc<Vector>)>,
+    specs: &'a [AggSpec],
+    earlier: &[Argument],
+) -> exn::Result<Arc<Vector>, ExecError> {
+    if let Some((_, value)) = cache.iter().find(|(key, _)| *key == e) {
+        return Ok(Arc::clone(value));
+    }
+    let same_mask = match (active, batch.selection.as_ref()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::ptr::eq(a, b),
+        _ => false,
+    };
+    if !same_mask && !e.is_infallible() {
+        return crate::expr_eval::eval_expr_with_active(e, batch, active);
+    }
+    if matches!(e, Expr::BinaryExpr { .. }) {
+        for (spec, arg) in specs.iter().zip(earlier) {
+            if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg) {
+                if crate::expr_eval::same_fixed_point_operand(previous, e) {
+                    return Ok(Arc::clone(v));
+                }
+            }
+        }
+    }
+    let value = crate::expr_eval::eval_expr_with_active(e, batch, batch.selection.as_ref())?;
+    let value = if matches!(value.as_ref(), Vector::Dictionary(_)) {
+        Arc::new(Vector::Flat(value.to_flat()))
+    } else {
+        value
+    };
+    cache.push((e, Arc::clone(&value)));
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -283,41 +361,10 @@ fn arguments_with_programs<'a>(
                      spec: &'a AggSpec,
                      earlier: &[Argument]|
      -> exn::Result<Argument, ExecError> {
-        let mut evaluate = |e: &'a Expr, active: Option<&SelectivityVector>| {
-            let same_mask = match (active, batch.selection.as_ref()) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::ptr::eq(a, b),
-                _ => false,
-            };
-            if !same_mask && !e.is_infallible() {
-                return crate::expr_eval::eval_expr_with_active(e, batch, active);
-            }
-            if let Some((_, value)) = cache.iter().find(|(key, _)| *key == e) {
-                return Ok(Arc::clone(value));
-            }
-            if matches!(e, Expr::BinaryExpr { .. }) {
-                for (spec, arg) in specs.iter().zip(earlier) {
-                    if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg) {
-                        if crate::expr_eval::same_fixed_point_operand(previous, e) {
-                            return Ok(Arc::clone(v));
-                        }
-                    }
-                }
-            }
-            let value =
-                crate::expr_eval::eval_expr_with_active(e, batch, batch.selection.as_ref())?;
-            let value = if matches!(value.as_ref(), Vector::Dictionary(_)) {
-                Arc::new(Vector::Flat(value.to_flat()))
-            } else {
-                value
-            };
-            cache.push((e, Arc::clone(&value)));
-            Ok(value)
-        };
         let selected = spec
             .filter_expr
             .as_ref()
-            .map(|pred| predicate_mask(pred, batch, &mut masks, &mut evaluate))
+            .map(|pred| predicate_mask(pred, batch, &mut masks, &mut cache, specs, earlier))
             .transpose()?;
         let extended =
             spec.func.is_extended() && !spec.distinct && !spec.has_int_centered_stddev_state();
@@ -363,7 +410,7 @@ fn arguments_with_programs<'a>(
         if let Some((pred, expr, other)) = spec.conditional() {
             // A speculative comparison may fail on an inactive row. The ordinary CASE
             // evaluator retries strictly on the active subset and retains its diagnostics.
-            let selection = predicate_mask(pred, batch, &mut masks, &mut evaluate);
+            let selection = predicate_mask(pred, batch, &mut masks, &mut cache, specs, earlier);
             if let Ok(selected) = selection {
                 let hits = selected.active_count();
                 let zero = other
@@ -380,7 +427,16 @@ fn arguments_with_programs<'a>(
                         && expr.data_type(&batch.schema).map_err(ExecError::from)?
                             == spec.input_type;
                     match reusable
-                        .then(|| evaluate(expr, batch.selection.as_ref()))
+                        .then(|| {
+                            eval_cached_arg(
+                                expr,
+                                batch,
+                                batch.selection.as_ref(),
+                                &mut cache,
+                                specs,
+                                earlier,
+                            )
+                        })
                         .transpose()
                     {
                         Ok(Some(v)) => Value::Column(v),
@@ -628,22 +684,45 @@ pub(super) fn update(
                 continue;
             }
         };
-        if let (
-            TypedAccCol::SumI64 { sums, has_val },
-            Value::Literal(ScalarValue::Int64(1) | ScalarValue::Int32(1)),
-        ) = (&mut *col, value)
-        {
+        if let TypedAccCol::SumI64 { sums, has_val } = &mut *col {
             if let Some(groups) = gids {
-                if zero.is_some() {
-                    for (i, &g) in groups.iter().enumerate() {
-                        let row = if rows.is_empty() { i } else { rows[i] };
-                        sums[g as usize] =
-                            sums[g as usize].saturating_add(i128::from(selected.is_selected(row)));
+                if selected.is_empty_selection() && zero.is_some() {
+                    for &g in groups {
                         has_val[g as usize] = 1;
                     }
                     continue;
                 }
-            } else {
+                if matches!(
+                    value,
+                    Value::Literal(ScalarValue::Int64(1) | ScalarValue::Int32(1))
+                ) {
+                    if zero.is_some() {
+                        for &g in groups {
+                            has_val[g as usize] = 1;
+                        }
+                    }
+                    if rows.is_empty() {
+                        for r in selected.iter_selected() {
+                            let g = groups[r] as usize;
+                            sums[g] = sums[g].saturating_add(1);
+                            has_val[g] = 1;
+                        }
+                    } else {
+                        for (i, &g) in groups.iter().enumerate() {
+                            if selected.is_selected(rows[i]) {
+                                let g = g as usize;
+                                sums[g] = sums[g].saturating_add(1);
+                                has_val[g] = 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            } else if matches!(
+                value,
+                Value::Literal(ScalarValue::Int64(1) | ScalarValue::Int32(1))
+            ) || (selected.is_empty_selection() && zero.is_some())
+            {
                 let hits = selected.active_count();
                 sums[0] = sums[0].saturating_add(hits as i128);
                 has_val[0] |= u8::from(hits > 0 || (n > 0 && zero.is_some()));
@@ -1363,5 +1442,115 @@ mod mask_tests {
                 assert_eq!(scalars(run(&routed)), scalars(run(&ordinary)));
             }
         }
+    }
+
+    #[test]
+    fn filtered_batch_int_ranges_skip_inactive_overflow_and_handle_empty_buckets() {
+        use goose_ir::binary;
+        use goose_ir::BinaryOp;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ship", DataType::Int32, true),
+            Field::new("sold", DataType::Int32, true),
+            Field::new("denom", DataType::Int32, true),
+        ]));
+        // Row 1 is INACTIVE and would overflow `i32::MIN - 1` if evaluated outside
+        // `batch.selection`. Row 3 has `denom = 0` (active), guarded by `denom != 0`.
+        let ship = [
+            ScalarValue::Int32(20),
+            ScalarValue::Int32(i32::MIN),
+            ScalarValue::Int32(45),
+            ScalarValue::Int32(75),
+            ScalarValue::Null(DataType::Int32),
+        ];
+        let sold = [
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(1),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(0),
+        ];
+        let denom = [
+            ScalarValue::Int32(2),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(5),
+            ScalarValue::Int32(0),
+            ScalarValue::Int32(1),
+        ];
+        let batch = scalar_batch(schema.clone(), &[&ship, &sold, &denom]).with_selection(
+            SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true, true, true])),
+        );
+        let diff = binary(col("ship"), BinaryOp::Sub, col("sold"));
+        let mk_case = |pred: Expr, else_zero: bool| {
+            sum(Expr::Case {
+                operand: None,
+                when_then: vec![(pred, lit(1i64))],
+                else_expr: else_zero.then(|| Box::new(lit(0i64))),
+                data_type: DataType::Int64,
+            })
+        };
+        let preds = [
+            binary(diff.clone(), BinaryOp::LtEq, lit(30i32)),
+            binary(
+                binary(diff.clone(), BinaryOp::Gt, lit(30i32)),
+                BinaryOp::And,
+                binary(diff.clone(), BinaryOp::LtEq, lit(60i32)),
+            ),
+            // Empty bucket (0 hits) with `ELSE 0` must still mark `has_val = 1`.
+            binary(diff, BinaryOp::Gt, lit(120i32)),
+            // Guarded division on active rows must NOT cache or fail on row 3 (`denom = 0`).
+            binary(
+                binary(col("denom"), BinaryOp::NotEq, lit(0i32)),
+                BinaryOp::And,
+                binary(
+                    binary(lit(10i32), BinaryOp::IntDiv, col("denom")),
+                    BinaryOp::GtEq,
+                    lit(2i32),
+                ),
+            ),
+        ];
+        let specs = Arc::new(
+            preds
+                .iter()
+                .map(|p| AggSpec::from_expr(&mk_case(p.clone(), true), &schema).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let routed = arguments(&specs, &batch).unwrap();
+        assert!(routed
+            .iter()
+            .all(|a| matches!(a, Argument::Filtered { .. })));
+        let active_rows = [0usize, 2, 3, 4];
+        let gids = [0u32, 0, 1, 2];
+        let mut acc = ColumnarAccs::new(specs.clone());
+        for _ in 0..3 {
+            acc.push_group();
+        }
+        update(
+            &mut acc,
+            active_rows.len(),
+            Some(&gids),
+            &active_rows,
+            &routed,
+        );
+        let got: Vec<Vec<ScalarValue>> = acc
+            .emit_columns(0, 3, HashAggMode::Single)
+            .unwrap()
+            .into_iter()
+            .map(|c| (0..c.len()).map(|i| c.get_scalar(i)).collect())
+            .collect();
+        // Bucket 0 (<=30): row 0 -> group 0 = 1, group 1 = 0, group 2 = 0
+        // Bucket 1 (31..60): row 2 -> group 0 = 1, group 1 = 0, group 2 = 0
+        // Bucket 2 (>120, empty): all groups = 0 (not NULL!)
+        // Bucket 3 (denom != 0 AND 10/denom >= 2): row 0 (10/2=5), row 2 (10/5=2), row 4 (10/1=10)
+        //   -> group 0 = 2, group 1 = 0, group 2 = 1
+        assert_eq!(
+            got,
+            vec![
+                vec![1i64.into(), 0i64.into(), 0i64.into()],
+                vec![1i64.into(), 0i64.into(), 0i64.into()],
+                vec![0i64.into(), 0i64.into(), 0i64.into()],
+                vec![2i64.into(), 0i64.into(), 1i64.into()],
+            ]
+        );
     }
 }
