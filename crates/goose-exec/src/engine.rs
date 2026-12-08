@@ -744,6 +744,7 @@ fn execute_window(
     window_exprs: &[WindowExpr],
     partition_limit: Option<usize>,
     schema: &Schema,
+    post_filter: Option<(crate::operators::filter::FilterOp, String)>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let metrics = OperatorMetrics::new_arc();
@@ -763,7 +764,7 @@ fn execute_window(
         return Err(ExecError::internal("Window input did not produce batches").into());
     };
     let start = Instant::now();
-    let result = window::execute_stream(
+    let result = window::execute_stream_filtered(
         batches,
         Arc::new(input.schema()),
         window_exprs,
@@ -773,21 +774,30 @@ fn execute_window(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
         metrics.clone(),
+        post_filter.as_ref().map(|(op, _)| op),
         ctx.effective_cancelled(),
         ctx.parent_cancelled,
         &|| ctx.check_cancelled(),
     )?;
     metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-    Ok((
-        result,
-        ExecutionProfileNode {
-            kind: Kind::Window,
+    let window_profile = ExecutionProfileNode {
+        kind: Kind::Window,
+        rf_meta: Default::default(),
+        operator: "WindowExec".into(),
+        metrics: metrics.snapshot(),
+        children: vec![pipe.profile],
+    };
+    let profile = match post_filter {
+        Some((op, name)) => ExecutionProfileNode {
+            kind: Kind::Filter,
             rf_meta: Default::default(),
-            operator: "WindowExec".into(),
-            metrics: metrics.snapshot(),
-            children: vec![pipe.profile],
+            operator: name,
+            metrics: op.metrics.snapshot(),
+            children: vec![window_profile],
         },
-    ))
+        None => window_profile,
+    };
+    Ok((result, profile))
 }
 
 fn execute_cte_ref(
@@ -1580,9 +1590,15 @@ fn execute_node_stream(
             window_exprs,
             partition_limit,
             schema,
-        } if !steps::streams_row_numbers(plan) => {
-            execute_window(plan, input, window_exprs, *partition_limit, schema, ctx)
-        }
+        } if !steps::streams_row_numbers(plan) => execute_window(
+            plan,
+            input,
+            window_exprs,
+            *partition_limit,
+            schema,
+            None,
+            ctx,
+        ),
         PhysicalPlan::WithCtes { .. } => {
             let cache = ctx
                 .cte_results

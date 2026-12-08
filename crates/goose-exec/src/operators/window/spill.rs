@@ -72,11 +72,13 @@ struct WindowStage<'a> {
     pool: Option<Arc<MemoryPool>>,
     runtime: Option<Arc<dyn SpillRuntime>>,
     metrics: Arc<OperatorMetrics>,
+    post_filter: Option<&'a FilterOp>,
     cancelled: Option<&'a AtomicBool>,
     parent_cancelled: Option<&'a AtomicBool>,
     check_cancelled: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "The window stage reuses the pipeline's execution resources"
@@ -95,6 +97,42 @@ pub(crate) fn execute_stream(
     parent_cancelled: Option<&AtomicBool>,
     check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<BatchStream, ExecError> {
+    execute_stream_filtered(
+        input,
+        input_schema,
+        exprs,
+        limit,
+        schema,
+        config,
+        pool,
+        spill_runtime,
+        metrics,
+        None,
+        cancelled,
+        parent_cancelled,
+        check_cancelled,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The window stage reuses the pipeline's execution resources"
+)]
+pub(crate) fn execute_stream_filtered(
+    input: BatchStream,
+    input_schema: Arc<Schema>,
+    exprs: &[WindowExpr],
+    limit: Option<usize>,
+    schema: Arc<Schema>,
+    config: &ExecutionConfig,
+    pool: Option<Arc<MemoryPool>>,
+    spill_runtime: Option<Arc<dyn SpillRuntime>>,
+    metrics: Arc<OperatorMetrics>,
+    post_filter: Option<&FilterOp>,
+    cancelled: Option<&AtomicBool>,
+    parent_cancelled: Option<&AtomicBool>,
+    check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<BatchStream, ExecError> {
     let stage = WindowStage {
         input_schema,
         exprs,
@@ -104,6 +142,7 @@ pub(crate) fn execute_stream(
         pool,
         runtime: spill_runtime,
         metrics,
+        post_filter,
         cancelled,
         parent_cancelled,
         check_cancelled,
@@ -232,7 +271,11 @@ impl WindowStage<'_> {
         }
         if !spill {
             let mut work_charge = self.charge();
-            let mut result = self.memory_result(&buffered, &mut work_charge);
+            let drop_input_early =
+                self.runtime.is_none() || self.pool.as_ref().is_none_or(|p| !p.is_bounded());
+            let mut result =
+                self.memory_result(&mut buffered, 0, drop_input_early, &mut work_charge);
+            let mut already_filtered = true;
             if result
                 .as_ref()
                 .is_err_and(|err| err.code == ErrorCode::MemoryLimitExceeded)
@@ -241,7 +284,14 @@ impl WindowStage<'_> {
                 && buffered.iter().all(|batch| batch.selection.is_none())
             {
                 work_charge.clear();
-                result = self.rank_in_place(&buffered, &mut work_charge, self.config.num_drivers);
+                result = self
+                    .rank_in_place(&buffered, &mut work_charge, self.config.num_drivers)
+                    .map(|batches| WindowOutput {
+                        pre_filter_rows: batches.iter().map(|b| b.active_rows() as u64).sum(),
+                        pre_filter_batches: batches.len() as u64,
+                        batches,
+                    });
+                already_filtered = false;
             }
             match result {
                 Ok(result) => {
@@ -249,7 +299,11 @@ impl WindowStage<'_> {
                     // Both `memory_result` (e.g. `unordered::decimal_window` or dictionary/view
                     // gathers) and `rank_in_place` can reuse input `Arc` slabs in `result`. Keep
                     // `input_charges` alive until `emit` transfers shared slab leases into `out`.
-                    self.emit(result, &mut out, &mut work_charge)?;
+                    if already_filtered {
+                        self.emit_window_output(result, &mut out, &mut work_charge)?;
+                    } else {
+                        self.emit(result.batches, &mut out, &mut work_charge)?;
+                    }
                     drop(input_charges);
                     return out.finish();
                 }
@@ -422,11 +476,15 @@ impl WindowStage<'_> {
 
     fn memory_result(
         &self,
-        batches: &[RowVector],
+        batches: &mut Vec<RowVector>,
+        input_bytes: usize,
+        drop_input_early: bool,
         reservation: &mut MemoryReservation,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
+    ) -> exn::Result<WindowOutput, ExecError> {
         execute_charged(
             batches,
+            input_bytes,
+            drop_input_early,
             &self.input_schema,
             self.exprs,
             self.limit,
@@ -434,8 +492,23 @@ impl WindowStage<'_> {
             self.config,
             self.pool.clone(),
             reservation,
+            self.post_filter,
             &|| self.check(),
         )
+    }
+
+    fn emit_window_output(
+        &self,
+        output: WindowOutput,
+        out: &mut SpillableBatchBuffer,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        self.metrics.add_rows_out(output.pre_filter_rows);
+        self.metrics.add_batches_out(output.pre_filter_batches);
+        for batch in output.batches {
+            out.push_with_charge(batch, Some(charge))?;
+        }
+        Ok(())
     }
 
     fn emit(
@@ -447,7 +520,13 @@ impl WindowStage<'_> {
         for batch in batches {
             self.metrics.add_rows_out(batch.active_rows() as u64);
             self.metrics.add_batches_out(1);
-            out.push_with_charge(batch, Some(charge))?;
+            if let Some(filter) = self.post_filter {
+                if let Some(filtered) = filter.process(batch)? {
+                    out.push_with_charge(filtered, Some(charge))?;
+                }
+            } else {
+                out.push_with_charge(batch, Some(charge))?;
+            }
         }
         Ok(())
     }
@@ -485,7 +564,7 @@ impl WindowStage<'_> {
         .spill_output(true);
         if run.working_bytes(self) <= self.available() {
             let mut charge = self.charge();
-            let attempt = (|| {
+            let attempt: exn::Result<(WindowOutput, bool), ExecError> = (|| {
                 let mut batches = Vec::with_capacity(run.reader.num_batches());
                 for i in 0..run.reader.num_batches() {
                     self.check()?;
@@ -503,17 +582,28 @@ impl WindowStage<'_> {
                     batches.push(batch);
                 }
                 if self.compact_ranking() && run.rows <= u32::MAX as usize {
-                    return self.rank_in_place(
+                    let batches = self.rank_in_place(
                         &batches,
                         &mut charge,
                         if parallel { 1 } else { self.config.num_drivers },
-                    );
+                    )?;
+                    return Ok((
+                        WindowOutput {
+                            pre_filter_rows: batches.iter().map(|b| b.active_rows() as u64).sum(),
+                            pre_filter_batches: batches.len() as u64,
+                            batches,
+                        },
+                        false,
+                    ));
                 }
-                if parallel {
+                let loaded_bytes = charge.bytes();
+                let out_val = if parallel {
                     let mut config = self.config.clone();
                     config.num_drivers = 1;
                     execute_charged(
-                        &batches,
+                        &mut batches,
+                        loaded_bytes,
+                        true,
                         &self.input_schema,
                         self.exprs,
                         self.limit,
@@ -521,15 +611,21 @@ impl WindowStage<'_> {
                         &config,
                         self.pool.clone(),
                         &mut charge,
+                        self.post_filter,
                         &|| self.check(),
-                    )
+                    )?
                 } else {
-                    self.memory_result(&batches, &mut charge)
-                }
+                    self.memory_result(&mut batches, loaded_bytes, true, &mut charge)?
+                };
+                Ok((out_val, true))
             })();
             match attempt {
-                Ok(batches) => {
-                    self.emit(batches, &mut out, &mut charge)?;
+                Ok((output, already_filtered)) => {
+                    if already_filtered {
+                        self.emit_window_output(output, &mut out, &mut charge)?;
+                    } else {
+                        self.emit(output.batches, &mut out, &mut charge)?;
+                    }
                     return Ok(PartitionResult::Complete(out.finish()?));
                 }
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {}
@@ -1414,7 +1510,13 @@ impl<'a, 'out> OrderedWindow<'a, 'out> {
                 batch.schema = stage.schema.clone();
                 stage.metrics.add_rows_out(batch.num_rows as u64);
                 stage.metrics.add_batches_out(1);
-                self.output.push_with_charge(batch, Some(&mut charge))?;
+                if let Some(filter) = stage.post_filter {
+                    if let Some(filtered) = filter.process(batch)? {
+                        self.output.push_with_charge(filtered, Some(&mut charge))?;
+                    }
+                } else {
+                    self.output.push_with_charge(batch, Some(&mut charge))?;
+                }
             }
         }
         Ok(())
@@ -1550,6 +1652,12 @@ fn emit_window_rows(
     batch.schema = stage.schema.clone();
     stage.metrics.add_rows_out(batch.num_rows as u64);
     stage.metrics.add_batches_out(1);
+    if let Some(filter) = stage.post_filter {
+        if let Some(filtered) = filter.process(batch)? {
+            return out.push_with_charge(filtered, Some(charge));
+        }
+        return Ok(());
+    }
     out.push_with_charge(batch, Some(charge))
 }
 
@@ -1714,6 +1822,7 @@ mod tests {
             pool: Some(pool.clone()),
             runtime: None,
             metrics: OperatorMetrics::new_arc(),
+            post_filter: None,
             cancelled: None,
             parent_cancelled: None,
             check_cancelled: &|| Ok(()),
@@ -1755,6 +1864,7 @@ mod tests {
             pool: Some(pool.clone()),
             runtime: Some(runtime.clone()),
             metrics: OperatorMetrics::new_arc(),
+            post_filter: None,
             cancelled: None,
             parent_cancelled: None,
             check_cancelled: &|| Ok(()),
@@ -2443,6 +2553,7 @@ mod tests {
             pool: Some(pool.clone()),
             runtime: None,
             metrics: OperatorMetrics::new_arc(),
+            post_filter: None,
             cancelled: None,
             parent_cancelled: None,
             check_cancelled: &check,
@@ -2516,5 +2627,191 @@ mod tests {
         drop(multi_batches);
         assert_eq!(Arc::strong_count(&labels), 1);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spill() {
+        use goose_ir::BinaryOp;
+        use goose_ir::Field;
+
+        let input = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("o", DataType::Int64, false),
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let mut exprs = vec![
+            window(
+                WindowFunc::Max,
+                vec![col("a")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::UnboundedPreceding,
+                    end: Bound::CurrentRow,
+                }),
+                None,
+                DataType::Int64,
+            ),
+            window(
+                WindowFunc::Max,
+                vec![col("b")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::UnboundedPreceding,
+                    end: Bound::CurrentRow,
+                }),
+                None,
+                DataType::Int64,
+            ),
+        ];
+        exprs[0].output_name = "max_a".to_string();
+        exprs[1].output_name = "max_b".to_string();
+        for e in &mut exprs {
+            e.partition_by = vec![col("p")];
+            e.order_by = vec![SortExpr::new(col("o"), false, false)];
+        }
+        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let w0 = schema.field(4).name.clone();
+        let w1 = schema.field(5).name.clone();
+        let pred = goose_ir::binary(col(&w0), BinaryOp::Gt, col(&w1));
+
+        let mut batches = Vec::new();
+        for chunk in 0..4 {
+            let mut p = Vec::new();
+            let mut o = Vec::new();
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for i in 0..256i64 {
+                let row = chunk * 256 + i;
+                p.push(ScalarValue::Int64(row % 16));
+                o.push(ScalarValue::Int64(row));
+                // Only every 32nd row has a > b in running max.
+                a.push(ScalarValue::Int64(if row % 32 == 0 { row * 2 } else { 1 }));
+                b.push(ScalarValue::Int64(row));
+            }
+            batches.push(
+                RowVector::new(
+                    input.clone(),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &p).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &o).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &a).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &b).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+
+        let config = ExecutionConfig {
+            batch_size: 128,
+            ..ExecutionConfig::default().with_num_drivers(2)
+        };
+        let baseline = execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap();
+        let expected_filter = FilterOp {
+            predicate: pred.clone(),
+            compaction_threshold: 0.5,
+            metrics: OperatorMetrics::new_arc(),
+        };
+        assert!(expected_filter.can_filter_final_groups(&schema));
+        let mut expected_batches = Vec::new();
+        for b in baseline {
+            if let Some(f) = expected_filter.process(b).unwrap() {
+                expected_batches.push(f);
+            }
+        }
+        let expected_rows = rows(&expected_batches);
+        assert!(!expected_rows.is_empty());
+        assert!(expected_rows.len() < 1024);
+
+        // 1. In-memory fused post_filter.
+        let win_metrics = OperatorMetrics::new_arc();
+        let filter_op = FilterOp {
+            predicate: pred.clone(),
+            compaction_threshold: 0.5,
+            metrics: OperatorMetrics::new_arc(),
+        };
+        let mut buf = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "in");
+        for b in &batches {
+            buf.push(b.clone()).unwrap();
+        }
+        let out_stream = execute_stream_filtered(
+            buf.finish().unwrap(),
+            input.clone(),
+            &exprs,
+            None,
+            schema.clone(),
+            &config,
+            None,
+            None,
+            win_metrics.clone(),
+            Some(&filter_op),
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut actual_inmem = Vec::new();
+        while let Some(b) = out_stream.next_batch().unwrap() {
+            actual_inmem.push(b);
+        }
+        assert_eq!(rows(&actual_inmem), expected_rows);
+        assert_eq!(win_metrics.snapshot().rows_out, 1024);
+        assert_eq!(filter_op.metrics.snapshot().rows_in, 1024);
+        assert_eq!(
+            filter_op.metrics.snapshot().rows_out,
+            expected_rows.len() as u64
+        );
+
+        // 2. Forced-spill fused post_filter (tight 64 KiB pool).
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let pool = MemoryPool::new(64 * 1024);
+        let win_metrics_spill = OperatorMetrics::new_arc();
+        let filter_op_spill = FilterOp {
+            predicate: pred,
+            compaction_threshold: 0.5,
+            metrics: OperatorMetrics::new_arc(),
+        };
+        let mut buf = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            Some(runtime.clone()),
+            OperatorMetrics::new_arc(),
+            "in_spill",
+        );
+        for b in &batches {
+            buf.push(b.clone()).unwrap();
+        }
+        let out_stream = execute_stream_filtered(
+            buf.finish().unwrap(),
+            input,
+            &exprs,
+            None,
+            schema,
+            &config,
+            Some(pool.clone()),
+            Some(runtime.clone()),
+            win_metrics_spill.clone(),
+            Some(&filter_op_spill),
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut actual_spill = Vec::new();
+        while let Some(b) = out_stream.next_batch().unwrap() {
+            actual_spill.push(b);
+        }
+        drop(out_stream);
+        assert_eq!(rows(&actual_spill), expected_rows);
+        assert_eq!(win_metrics_spill.snapshot().rows_out, 1024);
+        assert_eq!(filter_op_spill.metrics.snapshot().rows_in, 1024);
+        assert_eq!(
+            filter_op_spill.metrics.snapshot().rows_out,
+            expected_rows.len() as u64
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

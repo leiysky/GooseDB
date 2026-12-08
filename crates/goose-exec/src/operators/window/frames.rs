@@ -287,7 +287,7 @@ impl SlidingNumericAcc {
 pub(super) fn compute(
     w: &PreparedWindow,
     batch: &RowVector,
-    rows: &[usize],
+    rows: &[u32],
     peers: &[std::ops::Range<usize>],
     out: &mut Column,
 ) -> exn::Result<(), ExecError> {
@@ -326,7 +326,7 @@ pub(super) fn compute(
                         a
                     } else {
                         b - 1
-                    }]
+                    }] as usize
                 });
                 out.gather(values, row);
             }
@@ -367,13 +367,13 @@ pub(super) fn compute(
                     extremum.pop_front();
                 }
                 for j in end.max(a)..b {
-                    let r = rows[j];
+                    let r = rows[j] as usize;
                     if !valid(r) {
                         continue;
                     }
                     while extremum
                         .back()
-                        .is_some_and(|p| compare(rows[*p], r).is_lt())
+                        .is_some_and(|p| compare(rows[*p] as usize, r).is_lt())
                     {
                         extremum.pop_back();
                     }
@@ -383,7 +383,7 @@ pub(super) fn compute(
                 let Output::Winners(indices) = &mut out.values else {
                     unreachable!()
                 };
-                indices.push(winner.unwrap_or(0) as u32);
+                indices.push(winner.unwrap_or(0));
                 out.present(winner.is_some());
             } else if func == WindowFunc::Count
                 || numeric && matches!(func, WindowFunc::Sum | WindowFunc::Avg)
@@ -394,11 +394,13 @@ pub(super) fn compute(
                     start = a;
                 }
                 for &r in &rows[start..a.min(end)] {
+                    let r = r as usize;
                     if valid(r) {
                         acc.add_flat(func, vals, r, -1);
                     }
                 }
                 for &r in &rows[end.max(a)..b] {
+                    let r = r as usize;
                     if valid(r) {
                         acc.add_flat(func, vals, r, 1);
                     }
@@ -410,7 +412,7 @@ pub(super) fn compute(
                     end = a;
                 }
                 for &r in &rows[end.max(a)..b] {
-                    slot.add_scalar(&vals.unwrap().get_scalar(r));
+                    slot.add_scalar(&vals.unwrap().get_scalar(r as usize));
                 }
                 out.scalar(slot.finalize(&spec.output_type)?)?;
             }
@@ -424,7 +426,7 @@ pub(super) fn compute(
 fn offset_values(
     w: &PreparedWindow,
     batch: &RowVector,
-    rows: &[usize],
+    rows: &[u32],
     out: &mut Column,
 ) -> exn::Result<(), ExecError> {
     let source = w.values.as_ref().unwrap();
@@ -440,9 +442,9 @@ fn offset_values(
         let mut misses = Vec::new();
         let mut lookup = Vec::with_capacity(rows.len());
         for (i, &r) in rows.iter().enumerate() {
-            let value = target(i, r)?;
+            let value = target(i, r as usize)?;
             if matches!(value, OffsetTarget::OutOfBounds) {
-                misses.push(r as u32);
+                misses.push(r);
             }
             lookup.push(value);
         }
@@ -454,7 +456,7 @@ fn offset_values(
         let mut missed = 0;
         for value in lookup {
             let v = match value {
-                OffsetTarget::InBounds(at) => source.get_scalar(rows[at]),
+                OffsetTarget::InBounds(at) => source.get_scalar(rows[at] as usize),
                 OffsetTarget::OutOfBounds => {
                     let value = fallback.as_ref().unwrap().get_scalar(missed);
                     missed += 1;
@@ -466,8 +468,8 @@ fn offset_values(
         }
     } else {
         for (i, &r) in rows.iter().enumerate() {
-            let row = match target(i, r)? {
-                OffsetTarget::InBounds(at) => Some(rows[at]),
+            let row = match target(i, r as usize)? {
+                OffsetTarget::InBounds(at) => Some(rows[at] as usize),
                 _ => None,
             };
             out.gather(source, row);
