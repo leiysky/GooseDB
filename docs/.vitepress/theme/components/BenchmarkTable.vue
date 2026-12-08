@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import dataset from '../../data/sf100-bb209dd6.json'
+import dataset from '../../data/sf100-50f6c53c.json'
 
 interface QueryPoint {
   id: string
@@ -21,10 +21,24 @@ const props = withDefaults(
   { lang: 'en' },
 )
 
-type SuiteFilter = 'all' | 'tpch' | 'tpcds' | 'faster' | 'slower'
+type SuiteFilter = 'all' | 'tpch' | 'tpcds' | 'faster' | 'slower' | 'near' | 'rss'
 type SortKey = 'ratio' | 'id' | 'goose_s' | 'delta_ms'
 
 const queries = dataset.queries as QueryPoint[]
+
+// A median ratio within 1% of parity is inside run-to-run noise.
+const NEAR_TIE_RATIO = 0.99
+const isNearTie = (q: QueryPoint) => q.goose_faster && q.ratio >= NEAR_TIE_RATIO
+const isRssHigher = (q: QueryPoint) => q.goose_rss_gib > q.duck_rss_gib
+const counts = {
+  all: queries.length,
+  tpch: queries.filter((q) => q.suite === 'tpch').length,
+  tpcds: queries.filter((q) => q.suite === 'tpcds').length,
+  faster: queries.filter((q) => q.goose_faster).length,
+  slower: queries.filter((q) => !q.goose_faster).length,
+  near: queries.filter(isNearTie).length,
+  rss: queries.filter(isRssHigher).length,
+}
 const suiteFilter = ref<SuiteFilter>('all')
 const search = ref('')
 const sortBy = ref<SortKey>('ratio')
@@ -37,6 +51,8 @@ const rows = computed(() => {
     if (suiteFilter.value === 'tpcds' && q.suite !== 'tpcds') return false
     if (suiteFilter.value === 'faster' && !q.goose_faster) return false
     if (suiteFilter.value === 'slower' && q.goose_faster) return false
+    if (suiteFilter.value === 'near' && !isNearTie(q)) return false
+    if (suiteFilter.value === 'rss' && !isRssHigher(q)) return false
     if (qText && !q.id.toLowerCase().includes(qText) && !q.suite.includes(qText)) return false
     return true
   })
@@ -61,23 +77,15 @@ function fmtDelta(ms: number): string {
   return `${sign}${Math.round(ms)} ms`
 }
 
-const filterTabs = computed<{ key: SuiteFilter; label: string }[]>(() =>
-  props.lang === 'zh'
-    ? [
-        { key: 'all', label: '全部 (121)' },
-        { key: 'tpch', label: 'TPC-H (22)' },
-        { key: 'tpcds', label: 'TPC-DS (99)' },
-        { key: 'faster', label: '更快 (103)' },
-        { key: 'slower', label: '较慢 (18)' },
-      ]
-    : [
-        { key: 'all', label: 'All (121)' },
-        { key: 'tpch', label: 'TPC-H (22)' },
-        { key: 'tpcds', label: 'TPC-DS (99)' },
-        { key: 'faster', label: 'Faster (103)' },
-        { key: 'slower', label: 'Slower (18)' },
-      ],
-)
+const filterTabs = computed<{ key: SuiteFilter; label: string }[]>(() => {
+  const labels: Record<SuiteFilter, string> =
+    props.lang === 'zh'
+      ? { all: '全部', tpch: 'TPC-H', tpcds: 'TPC-DS', faster: '更快', slower: '较慢', near: '接近持平', rss: '内存更高' }
+      : { all: 'All', tpch: 'TPC-H', tpcds: 'TPC-DS', faster: 'Faster', slower: 'Slower', near: 'Near-tie', rss: 'Higher RSS' }
+  // "Slower" stays visible at zero so readers can see the count; empty views are disabled.
+  const keys: SuiteFilter[] = ['all', 'tpch', 'tpcds', 'faster', 'slower', 'near', 'rss']
+  return keys.filter((key) => key === 'slower' || counts[key] > 0).map((key) => ({ key, label: `${labels[key]} (${counts[key]})` }))
+})
 </script>
 
 <template>
@@ -91,6 +99,7 @@ const filterTabs = computed<{ key: SuiteFilter; label: string }[]>(() =>
           class="filter-pill"
           :class="{ active: suiteFilter === tab.key }"
           :aria-pressed="suiteFilter === tab.key"
+          :disabled="counts[tab.key] === 0"
           @click="suiteFilter = tab.key"
         >
           {{ tab.label }}
@@ -151,7 +160,7 @@ const filterTabs = computed<{ key: SuiteFilter; label: string }[]>(() =>
               </span>
             </td>
             <td class="num mono">{{ fmtDelta(q.delta_ms) }}</td>
-            <td class="num mono">{{ q.goose_rss_gib.toFixed(2) }} GiB</td>
+            <td class="num mono" :class="{ 'warn-num': q.goose_rss_gib > q.duck_rss_gib }">{{ q.goose_rss_gib.toFixed(2) }} GiB</td>
             <td class="num mono">{{ q.duck_rss_gib.toFixed(2) }} GiB</td>
           </tr>
         </tbody>

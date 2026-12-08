@@ -14,8 +14,8 @@ Requirements: Linux x86-64/arm64 (for `posix_fadvise` + `mincore` cold-cache ver
 ```sh
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
-# Exact commit measured in the 2026-12-07 chart:
-git checkout bb209dd6837ad37f624b035d080559b421209ad1
+# Exact commit measured in the 2026-12-08 chart:
+git checkout 50f6c53c97367c02f5f430abe61e4c1dcb17a35d
 
 # Build the GooseDB Python extension (`pygoose`) in release mode
 cargo build --release -p goose-dataframe
@@ -92,6 +92,8 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 
 Repeat with `--parquet-dir ./data/tpcds-sf100 --queries ./queries-tpcds.json` for TPC-DS. Each query executes 3 alternating cold pairs (`goose → duck`, `duck → goose`, `goose → duck`), verifies `resident_input_bytes == 0` before every run, checks `spill_bytes == 0` on both engines, and validates exact row parity. Per-query wall time is the median of the 3 cold runs; suite totals sum those medians, and overall time/memory ratios are geometric means across queries.
 
+The published chart ran `DS97` with 5 pairs instead of 3. To repeat that query alone, add `--filter DS97 --pairs 5` to the TPC-DS command.
+
 > If you run on macOS or a smaller laptop, adjust `--threads` and `--memory-gib` and pass `--allow-warm-cache` when Linux `mincore()` eviction is unavailable.
 
 ## 4. Export raw results into the site chart JSON
@@ -101,8 +103,8 @@ Convert the raw paired JSON into the compact dataset rendered by the homepage an
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-07 \
-  --output docs/.vitepress/data/sf100-bb209dd6.json
+  --date 2026-12-08 \
+  --output docs/.vitepress/data/sf100-50f6c53c.json
 ```
 
 ## 5. GooseDB-only nightly regression suite (`cargo x bench`)

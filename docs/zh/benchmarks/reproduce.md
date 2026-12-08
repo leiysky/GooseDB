@@ -15,8 +15,8 @@ source: /benchmarks/reproduce
 ```sh
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
-# 2026-12-07 基准图表对应的精确提交：
-git checkout bb209dd6837ad37f624b035d080559b421209ad1
+# 2026-12-08 基准图表对应的精确提交：
+git checkout 50f6c53c97367c02f5f430abe61e4c1dcb17a35d
 
 # 以 release 模式构建 GooseDB Python 扩展（pygoose）
 cargo build --release -p goose-dataframe
@@ -93,6 +93,8 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 
 将参数替换为 `--parquet-dir ./data/tpcds-sf100 --queries ./queries-tpcds.json` 即可跑 TPC-DS。每条查询交替执行 3 组冷启动配对（`goose → duck`、`duck → goose`、`goose → duck`），每次运行前校验 `resident_input_bytes == 0`，运行后校验双方 `spill_bytes == 0` 且输出逐行一致。每条查询耗时取 3 次冷运行中位数，总耗时为中位数之和，总体耗时比与峰值内存比为跨查询几何平均。
 
+已发布图表中 `DS97` 跑了 5 组配对而非 3 组。如需单独复现该查询，在 TPC-DS 命令中加上 `--filter DS97 --pairs 5`。
+
 > 在 macOS 或较小规格笔记本上复现时，可调整 `--threads` 与 `--memory-gib`，并在无法使用 Linux `mincore()` 驱逐缓存时传入 `--allow-warm-cache`。
 
 ## 4. 导出站点图表数据 JSON
@@ -102,8 +104,8 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-07 \
-  --output docs/.vitepress/data/sf100-bb209dd6.json
+  --date 2026-12-08 \
+  --output docs/.vitepress/data/sf100-50f6c53c.json
 ```
 
 ## 5. GooseDB 单引擎回归套件（`cargo x bench`）

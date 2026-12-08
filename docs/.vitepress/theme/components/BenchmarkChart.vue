@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
-import dataset from '../../data/sf100-bb209dd6.json'
+import dataset from '../../data/sf100-50f6c53c.json'
 
 interface QueryPoint {
   id: string
@@ -26,10 +26,24 @@ const props = withDefaults(
   },
 )
 
-type FilterKey = 'all' | 'tpch' | 'tpcds' | 'slower'
+type FilterKey = 'all' | 'tpch' | 'tpcds' | 'slower' | 'near' | 'rss'
 
 const queries = dataset.queries as QueryPoint[]
 const summary = dataset.summary
+
+// A median ratio within 1% of parity is inside run-to-run noise.
+const NEAR_TIE_RATIO = 0.99
+const isNearTie = (q: QueryPoint) => q.goose_faster && q.ratio >= NEAR_TIE_RATIO
+const isRssHigher = (q: QueryPoint) => q.goose_rss_gib > q.duck_rss_gib
+const slowerCount = queries.filter((q) => !q.goose_faster).length
+const fasterCount = queries.length - slowerCount
+const nearTies = queries.filter(isNearTie)
+const rssHigherCount = queries.filter(isRssHigher).length
+const byRatio = [...queries].sort((a, b) => a.ratio - b.ratio)
+const fastest = byRatio[0]
+const slowest = byRatio[byRatio.length - 1]
+const totalPct = (((summary.all.goose_total_s - summary.all.duck_total_s) / summary.all.duck_total_s) * 100).toFixed(1)
+const cpuLowerPct = ((1 - summary.all.goose_cpu_s / summary.all.duck_cpu_s) * 100).toFixed(1)
 
 const filter = ref<FilterKey>('all')
 const activeId = ref<string | null>(null)
@@ -42,6 +56,10 @@ const filtered = computed(() => {
       return queries.filter((q) => q.suite === 'tpcds')
     case 'slower':
       return queries.filter((q) => !q.goose_faster)
+    case 'near':
+      return queries.filter(isNearTie)
+    case 'rss':
+      return queries.filter(isRssHigher)
     default:
       return queries
   }
@@ -125,21 +143,41 @@ const slowerStartX = computed(() => {
   return PAD_L + (idx / filtered.value.length) * PLOT_W
 })
 
-const filterOptions = computed<{ key: FilterKey; label: string }[]>(() =>
-  props.lang === 'zh'
-    ? [
-        { key: 'all', label: '全部 121' },
-        { key: 'tpch', label: 'TPC-H 22' },
-        { key: 'tpcds', label: 'TPC-DS 99' },
-        { key: 'slower', label: '较慢 18 条' },
-      ]
-    : [
-        { key: 'all', label: 'All 121' },
-        { key: 'tpch', label: 'TPC-H 22' },
-        { key: 'tpcds', label: 'TPC-DS 99' },
-        { key: 'slower', label: 'Slower 18' },
-      ],
-)
+const filterOptions = computed<{ key: FilterKey; label: string }[]>(() => {
+  const isZh = props.lang === 'zh'
+  const opts: { key: FilterKey; label: string }[] = [
+    { key: 'all', label: isZh ? `全部 ${queries.length}` : `All ${queries.length}` },
+    { key: 'tpch', label: `TPC-H ${summary.tpch.count}` },
+    { key: 'tpcds', label: `TPC-DS ${summary.tpcds.count}` },
+  ]
+  if (slowerCount > 0) opts.push({ key: 'slower', label: isZh ? `较慢 ${slowerCount} 条` : `Slower ${slowerCount}` })
+  if (nearTies.length > 0) opts.push({ key: 'near', label: isZh ? `接近持平 ${nearTies.length} 条` : `Near-tie ${nearTies.length}` })
+  if (rssHigherCount > 0) opts.push({ key: 'rss', label: isZh ? `内存更高 ${rssHigherCount} 条` : `Higher RSS ${rssHigherCount}` })
+  return opts
+})
+
+const subtitleNote = computed(() => {
+  const isZh = props.lang === 'zh'
+  if (slowerCount > 0) return isZh ? `含全部 ${slowerCount} 条较慢查询` : `includes all ${slowerCount} slower queries`
+  const ties = nearTies.map((q) => q.id).join(', ')
+  return isZh
+    ? `按中位数全部 ${queries.length} 条更快，其中 ${nearTies.length} 条差距在 1% 以内（${ties}）`
+    : `faster by median on all ${queries.length}; ${nearTies.length} within 1% (${ties})`
+})
+
+const idleReadout = computed(() => {
+  const isZh = props.lang === 'zh'
+  const last = slowerCount > 0
+    ? (isZh ? `最慢 ${slowest.id} (${slowest.ratio.toFixed(2)}×)` : `Slowest ${slowest.id} (${slowest.ratio.toFixed(2)}×)`)
+    : (isZh ? `最接近持平 ${slowest.id} (${slowest.ratio.toFixed(3)}×)` : `Closest to parity ${slowest.id} (${slowest.ratio.toFixed(3)}×)`)
+  const ends = isZh
+    ? `最快 ${fastest.id} (${fastest.ratio.toFixed(2)}×) · 几何平均 ${summary.all.geomean_ratio.toFixed(2)}× · ${last}`
+    : `Fastest ${fastest.id} (${fastest.ratio.toFixed(2)}×) · Geomean ${summary.all.geomean_ratio.toFixed(2)}× · ${last}`
+  const near = isZh
+    ? `；${nearTies.length} 条差距在 1% 以内，属于运行间噪声范围；${rssHigherCount} 条峰值内存高于 DuckDB。将光标移到柱条上查看任意查询。`
+    : ` · ${nearTies.length} within 1% of parity (run-to-run noise) · ${rssHigherCount} with higher peak RSS than DuckDB. Hover or focus any bar to inspect.`
+  return ends + near
+})
 
 function setFilter(next: FilterKey) {
   filter.value = next
@@ -190,15 +228,15 @@ const reproHref = computed(() =>
         <p class="bench-sub">
           {{
             lang === 'zh'
-              ? `GooseDB ${dataset.goose_revision} 对比 DuckDB ${dataset.duckdb_version} · 含全部 18 条较慢查询`
-              : `GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} · includes all 18 slower queries`
+              ? `GooseDB ${dataset.goose_revision} 对比 DuckDB ${dataset.duckdb_version} · ${subtitleNote}`
+              : `GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} · ${subtitleNote}`
           }}
         </p>
       </div>
       <div class="bench-legend" aria-label="Series legend">
         <span class="legend-item"><i class="swatch swatch-goose" aria-hidden="true" />GooseDB</span>
         <span class="legend-item"><i class="swatch swatch-duck" aria-hidden="true" />DuckDB {{ dataset.duckdb_version }}</span>
-        <span class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
+        <span v-if="slowerCount > 0" class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
       </div>
     </header>
 
@@ -207,7 +245,7 @@ const reproHref = computed(() =>
         <dt>{{ lang === 'zh' ? '121 条总耗时' : 'Total wall time (121q)' }}</dt>
         <dd class="bench-kpi-val">
           <span class="accent-num">{{ summary.all.goose_total_s.toFixed(1) }} s</span>
-          <span class="bench-kpi-delta">-19.8%</span>
+          <span class="bench-kpi-delta">{{ totalPct }}%</span>
         </dd>
         <dd class="bench-kpi-note">vs {{ summary.all.duck_total_s.toFixed(1) }} s DuckDB</dd>
       </div>
@@ -216,7 +254,7 @@ const reproHref = computed(() =>
         <dd class="bench-kpi-val">
           <span class="accent-num">{{ summary.all.goose_wins }} / {{ summary.all.count }}</span>
         </dd>
-        <dd class="bench-kpi-note">TPC-H 20/22 · TPC-DS 83/99</dd>
+        <dd class="bench-kpi-note">TPC-H {{ summary.tpch.goose_wins }}/{{ summary.tpch.count }} · TPC-DS {{ summary.tpcds.goose_wins }}/{{ summary.tpcds.count }}</dd>
       </div>
       <div class="bench-kpi">
         <dt>{{ lang === 'zh' ? '耗时比几何平均' : 'Geomean time ratio' }}</dt>
@@ -224,7 +262,7 @@ const reproHref = computed(() =>
           <span class="accent-num">{{ summary.all.geomean_ratio.toFixed(2) }}×</span>
         </dd>
         <dd class="bench-kpi-note">
-          {{ lang === 'zh' ? '总 CPU 时间低 17.3%' : '17.3% lower total CPU time' }}
+          {{ lang === 'zh' ? `总 CPU 时间低 ${cpuLowerPct}%` : `${cpuLowerPct}% lower total CPU time` }}
         </dd>
       </div>
       <div class="bench-kpi">
@@ -243,7 +281,7 @@ const reproHref = computed(() =>
       <div class="bench-panel">
         <div class="panel-hd">
           <h3>{{ lang === 'zh' ? '总耗时对比（越低越好）' : 'Total wall time (lower is better)' }}</h3>
-          <span class="panel-hint">{{ lang === 'zh' ? '3 次冷启动配对中位数之和' : 'Sum of 3-run cold medians' }}</span>
+          <span class="panel-hint">{{ lang === 'zh' ? '各查询冷启动配对中位数之和' : 'Sum of per-query cold medians' }}</span>
         </div>
 
         <div class="wall-bars" role="list">
@@ -338,10 +376,10 @@ const reproHref = computed(() =>
 
             <!-- Region labels -->
             <text :x="PAD_L + 6" :y="SVG_H - 8" class="region-label region-faster">
-              {{ lang === 'zh' ? '▼ 越低越快（GooseDB 胜出 103 条）' : '▼ Faster than DuckDB (103 queries)' }}
+              {{ lang === 'zh' ? `▼ 越低越快（GooseDB 胜出 ${fasterCount} 条）` : `▼ Faster than DuckDB (${fasterCount} queries)` }}
             </text>
             <text :x="SVG_W - PAD_R - 4" :y="PAD_T - 6" text-anchor="end" class="region-label region-slower">
-              {{ lang === 'zh' ? '▲ GooseDB 较慢（18 条）' : '▲ Slower than DuckDB (18 queries)' }}
+              {{ lang === 'zh' ? `▲ GooseDB 较慢（${slowerCount} 条）` : `▲ Slower than DuckDB (${slowerCount} queries)` }}
             </text>
 
             <!-- Divider between faster & slower queries -->
@@ -409,11 +447,7 @@ const reproHref = computed(() =>
           </template>
           <template v-else>
             <span class="readout-idle">
-              {{
-                lang === 'zh'
-                  ? '最快 DS32 (0.18×) · 中位 0.77× · 最慢 DS39 (1.38×)；18 条较慢查询中有 8 条差距 >10% 且 >100 ms。将光标移到柱条上查看任意查询。'
-                  : 'Fastest DS32 (0.18×) · Geomean 0.77× · Slowest DS39 (1.38×) · 8 of the 18 slower queries exceed 10% and 100 ms. Hover or focus any bar to inspect.'
-              }}
+              {{ idleReadout }}
             </span>
           </template>
         </div>
@@ -424,7 +458,7 @@ const reproHref = computed(() =>
       <p class="bench-method">
         {{
           lang === 'zh'
-            ? `方法：TPC-H（22）+ TPC-DS（99）SF100 本地 Zstd Parquet · 16 线程、96 GiB 内存、每条 3 组冷启动交替配对中位数、结果逐行校验一致、0 落盘 · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version}（${dataset.date}）。`
+            ? `方法：TPC-H（22）+ TPC-DS（99）SF100 本地 Zstd Parquet · ${dataset.threads} 线程、${dataset.memory_gib} GiB 内存、每条 ${dataset.pairs_per_query} 组冷启动交替配对中位数、结果逐行校验一致、0 落盘 · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version}（${dataset.date}）。`
             : `Method: TPC-H (22) + TPC-DS (99) at SF100 on local Zstd Parquet · ${dataset.threads} threads, ${dataset.memory_gib} GiB RAM, ${dataset.pairs_per_query} alternating cold paired runs per query (median), exact row parity, 0 spill · GooseDB ${dataset.goose_revision} vs DuckDB ${dataset.duckdb_version} (${dataset.date}).`
         }}
       </p>

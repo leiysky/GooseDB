@@ -2,6 +2,7 @@
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
 import BenchmarkChart from './BenchmarkChart.vue'
+import dataset from '../../data/sf100-50f6c53c.json'
 
 const props = withDefaults(
   defineProps<{
@@ -66,7 +67,8 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \\
 
 # 3. Export raw paired report into the chart JSON above
 python3 scripts/bench/export_site_json.py \\
-  --input ./sf100-paired.json --output docs/.vitepress/data/sf100-bb209dd6.json`
+  --input ./sf100-paired.json --date ${dataset.date} \\
+  --output docs/.vitepress/data/sf100-${dataset.goose_revision}.json`
 
 const philosophies = computed(() =>
   isZh.value
@@ -340,7 +342,7 @@ async function copyRepro() {
             </div>
             <div>
               <dt>{{ isZh ? '图表数据锚点' : 'Chart snapshot' }}</dt>
-              <dd>GooseDB <code>bb209dd6</code> vs DuckDB <code>2.0.1</code> (2026-12-07)</dd>
+              <dd>GooseDB <code>{{ dataset.goose_revision }}</code> vs DuckDB <code>{{ dataset.duckdb_version }}</code> ({{ dataset.date }})</dd>
             </div>
           </dl>
         </div>

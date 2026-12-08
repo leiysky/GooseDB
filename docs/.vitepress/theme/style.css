@@ -936,6 +936,13 @@ body .VPLocalSearchBox .shell {
   color: var(--surface);
 }
 
+.filter-pill:disabled {
+  border-color: var(--border-soft);
+  color: var(--ink-2);
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* Panel B: Per-query ratio SVG */
 .ratio-chart-wrap {
   width: 100%;
