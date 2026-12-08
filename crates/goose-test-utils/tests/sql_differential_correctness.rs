@@ -1065,3 +1065,164 @@ fn null_safe_hash_join_matches_row_oracle_and_spills() {
         "the null-safe hash join must exercise Grace spill"
     );
 }
+
+#[test]
+fn fused_cross_joined_scalar_aggregates_factor_common_conjuncts_and_handle_nulls() {
+    let mut ctx = SessionContext::new();
+    for (name, query) in [
+        (
+            "store_sales",
+            "SELECT * FROM (VALUES
+                (1, 10, 100), (2, 10, 100), (3, 10, 100), (4, 20, 100),
+                (1, 30, 100), (2, 10, 200), (NULL, 10, 100), (5, 10, 100)
+            ) AS t(ss_sold_time_sk, ss_hdemo_sk, ss_store_sk)",
+        ),
+        (
+            "household_demographics",
+            "SELECT * FROM (VALUES
+                (10, 4, 6), (20, 2, 4), (30, 4, 9), (40, NULL, 1)
+            ) AS t(hd_demo_sk, hd_dep_count, hd_vehicle_count)",
+        ),
+        (
+            "time_dim",
+            "SELECT * FROM (VALUES
+                (1, 8, 45), (2, 9, 15), (3, 9, 45), (4, 8, NULL), (5, NULL, 30)
+            ) AS t(t_time_sk, t_hour, t_minute)",
+        ),
+        (
+            "store",
+            "SELECT * FROM (VALUES
+                (100, 'ese'), (200, 'other')
+            ) AS t(s_store_sk, s_store_name)",
+        ),
+    ] {
+        let batches = ctx.fixture_query(query).unwrap().collect().unwrap();
+        let schema = (*batches[0].schema).clone();
+        ctx.register_memory(name, schema, batches);
+    }
+
+    // DS88-shaped 3-branch cross-joined scalar aggregate with constant-foldable arithmetic (4+2),
+    // shared join/dimension conjuncts, and NULL values in D_i (t_hour/t_minute) & C (hd_dep_count).
+    let ds88_like = "
+        SELECT * FROM
+          (SELECT count(*) h8_30_to_9
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 8 AND time_dim.t_minute >= 30
+             AND ((household_demographics.hd_dep_count = 4 AND household_demographics.hd_vehicle_count <= 4+2)
+               OR (household_demographics.hd_dep_count = 2 AND household_demographics.hd_vehicle_count <= 2+2))
+             AND store.s_store_name = 'ese') s1,
+          (SELECT count(*) h9_to_9_30
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 9 AND time_dim.t_minute < 30
+             AND ((household_demographics.hd_dep_count = 4 AND household_demographics.hd_vehicle_count <= 4+2)
+               OR (household_demographics.hd_dep_count = 2 AND household_demographics.hd_vehicle_count <= 2+2))
+             AND store.s_store_name = 'ese') s2,
+          (SELECT count(*) h9_30_to_10
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 9 AND time_dim.t_minute >= 30
+             AND ((household_demographics.hd_dep_count = 4 AND household_demographics.hd_vehicle_count <= 4+2)
+               OR (household_demographics.hd_dep_count = 2 AND household_demographics.hd_vehicle_count <= 2+2))
+             AND store.s_store_name = 'ese') s3";
+
+    let df = ctx.fixture_query(ds88_like).unwrap();
+    let oracle = eval_oracle(df.logical_plan(), &ctx).unwrap();
+    let plan = df.physical_plan().unwrap().display_tree();
+    assert_eq!(
+        plan.matches("store_sales").count(),
+        1,
+        "expected single store_sales scan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SharedCteExec"),
+        "fused DS88 plan must not materialize SharedCteExec:\n{plan}"
+    );
+    assert_eq!(
+        plan.matches("HashAggExec").count(),
+        1,
+        "expected single HashAggExec:\n{plan}"
+    );
+    assert_eq!(collect_typed(&ctx, ds88_like).0, oracle);
+    assert_eq!(
+        oracle,
+        [[
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+        ]]
+    );
+
+    // Partial-overlap guard: conjunct present in only 2 of 3 branches must NOT be lifted into
+    // the shared outer filter (s3 omits s_store_name = 'ese' and must still count store 200).
+    let partial_common = "
+        SELECT * FROM
+          (SELECT count(*) c1
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 8 AND time_dim.t_minute >= 30
+             AND store.s_store_name = 'ese') s1,
+          (SELECT count(*) c2
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 9 AND time_dim.t_minute < 30
+             AND store.s_store_name = 'ese') s2,
+          (SELECT count(*) c3
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND time_dim.t_hour = 9 AND time_dim.t_minute < 30) s3";
+    let df2 = ctx.fixture_query(partial_common).unwrap();
+    let oracle2 = eval_oracle(df2.logical_plan(), &ctx).unwrap();
+    let plan2 = df2.physical_plan().unwrap().display_tree();
+    assert_eq!(
+        plan2.matches("store_sales").count(),
+        1,
+        "expected single store_sales scan on partial overlap:\n{plan2}"
+    );
+    assert_eq!(collect_typed(&ctx, partial_common).0, oracle2);
+    // s2 counts store 100 only (1 row); s3 counts store 100 + store 200 (2 rows).
+    assert_eq!(
+        oracle2,
+        [[
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+        ]]
+    );
+
+    // Subsumed branch (only common C, no D_i) paired with filtered branch (C AND D_2) with NULLs
+    // in both D_2 and aggregate argument.
+    let subsumed = "
+        SELECT * FROM
+          (SELECT count(*) c_all, sum(ss_sold_time_sk) s_all
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND store.s_store_name = 'ese') s1,
+          (SELECT count(*) c_sub, sum(ss_sold_time_sk) s_sub
+           FROM store_sales, household_demographics, time_dim, store
+           WHERE ss_sold_time_sk = time_dim.t_time_sk
+             AND ss_hdemo_sk = household_demographics.hd_demo_sk
+             AND ss_store_sk = s_store_sk
+             AND store.s_store_name = 'ese'
+             AND time_dim.t_minute >= 30) s2";
+    let df3 = ctx.fixture_query(subsumed).unwrap();
+    let oracle3 = eval_oracle(df3.logical_plan(), &ctx).unwrap();
+    let plan3 = df3.physical_plan().unwrap().display_tree();
+    assert_eq!(plan3.matches("store_sales").count(), 1, "{plan3}");
+    assert_eq!(collect_typed(&ctx, subsumed).0, oracle3);
+}

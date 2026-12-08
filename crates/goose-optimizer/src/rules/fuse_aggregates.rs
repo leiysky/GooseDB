@@ -19,6 +19,7 @@ use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
 use goose_ir::lit;
 use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_down_infallible;
 use goose_ir::AggFunc;
@@ -347,18 +348,58 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
         }
     })
 }
-fn fused(mut scan: LogicalPlan, leaves: Vec<Branch>, fields: Vec<Field>) -> Option<LogicalPlan> {
+fn fused(
+    mut scan: LogicalPlan,
+    mut leaves: Vec<Branch>,
+    fields: Vec<Field>,
+) -> Option<LogicalPlan> {
+    // Factor conjuncts shared by every branch into the outer Filter so PredicatePushdown
+    // can push join keys and shared dimension filters directly instead of burying them in
+    // an N-way disjunction. Under SQL 3VL, every row surviving Filter(C AND ...) satisfies
+    // C = TRUE, so each branch's CASE WHEN only needs its residual conjuncts D_i.
+    let mut common = Vec::new();
+    if leaves.iter().all(|b| b.predicate.is_some()) {
+        let split: Vec<Vec<Expr>> = leaves
+            .iter()
+            .map(|b| {
+                let mut unique = Vec::new();
+                if let Some(p) = &b.predicate {
+                    for c in split_conjunction(p.clone()) {
+                        if !unique.contains(&c) {
+                            unique.push(c);
+                        }
+                    }
+                }
+                unique
+            })
+            .collect();
+        for c in &split[0] {
+            if split[1..].iter().all(|other| other.contains(c)) {
+                common.push(c.clone());
+            }
+        }
+        if !common.is_empty() {
+            for (b, cs) in leaves.iter_mut().zip(split) {
+                let diff = cs.into_iter().filter(|c| !common.contains(c)).collect();
+                b.predicate = combine_conjunction(diff);
+            }
+        }
+    }
     let mut predicates = Vec::new();
     for pred in leaves.iter().filter_map(|b| b.predicate.as_ref()) {
         if !predicates.contains(pred) {
             predicates.push(pred.clone());
         }
     }
+    let mut outer_conjuncts = common;
     if leaves.iter().all(|b| b.predicate.is_some()) {
         let disjunction = predicates.iter().cloned().reduce(Expr::or)?;
+        outer_conjuncts.push(disjunction);
+    }
+    if let Some(predicate) = combine_conjunction(outer_conjuncts) {
         scan = LogicalPlan::Filter {
             input: Box::new(scan),
-            predicate: disjunction,
+            predicate,
         };
     }
     let mut masks = Vec::new();

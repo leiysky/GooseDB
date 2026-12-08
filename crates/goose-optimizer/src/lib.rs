@@ -173,8 +173,8 @@ impl Optimizer {
             rules: vec![
                 Box::new(rules::SubqueryDecorrelation),
                 Box::new(rules::InlineCte),
-                Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
                 Box::new(ConstantFolding),
+                Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
                 Box::new(FilterMerge),
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),

@@ -133,6 +133,138 @@ fn aggregate_fusion_collects_bushy_joined_sources_across_other_leaves() {
     );
 }
 #[test]
+fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
+    let source = join(
+        scan("facts", &["f", "s"]),
+        scan("dimensions", &["d", "h"]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let shared_join = col("f").eq(col("d"));
+    let partial_flag = col("s").eq(lit(1i64));
+    let a = scalar(
+        filter(
+            source.clone(),
+            shared_join
+                .clone()
+                .and(partial_flag.clone())
+                .and(col("h").eq(lit(8i64))),
+        ),
+        "a",
+    );
+    let b = scalar(
+        filter(
+            source.clone(),
+            shared_join
+                .clone()
+                .and(partial_flag)
+                .and(col("h").eq(lit(9i64))),
+        ),
+        "b",
+    );
+    let c = scalar(
+        filter(source, shared_join.clone().and(col("h").eq(lit(10i64)))),
+        "c",
+    );
+    let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
+    let tree = cross(cross(a, b), c);
+    let (result, changed) = fuse_aggregates::MergeSameTableAggregates
+        .optimize(tree)
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        count_nodes(
+            &result,
+            |p| matches!(p, LogicalPlan::TableScan(s) if s.table_name == "facts")
+        ),
+        1
+    );
+    // Find the outer Filter above the fused CrossJoin source: it must contain the shared join
+    // equality at top level (not buried in an OR), and must NOT lift `s = 1` (absent from branch
+    // c).
+    let mut filter_preds = Vec::new();
+    let _ = goose_ir::transform_plan_down_infallible(result.clone(), &mut |p| {
+        if let LogicalPlan::Filter { predicate, .. } = &p {
+            filter_preds.push(predicate.clone());
+        }
+        goose_ir::Transformed::no(p)
+    });
+    assert_eq!(filter_preds.len(), 1);
+    let top_conjuncts = goose_ir::split_conjunction(filter_preds[0].clone());
+    let partial_flag_str = format!("{}", col("s").eq(lit(1i64)));
+    assert_eq!(
+        top_conjuncts.len(),
+        2,
+        "expected [shared_join, OR(residuals)]: {top_conjuncts:?}"
+    );
+    assert!(
+        top_conjuncts
+            .iter()
+            .any(|e| format!("{e}") == format!("{shared_join}")),
+        "expected shared join equality at top level: {top_conjuncts:?}"
+    );
+    assert!(
+        !top_conjuncts
+            .iter()
+            .any(|e| format!("{e}") == partial_flag_str),
+        "partial-overlap conjunct `s = 1` must stay inside branch residuals: {top_conjuncts:?}"
+    );
+    assert!(
+        top_conjuncts.iter().any(|e| matches!(
+            e,
+            Expr::BinaryExpr {
+                op: goose_ir::BinaryOp::Or,
+                ..
+            }
+        )),
+        "expected disjunction of branch residuals at top level: {top_conjuncts:?}"
+    );
+
+    // Full optimizer pass: constant-foldable arithmetic (4 + 2) in a shared predicate must fold
+    // before MergeSameTableAggregates so the 2 branches fuse into 1 scan + 1 HashJoin.
+    let arith_pred = |hour: i64| {
+        col("f")
+            .eq(col("d"))
+            .and(col("s").lte(lit(4i64) + lit(2i64)))
+            .and(col("h").eq(lit(hour)))
+    };
+    let s2 = join(
+        scan("facts", &["f", "s"]),
+        scan("dimensions", &["d", "h"]),
+        JoinType::Cross,
+        vec![],
+        None,
+    );
+    let tree2 = cross(
+        scalar(filter(s2.clone(), arith_pred(8)), "x"),
+        scalar(filter(s2, arith_pred(9)), "y"),
+    );
+    let optimized = crate::Optimizer::new().optimize(tree2).unwrap();
+    assert_eq!(
+        count_nodes(
+            &optimized,
+            |p| matches!(p, LogicalPlan::TableScan(s) if s.table_name == "facts")
+        ),
+        1,
+        "constant-folded predicate should unlock aggregate fusion:\n{}",
+        optimized.display_tree()
+    );
+    assert_eq!(
+        count_nodes(&optimized, |p| matches!(
+            p,
+            LogicalPlan::Join {
+                join_type: JoinType::Inner,
+                on,
+                ..
+            } if !on.is_empty()
+        )),
+        1,
+        "factored join equality should convert CrossJoin to Inner HashJoin:\n{}",
+        optimized.display_tree()
+    );
+}
+#[test]
 fn shared_windows_and_sets_bind_self_join_columns_by_position() {
     let make = |l: &str, r: &str, wrong: bool| {
         let base = scan("items", &["id"]);
