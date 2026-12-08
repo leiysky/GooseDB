@@ -107,9 +107,11 @@ pub(super) fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid CPU sample stack");
     let mut root = Node::default();
     for thread in cpu.threads {
-        if thread.pid.as_ref().is_some_and(|value| {
-            value.as_u64().or_else(|| value.as_str()?.parse().ok()) != Some(pid)
-        }) {
+        if thread
+            .pid
+            .as_ref()
+            .is_some_and(|value| crate::profile::samples::parse_samply_id(value) != Some(pid))
+        {
             return Err(io::Error::other("cpu.json belongs to a different process"));
         }
         let function_names = thread
@@ -279,4 +281,47 @@ pub(super) fn write_svg(mut out: impl Write, charts: &[Chart]) -> io::Result<()>
     }
     writeln!(out, "</g></svg>")?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flame_accepts_linux_samply_exec_generation_pid_and_rejects_mismatched_pid() {
+        let make_cpu = |pid_json: &str| -> CpuProfile {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "libs": [],
+                    "threads": [{{
+                        "pid": {pid_json},
+                        "samples": {{ "stack": [0] }},
+                        "stackTable": {{ "frame": [0], "prefix": [null] }},
+                        "frameTable": {{ "func": [0] }},
+                        "funcTable": {{ "name": [0], "resource": [-1] }},
+                        "resourceTable": {{ "lib": [] }},
+                        "stringArray": ["goose::exec"]
+                    }}]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        // Linux `perf record` + `samply import` emits `<pid>.1` after exec().
+        let chart = flame(make_cpu(r#""3787571.1""#), 3787571).unwrap();
+        assert_eq!(chart.extent, 1.0);
+        assert_eq!(chart.lanes.len(), 1);
+
+        // Plain integer and string PIDs still accepted.
+        assert_eq!(flame(make_cpu("3787571"), 3787571).unwrap().extent, 1.0);
+        assert_eq!(
+            flame(make_cpu(r#""3787571""#), 3787571).unwrap().extent,
+            1.0
+        );
+
+        // Different PID or malformed suffix is rejected.
+        assert!(flame(make_cpu(r#""9999999.1""#), 3787571).is_err());
+        assert!(flame(make_cpu(r#""3787571.abc""#), 3787571).is_err());
+        assert!(flame(make_cpu(r#""3787571.1.2""#), 3787571).is_err());
+    }
 }

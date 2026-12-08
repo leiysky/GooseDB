@@ -52,10 +52,26 @@ fn perf_origin(data: &Path) -> io::Result<f64> {
     Ok(seconds * 1_000.0)
 }
 
+/// Parses a `samply import` PID/TID field, accepting either a JSON integer, a numeric string
+/// (`"3787571"`), or a Linux exec-generation string (`"3787571.1"`).
+pub(super) fn parse_samply_id(field: &Value) -> Option<u64> {
+    if let Some(n) = field.as_u64() {
+        return Some(n);
+    }
+    let s = field.as_str()?;
+    match s.split_once('.') {
+        Some((head, gen_suffix)) => {
+            if gen_suffix.is_empty() || !gen_suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            head.parse().ok()
+        }
+        None => s.parse().ok(),
+    }
+}
+
 fn id(field: &Value) -> Option<u64> {
-    field
-        .as_u64()
-        .or_else(|| field.as_str()?.split('.').next()?.parse().ok())
+    parse_samply_id(field)
 }
 
 fn retain_samples(samples: &mut Value, start: f64, end: f64) -> io::Result<(usize, usize)> {
