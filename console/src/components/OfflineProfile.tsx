@@ -49,6 +49,13 @@ interface MemoryPoint {
   mapped_bytes?: number;
   top_ops?: string[];
 }
+interface HeapDumpInfo {
+  file: string;
+  t_ns: number;
+  allocated_bytes?: number;
+  resident_bytes?: number;
+  rss_bytes?: number;
+}
 interface MemoryReport {
   interval_ms: number;
   extent_us: number;
@@ -56,6 +63,7 @@ interface MemoryReport {
   sampled_peak_rss_bytes?: number;
   vm_hwm_gap_pct?: number;
   between_samples_warning: boolean;
+  heap_dump?: HeapDumpInfo;
   peak_rss?: MemoryPeak;
   peak_allocated?: MemoryPeak;
   peak_resident?: MemoryPeak;
@@ -75,7 +83,7 @@ export interface OfflineReport {
 }
 
 const colors: Record<string, string> = {
-  compute: "#247865", spill: "#a45220", driver: "#6656a3", cpu: "#b04d29",
+  compute: "#247865", spill: "#a45220", driver: "#6656a3", cpu: "#b04d29", heap: "#7c3aed",
 };
 const laneHeight = 24;
 const unknownAttribution = "Attribution unknown";
@@ -232,7 +240,7 @@ function Measurements({ selection, report, locate }: { selection: Selection; rep
   const waits = totals.filter(([name]) => !["compute", "spill", "scheduler idle", "unattributed"].includes(name));
   return <section className="offline-detail" aria-label="Selected measurements">
     <h3>{selection.label}</h3>
-    {bar && <p>{describe(bar, selection.lane ?? "", bar.category === "cpu" ? "samples" : "µs")}</p>}
+    {bar && <p>{describe(bar, selection.lane ?? "", bar.category === "cpu" ? "samples" : bar.category === "heap" ? "bytes" : "µs")}</p>}
     {bar?.bucket && <>
       <p>{number(bar.start)}–{number(bar.start + bar.width)} µs · {number(bar.bucket.count)} recorded intervals</p>
       <dl>{Object.entries(bar.bucket.states).map(([state, us]) => <div key={state}><dt>{state}</dt><dd>{number(us)} µs</dd></div>)}</dl>
@@ -246,7 +254,7 @@ function Measurements({ selection, report, locate }: { selection: Selection; rep
       </dl>
       <h4>Wait reasons</h4>
       {waits.length ? <dl>{waits.map(([state, ns]) => <div key={state}><dt>{state}</dt><dd>{number(ns / 1e6)} ms</dd></div>)}</dl> : <p>No operator wait recorded in this selection.</p>}
-    </> : !bar?.bucket && bar?.category !== "cpu" && bar?.category !== "driver" && <p>{ids?.length ? "No wait totals recorded for this instance." : unknownAttribution}</p>}
+    </> : !bar?.bucket && bar?.category !== "cpu" && bar?.category !== "heap" && bar?.category !== "driver" && <p>{ids?.length ? "No wait totals recorded for this instance." : unknownAttribution}</p>}
     {first && <button type="button" onClick={() => first && locate(first)}>Show recorded interval</button>}
   </section>;
 }
@@ -452,6 +460,7 @@ function MemoryTimeline({ memory }: { memory: MemoryReport }) {
       {memory.vm_hwm_bytes != null && <> · Kernel VmHWM <strong>{fmtBytes(memory.vm_hwm_bytes)}</strong></>}
       {peak && <> · Peak RSS at <strong>{(peak.t_us / 1000).toFixed(1)} ms</strong></>}
       {memory.peak_allocated?.allocated_bytes != null && <> · Peak jemalloc allocated <strong>{fmtBytes(memory.peak_allocated.allocated_bytes)}</strong> at {(memory.peak_allocated.t_us / 1000).toFixed(1)} ms</>}
+      {memory.heap_dump && <> · Peak heap dump ({memory.heap_dump.file}) at <strong>{(memory.heap_dump.t_ns / 1e6).toFixed(1)} ms</strong> ({fmtBytes(memory.heap_dump.allocated_bytes)} allocated)</>}
     </p>
     {memory.between_samples_warning && <p role="alert" style={{ color: "#92400e", background: "#fef3c7", padding: "6px 10px", borderRadius: 4 }}>
       峰值可能落在两次采样之间 / Peak may have occurred between samples: Kernel VmHWM ({fmtBytes(memory.vm_hwm_bytes)}) exceeds sampled peak RSS ({fmtBytes(memory.sampled_peak_rss_bytes)}) by +{memory.vm_hwm_gap_pct?.toFixed(1)}%.

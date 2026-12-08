@@ -27,6 +27,11 @@ version.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+# Opt-in jemalloc heap profiling (`prof:true,prof_active:false,lg_prof_sample:19`).
+# Off by default so release/benchmark `libgoose_dataframe.so` builds are completely unaffected.
+jemalloc-profiling = ["tikv-jemallocator/profiling"]
+
 [lints]
 workspace = true
 

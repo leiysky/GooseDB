@@ -21,6 +21,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // SF10 Iceberg Q18, eight query threads, 1,536 MiB query budget.
 // macOS arm64 retains System: hot median 8.32 s vs 9.43 s at 5 s decay.
 // The Linux configurations use one arena per available CPU and purge on idle.
+#[cfg(not(feature = "jemalloc-profiling"))]
 const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
     // With 64 KiB allocator pages, 1 s peaked at 2,231 MiB (3.65 s hot).
     // At 5 s the hot phase reached 3,100 MiB on the same 4 KiB kernel.
@@ -29,6 +30,15 @@ const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
     // On x86-64, 5 s used 2,743 MiB hot and took 4.25 s, versus 5.52 s
     // with glibc. At 10 s the hot peak reached 3,172 MiB.
     b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas_ratio:1\0"
+};
+
+// Opt-in heap profiling build: keep `prof_active:false` at startup so profiling stays dormant
+// until `goose profile --memory` enables it for a single query window.
+#[cfg(feature = "jemalloc-profiling")]
+const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
+    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0"
+} else {
+    b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0"
 };
 
 // jemalloc reads this thin pointer to a NUL-terminated string at startup.
@@ -88,6 +98,12 @@ mod tests {
         {
             let page_bytes = usize::from_ne_bytes(read_option(c"arenas.page"));
             assert_eq!(page_bytes, 64 * 1024);
+        }
+        #[cfg(feature = "jemalloc-profiling")]
+        {
+            assert_eq!(read_option(c"opt.prof"), [1]);
+            assert_eq!(read_option(c"opt.prof_active"), [0]);
+            assert_eq!(isize::from_ne_bytes(read_option(c"opt.lg_prof_sample")), 19);
         }
     }
 

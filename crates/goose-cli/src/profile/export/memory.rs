@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use super::timeline;
 use super::timeline::ActiveOperator;
+use crate::profile::memory::HeapDumpInfo;
 use crate::profile::memory::MemoryCapture;
 use crate::profile::memory::MemorySample;
 
@@ -39,6 +40,8 @@ pub(super) struct MemoryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) vm_hwm_gap_pct: Option<f64>,
     pub(super) between_samples_warning: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) heap_dump: Option<HeapDumpInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peak_rss: Option<MemoryPeak>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +236,7 @@ pub(super) fn build_report(
         sampled_peak_rss_bytes,
         vm_hwm_gap_pct,
         between_samples_warning,
+        heap_dump: capture.heap_dump,
         peak_rss,
         peak_allocated,
         peak_resident,
@@ -266,6 +270,7 @@ mod tests {
             pid: 42,
             interval_ms: 15,
             vm_hwm_bytes: Some(1_100 * mib), // > 5% above 1000 MiB sampled peak
+            heap_dump: None,
             samples: vec![
                 MemorySample {
                     t_ns: 2_000_000,
@@ -311,6 +316,7 @@ mod tests {
             pid: 99,
             interval_ms: 15,
             vm_hwm_bytes: None,
+            heap_dump: None,
             samples: vec![],
         };
         assert!(build_report(wrong, 42, 30_000.0, &trace_path).is_err());

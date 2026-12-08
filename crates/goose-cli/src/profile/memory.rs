@@ -38,6 +38,33 @@ pub(super) const DEFAULT_INTERVAL_MS: u64 = 15;
 const MIN_INTERVAL_MS: u64 = 5;
 const MAX_INTERVAL_MS: u64 = 1_000;
 const MAX_SAMPLES: usize = 100_000;
+pub(super) const HEAP_PEAK_FILENAME: &str = "heap-peak.prof";
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const HEAP_DUMP_MIN_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const HEAP_DUMP_COOLDOWN_NS: u64 = 100_000_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct HeapDumpInfo {
+    pub(super) file: String,
+    pub(super) t_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) allocated_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) resident_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rss_bytes: Option<u64>,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct MemorySample {
@@ -62,6 +89,8 @@ pub(super) struct MemoryCapture {
     pub(super) interval_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) vm_hwm_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) heap_dump: Option<HeapDumpInfo>,
     pub(super) samples: Vec<MemorySample>,
 }
 
@@ -78,7 +107,7 @@ pub(super) struct Sampler {
     origin: Instant,
     interval_ms: u64,
     stop: Arc<(Mutex<bool>, Condvar)>,
-    handle: JoinHandle<Vec<MemorySample>>,
+    handle: JoinHandle<(Vec<MemorySample>, Option<HeapDumpInfo>)>,
 }
 
 impl Sampler {
@@ -92,6 +121,8 @@ impl Sampler {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_INTERVAL_MS)
             .clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+        let capture_dir = super::capture_path();
+        let prof_enabled = prof_enable();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let initial = sample_now(origin);
@@ -101,6 +132,9 @@ impl Sampler {
             .spawn(move || {
                 let mut samples = Vec::with_capacity(256);
                 samples.push(initial);
+                let mut heap_dump: Option<HeapDumpInfo> = None;
+                let mut last_dump_allocated: u64 = 0;
+                let mut last_dump_ns: u64 = 0;
                 let (lock, cvar) = &*stop_bg;
                 let mut stopped = lock.lock().unwrap();
                 while !*stopped {
@@ -110,12 +144,25 @@ impl Sampler {
                         break;
                     }
                     drop(stopped);
+                    let s = sample_now(origin);
+                    if prof_enabled {
+                        if let Some(dir) = capture_dir.as_deref() {
+                            if let Some(info) = maybe_dump_peak_heap(
+                                dir,
+                                &s,
+                                &mut last_dump_allocated,
+                                &mut last_dump_ns,
+                            ) {
+                                heap_dump = Some(info);
+                            }
+                        }
+                    }
                     if samples.len() < MAX_SAMPLES {
-                        samples.push(sample_now(origin));
+                        samples.push(s);
                     }
                     stopped = lock.lock().unwrap();
                 }
-                samples
+                (samples, heap_dump)
             })?;
         Ok(Some(Self {
             origin,
@@ -132,17 +179,23 @@ impl Sampler {
             *stopped = true;
             cvar.notify_one();
         }
-        let mut samples = self
+        let (mut samples, mut heap_dump) = self
             .handle
             .join()
             .map_err(|_| io::Error::other("memory sampler thread panicked"))?;
+        let final_sample = sample_now(self.origin);
+        if heap_dump.is_none() {
+            heap_dump = force_dump_heap(dir, &final_sample);
+        }
+        prof_disable();
         if samples.len() < MAX_SAMPLES {
-            samples.push(sample_now(self.origin));
+            samples.push(final_sample);
         }
         let capture = MemoryCapture {
             pid: u64::from(std::process::id()),
             interval_ms: self.interval_ms,
             vm_hwm_bytes: read_vm_hwm_bytes(),
+            heap_dump,
             samples,
         };
         let mut out = BufWriter::new(File::create(dir.join("memory.json"))?);
@@ -312,6 +365,192 @@ fn read_jemalloc_stats() -> Option<JemallocStats> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn read_jemalloc_stats() -> Option<JemallocStats> {
+    None
+}
+
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn prof_enable() -> bool {
+    use std::ptr;
+
+    let mut active: bool = true;
+    // SAFETY: `prof.reset` takes no input/output pointers; `prof.active` accepts a `bool` pointer
+    // of length `size_of::<bool>()`.
+    unsafe {
+        let _ = tikv_jemalloc_sys::mallctl(
+            c"prof.reset".as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        );
+        tikv_jemalloc_sys::mallctl(
+            c"prof.active".as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (&mut active as *mut bool).cast(),
+            std::mem::size_of::<bool>(),
+        ) == 0
+    }
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn prof_enable() -> bool {
+    false
+}
+
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn prof_disable() {
+    use std::ptr;
+
+    let mut active: bool = false;
+    // SAFETY: `prof.active` accepts a `bool` pointer of length `size_of::<bool>()`.
+    unsafe {
+        let _ = tikv_jemalloc_sys::mallctl(
+            c"prof.active".as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (&mut active as *mut bool).cast(),
+            std::mem::size_of::<bool>(),
+        );
+    }
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn prof_disable() {}
+
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn prof_dump_to(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    let tmp_path = dir.join("heap-peak.prof.tmp");
+    let Ok(c_path) = CString::new(tmp_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut path_ptr = c_path.as_ptr();
+    // SAFETY: `prof.dump` expects a pointer to a `const char*` NUL-terminated path with length
+    // `size_of::<*const c_char>()`. `c_path` remains alive across the synchronous call.
+    let rc = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"prof.dump".as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (&mut path_ptr as *mut *const libc::c_char).cast(),
+            std::mem::size_of::<*const libc::c_char>(),
+        )
+    };
+    if rc == 0 {
+        std::fs::rename(&tmp_path, dir.join(HEAP_PEAK_FILENAME)).is_ok()
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+        false
+    }
+}
+
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn maybe_dump_peak_heap(
+    dir: &Path,
+    sample: &MemorySample,
+    last_dump_allocated: &mut u64,
+    last_dump_ns: &mut u64,
+) -> Option<HeapDumpInfo> {
+    let alloc = sample.allocated_bytes?;
+    if alloc < HEAP_DUMP_MIN_BYTES {
+        return None;
+    }
+    let crossed = if *last_dump_allocated == 0 {
+        true
+    } else {
+        let step = (*last_dump_allocated / 10).max(HEAP_DUMP_MIN_BYTES);
+        alloc >= last_dump_allocated.saturating_add(step)
+            && sample.t_ns.saturating_sub(*last_dump_ns) >= HEAP_DUMP_COOLDOWN_NS
+    };
+    if !crossed || !prof_dump_to(dir) {
+        return None;
+    }
+    *last_dump_allocated = alloc;
+    *last_dump_ns = sample.t_ns;
+    Some(HeapDumpInfo {
+        file: HEAP_PEAK_FILENAME.to_owned(),
+        t_ns: sample.t_ns,
+        allocated_bytes: sample.allocated_bytes,
+        resident_bytes: sample.resident_bytes,
+        rss_bytes: sample.rss_bytes,
+    })
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn maybe_dump_peak_heap(
+    _dir: &Path,
+    _sample: &MemorySample,
+    _last_dump_allocated: &mut u64,
+    _last_dump_ns: &mut u64,
+) -> Option<HeapDumpInfo> {
+    None
+}
+
+#[cfg(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn force_dump_heap(dir: &Path, sample: &MemorySample) -> Option<HeapDumpInfo> {
+    if !prof_dump_to(dir) {
+        return None;
+    }
+    Some(HeapDumpInfo {
+        file: HEAP_PEAK_FILENAME.to_owned(),
+        t_ns: sample.t_ns,
+        allocated_bytes: sample.allocated_bytes,
+        resident_bytes: sample.resident_bytes,
+        rss_bytes: sample.rss_bytes,
+    })
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-profiling",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn force_dump_heap(_dir: &Path, _sample: &MemorySample) -> Option<HeapDumpInfo> {
     None
 }
 

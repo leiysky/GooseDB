@@ -27,6 +27,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+jemalloc-profiling = ["goose-dataframe/jemalloc-profiling"]
+
 [[bin]]
 name = "goose"
 path = "src/main.rs"

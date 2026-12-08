@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod charts;
+mod heap;
 mod memory;
 mod timeline;
 
@@ -202,6 +203,10 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
     if let Some(cpu) = optional(read(&dir.join("cpu.json")))? {
         charts.push(charts::flame(cpu, summary.pid)?);
     }
+    let heap_path = dir.join(crate::profile::memory::HEAP_PEAK_FILENAME);
+    if heap_path.is_file() {
+        charts.push(heap::flame_from_file(&heap_path)?);
+    }
     let memory = if let Some(mem_cap) = optional(read::<crate::profile::memory::MemoryCapture>(
         &dir.join("memory.json"),
     ))? {
@@ -384,6 +389,8 @@ fn oversize_message(report: &Report, svg: bool) -> io::Result<String> {
         };
         let advice = if chart.unit == "samples" {
             "inspect cpu.json with samply load, or export from a capture copy without cpu.json"
+        } else if chart.unit == "bytes" {
+            "inspect heap-peak.prof with jeprof, or export from a capture copy without heap-peak.prof"
         } else {
             "open trace.json in Perfetto to inspect the timeline"
         };

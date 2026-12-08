@@ -270,6 +270,10 @@ fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> i
     if mem_path.is_file() {
         writeln!(log, "Memory timeline: {}", mem_path.display())?;
     }
+    let heap_path = out.join(memory::HEAP_PEAK_FILENAME);
+    if heap_path.is_file() {
+        writeln!(log, "Peak heap dump: {}", heap_path.display())?;
+    }
     for name in ["profile.html", "profile.svg"] {
         if name == "profile.svg" && !svg {
             continue;

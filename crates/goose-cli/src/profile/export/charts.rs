@@ -429,6 +429,7 @@ pub(super) fn write_svg(
                     "compute" => "#247865",
                     "spill" => "#a45220",
                     "cpu" => "#b04d29",
+                    "heap" => "#7c3aed",
                     "driver" => "#6656a3",
                     _ => "#4788a4",
                 };
