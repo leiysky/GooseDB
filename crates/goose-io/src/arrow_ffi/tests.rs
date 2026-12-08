@@ -556,7 +556,7 @@ fn import_nested_struct_list_and_map_columns() {
 fn import_dictionary_float16_date64_and_byte_views() {
     let indices = [1i32, 0, 1];
     let (dict_off, dict_data) = ([0i32, 1, 3], *b"abc");
-    let halfs = [0x3c00u16, 0xc000, 0x3800];
+    let halves = [0x3c00u16, 0xc000, 0x3800];
     let millis = [0i64, 3 * 86_400_000, -1];
     let long = b"an out-of-line view value";
     let views = [
@@ -584,7 +584,7 @@ fn import_dictionary_float16_date64_and_byte_views() {
     };
     let columns = vec![
         with_dictionary(int32_column(&indices), utf8_column(&dict_off, &dict_data)),
-        array_node(3, 0, vec![ptr::null(), buf(&halfs)], Vec::new()),
+        array_node(3, 0, vec![ptr::null(), buf(&halves)], Vec::new()),
         array_node(3, 0, vec![ptr::null(), buf(&millis)], Vec::new()),
         view_column(),
         view_column(),
