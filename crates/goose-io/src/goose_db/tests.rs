@@ -4116,6 +4116,99 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     assert_eq!(count_rows(&[ge_4500, lt_5500]), (1_000, 10));
 }
 
+#[tokio::test]
+async fn inspect_with_store_reads_s3_and_tracks_metrics() {
+    use std::collections::HashMap;
+
+    use goose_vector::FlatVector;
+
+    use crate::ObjectStore;
+    use crate::OpenDalObjectStore;
+
+    let dir = TestDir::new();
+    let local_path = dir.0.join("events.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(&(0..512_i64).collect::<Vec<_>>()),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &(0..512_i64).map(|i| i * 3).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&local_path, "events", &schema, &[batch]).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let config = s1::Config {
+        bucket: "fixture-bucket".into(),
+        root: dir.0.clone(),
+        min_part_size: s1::DEFAULT_MIN_PART_SIZE,
+        faults: Default::default(),
+    };
+    let server = tokio::spawn(s1::serve(config, listener, Arc::new(s1::Stats::new())));
+    let uri = "s3://fixture-bucket/events.goose".to_owned();
+    let uri_clone = uri.clone();
+    tokio::task::spawn_blocking(move || {
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture-bucket",
+            HashMap::from([
+                ("s3.endpoint".into(), endpoint),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.access-key-id".into(), "fixture".into()),
+                ("s3.secret-access-key".into(), "fixture".into()),
+            ]),
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(OpenDalObjectStore::from_uri(&uri_clone, creds).unwrap());
+        let db = GooseDb::inspect_with_store(&uri_clone, Arc::clone(&store)).unwrap();
+        assert_eq!(
+            db.storage_stats().file_bytes,
+            std::fs::metadata(&local_path).unwrap().len()
+        );
+        let open_snap = store.metrics().unwrap().snapshot();
+        assert!(
+            open_snap.get_requests >= 1,
+            "open must perform at least one GET"
+        );
+        assert!(open_snap.bytes_transferred > 0);
+
+        store.metrics().unwrap().reset();
+        let src = db.open_table("events", Some("events")).unwrap();
+        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+        let mut rows = 0usize;
+        for m in &morsels {
+            src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+                rows += b.active_rows();
+                Ok(true)
+            })
+            .unwrap();
+        }
+        assert_eq!(rows, 512);
+        let scan_snap = store.metrics().unwrap().snapshot();
+        assert!(
+            scan_snap.get_requests >= 1,
+            "scan must perform at least one GET"
+        );
+        assert!(scan_snap.bytes_transferred > 0);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
 #[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {

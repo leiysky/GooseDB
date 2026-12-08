@@ -15,6 +15,7 @@
 //! Native `.goose` v2 inspection, pruning-sweep, and like-for-like scan/lookup evaluator.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::fs::File;
@@ -26,7 +27,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
@@ -34,11 +37,23 @@ use fastant::Instant;
 use goose_io::arrow_ipc::record_batch_to_row_vector;
 use goose_io::arrow_ipc::schema_from_arrow;
 use goose_io::credentials::StorageCredentials;
+use goose_io::is_remote_uri;
+use goose_io::BoxFuture;
+use goose_io::ByteRange;
+use goose_io::CacheHint;
+use goose_io::CacheStats;
+use goose_io::CoalesceOptions;
 use goose_io::EncoderProfile;
 use goose_io::GooseDb;
 use goose_io::GooseFileWriter;
 use goose_io::GooseTableSource;
 use goose_io::GooseWriteOptions;
+use goose_io::IoError;
+use goose_io::ObjectReadMetadata;
+use goose_io::ObjectStore;
+use goose_io::ObjectStoreMetrics;
+use goose_io::ObjectStoreScanOptions;
+use goose_io::OpenDalObjectStore;
 use goose_io::ParquetTableSource;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -213,18 +228,21 @@ enum Cmd {
     },
     /// Run a 5-axis same-source Parquet vs `.goose` v1 format potential benchmark:
     /// storage/metadata/open, full-scan throughput, selective scans (1%/10%/50%), point lookups,
-    /// and CPU/RSS/I/O metrics with deterministic checksum parity.
+    /// and CPU/RSS/I/O metrics with deterministic checksum parity. Supports local paths and
+    /// remote URIs (`s3://`, `gs://`, `az://`, `http(s)://`) configured via environment variables.
     FormatBench {
+        /// Local path or remote URI (e.g. `s3://bucket/path/table.parquet`) to the Parquet file.
         #[arg(long)]
-        parquet: PathBuf,
+        parquet: String,
+        /// Local path or remote URI (e.g. `s3://bucket/path/table.goose`) to the `.goose` file.
         #[arg(long)]
-        goose: PathBuf,
+        goose: String,
         #[arg(long)]
         table: Option<String>,
         /// Comma-separated columns for the selective-scan sweep (auto-selected if omitted).
         #[arg(long)]
         sweep_cols: Option<String>,
-        /// Column name for point lookups (defaults to column 0).
+        /// Comma-separated column names for point lookups (defaults to column 0).
         #[arg(long)]
         lookup_col: Option<String>,
         /// Comma-separated target selectivities for selective-scan sweep.
@@ -239,10 +257,10 @@ enum Cmd {
         /// Warmup iterations per workload.
         #[arg(long, default_value_t = 1)]
         warmup: usize,
-        /// Number of evenly sampled point lookups.
+        /// Number of evenly sampled point lookups per lookup column.
         #[arg(long, default_value_t = 100)]
         lookups: usize,
-        /// Optional stage filter (`all`, `open`, `full`, `selective`, `lookup`).
+        /// Stage filter (`all`, `open`, `full`, `selective`, `lookup`, or comma-separated subset).
         #[arg(long, default_value = "all")]
         only: String,
         #[arg(long)]
@@ -1467,6 +1485,375 @@ fn cmd_dual_convert(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+struct StoreIoSnapshot {
+    head_requests: u64,
+    get_requests: u64,
+    total_requests: u64,
+    bytes_requested: u64,
+    bytes_transferred: u64,
+    range_reads: u64,
+    coalesced_ranges: u64,
+    striped_subrequests: u64,
+    io_wait_ms: f64,
+}
+
+impl StoreIoSnapshot {
+    fn accumulate(&mut self, other: Self) {
+        self.head_requests = self.head_requests.saturating_add(other.head_requests);
+        self.get_requests = self.get_requests.saturating_add(other.get_requests);
+        self.total_requests = self.total_requests.saturating_add(other.total_requests);
+        self.bytes_requested = self.bytes_requested.saturating_add(other.bytes_requested);
+        self.bytes_transferred = self
+            .bytes_transferred
+            .saturating_add(other.bytes_transferred);
+        self.range_reads = self.range_reads.saturating_add(other.range_reads);
+        self.coalesced_ranges = self.coalesced_ranges.saturating_add(other.coalesced_ranges);
+        self.striped_subrequests = self
+            .striped_subrequests
+            .saturating_add(other.striped_subrequests);
+        self.io_wait_ms += other.io_wait_ms;
+    }
+}
+
+/// Thin `ObjectStore` decorator that tracks `HEAD`/`stat` calls alongside `ObjectStoreMetrics`
+/// (`GET` count, requested/transferred bytes, coalesced ranges, and I/O wait time) without
+/// altering underlying transport or suffix-read behavior.
+struct CountingObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    head_requests: AtomicU64,
+}
+
+impl CountingObjectStore {
+    fn new(inner: Arc<dyn ObjectStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            head_requests: AtomicU64::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        self.head_requests.store(0, Ordering::Relaxed);
+        if let Some(m) = self.inner.metrics() {
+            m.reset();
+        }
+    }
+
+    fn snapshot(&self) -> StoreIoSnapshot {
+        let head_requests = self.head_requests.load(Ordering::Relaxed);
+        let m = self
+            .inner
+            .metrics()
+            .map(ObjectStoreMetrics::snapshot)
+            .unwrap_or_default();
+        StoreIoSnapshot {
+            head_requests,
+            get_requests: m.get_requests,
+            total_requests: head_requests.saturating_add(m.get_requests),
+            bytes_requested: m.bytes_requested,
+            bytes_transferred: m.bytes_transferred,
+            range_reads: m.range_reads,
+            coalesced_ranges: m.coalesced_ranges,
+            striped_subrequests: m.striped_subrequests,
+            io_wait_ms: m.io_wait_ns as f64 / 1_000_000.0,
+        }
+    }
+}
+
+impl ObjectStore for CountingObjectStore {
+    fn authorize_read(&self, key: &str) -> exn::Result<(), IoError> {
+        self.inner.authorize_read(key)
+    }
+
+    fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
+        self.inner.authorized_cache_namespace(key)
+    }
+
+    fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {
+        self.inner.version_lease_ttl(key)
+    }
+
+    fn version<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
+        self.head_requests.fetch_add(1, Ordering::Relaxed);
+        self.inner.version(key)
+    }
+
+    fn get_with_hint<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+        hint: CacheHint,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        self.inner.get_with_hint(key, start, len, hint)
+    }
+
+    fn read_all_with_hint<'a>(
+        &'a self,
+        key: &'a str,
+        hint: CacheHint,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        self.inner.read_all_with_hint(key, hint)
+    }
+
+    fn cache_namespace(&self, key: &str) -> Option<String> {
+        self.inner.cache_namespace(key)
+    }
+
+    fn cache_stats(&self) -> Option<CacheStats> {
+        self.inner.cache_stats()
+    }
+
+    fn try_read_suffix<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
+        self.inner.try_read_suffix(key, max_bytes)
+    }
+
+    fn try_read_suffix_with_metadata<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError>> {
+        self.inner.try_read_suffix_with_metadata(key, max_bytes)
+    }
+
+    fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        self.head_requests.fetch_add(1, Ordering::Relaxed);
+        self.inner.file_len(key)
+    }
+
+    fn file_metadata<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
+        self.head_requests.fetch_add(1, Ordering::Relaxed);
+        self.inner.file_metadata(key)
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        self.inner.get_range(key, start, len)
+    }
+
+    fn get_prefetch_ranges<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: CoalesceOptions,
+        planned_bytes: u64,
+    ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
+        self.inner
+            .get_prefetch_ranges(key, ranges, opts, planned_bytes)
+    }
+
+    fn get_ranges_coalesced<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: CoalesceOptions,
+    ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
+        self.inner.get_ranges_coalesced(key, ranges, opts)
+    }
+
+    fn get_ranges_coalesced_with_hint<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: CoalesceOptions,
+        hint: CacheHint,
+    ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
+        self.inner
+            .get_ranges_coalesced_with_hint(key, ranges, opts, hint)
+    }
+
+    fn get_ranges_pinned_with_hint<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+        opts: CoalesceOptions,
+        hint: CacheHint,
+        expected: ObjectReadMetadata,
+    ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
+        self.inner
+            .get_ranges_pinned_with_hint(key, ranges, opts, hint, expected)
+    }
+
+    fn metrics(&self) -> Option<&ObjectStoreMetrics> {
+        self.inner.metrics()
+    }
+}
+
+fn non_empty_env(names: &[&str]) -> Option<String> {
+    let ctx = goose_ir::GlobalContext::current();
+    names.iter().find_map(|name| {
+        ctx.env_var(name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn remote_bucket_prefix(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{authority}", scheme.to_ascii_lowercase()))
+}
+
+fn storage_credentials_from_env(locations: &[&str]) -> EvalResult<StorageCredentials> {
+    let mut prefixes = BTreeSet::new();
+    for loc in locations {
+        if is_remote_uri(loc) {
+            if let Some(prefix) = remote_bucket_prefix(loc) {
+                prefixes.insert(prefix);
+            }
+        }
+    }
+    if prefixes.is_empty() {
+        return Ok(StorageCredentials::default());
+    }
+
+    let endpoint = non_empty_env(&[
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_S3",
+        "S3_ENDPOINT",
+        "OSS_ENDPOINT",
+    ]);
+    let access_key = non_empty_env(&["AWS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_ID"]);
+    let secret_key = non_empty_env(&["AWS_SECRET_ACCESS_KEY", "OSS_ACCESS_KEY_SECRET"]);
+    let session_token = non_empty_env(&["AWS_SESSION_TOKEN"]);
+    let region =
+        non_empty_env(&["AWS_REGION", "AWS_DEFAULT_REGION"]).unwrap_or_else(|| "us-east-1".into());
+    let path_style = non_empty_env(&[
+        "S3_PATH_STYLE_ACCESS",
+        "AWS_S3_PATH_STYLE_ACCESS",
+        "AWS_S3_FORCE_PATH_STYLE",
+    ]);
+
+    if access_key.is_some() != secret_key.is_some() {
+        return Err(
+            "Incomplete S3 credentials in environment: set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+                .into(),
+        );
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    pairs.push(("s3.region".into(), region));
+    if let Some(ep) = endpoint {
+        pairs.push(("s3.endpoint".into(), ep));
+    }
+    if let (Some(ak), Some(sk)) = (access_key, secret_key) {
+        pairs.push(("s3.access-key-id".into(), ak));
+        pairs.push(("s3.secret-access-key".into(), sk));
+    }
+    if let Some(tok) = session_token {
+        pairs.push(("s3.session-token".into(), tok));
+    }
+    if let Some(ps) = path_style {
+        pairs.push(("s3.path-style-access".into(), ps));
+    }
+
+    let entries = prefixes
+        .into_iter()
+        .map(|prefix| (prefix, pairs.clone(), None))
+        .collect();
+    StorageCredentials::from_wire_entries(entries).map_err(|e| format!("{e}").into())
+}
+
+fn build_counting_store(
+    location: &str,
+    credentials: &StorageCredentials,
+) -> EvalResult<Option<Arc<CountingObjectStore>>> {
+    if !is_remote_uri(location) {
+        return Ok(None);
+    }
+    let store =
+        OpenDalObjectStore::from_uri(location, credentials.clone()).map_err(|e| format!("{e}"))?;
+    Ok(Some(CountingObjectStore::new(Arc::new(store))))
+}
+
+fn open_parquet_for_bench(
+    location: &str,
+    table_name: &str,
+    store: Option<&Arc<CountingObjectStore>>,
+) -> EvalResult<ParquetTableSource> {
+    if let Some(counting) = store {
+        let obj_store: Arc<dyn ObjectStore> = Arc::clone(counting) as Arc<dyn ObjectStore>;
+        ParquetTableSource::open_keys_with_object_store(
+            table_name,
+            vec![location.to_owned()],
+            obj_store,
+            ObjectStoreScanOptions::default(),
+        )
+        .map_err(|e| format!("{e}").into())
+    } else {
+        ParquetTableSource::open(table_name, vec![PathBuf::from(location)])
+            .map_err(|e| format!("{e}").into())
+    }
+}
+
+fn open_goose_for_bench(
+    location: &str,
+    store: Option<&Arc<CountingObjectStore>>,
+) -> EvalResult<GooseDb> {
+    if let Some(counting) = store {
+        let obj_store: Arc<dyn ObjectStore> = Arc::clone(counting) as Arc<dyn ObjectStore>;
+        GooseDb::inspect_with_store(location, obj_store).map_err(|e| format!("{e}").into())
+    } else {
+        GooseDb::inspect_location(location, StorageCredentials::default())
+            .map_err(|e| format!("{e}").into())
+    }
+}
+
+fn parquet_metadata_stats_from_source(
+    src: &ParquetTableSource,
+    location: &str,
+) -> EvalResult<ParquetMetaStats> {
+    let f = src
+        .files()
+        .first()
+        .ok_or("ParquetTableSource has no files")?;
+    let mut page_index_bytes = 0u64;
+    for rg in f.metadata.row_groups() {
+        for col in rg.columns() {
+            if let Some(len) = col.column_index_length() {
+                page_index_bytes = page_index_bytes.saturating_add(len.max(0) as u64);
+            }
+            if let Some(len) = col.offset_index_length() {
+                page_index_bytes = page_index_bytes.saturating_add(len.max(0) as u64);
+            }
+        }
+    }
+    let footer_bytes = if let Some(fb) = &f.footer_bytes {
+        fb.len() as u64
+    } else if !is_remote_uri(location) && f.file_size >= 8 {
+        let mut file = File::open(location)?;
+        file.seek(SeekFrom::End(-8))?;
+        let mut tail = [0u8; 8];
+        file.read_exact(&mut tail)?;
+        u64::from(u32::from_le_bytes(tail[0..4].try_into().unwrap())) + 8
+    } else {
+        0
+    };
+    Ok(ParquetMetaStats {
+        file_bytes: f.file_size,
+        footer_bytes,
+        page_index_bytes,
+        row_groups: f.metadata.num_row_groups(),
+    })
+}
+
 #[derive(Serialize)]
 struct OpenStorageSummary {
     table: String,
@@ -1477,11 +1864,15 @@ struct OpenStorageSummary {
     parquet_page_index_bytes: u64,
     parquet_row_groups: usize,
     parquet_open_ms: f64,
+    parquet_open_io: Option<StoreIoSnapshot>,
+    parquet_open_os_io: Option<OsIoDelta>,
     goose_bytes: u64,
     goose_catalog_bytes: u64,
     goose_page_index_bytes: u64,
     goose_stripes: usize,
     goose_open_ms: f64,
+    goose_open_io: Option<StoreIoSnapshot>,
+    goose_open_os_io: Option<OsIoDelta>,
     size_ratio_vs_parquet: f64,
 }
 
@@ -1495,11 +1886,13 @@ struct FullScanCase {
     parquet_bytes_read: u64,
     parquet_mrows_per_s: f64,
     parquet_os_io: Option<OsIoDelta>,
+    parquet_store_io: Option<StoreIoSnapshot>,
     goose_wall_ms: f64,
     goose_cpu_ms: f64,
     goose_bytes_read: u64,
     goose_mrows_per_s: f64,
     goose_os_io: Option<OsIoDelta>,
+    goose_store_io: Option<StoreIoSnapshot>,
     wall_ratio: f64,
     io_ratio: f64,
     checksum_match: bool,
@@ -1521,6 +1914,7 @@ struct SelectiveBenchPoint {
     parquet_total_rgs: usize,
     parquet_pruned_rgs: usize,
     parquet_os_io: Option<OsIoDelta>,
+    parquet_store_io: Option<StoreIoSnapshot>,
     goose_wall_ms: f64,
     goose_cpu_ms: f64,
     goose_bytes_read: u64,
@@ -1531,6 +1925,7 @@ struct SelectiveBenchPoint {
     goose_pruned_pages: u64,
     goose_pages_skipped_pct: f64,
     goose_os_io: Option<OsIoDelta>,
+    goose_store_io: Option<StoreIoSnapshot>,
     wall_ratio: f64,
     io_ratio: f64,
     checksum_match: bool,
@@ -1546,10 +1941,18 @@ struct PointLookupCase {
     parquet_p95_us: f64,
     parquet_p99_us: f64,
     parquet_avg_bytes: f64,
+    parquet_avg_requests: Option<f64>,
+    parquet_avg_store_bytes: Option<f64>,
+    parquet_os_io: Option<OsIoDelta>,
+    parquet_store_io: Option<StoreIoSnapshot>,
     goose_p50_us: f64,
     goose_p95_us: f64,
     goose_p99_us: f64,
     goose_avg_bytes: f64,
+    goose_avg_requests: Option<f64>,
+    goose_avg_store_bytes: Option<f64>,
+    goose_os_io: Option<OsIoDelta>,
+    goose_store_io: Option<StoreIoSnapshot>,
     p50_ratio: f64,
     io_ratio: f64,
     checksum_match: bool,
@@ -1557,6 +1960,8 @@ struct PointLookupCase {
 
 #[derive(Serialize)]
 struct FormatBenchReport {
+    parquet_location: String,
+    goose_location: String,
     threads: usize,
     iters: usize,
     storage: OpenStorageSummary,
@@ -1577,13 +1982,61 @@ fn is_sweepable_type(dt: &DataType) -> bool {
     )
 }
 
+fn parse_only_stages(only: &str) -> EvalResult<(bool, bool, bool)> {
+    let mut run_full = false;
+    let mut run_selective = false;
+    let mut run_lookup = false;
+    let mut saw_any = false;
+    for raw in only.split(',') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        match tok.as_str() {
+            "all" => {
+                run_full = true;
+                run_selective = true;
+                run_lookup = true;
+            }
+            "open" => {}
+            "full" => run_full = true,
+            "selective" => run_selective = true,
+            "lookup" => run_lookup = true,
+            other => {
+                return Err(format!(
+                    "Unsupported --only stage '{other}'; expected any of: all, open, full, selective, lookup"
+                )
+                .into());
+            }
+        }
+    }
+    if !saw_any {
+        return Ok((true, true, true));
+    }
+    Ok((run_full, run_selective, run_lookup))
+}
+
+fn accumulate_os_io(acc: &mut Option<OsIoDelta>, delta: Option<OsIoDelta>) {
+    if let Some(d) = delta {
+        let entry = acc.get_or_insert(OsIoDelta {
+            rchar_bytes: 0,
+            read_bytes: 0,
+            syscr: 0,
+        });
+        entry.rchar_bytes = entry.rchar_bytes.saturating_add(d.rchar_bytes);
+        entry.read_bytes = entry.read_bytes.saturating_add(d.read_bytes);
+        entry.syscr = entry.syscr.saturating_add(d.syscr);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Format potential benchmark CLI handler takes explicit paths, columns, and iteration controls"
+    reason = "Format potential benchmark CLI handler takes explicit locations, columns, and iteration controls"
 )]
 fn cmd_format_bench(
-    parquet: &Path,
-    goose: &Path,
+    parquet: &str,
+    goose: &str,
     table: Option<&str>,
     sweep_cols: Option<&str>,
     lookup_col: Option<&str>,
@@ -1596,41 +2049,77 @@ fn cmd_format_bench(
     out_json: Option<&Path>,
 ) -> EvalResult<()> {
     let threads = threads.max(1);
-    let run_full = only == "all" || only == "full";
-    let run_selective = only == "all" || only == "selective";
-    let run_lookup = only == "all" || only == "lookup";
+    let (run_full, run_selective, run_lookup) = parse_only_stages(only)?;
+    let credentials = storage_credentials_from_env(&[parquet, goose])?;
+    let pq_store = build_counting_store(parquet, &credentials)?;
+    let gs_store = build_counting_store(goose, &credentials)?;
 
-    let pq_meta = parquet_metadata_stats(parquet)?;
-    let (db_probe, src_probe) = open_goose_table(goose, table)?;
-    let tname = src_probe.name().to_owned();
+    // 1. Open latency (Parquet vs Goose). Run BEFORE any metadata/probe reads so `--only open` with
+    //    `--iters 1` measures a genuine cold open on both NVMe and remote object storage.
+    let open_label = table.unwrap_or("bench");
+    let open_iters = iters.max(1);
+    let mut pq_open_ms = Vec::with_capacity(open_iters);
+    let mut gs_open_ms = Vec::with_capacity(open_iters);
+    let mut pq_open_io = None;
+    let mut gs_open_io = None;
+    let mut pq_open_os_io = None;
+    let mut gs_open_os_io = None;
+    let mut last_pq_src = None;
+    let mut last_gs_pair = None;
+    for _ in 0..open_iters {
+        if let Some(s) = pq_store.as_ref() {
+            s.reset();
+        }
+        let io0 = read_proc_self_io();
+        let t0 = Instant::now();
+        let src = open_parquet_for_bench(parquet, open_label, pq_store.as_ref())?;
+        let _ = src
+            .plan_morsels(Some(&[0]), &[], 65_536)
+            .map_err(|e| format!("{e}"))?;
+        pq_open_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        pq_open_os_io = diff_os_io(io0, read_proc_self_io());
+        pq_open_io = pq_store.as_ref().map(|s| s.snapshot());
+        last_pq_src = Some(src);
+
+        if let Some(s) = gs_store.as_ref() {
+            s.reset();
+        }
+        let io1 = read_proc_self_io();
+        let t1 = Instant::now();
+        let db = open_goose_for_bench(goose, gs_store.as_ref())?;
+        let gsrc = db
+            .open_table(open_label, table)
+            .map_err(|e| format!("{e}"))?;
+        let _ = gsrc
+            .plan_morsels(Some(&[0]), &[], 65_536)
+            .map_err(|e| format!("{e}"))?;
+        gs_open_ms.push(t1.elapsed().as_secs_f64() * 1_000.0);
+        gs_open_os_io = diff_os_io(io1, read_proc_self_io());
+        gs_open_io = gs_store.as_ref().map(|s| s.snapshot());
+        last_gs_pair = Some((db, gsrc));
+    }
+
+    let pq_src = last_pq_src.expect("open_iters >= 1");
+    let (db_probe, src_probe) = last_gs_pair.expect("open_iters >= 1");
+    let tname = match table {
+        Some(t) => t.to_owned(),
+        None => db_probe
+            .tables()
+            .map_err(|e| format!("{e}"))?
+            .into_iter()
+            .next()
+            .map_or_else(|| "table".to_owned(), |(name, _)| name),
+    };
+    let pq_meta = parquet_metadata_stats_from_source(&pq_src, parquet)?;
     let schema = src_probe.schema().clone();
     let total_rows = src_probe
         .estimated_row_count()
         .map_or(0, |e| e.costing_value());
-    let gs_file_bytes = fs::metadata(goose)?.len();
+    let gs_stats = db_probe.storage_stats();
+    let gs_file_bytes = gs_stats.file_bytes;
     let gs_cat_bytes = db_probe.catalog_compressed_bytes();
     let gs_pgi_bytes = db_probe.page_index_bytes();
-    let gs_stripes = db_probe.storage_stats().stripes;
-
-    // 1. Open latency (Parquet vs Goose).
-    let mut pq_open_ms = Vec::with_capacity(iters.max(1));
-    let mut gs_open_ms = Vec::with_capacity(iters.max(1));
-    for _ in 0..iters.max(1) {
-        let t0 = Instant::now();
-        let src = ParquetTableSource::open(&tname, vec![parquet.to_path_buf()])
-            .map_err(|e| format!("{e}"))?;
-        let _ = src.plan_morsels(Some(&[0]), &[], 65_536);
-        pq_open_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-
-        let t1 = Instant::now();
-        let db = GooseDb::inspect_location(&goose.to_string_lossy(), StorageCredentials::default())
-            .map_err(|e| format!("{e}"))?;
-        let gsrc = db
-            .open_table(&tname, Some(&tname))
-            .map_err(|e| format!("{e}"))?;
-        let _ = gsrc.plan_morsels(Some(&[0]), &[], 65_536);
-        gs_open_ms.push(t1.elapsed().as_secs_f64() * 1_000.0);
-    }
+    let gs_stripes = gs_stats.stripes;
 
     let storage = OpenStorageSummary {
         table: tname.clone(),
@@ -1641,16 +2130,17 @@ fn cmd_format_bench(
         parquet_page_index_bytes: pq_meta.page_index_bytes,
         parquet_row_groups: pq_meta.row_groups,
         parquet_open_ms: median(pq_open_ms),
+        parquet_open_io: pq_open_io,
+        parquet_open_os_io: pq_open_os_io,
         goose_bytes: gs_file_bytes,
         goose_catalog_bytes: gs_cat_bytes,
         goose_page_index_bytes: gs_pgi_bytes,
         goose_stripes: gs_stripes,
         goose_open_ms: median(gs_open_ms),
+        goose_open_io: gs_open_io,
+        goose_open_os_io: gs_open_os_io,
         size_ratio_vs_parquet: gs_file_bytes as f64 / pq_meta.file_bytes.max(1) as f64,
     };
-
-    let pq_src = ParquetTableSource::open(&tname, vec![parquet.to_path_buf()])
-        .map_err(|e| format!("{e}"))?;
 
     // 2. Full-scan throughput across projection shapes.
     let mut full_scans = Vec::new();
@@ -1694,7 +2184,11 @@ fn cmd_format_bench(
             let mut pq_csum = 0u64;
             let mut pq_rows = 0u64;
             let mut pq_os = None;
+            let mut pq_sio = None;
             for _ in 0..iters {
+                if let Some(s) = pq_store.as_ref() {
+                    s.reset();
+                }
                 let io0 = read_proc_self_io();
                 let c0 = cpu_time_ms();
                 let t0 = Instant::now();
@@ -1702,7 +2196,8 @@ fn cmd_format_bench(
                 pq_walls.push(t0.elapsed().as_secs_f64() * 1_000.0);
                 pq_cpus.push((cpu_time_ms() - c0).max(0.0));
                 pq_os = diff_os_io(io0, read_proc_self_io());
-                pq_bytes = ps.bytes_scanned;
+                pq_sio = pq_store.as_ref().map(|s| s.snapshot());
+                pq_bytes = pq_sio.map_or(ps.bytes_scanned, |m| m.bytes_transferred);
                 pq_csum = csum;
                 pq_rows = r;
             }
@@ -1712,10 +2207,14 @@ fn cmd_format_bench(
             let mut gs_bytes = 0u64;
             let mut gs_csum = 0u64;
             let mut gs_os = None;
+            let mut gs_sio = None;
             for _ in 0..iters {
                 let fresh = db_probe
                     .open_table(&tname, Some(&tname))
                     .map_err(|e| format!("{e}"))?;
+                if let Some(s) = gs_store.as_ref() {
+                    s.reset();
+                }
                 let io0 = read_proc_self_io();
                 let c0 = cpu_time_ms();
                 let t0 = Instant::now();
@@ -1723,7 +2222,9 @@ fn cmd_format_bench(
                 gs_walls.push(t0.elapsed().as_secs_f64() * 1_000.0);
                 gs_cpus.push((cpu_time_ms() - c0).max(0.0));
                 gs_os = diff_os_io(io0, read_proc_self_io());
-                gs_bytes = fresh.scan_metrics().bytes_read;
+                gs_sio = gs_store.as_ref().map(|s| s.snapshot());
+                gs_bytes =
+                    gs_sio.map_or_else(|| fresh.scan_metrics().bytes_read, |m| m.bytes_transferred);
                 gs_csum = csum;
             }
             let pq_med = median(pq_walls);
@@ -1737,11 +2238,13 @@ fn cmd_format_bench(
                 parquet_bytes_read: pq_bytes,
                 parquet_mrows_per_s: (pq_rows as f64 / 1e6) / (pq_med / 1_000.0).max(1e-9),
                 parquet_os_io: pq_os,
+                parquet_store_io: pq_sio,
                 goose_wall_ms: gs_med,
                 goose_cpu_ms: median(gs_cpus),
                 goose_bytes_read: gs_bytes,
                 goose_mrows_per_s: (pq_rows as f64 / 1e6) / (gs_med / 1_000.0).max(1e-9),
                 goose_os_io: gs_os,
+                goose_store_io: gs_sio,
                 wall_ratio: gs_med / pq_med.max(1e-9),
                 io_ratio: gs_bytes as f64 / pq_bytes.max(1) as f64,
                 checksum_match: pq_csum == gs_csum,
@@ -1759,6 +2262,7 @@ fn cmd_format_bench(
         let cols_to_sweep: Vec<usize> = match sweep_cols {
             Some(s) => s
                 .split(',')
+                .filter(|c| !c.trim().is_empty())
                 .map(|c| {
                     let name = c.trim();
                     schema
@@ -1810,7 +2314,11 @@ fn cmd_format_bench(
                 let mut pq_csum = 0u64;
                 let mut pq_stats = ScanPlanStats::default();
                 let mut pq_os = None;
+                let mut pq_sio = None;
                 for _ in 0..iters {
+                    if let Some(s) = pq_store.as_ref() {
+                        s.reset();
+                    }
                     let io0 = read_proc_self_io();
                     let c0 = cpu_time_ms();
                     let t0 = Instant::now();
@@ -1823,10 +2331,12 @@ fn cmd_format_bench(
                     pq_walls.push(t0.elapsed().as_secs_f64() * 1_000.0);
                     pq_cpus.push((cpu_time_ms() - c0).max(0.0));
                     pq_os = diff_os_io(io0, read_proc_self_io());
+                    pq_sio = pq_store.as_ref().map(|s| s.snapshot());
                     pq_rows = r;
                     pq_csum = csum;
                     pq_stats = st;
                 }
+                let pq_bytes = pq_sio.map_or(pq_stats.bytes_scanned, |m| m.bytes_transferred);
 
                 let mut gs_walls = Vec::with_capacity(iters);
                 let mut gs_cpus = Vec::with_capacity(iters);
@@ -1837,10 +2347,14 @@ fn cmd_format_bench(
                 let mut gs_pruned_pages = 0u64;
                 let mut gs_bytes = 0u64;
                 let mut gs_os = None;
+                let mut gs_sio = None;
                 for _ in 0..iters {
                     let fresh = db_probe
                         .open_table(&tname, Some(&tname))
                         .map_err(|e| format!("{e}"))?;
+                    if let Some(s) = gs_store.as_ref() {
+                        s.reset();
+                    }
                     let io0 = read_proc_self_io();
                     let c0 = cpu_time_ms();
                     let t0 = Instant::now();
@@ -1853,13 +2367,14 @@ fn cmd_format_bench(
                     gs_walls.push(t0.elapsed().as_secs_f64() * 1_000.0);
                     gs_cpus.push((cpu_time_ms() - c0).max(0.0));
                     gs_os = diff_os_io(io0, read_proc_self_io());
+                    gs_sio = gs_store.as_ref().map(|s| s.snapshot());
                     let m = fresh.scan_metrics();
                     gs_rows = r;
                     gs_csum = csum;
                     gs_plan = st;
                     gs_total_pages = m.total_pages;
                     gs_pruned_pages = m.pruned_pages;
-                    gs_bytes = m.bytes_read;
+                    gs_bytes = gs_sio.map_or(m.bytes_read, |s| s.bytes_transferred);
                 }
 
                 if pq_rows != gs_rows {
@@ -1886,12 +2401,13 @@ fn cmd_format_bench(
                     rows_skipped_pct: 100.0 * (1.0 - actual_sel),
                     parquet_wall_ms: pq_med,
                     parquet_cpu_ms: median(pq_cpus),
-                    parquet_bytes_read: pq_stats.bytes_scanned,
-                    parquet_bytes_pct_of_file: 100.0 * pq_stats.bytes_scanned as f64
+                    parquet_bytes_read: pq_bytes,
+                    parquet_bytes_pct_of_file: 100.0 * pq_bytes as f64
                         / pq_meta.file_bytes.max(1) as f64,
                     parquet_total_rgs: pq_stats.total_row_groups,
                     parquet_pruned_rgs: pq_stats.pruned_row_groups,
                     parquet_os_io: pq_os,
+                    parquet_store_io: pq_sio,
                     goose_wall_ms: gs_med,
                     goose_cpu_ms: median(gs_cpus),
                     goose_bytes_read: gs_bytes,
@@ -1906,109 +2422,188 @@ fn cmd_format_bench(
                         0.0
                     },
                     goose_os_io: gs_os,
+                    goose_store_io: gs_sio,
                     wall_ratio: gs_med / pq_med.max(1e-9),
-                    io_ratio: gs_bytes as f64 / pq_stats.bytes_scanned.max(1) as f64,
+                    io_ratio: gs_bytes as f64 / pq_bytes.max(1) as f64,
                     checksum_match: pq_csum == gs_csum,
                 });
             }
         }
     }
 
-    // 4. Point lookups (Parquet vs Goose) on 1-col and 3-col projections.
+    // 4. Point lookups (Parquet vs Goose) across one or more comma-separated `--lookup-col` columns
+    //    on 1-col and 3-col projections.
     let mut point_lookups = Vec::new();
     if run_lookup && lookups > 0 && total_rows > 0 {
-        let key_col_idx = match lookup_col {
-            Some(c) => schema
-                .index_of(c)
-                .ok_or_else(|| format!("Lookup column '{c}' not found in '{tname}'"))?,
-            None => 0,
-        };
-        let key_field = schema.field(key_col_idx).clone();
-        let mut key_samples = Vec::with_capacity(lookups);
-        let step = (total_rows as usize / lookups.max(1)).max(1);
-        let mut row_i = 0usize;
-        let (ms, _) = src_probe
-            .plan_morsels(Some(&[key_col_idx]), &[], 65_536)
-            .map_err(|e| format!("{e}"))?;
-        for m in &ms {
-            src_probe
-                .read_morsel_streaming(m, 65_536, usize::MAX, &mut |b| {
-                    for r in 0..b.num_rows {
-                        if row_i.is_multiple_of(step)
-                            && key_samples.len() < lookups
-                            && !b.columns[0].is_null(r)
-                        {
-                            key_samples.push(b.columns[0].get_scalar(r));
-                        }
-                        row_i += 1;
-                    }
-                    Ok(key_samples.len() < lookups)
-                })
-                .map_err(|e| format!("{e}"))?;
-            if key_samples.len() >= lookups {
-                break;
-            }
-        }
-
-        let proj_1 = vec![key_col_idx];
-        let proj_3: Vec<usize> = (0..schema.len().min(3)).collect();
-        let mut lookup_cases = vec![("lookup_1col", proj_1)];
-        if proj_3.len() > 1 {
-            lookup_cases.push(("lookup_3col", proj_3));
-        }
-
-        for (case_name, proj) in lookup_cases {
-            let mut pq_us = Vec::with_capacity(key_samples.len());
-            let mut gs_us = Vec::with_capacity(key_samples.len());
-            let mut pq_tot_bytes = 0u64;
-            let mut gs_tot_bytes = 0u64;
-            let mut all_match = true;
-            for k in &key_samples {
-                let filter = goose_ir::col(&key_field.name).eq(Expr::Literal(k.clone()));
-                let t0 = Instant::now();
-                let (pr, pcsum, pst) =
-                    scan_parallel_checksum(&pq_src, Some(&proj), std::slice::from_ref(&filter), 1)?;
-                pq_us.push(t0.elapsed().as_secs_f64() * 1e6);
-                pq_tot_bytes += pst.bytes_scanned;
-
-                let fresh = db_probe
-                    .open_table(&tname, Some(&tname))
-                    .map_err(|e| format!("{e}"))?;
-                let t1 = Instant::now();
-                let (gr, gcsum, _) =
-                    scan_parallel_checksum(&fresh, Some(&proj), std::slice::from_ref(&filter), 1)?;
-                gs_us.push(t1.elapsed().as_secs_f64() * 1e6);
-                gs_tot_bytes += fresh.scan_metrics().bytes_read;
-                if pr != gr || pcsum != gcsum {
-                    all_match = false;
+        let lookup_cols: Vec<usize> = match lookup_col {
+            Some(cols) => {
+                let parsed: Vec<usize> = cols
+                    .split(',')
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|c| {
+                        let name = c.trim();
+                        schema
+                            .index_of(name)
+                            .ok_or_else(|| format!("Lookup column '{name}' not found in '{tname}'"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if parsed.is_empty() {
+                    vec![0]
+                } else {
+                    parsed
                 }
             }
-            let n = key_samples.len().max(1) as f64;
-            let pq_p50 = percentile(pq_us.clone(), 0.50);
-            let gs_p50 = percentile(gs_us.clone(), 0.50);
-            let pq_avg = pq_tot_bytes as f64 / n;
-            let gs_avg = gs_tot_bytes as f64 / n;
-            point_lookups.push(PointLookupCase {
-                name: case_name.to_owned(),
-                column: key_field.name.clone(),
-                projected_cols: proj.len(),
-                lookups: key_samples.len(),
-                parquet_p50_us: pq_p50,
-                parquet_p95_us: percentile(pq_us.clone(), 0.95),
-                parquet_p99_us: percentile(pq_us, 0.99),
-                parquet_avg_bytes: pq_avg,
-                goose_p50_us: gs_p50,
-                goose_p95_us: percentile(gs_us.clone(), 0.95),
-                goose_p99_us: percentile(gs_us, 0.99),
-                goose_avg_bytes: gs_avg,
-                p50_ratio: gs_p50 / pq_p50.max(1e-9),
-                io_ratio: gs_avg / pq_avg.max(1.0),
-                checksum_match: all_match,
-            });
+            None => vec![0],
+        };
+
+        for key_col_idx in lookup_cols {
+            let key_field = schema.field(key_col_idx).clone();
+            let mut key_samples = Vec::with_capacity(lookups);
+            let step = (total_rows as usize / lookups.max(1)).max(1);
+            let mut row_i = 0usize;
+            let (ms, _) = src_probe
+                .plan_morsels(Some(&[key_col_idx]), &[], 65_536)
+                .map_err(|e| format!("{e}"))?;
+            for m in &ms {
+                src_probe
+                    .read_morsel_streaming(m, 65_536, usize::MAX, &mut |b| {
+                        for r in 0..b.num_rows {
+                            if row_i.is_multiple_of(step)
+                                && key_samples.len() < lookups
+                                && !b.columns[0].is_null(r)
+                            {
+                                key_samples.push(b.columns[0].get_scalar(r));
+                            }
+                            row_i += 1;
+                        }
+                        Ok(key_samples.len() < lookups)
+                    })
+                    .map_err(|e| format!("{e}"))?;
+                if key_samples.len() >= lookups {
+                    break;
+                }
+            }
+
+            let proj_1 = vec![key_col_idx];
+            let mut proj_3 = vec![key_col_idx];
+            for c in 0..schema.len() {
+                if proj_3.len() >= 3 {
+                    break;
+                }
+                if c != key_col_idx {
+                    proj_3.push(c);
+                }
+            }
+            proj_3.sort_unstable();
+            let mut lookup_cases = vec![("lookup_1col", proj_1)];
+            if proj_3.len() > 1 {
+                lookup_cases.push(("lookup_3col", proj_3));
+            }
+
+            for (case_name, proj) in lookup_cases {
+                let gs_src = db_probe
+                    .open_table(&tname, Some(&tname))
+                    .map_err(|e| format!("{e}"))?;
+                let mut pq_us = Vec::with_capacity(key_samples.len());
+                let mut gs_us = Vec::with_capacity(key_samples.len());
+                let mut pq_tot_bytes = 0u64;
+                let mut gs_tot_bytes = 0u64;
+                let mut pq_os_tot = None;
+                let mut gs_os_tot = None;
+                let mut pq_store_tot = pq_store.as_ref().map(|_| StoreIoSnapshot::default());
+                let mut gs_store_tot = gs_store.as_ref().map(|_| StoreIoSnapshot::default());
+                let mut all_match = true;
+                for k in &key_samples {
+                    let filter = goose_ir::col(&key_field.name).eq(Expr::Literal(k.clone()));
+
+                    if let Some(s) = pq_store.as_ref() {
+                        s.reset();
+                    }
+                    let io0 = read_proc_self_io();
+                    let t0 = Instant::now();
+                    let (pr, pcsum, pst) = scan_parallel_checksum(
+                        &pq_src,
+                        Some(&proj),
+                        std::slice::from_ref(&filter),
+                        1,
+                    )?;
+                    pq_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                    accumulate_os_io(&mut pq_os_tot, diff_os_io(io0, read_proc_self_io()));
+                    if let (Some(s), Some(acc)) = (pq_store.as_ref(), pq_store_tot.as_mut()) {
+                        let snap = s.snapshot();
+                        pq_tot_bytes = pq_tot_bytes.saturating_add(snap.bytes_transferred);
+                        acc.accumulate(snap);
+                    } else {
+                        pq_tot_bytes = pq_tot_bytes.saturating_add(pst.bytes_scanned);
+                    }
+
+                    if let Some(s) = gs_store.as_ref() {
+                        s.reset();
+                    }
+                    let gs_bytes_before = gs_src.scan_metrics().bytes_read;
+                    let io1 = read_proc_self_io();
+                    let t1 = Instant::now();
+                    let (gr, gcsum, _) = scan_parallel_checksum(
+                        &gs_src,
+                        Some(&proj),
+                        std::slice::from_ref(&filter),
+                        1,
+                    )?;
+                    gs_us.push(t1.elapsed().as_secs_f64() * 1e6);
+                    accumulate_os_io(&mut gs_os_tot, diff_os_io(io1, read_proc_self_io()));
+                    if let (Some(s), Some(acc)) = (gs_store.as_ref(), gs_store_tot.as_mut()) {
+                        let snap = s.snapshot();
+                        gs_tot_bytes = gs_tot_bytes.saturating_add(snap.bytes_transferred);
+                        acc.accumulate(snap);
+                    } else {
+                        gs_tot_bytes = gs_tot_bytes.saturating_add(
+                            gs_src
+                                .scan_metrics()
+                                .bytes_read
+                                .saturating_sub(gs_bytes_before),
+                        );
+                    }
+                    if pr != gr || pcsum != gcsum {
+                        all_match = false;
+                    }
+                }
+                let n = key_samples.len().max(1) as f64;
+                let pq_p50 = percentile(pq_us.clone(), 0.50);
+                let gs_p50 = percentile(gs_us.clone(), 0.50);
+                let pq_avg = pq_tot_bytes as f64 / n;
+                let gs_avg = gs_tot_bytes as f64 / n;
+                point_lookups.push(PointLookupCase {
+                    name: case_name.to_owned(),
+                    column: key_field.name.clone(),
+                    projected_cols: proj.len(),
+                    lookups: key_samples.len(),
+                    parquet_p50_us: pq_p50,
+                    parquet_p95_us: percentile(pq_us.clone(), 0.95),
+                    parquet_p99_us: percentile(pq_us, 0.99),
+                    parquet_avg_bytes: pq_avg,
+                    parquet_avg_requests: pq_store_tot.map(|s| s.total_requests as f64 / n),
+                    parquet_avg_store_bytes: pq_store_tot.map(|s| s.bytes_transferred as f64 / n),
+                    parquet_os_io: pq_os_tot,
+                    parquet_store_io: pq_store_tot,
+                    goose_p50_us: gs_p50,
+                    goose_p95_us: percentile(gs_us.clone(), 0.95),
+                    goose_p99_us: percentile(gs_us, 0.99),
+                    goose_avg_bytes: gs_avg,
+                    goose_avg_requests: gs_store_tot.map(|s| s.total_requests as f64 / n),
+                    goose_avg_store_bytes: gs_store_tot.map(|s| s.bytes_transferred as f64 / n),
+                    goose_os_io: gs_os_tot,
+                    goose_store_io: gs_store_tot,
+                    p50_ratio: gs_p50 / pq_p50.max(1e-9),
+                    io_ratio: gs_avg / pq_avg.max(1.0),
+                    checksum_match: all_match,
+                });
+            }
         }
     }
 
     let report = FormatBenchReport {
+        parquet_location: parquet.to_owned(),
+        goose_location: goose.to_owned(),
         threads,
         iters,
         storage,

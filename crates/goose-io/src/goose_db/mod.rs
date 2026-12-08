@@ -1020,6 +1020,20 @@ impl GooseDb {
         Self::inspect_reader(location, reader, len, credentials)
     }
 
+    /// Opens an existing database backed by an explicit [`ObjectStore`] and reads its committed
+    /// table catalog.
+    pub fn inspect_with_store(
+        location: &str,
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<Self, IoError> {
+        Self::inspect_reader(
+            location.to_owned(),
+            LocationReader::Remote(store),
+            None,
+            StorageCredentials::default(),
+        )
+    }
+
     fn inspect_reader(
         location: String,
         reader: LocationReader,
