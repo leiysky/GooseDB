@@ -471,6 +471,8 @@ pub struct LocalSortState {
     reservation: MemoryReservation,
     memory_pool: Option<Arc<MemoryPool>>,
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
+    /// The query's cancellation flag, checked between spilled slices of one input.
+    cancelled: Option<Arc<AtomicBool>>,
     pub(crate) metrics: Arc<OperatorMetrics>,
 }
 
@@ -496,8 +498,15 @@ impl LocalSortState {
             reservation: MemoryReservation::new(memory_pool.clone(), "SortExec"),
             memory_pool,
             spill_runtime,
+            cancelled: None,
             metrics,
         }
+    }
+
+    /// Stops spilling a large input between slices once `cancelled` is set.
+    pub(crate) fn with_cancellation(mut self, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        self.cancelled = cancelled;
+        self
     }
 
     fn flush_buffered_to_disk(&mut self) -> exn::Result<(), ExecError> {
@@ -560,7 +569,7 @@ impl LocalSortState {
         let mut start = 0;
         let mut chunk = self.spill_batch_size;
         while start < batch.num_rows {
-            check_sort_cancelled(None, None)?;
+            check_sort_cancelled(self.cancelled.as_deref(), None)?;
             let len = chunk.min(batch.num_rows - start);
             let slice = batch.slice(start, len);
             if len > 1 && slice.decoded_bytes() > max_bytes {
@@ -585,7 +594,7 @@ impl LocalSortState {
         let mut start = 0;
         let mut next = batch.num_rows;
         while start < batch.num_rows {
-            check_sort_cancelled(None, None)?;
+            check_sort_cancelled(self.cancelled.as_deref(), None)?;
             let len = next.min(batch.num_rows - start);
             let slice = batch.slice(start, len);
             let decoded = slice.decoded_bytes();

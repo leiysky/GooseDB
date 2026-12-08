@@ -320,6 +320,73 @@ struct Completion {
     remaining: usize,
     in_flight: usize,
     panic: Option<Box<dyn Any + Send>>,
+    /// Set when the scope's caller unwinds: queued drivers were retired and
+    /// in-flight claims retire after their current quantum.
+    abandoned: bool,
+}
+
+/// Keeps a scope's stack frame alive until no worker can call its borrowed closure.
+///
+/// Declared after every local the erased closure borrows, so it drops first. When
+/// the caller unwinds, it retires the scope's queued drivers and waits for in-flight
+/// claims, which would otherwise read freed stack memory.
+struct ScopeCompletion<'a> {
+    shared: &'a PoolState,
+    task: &'a Arc<ScopeTask>,
+}
+
+impl Drop for ScopeCompletion<'_> {
+    fn drop(&mut self) {
+        let task = self.task;
+        let mut c = if std::thread::panicking() {
+            let mut q = self.shared.queue.lock();
+            q.ready.retain(|r| !Arc::ptr_eq(&r.task, task));
+            q.waiting.retain(|(_, _, t, _)| !Arc::ptr_eq(t, task));
+            let mut c = task.completion.lock();
+            c.abandoned = true;
+            // Every driver not in flight has just left the queues for good.
+            c.remaining = c.in_flight;
+            drop(q);
+            c
+        } else {
+            task.completion.lock()
+        };
+        while c.remaining != 0 || c.in_flight != 0 {
+            task.done_cv.wait(&mut c);
+        }
+        drop(c);
+        let mut q = self.shared.queue.lock();
+        q.clock.deactivate(&task.tenant);
+        self.shared
+            .active
+            .store(q.clock.active_tenants(), Ordering::Relaxed);
+    }
+}
+
+/// Retires a claimed driver if `run_claim` unwinds before settling it, so a scope
+/// waiting on `remaining` and `in_flight` cannot hang.
+struct ClaimSettlement<'a> {
+    shared: &'a PoolState,
+    task: &'a ScopeTask,
+    counted: bool,
+    settled: bool,
+}
+
+impl Drop for ClaimSettlement<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut c = self.task.completion.lock();
+        if self.counted {
+            c.in_flight -= 1;
+        }
+        c.remaining -= 1;
+        if c.remaining == 0 {
+            self.task.done_cv.notify_all();
+            self.shared.changed.notify_all();
+        }
+    }
 }
 
 struct ScopeTask {
@@ -444,6 +511,22 @@ struct PoolState {
 }
 
 impl PoolState {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(QueueState {
+                profiling: Default::default(),
+                running: BTreeMap::new(),
+                ready: VecDeque::new(),
+                waiting: Vec::new(),
+                clock: goose_ir::WfqClock::new(2_000_000),
+                shutdown: false,
+            }),
+            changed: Condvar::new(),
+            active: AtomicUsize::new(0),
+            outer: AtomicUsize::new(0),
+        }
+    }
+
     fn contended(&self) -> bool {
         self.active.load(Ordering::Relaxed) > 1 || self.outer.load(Ordering::Relaxed) > 1
     }
@@ -519,19 +602,7 @@ impl MorselThreadPool {
 
     pub(crate) fn new(num_workers: usize) -> Self {
         let num_workers = num_workers.max(1);
-        let state = Arc::new(PoolState {
-            queue: Mutex::new(QueueState {
-                profiling: Default::default(),
-                running: BTreeMap::new(),
-                ready: VecDeque::new(),
-                waiting: Vec::new(),
-                clock: goose_ir::WfqClock::new(2_000_000),
-                shutdown: false,
-            }),
-            changed: Condvar::new(),
-            active: AtomicUsize::new(0),
-            outer: AtomicUsize::new(0),
-        });
+        let state = Arc::new(PoolState::new());
 
         let mut spawned = 0usize;
         for worker_idx in 0..num_workers {
@@ -803,9 +874,16 @@ impl MorselThreadPool {
                 remaining: num_drivers,
                 in_flight: 0,
                 panic: None,
+                abandoned: false,
             }),
             done_cv: Condvar::new(),
         });
+        let completion = ScopeCompletion {
+            shared,
+            task: &task,
+        };
+        // Rebind the queue lock below the guard so an unwind releases it first.
+        let mut queue = queue;
         let participate = nested || (!self.worker_node && queue.clock.active_tenants() == 1);
         let run_first = participate && initial_wait.is_none();
         let initial_blocked = initial_wait.is_some();
@@ -878,21 +956,16 @@ impl MorselThreadPool {
                 }
             }
         }
-        let mut completion = task.completion.lock();
-        while completion.remaining != 0 || completion.in_flight != 0 {
+        let mut c = task.completion.lock();
+        while c.remaining != 0 || c.in_flight != 0 {
             let _idle = goose_ir::timeline::enter(|| {
                 goose_ir::timeline::Activity::Wait("scope completion")
             });
-            task.done_cv.wait(&mut completion);
+            task.done_cv.wait(&mut c);
         }
-        let panic = completion.panic.take();
+        let panic = c.panic.take();
+        drop(c);
         drop(completion);
-        let mut q = shared.queue.lock();
-        q.clock.deactivate(&tenant);
-        shared
-            .active
-            .store(q.clock.active_tenants(), Ordering::Relaxed);
-        drop(q);
         if let Some(payload) = panic {
             resume_unwind(payload);
         }
@@ -950,6 +1023,12 @@ fn worker_loop(shared: &PoolState) {
 }
 
 fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external: bool) {
+    let mut settlement = ClaimSettlement {
+        shared,
+        task,
+        counted: true,
+        settled: false,
+    };
     let _node = MorselThreadPool::enter_worker(task.node.clone());
     let _context = task.context.enter();
     let _tenant = task.tenant.enter();
@@ -985,7 +1064,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     let elapsed = cpu
         .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
         .max(1);
-    let next = match result {
+    let mut next = match result {
         Ok(step) => step,
         Err(payload) => {
             let mut completion = task.completion.lock();
@@ -1008,6 +1087,10 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     }
     q.clock.charge(&task.tenant, elapsed);
     c.in_flight -= 1;
+    settlement.counted = false;
+    if c.abandoned {
+        next = QuantumStep::Done;
+    }
     match next {
         QuantumStep::Continue(()) => {
             q.ready_driver(task.clone(), driver);
@@ -1041,6 +1124,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             }
         }
     }
+    settlement.settled = true;
 }
 
 #[cfg(test)]
@@ -1471,5 +1555,95 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 24);
         caller.join().unwrap();
+    }
+
+    /// A scope task on a pool without worker threads, so the test controls every claim.
+    fn detached_scope(remaining: usize, in_flight: usize) -> (Arc<PoolState>, Arc<ScopeTask>) {
+        let state = Arc::new(PoolState::new());
+        let tenant = goose_ir::TenantTag::current();
+        state.queue.lock().clock.activate(&tenant);
+        let func: &'static (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) =
+            Box::leak(Box::new(|_: usize, _: &QuantumBudget<'_>| {
+                QuantumStep::Continue(())
+            }));
+        let task = Arc::new(ScopeTask {
+            profile_pipeline: 0,
+            profiling_active: false,
+            profile_owner: None,
+            flow_op: goose_vector::NO_FLOW_OP,
+            pool: Arc::downgrade(&state),
+            context: goose_ir::GlobalContext::current(),
+            tenant,
+            deadline: goose_vector::QueryDeadline::current(),
+            scan_budget: goose_vector::ScanByteBudget::current(),
+            func: std::ptr::from_ref(func),
+            nested: false,
+            worker_node: false,
+            node: None,
+            completion: Mutex::new(Completion {
+                remaining,
+                in_flight,
+                panic: None,
+                abandoned: false,
+            }),
+            done_cv: Condvar::new(),
+        });
+        (state, task)
+    }
+
+    #[test]
+    fn unwinding_scope_retires_queued_drivers_and_waits_for_claims() {
+        let (state, task) = detached_scope(3, 1);
+        state.queue.lock().ready.push_back(Runnable {
+            task: task.clone(),
+            drivers: VecDeque::from([1, 2]),
+        });
+        let (tx, rx) = mpsc::channel();
+        let caller = {
+            let (state, task) = (state.clone(), task.clone());
+            std::thread::spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let _completion = ScopeCompletion {
+                        shared: &state,
+                        task: &task,
+                    };
+                    panic!("caller unwinds while a driver is in flight");
+                }));
+                tx.send(result.is_err()).unwrap();
+            })
+        };
+        // The caller must keep waiting while the claimed driver is still running.
+        while !task.completion.lock().abandoned {
+            std::thread::yield_now();
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(state.queue.lock().ready.is_empty());
+        // The in-flight claim asks to continue, but an abandoned scope retires it.
+        run_claim(&state, &task, 0, false);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        caller.join().unwrap();
+        let c = task.completion.lock();
+        assert_eq!((c.remaining, c.in_flight), (0, 0));
+        drop(c);
+        let q = state.queue.lock();
+        assert!(q.ready.is_empty() && q.waiting.is_empty());
+        assert_eq!(q.clock.active_tenants(), 0);
+    }
+
+    #[test]
+    fn unwinding_claim_retires_its_driver() {
+        let (state, task) = detached_scope(2, 1);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _settlement = ClaimSettlement {
+                shared: &state,
+                task: &task,
+                counted: true,
+                settled: false,
+            };
+            panic!("scheduler bookkeeping failed");
+        }));
+        assert!(result.is_err());
+        let c = task.completion.lock();
+        assert_eq!((c.remaining, c.in_flight), (1, 0));
     }
 }

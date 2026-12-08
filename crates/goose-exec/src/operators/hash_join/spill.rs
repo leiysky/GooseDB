@@ -861,7 +861,7 @@ fn execute_single_partition(
             }
             let table = if overflow_next_idx.is_none() {
                 match HashJoinTable::build_with_input_charge(
-                    part_build.clone(),
+                    std::mem::take(&mut part_build),
                     Arc::clone(&params.build_schema),
                     &params.build_keys,
                     params.join_type,
@@ -873,7 +873,12 @@ fn execute_single_partition(
                     &params.null_equals_null,
                 ) {
                     Ok(table) => Some(table),
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => None,
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                        // The build consumed the buffered batches, so repartitioning
+                        // replays the whole partition from its spill file.
+                        overflow_next_idx = Some(0);
+                        None
+                    }
                     Err(err) => return Err(err),
                 }
             } else {
@@ -896,7 +901,6 @@ fn execute_single_partition(
                 )?;
                 return Ok(None);
             };
-            drop(part_build);
             drop(load_res);
             drop(build_reader);
             params.probe_partition(&table, probe_reader, out_batches)?;
@@ -987,9 +991,16 @@ fn chunked_join(
     };
     let probe_width = params.probe_schema.len();
     let mut tagged = (*params.probe_schema).clone();
+    let mut row_name = String::from("probe row");
+    while (tagged.fields.iter())
+        .chain(&params.build_schema.fields)
+        .any(|f| f.name == row_name)
+    {
+        row_name.push('_');
+    }
     tagged
         .fields
-        .push(Field::new("probe row", DataType::Int64, false).with_id(goose_ir::next_column_id()));
+        .push(Field::new(row_name, DataType::Int64, false).with_id(goose_ir::next_column_id()));
     let tagged = Arc::new(tagged);
     let joined = if left_only {
         tagged.clone()
@@ -1002,6 +1013,7 @@ fn chunked_join(
         false,
     )]));
     let mut flags: Option<Box<dyn SpillFileReader>> = None;
+    let mut built = false;
     for bi in 0..build.num_batches() {
         let batch = build.read_batch(bi).map_err(ExecError::from_io)?;
         let mut at = 0;
@@ -1109,38 +1121,71 @@ fn chunked_join(
                         .metrics
                         .add_spilled_bytes(writer.write_batch(&b).map_err(ExecError::from_io)?);
                 } else if track {
-                    let rows: Vec<_> = matches
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| **m == (params.join_type == JoinType::LeftSemi))
-                        .map(|(i, _)| i as u32)
-                        .collect();
-                    if !rows.is_empty() {
-                        let selected = p.take(&rows);
-                        out(projected_batch(
-                            &params.output_schema,
-                            rows.len(),
-                            params.output_projection.as_ref(),
-                            probe_width,
-                            (!left_only).then_some(params.build_schema.len()),
-                            |i| selected.columns[i].clone(),
-                            |i| {
-                                Arc::new(Vector::new_null(
-                                    params.build_schema.field(i).data_type.clone(),
-                                    rows.len(),
-                                ))
-                            },
-                        )?)?;
-                    }
+                    emit_probe_outcome(&p, &matches, params, out)?;
                 }
             }
             flags = next
                 .map(|w| w.finish().map_err(ExecError::from_io))
                 .transpose()?;
+            built = true;
             params.emit_unmatched(&table, out)?;
         }
     }
+    // Trailing empty build batches leave the last chunk's flags pending, and an
+    // empty build never probes at all; settle every probe row either way.
+    if track && (flags.is_some() || !built) {
+        for pi in 0..probe.num_batches() {
+            check_cancelled(params.cancelled, params.parent_cancelled)?;
+            let p = probe.read_batch(pi).map_err(ExecError::from_io)?;
+            let matches = match &flags {
+                Some(previous) => {
+                    let stored = previous.read_batch(pi).map_err(ExecError::from_io)?;
+                    let FlatVector::Boolean { values, .. } = stored.column(0).to_flat() else {
+                        unreachable!()
+                    };
+                    (0..p.num_rows).map(|i| values.is_set(i)).collect()
+                }
+                None => vec![false; p.num_rows],
+            };
+            emit_probe_outcome(&p, &matches, params, out)?;
+        }
+    }
     Ok(())
+}
+
+/// Emits the probe rows whose final match state selects them: matched rows for a
+/// semi join, unmatched rows (padded with NULL build columns) otherwise.
+fn emit_probe_outcome(
+    p: &RowVector,
+    matches: &[bool],
+    params: &GraceJoinParams<'_>,
+    out: &mut Emit<'_>,
+) -> exn::Result<(), ExecError> {
+    let left_only = matches!(params.join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+    let rows: Vec<_> = matches
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| **m == (params.join_type == JoinType::LeftSemi))
+        .map(|(i, _)| i as u32)
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let selected = p.take(&rows);
+    out(projected_batch(
+        &params.output_schema,
+        rows.len(),
+        params.output_projection.as_ref(),
+        params.probe_schema.len(),
+        (!left_only).then_some(params.build_schema.len()),
+        |i| selected.columns[i].clone(),
+        |i| {
+            Arc::new(Vector::new_null(
+                params.build_schema.field(i).data_type.clone(),
+                rows.len(),
+            ))
+        },
+    )?)
 }
 
 #[cfg(test)]

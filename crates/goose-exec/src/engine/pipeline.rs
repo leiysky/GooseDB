@@ -361,31 +361,48 @@ fn run_driver_tasks_quanta<'a, S: Send>(
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     advance: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
     use crate::pool::QuantumStep;
     let results: Vec<_> = (0..count).map(|_| Mutex::new(None)).collect();
-    MorselThreadPool::global().scope_quanta(count, init, &|d, state, budget| {
+    // The first failure retires every sibling at its next step, so no driver keeps
+    // producing into, or waiting on, a pipeline whose result is already an error.
+    let aborted = AtomicBool::new(false);
+    let first_error = Mutex::new(None);
+    let init = |d| (!aborted.load(Ordering::Acquire)).then(|| init(d));
+    MorselThreadPool::global().scope_quanta(count, &init, &|d, state, budget| {
+        let Some(state) = state else {
+            return QuantumStep::Done;
+        };
         let outcome = state.and_then(|mut state| {
-            while advance(&mut state)? {
+            while !aborted.load(Ordering::Acquire) && advance(&mut state)? {
                 if let Some(reason) = state.blocked.take() {
-                    return Ok(QuantumStep::Blocked(Ok(state), reason));
+                    return Ok(QuantumStep::Blocked(Some(Ok(state)), reason));
                 }
                 if budget.should_yield() {
-                    return Ok(QuantumStep::Continue(Ok(state)));
+                    return Ok(QuantumStep::Continue(Some(Ok(state))));
                 }
             }
-            *results[d].lock() = Some(Ok(state.sink));
+            if !aborted.load(Ordering::Acquire) {
+                *results[d].lock() = Some(state.sink);
+            }
             Ok(QuantumStep::Done)
         });
         outcome.unwrap_or_else(|e| {
-            *results[d].lock() = Some(Err(e));
+            first_error.lock().get_or_insert(e);
+            aborted.store(true, Ordering::Release);
             QuantumStep::Done
         })
     });
+    if let Some(error) = first_error.into_inner() {
+        return Err(error);
+    }
     results
         .into_iter()
         .map(|r| {
             r.into_inner()
-                .unwrap_or_else(|| Err(ExecError::internal("Missing driver result").into()))
+                .ok_or_else(|| ExecError::internal("Missing driver result").into())
         })
         .collect()
 }
@@ -2504,6 +2521,7 @@ pub(super) fn topn_state(
             Some(Arc::clone(runtime)),
             Arc::clone(metrics),
         )
+        .with_cancellation(ctx.shared_cancelled.clone())
     });
     LocalTopNState::new_with_pool(fetch, Arc::clone(exprs), ctx.memory_pool.clone())
         .with_fallback(fallback)
@@ -2565,16 +2583,17 @@ fn build_driver_sink<'a>(
             Arc::clone(topn_metrics),
         )),
 
-        PipelineSinkKind::Sort(schema, exprs, sort_metrics) => {
-            Ok(DriverSink::Sort(LocalSortState::new(
+        PipelineSinkKind::Sort(schema, exprs, sort_metrics) => Ok(DriverSink::Sort(
+            LocalSortState::new(
                 Arc::clone(schema),
                 Arc::clone(exprs),
                 ctx.config.batch_size,
                 ctx.memory_pool.clone(),
                 ctx.spill_runtime.clone(),
                 Arc::clone(sort_metrics),
-            )))
-        }
+            )
+            .with_cancellation(ctx.shared_cancelled.clone()),
+        )),
         PipelineSinkKind::SetInput(c, op) => Ok(DriverSink::SetInput(
             c.collector(effective_drivers),
             op.clone(),
@@ -5174,6 +5193,58 @@ mod affinity_tests {
         assert!(
             overflow_res.is_err(),
             "unproved SUM(Int64) overflow on unmatched group must not be hidden"
+        );
+    }
+}
+
+#[cfg(test)]
+mod driver_abort_tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[test]
+    fn first_driver_error_retires_siblings() {
+        // Siblings would spin until this bound if the failure did not stop them.
+        const SIBLING_STEP_BOUND: usize = 1 << 26;
+        let failed = AtomicBool::new(false);
+        let sibling_steps = AtomicUsize::new(0);
+        let exhausted = AtomicBool::new(false);
+        let init = |driver| {
+            Ok(SinkDriverState {
+                sink: DriverSink::Collect(SpillableBatchBuffer::new(
+                    None,
+                    None,
+                    OperatorMetrics::new_arc(),
+                    "Driver abort test",
+                )),
+                scratches: Vec::new(),
+                cursor: driver,
+                blocked: None,
+                has_open_claim: false,
+            })
+        };
+        let advance = |state: &mut SinkDriverState<'_, usize>| {
+            if state.cursor == 0 {
+                failed.store(true, Ordering::Release);
+                return Err(ExecError::internal("first driver failed").into());
+            }
+            if sibling_steps.fetch_add(1, Ordering::Relaxed) >= SIBLING_STEP_BOUND {
+                exhausted.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Ok(true)
+        };
+        let err = run_driver_tasks_quanta(4, &init, &advance)
+            .err()
+            .expect("the failing driver must fail the pipeline");
+        assert!(failed.load(Ordering::Acquire));
+        assert!(err.to_string().contains("first driver failed"), "{err}");
+        assert!(
+            !exhausted.load(Ordering::Relaxed),
+            "siblings kept running after the first error"
         );
     }
 }

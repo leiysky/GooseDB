@@ -165,7 +165,7 @@ impl WorkerStorageProvider for PacedStorage {
 }
 
 #[test]
-fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
+fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
     for mode in ["local", "in-process", "tcp"] {
         let tcp = mode == "tcp";
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
@@ -194,6 +194,7 @@ fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
         let mut workers = Vec::new();
         let mut addrs = Vec::new();
         let mut counts = Vec::new();
+        let mut clears = Vec::new();
         if tcp {
             for _ in 0..2 {
                 let worker = WorkerNode::start_with_storage(
@@ -206,12 +207,20 @@ fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
                 addrs.push(listener.local_addr().unwrap().to_string());
                 let count = Arc::new(AtomicUsize::new(0));
                 counts.push(count.clone());
+                let cleared = Arc::new(AtomicUsize::new(0));
+                clears.push(cleared.clone());
                 let state = worker.state.clone();
                 let shutdown = stop.clone();
                 wire.push(
                     start_listener(listener, stop.clone(), false, move |msg| {
-                        if matches!(&msg, WireMessage::CancelJob { .. }) {
-                            count.fetch_add(1, Ordering::Relaxed);
+                        match &msg {
+                            WireMessage::CancelJob { .. } => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WireMessage::ClearJob { .. } => {
+                                cleared.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
                         handle_worker_request(msg, &state, &shutdown)
                     })
@@ -247,6 +256,9 @@ fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
         assert_eq!(result.unwrap_err().message, "Job cancelled");
         assert!(source.reads.load(Ordering::Relaxed) < 256);
         assert!(counts.iter().all(|c| c.load(Ordering::Acquire) > 0));
+        // A worker recruited after the CancelJob broadcast never sees it, so every
+        // opened worker must still receive ClearJob once the job has stopped.
+        assert!(clears.iter().all(|c| c.load(Ordering::Acquire) > 0));
         stop.store(true, Ordering::Release);
         for h in wire {
             h.thread().unpark();

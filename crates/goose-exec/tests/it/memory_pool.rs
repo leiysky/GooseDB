@@ -1452,8 +1452,6 @@ fn paused_multi_driver_pull_stream_does_not_starve_concurrent_morsel_pool_work()
 
 #[test]
 fn blocking_pull_defers_work_and_releases_results_on_cancel_drop_and_exhaustion() {
-    use std::sync::atomic::Ordering;
-
     let catalog = HashMap::new();
     let cfg = ExecutionConfig::default()
         .with_num_drivers(1)
@@ -1469,7 +1467,7 @@ fn blocking_pull_defers_work_and_releases_results_on_cancel_drop_and_exhaustion(
     };
 
     let mut unopened = execute_physical_plan_stream(&plan, &ctx).unwrap();
-    unopened.cancel_handle().store(true, Ordering::Release);
+    unopened.cancel_handle().cancel();
     assert_eq!(
         unopened.next().unwrap().unwrap_err().code,
         goose_ir::ErrorCode::Cancelled
@@ -1483,7 +1481,7 @@ fn blocking_pull_defers_work_and_releases_results_on_cancel_drop_and_exhaustion(
         [ScalarValue::Int64(1)]
     );
     assert!(interrupted.profile().is_none());
-    interrupted.cancel_handle().store(true, Ordering::Release);
+    interrupted.cancel_handle().cancel();
     assert_eq!(
         interrupted.next().unwrap().unwrap_err().code,
         goose_ir::ErrorCode::Cancelled

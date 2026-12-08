@@ -68,6 +68,7 @@ pub use pull::execute_physical_plan_stream;
 pub use pull::BoundedBatchCollector;
 pub use pull::LocalStreamContext;
 pub use pull::PhysicalPlanStream;
+pub use pull::StreamCancelHandle;
 use steps::GlobalSinkResult;
 use steps::PipelineSource;
 use steps::StreamStep;

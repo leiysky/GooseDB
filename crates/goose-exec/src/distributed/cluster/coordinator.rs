@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::panic::catch_unwind;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -279,6 +281,10 @@ impl WorkerProfiles {
         self.profile
             .ok_or_else(|| DistributedError::internal("Distributed stage returned no profile"))
     }
+}
+
+fn overlap_producer_panicked() -> DistributedError {
+    DistributedError::internal("Overlap producer stage panicked")
 }
 
 struct OverlapStageGuard<'a> {
@@ -1155,24 +1161,20 @@ impl Coordinator {
                         result
                     })
                 };
-                let cancelled_broadcast = AtomicBool::new(false);
                 let res = if cancel.is_some() {
                     std::thread::scope(|scope| {
                         let (done, finished) = std::sync::mpsc::channel::<()>();
                         // OpenJob has completed. A cancellation cannot arrive before
                         // the workers have installed their per-job flags.
                         let stages = &stages;
-                        let cancelled_broadcast = &cancelled_broadcast;
                         let roster = &roster;
                         spawn_rpc(scope, move || loop {
                             if is_cancelled() {
                                 stages.record_failure(DistributedError::cancelled("Job cancelled"));
-                                if broadcast_job_control(
+                                broadcast_job_control(
                                     &roster.opened(),
                                     &WireMessage::CancelJob { job_id },
-                                ) {
-                                    cancelled_broadcast.store(true, Ordering::Release);
-                                }
+                                );
                                 break;
                             }
                             if finished.recv_timeout(std::time::Duration::from_millis(10))
@@ -1202,23 +1204,25 @@ impl Coordinator {
                 let totals =
                     parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::default());
                 let missing = parking_lot::Mutex::new(Vec::new());
-                if !cancelled_broadcast.load(Ordering::Acquire) {
-                    super::broadcast_job_control_observed(
-                        &roster.opened(),
-                        &WireMessage::ClearJob { job_id },
-                        self.worker_activity.as_deref(),
-                        |addr, edges| {
-                            if collect_shuffle {
-                                match edges {
-                                    Some(edges) => {
-                                        crate::metrics::shuffle::merge(&mut totals.lock(), edges)
-                                    }
-                                    None => missing.lock().push(addr.to_owned()),
+                // Clear every opened worker, even after a CancelJob broadcast: a worker
+                // recruited while the cancellation was in flight never received it, and
+                // the ClearJob reply refreshes each worker's activity. Clearing is
+                // idempotent on workers that already dropped the job.
+                super::broadcast_job_control_observed(
+                    &roster.opened(),
+                    &WireMessage::ClearJob { job_id },
+                    self.worker_activity.as_deref(),
+                    |addr, edges| {
+                        if collect_shuffle {
+                            match edges {
+                                Some(edges) => {
+                                    crate::metrics::shuffle::merge(&mut totals.lock(), edges)
                                 }
+                                None => missing.lock().push(addr.to_owned()),
                             }
-                        },
-                    );
-                }
+                        }
+                    },
+                );
                 // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
                 if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
@@ -1523,14 +1527,18 @@ impl Coordinator {
             let resolved_prod_ref = &resolved_prod;
             let h_prod = spawn_rpc(scope, move || {
                 OverlapStageGuard::run(env, || {
-                    Self::dispatch_tcp(
-                        resolved_prod_ref,
-                        env,
-                        Some(prod_out_ref.clone()),
-                        prod_inputs,
-                        Some(producer_scans),
-                        None,
-                    )
+                    // Record a panic as a stage failure so the consumer stops promptly.
+                    catch_unwind(AssertUnwindSafe(|| {
+                        Self::dispatch_tcp(
+                            resolved_prod_ref,
+                            env,
+                            Some(prod_out_ref.clone()),
+                            prod_inputs,
+                            Some(producer_scans),
+                            None,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(overlap_producer_panicked()))
                 })
             });
             let cons_res = OverlapStageGuard::run(env, || run_consumer(cons_inputs));
@@ -1548,7 +1556,9 @@ impl Coordinator {
                     &WireMessage::CancelJob { job_id: env.job_id },
                 );
             }
-            let prod_res = h_prod.join().expect("overlap producer panicked");
+            let prod_res = h_prod
+                .join()
+                .unwrap_or_else(|_| Err(env.stages.record_failure(overlap_producer_panicked())));
             (prod_res, cons_res, stopped)
         });
         if stopped

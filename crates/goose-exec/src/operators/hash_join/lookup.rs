@@ -153,6 +153,77 @@ fn pack_decimal_probe(
     }
 }
 
+/// Microseconds in one calendar day, used to align `Date32` and `TimestampMicros` keys.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Returns the build-domain integer that `probe` could equal under SQL comparison
+/// against a bitset whose keys have type `build`.
+fn integer_candidate(probe: &goose_ir::ScalarValue, build: &DataType) -> Option<i64> {
+    use goose_ir::ScalarValue as S;
+    // `i64::MAX as f64` rounds up to 2^63, so the exclusive bound keeps the cast exact.
+    let from_float = |f: f64| {
+        (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64)
+            .then_some(f as i64)
+    };
+    match (probe, build) {
+        (S::Float64(f), _) => from_float(*f),
+        (S::Float32(f), _) => from_float(f64::from(*f)),
+        (S::Date32(days), DataType::TimestampMicros) => {
+            i64::from(*days).checked_mul(MICROS_PER_DAY)
+        }
+        (S::TimestampMicros(us), DataType::Date32) => {
+            (us % MICROS_PER_DAY == 0).then_some(us / MICROS_PER_DAY)
+        }
+        _ => {
+            let (value, scale) = goose_ir::decimal::coefficient(probe)?;
+            let unit = 10i128.checked_pow(u32::from(scale.unsigned_abs()))?;
+            let whole = if scale < 0 {
+                value.checked_mul(unit)?
+            } else if value % unit == 0 {
+                value / unit
+            } else {
+                return None;
+            };
+            i64::try_from(whole).ok()
+        }
+    }
+}
+
+/// Packs a probe key whose type differs from an integer bitset's build key type.
+///
+/// Each non-null row that equals some value of the build domain under SQL comparison
+/// is packed to that value; every other row is cleared from the returned validity,
+/// so it can never match.
+fn pack_cross_type_int_probe(
+    key: &FlatVector,
+    build: &DataType,
+    out: &mut [u64],
+    valid: Option<Bitmap>,
+) -> Option<Bitmap> {
+    use goose_ir::ScalarValue as S;
+    let rows = out.len();
+    let mut representable = MutableBitmap::new_all_set(rows);
+    for (row, dst) in out.iter_mut().enumerate() {
+        let probe = key.get_scalar(row);
+        let matched = integer_candidate(&probe, build).filter(|&v| {
+            let build_value = match build {
+                DataType::Int32 => i32::try_from(v).ok().map(S::Int32),
+                DataType::Date32 => i32::try_from(v).ok().map(S::Date32),
+                DataType::Int64 => Some(S::Int64(v)),
+                DataType::TimestampMicros => Some(S::TimestampMicros(v)),
+                _ => None,
+            };
+            build_value.is_some_and(|b| probe.sql_partial_cmp(&b).is_some_and(|o| o.is_eq()))
+        });
+        match matched {
+            Some(v) => *dst = v as u64,
+            None => representable.unset(row),
+        }
+    }
+    let representable = representable.freeze();
+    Some(valid.map_or_else(|| representable.clone(), |v| v.bitwise_and(&representable)))
+}
+
 fn short_text_domain<'a>(mut views: impl Iterator<Item = &'a StringView>) -> Option<ShortText> {
     let first = views.next()?;
     let prefix = first.prefix_u32_le();
@@ -1213,9 +1284,14 @@ impl Lookup {
         rows: usize,
         scratch: (&'a mut Vec<u64>, &'a mut Vec<u128>),
     ) -> Probe<'a> {
-        let compatible = self.probe_types_compatible(keys.len(), |i| keys[i].data_type());
+        let mut compatible = self.probe_types_compatible(keys.len(), |i| keys[i].data_type());
         let mut probe_valid = validity(keys, &self.null_equals_null);
-        if compatible {
+        if let (false, Storage::IntBitset { dt, .. }, [key]) = (compatible, &self.storage, keys) {
+            // The bitset keeps no build keys, so map the probe into the build domain.
+            scratch.0.resize(rows, 0);
+            probe_valid = pack_cross_type_int_probe(key, dt, scratch.0, probe_valid);
+            compatible = true;
+        } else if compatible {
             match &self.storage {
                 Storage::All | Storage::Empty => {}
                 Storage::Direct { .. }
@@ -1320,9 +1396,10 @@ impl Probe<'_> {
                 })
         };
         if !self.compatible {
-            if matches!(index.storage, Storage::IntBitset { .. }) {
-                return;
-            }
+            debug_assert!(
+                !matches!(index.storage, Storage::IntBitset { .. }),
+                "integer bitset probes are packed into the build domain"
+            );
             for br in 0..index.rows {
                 if equal(br) && !visit(br as u32) {
                     break;

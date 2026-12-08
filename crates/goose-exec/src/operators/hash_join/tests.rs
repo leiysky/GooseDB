@@ -3092,3 +3092,137 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
     drop(cross_table);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn int_bitset_semi_anti_match_cross_type_numeric_probes() {
+    let build_values = [-3i64, 0, 7, 40];
+    let probes: Vec<(DataType, Vec<ScalarValue>, Vec<bool>)> = vec![
+        (
+            DataType::Int16,
+            vec![
+                ScalarValue::Int16(-3),
+                ScalarValue::Int16(1),
+                ScalarValue::Int16(40),
+                ScalarValue::Null(DataType::Int16),
+            ],
+            vec![true, false, true, false],
+        ),
+        (
+            DataType::UInt32,
+            vec![
+                ScalarValue::UInt32(7),
+                ScalarValue::UInt32(u32::MAX),
+                ScalarValue::UInt32(0),
+            ],
+            vec![true, false, true],
+        ),
+        (
+            DataType::UInt64,
+            vec![
+                ScalarValue::UInt64(u64::MAX),
+                ScalarValue::UInt64(40),
+                ScalarValue::UInt64(6),
+            ],
+            vec![false, true, false],
+        ),
+        (
+            DataType::Float64,
+            vec![
+                ScalarValue::Float64(7.0),
+                ScalarValue::Float64(7.5),
+                ScalarValue::Float64(-0.0),
+                ScalarValue::Float64(f64::NAN),
+                ScalarValue::Float64(f64::INFINITY),
+                ScalarValue::Float64(-3.0),
+                ScalarValue::Null(DataType::Float64),
+            ],
+            vec![true, false, true, false, false, true, false],
+        ),
+        (
+            DataType::Decimal(10, 2),
+            vec![
+                ScalarValue::Decimal128(700, 10, 2),
+                ScalarValue::Decimal128(701, 10, 2),
+                ScalarValue::Decimal128(-300, 10, 2),
+                ScalarValue::Decimal128(4_000, 10, 2),
+                ScalarValue::Null(DataType::Decimal(10, 2)),
+            ],
+            vec![true, false, true, true, false],
+        ),
+    ];
+    for build_dt in [DataType::Int32, DataType::Int64] {
+        let build_schema = Arc::new(Schema::new(vec![Field::new("rk", build_dt.clone(), true)]));
+        let build_scalars: Vec<ScalarValue> = build_values
+            .iter()
+            .map(|&v| match build_dt {
+                DataType::Int32 => ScalarValue::Int32(v as i32),
+                _ => ScalarValue::Int64(v),
+            })
+            .collect();
+        let build_vec = Arc::new(Vector::from_scalars(&build_dt, &build_scalars).unwrap());
+        let build_batch = RowVector::new(build_schema.clone(), vec![build_vec]).unwrap();
+        for (probe_dt, probe_scalars, hits) in &probes {
+            let probe_schema =
+                Arc::new(Schema::new(vec![Field::new("lk", probe_dt.clone(), true)]));
+            let probe_vec = Arc::new(Vector::from_scalars(probe_dt, probe_scalars).unwrap());
+            let probe_batch = RowVector::new(probe_schema.clone(), vec![probe_vec]).unwrap();
+            for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+                let table = HashJoinTable::build_with_drivers_and_pool(
+                    vec![build_batch.clone()],
+                    build_schema.clone(),
+                    &[col("rk")],
+                    join_type,
+                    Some(&[]),
+                    OperatorMetrics::new_arc(),
+                    2,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                assert!(
+                    table.index.as_ref().unwrap().int_bitset_info().is_some(),
+                    "expected an integer bitset for {build_dt:?}"
+                );
+                let expected: Vec<usize> = (0..probe_scalars.len())
+                    .filter(|&row| hits[row] == (join_type == JoinType::LeftSemi))
+                    .collect();
+                let spec = ProbeSpec {
+                    probe_keys: &[col("lk")],
+                    residual_filter: None,
+                    output_schema: &probe_schema,
+                    output_projection: None,
+                    batch_size: 4096,
+                };
+                let mut got = Vec::new();
+                table
+                    .probe_with_scratch(
+                        &probe_batch,
+                        &spec,
+                        &mut JoinProbeScratch::default(),
+                        |out| {
+                            for r in out.active_indices() {
+                                let value = out.column(0).get_scalar(r);
+                                let row = probe_scalars
+                                    .iter()
+                                    .position(|s| match (s, &value) {
+                                        (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+                                            a.to_bits() == b.to_bits()
+                                        }
+                                        _ => *s == value,
+                                    })
+                                    .unwrap();
+                                got.push(row);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                got.sort_unstable();
+                assert_eq!(
+                    got, expected,
+                    "{join_type:?} {build_dt:?} build against {probe_dt:?} probe"
+                );
+            }
+        }
+    }
+}

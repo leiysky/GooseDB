@@ -52,6 +52,7 @@ pub use engine::ExchangeStreamOverride;
 pub use engine::ExecutionContext;
 pub use engine::LocalStreamContext;
 pub use engine::PhysicalPlanStream;
+pub use engine::StreamCancelHandle;
 pub use error::ExecError;
 pub use global::ExecGlobalContext;
 pub use memory_pool::MemoryPool;
