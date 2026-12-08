@@ -882,6 +882,50 @@ impl HashAggExec {
         self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
     }
 
+    /// Returns true when a single integral group key has a certified upper bound on
+    /// distinct groups small enough that per-driver `Partitioned` aggregation fits
+    /// comfortably in memory (and within `limit / 4` under bounded pools so tight-memory
+    /// spill retains raw `Radix` staging).
+    pub(crate) fn prefers_partitioned_for_bounded_domain(
+        &self,
+        certified_max_groups: usize,
+        num_drivers: usize,
+        memory_limit_bytes: Option<usize>,
+    ) -> bool {
+        const SMALL_DOMAIN_MAX_GROUPS: usize = 262_144;
+        const SMALL_DOMAIN_MAX_PER_DRIVER_BYTES: usize = 16 * 1024 * 1024;
+        if num_drivers <= 1
+            || self.group_exprs.len() != 1
+            || certified_max_groups == 0
+            || certified_max_groups > SMALL_DOMAIN_MAX_GROUPS
+            || !self
+                .key_types
+                .first()
+                .is_some_and(super::table::integral_group_key)
+        {
+            return false;
+        }
+        let logical_entry = est_table_logical_entry_bytes(&self.key_types, &self.agg_specs);
+        let alloc_entry = logical_entry.saturating_mul(3) / 2;
+        let Some(per_driver_bytes) = certified_max_groups.checked_mul(alloc_entry) else {
+            return false;
+        };
+        if per_driver_bytes > SMALL_DOMAIN_MAX_PER_DRIVER_BYTES {
+            return false;
+        }
+        let Some(total_bytes) = per_driver_bytes.checked_mul(num_drivers) else {
+            return false;
+        };
+        memory_limit_bytes
+            .filter(|&l| l < usize::MAX)
+            .is_none_or(|limit| total_bytes <= limit / 4)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uses_radix(&self) -> bool {
+        self.use_radix
+    }
+
     /// A materialized rollup level knows how many active rows it will ingest before
     /// its drivers choose their first bucket. Keep small levels in local tables.
     pub(super) fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {

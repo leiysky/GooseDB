@@ -750,15 +750,144 @@ pub(super) fn configure_parallel_groups(
     schema: &Schema,
     ctx: &ExecutionContext<'_>,
 ) {
+    configure_parallel_groups_with_domain(exec, schema, None, ctx);
+}
+
+fn configure_parallel_groups_with_domain(
+    exec: &mut HashAggExec,
+    schema: &Schema,
+    certified_max_groups: Option<usize>,
+    ctx: &ExecutionContext<'_>,
+) {
+    let memory_limit = ctx
+        .memory_pool
+        .as_ref()
+        .map(|pool| pool.limit_bytes())
+        .or(ctx.config.memory_limit_bytes);
+    if certified_max_groups.is_some_and(|max_groups| {
+        exec.prefers_partitioned_for_bounded_domain(
+            max_groups,
+            ctx.config.num_drivers,
+            memory_limit,
+        )
+    }) {
+        return;
+    }
     exec.enable_shared_partitions(
         schema,
         ctx.config.num_drivers,
-        ctx.memory_pool
-            .as_ref()
-            .map(|pool| pool.limit_bytes())
-            .or(ctx.config.memory_limit_bytes),
+        memory_limit,
         ctx.spill_runtime.is_some(),
     );
+}
+
+/// Traces a bare single-column integral group key backward through strictly domain-preserving
+/// pipeline steps (and join probe sides) to a base `TableSource`, returning the certified upper
+/// bound `(max - min + 1) + 1(NULL)` on distinct groups from `TableSource::integer_bounds`.
+fn certified_single_int_group_domain(
+    source: &PipelineSource<'_>,
+    steps: &[StreamStep],
+    eff_input_schema: &Schema,
+    group_exprs: &[Expr],
+) -> Option<usize> {
+    if group_exprs.len() != 1 {
+        return None;
+    }
+    let PipelineSource::Table {
+        source: table_source,
+        output_schema,
+        ..
+    } = source
+    else {
+        return None;
+    };
+    let final_slot = bare_column_index(&group_exprs[0], eff_input_schema)?;
+    let mut schemas = Vec::with_capacity(steps.len() + 1);
+    schemas.push(output_schema.as_ref().clone());
+    for step in steps {
+        let next = match step {
+            StreamStep::RuntimeFilter { .. }
+            | StreamStep::Filter { .. }
+            | StreamStep::UnionSemiFilter { .. }
+            | StreamStep::NotIn(_)
+            | StreamStep::CandidateJoin(_) => schemas.last().unwrap().clone(),
+            StreamStep::Project { op, .. } => op.output_schema.as_ref().clone(),
+            StreamStep::ElidedJoinProject { output_schema, .. } => output_schema.as_ref().clone(),
+            StreamStep::HashJoinProbe {
+                table,
+                output_schema,
+                ..
+            } if matches!(
+                table.join_type,
+                JoinType::Inner
+                    | JoinType::Left
+                    | JoinType::Right
+                    | JoinType::Full
+                    | JoinType::LeftSemi
+                    | JoinType::LeftAnti
+            ) =>
+            {
+                output_schema.as_ref().clone()
+            }
+            _ => return None,
+        };
+        schemas.push(next);
+    }
+    if schemas.last().unwrap().len() != eff_input_schema.len() {
+        return None;
+    }
+    let mut slot = final_slot;
+    for idx in (0..steps.len()).rev() {
+        let prev_schema = &schemas[idx];
+        slot = match &steps[idx] {
+            StreamStep::RuntimeFilter { .. }
+            | StreamStep::Filter { .. }
+            | StreamStep::UnionSemiFilter { .. }
+            | StreamStep::NotIn(_)
+            | StreamStep::CandidateJoin(_) => slot,
+            StreamStep::Project { op, .. } => bare_column_index(op.exprs.get(slot)?, prev_schema)?,
+            StreamStep::ElidedJoinProject { left_indices, .. } => match left_indices {
+                Some(indices) => *indices.get(slot)?,
+                None => slot,
+            },
+            StreamStep::HashJoinProbe {
+                probe_schema,
+                output_projection,
+                ..
+            } => {
+                crate::planner::properties::join_input_slots(
+                    slot,
+                    probe_schema.len(),
+                    output_projection.as_ref(),
+                )
+                .0?
+            }
+            _ => return None,
+        };
+    }
+    let base_field = output_schema.field(slot);
+    if base_field.data_type != eff_input_schema.field(final_slot).data_type
+        || !matches!(
+            base_field.data_type,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+    {
+        return None;
+    }
+    let (lo, hi) = table_source.integer_bounds(&base_field.name)?;
+    if hi < lo {
+        return None;
+    }
+    // Non-null span `(hi - lo + 1)` plus `+ 1` for NULL (nullable scan or outer-join NULL pad).
+    let max_groups = hi.checked_sub(lo)?.checked_add(2)?;
+    usize::try_from(max_groups).ok()
 }
 
 pub(super) fn aggregate_spill_coordinator(
@@ -2042,7 +2171,22 @@ fn execute_grouping_filtered_inner<'plan>(
             return Ok(GroupingOutput::Pipeline(source, steps));
         }
     }
-    configure_parallel_groups(&mut agg_exec_inner, &eff_input_schema, ctx);
+    let certified_max_groups = if dictionaries.is_empty() && deferred_fd.is_none() {
+        certified_single_int_group_domain(
+            &source,
+            &steps,
+            &eff_input_schema,
+            &agg_exec_inner.group_exprs,
+        )
+    } else {
+        None
+    };
+    configure_parallel_groups_with_domain(
+        &mut agg_exec_inner,
+        &eff_input_schema,
+        certified_max_groups,
+        ctx,
+    );
     let use_raw_spill = agg_exec_inner.needs_raw_spill()
         && ctx.spill_runtime.is_some()
         && ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded());
@@ -2420,5 +2564,311 @@ mod uniqueness_gating_tests {
         let mut dup_keys = sparse_keys;
         dup_keys[31] = dup_keys[7];
         assert_eq!(make_case(&dup_keys), (false, true));
+    }
+
+    #[test]
+    fn bounded_integer_domain_radix_gate_guards_and_spills() {
+        use std::any::Any;
+
+        use goose_ir::Expr;
+        use goose_vector::IoMorsel;
+        use goose_vector::ScanPlanStats;
+        use goose_vector::TableSource;
+
+        struct BoundedIntSource {
+            inner: goose_vector::MemoryTableSource,
+            bounds: Option<(i128, i128)>,
+        }
+
+        impl TableSource for BoundedIntSource {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn schema(&self) -> &Schema {
+                self.inner.schema()
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                self.inner.estimated_size_bytes()
+            }
+            fn plan_morsels(
+                &self,
+                projection: Option<&[usize]>,
+                filters: &[Expr],
+                morsel_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+                self.inner.plan_morsels(projection, filters, morsel_size)
+            }
+            fn read_morsel(
+                &self,
+                morsel: &IoMorsel,
+                batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+                self.inner.read_morsel(morsel, batch_size)
+            }
+            fn integer_bounds(&self, column: &str) -> Option<(i128, i128)> {
+                (column == "k").then_some(self.bounds).flatten()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let make_source = |bounds: Option<(i128, i128)>, batches: Vec<RowVector>| {
+            let src: Arc<dyn TableSource> = Arc::new(BoundedIntSource {
+                inner: goose_vector::MemoryTableSource::new("t", schema.as_ref().clone(), batches),
+                bounds,
+            });
+            PipelineSource::Table {
+                scan_table: "t".into(),
+                scan_pass: None,
+                rf_meta: Default::default(),
+                source: src,
+                morsels: goose_vector::ScanMorsels::Fixed(vec![]),
+                output_schema: Arc::clone(&schema),
+                metrics: OperatorMetrics::new_arc(),
+                name: "ScanExec (t)".into(),
+            }
+        };
+
+        let agg_exprs = vec![Expr::Aggregate {
+            func: goose_ir::AggFunc::Sum,
+            args: vec![col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }];
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("s", DataType::Int64, true),
+        ]));
+        let catalog = HashMap::new();
+        let config = ExecutionConfig {
+            num_drivers: 4,
+            ..Default::default()
+        };
+
+        let check_uses_radix = |source: &PipelineSource<'_>,
+                                steps: &[StreamStep],
+                                eff_schema: &Schema,
+                                group_exprs: Vec<Expr>,
+                                pool: Option<Arc<crate::memory_pool::MemoryPool>>,
+                                spill: bool|
+         -> bool {
+            let mut exec = HashAggExec::new(
+                group_exprs,
+                &agg_exprs,
+                eff_schema,
+                HashAggMode::Partial,
+                Arc::clone(&out_schema),
+                16,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(pool.as_ref());
+            let mut ctx = ExecutionContext::local(&config, &catalog);
+            ctx.memory_pool = pool;
+            if spill {
+                ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                    std::env::temp_dir(),
+                )));
+            }
+            let max_groups =
+                certified_single_int_group_domain(source, steps, eff_schema, &exec.group_exprs);
+            configure_parallel_groups_with_domain(&mut exec, eff_schema, max_groups, &ctx);
+            exec.uses_radix()
+        };
+
+        // 1. Bare integer key with small certified domain (1..=204_000) skips raw Radix.
+        let small_src = make_source(Some((1, 204_000)), vec![]);
+        assert_eq!(
+            certified_single_int_group_domain(&small_src, &[], &schema, &[col("k")]),
+            Some(204_001)
+        );
+        assert!(
+            !check_uses_radix(&small_src, &[], &schema, vec![col("k")], None, false),
+            "small certified integer domain should skip raw Radix staging"
+        );
+
+        // 2. Cast or expression on group key must NOT trigger the gate.
+        let cast_key = Expr::Cast {
+            expr: Box::new(col("k")),
+            data_type: DataType::Int64,
+        };
+        assert_eq!(
+            certified_single_int_group_domain(
+                &small_src,
+                &[],
+                &schema,
+                std::slice::from_ref(&cast_key)
+            ),
+            None
+        );
+        assert!(check_uses_radix(
+            &small_src,
+            &[],
+            &schema,
+            vec![cast_key],
+            None,
+            false
+        ));
+        let add_key = Expr::BinaryExpr {
+            left: Box::new(col("k")),
+            op: goose_ir::BinaryOp::Add,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+            data_type: DataType::Int64,
+        };
+        assert_eq!(
+            certified_single_int_group_domain(
+                &small_src,
+                &[],
+                &schema,
+                std::slice::from_ref(&add_key)
+            ),
+            None
+        );
+        assert!(check_uses_radix(
+            &small_src,
+            &[],
+            &schema,
+            vec![add_key],
+            None,
+            false
+        ));
+
+        // 3. Widened bounds (e.g. after write/append in a new table snapshot) fall back to Radix.
+        let wide_src = make_source(Some((1, 500_000)), vec![]);
+        assert_eq!(
+            certified_single_int_group_domain(&wide_src, &[], &schema, &[col("k")]),
+            Some(500_001)
+        );
+        assert!(
+            check_uses_radix(&wide_src, &[], &schema, vec![col("k")], None, false),
+            "widened integer bounds past threshold must keep Radix enabled"
+        );
+
+        // 4. Outer join probe-side column preserves domain (+1 NULL already counted), while
+        //    build-side column is rejected.
+        let build_schema = Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("bv", DataType::Int64, false),
+        ]);
+        let build_table = build_sparse_int64_join(
+            build_schema,
+            &[1, 2],
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(10), ScalarValue::Int64(20)],
+            )
+            .unwrap(),
+        );
+        let join_out = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+            Field::new("o_orderkey", DataType::Int64, true),
+        ]));
+        let join_steps = vec![StreamStep::HashJoinProbe {
+            table: build_table,
+            probe_keys: vec![col("k")],
+            residual_filter: None,
+            probe_schema: schema.as_ref().clone(),
+            output_schema: Arc::clone(&join_out),
+            output_projection: Some((vec![0, 1], vec![0])),
+            batch_size: 1024,
+            name: "HashJoinExec (Inner)".into(),
+            right_profile: ExecutionProfileNode {
+                kind: Kind::Values,
+                rf_meta: Default::default(),
+                operator: "ValuesExec".into(),
+                metrics: Default::default(),
+                children: vec![],
+            },
+        }];
+        assert_eq!(
+            certified_single_int_group_domain(&small_src, &join_steps, &join_out, &[col("k")]),
+            Some(204_001)
+        );
+        assert_eq!(
+            certified_single_int_group_domain(
+                &small_src,
+                &join_steps,
+                &join_out,
+                &[col("o_orderkey")]
+            ),
+            None,
+            "build-side column must not inherit probe-side TableSource bounds"
+        );
+
+        // 5. Tight memory limit keeps Radix + spill enabled and spills cleanly to disk.
+        let tight_pool = crate::memory_pool::MemoryPool::new(2 * 1024 * 1024);
+        assert!(
+            check_uses_radix(
+                &small_src,
+                &[],
+                &schema,
+                vec![col("k")],
+                Some(Arc::clone(&tight_pool)),
+                true,
+            ),
+            "tight memory pool must retain Radix for spill"
+        );
+        let mut batches = Vec::new();
+        for chunk in 0..8_i64 {
+            let ks: Vec<ScalarValue> = (0..4_096_i64)
+                .map(|i| ScalarValue::Int64((chunk * 4_096 + i) % 16_384 + 1))
+                .collect();
+            let vs: Vec<ScalarValue> = (0..4_096_i64).map(|_| ScalarValue::Int64(1)).collect();
+            batches.push(
+                RowVector::new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &vs).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let bounded_table: Arc<dyn TableSource> = Arc::new(BoundedIntSource {
+            inner: goose_vector::MemoryTableSource::new("t", schema.as_ref().clone(), batches),
+            bounds: Some((1, 16_384)),
+        });
+        let mut spill_catalog = HashMap::new();
+        spill_catalog.insert("t".to_string(), bounded_table);
+        let scan = PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
+        };
+        let agg_plan = PhysicalPlan::HashAgg {
+            input: Box::new(scan),
+            group_exprs: vec![col("k")],
+            aggr_exprs: agg_exprs.clone(),
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: out_schema.as_ref().clone(),
+        };
+        let spill_dir =
+            std::env::temp_dir().join(format!("goose_bounded_domain_spill_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&spill_dir);
+        let spill_cfg = ExecutionConfig {
+            num_drivers: 4,
+            memory_limit_bytes: Some(512 * 1024),
+            ..Default::default()
+        };
+        let mut spill_ctx = ExecutionContext::local(&spill_cfg, &spill_catalog);
+        spill_ctx.memory_pool = Some(crate::memory_pool::MemoryPool::new(512 * 1024));
+        spill_ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+        let (out_batches, profile) = crate::execute_physical_plan(&agg_plan, &spill_ctx).unwrap();
+        let total_rows: usize = out_batches.iter().map(RowVector::active_rows).sum();
+        assert_eq!(total_rows, 16_384);
+        assert!(
+            profile.root.as_ref().unwrap().metrics.spilled_bytes > 0,
+            "tight memory budget should still spill bounded-domain HashAgg to disk"
+        );
+        let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
