@@ -19,9 +19,10 @@
 ///
 /// Evolution rules:
 /// - Append new optional fields to `table` definitions only; never reuse or reorder field IDs.
+/// - Retire a field by marking it `(deprecated)` so later field IDs keep their vtable slots.
 /// - `BlockSpan`, `IndexedBlockSpan`, and `CatalogSegmentRef` are frozen fixed-size FlatBuffers
 ///   `struct`s and cannot grow in place; any future attributes for them MUST be added to their
-///   enclosing `table` (`StripeBatch`, `IndexedBlocksColumn`, or `CatalogSegment`).
+///   enclosing `table` (`StripeBatch` or `CatalogSegment`).
 /// - Any new field or variant that changes how existing page bytes are interpreted MUST
 ///   also set an `incompat_features` bit in the 80-byte file root so older readers reject
 ///   the file explicitly rather than misreading data.
@@ -162,15 +163,6 @@ struct IndexedBlockSpan {
   span: BlockSpan;
 }
 
-/// Legacy block-stream column layout entry (only present for columns that explicitly request
-/// Frame/ByteStreamSplit/Snappy instead of the default `Paged` layout).
-table IndexedBlocksColumn {
-  chunk_idx: uint32;
-  codec: ubyte;
-  encoding: ubyte;
-  blocks: [BlockSpan];
-}
-
 /// Sparse per-chunk KV metadata entry in a `StripeBatch`.
 table IndexedKeyValue {
   chunk_idx: uint32;
@@ -207,7 +199,7 @@ table StripeBatch {
   distinct_kind: [ubyte];
   distinct_value: [uint64];
 
-  // Dense default paged-layout metadata (length == S * C; zeroed for `blocks_columns` overrides):
+  // Dense paged-layout metadata (length == S * C); every column chunk uses the `Paged` layout:
   paged_data_offset: [uint64];
   paged_data_len: [uint64];
   paged_page_index: [BlockSpan];
@@ -224,7 +216,8 @@ table StripeBatch {
   zstd_dict_spans: [IndexedBlockSpan];
   /// Reserved for out-of-line large-value blob regions (guarded by `INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS`).
   blob_spans: [IndexedBlockSpan];
-  blocks_columns: [IndexedBlocksColumn];
+  /// Retired slot (field ID 19), never written; kept so `chunk_metadata` stays field ID 20.
+  retired_blocks_columns: [ubyte] (deprecated);
   chunk_metadata: [IndexedKeyValue];
 }
 

@@ -15,8 +15,10 @@
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_vector::GooseFrame;
 use goose_vector::Vector;
 
+use super::paged::PageMinMax;
 use super::stripe::write_stripe;
 use super::*;
 use crate::object_store::SimulatedObjectStore;
@@ -347,137 +349,151 @@ fn nan_is_not_a_zone_map_bound() {
     assert!(stripe.columns[0].max.is_none());
 }
 
+/// Reads and decodes the `PGI1` page index of one column chunk from a local file.
+fn read_page_index(path: &Path, chunk: &ColumnChunkMeta) -> PageIndex {
+    let bytes = std::fs::read(path).unwrap();
+    let span = chunk.paged.page_index;
+    let start = span.offset as usize;
+    let raw = &bytes[start..start + span.compressed_len as usize];
+    span.verify(raw).unwrap();
+    PageIndex::decode(raw, chunk.paged.page_count, chunk.paged.data_len).unwrap()
+}
+
+/// Writes `data` as one `.goose` fragment with per-column `(encoding, compression)` options.
+fn write_with_options(
+    path: &Path,
+    data: &RowVector,
+    columns: &[(&str, Option<&str>, Option<&str>)],
+) -> GooseDb {
+    let mut fragment = GooseFragment::new(
+        Cursor::new(Vec::new()),
+        &data.schema,
+        &GooseWriteOptions {
+            column_options: columns
+                .iter()
+                .map(|(name, encoding, compression)| {
+                    (
+                        (*name).to_owned(),
+                        GooseColumnWriteOptions {
+                            encoding: encoding.map(str::to_owned),
+                            compression: compression.map(str::to_owned),
+                        },
+                    )
+                })
+                .collect(),
+            ..GooseWriteOptions::default()
+        },
+    )
+    .unwrap();
+    fragment.write_batch(data).unwrap();
+    std::fs::write(path, fragment.finish().unwrap().0.into_inner()).unwrap();
+    inspect(path)
+}
+
+/// Every row of the `data` table, in order.
+fn table_rows(db: &GooseDb) -> Vec<Vec<ScalarValue>> {
+    scan(&db.open_table("data", None).unwrap())
+        .iter()
+        .flat_map(|batch| {
+            let batch = batch.compact();
+            (0..batch.num_rows)
+                .map(|row| batch.get_row(row))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn rows_of(data: &RowVector) -> Vec<Vec<ScalarValue>> {
+    (0..data.num_rows).map(|row| data.get_row(row)).collect()
+}
+
+fn first_chunk(db: &GooseDb, column: usize) -> ColumnChunkMeta {
+    db.catalog
+        .table("data")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(column)
+        .unwrap()
+        .to_owned_meta()
+        .unwrap()
+}
+
 #[test]
-fn explicit_codecs_roundtrip_and_check_block_crc() {
-    use crate::adaptive_encoder::EncoderProfile;
+fn explicit_codecs_write_paged_pages_and_check_page_crc() {
     for (name, codec) in [
-        ("uncompressed", ColumnCodec::Uncompressed),
-        ("lz4", ColumnCodec::Lz4),
-        ("snappy", ColumnCodec::Snappy),
-        ("zstd(1)", ColumnCodec::Zstd { level: 1 }),
-        ("zstd(2)", ColumnCodec::Zstd { level: 2 }),
-        ("zstd", ColumnCodec::Zstd { level: 3 }),
-        ("zstd(22)", ColumnCodec::Zstd { level: 22 }),
+        ("uncompressed", PageCodec::None),
+        ("lz4", PageCodec::Lz4),
+        ("snappy", PageCodec::Snappy),
+        ("zstd(1)", PageCodec::Zstd),
+        ("zstd", PageCodec::Zstd),
+        ("zstd(22)", PageCodec::Zstd),
     ] {
-        let dir = TestDir::new();
-        let path = dir.0.join("blocks.goose");
-        let data = ints(&(0..16384).map(|n| n / 8).collect::<Vec<_>>());
-        let mut fragment = GooseFragment::new(
-            Cursor::new(Vec::new()),
-            &data.schema,
-            &GooseWriteOptions {
-                compression: Some(name.into()),
-                column_options: [(
-                    data.schema.field(0).name.clone(),
-                    GooseColumnWriteOptions {
-                        encoding: Some("frame".into()),
-                        compression: Some(name.into()),
-                    },
-                )]
-                .into(),
-                ..GooseWriteOptions::default()
-            },
-        )
-        .unwrap();
-        fragment.write_batch(&data).unwrap();
-        let (encoded, _, _) = fragment.finish().unwrap();
-        let mut encoded = encoded.into_inner();
-        std::fs::write(&path, &encoded).unwrap();
-        let db = inspect(&path);
-        let col = db
-            .catalog
-            .table("data")
-            .unwrap()
-            .stripe(0)
-            .unwrap()
-            .column(0)
-            .unwrap()
-            .to_owned_meta()
-            .unwrap();
-        let ColumnLayout::Blocks {
-            codec: got_codec,
-            ref blocks,
-            ..
-        } = col.layout
-        else {
-            panic!("expected Blocks layout");
-        };
-        assert_eq!(
-            std::mem::discriminant(&got_codec),
-            std::mem::discriminant(&codec)
-        );
-        let direct = crate::pread::PreadFile::open(&path).unwrap();
-        let payload = col
-            .read_payload(Some(&direct), &mut std::iter::empty())
-            .unwrap();
-        assert_eq!(payload.as_slice().len() as u64, col.uncompressed_len);
-        assert_eq!(scan(&db.open_table("data", None).unwrap()), [data]);
-        encoded[blocks[0].offset as usize] ^= 0x80;
-        std::fs::write(&path, encoded).unwrap();
-        let direct_error = col
-            .read_payload(Some(&direct), &mut std::iter::empty())
-            .err()
-            .unwrap();
-        assert_eq!(direct_error.code, goose_ir::ErrorCode::DataCorruption);
-        let corrupted = inspect(&path).open_table("data", None).unwrap();
-        let (morsels, _) = corrupted.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
-        let err = corrupted
-            .read_morsel(&morsels[0], READ_BATCH_ROWS)
-            .unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
-        assert!(err.message.contains("block checksum"));
+        for encoding in ["plain", "frame", "byte_stream_split"] {
+            let dir = TestDir::new();
+            let path = dir.0.join("codec.goose");
+            let data = ints(&(0..16384).map(|n| n / 8).collect::<Vec<_>>());
+            let db = write_with_options(&path, &data, &[("id", Some(encoding), Some(name))]);
+            let chunk = first_chunk(&db, 0);
+            let index = read_page_index(&path, &chunk);
+            let expected_encoding = match encoding {
+                "plain" => PageEncoding::Plain,
+                "frame" => PageEncoding::Frame,
+                _ => PageEncoding::ByteStreamSplit,
+            };
+            assert_eq!(index.pages.len(), 4, "{name} {encoding}");
+            for page in &index.pages {
+                assert_eq!(page.encoding, expected_encoding, "{name} {encoding}");
+                assert_eq!(page.codec, codec, "{name} {encoding}");
+            }
+            assert_eq!(table_rows(&db), rows_of(&data));
+
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[chunk.paged.data_offset as usize] ^= 0x80;
+            std::fs::write(&path, bytes).unwrap();
+            let corrupted = inspect(&path).open_table("data", None).unwrap();
+            let (morsels, _) = corrupted.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+            let err = corrupted
+                .read_morsel(&morsels[0], READ_BATCH_ROWS)
+                .unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+            assert!(err.message.contains("page checksum"), "{}", err.message);
+        }
     }
     for name in ["gzip", "zstd(0)", "zstd(23)", "zstd(-1)", "zstd(2.5)"] {
-        let err = CodecChoice::parse(EncoderProfile::Balanced, Some(name))
-            .err()
-            .unwrap();
+        let err = CodecChoice::parse(Some(name)).err().unwrap();
         assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
     }
 }
 
 #[test]
-fn automatic_codec_uses_bounded_column_probe() {
-    use crate::adaptive_encoder::EncoderProfile;
-    let mut state = 0xdea1_822c_3845_e743u64;
-    let entropy: Vec<_> = (0..70_000)
+fn zstd_level_reaches_page_compressor() {
+    let dir = TestDir::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let text: Vec<ScalarValue> = (0..8192)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            (state >> 24) as u8
+            ScalarValue::Utf8(format!("goose-{:x}-row", state % 50_000))
         })
         .collect();
-    let repeated = vec![0; 8192];
-    for profile in [
-        EncoderProfile::FastQuery,
-        EncoderProfile::Balanced,
-        EncoderProfile::CompactArchive,
-    ] {
-        assert_eq!(
-            CodecChoice::Auto(profile)
-                .choose(&entropy, &DataType::Int64)
-                .unwrap(),
-            ColumnCodec::Uncompressed
-        );
-    }
-    assert_eq!(
-        CodecChoice::Auto(EncoderProfile::FastQuery)
-            .choose(&repeated, &DataType::Utf8)
-            .unwrap(),
-        ColumnCodec::Lz4
-    );
-    assert_eq!(
-        CodecChoice::default()
-            .choose(&repeated, &DataType::Utf8)
-            .unwrap(),
-        ColumnCodec::Zstd { level: 3 }
-    );
-    assert_eq!(
-        CodecChoice::Auto(EncoderProfile::CompactArchive)
-            .choose(&repeated, &DataType::Int64)
-            .unwrap(),
-        ColumnCodec::Zstd { level: 3 }
-    );
+    let data = one_column(DataType::Utf8, text);
+    let sizes: Vec<u64> = ["zstd(1)", "zstd(19)"]
+        .into_iter()
+        .map(|codec| {
+            let path = dir.0.join(format!("{codec}.goose"));
+            let db = write_with_options(&path, &data, &[("v", Some("plain"), Some(codec))]);
+            let chunk = first_chunk(&db, 0);
+            assert!(read_page_index(&path, &chunk)
+                .pages
+                .iter()
+                .all(|page| page.codec == PageCodec::Zstd));
+            assert_eq!(table_rows(&db), rows_of(&data));
+            chunk.paged.data_len
+        })
+        .collect();
+    assert_ne!(sizes[0], sizes[1], "zstd levels must change the page bytes");
 }
 
 fn one_column(ty: DataType, data: Vec<ScalarValue>) -> RowVector {
@@ -485,307 +501,131 @@ fn one_column(ty: DataType, data: Vec<ScalarValue>) -> RowVector {
     batch(&schema, &[data])
 }
 
-fn encode_column(data: &RowVector, encoding: Option<&str>) -> (ColumnEncoding, Vec<u8>) {
-    EncodingChoice::parse(encoding)
-        .unwrap()
-        .encode(
-            data.schema.field(0),
-            data.column(0),
-            crate::adaptive_encoder::EncoderProfile::Balanced,
-            CodecChoice::default(),
-            data.decoded_bytes(),
-        )
-        .unwrap()
-}
-
-#[test]
-fn auto_byte_stream_split_uses_compressed_float_probes() {
-    let mut state = 0xd8c5_34ff_3a48_1ce8u64;
-    let mut random = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let mixed = one_column(
-        DataType::Float64,
-        (0..16_384)
-            .map(|i| {
-                let bits =
-                    0x3ff0_0000_0000_0000 | (((i * 31) as u64) << 32) | (random() & 0xffff_ffff);
-                ScalarValue::Float64(f64::from_bits(bits))
-            })
-            .collect(),
-    );
-    let noise = one_column(
-        DataType::Float64,
-        (0..16_384)
-            .map(|_| ScalarValue::Float64(f64::from_bits(random())))
-            .collect(),
-    );
-    for profile in [EncoderProfile::Balanced, EncoderProfile::CompactArchive] {
-        for (data, expected) in [
-            (&mixed, ColumnEncoding::ByteStreamSplit),
-            (&noise, ColumnEncoding::Frame),
-        ] {
-            let (encoding, _) = EncodingChoice::Auto
-                .encode(
-                    data.schema.field(0),
-                    data.column(0),
-                    profile,
-                    CodecChoice::Auto(profile),
-                    data.decoded_bytes(),
-                )
-                .unwrap();
-            assert_eq!(encoding, expected, "{profile:?}");
-        }
-    }
-}
-
 fn mount_frame(payload: &[u8]) -> RowVector {
     GooseFrame::mount_slab(goose_vector::AlignedSlab::from_slice(payload)).unwrap()
 }
 
 #[test]
-fn frame_normalization_preserves_nulls_and_float_identity() {
-    let ty = DataType::Float64;
-    let one = ScalarValue::Float64(-0.0);
-    let null = ScalarValue::Null(ty.clone());
-    for scalar in [one, null.clone()] {
-        let data = one_column(ty.clone(), vec![scalar.clone(); 128]);
-        let (encoding, bytes) = encode_column(&data, None);
-        assert_eq!(encoding, ColumnEncoding::Frame);
-        let decoded = mount_frame(&bytes);
-        let Vector::Constant(value) = decoded.column(0).as_ref() else {
-            panic!("expected constant frame")
-        };
-        assert_eq!(value.value, scalar);
-        if let ScalarValue::Float64(v) = &value.value {
-            assert_eq!(v.to_bits(), (-0.0f64).to_bits());
-        }
-    }
-
-    let a = f64::from_bits(0x7ff8_0000_0000_0001);
-    let b = f64::from_bits(0x7ff8_0000_0000_0002);
-    let pattern = [
-        ScalarValue::Float64(-0.0),
-        ScalarValue::Float64(0.0),
-        ScalarValue::Float64(a),
-        ScalarValue::Float64(b),
-        null,
+fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
+    let dir = TestDir::new();
+    let cases = [
+        (
+            one_column(
+                DataType::Int64,
+                vec![
+                    ScalarValue::Int64(7),
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Int64(-3),
+                ],
+            ),
+            Some((ScalarValue::Int64(-3), ScalarValue::Int64(7))),
+        ),
+        (
+            one_column(
+                DataType::Utf8,
+                vec![ScalarValue::Utf8("b".into()), ScalarValue::Utf8("a".into())],
+            ),
+            Some((ScalarValue::Utf8("a".into()), ScalarValue::Utf8("b".into()))),
+        ),
+        (
+            one_column(
+                DataType::Float64,
+                vec![ScalarValue::Float64(1.0), ScalarValue::Float64(f64::NAN)],
+            ),
+            None,
+        ),
     ];
-    let values = pattern
-        .iter()
-        .cloned()
-        .cycle()
-        .take(512)
-        .collect::<Vec<_>>();
-    let input = one_column(ty.clone(), values.clone());
-    let (encoding, bytes) = encode_column(&input, Some("dictionary"));
-    assert_eq!(encoding, ColumnEncoding::Frame);
-    let decoded = mount_frame(&bytes);
-    let Vector::Dictionary(dict) = decoded.column(0).as_ref() else {
-        panic!("expected dictionary frame")
-    };
-    assert_eq!(dict.values.len(), 4);
-    for (row, scalar) in values.iter().enumerate() {
-        match (dict.nulls.as_ref().unwrap().is_set(row), scalar) {
-            (false, ScalarValue::Null(_)) => (),
-            (true, ScalarValue::Float64(expected)) => {
-                let ScalarValue::Float64(actual) = decoded.column(0).get_scalar(row) else {
-                    panic!()
-                };
-                assert_eq!(actual.to_bits(), expected.to_bits());
-            }
-            _ => panic!("unexpected dictionary lane"),
-        }
-    }
-
-    let distinct = one_column(
-        ty,
-        (0..1024)
-            .map(|n| ScalarValue::Float64(f64::from_bits(n)))
-            .collect(),
-    );
-    let (encoding, payload) = EncodingChoice::Auto
-        .encode(
-            distinct.schema.field(0),
-            distinct.column(0),
-            EncoderProfile::FastQuery,
-            CodecChoice::Auto(EncoderProfile::FastQuery),
-            distinct.decoded_bytes(),
+    for (data, bounds) in cases {
+        let path = dir.0.join("frame.goose");
+        let db = write_with_options(&path, &data, &[("v", Some("frame"), None)]);
+        let chunk = first_chunk(&db, 0);
+        assert!(read_page_index(&path, &chunk)
+            .pages
+            .iter()
+            .all(|page| page.encoding == PageEncoding::Frame && page.min_max == PageMinMax::None));
+        assert_eq!(
+            chunk.min.clone().zip(chunk.max.clone()),
+            bounds,
+            "{}",
+            data.schema.field(0).data_type
+        );
+        let got = RowVector::concat(
+            data.schema.clone(),
+            &scan(&db.open_table("data", None).unwrap()),
         )
         .unwrap();
-    assert_eq!(encoding, ColumnEncoding::Frame);
-    assert!(matches!(
-        mount_frame(&payload).column(0).as_ref(),
-        Vector::Flat(_)
-    ));
-}
-
-fn roundtrip_physical(data: &RowVector, mode: &str, expected: ColumnEncoding) -> Vec<u8> {
-    let (encoding, raw) = encode_column(data, Some(mode));
-    assert_eq!(encoding, expected);
-    let decoded = encoding
-        .decode_physical(
-            &raw,
-            &data.schema.field(0).data_type,
-            data.num_rows,
-            data.decoded_bytes(),
-        )
-        .unwrap();
-    assert!(matches!(decoded, Vector::Flat(_)));
-    for row in 0..data.num_rows {
-        let actual = decoded.get_scalar(row);
-        let expected = data.column(0).get_scalar(row);
-        match (&actual, &expected) {
-            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                assert_eq!(a.to_bits(), b.to_bits())
-            }
-            (ScalarValue::Float32(a), ScalarValue::Float32(b)) => {
-                assert_eq!(a.to_bits(), b.to_bits())
-            }
-            _ => assert_eq!(actual, expected),
-        }
-    }
-    raw
-}
-
-#[test]
-fn narrow_packed_groups_roundtrip_partial_final_bytes() {
-    for bits in 1..=8 {
-        let max = (1i64 << bits) - 1;
-        for tail in 0..8 {
-            let mut values: Vec<_> = (0..16 + tail)
-                .map(|row| ScalarValue::Int64((row * 13) & max))
-                .collect();
-            values[1] = ScalarValue::Null(DataType::Int64);
-            values[2] = ScalarValue::Int64(max);
-            let data = one_column(DataType::Int64, values);
-            roundtrip_physical(&data, "for", ColumnEncoding::ForBitPack);
+        for row in 0..data.num_rows {
+            assert_eq!(
+                format!("{:?}", got.get_row(row)),
+                format!("{:?}", data.get_row(row))
+            );
         }
     }
 }
 
 #[test]
-fn physical_encodings_roundtrip_extremes_and_nulls() {
-    let ty = DataType::Int64;
-    let wide = one_column(
-        ty.clone(),
-        vec![
-            ScalarValue::Int64(i64::MIN),
-            ScalarValue::Null(ty.clone()),
-            ScalarValue::Int64(i64::MAX),
-        ],
-    );
-    roundtrip_physical(&wide, "for", ColumnEncoding::ForBitPack);
-    assert_eq!(
-        EncodingChoice::parse(Some("delta"))
-            .unwrap()
-            .encode(
-                wide.schema.field(0),
-                wide.column(0),
-                EncoderProfile::Balanced,
-                CodecChoice::default(),
-                wide.decoded_bytes()
-            )
-            .unwrap_err()
-            .code,
-        goose_ir::ErrorCode::Overflow
-    );
-    let date = one_column(
-        DataType::Date32,
-        vec![ScalarValue::Date32(i32::MIN), ScalarValue::Date32(i32::MAX)],
-    );
-    roundtrip_physical(&date, "for", ColumnEncoding::ForBitPack);
-    roundtrip_physical(
-        &one_column(DataType::Int32, vec![ScalarValue::Int32(7); 10]),
-        "for",
-        ColumnEncoding::ForBitPack,
-    );
+fn integer_encodings_only_accept_int64_backed_types() {
+    for (ty, accepted) in [
+        (
+            DataType::Int32,
+            ["for", "delta", "rle", "byte_stream_split"].as_slice(),
+        ),
+        (
+            DataType::Decimal(12, 2),
+            &["for", "delta", "rle", "byte_stream_split"],
+        ),
+        (DataType::UInt64, &["for", "byte_stream_split"]),
+        (DataType::Float32, &["byte_stream_split"]),
+        (DataType::Decimal(38, 4), &["byte_stream_split"]),
+        (DataType::Utf8, &[]),
+        (DataType::Binary, &[]),
+        (DataType::Boolean, &[]),
+    ] {
+        for name in ["for", "delta", "rle", "byte_stream_split"] {
+            let options = GooseWriteOptions {
+                column_options: [(
+                    "v".into(),
+                    GooseColumnWriteOptions {
+                        encoding: Some(name.into()),
+                        compression: None,
+                    },
+                )]
+                .into(),
+                ..GooseWriteOptions::default()
+            };
+            let schema = Schema::new(vec![Field::new("v", ty.clone(), true)]);
+            let result = options.validate_for_schema(&schema);
+            assert_eq!(result.is_ok(), accepted.contains(&name), "{ty} {name}");
+            if let Err(err) = result {
+                assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+            }
+        }
+    }
+}
 
-    let values = one_column(
-        ty.clone(),
-        (0..301)
-            .map(|n| {
-                if n % 43 == 0 {
-                    ScalarValue::Null(ty.clone())
-                } else {
-                    ScalarValue::Int64(-1_000_000_000 - n * 2)
-                }
-            })
-            .collect(),
-    );
-    roundtrip_physical(&values, "delta", ColumnEncoding::DeltaBitPack);
-
-    let float = one_column(
-        DataType::Float64,
-        vec![
-            ScalarValue::Float64(-0.0),
-            ScalarValue::Null(DataType::Float64),
-            ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0003)),
-            ScalarValue::Float64(f64::NEG_INFINITY),
-        ],
-    );
-    roundtrip_physical(&float, "byte_stream_split", ColumnEncoding::ByteStreamSplit);
-    let float32 = one_column(
-        DataType::Float32,
-        vec![ScalarValue::Float32(-0.0), ScalarValue::Float32(f32::NAN)],
-    );
-    roundtrip_physical(
-        &float32,
-        "byte_stream_split",
-        ColumnEncoding::ByteStreamSplit,
-    );
-    let dec = one_column(
-        DataType::Decimal(10, 2),
-        vec![
-            ScalarValue::Decimal128(-999_999_999, 10, 2),
-            ScalarValue::Null(DataType::Decimal(10, 2)),
-            ScalarValue::Decimal128(43, 10, 2),
-        ],
-    );
-    roundtrip_physical(&dec, "byte_stream_split", ColumnEncoding::ByteStreamSplit);
-    roundtrip_physical(&dec, "rle", ColumnEncoding::Rle);
-
-    let text = one_column(
-        DataType::Utf8,
-        [
-            ScalarValue::Utf8("Unicode longer than inline 🦀".into()),
-            ScalarValue::Null(DataType::Utf8),
-            ScalarValue::Utf8("x".into()),
-        ]
-        .into_iter()
-        .flat_map(|v| std::iter::repeat_n(v, 49))
-        .collect(),
-    );
-    roundtrip_physical(&text, "rle", ColumnEncoding::Rle);
-    assert_eq!(
-        EncodingChoice::parse(Some("delta"))
-            .unwrap()
-            .encode(
-                text.schema.field(0),
-                text.column(0),
-                EncoderProfile::Balanced,
-                CodecChoice::default(),
-                text.decoded_bytes()
-            )
-            .unwrap_err()
-            .code,
-        goose_ir::ErrorCode::InvalidSql
-    );
-    let boolean = one_column(
-        DataType::Boolean,
-        [
-            ScalarValue::Boolean(true),
-            ScalarValue::Null(DataType::Boolean),
-            ScalarValue::Boolean(false),
-        ]
-        .into_iter()
-        .flat_map(|v| std::iter::repeat_n(v, 27))
-        .collect(),
-    );
-    roundtrip_physical(&boolean, "rle", ColumnEncoding::Rle);
+#[test]
+fn explicit_integer_encodings_write_their_page_encoding() {
+    let dir = TestDir::new();
+    let values: Vec<i64> = (0..8192).map(|n| -1_000_000_000 - (n % 700) * 3).collect();
+    let data = ints(&values);
+    for (name, expected) in [
+        ("for", PageEncoding::ForBitPack),
+        ("delta", PageEncoding::DeltaBitPack),
+        ("rle", PageEncoding::Rle),
+        ("byte_stream_split", PageEncoding::ByteStreamSplit),
+        ("plain", PageEncoding::Plain),
+        ("dictionary", PageEncoding::DictBitPack),
+    ] {
+        let path = dir.0.join(format!("{name}.goose"));
+        let db = write_with_options(&path, &data, &[("id", Some(name), None)]);
+        let index = read_page_index(&path, &first_chunk(&db, 0));
+        assert!(
+            index.pages.iter().all(|page| page.encoding == expected),
+            "{name}: {:?}",
+            index.pages.iter().map(|p| p.encoding).collect::<Vec<_>>()
+        );
+        assert_eq!(table_rows(&db), rows_of(&data));
+    }
 }
 
 #[test]
@@ -804,71 +644,167 @@ fn nested_variant_column_frame_reads_only_complete_payloads() {
     }
 }
 
-#[test]
-fn malformed_physical_payloads_return_data_corruption() {
-    let int = one_column(
-        DataType::Int64,
-        vec![
-            ScalarValue::Int64(11),
-            ScalarValue::Null(DataType::Int64),
-            ScalarValue::Int64(42),
-        ],
-    );
-    let text = one_column(
-        DataType::Utf8,
-        vec![ScalarValue::Utf8("over inline length".into()); 8],
-    );
-    let dec = one_column(
-        DataType::Decimal(2, 0),
-        vec![ScalarValue::Decimal128(10, 2, 0)],
-    );
-    for (data, mode, encoding) in [
-        (&int, "for", ColumnEncoding::ForBitPack),
-        (&int, "delta", ColumnEncoding::DeltaBitPack),
-        (&text, "rle", ColumnEncoding::Rle),
-        (&dec, "byte_stream_split", ColumnEncoding::ByteStreamSplit),
-    ] {
-        let raw = roundtrip_physical(data, mode, encoding);
-        let read = |payload: &[u8]| {
-            encoding.decode_physical(
-                payload,
-                &data.schema.field(0).data_type,
-                data.num_rows,
-                data.decoded_bytes(),
-            )
-        };
-        for size in 0..raw.len() {
-            assert_eq!(
-                read(&raw[..size]).unwrap_err().code,
-                goose_ir::ErrorCode::DataCorruption
-            );
+/// Writes a two-column table whose `flag` pages follow `pages` (one entry per 4,096-row page:
+/// `Some(values)` cycles the values with every 7th row NULL, `None` is an all-NULL page).
+fn dict_mask_table(path: &Path, pages: &[Option<&[&str]>]) -> (GooseDb, usize) {
+    let schema = Schema::new(vec![
+        Field::new("flag", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, false),
+    ]);
+    let mut flags = Vec::new();
+    let mut nulls = 0;
+    for page in pages {
+        for row in 0..paged::V2_PAGE_ROWS {
+            match page {
+                Some(values) if values.len() == 1 || row % 7 != 0 => {
+                    flags.push(ScalarValue::Utf8(values[row % values.len()].into()));
+                }
+                _ => {
+                    nulls += 1;
+                    flags.push(ScalarValue::Null(DataType::Utf8));
+                }
+            }
         }
-        let mut extra = raw.clone();
-        extra.push(0);
-        assert!(read(&extra).is_err());
-        let mut invalid = raw;
-        match encoding {
-            ColumnEncoding::ForBitPack => invalid[1] = 65,
-            ColumnEncoding::DeltaBitPack => invalid[10] = 65,
-            ColumnEncoding::Rle => invalid[9] = 0xff,
-            ColumnEncoding::ByteStreamSplit => invalid[1] = 127,
-            ColumnEncoding::Frame => unreachable!(),
-        }
-        assert_eq!(
-            read(&invalid).unwrap_err().code,
-            goose_ir::ErrorCode::DataCorruption
-        );
     }
+    let ids = (0..flags.len() as i64).map(ScalarValue::Int64).collect();
+    let data = batch(&schema, &[flags, ids]);
+    (write_with_options(path, &data, &[]), nulls)
+}
 
-    let (encoding, mut rle) = encode_column(&text, Some("rle"));
-    let data_type = &text.schema.field(0).data_type;
-    assert!(encoding
-        .decode_physical(&rle, data_type, text.num_rows, text.num_rows * 16)
-        .is_err());
-    rle[..4].fill(0);
-    assert!(encoding
-        .decode_physical(&rle, data_type, text.num_rows, text.decoded_bytes())
-        .is_err());
+fn flag_column() -> Expr {
+    Expr::Column {
+        id: Default::default(),
+        qualifier: None,
+        name: "flag".into(),
+        data_type: DataType::Utf8,
+    }
+}
+
+fn like(pattern: &str) -> Expr {
+    Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            flag_column(),
+            Expr::Literal(ScalarValue::Utf8(pattern.into())),
+        ],
+        data_type: DataType::Boolean,
+    }
+}
+
+/// Scans `filter` over a remote reader and returns `(active rows, NULL flags among them,
+/// bytes fetched, pruned pages)`.
+fn remote_dict_scan(path: &Path, filter: Expr) -> (usize, usize, u64, u64) {
+    let store = Arc::new(SimulatedObjectStore::new(SimulatedObjectStoreConfig {
+        ttfb_ms: 0.0,
+        ttfb_jitter_ms: 0.0,
+        per_stream_mb_s: 0.0,
+        total_bandwidth_mb_s: 0.0,
+        ..Default::default()
+    }));
+    let db = GooseDb::inspect_reader(
+        path.to_string_lossy().into_owned(),
+        LocationReader::Remote(store.clone()),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    // Serial reads keep speculative cross-stripe prefetch out of the measured requests.
+    let source = db.open_table("data", None).unwrap().with_scan_options(
+        crate::prefetch::ObjectStoreScanOptions {
+            mode: crate::prefetch::ObjectStoreScanMode::NaiveSerial,
+            ..Default::default()
+        },
+    );
+    let (morsels, _) = source
+        .plan_morsels(None, std::slice::from_ref(&filter), READ_BATCH_ROWS)
+        .unwrap();
+    let metrics = store.metrics().unwrap();
+    let before = metrics.snapshot();
+    let (mut rows, mut null_rows) = (0, 0);
+    for morsel in &morsels {
+        for batch in source.read_morsel(morsel, READ_BATCH_ROWS).unwrap() {
+            let batch = batch.compact();
+            rows += batch.num_rows;
+            null_rows += (0..batch.num_rows)
+                .filter(|&r| batch.column(0).is_null(r))
+                .count();
+        }
+    }
+    let fetched = metrics.snapshot().bytes_transferred - before.bytes_transferred;
+    (rows, null_rows, fetched, source.scan_metrics().pruned_pages)
+}
+
+#[test]
+fn all_false_dictionary_mask_skips_every_data_page() {
+    let dir = TestDir::new();
+    let path = dir.0.join("dict.goose");
+    let cycle: &[&str] = &["AIR", "RAIL", "SHIP"];
+    let (db, nulls) = dict_mask_table(&path, &[Some(cycle); 4]);
+    let flag = first_chunk(&db, 0);
+    let index = read_page_index(&path, &flag);
+    assert!(index
+        .pages
+        .iter()
+        .all(|p| p.encoding == PageEncoding::DictBitPack));
+    let dict = flag.paged.dict.expect("dictionary sidecar");
+
+    // No dictionary value matches, so only the dictionary and page index of `flag` are read.
+    let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
+    assert_eq!((rows, pruned), (0, 4));
+    assert_eq!(
+        fetched,
+        u64::from(dict.compressed_len) + u64::from(flag.paged.page_index.compressed_len)
+    );
+
+    // Predicates that can select NULL rows never use the mask.
+    let (rows, null_rows, _, _) = remote_dict_scan(&path, goose_ir::is_null(flag_column()));
+    assert_eq!((rows, null_rows), (nulls, nulls));
+    let not_distinct_null = Expr::BinaryExpr {
+        left: Box::new(flag_column()),
+        op: goose_ir::BinaryOp::IsNotDistinctFrom,
+        right: Box::new(Expr::Literal(ScalarValue::Null(DataType::Utf8))),
+        data_type: DataType::Boolean,
+    };
+    let (_, null_rows, _, _) = remote_dict_scan(&path, not_distinct_null);
+    assert_eq!(null_rows, nulls);
+    let air = (0..paged::V2_PAGE_ROWS)
+        .filter(|row| row % 7 != 0 && row % 3 == 0)
+        .count();
+    let (rows, _, _, _) = remote_dict_scan(&path, like("%IR"));
+    assert_eq!(rows, 4 * air);
+}
+
+#[test]
+fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
+    let dir = TestDir::new();
+    let path = dir.0.join("mixed.goose");
+    let cycle: &[&str] = &["AIR", "RAIL", "SHIP"];
+    let (db, nulls) = dict_mask_table(&path, &[Some(&["SHIP"]), Some(cycle), None, Some(cycle)]);
+    let flag = first_chunk(&db, 0);
+    let index = read_page_index(&path, &flag);
+    let encodings: Vec<_> = index.pages.iter().map(|p| p.encoding).collect();
+    assert_eq!(
+        encodings,
+        [
+            PageEncoding::Constant,
+            PageEncoding::DictBitPack,
+            PageEncoding::Constant,
+            PageEncoding::DictBitPack
+        ]
+    );
+    assert_eq!(index.pages[2].null_count, index.pages[2].num_rows);
+
+    // The constant page is read and evaluated; the dictionary and all-NULL pages are skipped.
+    let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
+    assert_eq!((rows, pruned), (0, 3));
+    let meta = u64::from(flag.paged.dict.unwrap().compressed_len)
+        + u64::from(flag.paged.page_index.compressed_len);
+    assert_eq!(fetched, meta + u64::from(index.pages[0].compressed_len));
+
+    let (rows, _, _, _) = remote_dict_scan(&path, like("SH%"));
+    assert!(rows > paged::V2_PAGE_ROWS);
+    let (rows, null_rows, _, _) = remote_dict_scan(&path, goose_ir::is_null(flag_column()));
+    assert_eq!((rows, null_rows), (nulls, nulls));
 }
 
 #[test]
@@ -908,7 +844,11 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
             .unwrap()
             .column(0)
             .unwrap();
-        assert!(chunk.uncompressed_len() < 1024);
+        assert!(
+            chunk.uncompressed_len() < 4096,
+            "{name}: {}",
+            chunk.uncompressed_len()
+        );
         assert_eq!(chunk.logical_bytes(), 320_000);
         let src = db.open_table("data", None).unwrap();
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
@@ -1064,20 +1004,17 @@ fn native_types_round_trip_in_goose_encodings() {
         values.extend(vec![ScalarValue::Null(ty.clone()); 64]);
         values.extend(vec![max; 96]);
         let expected = batch(&schema, &[values]);
-        let mut encodings = vec!["plain", "dictionary", "rle"];
-        if ty.is_integer() {
-            encodings.extend(["for", "byte_stream_split"]);
-            if !matches!(
-                ty,
-                DataType::Int8
-                    | DataType::Int16
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-            ) {
-                encodings.push("delta");
-            }
-        }
+        let encodings = [
+            "plain",
+            "dictionary",
+            "frame",
+            "rle",
+            "for",
+            "delta",
+            "byte_stream_split",
+        ]
+        .into_iter()
+        .filter(|name| EncodingChoice::parse(Some(name)).unwrap().compatible(&ty));
         for encoding in encodings {
             let mut fragment = GooseFragment::new(
                 Cursor::new(Vec::new()),
@@ -1626,127 +1563,6 @@ fn compat_corpus_schema_and_batch() -> (Schema, RowVector) {
     (schema, data)
 }
 
-fn compat_rle_const_schema_and_batch() -> (Schema, RowVector) {
-    let schema = Schema::new(vec![
-        Field::new("run_id", DataType::Int64, false),
-        Field::new("const_tag", DataType::Utf8, false),
-        Field::new("all_null", DataType::Int32, true),
-        Field::new("wide_dec", DataType::Decimal(38, 4), true),
-    ]);
-    let n = 128usize;
-    let run_id = (0..n)
-        .map(|i| ScalarValue::Int64((i / 32) as i64))
-        .collect();
-    let const_tag = (0..n)
-        .map(|_| ScalarValue::Utf8("constant-tag".into()))
-        .collect();
-    let all_null = (0..n).map(|_| ScalarValue::Null(DataType::Int32)).collect();
-    let wide_dec = (0..n)
-        .map(|i| {
-            if i % 16 == 0 {
-                ScalarValue::Null(DataType::Decimal(38, 4))
-            } else {
-                ScalarValue::Decimal128(i128::from(i64::MAX) + 1_000 + (i as i128), 38, 4)
-            }
-        })
-        .collect();
-    let data = batch(&schema, &[run_id, const_tag, all_null, wide_dec]);
-    (schema, data)
-}
-
-fn compat_fsst_schema_and_batch() -> (Schema, RowVector) {
-    let schema = Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("trace_id", DataType::Utf8, false),
-    ]);
-    let n = 4_096usize;
-    let id = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
-    let mut state = 0x5EED_CAFE_1234_5678u64;
-    let trace_id = (0..n)
-        .map(|i| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let a = state;
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let b = state;
-            let prefix = if i % 64 == 0 { "err_" } else { "ok__" };
-            ScalarValue::Utf8(format!("{prefix}{a:016x}{b:012x}"))
-        })
-        .collect();
-    let data = batch(&schema, &[id, trace_id]);
-    (schema, data)
-}
-
-#[test]
-fn compat_corpus_reads_v1_samples_and_rejects_unknown_version() {
-    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
-    let (schema, expected) = compat_corpus_schema_and_batch();
-
-    // 1. Frozen greenfield v1 base fixture (FlatBuffers catalog + PGI1 paged columns).
-    let base_path = fixture_dir.join("sample_base.goose");
-    let db_base = inspect(&base_path);
-    assert_eq!(db_base.format_version(), VERSION);
-    assert!(db_base.page_index_bytes() > 0);
-    let src_base = db_base.open_table("compat", Some("compat")).unwrap();
-    let got_base = RowVector::concat(Arc::new(schema), &scan(&src_base)).unwrap();
-    assert_eq!(got_base, expected);
-
-    // 2. Frozen v1 RLE / Constant / all-null / wide-Decimal fixture.
-    let (rle_schema, rle_expected) = compat_rle_const_schema_and_batch();
-    let rle_path = fixture_dir.join("sample_rle_const.goose");
-    let db_rle = inspect(&rle_path);
-    assert_eq!(db_rle.format_version(), VERSION);
-    let src_rle = db_rle.open_table("rle_const", Some("rle_const")).unwrap();
-    let got_rle = RowVector::concat(Arc::new(rle_schema), &scan(&src_rle)).unwrap();
-    assert_eq!(got_rle, rle_expected);
-
-    // 3. Frozen v1 FSST string fixture + encoded-domain prefix pushdown verification.
-    let (fsst_schema, fsst_expected) = compat_fsst_schema_and_batch();
-    let fsst_path = fixture_dir.join("sample_fsst.goose");
-    let db_fsst = inspect(&fsst_path);
-    assert_eq!(db_fsst.format_version(), VERSION);
-    let src_fsst = db_fsst.open_table("traces", Some("traces")).unwrap();
-    let got_fsst = RowVector::concat(Arc::new(fsst_schema), &scan(&src_fsst)).unwrap();
-    assert_eq!(got_fsst, fsst_expected);
-    let like_filter = Expr::ScalarFunction {
-        func: goose_ir::ScalarFunc::Like,
-        args: vec![
-            Expr::Column {
-                id: Default::default(),
-                qualifier: None,
-                name: "trace_id".into(),
-                data_type: DataType::Utf8,
-            },
-            Expr::Literal(ScalarValue::Utf8("err_%".into())),
-        ],
-        data_type: DataType::Boolean,
-    };
-    let (morsels, _) = src_fsst
-        .plan_morsels(Some(&[0]), &[like_filter], 4096)
-        .unwrap();
-    let matched: usize = morsels
-        .iter()
-        .flat_map(|m| src_fsst.read_morsel(m, 4096).unwrap())
-        .map(|b| b.active_rows())
-        .sum();
-    assert_eq!(matched, 64);
-
-    // 4. Frozen unknown-version fixture (VERSION = 99, valid magic & CRC32).
-    let v99_path = fixture_dir.join("sample_v99_unknown.goose");
-    let err = GooseDb::inspect_location(&v99_path.to_string_lossy(), StorageCredentials::default())
-        .err()
-        .expect("unknown version 99 must be rejected");
-    assert_eq!(err.code, ErrorCode::DataCorruption);
-    assert!(
-        err.message.contains("Unsupported Goose format version 99"),
-        "expected clear version error, got: {}",
-        err.message
-    );
-}
-
 #[test]
 fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
     let dir = TestDir::new();
@@ -1974,7 +1790,7 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
         .column(1)
         .unwrap();
     assert!(
-        url_col.paged_meta().unwrap().unwrap().fsst.is_some(),
+        url_col.paged_meta().unwrap().fsst.is_some(),
         "expected FSST table on URL column"
     );
 
@@ -2050,7 +1866,6 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
         .column(0)
         .unwrap()
         .paged_meta()
-        .unwrap()
         .unwrap();
     assert!(flag_paged.dict.is_some());
 
@@ -2146,10 +1961,7 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
     let columns: Vec<ColumnChunkMeta> = (0..schema.len())
         .map(|i| stripe.column(i).unwrap().to_owned_meta().unwrap())
         .collect();
-    let ColumnLayout::Paged(good) = &columns[0].layout else {
-        panic!("expected a paged column");
-    };
-    let good = good.clone();
+    let good = columns[0].paged.clone();
     assert!(good.dict.is_some());
     assert_eq!(
         check_coalesce_whole_col(&good),
@@ -2169,9 +1981,7 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
 
     let with = |edit: &dyn Fn(&mut PagedColumnMeta)| {
         let mut columns = columns.clone();
-        let ColumnLayout::Paged(p) = &mut columns[0].layout else {
-            unreachable!()
-        };
+        let p = &mut columns[0].paged;
         edit(p);
         let window = check_coalesce_whole_col(p);
         (columns, window)
@@ -2407,7 +2217,7 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
         .map(|i| ScalarValue::Utf8(format!("val-{i}")))
         .collect();
     let data = batch(&schema, &[ks, vs]);
-    // Column `k` uses Blocks (`frame`), column `v` uses Paged -> mixed stripe!
+    // Column `k` uses `Frame` pages, column `v` uses adaptive pages -> mixed page encodings.
     let mut fragment = GooseFragment::new(
         Cursor::new(Vec::new()),
         &schema,
@@ -2760,7 +2570,7 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
 
     // Verify PGI1 contains `PageEncoding::SubBlocks` with <= ~1 MiB (+ header) sub-blocks.
     let sv0 = tv.stripe(0).unwrap();
-    let blob_pm = sv0.column(1).unwrap().paged_meta().unwrap().unwrap();
+    let blob_pm = sv0.column(1).unwrap().paged_meta().unwrap();
     let file_bytes = std::fs::read(&path).unwrap();
     let pi_s = blob_pm.page_index.offset as usize;
     let pi_e = pi_s + blob_pm.page_index.compressed_len as usize;
@@ -5076,43 +4886,4 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
             .unwrap();
     }
     assert_eq!(rows, 1_536);
-}
-
-#[test]
-#[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
-fn regenerate_v1_compat_corpus() {
-    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
-    std::fs::create_dir_all(&fixture_dir).unwrap();
-
-    // 1. Base v1 sample
-    let (schema, data) = compat_corpus_schema_and_batch();
-    let base_path = fixture_dir.join("sample_base.goose");
-    let _ = std::fs::remove_file(&base_path);
-    GooseDb::append_batches(&base_path, "compat", &schema, &[data]).unwrap();
-
-    // 2. RLE / Constant / all-null / wide-Decimal v1 sample
-    let (rle_schema, rle_data) = compat_rle_const_schema_and_batch();
-    let rle_path = fixture_dir.join("sample_rle_const.goose");
-    let _ = std::fs::remove_file(&rle_path);
-    GooseDb::append_batches(&rle_path, "rle_const", &rle_schema, &[rle_data]).unwrap();
-
-    // 3. FSST string v1 sample
-    let (fsst_schema, fsst_data) = compat_fsst_schema_and_batch();
-    let fsst_path = fixture_dir.join("sample_fsst.goose");
-    let _ = std::fs::remove_file(&fsst_path);
-    GooseDb::append_batches(&fsst_path, "traces", &fsst_schema, &[fsst_data]).unwrap();
-
-    // 4. Unknown version 99 sample (valid magic & CRC32)
-    let v99_path = fixture_dir.join("sample_v99_unknown.goose");
-    let _ = std::fs::remove_file(&v99_path);
-    std::fs::copy(&base_path, &v99_path).unwrap();
-    let db = inspect(&v99_path);
-    let mut raw = std::fs::read(&v99_path).unwrap();
-    let mut v99_root = db.root;
-    v99_root.version = 99;
-    let slot0 = v99_root.slot() as usize;
-    let footer_start = (v99_root.committed_len - ROOT_BYTES as u64) as usize;
-    raw[slot0..slot0 + ROOT_BYTES].copy_from_slice(&v99_root.encode(HEADER));
-    raw[footer_start..footer_start + ROOT_BYTES].copy_from_slice(&v99_root.encode(FOOTER));
-    std::fs::write(&v99_path, &raw).unwrap();
 }

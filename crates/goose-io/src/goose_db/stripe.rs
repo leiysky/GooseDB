@@ -17,35 +17,24 @@ use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use exn::Result;
-use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::MutableAlignedSlab;
 use goose_vector::RowVector;
-use goose_vector::Vector;
 
 use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedTableEntry;
 use super::catalog_generated::goose::format as fb;
 use super::codec::CodecChoice;
-use super::codec::ColumnCodec;
 use super::encoding::fixed_bytes;
 use super::encoding::lane_payload;
-use super::encoding::ColumnEncoding;
 use super::encoding::EncodingChoice;
-use super::io_error;
 use super::paged::write_paged_column;
 use super::paged::PagedColumnMeta;
-use super::schema::micros_to_nanos;
 use super::schema::TableHll;
-use super::DATA_START;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::IoError;
-use crate::PreadFile;
 
-const BLOCK_BYTES: usize = 4 << 20;
 pub(super) const READ_BATCH_ROWS: usize = 65_536;
 pub(super) const MAX_STRIPE_ROWS: usize = 1_048_576;
 const STRIPE_ALIGNMENT: usize = 4096;
@@ -127,51 +116,6 @@ pub(super) enum DistinctCount {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum ColumnLayout {
-    Paged(PagedColumnMeta),
-    Blocks {
-        codec: ColumnCodec,
-        encoding: ColumnEncoding,
-        blocks: Vec<BlockSpan>,
-    },
-}
-
-impl ColumnLayout {
-    pub(super) fn validate_blocks(
-        codec: ColumnCodec,
-        blocks: &[BlockSpan],
-        uncompressed_len: u64,
-        end: u64,
-    ) -> Result<(), IoError> {
-        let mut next_offset = blocks.first().map(|b| b.offset).unwrap_or(0);
-        let mut total = 0u64;
-        for block in blocks {
-            let uncompressed = block.uncompressed_len as usize;
-            if block.offset < DATA_START
-                || block.offset != next_offset
-                || uncompressed == 0
-                || uncompressed > BLOCK_BYTES
-                || !codec.accepts_block(block.compressed_len as usize, uncompressed)
-            {
-                exn::bail!(IoError::data_corruption("Invalid Goose column block"));
-            }
-            next_offset = block
-                .offset
-                .checked_add(u64::from(block.compressed_len))
-                .filter(|&offset| offset <= end)
-                .ok_or_else(|| IoError::data_corruption("Goose block exceeds committed data"))?;
-            total = total
-                .checked_add(u64::from(block.uncompressed_len))
-                .ok_or_else(|| IoError::data_corruption("Goose column length overflow"))?;
-        }
-        if total == 0 || total != uncompressed_len {
-            exn::bail!(IoError::data_corruption("Invalid Goose column block size"));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
 pub(super) struct StripeMeta {
     pub(super) stripe_id: u64,
     pub(super) num_rows: u64,
@@ -186,66 +130,17 @@ pub(super) struct ColumnChunkMeta {
     pub(super) distinct_count: Option<DistinctCount>,
     pub(super) min: Option<ScalarValue>,
     pub(super) max: Option<ScalarValue>,
-    pub(super) layout: ColumnLayout,
+    pub(super) paged: PagedColumnMeta,
     pub(super) metadata: BTreeMap<String, String>,
 }
 
 impl ColumnChunkMeta {
     pub(super) fn storage_bytes(&self) -> u64 {
-        match &self.layout {
-            ColumnLayout::Paged(paged) => paged.storage_bytes(),
-            ColumnLayout::Blocks { blocks, .. } => blocks.iter().fold(0u64, |acc, b| {
-                acc.saturating_add(u64::from(b.compressed_len))
-            }),
-        }
+        self.paged.storage_bytes()
     }
 
     pub(super) fn effective_bytes(&self) -> u64 {
         self.logical_bytes.max(self.uncompressed_len)
-    }
-
-    pub(super) fn read_payload(
-        &self,
-        direct: Option<&PreadFile>,
-        buffered: &mut impl Iterator<Item = Bytes>,
-    ) -> Result<MutableAlignedSlab, IoError> {
-        let ColumnLayout::Blocks { codec, blocks, .. } = &self.layout else {
-            exn::bail!(IoError::internal(
-                "read_payload called on paged Goose column"
-            ));
-        };
-        let size = self.uncompressed_len as usize;
-        let mut payload = goose_vector::MutableBuffer::with_capacity(size);
-        let mut scratch = Vec::new();
-        for block in blocks {
-            let len = block.uncompressed_len as usize;
-            let bytes = if let Some(file) = direct {
-                file.read_column_chunk(block.offset, block.compressed_len as usize)?
-                    .data()
-                    .clone()
-            } else {
-                buffered
-                    .next()
-                    .ok_or_else(|| IoError::data_corruption("Missing Goose block"))?
-            };
-            block.verify(&bytes)?;
-            if *codec == ColumnCodec::Uncompressed {
-                if bytes.len() != len {
-                    exn::bail!(IoError::data_corruption(
-                        "Invalid uncompressed Goose block length"
-                    ));
-                }
-                payload.extend_from_slice(&bytes);
-            } else {
-                scratch.resize(len, 0);
-                codec.decompress(&bytes, &mut scratch)?;
-                payload.extend_from_slice(&scratch);
-            }
-        }
-        if payload.len() != size {
-            exn::bail!(IoError::data_corruption("Invalid Goose payload length"));
-        }
-        Ok(payload.into())
     }
 }
 
@@ -287,28 +182,6 @@ impl BlockSpan {
     }
 }
 
-/// Paged columns and zone-map bounds store timestamps as i64 nanoseconds, which cover
-/// 1677-09-21 to 2262-04-11. A column holding a timestamp outside that range is written in the
-/// block layout, which keeps microseconds, and without bounds.
-fn exceeds_nanosecond_range(vector: &Vector) -> bool {
-    vector.data_type() == DataType::TimestampMicros
-        && (0..vector.len()).any(|row| {
-            !vector.is_null(row)
-                && matches!(
-                    vector.get_scalar(row),
-                    ScalarValue::TimestampMicros(micros) if micros_to_nanos(micros).is_err()
-                )
-        })
-}
-
-fn is_nan(value: &ScalarValue) -> bool {
-    match value {
-        ScalarValue::Float32(value) => value.is_nan(),
-        ScalarValue::Float64(value) => value.is_nan(),
-        _ => false,
-    }
-}
-
 pub(super) fn write_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
@@ -329,98 +202,26 @@ pub(super) fn write_stripe(
             .get(&field.name)
             .copied()
             .unwrap_or((EncodingChoice::Auto, options.codec));
-        let nanosecond_overflow = exceeds_nanosecond_range(vector);
-        let use_paged = !matches!(
+        let res = write_paged_column(
+            out,
+            field,
+            vector,
             encoding_choice,
-            EncodingChoice::Frame | EncodingChoice::Physical(ColumnEncoding::ByteStreamSplit)
-        ) && !matches!(codec_choice, CodecChoice::Explicit(ColumnCodec::Snappy))
-            && !nanosecond_overflow;
-        if use_paged {
-            let res = write_paged_column(
-                out,
-                field,
-                vector,
-                encoding_choice,
-                codec_choice,
-                options.profile,
-                options.page_rows,
-            )?;
-            columns.push(ColumnChunkMeta {
-                uncompressed_len: res.uncompressed_len,
-                logical_bytes: res.logical_bytes,
-                null_count: res.null_count,
-                distinct_count: res.distinct_count,
-                min: res.min,
-                max: res.max,
-                layout: ColumnLayout::Paged(res.meta),
-                metadata: BTreeMap::new(),
-            });
-            hlls.push(res.hll);
-            continue;
-        }
-        let mut min: Option<ScalarValue> = None;
-        let mut max: Option<ScalarValue> = None;
-        let mut ordered = !matches!(field.data_type, DataType::Variant) && !nanosecond_overflow;
-        let mut null_count = 0;
-        let mut logical_bytes = fixed_bytes(&field.data_type, batch.num_rows);
-        for i in 0..batch.num_rows {
-            if vector.is_null(i) {
-                null_count += 1;
-                continue;
-            }
-            logical_bytes += lane_payload(vector, i);
-            if ordered {
-                let scalar = vector.get_scalar(i);
-                if is_nan(&scalar) {
-                    ordered = false;
-                } else {
-                    if min.as_ref().is_none_or(|value| scalar < *value) {
-                        min = Some(scalar.clone());
-                    }
-                    if max.as_ref().is_none_or(|value| scalar > *value) {
-                        max = Some(scalar);
-                    }
-                }
-            }
-        }
-        if null_count != 0 && !field.nullable {
-            exn::bail!(IoError::type_mismatch(format!(
-                "Null in Goose column '{}'",
-                field.name
-            )));
-        }
-        if null_count != 0 {
-            logical_bytes += batch.num_rows.div_ceil(8);
-        }
-        let (encoding, payload) =
-            encoding_choice.encode(field, vector, options.profile, codec_choice, logical_bytes)?;
-        let codec = codec_choice.choose(&payload, &field.data_type)?;
-        let mut blocks = Vec::with_capacity(payload.len().div_ceil(BLOCK_BYTES));
-        for block in payload.chunks(BLOCK_BYTES) {
-            let compressed = codec.compress(block)?;
-            blocks.push(BlockSpan {
-                offset: out.stream_position().map_err(io_error)?,
-                compressed_len: compressed.len() as u32,
-                uncompressed_len: block.len() as u32,
-                crc32: crc32fast::hash(&compressed),
-            });
-            out.write_all(&compressed).map_err(io_error)?;
-        }
+            codec_choice,
+            options.profile,
+            options.page_rows,
+        )?;
         columns.push(ColumnChunkMeta {
-            uncompressed_len: payload.len() as u64,
-            logical_bytes: logical_bytes as u64,
-            null_count,
-            distinct_count: None,
-            min: min.filter(|_| ordered),
-            max: max.filter(|_| ordered),
-            layout: ColumnLayout::Blocks {
-                codec,
-                encoding,
-                blocks,
-            },
+            uncompressed_len: res.uncompressed_len,
+            logical_bytes: res.logical_bytes,
+            null_count: res.null_count,
+            distinct_count: res.distinct_count,
+            min: res.min,
+            max: res.max,
+            paged: res.meta,
             metadata: BTreeMap::new(),
         });
-        hlls.push(None);
+        hlls.push(res.hll);
     }
     Ok((
         StripeMeta {

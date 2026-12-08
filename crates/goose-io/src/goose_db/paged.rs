@@ -50,9 +50,9 @@ use goose_vector::Vector;
 use super::catalog_generated::goose::format as fb;
 use super::codec::CodecChoice;
 use super::codec::ColumnCodec;
+use super::codec::DEFAULT_ZSTD_LEVEL;
 use super::encoding::fixed_bytes;
 use super::encoding::lane_payload;
-use super::encoding::ColumnEncoding;
 use super::encoding::EncodingChoice;
 use super::fsst::decode_utf8_fsst_selected_to_vector;
 use super::fsst::decode_utf8_fsst_to_vector;
@@ -94,7 +94,6 @@ const SUB_BLOCK_ENTRY_BYTES: usize = 21;
 const MAX_MINMAX_BYTES: usize = 64;
 const MINMAX_BYTES_TRUNC_LO: u8 = 1 << 0;
 const MINMAX_BYTES_TRUNC_HI: u8 = 1 << 1;
-const ZSTD_LEVEL: i32 = 3;
 const MAX_ZSTD_WINDOW_LOG: u32 = 22;
 
 #[derive(Clone, Debug)]
@@ -183,6 +182,7 @@ pub(super) enum PageEncoding {
     Fsst = 6,
     Frame = 7,
     SubBlocks = 8,
+    ByteStreamSplit = 9,
 }
 
 impl PageEncoding {
@@ -197,6 +197,7 @@ impl PageEncoding {
             6 => Self::Fsst,
             7 => Self::Frame,
             8 => Self::SubBlocks,
+            9 => Self::ByteStreamSplit,
             _ => exn::bail!(IoError::data_corruption(format!(
                 "Unknown Goose v2 page encoding {v}"
             ))),
@@ -211,6 +212,7 @@ pub(super) enum PageCodec {
     Lz4 = 1,
     Zstd = 2,
     ZstdDict = 3,
+    Snappy = 4,
 }
 
 impl PageCodec {
@@ -220,6 +222,7 @@ impl PageCodec {
             1 => Self::Lz4,
             2 => Self::Zstd,
             3 => Self::ZstdDict,
+            4 => Self::Snappy,
             _ => exn::bail!(IoError::data_corruption(format!(
                 "Unknown Goose v2 page codec {v}"
             ))),
@@ -1032,18 +1035,22 @@ fn decode_null_header_selected(
 fn compress_page(
     raw: &[u8],
     codec: PageCodec,
+    zstd_level: i32,
     zstd_dict: Option<&[u8]>,
 ) -> Result<Vec<u8>, IoError> {
     match codec {
         PageCodec::None => Ok(raw.to_vec()),
         PageCodec::Lz4 => Ok(lz4_flex::block::compress(raw)),
-        PageCodec::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|e| {
+        PageCodec::Snappy => snap::raw::Encoder::new().compress_vec(raw).map_err(|e| {
+            IoError::internal(format!("Failed to compress Goose v2 Snappy page: {e}")).into()
+        }),
+        PageCodec::Zstd => zstd::bulk::compress(raw, zstd_level).map_err(|e| {
             IoError::internal(format!("Failed to compress Goose v2 Zstd page: {e}")).into()
         }),
         PageCodec::ZstdDict => {
             let dict = zstd_dict.ok_or_else(|| IoError::internal("Missing Zstd dict for page"))?;
             let mut comp =
-                zstd::bulk::Compressor::with_dictionary(ZSTD_LEVEL, dict).map_err(|e| {
+                zstd::bulk::Compressor::with_dictionary(zstd_level, dict).map_err(|e| {
                     IoError::internal(format!("Failed to init Zstd dict compressor: {e}"))
                 })?;
             comp.compress(raw).map_err(|e| {
@@ -1051,6 +1058,19 @@ fn compress_page(
             })
         }
     }
+}
+
+/// Decompresses a Snappy page into `dst`, which must be exactly `uncompressed_len` bytes.
+fn decompress_snappy(src: &[u8], dst: &mut [u8]) -> Result<(), IoError> {
+    let n = snap::raw::Decoder::new()
+        .decompress(src, dst)
+        .map_err(|e| IoError::data_corruption(format!("Invalid Goose v2 Snappy page: {e}")))?;
+    if n != dst.len() {
+        exn::bail!(IoError::data_corruption(
+            "Goose v2 Snappy page decoded length mismatch"
+        ));
+    }
+    Ok(())
 }
 
 /// Reusable per-driver decompression state shared across all columns of a stripe and pooled on
@@ -1134,6 +1154,13 @@ impl V2PageDecompressor {
                 }
                 Ok(&ctx.scratch[..uncompressed_len])
             }
+            PageCodec::Snappy => {
+                if ctx.scratch.len() < uncompressed_len {
+                    ctx.scratch.resize(uncompressed_len, 0);
+                }
+                decompress_snappy(src, &mut ctx.scratch[..uncompressed_len])?;
+                Ok(&ctx.scratch[..uncompressed_len])
+            }
             PageCodec::Zstd => {
                 ctx.ensure_zstd()?;
                 ctx.scratch.clear();
@@ -1203,6 +1230,11 @@ impl V2PageDecompressor {
                         "Goose v2 LZ4 page decoded length mismatch"
                     ));
                 }
+                Ok(out)
+            }
+            PageCodec::Snappy => {
+                let mut out = vec![0u8; uncompressed_len];
+                decompress_snappy(src, &mut out)?;
                 Ok(out)
             }
             PageCodec::Zstd => {
@@ -1825,6 +1857,125 @@ fn write_block_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<Block
     })
 }
 
+/// Appends the compressed, checksummed pages of one column chunk and builds its `PGI1` index.
+struct PageSink {
+    data_offset: u64,
+    pages: Vec<PageEntry>,
+    rel_offset: u32,
+    total_uncompressed: u64,
+    total_nulls: u64,
+    zstd_level: i32,
+}
+
+/// Byte layout of a finished paged column chunk.
+struct PageSinkSummary {
+    data_offset: u64,
+    data_len: u64,
+    page_index: BlockSpan,
+    page_count: u32,
+    uncompressed_len: u64,
+    null_count: u64,
+}
+
+impl PageSink {
+    fn new(
+        out: &mut impl Seek,
+        num_rows: usize,
+        page_rows: usize,
+        zstd_level: i32,
+    ) -> Result<Self, IoError> {
+        Ok(Self {
+            data_offset: out.stream_position().map_err(io_error)?,
+            pages: Vec::with_capacity(num_rows.div_ceil(page_rows.max(1))),
+            rel_offset: 0,
+            total_uncompressed: 0,
+            total_nulls: 0,
+            zstd_level,
+        })
+    }
+
+    /// Compresses `raw` with `codec`, keeping it uncompressed when compression does not shrink
+    /// it, and appends it as one page.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One argument per fixed PGI1 page entry field"
+    )]
+    fn push(
+        &mut self,
+        out: &mut impl Write,
+        raw: &[u8],
+        encoding: PageEncoding,
+        codec: PageCodec,
+        num_rows: usize,
+        null_count: u32,
+        min_max: PageMinMax,
+    ) -> Result<(), IoError> {
+        let compressed = compress_page(raw, codec, self.zstd_level, None)?;
+        let (bytes, codec) = if codec != PageCodec::None && compressed.len() < raw.len() {
+            (compressed.as_slice(), codec)
+        } else {
+            (raw, PageCodec::None)
+        };
+        out.write_all(bytes).map_err(io_error)?;
+        self.record(PageEntry {
+            rel_offset: self.rel_offset,
+            compressed_len: page_len(bytes.len())?,
+            uncompressed_len: page_len(raw.len())?,
+            crc32: crc32fast::hash(bytes),
+            num_rows: num_rows as u32,
+            null_count,
+            encoding,
+            codec,
+            min_max,
+            sub_blocks: Vec::new(),
+        })
+    }
+
+    /// Records an entry whose bytes the caller already wrote at `rel_offset`.
+    fn record(&mut self, entry: PageEntry) -> Result<(), IoError> {
+        self.rel_offset = self
+            .rel_offset
+            .checked_add(entry.compressed_len)
+            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        self.total_uncompressed += u64::from(entry.uncompressed_len);
+        self.total_nulls += u64::from(entry.null_count);
+        self.pages.push(entry);
+        Ok(())
+    }
+
+    fn finish(self, out: &mut (impl Seek + Write)) -> Result<PageSinkSummary, IoError> {
+        let page_count = self.pages.len() as u32;
+        let page_index = write_block_span(out, &PageIndex { pages: self.pages }.encode())?;
+        Ok(PageSinkSummary {
+            data_offset: self.data_offset,
+            data_len: u64::from(self.rel_offset),
+            page_index,
+            page_count,
+            uncompressed_len: self.total_uncompressed.max(1),
+            null_count: self.total_nulls,
+        })
+    }
+}
+
+fn page_len(len: usize) -> Result<u32, IoError> {
+    u32::try_from(len).map_err(|_| IoError::overflow("Goose v2 page exceeds 4 GiB").into())
+}
+
+impl PageSinkSummary {
+    fn meta(&self, physical_type: fb::PhysicalType) -> PagedColumnMeta {
+        PagedColumnMeta {
+            data_offset: self.data_offset,
+            data_len: self.data_len,
+            page_index: self.page_index,
+            dict: None,
+            fsst: None,
+            zstd_dict: None,
+            page_count: self.page_count,
+            physical_type,
+        }
+    }
+}
+
 fn sample_page_ranges(num_rows: usize, page_rows: usize) -> Vec<(usize, usize)> {
     let num_pages = num_rows.div_ceil(page_rows);
     if num_pages == 0 {
@@ -1846,11 +1997,19 @@ fn sample_page_ranges(num_rows: usize, page_rows: usize) -> Vec<(usize, usize)> 
 
 fn codec_choice_to_page_codec(choice: CodecChoice, default_codec: PageCodec) -> PageCodec {
     match choice {
-        CodecChoice::Auto(_) => default_codec,
+        CodecChoice::Auto => default_codec,
         CodecChoice::Explicit(ColumnCodec::Uncompressed) => PageCodec::None,
         CodecChoice::Explicit(ColumnCodec::Lz4) => PageCodec::Lz4,
-        CodecChoice::Explicit(ColumnCodec::Snappy) => PageCodec::Lz4,
+        CodecChoice::Explicit(ColumnCodec::Snappy) => PageCodec::Snappy,
         CodecChoice::Explicit(ColumnCodec::Zstd { .. }) => PageCodec::Zstd,
+    }
+}
+
+/// Zstd level for `PageCodec::Zstd` pages: the explicit `zstd(N)` level, else the default.
+fn zstd_level(choice: CodecChoice) -> i32 {
+    match choice {
+        CodecChoice::Explicit(ColumnCodec::Zstd { level }) => level,
+        _ => DEFAULT_ZSTD_LEVEL,
     }
 }
 
@@ -1912,7 +2071,13 @@ pub(super) fn write_paged_column(
         page_rows,
     };
 
-    if field.data_type == DataType::Null {
+    let nanosecond_overflow = exceeds_nanosecond_range(vector);
+    if field.data_type == DataType::Null
+        || encoding_choice == EncodingChoice::Frame
+        || nanosecond_overflow
+    {
+        let zone_maps =
+            !nanosecond_overflow && !matches!(field.data_type, DataType::Null | DataType::Variant);
         return write_frame_paged_column(
             out,
             field,
@@ -1921,8 +2086,10 @@ pub(super) fn write_paged_column(
             logical_bytes,
             codec_choice,
             page_rows,
+            zone_maps,
         );
     }
+    let split = encoding_choice == EncodingChoice::ByteStreamSplit;
 
     // Dispatch by flat storage family.
     match &flat {
@@ -2016,7 +2183,7 @@ pub(super) fn write_paged_column(
             logical_bytes,
             codec_choice,
             page_rows,
-            encoding_choice == EncodingChoice::Plain,
+            encoding_choice,
         ),
         FlatVector::Float32 { values, .. } => {
             let widened: Vec<f64> = values.as_slice().iter().map(|&v| f64::from(v)).collect();
@@ -2028,6 +2195,7 @@ pub(super) fn write_paged_column(
                 logical_bytes,
                 codec_choice,
                 page_rows,
+                split,
             )
         }
         FlatVector::Float64 { values, .. } => write_f64_column(
@@ -2038,6 +2206,7 @@ pub(super) fn write_paged_column(
             logical_bytes,
             codec_choice,
             page_rows,
+            split,
         ),
         FlatVector::Boolean { values, len, .. } => write_bool_column(
             out,
@@ -2072,6 +2241,7 @@ pub(super) fn write_paged_column(
             logical_bytes,
             codec_choice,
             page_rows,
+            false,
         ),
     }
 }
@@ -2114,7 +2284,7 @@ fn write_int_like_column(
     let sample_ranges = sample_page_ranges(num_rows, page_rows);
     let explicit_codec = match codec_choice {
         CodecChoice::Explicit(_) => Some(codec_choice_to_page_codec(codec_choice, PageCodec::None)),
-        CodecChoice::Auto(_) => None,
+        CodecChoice::Auto => None,
     };
 
     // Quick low-cardinality pre-check before building a full stripe dictionary.
@@ -2187,17 +2357,19 @@ fn write_int_like_column(
             PageEncoding::Plain,
             explicit_codec.unwrap_or(PageCodec::None),
         ),
-        EncodingChoice::Physical(ColumnEncoding::ForBitPack) => (
+        EncodingChoice::ForBitPack => (
             PageEncoding::ForBitPack,
             explicit_codec.unwrap_or(PageCodec::None),
         ),
-        EncodingChoice::Physical(ColumnEncoding::DeltaBitPack) => (
+        EncodingChoice::DeltaBitPack => (
             PageEncoding::DeltaBitPack,
             explicit_codec.unwrap_or(PageCodec::None),
         ),
-        EncodingChoice::Physical(ColumnEncoding::Rle) => {
-            (PageEncoding::Rle, explicit_codec.unwrap_or(PageCodec::None))
-        }
+        EncodingChoice::Rle => (PageEncoding::Rle, explicit_codec.unwrap_or(PageCodec::None)),
+        EncodingChoice::ByteStreamSplit => (
+            PageEncoding::ByteStreamSplit,
+            explicit_codec.unwrap_or(PageCodec::Lz4),
+        ),
         EncodingChoice::Dictionary if dict_codes.is_some() => (
             PageEncoding::DictBitPack,
             explicit_codec.unwrap_or(PageCodec::None),
@@ -2258,7 +2430,7 @@ fn write_int_like_column(
                     let sz = if codec == PageCodec::None {
                         buf.len()
                     } else {
-                        compress_page(&buf, codec, None)?.len()
+                        compress_page(&buf, codec, DEFAULT_ZSTD_LEVEL, None)?.len()
                     };
                     total += sz as u64;
                 }
@@ -2284,13 +2456,9 @@ fn write_int_like_column(
         dict_codes = None;
     }
 
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<i64> = None;
     let mut stripe_max: Option<i64> = None;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(32 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -2321,7 +2489,6 @@ fn write_int_like_column(
 
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
-        total_nulls += u64::from(pnulls);
         let all_null = pnulls as usize == len;
         let (page_enc, page_codec) = if all_null {
             (PageEncoding::Constant, PageCodec::None)
@@ -2340,6 +2507,9 @@ fn write_int_like_column(
                     encode_i64_delta_body(slice, nulls, page_start, &mut raw)
                 }
                 PageEncoding::Rle => encode_i64_rle_body(slice, nulls, page_start, &mut raw),
+                PageEncoding::ByteStreamSplit => {
+                    encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw)
+                }
                 PageEncoding::DictBitPack => encode_dict_codes_body(
                     &dict_codes.as_ref().unwrap()[page_start..page_start + len],
                     &mut raw,
@@ -2349,37 +2519,10 @@ fn write_int_like_column(
             (chosen_enc, chosen_codec)
         };
 
-        let compressed = compress_page(&raw, page_codec, None)?;
-        let (final_bytes, final_codec) =
-            if page_codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), page_codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: page_enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, page_enc, page_codec, len, pnulls, min_max)?;
     }
 
-    let data_len = u64::from(rel_offset);
-    let non_null = num_rows as u64 - total_nulls;
+    let non_null = num_rows as u64 - sink.total_nulls;
     let distinct_count = if let Some(dv) = dict_vals.as_ref() {
         Some(DistinctCount::Exact(dv.len() as u64))
     } else if non_null == 0 {
@@ -2421,24 +2564,15 @@ fn write_int_like_column(
         None
     };
 
-    let page_count = pages.len() as u32;
-    let index_bytes = PageIndex { pages }.encode();
-    let page_index = write_block_span(out, &index_bytes)?;
-
+    let summary = sink.finish(out)?;
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
-            data_offset,
-            data_len,
-            page_index,
             dict: dict_span,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: kind.physical_type(),
+            ..summary.meta(kind.physical_type())
         },
-        uncompressed_len: total_uncompressed.max(1),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count,
         min: stripe_min.map(|v| kind.to_scalar(v)),
         max: stripe_max.map(|v| kind.to_scalar(v)),
@@ -2456,19 +2590,17 @@ fn write_wide_decimal_column(
 ) -> Result<PagedColumnWriteResult, IoError> {
     let WriteColOpts {
         logical_bytes,
+        encoding_choice,
         codec_choice,
         page_rows,
         ..
     } = opts;
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let split = encoding_choice == EncodingChoice::ByteStreamSplit;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<i128> = None;
     let mut stripe_max: Option<i128> = None;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(64 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -2493,49 +2625,24 @@ fn write_wide_decimal_column(
         };
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
-        total_nulls += u64::from(pnulls);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
         } else if any && pmin == pmax {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
+        } else if split {
+            encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw);
+            (PageEncoding::ByteStreamSplit, page_codec)
         } else {
             for &v in slice {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
             (PageEncoding::Plain, page_codec)
         };
-        let compressed = compress_page(&raw, codec, None)?;
-        let (final_bytes, final_codec) =
-            if codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
     }
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
-    let non_null = vals.len() as u64 - total_nulls;
+    let summary = sink.finish(out)?;
+    let non_null = vals.len() as u64 - summary.null_count;
     let hll = if non_null > 0 {
         let mut h = TableHll::new();
         for (i, &v) in vals.iter().enumerate() {
@@ -2557,19 +2664,10 @@ fn write_wide_decimal_column(
         None
     };
     Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            data_offset,
-            data_len: u64::from(rel_offset),
-            page_index,
-            dict: None,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: fb::PhysicalType::Int128,
-        },
-        uncompressed_len: total_uncompressed.max(1),
+        meta: summary.meta(fb::PhysicalType::Int128),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count,
         min: stripe_min.map(|v| ScalarValue::Decimal128(v, precision, scale)),
         max: stripe_max.map(|v| ScalarValue::Decimal128(v, precision, scale)),
@@ -2577,9 +2675,10 @@ fn write_wide_decimal_column(
     })
 }
 
-/// Writes a `UInt64` column as `Constant`, frame-of-reference bit-packed, or `Plain` pages.
-/// `Plain` stores each row as 8 little-endian bytes; it is used when requested and whenever
-/// a page's value range needs all 64 bits, where bit packing saves nothing.
+/// Writes a `UInt64` column as `Constant`, frame-of-reference bit-packed, `Plain`, or
+/// `ByteStreamSplit` pages. `Plain` stores each row as 8 little-endian bytes; it is used when
+/// requested and whenever a page's value range needs all 64 bits, where bit packing saves
+/// nothing. `ByteStreamSplit` is used only when requested.
 fn write_u64_column(
     out: &mut (impl Seek + Write),
     vals: &[u64],
@@ -2587,17 +2686,22 @@ fn write_u64_column(
     logical_bytes: u64,
     codec_choice: CodecChoice,
     page_rows: usize,
-    plain: bool,
+    encoding_choice: EncodingChoice,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let num_rows = vals.len();
-    let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let plain = encoding_choice == EncodingChoice::Plain;
+    let split = encoding_choice == EncodingChoice::ByteStreamSplit;
+    let page_codec = codec_choice_to_page_codec(
+        codec_choice,
+        if split {
+            PageCodec::Lz4
+        } else {
+            PageCodec::None
+        },
+    );
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<u64> = None;
     let mut stripe_max: Option<u64> = None;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(32 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -2622,12 +2726,14 @@ fn write_u64_column(
         };
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
-        total_nulls += u64::from(pnulls);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
         } else if any && pmin == pmax {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
+        } else if split {
+            encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw);
+            (PageEncoding::ByteStreamSplit, page_codec)
         } else if plain || bit_width_u64(pmax - pmin) == 64 {
             for &v in slice {
                 raw.extend_from_slice(&v.to_le_bytes());
@@ -2652,37 +2758,10 @@ fn write_u64_column(
             pack_u64_lanes(&deltas, bw, &mut raw);
             (PageEncoding::ForBitPack, page_codec)
         };
-        let compressed = compress_page(&raw, codec, None)?;
-        let (final_bytes, final_codec) =
-            if codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
     }
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
-    let non_null = vals.len() as u64 - total_nulls;
+    let summary = sink.finish(out)?;
+    let non_null = vals.len() as u64 - summary.null_count;
     let hll = if non_null > 0 {
         let mut h = TableHll::new();
         for (i, &v) in vals.iter().enumerate() {
@@ -2702,19 +2781,10 @@ fn write_u64_column(
         None
     };
     Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            data_offset,
-            data_len: u64::from(rel_offset),
-            page_index,
-            dict: None,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: fb::PhysicalType::UInt64,
-        },
-        uncompressed_len: total_uncompressed.max(1),
+        meta: summary.meta(fb::PhysicalType::UInt64),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count,
         min: stripe_min.map(ScalarValue::UInt64),
         max: stripe_max.map(ScalarValue::UInt64),
@@ -2722,6 +2792,10 @@ fn write_u64_column(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Float writer takes the shared column write options plus the f32 and split switches"
+)]
 fn write_f64_column(
     out: &mut (impl Seek + Write),
     vals: &[f64],
@@ -2730,17 +2804,14 @@ fn write_f64_column(
     logical_bytes: u64,
     codec_choice: CodecChoice,
     page_rows: usize,
+    split: bool,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<f64> = None;
     let mut stripe_max: Option<f64> = None;
     let mut stripe_has_nan = false;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(32 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -2785,48 +2856,23 @@ fn write_f64_column(
         };
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
-        total_nulls += u64::from(pnulls);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
         } else if any && all_same_bits {
             raw.extend_from_slice(&first_bits.unwrap().to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
+        } else if split {
+            encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw);
+            (PageEncoding::ByteStreamSplit, page_codec)
         } else {
             for &v in slice {
                 raw.extend_from_slice(&v.to_bits().to_le_bytes());
             }
             (PageEncoding::Plain, page_codec)
         };
-        let compressed = compress_page(&raw, codec, None)?;
-        let (final_bytes, final_codec) =
-            if codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
     }
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let summary = sink.finish(out)?;
     let to_scalar = |v: f64| {
         if is_f32 {
             ScalarValue::Float32(v as f32)
@@ -2835,19 +2881,10 @@ fn write_f64_column(
         }
     };
     Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            data_offset,
-            data_len: u64::from(rel_offset),
-            page_index,
-            dict: None,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: fb::PhysicalType::Float64,
-        },
-        uncompressed_len: total_uncompressed.max(1),
+        meta: summary.meta(fb::PhysicalType::Float64),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count: None,
         min: (!stripe_has_nan)
             .then_some(stripe_min)
@@ -2871,13 +2908,9 @@ fn write_bool_column(
     page_rows: usize,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<bool> = None;
     let mut stripe_max: Option<bool> = None;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -2902,7 +2935,6 @@ fn write_bool_column(
         };
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
-        total_nulls += u64::from(pnulls);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
         } else if any && pmin == pmax {
@@ -2920,50 +2952,14 @@ fn write_bool_column(
             }
             (PageEncoding::Plain, page_codec)
         };
-        let compressed = compress_page(&raw, codec, None)?;
-        let (final_bytes, final_codec) =
-            if codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
     }
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let summary = sink.finish(out)?;
     Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            data_offset,
-            data_len: u64::from(rel_offset),
-            page_index,
-            dict: None,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: fb::PhysicalType::Boolean,
-        },
-        uncompressed_len: total_uncompressed.max(1),
+        meta: summary.meta(fb::PhysicalType::Boolean),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count: match (stripe_min, stripe_max) {
             (Some(a), Some(b)) => Some(DistinctCount::Exact(if a == b { 1 } else { 2 })),
             _ => Some(DistinctCount::Exact(0)),
@@ -2994,7 +2990,7 @@ fn write_bytes_column<'a>(
     let sample_ranges = sample_page_ranges(num_rows, page_rows);
     let explicit_codec = match codec_choice {
         CodecChoice::Explicit(_) => Some(codec_choice_to_page_codec(codec_choice, PageCodec::None)),
-        CodecChoice::Auto(_) => None,
+        CodecChoice::Auto => None,
     };
 
     // Dict-first check with early high-uniqueness bailout (skipped for large-blob columns).
@@ -3083,7 +3079,7 @@ fn write_bytes_column<'a>(
                 &mut buf,
             );
             plain_total += buf.len();
-            let z = compress_page(&buf, PageCodec::Zstd, None)?;
+            let z = compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?;
             zstd_total += z.len();
         }
         let default_plain_codec = explicit_codec.unwrap_or_else(|| {
@@ -3151,13 +3147,9 @@ fn write_bytes_column<'a>(
         dict_codes = None;
     }
 
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<&'a [u8]> = None;
     let mut stripe_max: Option<&'a [u8]> = None;
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
     let mut raw = Vec::with_capacity(64 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {
@@ -3209,7 +3201,6 @@ fn write_bytes_column<'a>(
         let pnulls = nulls.map_or(0u32, |bm| {
             (0..len).filter(|&i| !bm.is_set(page_start + i)).count() as u32
         });
-        total_nulls += u64::from(pnulls);
         let is_const_or_all_null = (pnulls as usize == len) || (pmin.is_some() && pmin == pmax);
         let use_sub_blocks = !is_const_or_all_null
             && chosen_enc != PageEncoding::DictBitPack
@@ -3251,7 +3242,7 @@ fn write_bytes_column<'a>(
                     },
                     &mut raw,
                 );
-                let compressed = compress_page(&raw, chosen_codec, None)?;
+                let compressed = compress_page(&raw, chosen_codec, sink.zstd_level, None)?;
                 let (final_bytes, final_codec) =
                     if chosen_codec != PageCodec::None && compressed.len() >= raw.len() {
                         (raw.as_slice(), PageCodec::None)
@@ -3279,9 +3270,8 @@ fn write_bytes_column<'a>(
                 page_ulen = page_ulen.saturating_add(u64::from(sb_uncomp));
                 pos_in_page += sub_len;
             }
-            total_uncompressed += page_ulen;
-            pages.push(PageEntry {
-                rel_offset,
+            sink.record(PageEntry {
+                rel_offset: sink.rel_offset,
                 compressed_len: sub_rel,
                 uncompressed_len: u32::try_from(page_ulen).unwrap_or(u32::MAX),
                 crc32: page_hasher.finalize(),
@@ -3291,10 +3281,7 @@ fn write_bytes_column<'a>(
                 codec: PageCodec::None,
                 min_max,
                 sub_blocks,
-            });
-            rel_offset = rel_offset
-                .checked_add(sub_rel)
-                .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+            })?;
             continue;
         }
 
@@ -3335,37 +3322,10 @@ fn write_bytes_column<'a>(
             }
             (chosen_enc, chosen_codec)
         };
-        let compressed = compress_page(&raw, page_codec, None)?;
-        let (final_bytes, final_codec) =
-            if page_codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), page_codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: page_enc,
-            codec: final_codec,
-            min_max,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(out, &raw, page_enc, page_codec, len, pnulls, min_max)?;
     }
 
-    let data_len = u64::from(rel_offset);
-    let non_null = num_rows as u64 - total_nulls;
+    let non_null = num_rows as u64 - sink.total_nulls;
     let distinct_count = if let Some(dv) = dict_entries.as_ref() {
         Some(DistinctCount::Exact(dv.len() as u64))
     } else if non_null == 0 {
@@ -3413,8 +3373,7 @@ fn write_bytes_column<'a>(
         None
     };
 
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let summary = sink.finish(out)?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
         if is_utf8 {
             ScalarValue::Utf8(String::from_utf8_lossy(b).into_owned())
@@ -3425,18 +3384,13 @@ fn write_bytes_column<'a>(
 
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
-            data_offset,
-            data_len,
-            page_index,
             dict: dict_span,
             fsst: fsst_span,
-            zstd_dict: None,
-            page_count,
-            physical_type: fb::PhysicalType::Binary,
+            ..summary.meta(fb::PhysicalType::Binary)
         },
-        uncompressed_len: total_uncompressed.max(1),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count,
         min: stripe_min.map(to_scalar),
         max: stripe_max.map(to_scalar),
@@ -3444,6 +3398,16 @@ fn write_bytes_column<'a>(
     })
 }
 
+/// Writes each page as a self-describing single-column `GooseFrame` (`PageEncoding::Frame`).
+///
+/// Frame pages carry the in-memory vector layout, so they hold `Null` and `Variant` columns,
+/// timestamps outside the nanosecond range (kept as microseconds), and columns that request
+/// `ENCODING 'frame'`. With `zone_maps`, the stripe keeps `min`/`max` bounds; NaN or an
+/// unordered type leaves the bounds empty. Pages carry no per-page bounds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Frame writer takes the shared column write options plus the bounds switch"
+)]
 fn write_frame_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
@@ -3452,77 +3416,87 @@ fn write_frame_paged_column(
     logical_bytes: u64,
     codec_choice: CodecChoice,
     page_rows: usize,
+    zone_maps: bool,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let num_rows = vector.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let col_schema = Arc::new(Schema::new(vec![field.clone()]));
-    let data_offset = out.stream_position().map_err(io_error)?;
-    let mut pages = Vec::with_capacity(num_rows.div_ceil(page_rows));
-    let mut total_nulls = 0u64;
-    let mut total_uncompressed = 0u64;
-    let mut rel_offset = 0u32;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut raw = Vec::with_capacity(16 * 1024);
-
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
         let pnulls = nulls.map_or(0u32, |bm| {
             (0..len).filter(|&i| !bm.is_set(page_start + i)).count() as u32
         });
-        total_nulls += u64::from(pnulls);
         let sub_vec = Arc::new(vector.slice(page_start, len));
         let row =
             RowVector::new(col_schema.clone(), vec![sub_vec]).map_err(IoError::from_vector)?;
         raw.clear();
         GooseFrame::encode_batch_into(&row, &mut raw);
-        let compressed = compress_page(&raw, page_codec, None)?;
-        let (final_bytes, final_codec) =
-            if page_codec != PageCodec::None && compressed.len() >= raw.len() {
-                (raw.as_slice(), PageCodec::None)
-            } else {
-                (compressed.as_slice(), page_codec)
-            };
-        let crc32 = crc32fast::hash(final_bytes);
-        out.write_all(final_bytes).map_err(io_error)?;
-        let comp_len = final_bytes.len() as u32;
-        let ulen = raw.len() as u32;
-        total_uncompressed += u64::from(ulen);
-        pages.push(PageEntry {
-            rel_offset,
-            compressed_len: comp_len,
-            uncompressed_len: ulen,
-            crc32,
-            num_rows: len as u32,
-            null_count: pnulls,
-            encoding: PageEncoding::Frame,
-            codec: final_codec,
-            min_max: PageMinMax::None,
-            sub_blocks: Vec::new(),
-        });
-        rel_offset = rel_offset
-            .checked_add(comp_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+        sink.push(
+            out,
+            &raw,
+            PageEncoding::Frame,
+            page_codec,
+            len,
+            pnulls,
+            PageMinMax::None,
+        )?;
     }
-    let page_count = pages.len() as u32;
-    let page_index = write_block_span(out, &PageIndex { pages }.encode())?;
+    let (min, max) = if zone_maps {
+        frame_zone_map(vector, nulls)
+    } else {
+        (None, None)
+    };
+    let summary = sink.finish(out)?;
     Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            data_offset,
-            data_len: u64::from(rel_offset),
-            page_index,
-            dict: None,
-            fsst: None,
-            zstd_dict: None,
-            page_count,
-            physical_type: physical_type_for_ir(&field.data_type),
-        },
-        uncompressed_len: total_uncompressed.max(1),
+        meta: summary.meta(physical_type_for_ir(&field.data_type)),
+        uncompressed_len: summary.uncompressed_len,
         logical_bytes,
-        null_count: total_nulls,
+        null_count: summary.null_count,
         distinct_count: None,
-        min: None,
-        max: None,
+        min,
+        max,
         hll: None,
     })
+}
+
+/// Stripe `min`/`max` of the non-null rows, or no bounds when any value is NaN.
+fn frame_zone_map(
+    vector: &Vector,
+    nulls: Option<&Bitmap>,
+) -> (Option<ScalarValue>, Option<ScalarValue>) {
+    let mut min: Option<ScalarValue> = None;
+    let mut max: Option<ScalarValue> = None;
+    for row in (0..vector.len()).filter(|&row| nulls.is_none_or(|bm| bm.is_set(row))) {
+        let value = vector.get_scalar(row);
+        if matches!(value, ScalarValue::Float32(v) if v.is_nan())
+            || matches!(value, ScalarValue::Float64(v) if v.is_nan())
+        {
+            return (None, None);
+        }
+        if min.as_ref().is_none_or(|m| value < *m) {
+            min = Some(value.clone());
+        }
+        if max.as_ref().is_none_or(|m| value > *m) {
+            max = Some(value);
+        }
+    }
+    (min, max)
+}
+
+/// Paged integer columns and zone-map bounds store timestamps as i64 nanoseconds, which cover
+/// 1677-09-21 to 2262-04-11. A column holding a timestamp outside that range is written as
+/// `Frame` pages, which keep microseconds, and without bounds.
+fn exceeds_nanosecond_range(vector: &Vector) -> bool {
+    vector.data_type() == DataType::TimestampMicros
+        && (0..vector.len()).any(|row| {
+            !vector.is_null(row)
+                && matches!(
+                    vector.get_scalar(row),
+                    ScalarValue::TimestampMicros(micros) if micros_to_nanos(micros).is_err()
+                )
+        })
 }
 
 // =============================================================================
@@ -4345,6 +4319,100 @@ pub(super) fn decode_v2_sub_blocks(
     }
 }
 
+/// Appends `ByteStreamSplit` lanes after the null header: byte `b` of row `r` is stored at
+/// `b * rows + r`, so each of the `W` lanes holds one byte position of every row.
+fn encode_byte_stream_split_body<const W: usize>(
+    values: impl ExactSizeIterator<Item = [u8; W]>,
+    out: &mut Vec<u8>,
+) {
+    let rows = values.len();
+    let base = out.len();
+    out.resize(base + rows * W, 0);
+    let lanes = &mut out[base..];
+    for (row, bytes) in values.enumerate() {
+        for (lane, byte) in bytes.into_iter().enumerate() {
+            lanes[lane * rows + row] = byte;
+        }
+    }
+}
+
+/// Gathers `W`-byte values from `ByteStreamSplit` lanes, either every row or only `active_rows`.
+/// Each value is read directly from its lanes, so a selective decode costs O(1) per row.
+fn gather_byte_stream_split<T: Copy + Default + Send + Sync + 'static, const W: usize>(
+    lanes: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    decode: impl Fn([u8; W]) -> T,
+) -> Result<MutableBuffer<T>, IoError> {
+    if num_rows.checked_mul(W) != Some(lanes.len()) {
+        exn::bail!(IoError::data_corruption(
+            "Invalid Goose ByteStreamSplit page length"
+        ));
+    }
+    let value = |row: usize| decode(std::array::from_fn(|lane| lanes[lane * num_rows + row]));
+    let mut out = MutableBuffer::with_capacity(active_rows.map_or(num_rows, <[u32]>::len));
+    match active_rows {
+        Some(rows) => {
+            for &row in rows {
+                out.push(value(row as usize));
+            }
+        }
+        None => {
+            for row in 0..num_rows {
+                out.push(value(row));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a `ByteStreamSplit` page body. Lane width follows the physical type: 8 bytes for
+/// `Int64`, `UInt64` and `Float64` (including narrow integers, dates, timestamps, `Float32` and
+/// `Decimal(p <= 18)`), and 16 bytes for `Int128` wide decimals.
+fn decode_byte_stream_split(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    data_type: &DataType,
+    int_kind: Option<IntLikeKind>,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    if let Some(kind) = int_kind {
+        let vals = gather_byte_stream_split(body, num_rows, active_rows, i64::from_le_bytes)?;
+        return Ok(kind.vector_from_i64(&vals, nulls));
+    }
+    let flat = match data_type {
+        DataType::UInt64 => FlatVector::UInt64 {
+            values: gather_byte_stream_split(body, num_rows, active_rows, u64::from_le_bytes)?
+                .freeze(),
+            nulls,
+        },
+        DataType::Float64 => FlatVector::Float64 {
+            values: gather_byte_stream_split(body, num_rows, active_rows, f64::from_le_bytes)?
+                .freeze(),
+            nulls,
+        },
+        DataType::Float32 => FlatVector::Float32 {
+            values: gather_byte_stream_split(body, num_rows, active_rows, |b| {
+                f64::from_le_bytes(b) as f32
+            })?
+            .freeze(),
+            nulls,
+        },
+        DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
+            values: gather_byte_stream_split(body, num_rows, active_rows, i128::from_le_bytes)?
+                .freeze(),
+            precision: *precision,
+            scale: *scale,
+            nulls,
+        },
+        _ => exn::bail!(IoError::data_corruption(
+            "ByteStreamSplit page on unsupported type"
+        )),
+    };
+    Ok(Vector::Flat(flat))
+}
+
 pub(super) fn decode_v2_page(
     raw: &[u8],
     entry: &PageEntry,
@@ -4721,6 +4789,9 @@ pub(super) fn decode_v2_page(
                 }
                 _ => exn::bail!(IoError::data_corruption("Unsupported Plain page type")),
             }
+        }
+        PageEncoding::ByteStreamSplit => {
+            decode_byte_stream_split(body, num_rows, None, &field.data_type, int_kind, nulls)
         }
         PageEncoding::Frame | PageEncoding::SubBlocks => unreachable!("handled above"),
     }
@@ -5135,6 +5206,14 @@ pub(super) fn decode_v2_page_selected(
                 _ => exn::bail!(IoError::data_corruption("Unsupported Plain page type")),
             }
         }
+        PageEncoding::ByteStreamSplit => decode_byte_stream_split(
+            body,
+            num_rows,
+            Some(active_rows),
+            &field.data_type,
+            int_kind,
+            nulls,
+        ),
         PageEncoding::DeltaBitPack
         | PageEncoding::Rle
         | PageEncoding::SubBlocks
@@ -5402,11 +5481,20 @@ pub(super) fn eval_v2_page_predicates(
 /// Pre-evaluates all non-null-sensitive predicates against a stripe's dictionary vector once,
 /// returning `Some(mask)` when every predicate can be answered purely from non-null dictionary
 /// entries.
+///
+/// Every predicate that contributes to the mask rejects NULL rows, so an all-false mask proves
+/// that no row of a `DictBitPack` page can pass. `IS NULL` and the distinct comparisons
+/// (`IS [NOT] DISTINCT FROM`), which can select NULL rows, disable the mask.
 pub(super) fn precompute_dict_pred_mask(
     dict_vec: &Vector,
     preds: &[EarlyPredicate],
 ) -> Result<Option<Vec<bool>>, IoError> {
-    if preds.is_empty() || preds.iter().any(|p| matches!(p, EarlyPredicate::IsNull)) {
+    let null_selecting = |p: &EarlyPredicate| match p {
+        EarlyPredicate::IsNull => true,
+        EarlyPredicate::Cmp { op, .. } => !op.is_comparison(),
+        _ => false,
+    };
+    if preds.is_empty() || preds.iter().any(null_selecting) {
         return Ok(None);
     }
     let non_null_preds: Vec<EarlyPredicate> = preds
@@ -5421,6 +5509,75 @@ pub(super) fn precompute_dict_pred_mask(
     Ok(Some(
         (0..dict_vec.len()).map(|i| sel.is_selected(i)).collect(),
     ))
+}
+
+/// Writes a nullable `Utf8` column as `Plain` pages compressed with `PageCodec::ZstdDict` against
+/// `dictionary`, which is stored as the column's `zstd_dict` sidecar. The automatic writer does not
+/// choose `ZstdDict`; the compatibility corpus uses this to freeze the reader's support for it.
+#[cfg(test)]
+pub(super) fn write_zstd_dict_utf8_column(
+    out: &mut (impl Seek + Write),
+    rows: &[Option<&str>],
+    dictionary: &[u8],
+    page_rows: usize,
+) -> Result<PagedColumnWriteResult, IoError> {
+    let validity: Vec<bool> = rows.iter().map(Option::is_some).collect();
+    let nulls = Bitmap::from_bools(&validity);
+    let mut sink = PageSink::new(out, rows.len(), page_rows, DEFAULT_ZSTD_LEVEL)?;
+    let mut raw = Vec::new();
+    for page_start in (0..rows.len()).step_by(page_rows) {
+        let len = (rows.len() - page_start).min(page_rows);
+        raw.clear();
+        let null_count = encode_null_header(len, Some(&nulls), page_start, &mut raw);
+        encode_utf8_plain_body(len, |i| rows[page_start + i].map(str::as_bytes), &mut raw);
+        let page = compress_page(
+            &raw,
+            PageCodec::ZstdDict,
+            DEFAULT_ZSTD_LEVEL,
+            Some(dictionary),
+        )?;
+        out.write_all(&page).map_err(io_error)?;
+        sink.record(PageEntry {
+            rel_offset: sink.rel_offset,
+            compressed_len: page_len(page.len())?,
+            uncompressed_len: page_len(raw.len())?,
+            crc32: crc32fast::hash(&page),
+            num_rows: len as u32,
+            null_count,
+            encoding: PageEncoding::Plain,
+            codec: PageCodec::ZstdDict,
+            min_max: PageMinMax::None,
+            sub_blocks: Vec::new(),
+        })?;
+    }
+    let zstd_dict = write_block_span(out, dictionary)?;
+    let summary = sink.finish(out)?;
+    let payload: usize = rows
+        .iter()
+        .flatten()
+        .filter(|s| s.len() > StringView::INLINE_MAX)
+        .map(|s| s.len())
+        .sum();
+    let logical_bytes = fixed_bytes(&DataType::Utf8, rows.len())
+        + payload
+        + if summary.null_count > 0 {
+            rows.len().div_ceil(8)
+        } else {
+            0
+        };
+    Ok(PagedColumnWriteResult {
+        meta: PagedColumnMeta {
+            zstd_dict: Some(zstd_dict),
+            ..summary.meta(fb::PhysicalType::Binary)
+        },
+        uncompressed_len: summary.uncompressed_len,
+        logical_bytes: logical_bytes as u64,
+        null_count: summary.null_count,
+        distinct_count: None,
+        min: None,
+        max: None,
+        hll: None,
+    })
 }
 
 #[cfg(test)]
@@ -5442,6 +5599,7 @@ mod tests {
             meta.data_len,
         )
         .unwrap();
+        let narrow = meta.is_narrow_decimal(&field.data_type);
         let mut decomp = V2PageDecompressor::new(None).unwrap();
         let mut ctx = V2StripeDecomp::new();
         let mut scratch = PageDecodeScratch::new();
@@ -5449,6 +5607,7 @@ mod tests {
         for entry in &index.pages {
             let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
             let stored = &bytes[start..start + entry.compressed_len as usize];
+            assert_eq!(crc32fast::hash(stored), entry.crc32);
             let raw = decomp
                 .decompress(
                     stored,
@@ -5459,13 +5618,14 @@ mod tests {
                 .unwrap()
                 .to_vec();
             encodings.push(entry.encoding);
-            let page = decode_v2_page(&raw, entry, field, false, None, None, &mut scratch).unwrap();
+            let page =
+                decode_v2_page(&raw, entry, field, narrow, None, None, &mut scratch).unwrap();
             full.extend((0..page.len()).map(|r| page.get_scalar(r)));
             let page = decode_v2_page_selected(
                 &raw,
                 entry,
                 field,
-                false,
+                narrow,
                 None,
                 None,
                 active_rows,
@@ -5497,30 +5657,46 @@ mod tests {
         let wide = [0, u64::MAX, 7, 3, u64::MAX - 1, 1 << 63];
         let narrow = [10, 12, 11, 0, 15, 13];
         let active = [1u32, 3, 4];
-        for (vals, plain, codec, encoding) in [
+        for (vals, choice, codec, encoding) in [
             // A page whose range needs all 64 bits is stored plain even when not requested.
-            (wide, false, CodecChoice::default(), PageEncoding::Plain),
             (
                 wide,
-                true,
+                EncodingChoice::Auto,
+                CodecChoice::default(),
+                PageEncoding::Plain,
+            ),
+            (
+                wide,
+                EncodingChoice::Plain,
                 CodecChoice::Explicit(ColumnCodec::Lz4),
                 PageEncoding::Plain,
             ),
-            (narrow, true, CodecChoice::default(), PageEncoding::Plain),
             (
                 narrow,
-                false,
+                EncodingChoice::Plain,
+                CodecChoice::default(),
+                PageEncoding::Plain,
+            ),
+            (
+                narrow,
+                EncodingChoice::Auto,
                 CodecChoice::default(),
                 PageEncoding::ForBitPack,
+            ),
+            (
+                wide,
+                EncodingChoice::ByteStreamSplit,
+                CodecChoice::default(),
+                PageEncoding::ByteStreamSplit,
             ),
         ] {
             let mut out = std::io::Cursor::new(vec![0u8; 16]);
             out.set_position(16);
             let written =
-                write_u64_column(&mut out, &vals, Some(&nulls), 48, codec, 4096, plain).unwrap();
+                write_u64_column(&mut out, &vals, Some(&nulls), 48, codec, 4096, choice).unwrap();
             let (encodings, full, selected) =
                 decode_column(out.get_ref(), &written.meta, &field, &active);
-            assert_eq!(encodings, [encoding], "{vals:?} plain={plain}");
+            assert_eq!(encodings, [encoding], "{vals:?} {choice:?}");
             let expected = expect(&vals);
             assert_eq!(full, expected);
             let expected_selected: Vec<_> = active
@@ -5535,6 +5711,206 @@ mod tests {
                 .map(|(v, _)| *v);
             assert_eq!(written.min, valid.clone().min().map(ScalarValue::UInt64));
             assert_eq!(written.max, valid.max().map(ScalarValue::UInt64));
+        }
+    }
+
+    #[test]
+    fn byte_stream_split_pages_round_trip_every_lane_width() {
+        let cases: Vec<(DataType, Vec<ScalarValue>)> = vec![
+            (
+                DataType::Int8,
+                vec![
+                    ScalarValue::Int8(-128),
+                    ScalarValue::Int8(127),
+                    ScalarValue::Int8(5),
+                ],
+            ),
+            (
+                DataType::Int32,
+                vec![
+                    ScalarValue::Int32(i32::MIN),
+                    ScalarValue::Int32(i32::MAX),
+                    ScalarValue::Int32(0),
+                ],
+            ),
+            (
+                DataType::Int64,
+                vec![
+                    ScalarValue::Int64(i64::MIN),
+                    ScalarValue::Int64(i64::MAX),
+                    ScalarValue::Int64(-1),
+                ],
+            ),
+            (
+                DataType::UInt32,
+                vec![
+                    ScalarValue::UInt32(u32::MAX),
+                    ScalarValue::UInt32(1),
+                    ScalarValue::UInt32(9),
+                ],
+            ),
+            (
+                DataType::UInt64,
+                vec![
+                    ScalarValue::UInt64(u64::MAX),
+                    ScalarValue::UInt64(0),
+                    ScalarValue::UInt64(1 << 63),
+                ],
+            ),
+            (
+                DataType::Float32,
+                vec![
+                    ScalarValue::Float32(-0.0),
+                    ScalarValue::Float32(f32::NAN),
+                    ScalarValue::Float32(1.5),
+                ],
+            ),
+            (
+                DataType::Float64,
+                vec![
+                    ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0003)),
+                    ScalarValue::Float64(f64::NEG_INFINITY),
+                    ScalarValue::Float64(-0.0),
+                ],
+            ),
+            (
+                DataType::Date32,
+                vec![
+                    ScalarValue::Date32(-719_162),
+                    ScalarValue::Date32(2_932_896),
+                    ScalarValue::Date32(0),
+                ],
+            ),
+            (
+                DataType::TimestampMicros,
+                vec![
+                    ScalarValue::TimestampMicros(-9_000_000_000_000_000),
+                    ScalarValue::TimestampMicros(9_000_000_000_000_000),
+                    ScalarValue::TimestampMicros(1),
+                ],
+            ),
+            (
+                DataType::Decimal(12, 2),
+                vec![
+                    ScalarValue::Decimal128(-999_999_999_999, 12, 2),
+                    ScalarValue::Decimal128(43, 12, 2),
+                    ScalarValue::Decimal128(0, 12, 2),
+                ],
+            ),
+            (
+                DataType::Decimal(38, 4),
+                vec![
+                    ScalarValue::Decimal128(-(10i128.pow(37)), 38, 4),
+                    ScalarValue::Decimal128(10i128.pow(37) + 7, 38, 4),
+                    ScalarValue::Decimal128(-1, 38, 4),
+                ],
+            ),
+        ];
+        let active = [0u32, 1];
+        for (ty, values) in cases {
+            // Two pages of 4 and 2 rows; neither page is constant and the first holds a NULL.
+            let scalars = vec![
+                values[0].clone(),
+                ScalarValue::Null(ty.clone()),
+                values[1].clone(),
+                values[2].clone(),
+                values[1].clone(),
+                values[0].clone(),
+            ];
+            let vector = Arc::new(Vector::from_scalars(&ty, &scalars).unwrap());
+            let field = Field::new("v", ty.clone(), true);
+            let mut out = std::io::Cursor::new(vec![0u8; 16]);
+            out.set_position(16);
+            let written = write_paged_column(
+                &mut out,
+                &field,
+                &vector,
+                EncodingChoice::ByteStreamSplit,
+                CodecChoice::default(),
+                EncoderProfile::default(),
+                4,
+            )
+            .unwrap();
+            let lane_width = if written.meta.physical_type == fb::PhysicalType::Int128 {
+                16
+            } else {
+                8
+            };
+            assert_eq!(
+                lane_width == 16,
+                matches!(ty, DataType::Decimal(38, _)),
+                "{ty}"
+            );
+            let (encodings, full, selected) =
+                decode_column(out.get_ref(), &written.meta, &field, &active);
+            assert_eq!(encodings, [PageEncoding::ByteStreamSplit; 2], "{ty}");
+            let debug = |v: &[ScalarValue]| format!("{v:?}");
+            assert_eq!(debug(&full), debug(&scalars), "{ty}");
+            let expected_selected: Vec<_> = [0usize, 1, 4, 5]
+                .iter()
+                .map(|&r| scalars[r].clone())
+                .collect();
+            assert_eq!(debug(&selected), debug(&expected_selected), "{ty}");
+        }
+        let truncated = decode_byte_stream_split(
+            &[0u8; 15],
+            2,
+            None,
+            &DataType::Int64,
+            IntLikeKind::from_data_type(&DataType::Int64),
+            None,
+        );
+        assert_eq!(
+            truncated.err().unwrap().code,
+            goose_ir::ErrorCode::DataCorruption
+        );
+    }
+
+    #[test]
+    fn dict_mask_ignores_predicates_that_can_select_nulls() {
+        let dict = Vector::from_scalars(
+            &DataType::Int64,
+            &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+        )
+        .unwrap();
+        let cmp = |op| EarlyPredicate::Cmp {
+            op,
+            lit: ScalarValue::Int64(9),
+        };
+        assert_eq!(
+            precompute_dict_pred_mask(&dict, &[cmp(BinaryOp::Eq)]).unwrap(),
+            Some(vec![false, false])
+        );
+        for preds in [
+            vec![EarlyPredicate::IsNull],
+            vec![cmp(BinaryOp::IsNotDistinctFrom)],
+            vec![cmp(BinaryOp::IsDistinctFrom)],
+            vec![cmp(BinaryOp::Eq), cmp(BinaryOp::IsDistinctFrom)],
+        ] {
+            assert_eq!(precompute_dict_pred_mask(&dict, &preds).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn snappy_pages_require_the_exact_decoded_length() {
+        let raw: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
+        let compressed = compress_page(&raw, PageCodec::Snappy, DEFAULT_ZSTD_LEVEL, None).unwrap();
+        let mut decomp = V2PageDecompressor::new(None).unwrap();
+        let mut ctx = V2StripeDecomp::new();
+        let got = decomp
+            .decompress(&compressed, raw.len(), PageCodec::Snappy, &mut ctx)
+            .unwrap();
+        assert_eq!(got, raw.as_slice());
+        let owned = decomp
+            .decompress_owned(&compressed, raw.len(), PageCodec::Snappy, &mut ctx)
+            .unwrap();
+        assert_eq!(owned, raw);
+        for wrong in [raw.len() - 1, raw.len() + 1] {
+            let err = decomp
+                .decompress(&compressed, wrong, PageCodec::Snappy, &mut ctx)
+                .err()
+                .unwrap();
+            assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
         }
     }
 
@@ -5557,7 +5933,8 @@ mod tests {
                 |i| rows[start + i].as_deref().map(str::as_bytes),
                 &mut raw,
             );
-            let compressed = compress_page(&raw, PageCodec::ZstdDict, Some(&dict)).unwrap();
+            let compressed =
+                compress_page(&raw, PageCodec::ZstdDict, DEFAULT_ZSTD_LEVEL, Some(&dict)).unwrap();
             sub_blocks.push(SubBlockEntry {
                 rel_offset: payload.len() as u32,
                 compressed_len: compressed.len() as u32,

@@ -29,9 +29,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
 use super::catalog_generated::goose::format as fb;
-use super::codec::ColumnCodec;
 use super::encoding::fixed_bytes;
-use super::encoding::ColumnEncoding;
 use super::paged::PagedColumnMeta;
 use super::schema::decode_scalar_bound;
 use super::schema::encode_kv_map;
@@ -43,7 +41,6 @@ use super::schema::TableHll;
 use super::schema::MAX_SCALAR_BYTES_LEN;
 use super::stripe::BlockSpan;
 use super::stripe::ColumnChunkMeta;
-use super::stripe::ColumnLayout;
 use super::stripe::DistinctCount;
 use super::stripe::StripeMeta;
 use super::stripe::MAX_STRIPE_ROWS;
@@ -166,7 +163,14 @@ impl CatalogSegmentRef {
             }
             CATALOG_CODEC_LZ4 => {
                 let mut dst = vec![0u8; self.uncompressed_len as usize];
-                ColumnCodec::Lz4.decompress(&raw, &mut dst)?;
+                let n = lz4_flex::block::decompress_into(&raw, &mut dst).map_err(|e| {
+                    IoError::data_corruption(format!("Invalid Goose LZ4 catalog: {e}"))
+                })?;
+                if n != dst.len() {
+                    exn::bail!(IoError::data_corruption(
+                        "Goose decoded catalog length mismatch"
+                    ));
+                }
                 Bytes::from(dst)
             }
             other => {
@@ -777,27 +781,6 @@ fn find_indexed_span(
     None
 }
 
-fn find_indexed_blocks<'a>(
-    blocks: Option<
-        flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::IndexedBlocksColumn<'a>>>,
-    >,
-    chunk_idx: u32,
-) -> Option<fb::IndexedBlocksColumn<'a>> {
-    let vec = blocks?;
-    let mut lo = 0usize;
-    let mut hi = vec.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let entry = vec.get(mid);
-        match entry.chunk_idx().cmp(&chunk_idx) {
-            std::cmp::Ordering::Equal => return Some(entry),
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-        }
-    }
-    None
-}
-
 fn read_indexed_kv(
     kvs: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::IndexedKeyValue<'_>>>>,
     chunk_idx: u32,
@@ -933,13 +916,6 @@ impl<'a> ColumnChunkView<'a> {
 
     pub(super) fn storage_bytes(&self) -> u64 {
         let idx = self.chunk_idx_u32();
-        if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), idx) {
-            return b.blocks().map_or(0, |vec| {
-                (0..vec.len()).fold(0u64, |acc, i| {
-                    acc.saturating_add(u64::from(vec.get(i).compressed_len()))
-                })
-            });
-        }
         let mut total = self
             .batch
             .paged_data_len()
@@ -960,19 +936,13 @@ impl<'a> ColumnChunkView<'a> {
     }
 
     pub(super) fn page_index_bytes(&self) -> u64 {
-        if find_indexed_blocks(self.batch.blocks_columns(), self.chunk_idx_u32()).is_some() {
-            return 0;
-        }
         self.batch
             .paged_page_index()
             .map_or(0, |v| u64::from(v.get(self.chunk_idx).compressed_len()))
     }
 
-    pub(super) fn paged_meta(&self) -> Result<Option<PagedColumnMeta>, IoError> {
+    pub(super) fn paged_meta(&self) -> Result<PagedColumnMeta, IoError> {
         let idx = self.chunk_idx_u32();
-        if find_indexed_blocks(self.batch.blocks_columns(), idx).is_some() {
-            return Ok(None);
-        }
         let data_offset = self
             .batch
             .paged_data_offset()
@@ -1011,7 +981,7 @@ impl<'a> ColumnChunkView<'a> {
             physical_type,
         };
         meta.validate(self.committed_end)?;
-        Ok(Some(meta))
+        Ok(meta)
     }
 
     pub(super) fn validate_for_field(&self, field: &goose_ir::Field) -> Result<(), IoError> {
@@ -1039,34 +1009,12 @@ impl<'a> ColumnChunkView<'a> {
             ));
         }
         self.stats(&field.data_type)?;
-        if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), self.chunk_idx_u32()) {
-            let codec = ColumnCodec::from_u8(b.codec())?;
-            let encoding = ColumnEncoding::from_u8(b.encoding())?;
-            if !encoding.compatible(&field.data_type) {
-                exn::bail!(IoError::data_corruption(
-                    "Invalid Goose blocks encoding for column type"
-                ));
-            }
-            let blocks: Vec<BlockSpan> = b
-                .blocks()
-                .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
-                .unwrap_or_default();
-            ColumnLayout::validate_blocks(
-                codec,
-                &blocks,
-                self.uncompressed_len(),
-                self.committed_end,
-            )?;
-        } else {
-            let p = self.paged_meta()?.ok_or_else(|| {
-                IoError::data_corruption("Missing paged metadata for Goose column")
-            })?;
-            if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Incompatible Goose physical type {:?} for column '{}'",
-                    p.physical_type, field.name
-                )));
-            }
+        let p = self.paged_meta()?;
+        if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
+            exn::bail!(IoError::data_corruption(format!(
+                "Incompatible Goose physical type {:?} for column '{}'",
+                p.physical_type, field.name
+            )));
         }
         Ok(())
     }
@@ -1074,24 +1022,6 @@ impl<'a> ColumnChunkView<'a> {
     pub(super) fn to_owned_meta(self) -> Result<ColumnChunkMeta, IoError> {
         let st = self.decode_stats()?;
         let idx = self.chunk_idx_u32();
-        let layout = if let Some(b) = find_indexed_blocks(self.batch.blocks_columns(), idx) {
-            let codec = ColumnCodec::from_u8(b.codec())?;
-            let encoding = ColumnEncoding::from_u8(b.encoding())?;
-            let blocks: Vec<BlockSpan> = b
-                .blocks()
-                .map(|v| (0..v.len()).map(|i| BlockSpan::from_fb(v.get(i))).collect())
-                .unwrap_or_default();
-            ColumnLayout::Blocks {
-                codec,
-                encoding,
-                blocks,
-            }
-        } else {
-            let p = self.paged_meta()?.ok_or_else(|| {
-                IoError::data_corruption("Missing paged metadata for Goose column")
-            })?;
-            ColumnLayout::Paged(p)
-        };
         Ok(ColumnChunkMeta {
             uncompressed_len: self.uncompressed_len(),
             logical_bytes: self.logical_bytes(),
@@ -1099,7 +1029,7 @@ impl<'a> ColumnChunkView<'a> {
             distinct_count: self.distinct_count(),
             min: st.min,
             max: st.max,
-            layout,
+            paged: self.paged_meta()?,
             metadata: read_indexed_kv(self.batch.chunk_metadata(), idx),
         })
     }
@@ -1355,18 +1285,6 @@ pub(super) fn validate_stripe_batch(
     check_sorted_spans(batch.fsst_spans())?;
     check_sorted_spans(batch.zstd_dict_spans())?;
     check_sorted_spans(batch.blob_spans())?;
-    if let Some(vec) = batch.blocks_columns() {
-        let mut prev: Option<u32> = None;
-        for i in 0..vec.len() {
-            let idx = vec.get(i).chunk_idx();
-            if idx as usize >= n || prev.is_some_and(|p| idx <= p) {
-                exn::bail!(IoError::data_corruption(
-                    "Goose StripeBatch blocks_columns indices out of order or range"
-                ));
-            }
-            prev = Some(idx);
-        }
-    }
     if let Some(vec) = batch.chunk_metadata() {
         let mut prev: Option<u32> = None;
         for i in 0..vec.len() {
@@ -1849,9 +1767,7 @@ fn encode_stripe_batch_fb<'a>(
     let mut dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut fsst_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut zstd_dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
-    let mut blocks_columns = Vec::new();
     let mut chunk_metadata = Vec::new();
-    let zero_span = fb::BlockSpan::new(0, 0, 0, 0, 0);
 
     // Column-major order: `chunk_idx = col_idx * s + stripe_idx`.
     for col_idx in 0..num_columns {
@@ -1888,46 +1804,20 @@ fn encode_stripe_batch_fb<'a>(
                 .map_err(|_| IoError::overflow("Goose max_scalars pool exceeds 4 GiB"))?;
             max_offsets.push(max_off);
 
-            match &col.layout {
-                ColumnLayout::Paged(p) => {
-                    paged_data_offset.push(p.data_offset);
-                    paged_data_len.push(p.data_len);
-                    paged_page_index.push(p.page_index.to_fb());
-                    paged_page_count.push(p.page_count);
-                    paged_physical_type.push(p.physical_type.0);
-                    if let Some(d) = p.dict {
-                        dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &d.to_fb()));
-                    }
-                    if let Some(f) = p.fsst {
-                        fsst_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &f.to_fb()));
-                    }
-                    if let Some(z) = p.zstd_dict {
-                        zstd_dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &z.to_fb()));
-                    }
-                }
-                ColumnLayout::Blocks {
-                    codec,
-                    encoding,
-                    blocks,
-                } => {
-                    paged_data_offset.push(0);
-                    paged_data_len.push(0);
-                    paged_page_index.push(zero_span);
-                    paged_page_count.push(0);
-                    paged_physical_type.push(fb::PhysicalType::Null.0);
-                    let fb_blocks: Vec<fb::BlockSpan> =
-                        blocks.iter().copied().map(BlockSpan::to_fb).collect();
-                    let blocks_vec = fbb.create_vector(&fb_blocks);
-                    blocks_columns.push(fb::IndexedBlocksColumn::create(
-                        fbb,
-                        &fb::IndexedBlocksColumnArgs {
-                            chunk_idx,
-                            codec: codec.as_u8(),
-                            encoding: encoding.as_u8(),
-                            blocks: Some(blocks_vec),
-                        },
-                    ));
-                }
+            let p = &col.paged;
+            paged_data_offset.push(p.data_offset);
+            paged_data_len.push(p.data_len);
+            paged_page_index.push(p.page_index.to_fb());
+            paged_page_count.push(p.page_count);
+            paged_physical_type.push(p.physical_type.0);
+            if let Some(d) = p.dict {
+                dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &d.to_fb()));
+            }
+            if let Some(f) = p.fsst {
+                fsst_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &f.to_fb()));
+            }
+            if let Some(z) = p.zstd_dict {
+                zstd_dict_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &z.to_fb()));
             }
             for (k, v) in &col.metadata {
                 let ko = fbb.create_string(k);
@@ -1962,7 +1852,6 @@ fn encode_stripe_batch_fb<'a>(
     let fsst_spans_v = (!fsst_spans.is_empty()).then(|| fbb.create_vector(&fsst_spans));
     let zstd_dict_spans_v =
         (!zstd_dict_spans.is_empty()).then(|| fbb.create_vector(&zstd_dict_spans));
-    let blocks_columns_v = (!blocks_columns.is_empty()).then(|| fbb.create_vector(&blocks_columns));
     let chunk_metadata_v = (!chunk_metadata.is_empty()).then(|| fbb.create_vector(&chunk_metadata));
 
     Ok(Some(fb::StripeBatch::create(
@@ -1987,7 +1876,6 @@ fn encode_stripe_batch_fb<'a>(
             fsst_spans: fsst_spans_v,
             zstd_dict_spans: zstd_dict_spans_v,
             blob_spans: None,
-            blocks_columns: blocks_columns_v,
             chunk_metadata: chunk_metadata_v,
         },
     )))

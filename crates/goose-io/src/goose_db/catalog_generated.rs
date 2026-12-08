@@ -54,9 +54,9 @@ pub mod goose {
         ];
 
         /// Minimal 64-bit physical storage types on disk (encodings compress narrow integer/float
-        /// ranges). Narrow widths (`LogicalInt`, `LogicalFloat`) and semantic types
-        /// (`LogicalUtf8`, `LogicalDate`, `LogicalTimestamp`, `LogicalDecimal`,
-        /// `LogicalVariant`, `LogicalExtension`) layer on top via `LogicalType`.
+        /// ranges). Narrow widths (`LogicalInt`, `LogicalFloat`) and semantic types (`LogicalUtf8`,
+        /// `LogicalDate`, `LogicalTimestamp`, `LogicalDecimal`, `LogicalVariant`,
+        /// `LogicalExtension`) layer on top via `LogicalType`.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
         #[repr(transparent)]
         pub struct PhysicalType(pub u8);
@@ -3350,189 +3350,6 @@ pub mod goose {
                 ds.finish()
             }
         }
-        pub enum IndexedBlocksColumnOffset {}
-        #[derive(Copy, Clone, PartialEq)]
-
-        /// Legacy block-stream column layout entry (only present for columns that explicitly
-        /// request Frame/ByteStreamSplit/Snappy instead of the default `Paged` layout).
-        pub struct IndexedBlocksColumn<'a> {
-            pub _tab: ::flatbuffers::Table<'a>,
-        }
-
-        impl<'a> ::flatbuffers::Follow<'a> for IndexedBlocksColumn<'a> {
-            type Inner = IndexedBlocksColumn<'a>;
-            #[inline]
-            unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-                Self {
-                    _tab: unsafe { ::flatbuffers::Table::new(buf, loc) },
-                }
-            }
-        }
-
-        impl<'a> IndexedBlocksColumn<'a> {
-            pub const VT_CHUNK_IDX: ::flatbuffers::VOffsetT = 4;
-            pub const VT_CODEC: ::flatbuffers::VOffsetT = 6;
-            pub const VT_ENCODING: ::flatbuffers::VOffsetT = 8;
-            pub const VT_BLOCKS: ::flatbuffers::VOffsetT = 10;
-
-            #[inline]
-            pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
-                IndexedBlocksColumn { _tab: table }
-            }
-            #[allow(unused_mut)]
-            pub fn create<
-                'bldr: 'args,
-                'args: 'mut_bldr,
-                'mut_bldr,
-                A: ::flatbuffers::Allocator + 'bldr,
-            >(
-                _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-                args: &'args IndexedBlocksColumnArgs<'args>,
-            ) -> ::flatbuffers::WIPOffset<IndexedBlocksColumn<'bldr>> {
-                let mut builder = IndexedBlocksColumnBuilder::new(_fbb);
-                if let Some(x) = args.blocks {
-                    builder.add_blocks(x);
-                }
-                builder.add_chunk_idx(args.chunk_idx);
-                builder.add_encoding(args.encoding);
-                builder.add_codec(args.codec);
-                builder.finish()
-            }
-
-            #[inline]
-            pub fn chunk_idx(&self) -> u32 {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab
-                        .get::<u32>(IndexedBlocksColumn::VT_CHUNK_IDX, Some(0))
-                        .unwrap()
-                }
-            }
-            #[inline]
-            pub fn codec(&self) -> u8 {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab
-                        .get::<u8>(IndexedBlocksColumn::VT_CODEC, Some(0))
-                        .unwrap()
-                }
-            }
-            #[inline]
-            pub fn encoding(&self) -> u8 {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab
-                        .get::<u8>(IndexedBlocksColumn::VT_ENCODING, Some(0))
-                        .unwrap()
-                }
-            }
-            #[inline]
-            pub fn blocks(&self) -> Option<::flatbuffers::Vector<'a, BlockSpan>> {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, BlockSpan>>>(IndexedBlocksColumn::VT_BLOCKS, None)
-                }
-            }
-        }
-
-        impl ::flatbuffers::Verifiable for IndexedBlocksColumn<'_> {
-            #[inline]
-            fn run_verifier(
-                v: &mut ::flatbuffers::Verifier,
-                pos: usize,
-            ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
-                v.visit_table(pos)?
-     .visit_field::<u32>("chunk_idx", Self::VT_CHUNK_IDX, false)?
-     .visit_field::<u8>("codec", Self::VT_CODEC, false)?
-     .visit_field::<u8>("encoding", Self::VT_ENCODING, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, BlockSpan>>>("blocks", Self::VT_BLOCKS, false)?
-     .finish();
-                Ok(())
-            }
-        }
-        pub struct IndexedBlocksColumnArgs<'a> {
-            pub chunk_idx: u32,
-            pub codec: u8,
-            pub encoding: u8,
-            pub blocks: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, BlockSpan>>>,
-        }
-        impl<'a> Default for IndexedBlocksColumnArgs<'a> {
-            #[inline]
-            fn default() -> Self {
-                IndexedBlocksColumnArgs {
-                    chunk_idx: 0,
-                    codec: 0,
-                    encoding: 0,
-                    blocks: None,
-                }
-            }
-        }
-
-        pub struct IndexedBlocksColumnBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
-            fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-            start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
-        }
-        impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> IndexedBlocksColumnBuilder<'a, 'b, A> {
-            #[inline]
-            pub fn add_chunk_idx(&mut self, chunk_idx: u32) {
-                self.fbb_
-                    .push_slot::<u32>(IndexedBlocksColumn::VT_CHUNK_IDX, chunk_idx, 0);
-            }
-            #[inline]
-            pub fn add_codec(&mut self, codec: u8) {
-                self.fbb_
-                    .push_slot::<u8>(IndexedBlocksColumn::VT_CODEC, codec, 0);
-            }
-            #[inline]
-            pub fn add_encoding(&mut self, encoding: u8) {
-                self.fbb_
-                    .push_slot::<u8>(IndexedBlocksColumn::VT_ENCODING, encoding, 0);
-            }
-            #[inline]
-            pub fn add_blocks(
-                &mut self,
-                blocks: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, BlockSpan>>,
-            ) {
-                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                    IndexedBlocksColumn::VT_BLOCKS,
-                    blocks,
-                );
-            }
-            #[inline]
-            pub fn new(
-                _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-            ) -> IndexedBlocksColumnBuilder<'a, 'b, A> {
-                let start = _fbb.start_table();
-                IndexedBlocksColumnBuilder {
-                    fbb_: _fbb,
-                    start_: start,
-                }
-            }
-            #[inline]
-            pub fn finish(self) -> ::flatbuffers::WIPOffset<IndexedBlocksColumn<'a>> {
-                let o = self.fbb_.end_table(self.start_);
-                ::flatbuffers::WIPOffset::new(o.value())
-            }
-        }
-
-        impl ::core::fmt::Debug for IndexedBlocksColumn<'_> {
-            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-                let mut ds = f.debug_struct("IndexedBlocksColumn");
-                ds.field("chunk_idx", &self.chunk_idx());
-                ds.field("codec", &self.codec());
-                ds.field("encoding", &self.encoding());
-                ds.field("blocks", &self.blocks());
-                ds.finish()
-            }
-        }
         pub enum IndexedKeyValueOffset {}
         #[derive(Copy, Clone, PartialEq)]
 
@@ -3903,7 +3720,6 @@ pub mod goose {
             pub const VT_FSST_SPANS: ::flatbuffers::VOffsetT = 36;
             pub const VT_ZSTD_DICT_SPANS: ::flatbuffers::VOffsetT = 38;
             pub const VT_BLOB_SPANS: ::flatbuffers::VOffsetT = 40;
-            pub const VT_BLOCKS_COLUMNS: ::flatbuffers::VOffsetT = 42;
             pub const VT_CHUNK_METADATA: ::flatbuffers::VOffsetT = 44;
 
             #[inline]
@@ -3923,9 +3739,6 @@ pub mod goose {
                 let mut builder = StripeBatchBuilder::new(_fbb);
                 if let Some(x) = args.chunk_metadata {
                     builder.add_chunk_metadata(x);
-                }
-                if let Some(x) = args.blocks_columns {
-                    builder.add_blocks_columns(x);
                 }
                 if let Some(x) = args.blob_spans {
                     builder.add_blob_spans(x);
@@ -4221,24 +4034,6 @@ pub mod goose {
                 }
             }
             #[inline]
-            pub fn blocks_columns(
-                &self,
-            ) -> Option<
-                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<IndexedBlocksColumn<'a>>>,
-            > {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab.get::<::flatbuffers::ForwardsUOffset<
-                        ::flatbuffers::Vector<
-                            'a,
-                            ::flatbuffers::ForwardsUOffset<IndexedBlocksColumn>,
-                        >,
-                    >>(StripeBatch::VT_BLOCKS_COLUMNS, None)
-                }
-            }
-            #[inline]
             pub fn chunk_metadata(
                 &self,
             ) -> Option<
@@ -4281,7 +4076,6 @@ pub mod goose {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("fsst_spans", Self::VT_FSST_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("zstd_dict_spans", Self::VT_ZSTD_DICT_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("blob_spans", Self::VT_BLOB_SPANS, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<IndexedBlocksColumn>>>>("blocks_columns", Self::VT_BLOCKS_COLUMNS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<IndexedKeyValue>>>>("chunk_metadata", Self::VT_CHUNK_METADATA, false)?
      .finish();
                 Ok(())
@@ -4313,14 +4107,6 @@ pub mod goose {
                 Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, IndexedBlockSpan>>>,
             pub blob_spans:
                 Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, IndexedBlockSpan>>>,
-            pub blocks_columns: Option<
-                ::flatbuffers::WIPOffset<
-                    ::flatbuffers::Vector<
-                        'a,
-                        ::flatbuffers::ForwardsUOffset<IndexedBlocksColumn<'a>>,
-                    >,
-                >,
-            >,
             pub chunk_metadata: Option<
                 ::flatbuffers::WIPOffset<
                     ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<IndexedKeyValue<'a>>>,
@@ -4350,7 +4136,6 @@ pub mod goose {
                     fsst_spans: None,
                     zstd_dict_spans: None,
                     blob_spans: None,
-                    blocks_columns: None,
                     chunk_metadata: None,
                 }
             }
@@ -4551,21 +4336,6 @@ pub mod goose {
                 );
             }
             #[inline]
-            pub fn add_blocks_columns(
-                &mut self,
-                blocks_columns: ::flatbuffers::WIPOffset<
-                    ::flatbuffers::Vector<
-                        'b,
-                        ::flatbuffers::ForwardsUOffset<IndexedBlocksColumn<'b>>,
-                    >,
-                >,
-            ) {
-                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                    StripeBatch::VT_BLOCKS_COLUMNS,
-                    blocks_columns,
-                );
-            }
-            #[inline]
             pub fn add_chunk_metadata(
                 &mut self,
                 chunk_metadata: ::flatbuffers::WIPOffset<
@@ -4616,7 +4386,6 @@ pub mod goose {
                 ds.field("fsst_spans", &self.fsst_spans());
                 ds.field("zstd_dict_spans", &self.zstd_dict_spans());
                 ds.field("blob_spans", &self.blob_spans());
-                ds.field("blocks_columns", &self.blocks_columns());
                 ds.field("chunk_metadata", &self.chunk_metadata());
                 ds.finish()
             }

@@ -440,26 +440,19 @@ mod round_trips {
 
     #[test]
     fn extremes_survive_physical_encodings_on_compatible_columns() {
-        let integer_like = [
-            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "date", "ts",
+        // Integer encodings apply to types stored as physical Int64; frame-of-reference also
+        // covers UInt64, and byte-stream splitting covers every fixed-width numeric type.
+        let int64_backed = [
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "date", "ts", "d5",
         ];
+        let with = |extra: &[&'static str]| -> Vec<&str> {
+            int64_backed.iter().chain(extra).copied().collect()
+        };
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("for", integer_like.to_vec()),
-            ("delta", integer_like.to_vec()),
-            (
-                "rle",
-                integer_like
-                    .iter()
-                    .copied()
-                    .chain(["b", "d38", "d5", "s", "bin"])
-                    .collect(),
-            ),
-            (
-                "byte_stream_split",
-                vec![
-                    "f32", "f64", "d38", "d5", "i8", "i16", "u8", "u16", "u32", "u64",
-                ],
-            ),
+            ("for", with(&["u64"])),
+            ("delta", with(&[])),
+            ("rle", with(&[])),
+            ("byte_stream_split", with(&["u64", "f32", "f64", "d38"])),
         ];
         for (encoding, columns) in cases {
             for codec in [None, Some("none"), Some("lz4"), Some("zstd")] {
@@ -483,7 +476,7 @@ mod round_trips {
     }
 
     #[test]
-    fn null_free_stripes_cut_from_a_nullable_batch_round_trip_in_block_encodings() {
+    fn null_free_stripes_cut_from_a_nullable_batch_round_trip_in_explicit_encodings() {
         // Stripes are slices of the written batch and keep its validity bitmap, so the stripes
         // after the NULL carry a bitmap with every bit set.
         let dir = Scratch::new("validity");
@@ -1160,12 +1153,14 @@ mod corruption {
         let dir = Scratch::new("flip");
         let (path, expected) = fixture(&dir);
         let original = fs::read(&path).unwrap();
-        let probe = dir.file("probe.goose");
         let mut detected = 0;
         for offset in 0..original.len() {
             for mask in [0xFF_u8, 0x01] {
                 let mut bytes = original.clone();
                 bytes[offset] ^= mask;
+                // A fresh path per flip keeps a cached catalog of an earlier probe, whose file
+                // could share this probe's length and modification time, from answering it.
+                let probe = dir.file(&format!("probe-{offset}-{mask:02x}.goose"));
                 fs::write(&probe, &bytes).unwrap();
                 if assert_detected_or_harmless(
                     &format!("byte {offset} ^ {mask:#04x}"),
@@ -1174,6 +1169,7 @@ mod corruption {
                 ) {
                     detected += 1;
                 }
+                fs::remove_file(&probe).unwrap();
             }
         }
         assert!(
