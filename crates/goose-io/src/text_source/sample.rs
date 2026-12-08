@@ -15,7 +15,8 @@
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::io::BufReader;
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 use super::*;
 
@@ -102,7 +103,7 @@ pub(super) fn sample_file(
         .as_ref()
         .map(|_| goose_ir::GlobalContext::current().extension_or_init(|_| Samples::default()));
     if let (Some(cache), Some(key)) = (&cache, &cache_key) {
-        let entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = cache.0.lock();
         if let Some((_, sample)) = entries.iter().rev().find(|(k, _)| k == key) {
             let _ = entry.file_len.set(key.version.0);
             let _ = entry.compression.set(sample.compression);
@@ -159,7 +160,7 @@ pub(super) fn sample_file(
                 .and_then(|m| crate::caching::metadata_version(&m).ok())
                 == Some(key.version)
         {
-            let mut entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = cache.0.lock();
             entries.retain(|(k, _)| k != &key);
             if entries.len() >= CACHE_ENTRIES {
                 entries.pop_front();

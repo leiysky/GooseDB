@@ -20,7 +20,7 @@ use super::csv::CsvStripeScanner;
 use super::*;
 
 pub(super) struct CsvScan {
-    groups: Vec<std::sync::Mutex<CsvFiles>>,
+    groups: Vec<parking_lot::Mutex<CsvFiles>>,
     store: Option<Arc<dyn ObjectStore>>,
     stripe_bytes: usize,
     estimated_splits: usize,
@@ -88,7 +88,7 @@ impl CsvScan {
                 .take(group_len)
                 .collect::<Vec<_>>()
                 .into_iter();
-            groups.push(std::sync::Mutex::new(CsvFiles {
+            groups.push(parking_lot::Mutex::new(CsvFiles {
                 files,
                 active: None,
                 stream: None,
@@ -107,7 +107,7 @@ impl CsvScan {
 impl goose_vector::MorselCursor for CsvScan {
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
         for group in &mut self.groups {
-            let files = group.get_mut().unwrap_or_else(|e| e.into_inner());
+            let files = group.get_mut();
             for file in files.files.as_mut_slice() {
                 file.project_variant_paths(fields);
             }
@@ -124,7 +124,7 @@ impl goose_vector::MorselCursor for CsvScan {
     fn project_variant_leaves(&mut self, leaves: &[goose_vector::VariantLeaf]) -> bool {
         let mut update = Vec::new();
         for group in &mut self.groups {
-            let files = group.get_mut().unwrap_or_else(|e| e.into_inner());
+            let files = group.get_mut();
             if files.active.is_some() || files.stream.is_some() {
                 return false;
             }
@@ -153,7 +153,7 @@ impl goose_vector::MorselCursor for CsvScan {
     ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
         for offset in 0..self.groups.len() {
             let index = (driver + offset) % self.groups.len();
-            let mut files = self.groups[index].lock().unwrap_or_else(|e| e.into_inner());
+            let mut files = self.groups[index].lock();
             if let Some(error) = &files.error {
                 return Err(error.clone().into());
             }
@@ -603,8 +603,8 @@ struct PositionalFile {
     len: u64,
     next: std::sync::atomic::AtomicU64,
     reader: OnceLock<Result<crate::PreadFile, IoError>>,
-    state: std::sync::Mutex<(CsvFile, Option<IoError>)>,
-    turn: std::sync::Condvar,
+    state: parking_lot::Mutex<(CsvFile, Option<IoError>)>,
+    turn: parking_lot::Condvar,
 }
 
 impl PositionalScan {
@@ -618,7 +618,7 @@ impl PositionalScan {
                 len: file.file_len,
                 next: Default::default(),
                 reader: Default::default(),
-                state: std::sync::Mutex::new((CsvFile::for_framing(file, None), None)),
+                state: parking_lot::Mutex::new((CsvFile::for_framing(file, None), None)),
                 turn: Default::default(),
             })
             .collect();
@@ -679,7 +679,7 @@ impl goose_vector::MorselCursor for PositionalScan {
                     let summary = super::csv::PlainChunk::inspect(&data, file.quote);
                     (data, summary)
                 });
-                let mut state = file.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = file.state.lock();
                 let (data, summary) = match data {
                     Ok(data) => data,
                     Err(e) => {
@@ -688,12 +688,9 @@ impl goose_vector::MorselCursor for PositionalScan {
                         return Err(e);
                     }
                 };
-                state = file
-                    .turn
-                    .wait_while(state, |(framer, error)| {
-                        error.is_none() && framer.base + framer.pending.len() as u64 != start
-                    })
-                    .unwrap_or_else(|e| e.into_inner());
+                file.turn.wait_while(&mut state, |(framer, error)| {
+                    error.is_none() && framer.base + framer.pending.len() as u64 != start
+                });
                 if let Some(e) = &state.1 {
                     return Err(e.clone().into());
                 }

@@ -119,7 +119,7 @@ pub struct PreadFile {
     file: Arc<File>,
     len: u64,
     #[cfg(not(unix))]
-    seek_lock: Arc<std::sync::Mutex<()>>,
+    seek_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 impl PreadFile {
@@ -151,7 +151,7 @@ impl PreadFile {
             file,
             len: metadata.len(),
             #[cfg(not(unix))]
-            seek_lock: Arc::new(std::sync::Mutex::new(())),
+            seek_lock: Arc::new(parking_lot::Mutex::new(())),
         }
     }
 
@@ -207,7 +207,7 @@ impl PreadFile {
         #[cfg(not(unix))]
         {
             use std::io::Seek;
-            let _g = self.seek_lock.lock().unwrap_or_else(|err| err.into_inner());
+            let _g = self.seek_lock.lock();
             let mut f = self.file.as_ref();
             f.seek(io::SeekFrom::Start(start)).map_err(|e| {
                 exn::Exn::new(IoError::data_corruption(format!(
@@ -240,7 +240,7 @@ pub struct PreadStream {
     pos: u64,
     end: u64,
     #[cfg(not(unix))]
-    seek_lock: Arc<std::sync::Mutex<()>>,
+    seek_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 impl Read for PreadStream {
@@ -259,7 +259,7 @@ impl Read for PreadStream {
         #[cfg(not(unix))]
         let n = {
             use std::io::Seek;
-            let _g = self.seek_lock.lock().unwrap_or_else(|err| err.into_inner());
+            let _g = self.seek_lock.lock();
             let mut f = self.file.as_ref();
             f.seek(io::SeekFrom::Start(self.pos))?;
             f.read(slice)?
@@ -325,7 +325,7 @@ impl ChunkReader for PreadFile {
         #[cfg(not(unix))]
         {
             use std::io::Seek;
-            let _g = self.seek_lock.lock().unwrap_or_else(|err| err.into_inner());
+            let _g = self.seek_lock.lock();
             let mut f = self.file.as_ref();
             f.seek(io::SeekFrom::Start(start))?;
             f.read_exact(pooled.as_mut_slice())?;

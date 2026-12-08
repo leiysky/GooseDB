@@ -20,7 +20,7 @@ mod format_spi;
 mod optimizer_plans;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;
-#[path = "../../../goose-control/tests/it/common/test_dir.rs"]
+#[path = "../../../goose-test-utils/src/test_dir.rs"]
 mod test_dir;
 
 mod parquet_fixture;

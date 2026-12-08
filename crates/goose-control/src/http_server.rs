@@ -771,45 +771,6 @@ async fn route_dynamic_path(
     )
 }
 
-pub(crate) fn percent_decode_path(s: &str) -> String {
-    percent_decode_impl(s, false)
-}
-
-pub(crate) fn percent_decode_query(s: &str) -> String {
-    percent_decode_impl(s, true)
-}
-
-fn percent_decode_impl(s: &str, plus_as_space: bool) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        } else if plus_as_space && bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod deadline_tests {
     async fn test_request(mut req: ParsedHttpRequest, control: &ControlPlane) -> HttpOut {

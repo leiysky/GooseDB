@@ -20,12 +20,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
@@ -203,7 +203,7 @@ impl RgSlot {
 
     fn retire(&self) {
         let previous = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock();
             let previous = std::mem::replace(&mut *guard, SlotState::Released);
             self.cvar.notify_all();
             previous
@@ -325,7 +325,7 @@ impl MorselPrefetchHubInner {
         permits: Option<SlotPermits>,
     ) {
         let slot = &self.slots[slot_id];
-        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = slot.state.lock();
         if matches!(*state, SlotState::InFlight { .. }) {
             *state = SlotState::Complete {
                 result: result.map(Arc::new).map_err(|e| (*e).clone()),
@@ -426,7 +426,7 @@ impl MorselPrefetchHubInner {
             .slots
             .get(slot_id)
             .ok_or_else(|| IoError::transport(format!("Unknown prefetch slot {slot_id}")))?;
-        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = slot.state.lock();
         loop {
             match &*state {
                 SlotState::Complete { result, .. } => {
@@ -439,21 +439,17 @@ impl MorselPrefetchHubInner {
                         return Ok(None);
                     }
                 }
-                SlotState::InFlight { .. } => {
-                    state = match self.deadline.remaining_ms() {
-                        Some(0) => exn::bail!(IoError::new(
-                            goose_ir::ErrorCode::Cancelled,
-                            "Prefetch deadline expired"
-                        )),
-                        Some(ms) => {
-                            slot.cvar
-                                .wait_timeout(state, std::time::Duration::from_millis(ms))
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0
-                        }
-                        None => slot.cvar.wait(state).unwrap_or_else(|e| e.into_inner()),
+                SlotState::InFlight { .. } => match self.deadline.remaining_ms() {
+                    Some(0) => exn::bail!(IoError::new(
+                        goose_ir::ErrorCode::Cancelled,
+                        "Prefetch deadline expired"
+                    )),
+                    Some(ms) => {
+                        slot.cvar
+                            .wait_for(&mut state, std::time::Duration::from_millis(ms));
                     }
-                }
+                    None => slot.cvar.wait(&mut state),
+                },
             }
         }
     }
@@ -583,7 +579,7 @@ impl MorselPrefetchHub {
                     if driver_inner.cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = slot.state.lock();
                     driver_inner.start_slot(
                         slot_id,
                         &mut state,
@@ -673,7 +669,7 @@ impl PrefetchMorselTicket {
         }
         // Only park for admitted work. Demand outside the lookahead window stays
         // on the reading driver so parked drivers cannot accumulate uncharged permits.
-        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = slot.state.lock();
         matches!(*state, SlotState::InFlight { .. })
     }
 
@@ -826,10 +822,7 @@ mod tests {
             result_tx.send(last.get_chunks()).unwrap();
         });
         let deadline = fastant::Instant::now() + wait;
-        while !matches!(
-            *hub.inner.slots[2].state.lock().unwrap(),
-            SlotState::InFlight { .. }
-        ) {
+        while !matches!(*hub.inner.slots[2].state.lock(), SlotState::InFlight { .. }) {
             assert!(fastant::Instant::now() < deadline);
             std::thread::yield_now();
         }

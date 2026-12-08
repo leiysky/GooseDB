@@ -16,14 +16,14 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::RwLock;
 use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use fastant::Instant;
 use goose_ir::GlobalContext;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
 use reqwest::Client;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
@@ -233,10 +233,7 @@ impl IoGlobalContext {
     }
 
     pub(crate) fn retain_uncertain_uploads<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
-        let mut pending = self
-            .uncertain_publishes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.uncertain_publishes.lock();
         let now = Instant::now();
         pending.expire(now);
         for key in keys {
@@ -274,10 +271,7 @@ impl IoGlobalContext {
     pub(crate) fn take_uncertain_uploads(&self, prefix: &str) -> bool {
         let prefix = prefix.trim_end_matches('/');
         let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
-        let mut pending = self
-            .uncertain_publishes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.uncertain_publishes.lock();
         pending.expire(Instant::now());
         if let Some(index) = pending
             .prefixes
@@ -367,7 +361,7 @@ mod tests {
         assert!(io.take_uncertain_uploads(unknown));
 
         {
-            let mut pending = io.uncertain_publishes.lock().unwrap();
+            let mut pending = io.uncertain_publishes.lock();
             assert_eq!(pending.prefixes.len(), MAX_UNCERTAIN_PUBLISHES);
             let saturated_at = pending.saturated_at.unwrap();
             pending.expire(saturated_at + UNCERTAIN_PUBLISH_HANDOFF_TTL);

@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use goose_exec::ExecutionProfile;
 use goose_io::caching::close_process_cache;
@@ -40,6 +39,7 @@ use goose_ir::TenantTag;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
+use parking_lot::Mutex;
 
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
@@ -263,11 +263,7 @@ impl Database {
     }
 
     pub fn session(self: &Arc<Self>, opts: SessionOptions) -> exn::Result<Session, DataFrameError> {
-        let mut ctx = self
-            .baseline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fork();
+        let mut ctx = self.baseline.lock().fork();
         if opts.tenant_id.is_some() || opts.tenant_weight.is_some() {
             let tenant = TenantTag::new(
                 opts.tenant_id.as_deref().unwrap_or(ctx.tenant().id()),
@@ -415,11 +411,7 @@ pub struct Session {
 
 impl Session {
     pub fn cancel(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel
-            .store(true, Ordering::Release);
+        self.state.lock().cancel.store(true, Ordering::Release);
     }
     /// Reports the current query without waiting for the statement that runs it.
     pub fn progress(&self) -> ExecutionProgressSnapshot {
@@ -449,21 +441,17 @@ impl Session {
 
     /// The generation lock guards only a pointer swap, never planning or execution.
     fn current_query(&self) -> Arc<QueryState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state.lock().clone()
     }
 
     /// Reports whether a statement holds both the session context and the database catalog.
     #[cfg(test)]
     pub(crate) fn statement_holds_catalog(&self) -> bool {
-        self.ctx.try_lock().is_err() && self.db.baseline.try_lock().is_err()
+        self.ctx.try_lock().is_none() && self.db.baseline.try_lock().is_none()
     }
 
     pub fn workspace(&self) -> WorkspaceSpec {
-        self.ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .workspace()
-            .clone()
+        self.ctx.lock().workspace().clone()
     }
 
     /// Captures the session catalog before inspecting external mounts without holding session
@@ -471,8 +459,8 @@ impl Session {
     #[doc(hidden)]
     pub fn catalog_metadata(&self) -> CatalogMetadata {
         let snapshot = {
-            let mut ctx = self.ctx.lock().unwrap_or_else(|p| p.into_inner());
-            let shared = self.db.baseline.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ctx = self.ctx.lock();
+            let shared = self.db.baseline.lock();
             ctx.refresh_shared_catalog(&shared);
             self.table_budget.publish(&ctx);
             ctx.fork()
@@ -481,21 +469,18 @@ impl Session {
     }
 
     pub fn set_stdin_available(&self, available: bool) {
-        self.ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_stdin_available(available);
+        self.ctx.lock().set_stdin_available(available);
     }
 
     pub fn apply_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
-        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         ctx.apply_workspace(spec, self.posture)
     }
 
     pub fn apply_workspace_dsl(&self, dsl: &str) -> exn::Result<(), DataFrameError> {
-        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         ctx.apply_workspace_dsl(dsl, WorkspaceParseMode::Interactive, self.posture)
@@ -514,7 +499,7 @@ impl Session {
         if name.is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Table name must not be empty"));
         }
-        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         // SAFETY: The caller guarantees the stream contract and transfers ownership.
@@ -539,10 +524,7 @@ impl Session {
     pub(crate) fn query_binding_budget(
         &self,
     ) -> impl FnMut(&RowVector) -> exn::Result<(), goose_io::IoError> + use<> {
-        self.ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .memory_table_budget("")
+        self.ctx.lock().memory_table_budget("")
     }
 
     pub(crate) fn query_with_tables(
@@ -574,10 +556,10 @@ impl Session {
                 "Table bindings apply to a single read query"
             ));
         }
-        let mut session = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut session = self.ctx.lock();
         let scoped = !tables.is_empty();
         let mut local = scoped.then(|| {
-            let shared = self.db.baseline.lock().unwrap_or_else(|e| e.into_inner());
+            let shared = self.db.baseline.lock();
             session.refresh_shared_catalog(&shared);
             self.table_budget.publish(&session);
             session.fork()
@@ -604,17 +586,10 @@ impl Session {
             .scans
             .set_read_limits(limits)
             .map_err(DataFrameError::from_io)?;
-        let previous = std::mem::replace(
-            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            state.clone(),
-        );
+        let previous = std::mem::replace(&mut *self.state.lock(), state.clone());
         if matches!(previous.phase.load(Ordering::Acquire), 1 | 2) {
             previous.cancel.store(true, Ordering::Release);
-            previous
-                .stream
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            previous.stream.lock().take();
             previous.phase.store(5, Ordering::Release);
         }
         ctx.cancel_flag = Some(state.cancel.clone());
@@ -672,7 +647,7 @@ impl Session {
         }
         guard.armed = false;
         let schema = stream.schema().clone();
-        *state.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+        *state.stream.lock() = Some(stream);
         Ok(QueryStream {
             schema,
             tenant,
@@ -698,7 +673,7 @@ impl Session {
         }
         // Refresh and commit against a single catalog revision. A SELECT keeps its
         // bound snapshot and releases the catalog before starting its producer.
-        let mut shared = self.db.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = self.db.baseline.lock();
         if !scoped {
             ctx.refresh_shared_catalog(&shared);
         }
@@ -901,13 +876,7 @@ impl QueryStream {
     }
     fn finish(&mut self, phase: u8) {
         self.finished = true;
-        if let Some(stream) = self
-            .state
-            .stream
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(stream) = self.state.stream.lock().take() {
             self.profile = stream.profile().cloned();
             drop(stream);
             if !self.tracks_progress {
@@ -978,13 +947,7 @@ impl Iterator for QueryStream {
             )
             .into()));
         }
-        let item = self
-            .state
-            .stream
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()?
-            .next();
+        let item = self.state.stream.lock().as_mut()?.next();
         match &item {
             None => self.finish(3),
             Some(Err(e)) => self.finish(if e.code == ErrorCode::Cancelled { 5 } else { 4 }),
@@ -1505,14 +1468,14 @@ mod tests {
         assert!(session
             .apply_workspace_dsl(r#"mount local directory "/tmp""#)
             .is_err());
-        assert_eq!(session.ctx.lock().unwrap().tenant(), &tenant);
+        assert_eq!(session.ctx.lock().tenant(), &tenant);
         let other = db
             .session(SessionOptions {
                 tenant_weight: Some(500),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(other.ctx.lock().unwrap().tenant().id(), "baseline");
+        assert_eq!(other.ctx.lock().tenant().id(), "baseline");
     }
 
     #[test]
@@ -1549,7 +1512,6 @@ mod tests {
         assert!(db
             .baseline
             .lock()
-            .unwrap()
             .location_policy()
             .local
             .check_path(&root)
@@ -1565,7 +1527,6 @@ mod tests {
         assert!(db
             .baseline
             .lock()
-            .unwrap()
             .location_policy()
             .local
             .check_path(&root)

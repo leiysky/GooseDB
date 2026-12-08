@@ -240,7 +240,7 @@ async fn handle_s3_conn(
         };
         let trimmed = path_only.trim_start_matches('/');
         let (bucket, raw_key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
-        let obj_key = percent_decode(raw_key);
+        let obj_key = goose_io::percent::decode_lossy(raw_key);
         if bucket != expected_bucket {
             let xml = "<Error><Code>NoSuchBucket</Code></Error>";
             let resp = format!(
@@ -388,9 +388,9 @@ async fn handle_s3_conn(
             if let Some(q) = query {
                 for kv in q.split('&') {
                     if let Some(v) = kv.strip_prefix("prefix=") {
-                        prefix = percent_decode(v);
+                        prefix = goose_io::percent::decode_lossy(v);
                     } else if let Some(v) = kv.strip_prefix("delimiter=") {
-                        delimiter = percent_decode(v);
+                        delimiter = goose_io::percent::decode_lossy(v);
                     }
                 }
             }
@@ -536,24 +536,4 @@ async fn handle_s3_conn(
             }
         }
     }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

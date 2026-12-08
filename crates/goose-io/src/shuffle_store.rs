@@ -18,13 +18,13 @@ use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
+use parking_lot::Mutex;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -224,7 +224,7 @@ impl OpenDalShuffleStore {
             return read().await;
         }
         let group = usize::from(len > 64 << 10);
-        let threshold = self.read_latency.lock().unwrap_or_else(|e| e.into_inner())[group].p95();
+        let threshold = self.read_latency.lock()[group].p95();
         let started = fastant::Instant::now();
         let metrics = &self.io.shuffle_metrics;
         let reads = metrics
@@ -263,7 +263,7 @@ impl OpenDalShuffleStore {
             primary.await
         };
         if result.is_ok() {
-            self.read_latency.lock().unwrap_or_else(|e| e.into_inner())[group].observe(started);
+            self.read_latency.lock()[group].observe(started);
         }
         result
     }
@@ -398,22 +398,12 @@ impl ShuffleStore for OpenDalShuffleStore {
     }
 
     fn register_attempt(&self, id: ShuffleSegmentId) {
-        self.attempts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(id.job)
-            .or_default()
-            .push(id);
+        self.attempts.lock().entry(id.job).or_default().push(id);
     }
 
     fn cleanup_job(&self, job: u64) -> exn::Result<(), IoError> {
         let prefix = self.job_prefix(job);
-        let known = self
-            .attempts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&job)
-            .unwrap_or_default();
+        let known = self.attempts.lock().remove(&job).unwrap_or_default();
         crate::object_store::block_on_cleanup_io(async {
             // The complete, private job directory is unlinked in one filesystem traversal.
             if crate::opendal_store::is_local_location(&prefix) {

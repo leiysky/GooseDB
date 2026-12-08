@@ -16,7 +16,6 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use goose_exec::distributed::cluster::next_distributed_job_id;
@@ -41,6 +40,7 @@ use goose_ir::SinkFormat;
 use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
+use parking_lot::Mutex;
 
 use super::runtime::context_rows;
 use super::SessionContext;
@@ -689,16 +689,10 @@ fn execute_data_compaction_with_cancel(
                 execute_compaction_group_location(&task, credentials).map_err(io)
             };
             match outcome {
-                Ok(outcome) => outcomes
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(outcome),
+                Ok(outcome) => outcomes.lock().push(outcome),
                 Err(err) => {
                     failed.store(true, Ordering::Release);
-                    error
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .get_or_insert(err);
+                    error.lock().get_or_insert(err);
                     break;
                 }
             }
@@ -717,17 +711,12 @@ fn execute_data_compaction_with_cancel(
             execute_tasks(idx, None)
         });
     }
-    let committed = if let Some(err) = error
-        .into_inner()
-        .unwrap_or_else(|error| error.into_inner())
-    {
+    let committed = if let Some(err) = error.into_inner() {
         Err(err)
     } else if maintenance_cancelled(cancel) {
         Err(DistributedError::cancelled("OPTIMIZE cancelled").into())
     } else {
-        let outcomes = outcomes
-            .into_inner()
-            .unwrap_or_else(|error| error.into_inner());
+        let outcomes = outcomes.into_inner();
         let used = if distributed {
             outcomes
                 .iter()

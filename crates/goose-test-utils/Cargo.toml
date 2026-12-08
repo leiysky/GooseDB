@@ -39,6 +39,7 @@ goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 stacksafe = { workspace = true }
+tempfile = "3"
 
 [dev-dependencies]
 serde_json = { workspace = true }

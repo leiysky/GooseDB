@@ -960,8 +960,8 @@ fn check_unknown_ro_compat(path: &Path) {
     let db = open(path);
     assert_eq!(db.root.ro_compat_features, UNKNOWN_FEATURE_BIT);
     assert_eq!(table_rows(&db, "t"), rows_of(&small_table()));
-    let dir = TempDir::new();
-    let copy = dir.0.join("ro_compat.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("ro_compat.goose");
     std::fs::copy(path, &copy).unwrap();
     let batch = small_table();
     let err = GooseDb::append_batches(&copy, "t", &batch.schema.clone(), &[batch])
@@ -1037,27 +1037,6 @@ fn write_corpus(dir: &Path) {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "goose-compat-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn frozen_v1_fixtures_keep_their_layout_and_rows() {
     for (name, _, check) in CORPUS {
@@ -1079,11 +1058,11 @@ fn frozen_v1_fixtures_keep_their_layout_and_rows() {
 #[test]
 fn compat_corpus_writer_produces_checked_fixtures() {
     let regenerate = GlobalContext::global().env_var(REGENERATE_ENV).as_deref() == Some("1");
-    let temp = TempDir::new();
+    let temp = tempfile::tempdir().unwrap();
     let dir = if regenerate {
         fixture_dir()
     } else {
-        temp.0.clone()
+        temp.path().to_path_buf()
     };
     write_corpus(&dir);
     for (name, _, check) in CORPUS {

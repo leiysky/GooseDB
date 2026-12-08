@@ -44,6 +44,7 @@ goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
+parking_lot = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 # The embedded library is loaded after the Python process has started.
@@ -62,3 +63,4 @@ goose-io = { workspace = true, features = [
   "test-utils",
 ] }
 insta.workspace = true
+tempfile = "3"

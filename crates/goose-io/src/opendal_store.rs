@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -32,6 +31,7 @@ use opendal::Metadata;
 use opendal::OperationContext;
 use opendal::Operator;
 use opendal_http_transport_reqwest::ReqwestTransport;
+use parking_lot::Mutex;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use reqwest::StatusCode;
@@ -645,20 +645,14 @@ impl OpenDalObjectStore {
             cred_fingerprint,
         };
         let cached = {
-            let guard = self
-                .operators
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = self.operators.lock();
             guard.get(&cache_key).cloned()
         };
         if let Some(op) = cached {
             return Ok(self.scoped_target(op, parsed, expiry));
         }
         let op = self.build_operator(&parsed.scheme, grant, key)?;
-        let mut guard = self
-            .operators
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.operators.lock();
         if guard.len() >= MAX_CACHED_OPERATORS && !guard.contains_key(&cache_key) {
             guard.clear();
         }

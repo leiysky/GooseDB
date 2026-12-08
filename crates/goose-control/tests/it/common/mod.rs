@@ -18,6 +18,7 @@ pub mod mock_rest;
 pub mod mock_s3;
 pub mod orders;
 pub mod sales;
+#[path = "../../../../goose-test-utils/src/test_dir.rs"]
 pub mod test_dir;
 pub mod worker_proxy;
 

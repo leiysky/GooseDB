@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 use crate::ObjectStore;
 
@@ -53,7 +54,7 @@ impl Origin {
 impl CacheOrigins {
     pub(super) fn attach(&self, store: &Arc<dyn ObjectStore>) {
         let Some(m) = store.metrics() else { return };
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         let key = std::ptr::from_ref(m).addr();
         state
             .active
@@ -68,7 +69,7 @@ impl CacheOrigins {
 
     pub(super) fn detach(&self, store: &Arc<dyn ObjectStore>) {
         let Some(m) = store.metrics() else { return };
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         let key = std::ptr::from_ref(m).addr();
         let origin = state.active.get_mut(&key).expect("registered cache view");
         origin.views -= 1;
@@ -81,7 +82,7 @@ impl CacheOrigins {
     }
 
     pub(super) fn totals(&self) -> (u64, u64) {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.lock();
         let mut requests = state.retired_requests;
         let mut bytes = state.retired_bytes;
         for origin in state.active.values() {

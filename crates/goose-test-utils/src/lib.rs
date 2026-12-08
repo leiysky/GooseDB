@@ -22,6 +22,7 @@ pub mod fuzz;
 pub mod oracle;
 pub mod slt;
 pub mod sql_fixture;
+mod test_dir;
 
 pub use data_gen::customer_schema;
 pub use data_gen::generate_customer_batches;

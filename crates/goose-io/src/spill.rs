@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use goose_vector::GooseFrame;
 use goose_vector::MutableAlignedSlab;
@@ -33,6 +32,7 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use goose_vector::WireChunkSpan;
+use parking_lot::Mutex;
 
 use crate::error::IoError;
 use crate::memory::IoMemoryCharge;
@@ -69,7 +69,7 @@ struct SpillOwner {
 
 impl SpillQueryDir {
     fn ensure_created(&self) -> exn::Result<(), IoError> {
-        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.owner.lock();
         if owner.is_some() {
             return Ok(());
         }
@@ -101,12 +101,7 @@ fn lock_spill_directory(path: &Path) -> std::io::Result<File> {
 
 impl Drop for SpillQueryDir {
     fn drop(&mut self) {
-        if self
-            .owner
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
+        if self.owner.get_mut().is_some() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -334,7 +329,7 @@ impl SpillFile {
     fn reader(&self) -> exn::Result<PreadFile, IoError> {
         let cache = &self.query_dir.read_cache;
         {
-            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = cache.lock();
             if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
                 let entry = entries.remove(pos);
                 let reader = entry.1.clone();
@@ -344,7 +339,7 @@ impl SpillFile {
         }
         let reader = PreadFile::open(&self.path)?;
         let evicted = {
-            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = cache.lock();
             if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
                 let entry = entries.remove(pos);
                 let existing = entry.1.clone();
@@ -363,11 +358,7 @@ impl SpillFile {
 impl Drop for SpillFile {
     fn drop(&mut self) {
         let removed = {
-            let mut entries = self
-                .query_dir
-                .read_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.query_dir.read_cache.lock();
             entries
                 .iter()
                 .position(|(path, _)| path == &self.path)

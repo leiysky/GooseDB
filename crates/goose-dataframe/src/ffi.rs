@@ -20,9 +20,9 @@ use std::ffi::CStr;
 use std::ffi::CString;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use goose_io::arrow_ffi::catch_ffi_panic;
+use parking_lot::Mutex;
 
 use crate::ArrowArray;
 use crate::ArrowArrayStream;
@@ -160,7 +160,7 @@ fn run(
         |e| Some(diagnostic(e)),
     );
     let status = if error.is_some() { -1 } else { 0 };
-    *handle.error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    *handle.error.lock() = error;
     status
 }
 
@@ -427,7 +427,7 @@ pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) 
             let Some(s) = (unsafe { session.as_ref() }) else {
                 return ptr::null();
             };
-            thread_error(s.error.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            thread_error(s.error.lock().clone())
         },
         |_| ptr::null(),
     )
@@ -632,11 +632,10 @@ mod tests {
                 morsel: &IoMorsel,
                 batch_size: usize,
             ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
-                if let Some(entered) = self.entered.lock().unwrap().take() {
+                if let Some(entered) = self.entered.lock().take() {
                     entered.send(()).unwrap();
                     self.release
                         .lock()
-                        .unwrap()
                         .recv_timeout(Duration::from_secs(60))
                         .unwrap();
                 }

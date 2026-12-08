@@ -905,27 +905,6 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode_uri_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                crate::location::hex_nibble(bytes[i + 1]),
-                crate::location::hex_nibble(bytes[i + 2]),
-            ) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Strips `file://localhost`, `file://`, or single-slash `file:` (Java `URI.toString()`)
 /// while preserving the leading `/` on Unix paths.
 pub(crate) fn strip_file_uri_scheme(raw: &str) -> &str {
@@ -943,7 +922,7 @@ pub(crate) fn strip_file_uri_scheme(raw: &str) -> &str {
 
 pub(crate) fn local_iceberg_path(value: &str) -> PathBuf {
     if value.starts_with("file:") {
-        PathBuf::from(percent_decode_uri_path(strip_file_uri_scheme(value)))
+        PathBuf::from(crate::percent::decode_lossy(strip_file_uri_scheme(value)))
     } else {
         PathBuf::from(value)
     }

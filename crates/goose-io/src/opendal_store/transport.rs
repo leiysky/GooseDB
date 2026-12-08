@@ -16,7 +16,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -31,6 +30,7 @@ use opendal::Buffer;
 use opendal::HttpBody;
 use opendal::HttpTransport;
 use opendal::HttpTransporter;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use crate::io_scheduler::acquire_wire;
@@ -121,7 +121,7 @@ fn deadline_expired() -> opendal::Error {
 
 impl ScheduledTransport {
     fn retry_at(wait: &Mutex<Option<RetryWindow>>) -> opendal::Result<Option<Instant>> {
-        match *wait.lock().unwrap_or_else(|e| e.into_inner()) {
+        match *wait.lock() {
             Some(RetryWindow::Exhausted) => Err(opendal::Error::new(
                 opendal::ErrorKind::RateLimited,
                 "Retry-After exceeds the storage request budget",
@@ -381,7 +381,7 @@ impl HttpTransport for ScheduledTransport {
         if let Some(delay) = retry_after(response.headers())
             .filter(|_| response.status().is_client_error() || response.status().is_server_error())
         {
-            let mut wait = wait.lock().unwrap_or_else(|e| e.into_inner());
+            let mut wait = wait.lock();
             if deadline
                 .remaining_ms()
                 .is_some_and(|ms| delay >= Duration::from_millis(ms))

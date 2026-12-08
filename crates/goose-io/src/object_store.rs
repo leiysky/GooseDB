@@ -21,12 +21,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 
 use bytes::Bytes;
 use goose_ir::ErrorCode;
+use parking_lot::Mutex;
 use parquet::errors::ParquetError;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ParquetMetaData;
@@ -260,7 +260,7 @@ pub struct ObjectStoreMetricsSnapshot {
 #[derive(Debug, Default)]
 pub struct ObjectStoreMetrics {
     // Keep process cache totals monotonic when an individual reader resets its diagnostics.
-    retired_reads: std::sync::Mutex<(u64, u64)>,
+    retired_reads: parking_lot::Mutex<(u64, u64)>,
     pub get_requests: AtomicU64,
     pub bytes_requested: AtomicU64,
     pub bytes_transferred: AtomicU64,
@@ -333,7 +333,7 @@ impl ObjectStoreMetrics {
     }
 
     pub(crate) fn lifetime_reads(&self) -> (u64, u64) {
-        let retired = self.retired_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = self.retired_reads.lock();
         (
             retired.0 + self.get_requests.load(Ordering::Relaxed),
             retired.1 + self.bytes_transferred.load(Ordering::Relaxed),
@@ -342,7 +342,7 @@ impl ObjectStoreMetrics {
 
     pub fn reset(&self) {
         {
-            let mut retired = self.retired_reads.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired_reads.lock();
             retired.0 += self.get_requests.swap(0, Ordering::Relaxed);
             retired.1 += self.bytes_transferred.swap(0, Ordering::Relaxed);
         }
@@ -1207,10 +1207,7 @@ impl SmallColumnChunks {
     }
 
     fn cached(&self, start: u64, length: usize) -> Option<Bytes> {
-        let recent = self
-            .recent
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let recent = self.recent.lock();
         let (base, data, _) = recent.as_ref()?;
         let offset = usize::try_from(start.checked_sub(*base)?).ok()?;
         let end = offset.checked_add(length)?;
@@ -1290,10 +1287,7 @@ impl ObjectStoreChunkReader {
             .as_ref()
             .filter(|chunks| chunks.remaining(start) == Some(length))
         {
-            let mut recent = chunks
-                .recent
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut recent = chunks.recent.lock();
             *recent = None;
             if let Some(lease) = goose_vector::ContainerMemory::try_retain_buffer(
                 goose_vector::ContainerMemory::current(),

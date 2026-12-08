@@ -12,43 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
-use std::path::Path;
-use std::path::PathBuf;
-
-/// Removes the fixture directory when the test exits, including after a panic.
-pub struct TestDir(PathBuf);
-
-impl TestDir {
-    pub fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("goose-{label}-{}", goose_io::new_run_id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TestDir {
-    fn as_ref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Deref for TestDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../../../goose-test-utils/src/test_dir.rs"]
+mod test_dir;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +26,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+pub use test_dir::TestDir;
 
 pub fn make_batch(schema: &Schema, cols: Vec<Vec<ScalarValue>>) -> RowVector {
     assert_eq!(cols.len(), schema.fields().len());

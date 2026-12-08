@@ -414,13 +414,13 @@ impl KeyCache {
 struct Jwks {
     url: reqwest::Url,
     client: reqwest::Client,
-    cache: std::sync::RwLock<KeyCache>,
+    cache: parking_lot::RwLock<KeyCache>,
     refresh: Mutex<()>,
 }
 impl Jwks {
     // Outer None asks for a refresh. A cached miss is a definitive rejection.
     fn cached(&self, kid: Option<&str>, alg: &str) -> Option<Option<Arc<Jwk>>> {
-        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let cache = self.cache.read();
         if let Some(key) = cache.lookup(kid, alg) {
             return Some(Some(key));
         }
@@ -444,7 +444,7 @@ impl Jwks {
             return key;
         }
         let keys = self.fetch().await;
-        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.write();
         cache.attempted = Some(Instant::now());
         cache.keys = keys?;
         cache.loaded = cache.attempted;
@@ -559,7 +559,7 @@ mod tests {
         let signing = Arc::new(Jwk(serde_json::json!({"kid":"a","kty":"RSA","use":"sig"})));
         let encryption = Arc::new(Jwk(serde_json::json!({"kid":"a","kty":"RSA","use":"enc"})));
         {
-            let mut cache = jwks.cache.write().unwrap();
+            let mut cache = jwks.cache.write();
             cache.keys = vec![signing.clone(), encryption];
             cache.loaded = Some(Instant::now());
         }

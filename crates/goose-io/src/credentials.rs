@@ -170,22 +170,7 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 /// (`%2F`, `%5C`), NUL bytes (`%00`), invalid escapes, non-UTF-8 bytes, and traversal segments
 /// (`.` / `..`).
 pub(crate) fn decode_safe_uri_segment(seg: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(seg.len());
-    let mut bytes = seg.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().and_then(|c| (c as char).to_digit(16))?;
-            let lo = bytes.next().and_then(|c| (c as char).to_digit(16))?;
-            let decoded = (hi * 16 + lo) as u8;
-            if matches!(decoded, 0 | b'/' | b'\\') {
-                return None;
-            }
-            out.push(decoded);
-        } else {
-            out.push(b);
-        }
-    }
-    let s = String::from_utf8(out).ok()?;
+    let s = crate::percent::decode_strict(seg, &[0, b'/', b'\\']).ok()?;
     if s == "." || s == ".." {
         return None;
     }

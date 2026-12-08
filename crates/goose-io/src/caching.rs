@@ -23,7 +23,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -41,6 +40,7 @@ use cache2::RuntimeOptions;
 use cache2::StorageOptions;
 use fastant::Instant;
 use goose_ir::ErrorCode;
+use parking_lot::Mutex;
 use refill::ScanRefill;
 use serde::Deserialize;
 use serde::Serialize;
@@ -291,10 +291,7 @@ impl LocalFileStore {
     fn open_pread(&self, path: &Path) -> exn::Result<crate::PreadFile, IoError> {
         let (_, ver) = file_version(path)?;
         {
-            let guard = self
-                .handles
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = self.handles.lock();
             if let Some((cached_ver, pread)) = guard.get(path) {
                 if *cached_ver == ver {
                     return Ok(pread.clone());
@@ -302,10 +299,7 @@ impl LocalFileStore {
             }
         }
         let pread = crate::PreadFile::open(path)?;
-        let mut guard = self
-            .handles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.handles.lock();
         if guard.len() >= 256 && !guard.contains_key(path) {
             guard.clear();
         }
@@ -504,10 +498,7 @@ impl Drop for Leader {
                 "Concurrent object-cache fill was cancelled",
             )));
         }
-        self.table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        self.table.lock().remove(&self.key);
     }
 }
 const MAX_VERSION_LEASES: usize = 4096;
@@ -884,10 +875,7 @@ impl CachingObjectStore {
             return (None, None);
         };
         let key = Self::lease_key(key, namespace);
-        let leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let leases = self.leases.lock();
         let hit = leases
             .entries
             .get(&key)
@@ -915,10 +903,7 @@ impl CachingObjectStore {
             sampled,
             generation,
         } = probe;
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut leases = self.leases.lock();
         // A mutation or newer probe must not be overwritten by an older answer.
         if leases.generation == generation
             && sampled.elapsed() < ttl
@@ -966,10 +951,7 @@ impl CachingObjectStore {
 
     pub fn invalidate_version(&self, key: &str) {
         let location = invalidation_location(key);
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut leases = self.leases.lock();
         leases.generation = leases.generation.wrapping_add(1);
         leases
             .entries
@@ -979,10 +961,7 @@ impl CachingObjectStore {
     pub fn invalidate_version_prefix(&self, key: &str) {
         let location = invalidation_location(key);
         let prefix = location.trim_end_matches('/');
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut leases = self.leases.lock();
         leases.generation = leases.generation.wrapping_add(1);
         leases.entries.retain(|candidate, _| {
             candidate.location != prefix
@@ -1174,10 +1153,7 @@ impl CachingObjectStore {
         let mut leaders = Vec::new();
         let mut waiting = BTreeMap::new();
         {
-            let mut flights = self
-                .flights
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut flights = self.flights.lock();
             for (index, key) in blocks {
                 let f = flights.entry(key.clone()).or_insert_with(|| {
                     let flight = Arc::new(Flight {
@@ -1591,7 +1567,6 @@ pub fn process_cache() -> Option<Arc<CachingObjectStore>> {
     let cache = crate::IoGlobalContext::current()
         .object_cache
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()?;
     Some(if REPLAY_SOURCE.try_with(|_| ()).is_ok() {
         cache.view(cache.inner.clone(), false)
@@ -1621,10 +1596,7 @@ pub fn wrap_with_process_cache(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectSto
 }
 pub fn install_process_cache(cache: Arc<CachingObjectStore>) -> exn::Result<(), IoError> {
     let context = crate::IoGlobalContext::current();
-    let mut slot = context
-        .object_cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = context.object_cache.write();
     if slot.is_some() {
         return Err(exn::Exn::new(IoError::transport(
             "Process cache already open",
@@ -1638,7 +1610,6 @@ pub async fn close_process_cache() -> exn::Result<(), IoError> {
     let cache = crate::IoGlobalContext::current()
         .object_cache
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(c) = cache {
         c.close_warm().await?
@@ -1792,7 +1763,6 @@ mod tests {
                 if cache
                     .flights
                     .lock()
-                    .unwrap()
                     .values()
                     .any(|flight| Arc::strong_count(flight) > 3)
                 {
@@ -2137,7 +2107,7 @@ mod tests {
             let _deadline = goose_vector::QueryDeadline::after_ms(Some(30)).enter();
             assert_eq!(read().await.unwrap_err().code, ErrorCode::Cancelled);
         }
-        assert!(cache.flights.lock().unwrap().is_empty());
+        assert!(cache.flights.lock().is_empty());
         drop(stalled);
         // A working-set fill waits for credits for its group, even when one
         // cache block is free. Fragmented optional writes still use that credit.
@@ -2154,7 +2124,6 @@ mod tests {
             assert!(cache
                 .flights
                 .lock()
-                .unwrap()
                 .values()
                 .all(|flight| flight.result.get().is_none()));
             drop((held, publish));
@@ -2197,15 +2166,15 @@ mod tests {
         cache.get_range("scan", 0, 2 * block).await.unwrap();
         assert_eq!(cache.refill.bytes.available_permits(), 0);
         assert_eq!(cache.refill.slots.available_permits(), 0);
-        assert_eq!(cache.flights.lock().unwrap().len(), 1);
+        assert_eq!(cache.flights.lock().len(), 1);
         let gets = inner.gets.load(Ordering::Relaxed);
         cache.get_range("scan", 0, 1).await.unwrap();
         cache.get_range("scan", block as u64, 1).await.unwrap();
         assert_eq!(inner.gets.load(Ordering::Relaxed), gets + 1);
-        assert_eq!(cache.flights.lock().unwrap().len(), 1);
+        assert_eq!(cache.flights.lock().len(), 1);
         drop((publish, slots, bytes));
         cache.close_warm().await.unwrap();
-        assert!(cache.flights.lock().unwrap().is_empty());
+        assert!(cache.flights.lock().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

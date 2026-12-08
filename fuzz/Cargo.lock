@@ -1084,6 +1084,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sql",
  "goose-vector",
+ "parking_lot 0.13.0",
  "tikv-jemallocator",
 ]
 
@@ -1156,6 +1157,7 @@ dependencies = [
  "lz4_flex",
  "opendal",
  "opendal-http-transport-reqwest",
+ "parking_lot 0.13.0",
  "parquet",
  "quick-xml",
  "reqsign-aliyun-oss",
@@ -1215,6 +1217,7 @@ dependencies = [
  "goose-sql",
  "goose-vector",
  "stacksafe",
+ "tempfile",
 ]
 
 [[package]]
@@ -3401,6 +3404,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

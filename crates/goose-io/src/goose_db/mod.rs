@@ -923,7 +923,7 @@ struct CachedCatalog {
 }
 
 #[derive(Default)]
-struct CatalogCache(std::sync::Mutex<Option<CachedCatalog>>);
+struct CatalogCache(parking_lot::Mutex<Option<CachedCatalog>>);
 
 impl CatalogCache {
     fn inspect(
@@ -947,12 +947,10 @@ impl CatalogCache {
         let mut slots = [0; ROOT_SLOTS * ROOT_BYTES];
         file.read_exact_at(0, &mut slots)?;
         let cache = goose_ir::GlobalContext::current().extension_or_init(|_| Self::default());
-        if let Some(entry) = cache
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .filter(|entry| entry.path == location && entry.version == key && entry.slots == slots)
+        if let Some(entry) =
+            cache.0.lock().as_ref().filter(|entry| {
+                entry.path == location && entry.version == key && entry.slots == slots
+            })
         {
             return Ok(entry.parsed.clone());
         }
@@ -961,7 +959,7 @@ impl CatalogCache {
             && version() == Some(key)
             && goose_vector::ContainerMemory::current().is_none()
         {
-            *cache.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedCatalog {
+            *cache.0.lock() = Some(CachedCatalog {
                 path: location.into(),
                 version: key,
                 slots,
@@ -1206,7 +1204,7 @@ impl GooseDb {
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
-            scratch_pool: std::sync::Mutex::new(Vec::new()),
+            scratch_pool: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -1895,7 +1893,7 @@ pub struct GooseTableSource {
     stats_cache: Vec<OnceLock<Option<goose_ir::ColumnStatistics>>>,
     ndv_cache: Vec<OnceLock<Option<CachedNdv>>>,
     sorted_bounds_cache: Vec<OnceLock<Option<SortedStripeBounds>>>,
-    scratch_pool: std::sync::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
+    scratch_pool: parking_lot::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
 }
 
 /// Immutable per-column stripe metadata (`PGI1` page index, dictionary, FSST table, and raw
@@ -1913,7 +1911,7 @@ struct SharedColMeta {
 }
 
 struct SharedStripeMeta {
-    cols: std::sync::Mutex<Vec<Option<Arc<SharedColMeta>>>>,
+    cols: parking_lot::Mutex<Vec<Option<Arc<SharedColMeta>>>>,
     remaining_morsels: std::sync::atomic::AtomicUsize,
 }
 
@@ -1968,11 +1966,7 @@ impl GooseMorsel {
                 ) {
                     Ok(_) => {
                         if cur == 1 {
-                            shared
-                                .cols
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .fill(None);
+                            shared.cols.lock().fill(None);
                         }
                         break;
                     }
@@ -2153,7 +2147,7 @@ impl GooseTableSource {
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
-            scratch_pool: std::sync::Mutex::new(Vec::new()),
+            scratch_pool: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -2373,7 +2367,7 @@ impl GooseTableSource {
         prefetch_data: bool,
         prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
     ) -> Result<Vec<(usize, Arc<SharedColMeta>)>, IoError> {
-        let mut guard = shared.cols.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shared.cols.lock();
         let mut missing = Vec::new();
         for &i in col_indices {
             if guard[i].is_none() {
@@ -2797,13 +2791,13 @@ impl GooseTableSource {
         }
 
         struct PooledStripeState<'a> {
-            pool: &'a std::sync::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
+            pool: &'a parking_lot::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
             state: Option<(PageDecodeScratch, V2StripeDecomp)>,
         }
         impl Drop for PooledStripeState<'_> {
             fn drop(&mut self) {
                 if let Some(st) = self.state.take() {
-                    self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(st);
+                    self.pool.lock().push(st);
                 }
             }
         }
@@ -2812,7 +2806,6 @@ impl GooseTableSource {
             state: Some(
                 self.scratch_pool
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .pop()
                     .unwrap_or_else(|| (PageDecodeScratch::new(), V2StripeDecomp::new())),
             ),
@@ -4372,7 +4365,7 @@ impl TableSource for GooseTableSource {
             if let (Some(stride), Some(p_cnt)) = (split_stride, s.split_pages) {
                 if p_cnt > stride {
                     let shared_meta = Arc::new(SharedStripeMeta {
-                        cols: std::sync::Mutex::new(vec![None; needed.len()]),
+                        cols: parking_lot::Mutex::new(vec![None; needed.len()]),
                         remaining_morsels: std::sync::atomic::AtomicUsize::new(morsel_count),
                     });
                     let mut p_start = 0usize;

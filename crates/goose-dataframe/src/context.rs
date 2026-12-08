@@ -126,7 +126,7 @@ pub struct SessionContext {
     catalog_revision: u64,
     inherited_revision: Option<u64>,
     pub(crate) format_registry: Arc<goose_io::FormatRegistry>,
-    adhoc_sources: std::sync::RwLock<HashMap<String, Arc<dyn TableSource>>>,
+    adhoc_sources: parking_lot::RwLock<HashMap<String, Arc<dyn TableSource>>>,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
     location_policy: goose_io::LocationPolicy,
     sink_targets: HashMap<String, SinkTableTarget>,
@@ -500,13 +500,10 @@ impl SessionContext {
         if is_information_schema_table(name) {
             return None;
         }
-        self.catalog.get(name).cloned().or_else(|| {
-            self.adhoc_sources
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(name)
-                .cloned()
-        })
+        self.catalog
+            .get(name)
+            .cloned()
+            .or_else(|| self.adhoc_sources.read().get(name).cloned())
     }
 }
 
@@ -591,7 +588,7 @@ impl SessionContext {
             catalog_revision: 0,
             inherited_revision: None,
             format_registry: Arc::default(),
-            adhoc_sources: std::sync::RwLock::new(HashMap::new()),
+            adhoc_sources: parking_lot::RwLock::new(HashMap::new()),
             default_storage_credentials: Default::default(),
             location_policy: Default::default(),
             sink_targets: HashMap::new(),

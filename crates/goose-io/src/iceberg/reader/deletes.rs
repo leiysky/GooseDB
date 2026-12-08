@@ -402,7 +402,7 @@ impl IcebergTableSource {
     ) -> exn::Result<Arc<RoaringTreemap>, IoError> {
         let cache_key = (dv_key.to_owned(), offset, size);
         {
-            let guard = self.delete_cache.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.delete_cache.read();
             if let Some(bm) = guard.dv_bitmaps.get(&cache_key) {
                 return Ok(Arc::clone(bm));
             }
@@ -414,7 +414,7 @@ impl IcebergTableSource {
         };
         self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
         let arc = Arc::new(bm);
-        let mut guard = self.delete_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.delete_cache.write();
         let entry = guard
             .dv_bitmaps
             .entry(cache_key)
@@ -427,7 +427,7 @@ impl IcebergTableSource {
         del_key: &str,
     ) -> exn::Result<Arc<HashMap<String, RoaringTreemap>>, IoError> {
         {
-            let guard = self.delete_cache.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.delete_cache.read();
             if let Some(map) = guard.pos_delete_files.get(del_key) {
                 return Ok(Arc::clone(map));
             }
@@ -483,7 +483,7 @@ impl IcebergTableSource {
         }
         self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
         let arc = Arc::new(per_file);
-        let mut guard = self.delete_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.delete_cache.write();
         let entry = guard
             .pos_delete_files
             .entry(del_key.to_owned())
@@ -522,7 +522,7 @@ impl IcebergTableSource {
     ) -> exn::Result<Arc<EqualityDeleteSet>, IoError> {
         let cache_key = (del_key.to_owned(), equality_ids.to_vec());
         {
-            let guard = self.delete_cache.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.delete_cache.read();
             if let Some(eq) = guard.eq_delete_files.get(&cache_key) {
                 return Ok(Arc::clone(eq));
             }
@@ -581,7 +581,7 @@ impl IcebergTableSource {
             equality_ids: equality_ids.to_vec(),
             deleted_keys,
         });
-        let mut guard = self.delete_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.delete_cache.write();
         let entry = guard
             .eq_delete_files
             .entry(cache_key)

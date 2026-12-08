@@ -71,6 +71,7 @@ opendal = { workspace = true, features = [
   "services-s3",
 ] }
 opendal-http-transport-reqwest = { workspace = true }
+parking_lot = { workspace = true }
 parquet = { workspace = true }
 quick-xml = { version = "0.42", features = ["serialize"] }
 # Pin to the reqsign versions used by OpenDAL S3; upgrade these together.

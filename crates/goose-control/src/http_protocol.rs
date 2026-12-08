@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
+use goose_io::percent;
 use serde::Serialize;
 use serde_json::json;
 use tokio::io::AsyncRead;
@@ -24,8 +25,6 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::http_server::percent_decode_path;
-use crate::http_server::percent_decode_query;
 use crate::ControlError;
 
 pub(super) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -228,7 +227,7 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let raw_path = raw_path_str.to_owned();
 
-    let path = percent_decode_path(&raw_path);
+    let path = percent::decode_lossy(&raw_path);
     let mut query = HashMap::new();
     if let Some(qs) = raw_query_str {
         for pair in qs.split('&') {
@@ -237,10 +236,13 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
             }
             match pair.split_once('=') {
                 Some((k, v)) => {
-                    query.insert(percent_decode_query(k), percent_decode_query(v));
+                    query.insert(
+                        percent::decode_query_lossy(k),
+                        percent::decode_query_lossy(v),
+                    );
                 }
                 None => {
-                    query.insert(percent_decode_query(pair), String::new());
+                    query.insert(percent::decode_query_lossy(pair), String::new());
                 }
             }
         }

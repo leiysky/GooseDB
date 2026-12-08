@@ -708,7 +708,7 @@ where
         return Ok(());
     }
     let next_shard = std::sync::atomic::AtomicUsize::new(0);
-    let err_slot: std::sync::Mutex<Option<exn::Exn<BenchError>>> = std::sync::Mutex::new(None);
+    let err_slot: parking_lot::Mutex<Option<exn::Exn<BenchError>>> = parking_lot::Mutex::new(None);
     let f_ref = &f;
     let next_ref = &next_shard;
     let err_ref = &err_slot;
@@ -719,11 +719,11 @@ where
                 if s >= shards {
                     break;
                 }
-                if err_ref.lock().unwrap().is_some() {
+                if err_ref.lock().is_some() {
                     break;
                 }
                 if let Err(e) = f_ref(s) {
-                    let mut guard = err_ref.lock().unwrap();
+                    let mut guard = err_ref.lock();
                     if guard.is_none() {
                         *guard = Some(e);
                     }
@@ -732,7 +732,7 @@ where
             });
         }
     });
-    if let Some(e) = err_slot.into_inner().unwrap() {
+    if let Some(e) = err_slot.into_inner() {
         return Err(e);
     }
     Ok(())

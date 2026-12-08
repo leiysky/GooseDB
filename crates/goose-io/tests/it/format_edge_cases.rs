@@ -54,27 +54,17 @@ mod parquet_files {
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
 
-    /// Removes its directory when the test exits, including after a panic.
-    struct Scratch(PathBuf);
+    use crate::common::TestDir;
+
+    struct Scratch(TestDir);
 
     impl Scratch {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "goose-parquet-edge-{label}-{}",
-                goose_io::new_run_id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(TestDir::new(&format!("parquet-edge-{label}")))
         }
 
         fn file(&self, name: &str) -> PathBuf {
             self.0.join(name)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2481,15 +2471,16 @@ mod text_files {
     use goose_vector::ScanMorsels;
     use goose_vector::Vector;
 
+    use crate::common::TestDir;
+
     type Rows = Vec<Vec<ScalarValue>>;
 
-    struct TestDir(PathBuf, std::cell::Cell<usize>);
+    /// Scratch directory that names each written input uniquely.
+    struct TextInputs(TestDir, std::cell::Cell<usize>);
 
-    impl TestDir {
+    impl TextInputs {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("goose-text-edges-{}", new_run_id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path, Default::default())
+            Self(TestDir::new("text-edges"), Default::default())
         }
 
         /// Every input gets a fresh path, so no cached schema sample can describe older bytes.
@@ -2499,12 +2490,6 @@ mod text_files {
                 .join(format!("{}_{name}", self.1.replace(self.1.get() + 1)));
             std::fs::write(&path, bytes).unwrap();
             path
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2663,7 +2648,7 @@ mod text_files {
 
     #[test]
     fn csv_line_endings_bom_and_multiline_quotes_survive_every_split() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         for terminator in ["\n", "\r\n", "\r"] {
             let mut body = String::new();
             let mut expected = Rows::new();
@@ -2712,7 +2697,7 @@ mod text_files {
 
     #[test]
     fn degenerate_text_inputs_fail_cleanly_or_yield_no_rows() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         for (name, bytes) in [
             ("empty.csv", &b""[..]),
             ("bom.csv", b"\xef\xbb\xbf"),
@@ -2776,7 +2761,7 @@ mod text_files {
 
     #[test]
     fn invalid_utf8_is_reported_or_skipped_never_replaced() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         let cases: [(&str, TextFormat, &[u8]); 4] = [
             ("plain.csv", TextFormat::Csv, b"id,name\n1,ok\n2,\xff\xfe\n3,fine\n"),
             (
@@ -2823,7 +2808,7 @@ mod text_files {
 
     #[test]
     fn csv_quotes_distinguish_empty_strings_from_nulls_and_reject_ragged_rows() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         let body = "id,txt,num\n\
             1,\"a \"\"quoted\"\" word\",10\n\
             2,\"comma, inside\",\n\
@@ -2913,7 +2898,7 @@ mod text_files {
 
     #[test]
     fn numeric_inference_widens_or_rejects_and_never_wraps() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         let f = ScalarValue::Float64;
         // (CSV cells, JSON values, CSV type and values, JSON type and values)
         let cases: Vec<(&[&str], DataType, Vec<ScalarValue>)> = vec![
@@ -3085,7 +3070,7 @@ mod text_files {
 
     #[test]
     fn deeply_nested_json_is_rejected_or_preserved_on_a_small_stack() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         for depth in [500, 1000, 2000] {
             for (open_char, close_char) in [('[', ']'), ('{', '}')] {
                 let deep = nested(depth, open_char, close_char);
@@ -3152,7 +3137,7 @@ mod text_files {
 
     #[test]
     fn json_framing_keys_and_escapes_follow_one_record_model() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         let long = "é".repeat(70_000);
         let records = [
             format!("{{\"id\":1,\"s\":\"{long}\",\"m\":1}}"),
@@ -3269,7 +3254,7 @@ mod text_files {
 
     #[test]
     fn text_sinks_round_trip_escapes_nulls_and_float_signs() {
-        let dir = TestDir::new();
+        let dir = TextInputs::new();
         let strings = [
             Some("plain"),
             Some(""),

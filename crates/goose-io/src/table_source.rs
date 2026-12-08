@@ -81,7 +81,7 @@ struct FilterSample {
 
 #[derive(Debug, Default)]
 pub struct ColumnFilterFeedback {
-    sample: std::sync::Mutex<FilterSample>,
+    sample: parking_lot::Mutex<FilterSample>,
     throttled: AtomicBool,
     calls: AtomicU64,
 }
@@ -134,7 +134,7 @@ impl AdaptiveFilterFeedback {
         if rows_in == 0 {
             return;
         }
-        let mut sample = c.sample.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sample = c.sample.lock();
         if sample.rows_in >= Self::DISABLE_WARMUP_ROWS {
             sample.rows_in /= 2;
             sample.rows_out /= 2;
@@ -166,7 +166,7 @@ impl AdaptiveFilterFeedback {
     #[inline]
     pub fn cost_per_eliminated_ns(&self, col_idx: usize) -> Option<u64> {
         let c = self.cols.get(col_idx)?;
-        let sample = c.sample.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = c.sample.lock();
         let rows_in = sample.rows_in;
         if rows_in < Self::REORDER_WARMUP_ROWS {
             return None;

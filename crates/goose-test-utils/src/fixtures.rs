@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
@@ -32,6 +29,7 @@ use goose_vector::VectorError;
 use goose_vector::WorkerStorageProvider;
 
 use crate::sql_fixture::SqlFixture;
+pub use crate::test_dir::TestDir;
 
 /// Deterministic SplitMix64 PRNG shared across test generators and benchmark drivers.
 pub struct SplitMixRng(u64);
@@ -111,40 +109,6 @@ pub fn concat_batches_to_rows(
     Ok((0..combined.num_rows)
         .map(|r| combined.get_row(r))
         .collect())
-}
-
-/// Removes the fixture directory when the test exits, including after a panic.
-pub struct TestDir(PathBuf);
-
-impl TestDir {
-    pub fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("goose-{label}-{}", goose_io::new_run_id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TestDir {
-    fn as_ref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Deref for TestDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 pub fn format_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {

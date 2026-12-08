@@ -29,22 +29,6 @@ use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("goose-db-test-{}", new_run_id()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
     let vectors = schema
         .fields
@@ -77,10 +61,10 @@ fn scan(source: &GooseTableSource) -> Vec<RowVector> {
 
 #[test]
 fn opening_an_existing_database_needs_no_sibling_write_lock() {
-    let dir = TestDir::new();
-    let path = dir.0.join("existing.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.goose");
     GooseDb::open_or_create_local(&path).unwrap();
-    std::fs::create_dir(dir.0.join(".goose-lock-existing.goose")).unwrap();
+    std::fs::create_dir(dir.path().join(".goose-lock-existing.goose")).unwrap();
     let db = GooseDb::open_or_create_local(&path).unwrap();
     assert!(db.tables().unwrap().is_empty());
 }
@@ -112,8 +96,8 @@ fn all_types_nulls_and_empty_tables() {
         .map(|v| vec![v.clone(), ScalarValue::Null(v.data_type())])
         .collect();
     let data = batch(&schema, &columns);
-    let dir = TestDir::new();
-    let path = dir.0.join("types.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("types.goose");
     GooseDb::open_or_create_local(&path).unwrap();
     GooseDb::append_batches(&path, "rows", &schema, std::slice::from_ref(&data)).unwrap();
     GooseDb::create_table(&path, "empty", &schema).unwrap();
@@ -133,8 +117,8 @@ fn all_types_nulls_and_empty_tables() {
 
 #[test]
 fn file_writer_replaces_an_existing_file_only_after_finish() {
-    let dir = TestDir::new();
-    let path = dir.0.join("atomic.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("atomic.goose");
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let write = |values: &[i64], finish: bool| {
         let mut writer = GooseFileWriter::create(&path).unwrap();
@@ -148,7 +132,7 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
         }
     };
     let entries = || {
-        let mut names: Vec<_> = std::fs::read_dir(&dir.0)
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
@@ -188,8 +172,8 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
 
 #[test]
 fn projected_remote_ranges_and_stage_pruning() {
-    let dir = TestDir::new();
-    let path = dir.0.join("remote.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote.goose");
     let key = path.to_string_lossy();
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -248,8 +232,8 @@ fn projected_remote_ranges_and_stage_pruning() {
 fn torn_tail_slot_fallback_and_append_recovery() {
     let context = goose_ir::GlobalContext::builder_from_host().build();
     let _guard = context.enter();
-    let dir = TestDir::new();
-    let path = dir.0.join("recovery.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recovery.goose");
     let first = ints(&[1, 2]);
     GooseDb::append_batches(&path, "data", &first.schema, std::slice::from_ref(&first)).unwrap();
     let before = inspect(&path).root;
@@ -265,7 +249,7 @@ fn torn_tail_slot_fallback_and_append_recovery() {
     file.write_all(&[0; ROOT_BYTES]).unwrap();
     // Model a filesystem where both writes landed in the same timestamp tick.
     let cache = context.extension_or_init(|_| CatalogCache::default());
-    cache.0.lock().unwrap().as_mut().unwrap().version =
+    cache.0.lock().as_mut().unwrap().version =
         crate::caching::metadata_version(&file.metadata().unwrap()).unwrap();
     assert_eq!(inspect(&path).root, before);
     let replacement = ints(&[9]);
@@ -287,8 +271,8 @@ fn torn_tail_slot_fallback_and_append_recovery() {
 
 #[test]
 fn fragments_commit_and_compaction_preserve_named_tables() {
-    let dir = TestDir::new();
-    let path = dir.0.join("database.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("database.goose");
     let first = ints(&[1, 2]);
     let mut config = SinkConfig::new(&path);
     config.table_name = Some("target".into());
@@ -430,8 +414,8 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
         ("zstd(22)", PageCodec::Zstd),
     ] {
         for encoding in ["plain", "frame", "byte_stream_split"] {
-            let dir = TestDir::new();
-            let path = dir.0.join("codec.goose");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("codec.goose");
             let data = ints(&(0..16384).map(|n| n / 8).collect::<Vec<_>>());
             let db = write_with_options(&path, &data, &[("id", Some(encoding), Some(name))]);
             let chunk = first_chunk(&db, 0);
@@ -468,7 +452,7 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
 
 #[test]
 fn zstd_level_reaches_page_compressor() {
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let text: Vec<ScalarValue> = (0..8192)
         .map(|_| {
@@ -482,7 +466,7 @@ fn zstd_level_reaches_page_compressor() {
     let sizes: Vec<u64> = ["zstd(1)", "zstd(19)"]
         .into_iter()
         .map(|codec| {
-            let path = dir.0.join(format!("{codec}.goose"));
+            let path = dir.path().join(format!("{codec}.goose"));
             let db = write_with_options(&path, &data, &[("v", Some("plain"), Some(codec))]);
             let chunk = first_chunk(&db, 0);
             assert!(read_page_index(&path, &chunk)
@@ -507,7 +491,7 @@ fn mount_frame(payload: &[u8]) -> RowVector {
 
 #[test]
 fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let cases = [
         (
             one_column(
@@ -536,7 +520,7 @@ fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
         ),
     ];
     for (data, bounds) in cases {
-        let path = dir.0.join("frame.goose");
+        let path = dir.path().join("frame.goose");
         let db = write_with_options(&path, &data, &[("v", Some("frame"), None)]);
         let chunk = first_chunk(&db, 0);
         assert!(read_page_index(&path, &chunk)
@@ -605,7 +589,7 @@ fn integer_encodings_only_accept_int64_backed_types() {
 
 #[test]
 fn explicit_integer_encodings_write_their_page_encoding() {
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let values: Vec<i64> = (0..8192).map(|n| -1_000_000_000 - (n % 700) * 3).collect();
     let data = ints(&values);
     for (name, expected) in [
@@ -616,7 +600,7 @@ fn explicit_integer_encodings_write_their_page_encoding() {
         ("plain", PageEncoding::Plain),
         ("dictionary", PageEncoding::DictBitPack),
     ] {
-        let path = dir.0.join(format!("{name}.goose"));
+        let path = dir.path().join(format!("{name}.goose"));
         let db = write_with_options(&path, &data, &[("id", Some(name), None)]);
         let index = read_page_index(&path, &first_chunk(&db, 0));
         assert!(
@@ -736,8 +720,8 @@ fn remote_dict_scan(path: &Path, filter: Expr) -> (usize, usize, u64, u64) {
 
 #[test]
 fn all_false_dictionary_mask_skips_every_data_page() {
-    let dir = TestDir::new();
-    let path = dir.0.join("dict.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dict.goose");
     let cycle: &[&str] = &["AIR", "RAIL", "SHIP"];
     let (db, nulls) = dict_mask_table(&path, &[Some(cycle); 4]);
     let flag = first_chunk(&db, 0);
@@ -776,8 +760,8 @@ fn all_false_dictionary_mask_skips_every_data_page() {
 
 #[test]
 fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
-    let dir = TestDir::new();
-    let path = dir.0.join("mixed.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.goose");
     let cycle: &[&str] = &["AIR", "RAIL", "SHIP"];
     let (db, nulls) = dict_mask_table(&path, &[Some(&["SHIP"]), Some(cycle), None, Some(cycle)]);
     let flag = first_chunk(&db, 0);
@@ -810,8 +794,8 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
 #[test]
 fn compact_encodings_charge_logical_bytes_before_decode() {
     for name in ["rle", "for", "frame"] {
-        let dir = TestDir::new();
-        let path = dir.0.join("budget.goose");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.goose");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let vector = Arc::new(Vector::new_constant(ScalarValue::Int64(42), 40_000));
         let data = RowVector::new(schema.clone(), vec![vector]).unwrap();
@@ -865,8 +849,8 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
 
     // Multi-page stripe whose total logical bytes exceed `max_window_bytes` must still stream
     // cleanly when each decoded page fits within the window.
-    let dir = TestDir::new();
-    let path = dir.0.join("multi_page_window.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi_page_window.goose");
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let rows = 16_384usize; // 4 pages of 4,096 rows = 131,072 logical bytes, 32,768 B/page
     let batch = RowVector::new(
@@ -892,8 +876,8 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
 
 #[test]
 fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
-    let dir = TestDir::new();
-    let path = dir.0.join("sizes.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sizes.goose");
     let make_const = |ty: DataType, value, rows| {
         let schema = Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
         RowVector::new(schema, vec![Arc::new(Vector::new_constant(value, rows))]).unwrap()
@@ -944,7 +928,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     fragment
         .write_batch(&narrow.slice(150_000, narrow.num_rows - 150_000))
         .unwrap();
-    let path = dir.0.join("exact.goose");
+    let path = dir.path().join("exact.goose");
     std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
     let db = inspect(&path);
     let tv = db.catalog.table("data").unwrap();
@@ -956,7 +940,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
         .with_exact_rows(Some(1_048_577))
         .is_err());
 
-    let report = compact_goose_db(dir.0.join("sizes.goose"), true).unwrap();
+    let report = compact_goose_db(dir.path().join("sizes.goose"), true).unwrap();
     assert_eq!(report.tables, 4);
     assert_eq!(report.stripes_after, 11);
 }
@@ -997,7 +981,7 @@ fn native_types_round_trip_in_goose_encodings() {
         ),
         (DataType::Binary, binary(255), binary(128)),
     ];
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     for (ty, min, max) in cases {
         let schema = Schema::new(vec![Field::new("v", ty.clone(), true)]);
         let mut values = vec![min; 96];
@@ -1033,7 +1017,7 @@ fn native_types_round_trip_in_goose_encodings() {
             )
             .unwrap();
             fragment.write_batch(&expected).unwrap();
-            let path = dir.0.join("encoded.goose");
+            let path = dir.path().join("encoded.goose");
             std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
             let src = inspect(&path).open_table("data", None).unwrap();
             assert_eq!(src.schema(), &schema);
@@ -1052,8 +1036,8 @@ fn native_types_round_trip_in_goose_encodings() {
 
 #[test]
 fn catalog_deltas_bound_history_and_checkpoint_without_rewriting_data() {
-    let dir = TestDir::new();
-    let path = dir.0.join("history.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.goose");
     GooseDb::open_or_create_local(&path).unwrap();
     let limit = catalog::MAX_CATALOG_DELTA_CHAIN;
     let keeper = ints(&[-1]);
@@ -1094,8 +1078,8 @@ fn catalog_deltas_bound_history_and_checkpoint_without_rewriting_data() {
 
 #[test]
 fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
-    let dir = TestDir::new();
-    let path = dir.0.join("catalog-no-rollback.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog-no-rollback.goose");
     let first = ints(&[27]);
     GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
     let second = ints(&[42]);
@@ -1112,7 +1096,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
     //    old inode open, so the replacement cannot reuse its inode number.
     let mut raw = std::fs::read(&path).unwrap();
     raw[gen2.root.catalog_offset as usize] ^= 0xFF;
-    let replacement = dir.0.join("catalog-no-rollback.goose.corrupt");
+    let replacement = dir.path().join("catalog-no-rollback.goose.corrupt");
     std::fs::write(&replacement, raw).unwrap();
     std::fs::rename(&replacement, &path).unwrap();
     let open_err =
@@ -1132,7 +1116,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
 
     // 2. A valid-CRC gen 2 commit with an unsupported/malformed FlatBuffers payload MUST NOT
     //    silently roll back to stale gen 1.
-    let path_fatal = dir.0.join("catalog-fatal.goose");
+    let path_fatal = dir.path().join("catalog-fatal.goose");
     GooseDb::append_batches(
         &path_fatal,
         "t",
@@ -1163,7 +1147,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
 
     // 3. Truncating a file shorter than the newest valid-CRC root's `committed_len` MUST fail
     //    fatally on open and append, leaving file length untouched (never rolling back to gen 1).
-    let path_trunc = dir.0.join("truncated-gen2.goose");
+    let path_trunc = dir.path().join("truncated-gen2.goose");
     GooseDb::append_batches(
         &path_trunc,
         "t",
@@ -1202,7 +1186,7 @@ fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
 
     // 4. Writing a valid-CRC root into the wrong header slot MUST fail fatally on open and append,
     //    leaving file length untouched.
-    let path_wrong_slot = dir.0.join("wrong-slot.goose");
+    let path_wrong_slot = dir.path().join("wrong-slot.goose");
     GooseDb::append_batches(
         &path_wrong_slot,
         "t",
@@ -1269,8 +1253,10 @@ fn inspect_err(path: &Path, context: &str) -> exn::Exn<IoError> {
 
 #[test]
 fn reader_that_observed_a_shorter_file_reopens_after_a_concurrent_commit() {
-    let dir = TestDir::new();
-    let path = std::fs::canonicalize(&dir.0).unwrap().join("growing.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("growing.goose");
     let first = ints(&[1]);
     GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
     // The reader takes the file length, then a writer commits before it reads the root slots.
@@ -1296,7 +1282,7 @@ fn reader_that_observed_a_shorter_file_reopens_after_a_concurrent_commit() {
     // inode (`db` keeps the old one open) so the process catalog cache cannot serve it.
     let mut raw = std::fs::read(&path).unwrap();
     raw[db.root.catalog_offset as usize] ^= 0xFF;
-    let corrupted = dir.0.join("growing.goose.corrupt");
+    let corrupted = dir.path().join("growing.goose.corrupt");
     std::fs::write(&corrupted, raw).unwrap();
     std::fs::rename(&corrupted, &path).unwrap();
     let (reader, len) = LocationReader::open_local(&path).unwrap();
@@ -1308,10 +1294,10 @@ fn reader_that_observed_a_shorter_file_reopens_after_a_concurrent_commit() {
 
 #[test]
 fn catalog_row_counts_must_match_their_stripes() {
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let data = ints(&[1, 2, 3]);
     let create = |name: &str| {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         GooseDb::append_batches(&path, "t", &data.schema, std::slice::from_ref(&data)).unwrap();
         path
     };
@@ -1371,8 +1357,8 @@ fn catalog_row_counts_must_match_their_stripes() {
 
 #[test]
 fn mistyped_stripe_bounds_fail_pruning_instead_of_dropping_rows() {
-    let dir = TestDir::new();
-    let path = dir.0.join("bounds.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounds.goose");
     let data = ints(&[1, 2, 3]);
     GooseDb::append_batches(&path, "t", &data.schema, std::slice::from_ref(&data)).unwrap();
     let mut owned = inspect(&path).catalog.materialize_owned().unwrap();
@@ -1392,8 +1378,8 @@ fn mistyped_stripe_bounds_fail_pruning_instead_of_dropping_rows() {
 
 #[test]
 fn auto_compaction_uses_thresholds_and_preserves_pinned_readers() {
-    let dir = TestDir::new();
-    let path = dir.0.join("automatic.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automatic.goose");
     let live = ints(&[3, 5, 8]);
     let old = ints(&(0..5_000).collect::<Vec<_>>());
     GooseDb::append_batches(&path, "keep", &live.schema, std::slice::from_ref(&live)).unwrap();
@@ -1452,8 +1438,8 @@ fn native_column_options_validate_schema() {
 
 #[test]
 fn native_reads_hidden_filter_before_payload_and_reopens_changed_generation() {
-    let dir = TestDir::new();
-    let path = dir.0.join("late.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late.goose");
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("body", DataType::Utf8, false),
@@ -1565,12 +1551,12 @@ fn compat_corpus_schema_and_batch() -> (Schema, RowVector) {
 
 #[test]
 fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
-    let dir = TestDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let original = ints(&[10, 20, 30]);
 
     // 1. Latest generation (slot 1, gen 2) has unknown incompat_features -> MUST reject, NEVER
     //    silently roll back to gen 1 in slot 0!
-    let incompat_path = dir.0.join("incompat.goose");
+    let incompat_path = dir.path().join("incompat.goose");
     GooseDb::append_batches(
         &incompat_path,
         "t",
@@ -1601,7 +1587,7 @@ fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
     );
 
     // 2. Unknown version in slot 1 MUST NOT silently roll back to gen 1 in slot 0.
-    let v99_slot1_path = dir.0.join("v99_slot1.goose");
+    let v99_slot1_path = dir.path().join("v99_slot1.goose");
     GooseDb::append_batches(
         &v99_slot1_path,
         "t",
@@ -1626,7 +1612,7 @@ fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
     assert!(err.message.contains("Unsupported Goose format version 99"));
 
     // 3. Non-zero reserved byte with valid CRC MUST fail as unsupported, never roll back.
-    let resv_path = dir.0.join("reserved.goose");
+    let resv_path = dir.path().join("reserved.goose");
     GooseDb::append_batches(
         &resv_path,
         "t",
@@ -1650,7 +1636,7 @@ fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
     assert!(err.message.contains("reserved bytes"));
 
     // 4. Unknown ro_compat_features -> read succeeds, write/append/drop rejected!
-    let ro_path = dir.0.join("ro_compat.goose");
+    let ro_path = dir.path().join("ro_compat.goose");
     GooseDb::append_batches(
         &ro_path,
         "t",
@@ -1690,8 +1676,8 @@ fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
 
 #[test]
 fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
-    let dir = TestDir::new();
-    let path = dir.0.join("pruning.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pruning.goose");
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
@@ -1747,8 +1733,8 @@ fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
 
 #[test]
 fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
-    let dir = TestDir::new();
-    let path = dir.0.join("fsst.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fsst.goose");
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("url", DataType::Utf8, false),
@@ -1842,8 +1828,8 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
 
 #[test]
 fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
-    let dir = TestDir::new();
-    let path = dir.0.join("dict_crc.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dict_crc.goose");
     let schema = Schema::new(vec![
         Field::new("flag", DataType::Utf8, false),
         Field::new("v", DataType::Int64, false),
@@ -1895,8 +1881,8 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
 
 #[test]
 fn v2_full_range_uint64_round_trips_through_plain_pages() {
-    let dir = TestDir::new();
-    let path = dir.0.join("u64.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u64.goose");
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("u", DataType::UInt64, true),
@@ -1942,8 +1928,8 @@ fn v2_full_range_uint64_round_trips_through_plain_pages() {
 
 #[test]
 fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
-    let dir = TestDir::new();
-    let path = dir.0.join("coalesce.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coalesce.goose");
     let schema = Schema::new(vec![
         Field::new("flag", DataType::Utf8, false),
         Field::new("v", DataType::Int64, false),
@@ -1970,7 +1956,7 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
     let src = db.open_table("d", None).unwrap();
     let load = |columns: &[ColumnChunkMeta]| {
         let shared = SharedStripeMeta {
-            cols: std::sync::Mutex::new(vec![None; columns.len()]),
+            cols: parking_lot::Mutex::new(vec![None; columns.len()]),
             remaining_morsels: std::sync::atomic::AtomicUsize::new(1),
         };
         src.load_shared_v2_col_metas(&shared, &[0], columns, &schema, true, None)
@@ -2108,8 +2094,8 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
     use super::schema::GooseLogicalType;
     use super::schema::GooseSchema;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("ext.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ext.goose");
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("payload", DataType::Binary, false),
@@ -2205,8 +2191,8 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
 
 #[test]
 fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
-    let dir = TestDir::new();
-    let path = dir.0.join("mixed.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.goose");
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Utf8, false),
@@ -2253,8 +2239,8 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
 
 #[test]
 fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos() {
-    let dir = TestDir::new();
-    let path = dir.0.join("hll_ts.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hll_ts.goose");
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("ts", DataType::TimestampMicros, false),
@@ -2353,8 +2339,8 @@ fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
 
     // Build one valid FlatBuffers catalog snapshot to mutate as well as pure random payloads.
     let (schema, data) = compat_corpus_schema_and_batch();
-    let dir = TestDir::new();
-    let seed_path = dir.0.join("seed.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let seed_path = dir.path().join("seed.goose");
     GooseDb::append_batches(&seed_path, "compat", &schema, &[data]).unwrap();
     let db = inspect(&seed_path);
     let owned = db.catalog.materialize_owned().unwrap();
@@ -2444,8 +2430,8 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     assert_eq!(decode_scalar_bound(&enc_max, true).unwrap(), None);
 
     // 3. Multi-stripe delta append with long max followed by short max must NOT overwrite max!
-    let dir = TestDir::new();
-    let spath = dir.0.join("long_str.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let spath = dir.path().join("long_str.goose");
     let sschema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
     let b1 = batch(
         &sschema,
@@ -2476,7 +2462,7 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
 
     // 4. NaN stripe poisons table-level min/max so optimizer never prunes valid values on that
     //    stripe, and non-all-null NaN column must never report Exact(0) distinct count.
-    let fpath = dir.0.join("nan_summary.goose");
+    let fpath = dir.path().join("nan_summary.goose");
     let fschema = Schema::new(vec![Field::new("f", DataType::Float64, false)]);
     let fb1 = batch(
         &fschema,
@@ -2522,8 +2508,8 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
 fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
     use goose_vector::BinaryViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("large_blobs.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large_blobs.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("blob", DataType::Binary, false),
@@ -2650,8 +2636,8 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows()
 
     // 2. Overlapping stripes expose their true overlapping bounds so grouping/ranges detects
     //    overlap and falls back cleanly instead of assuming disjointness.
-    let dir = TestDir::new();
-    let path = dir.0.join("overlap.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlap.goose");
     let s1 = ints(&(1..=100).collect::<Vec<_>>());
     let s2 = ints(&(50..=150).collect::<Vec<_>>());
     GooseDb::append_batches(&path, "k", &s1.schema, std::slice::from_ref(&s1)).unwrap();
@@ -2674,8 +2660,8 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
     use super::catalog::SortKey;
     use super::catalog_generated::goose::format as fb;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("minimal_types.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("minimal_types.goose");
     let schema = Schema::new(vec![
         Field::new("i8", DataType::Int8, false),
         Field::new("i16", DataType::Int16, false),
@@ -2938,8 +2924,8 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
     assert_eq!(err.code, ErrorCode::DataCorruption);
 
     // 4. A PutTable delta op carrying both `table` and sibling `stripes` must fail on open.
-    let dir = TestDir::new();
-    let path = dir.0.join("put_table_sibling.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("put_table_sibling.goose");
     let first = ints(&[1, 2]);
     GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
     let base = inspect(&path).root;
@@ -3042,8 +3028,8 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
 fn bench_4096_x_1mib_large_binary_sub_blocks() {
     use goose_vector::BinaryViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("blobs_4096_1mib.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blobs_4096_1mib.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("blob", DataType::Binary, false),
@@ -3135,8 +3121,8 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
     use goose_vector::FlatVector;
     use goose_vector::StringViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("high_sel.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("high_sel.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("dt", DataType::Int32, false),
         Field::new("flag", DataType::Utf8, false),
@@ -3261,8 +3247,8 @@ fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
     use goose_vector::MutableBitmap;
     use goose_vector::StringViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("sparse_sel.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse_sel.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("filter_key", DataType::Int32, false),
         Field::new("filter_dict", DataType::Utf8, false),
@@ -3460,8 +3446,8 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
     use goose_vector::FlatVector;
     use goose_vector::StringViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("fsst_like.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fsst_like.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_comment", DataType::Utf8, true),
@@ -3646,8 +3632,8 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     use goose_vector::FlatVector;
     use goose_vector::StringViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("sub_stripe.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub_stripe.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("tag", DataType::Utf8, false),
@@ -3736,12 +3722,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         if let Some(shared) = &gm.shared_meta {
             assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
             assert!(
-                shared
-                    .cols
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|slot| slot.is_none()),
+                shared.cols.lock().iter().all(|slot| slot.is_none()),
                 "SharedStripeMeta should release cached columns once all sibling morsels finish"
             );
         }
@@ -3841,8 +3822,8 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
     use goose_vector::FlatVector;
     use goose_vector::StringViewBuilder;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("strings.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strings.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("fixed_ascii", DataType::Utf8, false),
@@ -4047,8 +4028,8 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     // 1. Single-stripe small dimension table: unique Int64 reports Upper(25), unique Utf8 reports
     //    None (matching Parquet without HLL Capped(24,25) undercount), and low-cardinality column
     //    reports Exact(5).
-    let dir = TestDir::new();
-    let dim_path = dir.0.join("dim.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let dim_path = dir.path().join("dim.goose");
     let dim_schema = Arc::new(Schema::new(vec![
         Field::new("n_key", DataType::Int64, false),
         Field::new("n_name", DataType::Utf8, false),
@@ -4103,7 +4084,7 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
 
     // 2. Multi-stripe table (12 stripes): sorted key with boundary-shared value, full-domain FK,
     //    and near-unique string column.
-    let fact_path = dir.0.join("fact.goose");
+    let fact_path = dir.path().join("fact.goose");
     let fact_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("fk", DataType::Int64, false),
@@ -4270,8 +4251,8 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
     use crate::ObjectStore;
     use crate::OpenDalObjectStore;
 
-    let dir = TestDir::new();
-    let local_path = dir.0.join("events.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("events.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("val", DataType::Int64, false),
@@ -4298,7 +4279,7 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let config = s1::Config {
         bucket: "fixture-bucket".into(),
-        root: dir.0.clone(),
+        root: dir.path().to_path_buf(),
         min_part_size: s1::DEFAULT_MIN_PART_SIZE,
         faults: Default::default(),
     };
@@ -4573,8 +4554,8 @@ fn remote_prefetch_coalesces_selective_scan_to_one_get_per_stripe() {
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("remote_coalesce.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_coalesce.goose");
     let stripes = 8usize;
     let rows_per_stripe = 4_096usize;
     let page_rows = 1_024usize;
@@ -4629,8 +4610,8 @@ fn remote_prefetch_coalesces_selective_scan_to_one_get_per_stripe() {
 
 #[test]
 fn remote_prefetch_overlaps_cross_stripe_io_with_configurable_concurrency() {
-    let dir = TestDir::new();
-    let path = dir.0.join("remote_conc.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_conc.goose");
     let stripes = 12usize;
     build_multi_stripe_remote_fixture(&path, stripes, 2_048, 1_024);
 
@@ -4697,8 +4678,8 @@ fn remote_prefetch_withholds_payload_on_ultra_selective_unordered_eq() {
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("remote_point.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_point.goose");
     let stripes = 10usize;
     let rows_per_stripe = 4_096usize;
     build_multi_stripe_remote_fixture(&path, stripes, rows_per_stripe, 1_024);
@@ -4739,8 +4720,8 @@ fn remote_prefetch_withholds_payload_on_ultra_selective_unordered_eq() {
 
 #[test]
 fn remote_prefetch_split_sub_stripe_morsels_and_early_limit_release_cleanly() {
-    let dir = TestDir::new();
-    let path = dir.0.join("remote_split.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_split.goose");
     let stripes = 2usize;
     let rows_per_stripe = 8_192usize;
     build_multi_stripe_remote_fixture(&path, stripes, rows_per_stripe, 1_024);
@@ -4819,8 +4800,8 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
 
-    let dir = TestDir::new();
-    let path = dir.0.join("remote_dec38.goose");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote_dec38.goose");
     let schema = Arc::new(Schema::new(vec![
         Field::new("d", DataType::Decimal(38, 0), false),
         Field::new("v", DataType::Int64, false),

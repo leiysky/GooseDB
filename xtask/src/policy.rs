@@ -98,6 +98,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "goose-sql",
             "goose-vector",
             "exn",
+            "parking_lot",
             "tikv-jemallocator",
         ]),
         "goose-control" => Some(&[
@@ -254,6 +255,9 @@ const LIBRARIES: &[&str] = &[
     "goose-dataframe",
     "goose-control",
 ];
+
+/// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
+const STD_LOCKS: &[&str] = &["goose-ir", "goose-vector"];
 
 #[derive(Clone, Copy)]
 struct Token<'a> {
@@ -569,6 +573,39 @@ fn has_string_error(tokens: &[Token<'_>]) -> bool {
     false
 }
 
+fn is_lock(token: &Token<'_>) -> bool {
+    matches!(token.text, "Mutex" | "RwLock" | "Condvar")
+}
+
+/// Matches a lock after `sync::`, either directly or in a `{..}` import group.
+fn sync_lock(tokens: &[Token<'_>]) -> bool {
+    match tokens.first().map(|token| token.text) {
+        Some("{") => tokens[..after_pair(tokens, 0, "{", "}")]
+            .iter()
+            .any(is_lock),
+        _ => tokens.first().is_some_and(is_lock),
+    }
+}
+
+/// Matches a path to a `std::sync` lock: `std::sync::Mutex`, `std::sync::{Arc, Mutex}`, or
+/// `std::{sync::Mutex}`.
+fn names_std_lock(tokens: &[Token<'_>]) -> bool {
+    if !starts_with(tokens, &["std", ":", ":"]) {
+        return false;
+    }
+    let path = &tokens[3..];
+    if starts_with(path, &["sync", ":", ":"]) {
+        return sync_lock(&path[3..]);
+    }
+    if !starts_with(path, &["{"]) {
+        return false;
+    }
+    let group = &path[..after_pair(path, 0, "{", "}")];
+    (0..group.len()).any(|index| {
+        starts_with(&group[index..], &["sync", ":", ":"]) && sync_lock(&group[index + 3..])
+    })
+}
+
 fn source_violation(path: &str, source: &str, offset: usize, message: &str) -> String {
     let line = source[..offset]
         .bytes()
@@ -630,21 +667,30 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     let Some(package) = parts.next() else {
         return Ok(());
     };
-    if test_only || !LIBRARIES.contains(&package) || parts.next() != Some("src") {
+    if test_only || parts.next() != Some("src") {
         return Ok(());
     }
+    let library = LIBRARIES.contains(&package);
+    let std_locks = STD_LOCKS.contains(&package);
     let tokens = production_tokens(source);
     for (index, token) in tokens.iter().enumerate() {
         let remaining = &tokens[index..];
         let violation = match remaining {
             [printer, bang, ..]
-                if matches!(printer.text, "println" | "eprintln") && bang.text == "!" =>
+                if library
+                    && matches!(printer.text, "println" | "eprintln")
+                    && bang.text == "!" =>
             {
                 Some("library output must use a return value or structured logging")
             }
-            _ if has_string_error(remaining) => Some("library errors must use a typed error"),
-            _ if is_async_test_attribute(remaining) => {
+            _ if library && has_string_error(remaining) => {
+                Some("library errors must use a typed error")
+            }
+            _ if library && is_async_test_attribute(remaining) => {
                 Some("async tests in library sources belong in a test-only module")
+            }
+            _ if !std_locks && names_std_lock(remaining) => {
+                Some("use parking_lot::{Mutex, RwLock, Condvar} instead of std::sync locks")
             }
             _ => None,
         };
@@ -971,6 +1017,50 @@ mod tests {
             module_directory("crates/goose-io/src/object_store/mod.rs"),
             "crates/goose-io/src/object_store"
         );
+    }
+
+    #[test]
+    fn rejects_std_locks_outside_foundation_crates() {
+        for source in [
+            "use std::sync::Mutex;",
+            "use ::std::sync::RwLock;",
+            "use std::sync::Condvar;",
+            "use std::sync::{Arc, Mutex};",
+            "use std::{collections::HashMap, sync::{Arc, RwLock}};",
+            "struct S { m: std::sync::Mutex<u8> }",
+            "fn f() { let m = std::sync::RwLock::new(0); }",
+        ] {
+            for path in [
+                LIB,
+                "crates/goose-io/src/lib.rs",
+                "crates/goose-cli/src/main.rs",
+                "crates/goose-bench/src/bin/ssb.rs",
+            ] {
+                assert!(check_source(path, source).is_err(), "{path}: {source}");
+            }
+            for path in [
+                "crates/goose-ir/src/global.rs",
+                "crates/goose-vector/src/scan_budget.rs",
+                "crates/goose-io/tests/it/main.rs",
+                "crates/goose-io/examples/tpchgen.rs",
+            ] {
+                assert!(check_source(path, source).is_ok(), "{path}: {source}");
+            }
+            assert!(check_file(LIB, source, true).is_ok(), "{source}");
+            let scoped = format!("#[cfg(test)] mod tests {{ {source} }}");
+            assert!(check_source(LIB, &scoped).is_ok(), "{scoped}");
+        }
+        for source in [
+            "use parking_lot::Mutex;",
+            "use std::sync::Arc;",
+            "use std::sync::{atomic::AtomicU64, Arc, OnceLock};",
+            "use std::sync::mpsc;",
+            "use asyncband::mutex::Mutex;",
+            "// std::sync::Mutex",
+            "const DOC: &str = \"std::sync::Mutex\";",
+        ] {
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
     }
 
     #[test]

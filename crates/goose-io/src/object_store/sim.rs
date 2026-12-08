@@ -19,8 +19,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::RwLock;
 use std::time::Duration;
 
 use asyncband::event::ManualResetEvent;
@@ -28,6 +26,8 @@ use asyncband::semaphore::Semaphore;
 use bytes::Bytes;
 use fastant::Instant;
 use goose_ir::sample_bits;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use tokio::task::JoinSet;
@@ -123,7 +123,7 @@ struct NicReservation<'a> {
 impl Drop for NicReservation<'_> {
     fn drop(&mut self) {
         let next = {
-            let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.limiter.state.lock();
             let Some(index) = state
                 .waiters
                 .iter()
@@ -170,7 +170,7 @@ impl AsyncTokenBucket {
         }
         let ready = Arc::new(ManualResetEvent::new());
         let arrival = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock();
             let arrival = tokio::time::Instant::now();
             if state.waiters.is_empty() {
                 ready.set();
@@ -185,7 +185,7 @@ impl AsyncTokenBucket {
         };
         reservation.ready.wait().await;
         let end = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.state.lock();
             state
                 .available_at
                 .max(arrival)
@@ -211,25 +211,17 @@ struct SimulatedObjectStoreInner {
 impl SimulatedObjectStoreInner {
     fn open_or_get_file(&self, path: &Path) -> exn::Result<(u64, PreadFile), IoError> {
         let (_, version) = crate::caching::file_version(path)?;
-        if let Some((stamp, f)) = self
-            .files
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-        {
+        if let Some((stamp, f)) = self.files.read().get(path) {
             if *stamp == version {
                 return Ok((version, f.clone()));
             }
         }
-        let mut files = self.files.write().unwrap_or_else(|e| e.into_inner());
+        let mut files = self.files.write();
         if let Some((stamp, f)) = files.get(path) {
             if *stamp == version {
                 return Ok((version, f.clone()));
             }
-            self.cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(p, _, _, _), _| p != path);
+            self.cache.write().retain(|(p, _, _, _), _| p != path);
         }
         let fd = std::fs::File::open(path).map_err(|e| IoError::transport(e.to_string()))?;
         let (_, stamp) = crate::caching::metadata_version(
@@ -298,7 +290,6 @@ impl SimulatedObjectStoreInner {
                 .and_then(|(_, version)| {
                     self.cache
                         .read()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&(path.clone(), version, start, len))
                         .cloned()
                 });
@@ -346,7 +337,7 @@ impl SimulatedObjectStoreInner {
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         if self.config.enable_cache {
-            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.cache.write();
             guard.insert((path, version, start, len), bytes.clone());
         }
 

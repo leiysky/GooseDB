@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_io::commit_sink;
@@ -35,21 +34,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("goose-etl-hardening-{}", new_run_id()));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::common::TestDir;
 
 fn batch(name: &str, data_type: DataType, values: &[ScalarValue]) -> RowVector {
     RowVector::new(
@@ -73,8 +58,8 @@ fn write(config: &SinkConfig, batch: &RowVector) -> goose_io::SinkCommitSummary 
 
 #[test]
 fn parquet_hive_paths_preserve_empty_null_and_unicode_partitions() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("table"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("table"));
     config.partition_by = vec!["region/name".into()];
     let data = batch(
         "region/name",
@@ -103,8 +88,8 @@ fn parquet_hive_paths_preserve_empty_null_and_unicode_partitions() {
 
 #[test]
 fn failed_append_leaves_the_existing_directory_intact() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("table"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("table"));
     config.partition_by = vec!["region".into()];
     let initial = batch("region", DataType::Utf8, &[ScalarValue::Utf8("old".into())]);
     let first = write(&config, &initial);
@@ -140,9 +125,9 @@ fn failed_append_leaves_the_existing_directory_intact() {
 
 #[test]
 fn concurrent_error_if_exists_commits_have_one_winner() {
-    let root = TestDir::new();
+    let root = TestDir::new("etl-hardening");
     for path in ["directory", "single.parquet"] {
-        let mut config = SinkConfig::new(root.0.join(path));
+        let mut config = SinkConfig::new(root.join(path));
         config.write_mode = SinkWriteMode::ErrorIfExists;
         let data = batch("x", DataType::Int64, &[ScalarValue::Int64(1)]);
         let first = stage(&config, &data);
@@ -162,8 +147,8 @@ fn concurrent_error_if_exists_commits_have_one_winner() {
 
 #[test]
 fn iceberg_overwrite_keeps_historical_schema_and_resets_partition_spec() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("iceberg"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("iceberg"));
     config.format = SinkFormat::Iceberg;
     config.partition_by = vec!["old_key".into()];
     let initial = batch("old_key", DataType::Int64, &[ScalarValue::Int64(9)]);
@@ -200,8 +185,8 @@ fn iceberg_overwrite_keeps_historical_schema_and_resets_partition_spec() {
 
 #[test]
 fn failed_iceberg_metadata_publish_removes_unpublished_files() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("iceberg"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("iceberg"));
     config.format = SinkFormat::Iceberg;
     let data = batch("k", DataType::Int64, &[ScalarValue::Int64(7)]);
     let initial = write(&config, &data);
@@ -236,8 +221,8 @@ fn failed_iceberg_metadata_publish_removes_unpublished_files() {
 
 #[test]
 fn schema_driven_writer_rejects_type_mismatch_and_writes_the_entire_batch() {
-    let root = TestDir::new();
-    let path = root.0.join("sample.parquet");
+    let root = TestDir::new("etl-hardening");
+    let path = root.join("sample.parquet");
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let data = batch(
         "k",
@@ -257,8 +242,8 @@ fn schema_driven_writer_rejects_type_mismatch_and_writes_the_entire_batch() {
 
 #[test]
 fn empty_iceberg_snapshot_has_a_readable_manifest_list() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("empty_iceberg"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("empty_iceberg"));
     config.format = SinkFormat::Iceberg;
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let result = commit_sink(&config, &schema, vec![]).unwrap();
@@ -276,8 +261,8 @@ fn empty_iceberg_snapshot_has_a_readable_manifest_list() {
 
 #[test]
 fn iceberg_append_rejects_dangling_default_spec_id() {
-    let root = TestDir::new();
-    let mut config = SinkConfig::new(root.0.join("dangling_spec"));
+    let root = TestDir::new("etl-hardening");
+    let mut config = SinkConfig::new(root.join("dangling_spec"));
     config.format = SinkFormat::Iceberg;
     let data = batch("k", DataType::Int64, &[ScalarValue::Int64(7)]);
     let initial = write(&config, &data);
@@ -363,8 +348,8 @@ fn iceberg_replace_keeps_next_row_id_and_append_preserves_delete_summaries() {
     use goose_io::CompactionGroupTask;
     use goose_io::DataCompactionConfig;
 
-    let root = TestDir::new();
-    let table_dir = root.0.join("v3_replace");
+    let root = TestDir::new("etl-hardening");
+    let table_dir = root.join("v3_replace");
     let mut config = SinkConfig::new(table_dir.clone());
     config.format = SinkFormat::Iceberg;
 

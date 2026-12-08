@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
 use goose_ir::TenantTag;
 pub use goose_vector::io_scheduler::WeightedIoLimiter;
 pub use goose_vector::io_scheduler::WeightedIoPermit;
+use parking_lot::Mutex;
 
 pub(crate) enum ObjectIoPermit {
     Host(Option<HostTransfer>),
@@ -57,8 +57,7 @@ pub(crate) fn inherited_read(queue: &WeightedIoLimiter) -> Option<Arc<AdmittedRe
         .flatten()
 }
 pub(crate) fn owns_read_credit(queue: &WeightedIoLimiter) -> bool {
-    inherited_read(queue)
-        .is_some_and(|r| r.credit.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    inherited_read(queue).is_some_and(|r| r.credit.lock().is_some())
 }
 
 pub(crate) async fn scope_read<T>(
@@ -75,11 +74,7 @@ pub(crate) async fn scope_read<T>(
         children: Arc::new(Semaphore::new(1)),
     });
     let result = ADMITTED_READ.scope(state.clone(), read).await;
-    *parent = state
-        .credit
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    *parent = state.credit.lock().take();
     result
 }
 
@@ -95,13 +90,7 @@ pub(crate) async fn acquire_wire(
     if limits.iter().any(Option::is_some) {
         // Avoid holding a wrapper's pre-granted host credit while waiting on a query cap.
         if let Some(parent) = inherited {
-            drop(
-                parent
-                    .credit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take(),
-            );
+            drop(parent.credit.lock().take());
         }
         for (permit, limit) in read_permits.iter_mut().zip(limits) {
             if let Some(limit) = limit {
@@ -111,7 +100,7 @@ pub(crate) async fn acquire_wire(
     }
     let credit = if let Some(read) = inherited {
         let _child = read.children.clone().acquire_owned(1).await;
-        read.credit.lock().unwrap_or_else(|e| e.into_inner()).take()
+        read.credit.lock().take()
     } else {
         None
     };
@@ -155,12 +144,7 @@ pub(crate) async fn acquire_transfer(
     crate::object_store::before_deadline(deadline, async {
         if let Some(read) = inherited_read(limiter) {
             let slot = read.children.clone().acquire_owned(1).await;
-            if read
-                .credit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-            {
+            if read.credit.lock().is_some() {
                 return Ok(ObjectIoPermit::Delegated { _slot: slot });
             }
         }

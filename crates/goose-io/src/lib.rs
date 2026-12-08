@@ -56,6 +56,7 @@ pub mod parquet_decoder;
 pub mod parquet_reader;
 pub mod parquet_variant;
 pub mod parquet_writer;
+pub mod percent;
 pub mod pread;
 pub mod prefetch;
 pub mod range_source;

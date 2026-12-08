@@ -624,7 +624,7 @@ pub fn discover_hive_partitions(
             let Some((raw_k, raw_v)) = seg.split_once('=') else {
                 continue;
             };
-            let key_decoded = percent_decode_hive(raw_k);
+            let key_decoded = crate::percent::decode_lossy(raw_k);
             if key_decoded.is_empty() || key_decoded.starts_with('.') {
                 continue;
             }
@@ -643,7 +643,7 @@ pub fn discover_hive_partitions(
             let val_opt = if raw_v.is_empty() || raw_v == HIVE_DEFAULT_PARTITION {
                 None
             } else {
-                let decoded = percent_decode_hive(raw_v);
+                let decoded = crate::percent::decode_lossy(raw_v);
                 if decoded.is_empty() {
                     None
                 } else {
@@ -785,33 +785,6 @@ fn common_dir_prefix(files: &[ExpandedFile]) -> Option<String> {
         None
     } else {
         Some(prefix.join("/"))
-    }
-}
-
-fn percent_decode_hive(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

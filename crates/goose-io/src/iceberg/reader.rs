@@ -27,7 +27,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::RwLock;
 
 use deletes::bind_equality_deletes;
 use deletes::LazyDeleteCache;
@@ -41,6 +40,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use morsel::stream_adapted_iceberg_morsel;
 pub use morsel::IcebergAdaptedMorsel;
+use parking_lot::RwLock;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::Length;
@@ -823,10 +823,7 @@ impl IcebergTableSource {
 
     #[cfg(test)]
     pub(super) fn cached_footer_count(&self) -> usize {
-        self.footer_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.footer_cache.read().len()
     }
 
     #[cfg(test)]
@@ -839,10 +836,7 @@ impl IcebergTableSource {
     /// transient object-storage failures).
     pub fn try_data_files(&self) -> exn::Result<Vec<DataFileEntry>, IoError> {
         {
-            let guard = self
-                .all_data_files
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = self.all_data_files.read();
             if let Some(files) = guard.as_ref() {
                 return Ok(files.clone());
             }
@@ -854,10 +848,7 @@ impl IcebergTableSource {
                 out.push(tf.file.clone());
             }
         }
-        let mut guard = self
-            .all_data_files
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.all_data_files.write();
         let cached = guard.get_or_insert_with(|| out.clone());
         Ok(cached.clone())
     }
@@ -954,10 +945,7 @@ impl IcebergTableSource {
         expected_bytes: Option<usize>,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
         {
-            let guard = self
-                .manifest_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = self.manifest_cache.read();
             if let Some(parsed) = guard.get(&manifest_idx) {
                 return Ok(Arc::clone(parsed));
             }
@@ -1021,10 +1009,7 @@ impl IcebergTableSource {
             pos_deletes,
             eq_deletes,
         });
-        let mut guard = self
-            .manifest_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.manifest_cache.write();
         let cached = guard
             .entry(manifest_idx)
             .or_insert_with(|| Arc::clone(&parsed));
@@ -1037,7 +1022,7 @@ impl IcebergTableSource {
         known_len: Option<u64>,
     ) -> exn::Result<Arc<CachedIcebergFooter>, IoError> {
         {
-            let guard = self.footer_cache.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.footer_cache.read();
             if let Some(footer) = guard.get(resolved_key) {
                 return Ok(Arc::clone(footer));
             }
@@ -1069,7 +1054,7 @@ impl IcebergTableSource {
             })
         };
         self.footer_reads.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.footer_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.footer_cache.write();
         let cached = guard
             .entry(resolved_key.to_owned())
             .or_insert_with(|| Arc::clone(&footer));
@@ -1291,10 +1276,7 @@ impl IcebergTableSource {
                 source: goose_ir::stats::Provenance::IcebergManifestList,
             });
         }
-        let guard = self
-            .all_data_files
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.all_data_files.read();
         guard
             .as_ref()
             .and_then(|files| {
@@ -1495,10 +1477,7 @@ impl TableSource for IcebergTableSource {
         if self.data_manifest_indices.is_empty() {
             return Some(0);
         }
-        let guard = self
-            .all_data_files
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.all_data_files.read();
         guard.as_ref().map(|files| {
             files
                 .iter()
@@ -1544,10 +1523,7 @@ impl TableSource for IcebergTableSource {
         {
             return Some(stats.clone());
         }
-        let files = self
-            .all_data_files
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let files = self.all_data_files.read();
         self.manifest_column_stats(index, files.as_ref()?.iter())
     }
 

@@ -16,13 +16,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use bytes::Bytes;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use parking_lot::Mutex;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
@@ -191,17 +191,8 @@ impl PageIndexCache {
         if num_rows == 0 || !only_offsets && predicates.is_empty() {
             return Ok(None);
         }
-        let poison = |_| IoError::internal("Parquet page index cache lock poisoned");
-        let cache = self
-            .groups
-            .lock()
-            .map_err(poison)?
-            .entry(rg_idx)
-            .or_default()
-            .clone();
-        let mut cache = cache
-            .lock()
-            .map_err(|_| IoError::internal("Parquet row-group index cache lock poisoned"))?;
+        let cache = self.groups.lock().entry(rg_idx).or_default().clone();
+        let mut cache = cache.lock();
         let mut requests = Vec::new();
         for &(col, _) in predicates {
             let meta = rg.column(col);

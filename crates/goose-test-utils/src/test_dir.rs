@@ -12,22 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Temporary directory for tests. Integration test crates that cannot depend on
+//! `goose-test-utils` include this file with `#[path]`, so it only uses `std` and `tempfile`.
+
 use std::ops::Deref;
 use std::path::Path;
-use std::path::PathBuf;
 
-/// Removes the fixture directory when the test exits, including after a panic.
-pub struct TestDir(PathBuf);
+/// Uniquely named directory under the system temporary directory. Dropping it removes the
+/// directory and its contents, including when a test panics.
+pub struct TestDir(tempfile::TempDir);
 
 impl TestDir {
+    /// Creates `goose-{label}-XXXXXX`; the random suffix keeps concurrent tests apart.
     pub fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("goose-{label}-{}", goose_io::new_run_id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("goose-{label}-"))
+                .tempdir()
+                .unwrap(),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 }
 
@@ -41,11 +48,5 @@ impl Deref for TestDir {
     type Target = Path;
     fn deref(&self) -> &Path {
         self.path()
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

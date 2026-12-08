@@ -18,11 +18,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::RwLock;
 
 use bytes::Bytes;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use parking_lot::RwLock;
 
 use crate::credentials::StorageCredentials;
 use crate::sink::StagedDataFile;
@@ -297,11 +297,7 @@ impl std::fmt::Debug for FormatRegistry {
 
 impl Clone for FormatRegistry {
     fn clone(&self) -> Self {
-        let drivers = self
-            .drivers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let drivers = self.drivers.read().clone();
         Self {
             count: AtomicUsize::new(drivers.len()),
             drivers: RwLock::new(drivers),
@@ -325,7 +321,7 @@ impl FormatRegistry {
             exn::bail!(IoError::invalid_sql("Invalid format driver extension"));
         }
         let name = name.to_owned();
-        let mut drivers = self.drivers.write().unwrap_or_else(|e| e.into_inner());
+        let mut drivers = self.drivers.write();
         let old = drivers.insert(name, driver);
         self.count.store(drivers.len(), Ordering::Release);
         Ok(old)
@@ -335,7 +331,7 @@ impl FormatRegistry {
         if self.is_empty() {
             return None;
         }
-        let mut drivers = self.drivers.write().unwrap_or_else(|e| e.into_inner());
+        let mut drivers = self.drivers.write();
         let old = drivers.remove(&name.trim().to_ascii_lowercase());
         self.count.store(drivers.len(), Ordering::Release);
         old
@@ -347,7 +343,6 @@ impl FormatRegistry {
         }
         self.drivers
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&name.trim().to_ascii_lowercase())
             .cloned()
     }
@@ -356,10 +351,7 @@ impl FormatRegistry {
         if self.is_empty() {
             return BTreeMap::new();
         }
-        self.drivers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.drivers.read().clone()
     }
 
     /// Resolves a session or worker registration before consulting the host's registry.

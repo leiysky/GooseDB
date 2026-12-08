@@ -14,9 +14,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use goose_ir::TenantTag;
+use parking_lot::Mutex;
 
 use super::ExpandedFile;
 use super::IoError;
@@ -38,7 +38,7 @@ struct SnapshotState {
 impl Snapshots {
     pub(crate) fn invalidate(&self, path: Option<&std::path::Path>) {
         let canonical = path.and_then(|p| crate::LocalPathPolicy::resolve_path(p).ok());
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         state.epoch = state.epoch.wrapping_add(1);
         state.entries.retain(|entry| {
             path.is_some_and(|prefix| !entry.source.paths.iter().any(|p| p.starts_with(prefix)))
@@ -94,11 +94,7 @@ impl ParquetListing {
         let tenant = TenantTag::current();
         let io = crate::IoGlobalContext::current();
         let epoch = if let Some(versions) = &versions {
-            let mut state = io
-                .parquet_snapshots
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = io.parquet_snapshots.0.lock();
             if let Some(index) = state.entries.iter().rposition(|s| {
                 s.source.name == name
                     && s.tenant == tenant
@@ -172,11 +168,7 @@ impl ParquetListing {
                 else {
                     return Ok(source);
                 };
-                let mut state = io
-                    .parquet_snapshots
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut state = io.parquet_snapshots.0.lock();
                 if state.epoch != epoch {
                     return Ok(source);
                 }

@@ -14,12 +14,12 @@
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
 
 use arrow_schema::Schema as ArrowSchema;
 use goose_vector::RowVector;
 use goose_vector::SinkEncodeTask;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use parquet::arrow::arrow_writer::compute_leaves;
 use parquet::arrow::arrow_writer::ArrowColumnChunk;
 use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
@@ -77,11 +77,7 @@ struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.complete {
-            self.commit
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .failed = true;
+            self.commit.state.lock().failed = true;
             self.commit.ready.notify_all();
         }
     }
@@ -89,12 +85,10 @@ impl Drop for Ticket {
 
 impl Ticket {
     fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> exn::Result<(), IoError> {
-        let state = self.commit.state.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = self
-            .commit
+        let mut state = self.commit.state.lock();
+        self.commit
             .ready
-            .wait_while(state, |s| !s.failed && s.next != self.index)
-            .unwrap_or_else(|p| p.into_inner());
+            .wait_while(&mut state, |s| !s.failed && s.next != self.index);
         if state.failed {
             exn::bail!(IoError::data_corruption(
                 "An earlier Parquet row group failed"
@@ -276,7 +270,7 @@ impl AdaptiveParquetWriter {
         }
         let owned = Arc::try_unwrap(groups.commit)
             .map_err(|_| IoError::internal("Parquet producers still active at finish"))?;
-        let state = owned.state.into_inner().unwrap_or_else(|p| p.into_inner());
+        let state = owned.state.into_inner();
         if state.failed || state.next != groups.assigned {
             exn::bail!(IoError::data_corruption("Incomplete Parquet row groups"));
         }

@@ -172,7 +172,7 @@ impl SessionContext {
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         {
-            let guard = self.adhoc_sources.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.adhoc_sources.read();
             if let Some(src) = guard.get(name) {
                 return Ok(Some(Arc::clone(src)));
             }
@@ -180,10 +180,7 @@ impl SessionContext {
         let Some(arc) = self.inspect_adhoc_location(name)? else {
             return Ok(None);
         };
-        let mut guard = self
-            .adhoc_sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.adhoc_sources.write();
         Ok(Some(cache_adhoc_source(&mut guard, name, arc)))
     }
 
@@ -194,16 +191,13 @@ impl SessionContext {
     /// Clears cached ad-hoc URI/table-function sources so subsequent scans observe freshly
     /// committed files or Iceberg snapshots.
     pub fn clear_adhoc_sources(&self) {
-        self.adhoc_sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.adhoc_sources.write().clear();
     }
 
     /// Returns the registered catalog merged with any ad-hoc URI table sources opened during
     /// SQL binding (e.g. `SELECT * FROM 's3://bucket/file.parquet'`).
     pub fn effective_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
-        let adhoc = self.adhoc_sources.read().unwrap_or_else(|e| e.into_inner());
+        let adhoc = self.adhoc_sources.read();
         if adhoc.is_empty() {
             return self.catalog.clone();
         }
@@ -279,25 +273,13 @@ fn parse_custom_scan_query(
 }
 
 fn percent_decode_scan_param(raw: &str) -> exn::Result<String, goose_io::IoError> {
-    let mut bytes = raw.bytes();
-    let mut out = Vec::with_capacity(raw.len());
-    let hex = |byte: u8| char::from(byte).to_digit(16).map(|value| value as u8);
-    while let Some(byte) = bytes.next() {
-        if byte != b'%' {
-            out.push(byte);
-            continue;
-        }
-        let (hi, lo) = bytes
-            .next()
-            .and_then(hex)
-            .zip(bytes.next().and_then(hex))
-            .ok_or_else(|| {
-                goose_io::IoError::invalid_sql("Invalid percent escape in scan parameter")
-            })?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(String::from_utf8(out)
-        .map_err(|_| goose_io::IoError::invalid_sql("Scan parameter is not UTF-8"))?)
+    goose_io::percent::decode_strict(raw, &[]).map_err(|error| {
+        let message = match error {
+            goose_io::percent::PercentDecodeError::InvalidUtf8 => "Scan parameter is not UTF-8",
+            _ => "Invalid percent escape in scan parameter",
+        };
+        exn::Exn::new(goose_io::IoError::invalid_sql(message))
+    })
 }
 
 struct ScanUriOptions {

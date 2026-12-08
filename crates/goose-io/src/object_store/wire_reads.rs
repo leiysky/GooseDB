@@ -14,7 +14,8 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 const LATENCY_WINDOW: usize = 256;
 
@@ -41,7 +42,7 @@ pub struct WireReads(Mutex<State>);
 impl WireReads {
     pub fn snapshot(&self) -> WireReadSnapshot {
         let (mut snapshot, mut times) = {
-            let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.0.lock();
             (
                 state.snapshot,
                 state.recent_us.iter().copied().collect::<Vec<_>>(),
@@ -55,7 +56,7 @@ impl WireReads {
     }
 
     pub(super) fn start(self: &Arc<Self>, bytes: Option<u64>) -> WireRead {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         let snap = &mut state.snapshot;
         snap.active += 1;
         snap.peak_active = snap.peak_active.max(snap.active);
@@ -79,7 +80,7 @@ pub(super) struct WireRead {
 impl Drop for WireRead {
     fn drop(&mut self) {
         let elapsed = u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let mut state = self.stats.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.stats.0.lock();
         state.snapshot.active -= 1;
         state.snapshot.requested_bytes -= u128::from(self.bytes.unwrap_or_default());
         state.snapshot.active_unknown_size -= u64::from(self.bytes.is_none());

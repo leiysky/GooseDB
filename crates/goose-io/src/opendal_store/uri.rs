@@ -21,6 +21,8 @@ use reqwest::Url;
 
 use crate::credentials::decode_safe_uri_segment;
 use crate::error::IoError;
+use crate::percent;
+use crate::percent::PercentDecodeError;
 
 const REMOTE_SCHEMES: &[&str] = &[
     "s3://",
@@ -333,30 +335,19 @@ fn split_bucket_and_key<'a>(rest: &'a str, full: &str) -> exn::Result<(&'a str, 
 }
 
 fn percent_decode_path(path: &str) -> exn::Result<String, IoError> {
-    let mut out = Vec::with_capacity(path.len());
-    let mut bytes = path.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().and_then(|c| (c as char).to_digit(16));
-            let lo = bytes.next().and_then(|c| (c as char).to_digit(16));
-            let (Some(hi), Some(lo)) = (hi, lo) else {
-                exn::bail!(IoError::invalid_sql(
-                    "Invalid percent escape in file:// URI"
-                ));
-            };
-            let decoded = (hi * 16 + lo) as u8;
-            if decoded == 0 {
-                exn::bail!(IoError::invalid_sql(
-                    "file:// URI path must not contain NUL bytes"
-                ));
+    percent::decode_strict(path, &[0]).map_err(|error| {
+        exn::Exn::new(match error {
+            PercentDecodeError::InvalidEscape => {
+                IoError::invalid_sql("Invalid percent escape in file:// URI")
             }
-            out.push(decoded);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| exn::Exn::new(IoError::data_corruption("file:// URI path is not UTF-8")))
+            PercentDecodeError::RejectedByte(_) => {
+                IoError::invalid_sql("file:// URI path must not contain NUL bytes")
+            }
+            PercentDecodeError::InvalidUtf8 => {
+                IoError::data_corruption("file:// URI path is not UTF-8")
+            }
+        })
+    })
 }
 
 /// Removes query values, fragments, and URL credentials from embedded URIs.

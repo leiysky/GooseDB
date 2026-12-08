@@ -446,7 +446,7 @@ struct TextFileEntry {
     compression: OnceLock<TextCompression>,
     json_document: OnceLock<bool>,
     /// Cached quote-safe record stripe ranges `(start, end)` for CSV/TSV files.
-    csv_stripes: std::sync::Mutex<Option<CsvStripes>>,
+    csv_stripes: parking_lot::Mutex<Option<CsvStripes>>,
     csv_positions: OnceLock<CsvColumns>,
 }
 
@@ -827,7 +827,7 @@ impl TextTableSource {
         entry: &TextFileEntry,
         target: u64,
     ) -> exn::Result<Vec<(u64, u64)>, IoError> {
-        let mut cached = entry.csv_stripes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = entry.csv_stripes.lock();
         if let Some(layout) = cached.as_ref().filter(|l| l.target == target) {
             return Ok(layout.ranges.clone());
         }
@@ -1139,7 +1139,7 @@ impl TextTableSource {
                 json_document: f.json_document.map(OnceLock::from).unwrap_or_default(),
                 file_len: len_cell,
                 compression,
-                csv_stripes: std::sync::Mutex::new(f.csv_stripes.map(|ranges| CsvStripes {
+                csv_stripes: parking_lot::Mutex::new(f.csv_stripes.map(|ranges| CsvStripes {
                     target: scan.stripe_bytes,
                     ranges,
                 })),
@@ -1225,7 +1225,6 @@ impl TableSource for TextTableSource {
                 csv_stripes: entry
                     .csv_stripes
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .filter(|l| l.target == self.stripe_bytes)
                     .map(|l| l.ranges.clone()),

@@ -15,8 +15,8 @@
 //! Short-lived credentials derived from a verified request identity.
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 use crate::auth::CallerIdentity;
@@ -63,14 +63,13 @@ impl GrantCache {
     fn get(&self, key: &[u8; 32]) -> Option<(u64, Grant)> {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .filter(|(expiry, _)| *expiry > epoch().saturating_add(30))
             .cloned()
     }
 
     fn insert(&self, key: [u8; 32], expiry: u64, grant: Grant) {
-        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.0.lock();
         let refresh = epoch().saturating_add(30);
         entries.retain(|_, (end, _)| *end > refresh);
         if expiry > refresh {
