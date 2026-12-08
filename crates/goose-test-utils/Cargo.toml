@@ -40,4 +40,5 @@ goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+goose-io = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true }

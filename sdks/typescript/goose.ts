@@ -29,6 +29,36 @@ type JobRecord = { job_id: number | string; state: string; progress: Row; schema
   coordinator_id?: string; error?: string };
 
 const terminal = new Set(["SUCCEEDED", "CANCELLED", "FAILED"]);
+const integerText = /^-?\d+$/;
+// The coordinator encodes non-finite floats as these strings to keep them distinct from SQL NULL.
+const nonFinite = /^(?:NaN|-?Infinity)$/;
+
+/** A non-2xx coordinator response. `code` and `detail` are absent when the body is not a JSON error. */
+export class GooseHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly detail?: string;
+  constructor(status: number, detail?: string, code?: string) {
+    super("Goose HTTP " + status + (detail === undefined ? "" : (code === undefined ? "" : " [" + code + "]") + ": " + detail));
+    this.name = "GooseHttpError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+function jobRecord(value: unknown): JobRecord {
+  const record = value as JobRecord | null;
+  if (!record || typeof record !== "object" || typeof record.state !== "string" || !integerText.test(String(record.job_id)))
+    throw new Error("Invalid job record");
+  return record;
+}
+
+async function readJobRecord(response: Response): Promise<JobRecord> {
+  let value: unknown;
+  try { value = await response.json(); } catch { throw new Error("Invalid job record"); }
+  return jobRecord(value);
+}
 
 // Duplicate SQL column names use the same suffixes as the coordinator's NDJSON writer.
 function fieldTypes(schema: Field[]) {
@@ -68,20 +98,25 @@ function decodeRow(line: string, types: Map<string, string>): Row {
   // The parse context supplies the original token, including digits outside Number's range.
   const obj = JSON.parse(line, (_k: string, value: unknown, ctx?: {source?: string}) =>
     typeof value === "number" ? new Numeric(ctx!.source!) : value);
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("Invalid NDJSON row");
+  // A bare number line arrives as a Numeric wrapper, which is an object but not a row.
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || obj instanceof Numeric) throw new Error("Invalid NDJSON row");
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => {
     const type = types.get(k);
     if (v !== null && (type === "INT64" || type === "UINT64" || type?.startsWith("DECIMAL("))) {
       const exact = v instanceof Numeric ? v.text : v;
       if (typeof exact !== "string") throw new Error("Invalid numeric result");
-      return [k, type.startsWith("DECIMAL(") ? exact : BigInt(exact)];
+      if (type.startsWith("DECIMAL(")) return [k, exact];
+      // BigInt also accepts "", whitespace and hexadecimal text; only plain integers are results.
+      if (!integerText.test(exact)) throw new Error("Invalid integer result");
+      return [k, BigInt(exact)];
     }
+    if ((type === "FLOAT64" || type === "FLOAT32") && typeof v === "string" && nonFinite.test(v)) return [k, Number(v)];
     return [k, ordinary(v)];
   }));
 }
 
 async function httpError(response: Response): Promise<Error> {
-  const fallback = new Error("Goose HTTP " + response.status);
+  const fallback = new GooseHttpError(response.status);
   const reader = response.body?.getReader();
   if (!reader) return fallback;
   try {
@@ -96,10 +131,8 @@ async function httpError(response: Response): Promise<Error> {
       text += decoder.decode(value, {stream: true});
     }
     const detail = JSON.parse(text + decoder.decode());
-    if (typeof detail?.error === "string") {
-      const code = typeof detail.error_code === "string" ? " [" + detail.error_code + "]" : "";
-      return new Error(fallback.message + code + ": " + detail.error);
-    }
+    if (typeof detail?.error === "string")
+      return new GooseHttpError(response.status, detail.error, typeof detail.error_code === "string" ? detail.error_code : undefined);
   } catch { /* Non-JSON error responses retain their HTTP status. */ }
   finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   return fallback;
@@ -146,12 +179,29 @@ export class Client {
         if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
         return typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v;
       });
-    // Keep the short acknowledgement request alive to recover the job ID on an abort.
-    const response = await this.request("POST", "", {body, signal: AbortSignal.timeout(30000)});
-    const job = new JobHandle(this, await response.json(), opts.signal, response.headers.get("X-Goose-Coordinator-Id"));
-    if (opts.signal?.aborted) {
-      await job.cancel();
-      opts.signal.throwIfAborted();
+    // The acknowledgement outlives the caller's signal so that an abort during submission can
+    // still learn the job ID and cancel the remote job. The caller does not wait for it.
+    const signal = opts.signal;
+    const ack = this.request("POST", "", {body, signal: AbortSignal.timeout(30000)}).then(async response =>
+      new JobHandle(this, await readJobRecord(response), signal, response.headers.get("X-Goose-Coordinator-Id")));
+    if (!signal) return ack;
+    let onAbort = () => {};
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, {once: true});
+    });
+    let job: JobHandle;
+    try {
+      job = await Promise.race([ack, aborted]);
+    } catch (error) {
+      if (signal.aborted) void ack.then(late => terminal.has(late.state) ? undefined : late.cancel()).catch(() => {});
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (signal.aborted) {
+      await job.cancel().catch(() => {});
+      signal.throwIfAborted();
     }
     return job;
   }
@@ -184,7 +234,8 @@ export class JobHandle {
     if (!/^\d+$/.test(this.jobId)) throw new Error("Invalid job ID");
     this.coordinator = record.coordinator_id || affinity || undefined;
     this.signal = signal;
-    if (!terminal.has(this.state)) signal?.addEventListener("abort", this.onAbort, {once: true});
+    // An already-aborted signal never fires again; the submitter cancels that job itself.
+    if (!terminal.has(this.state) && !signal?.aborted) signal?.addEventListener("abort", this.onAbort, {once: true});
   }
 
   get state(): string { return this.record.state; }
@@ -200,7 +251,7 @@ export class JobHandle {
 
   private async refresh(signal?: AbortSignal, query = ""): Promise<Row> {
     const response = await this.client.request("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
-    this.update(await response.json());
+    this.update(await readJobRecord(response));
     return this.record.progress;
   }
 
@@ -231,7 +282,7 @@ export class JobHandle {
       await response.body?.cancel();
       throw new Error("Expected an NDJSON result stream");
     }
-    const types = fieldTypes(this.record.schema);
+    const types = fieldTypes(this.record.schema ?? []);
     const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
     let pending = "";
     try {
@@ -253,7 +304,7 @@ export class JobHandle {
 
   cancel(): Promise<void> {
     this.cancellation ??= this.client.request("DELETE", "/" + this.jobId, {coordinator: this.coordinator,
-      signal: AbortSignal.timeout(5000)}).then(async response => this.update(await response.json()))
+      signal: AbortSignal.timeout(5000)}).then(async response => this.update(await readJobRecord(response)))
       .catch(error => { this.cancellation = undefined; throw error; });
     return this.cancellation;
   }

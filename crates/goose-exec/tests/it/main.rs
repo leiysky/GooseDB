@@ -19,3 +19,4 @@ mod memory_pool;
 mod operators_and_rf;
 mod parallel_sink;
 mod tests_wire_codec;
+mod window_join_setops_edge_cases;

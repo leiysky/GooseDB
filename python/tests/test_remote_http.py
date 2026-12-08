@@ -1,0 +1,357 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Remote client behaviour against a scripted loopback HTTP coordinator."""
+
+import io
+import json
+import math
+import os
+import sys
+import threading
+import time
+import unittest
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import pygoose as goose
+from pygoose._cursor import Cursor
+
+try:
+    import pyarrow as pa
+except ImportError:
+    pa = None
+
+
+class Coordinator:
+    """Serve each request with `reply(handler, body)`, recording every request."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.requests = []
+        self.release = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _serve(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else None
+                outer.requests.append((self.command, self.path, dict(self.headers), body))
+                outer.reply(self, body)
+
+            do_GET = do_POST = do_DELETE = _serve
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        # A client that timed out closes its socket; the late reply's broken pipe is expected.
+        self.server.handle_error = lambda *args: None
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def send(handler, status, body=b"", content_type="application/json", headers=()):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    for name, value in headers:
+        handler.send_header(name, value)
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class RemoteHttpTest(unittest.TestCase):
+    def serve(self, reply):
+        coordinator = Coordinator(reply)
+        self.addCleanup(coordinator.close)
+        return coordinator
+
+    def test_http_errors_keep_status_and_code(self):
+        cases = [
+            (400, {"error": "bad <sql>", "error_code": "invalid_sql"}, "invalid_sql",
+             "Goose returned HTTP 400 [invalid_sql]: bad <sql>"),
+            (401, {"error": "missing token"}, None, "Goose returned HTTP 401: missing token"),
+            (502, b"<html>bad gateway</html>", None, "Goose returned HTTP 502"),
+            (503, b'{"error":', None, "Goose returned HTTP 503"),
+            (500, {"error": "x" * (70 * 1024)}, None, "Goose returned HTTP 500"),
+            (500, [1, 2], None, "Goose returned HTTP 500"),
+        ]
+        for status, body, code, message in cases:
+            with self.subTest(status=status, body=str(body)[:20]):
+                coordinator = self.serve(lambda h, _, s=status, b=body: send(h, s, b))
+                with goose.connect(coordinator.url) as db:
+                    with self.assertRaises(goose.GooseError) as caught:
+                        db.submit("SELECT 1")
+                error = caught.exception
+                self.assertEqual(str(error), message)
+                self.assertEqual(error.status, status)
+                self.assertEqual(error.code, code)
+
+    def test_malformed_job_records_raise_goose_error(self):
+        for body in (b"", b"not json", b"[]", b"null", b'{"job_id": 1}', b'{"state": "RUNNING"}',
+                     b'{"job_id": true, "state": "RUNNING"}', b'{"job_id": "7", "state": "RUNNING"}',
+                     b'{"job_id": 7, "state": null}', b"\xff\xfe"):
+            with self.subTest(body=body):
+                coordinator = self.serve(lambda h, _, b=body: send(h, 200, b))
+                with goose.connect(coordinator.url) as db:
+                    with self.assertRaisesRegex(goose.GooseError, "Invalid job record"):
+                        db.submit("SELECT 1")
+
+    def test_socket_timeout_is_prompt(self):
+        coordinator = self.serve(lambda h, _: (coordinator.release.wait(10), send(h, 200, {})))
+        with goose.connect(coordinator.url, timeout=0.2) as db:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                db.submit("SELECT 1")
+            self.assertLess(time.monotonic() - start, 5)
+
+    def test_wait_timeout_bounds_long_polls(self):
+        def reply(handler, _):
+            send(handler, 200, {"job_id": 4, "state": "RUNNING", "progress": {}})
+        coordinator = self.serve(reply)
+        with goose.connect(coordinator.url) as db:
+            job = db.submit("SELECT 1")
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                job.wait(timeout=0.3)
+            self.assertLess(time.monotonic() - start, 5)
+        polls = [urlsplit(path) for method, path, _, _ in coordinator.requests if method == "GET"]
+        self.assertTrue(polls)
+        for poll in polls:
+            self.assertEqual(poll.path, "/api/v1/jobs/4")
+            self.assertLessEqual(int(parse_qs(poll.query)["wait_ms"][0]), 150)
+
+    def test_cancel_failure_and_coordinator_affinity(self):
+        state = {"coordinator": "c1"}
+
+        def reply(handler, _):
+            headers = [("X-Goose-Coordinator-Id", state["coordinator"])]
+            if handler.command == "DELETE":
+                send(handler, 200, {"job_id": 9, "state": "CANCELLED"}, headers=headers)
+            elif handler.command == "GET" and "fail" in state:
+                send(handler, 200, {"job_id": 9, "state": "FAILED", "error": "division by zero"}, headers=headers)
+            else:
+                send(handler, 200, {"job_id": 9, "state": "RUNNING", "progress": {"rows": 1}}, headers=headers)
+
+        coordinator = self.serve(reply)
+        with goose.connect(coordinator.url, token="secret", tenant_id="team-a") as db:
+            job = db.submit("SELECT 1")
+            self.assertEqual(job.progress(), {"rows": 1})
+            job.cancel()
+            self.assertEqual(job.state, "CANCELLED")
+            with self.assertRaisesRegex(goose.GooseError, "CANCELLED"):
+                job.result()
+            state["fail"] = True
+            failed = db.submit("SELECT 1 / 0")
+            with self.assertRaisesRegex(goose.GooseError, "division by zero"):
+                failed.result()
+            state["coordinator"] = "c2"
+            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
+                failed.progress()
+        for method, _, headers, _ in coordinator.requests:
+            self.assertEqual(headers["Authorization"], "Bearer secret")
+            self.assertEqual(headers["X-Goose-Tenant"], "team-a")
+            if method != "POST":
+                self.assertEqual(headers["X-Goose-Coordinator-Id"], "c1")
+
+    def test_parameters_are_typed_and_validated_before_sending(self):
+        coordinator = self.serve(lambda h, _: send(h, 200, {"job_id": 1, "state": "RUNNING"}))
+        stamp = datetime(2024, 2, 29, 23, 30, tzinfo=timezone(timedelta(hours=-2)))
+        with goose.connect(coordinator.url) as db:
+            for bad in (math.nan, math.inf, -math.inf, Decimal("NaN"), Decimal("Infinity")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    db.submit("SELECT $v", {"v": bad})
+            self.assertEqual(coordinator.requests, [])
+            db.submit("SELECT $d, $t, $day, $b, $u, $s, $n, $j",
+                      {"d": Decimal("-0.0500"), "t": stamp, "day": date(2000, 2, 29), "b": b"\x00\xff",
+                       "u": uuid.UUID(int=1), "s": "é'\"中", "n": None, "j": {"k": [1, None]}})
+        _, _, headers, body = coordinator.requests[0]
+        self.assertEqual(str(uuid.UUID(body["idempotency_key"])), body["idempotency_key"])
+        self.assertEqual(body["params"], {"d": "-0.0500", "t": "2024-03-01 01:30:00", "day": "2000-02-29",
+                                          "b": "00ff", "u": "00000000-0000-0000-0000-000000000001",
+                                          "s": "é'\"中", "n": None, "j": '{"k":[1,null]}'})
+        self.assertIn("CAST($d AS DECIMAL(4,4))", body["sql"])
+        self.assertIn("CAST($t AS TIMESTAMP)", body["sql"])
+        self.assertIn("unhex($b)", body["sql"])
+        self.assertEqual(headers["Content-Type"], "application/json")
+
+    def test_session_close_is_idempotent(self):
+        db = goose.connect("http://127.0.0.1:9")
+        with db:
+            pass
+        db.close()
+        db.close()
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            db.submit("SELECT 1")
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            with db:
+                pass
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            db.session()
+
+    def test_unexpected_result_media_type(self):
+        def reply(handler, _):
+            if handler.path.startswith("/api/v1/jobs/2/results"):
+                send(handler, 200, b"{}", content_type="application/json")
+            else:
+                send(handler, 200, {"job_id": 2, "state": "SUCCEEDED"})
+        coordinator = self.serve(reply)
+        with goose.connect(coordinator.url) as db:
+            with self.assertRaisesRegex(goose.GooseError, "Expected an Arrow IPC result"):
+                db.sql("SELECT 1")
+
+
+@unittest.skipUnless(pa is not None, "PyArrow is optional")
+class RemoteArrowTest(unittest.TestCase):
+    def serve_table(self, table):
+        sink = io.BytesIO()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table, max_chunksize=2)
+        payload = sink.getvalue()
+
+        def reply(handler, _):
+            if "/results" in handler.path:
+                send(handler, 200, payload, content_type="application/vnd.apache.arrow.stream")
+            else:
+                send(handler, 200, {"job_id": 3, "state": "SUCCEEDED"})
+        coordinator = Coordinator(reply)
+        self.addCleanup(coordinator.close)
+        return goose.connect(coordinator.url)
+
+    def test_values_round_trip_through_the_arrow_stream(self):
+        stamp = datetime(2024, 2, 29, 23, 59, 59, 999999)
+        table = pa.table({
+            "i": pa.array([None, -(1 << 63), (1 << 63) - 1], pa.int64()),
+            "u": pa.array([(1 << 64) - 1, None, 0], pa.uint64()),
+            "f": pa.array([math.nan, math.inf, None], pa.float64()),
+            "s": pa.array(["é中🪿", None, "<b>&amp;</b>"], pa.string()),
+            "b": pa.array([b"\x00\xff", b"", None], pa.binary()),
+            "d": pa.array([Decimal("-0.0000000001"), None, Decimal("12345678901234567890.1234567890")],
+                          pa.decimal128(38, 10)),
+            "day": pa.array([date(1, 1, 1), date(9999, 12, 31), None], pa.date32()),
+            "ts": pa.array([stamp, None, datetime(1969, 12, 31, 23, 59, 59)], pa.timestamp("us")),
+        })
+        with self.serve_table(table) as db:
+            rows = db.sql("SELECT 1").fetchall()
+        self.assertTrue(math.isnan(rows[0][2]))
+        self.assertEqual(rows[0][:2] + rows[0][3:], (None, (1 << 64) - 1, "é中🪿", b"\x00\xff",
+                                                     Decimal("-0.0000000001"), date(1, 1, 1), stamp))
+        self.assertEqual(rows[1], (-(1 << 63), None, math.inf, None, b"", None, date(9999, 12, 31), None))
+        self.assertEqual(rows[2], ((1 << 63) - 1, 0, None, "<b>&amp;</b>", None,
+                                   Decimal("12345678901234567890.1234567890"), None,
+                                   datetime(1969, 12, 31, 23, 59, 59)))
+
+    def test_fetch_methods_after_exhaustion(self):
+        table = pa.table({"n": pa.array(range(5), pa.int64())})
+        with self.serve_table(table) as db:
+            result = db.sql("SELECT 1")
+            self.assertEqual(result.fetchall(), [(n,) for n in range(5)])
+            self.assertEqual(result.fetchall(), [])
+            self.assertIsNone(result.fetchone())
+            self.assertEqual(result.fetchmany(3), [])
+            empty = db.sql("SELECT 1")
+            self.assertEqual(empty.fetchmany(0), [])
+            self.assertEqual(len(empty.fetchmany(10)), 5)
+            self.assertIsNone(empty.fetchone())
+            self.assertEqual(empty.fetchall(), [])
+
+    def test_cursor_lifecycle(self):
+        table = pa.table({"n": pa.array(range(5), pa.int64()), "s": pa.array(list("abcde"))})
+        with self.serve_table(table) as db, db.cursor() as cur:
+            self.assertIsInstance(cur, Cursor)
+            with self.assertRaisesRegex(goose.GooseError, "no current result"):
+                cur.fetchone()
+            cur.execute("SELECT 1")
+            self.assertEqual([d[0] for d in cur.description], ["n", "s"])
+            self.assertEqual(cur.fetchone(), (0, "a"))
+            self.assertEqual(cur.fetchmany(), [(1, "b")])
+            cur.arraysize = 2
+            self.assertEqual(cur.fetchmany(), [(2, "c"), (3, "d")])
+            self.assertEqual(cur.fetchall(), [(4, "e")])
+            self.assertIsNone(cur.fetchone())
+            self.assertEqual(cur.fetchmany(5), [])
+            self.assertEqual(cur.fetchall(), [])
+            cur.execute("SELECT 1")
+            self.assertEqual(list(cur), [(n, s) for n, s in zip(range(5), "abcde")])
+            cur.executemany("SELECT 1", [(), ()])
+            self.assertEqual(cur.fetchall(), [])
+        self.assertIsNone(cur.connection)
+        for fetch in (cur.fetchone, cur.fetchall, cur.fetchmany):
+            with self.assertRaisesRegex(goose.GooseError, "Cursor is closed"):
+                fetch()
+        with self.assertRaisesRegex(goose.GooseError, "Cursor is closed"):
+            cur.execute("SELECT 1")
+        cur.close()
+
+
+class CursorReleaseTest(unittest.TestCase):
+    """A cursor releases the stream it holds when it is closed or re-executed."""
+
+    class Result:
+        def __init__(self, log, rows):
+            self.log, self.rows = log, rows
+            self.schema = ()
+
+        def __iter__(self):
+            try:
+                yield from self.rows
+            finally:
+                self.log.append("released")
+
+    class Connection:
+        def __init__(self):
+            self.log = []
+
+        def sql(self, operation, parameters=None):
+            return CursorReleaseTest.Result(self.log, [(1,), (2,)])
+
+    def test_close_and_reexecute_release_the_previous_result(self):
+        connection = self.Connection()
+        cursor = Cursor(connection)
+        cursor.execute("SELECT 1")
+        self.assertIsNone(cursor.description)
+        self.assertEqual(cursor.fetchone(), (1,))
+        cursor.execute("SELECT 2")
+        self.assertEqual(connection.log, ["released"])
+        self.assertEqual(cursor.fetchone(), (1,))
+        cursor.close()
+        self.assertEqual(connection.log, ["released", "released"])
+        cursor.close()
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            cursor.fetchall()
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            with cursor:
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main()

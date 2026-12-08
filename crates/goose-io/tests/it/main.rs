@@ -15,9 +15,12 @@
 mod common;
 mod disk_spill;
 mod etl_hardening;
+mod format_edge_cases;
 mod format_spi;
 mod iceberg_compaction;
 mod iceberg_interop;
+// This suite drives the simulated object store, which only `test-utils` builds export.
+#[cfg(feature = "test-utils")]
 mod object_store_io;
 mod parquet_and_encoder_scan;
 mod parquet_hardening;

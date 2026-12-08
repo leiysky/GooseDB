@@ -45,6 +45,7 @@ import { SqlEditor, type SqlEditorHandle } from "../components/SqlEditor";
 import { TableSummaryPanel } from "../components/TableSummaryPanel";
 import { WorkspaceEditor } from "../components/WorkspaceEditor";
 import { makeEditorIssue, type EditorIssue } from "../lib/editorIssue";
+import { pollUntilTerminal, RunGate } from "../lib/runGate";
 import { invalidateTableSummaryCache, type TableSummaryTarget } from "../lib/tableSummary";
 import {
   fmtBytes,
@@ -353,8 +354,7 @@ export function SqlStudioPage({
   const [elapsedMs, setElapsedMs] = useState(0);
   const running = runningTabId !== null;
 
-  const runAbortRef = useRef<AbortController | null>(null);
-  const activeRunEpochRef = useRef(0);
+  const runGateRef = useRef(new RunGate());
 
   useEffect(() => {
     const el = tabStripRef.current;
@@ -477,9 +477,7 @@ export function SqlStudioPage({
 
   // Cancel any in-flight poll or result fetch when authEpoch changes (sign-out/unlock).
   useEffect(() => {
-    activeRunEpochRef.current += 1;
-    runAbortRef.current?.abort();
-    runAbortRef.current = null;
+    runGateRef.current.invalidate();
     setRunningTabId(null);
     setRunStartMs(null);
     invalidateTableSummaryCache();
@@ -796,10 +794,7 @@ export function SqlStudioPage({
         parsedScan = n;
       }
 
-      const runId = ++activeRunEpochRef.current;
-      runAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      runAbortRef.current = ctrl;
+      const ticket = runGateRef.current.begin();
 
       setRunningTabId(targetTabId);
       setRunStartMs(Date.now());
@@ -839,9 +834,9 @@ export function SqlStudioPage({
                 memory_limit: parsedMem,
                 max_scan_bytes: parsedScan,
               },
-              ctrl.signal,
+              ticket.signal,
             );
-            if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
+            if (!ticket.isCurrent()) return;
             updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
 
             if (mode === "async") {
@@ -853,11 +848,14 @@ export function SqlStudioPage({
               return;
             }
 
-            while (!isTerminalJobState(job.state)) {
-              job = await api.pollJob(job.job_id, 1000, ctrl.signal);
-              if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
-              updateTabState(targetTabId, (p) => ({ ...p, activeJob: job }));
-            }
+            const finished = await pollUntilTerminal(
+              job,
+              (jobId, signal) => api.pollJob(jobId, 1000, signal),
+              ticket,
+              (update) => updateTabState(targetTabId, (p) => ({ ...p, activeJob: update })),
+            );
+            if (!finished) return;
+            job = finished;
 
             if (job.state.toUpperCase() === "FAILED") {
               const errMsg = job.error || "Query failed.";
@@ -897,7 +895,7 @@ export function SqlStudioPage({
               dockTab: mode === "explain" && !job.explain_text ? "plans" : "results",
             }));
           } catch (err) {
-            if (ctrl.signal.aborted || runId !== activeRunEpochRef.current) return;
+            if (!ticket.isCurrent()) return;
             const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
             const issue = issueFor(msg, err instanceof ApiError ? err.location : null);
             const line = lineNumberAtOffset(docSnapshot, issue.from ?? (step.from >= 0 ? step.from : null));
@@ -915,7 +913,7 @@ export function SqlStudioPage({
         }
         onJobFinished();
       } finally {
-        if (runId === activeRunEpochRef.current) {
+        if (ticket.isLatest()) {
           setRunningTabId(null);
           setRunStartMs(null);
         }
@@ -1399,13 +1397,18 @@ export function SqlStudioPage({
 
   async function handleCancel() {
     if (!activeJob) return;
+    const tabId = activeTabId;
+    const jobId = activeJob.job_id;
+    // A run started while the cancel request is in flight owns the tab and the run state.
+    const stillCurrent = runGateRef.current.snapshot();
     try {
-      const updated = await api.cancelJob(activeJob.job_id);
-      updateTabState(activeTabId, (p) => ({ ...p, activeJob: updated }));
-      runAbortRef.current?.abort();
+      const updated = await api.cancelJob(jobId);
+      if (!stillCurrent()) return;
+      updateTabState(tabId, (p) => (p.activeJob?.job_id === jobId ? { ...p, activeJob: updated } : p));
+      runGateRef.current.invalidate();
       setRunningTabId(null);
       setRunStartMs(null);
-      onToast(`Cancelled job #${activeJob.job_id}`, "warn");
+      onToast(`Cancelled job #${jobId}`, "warn");
       onJobFinished();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Cancel failed", "err");

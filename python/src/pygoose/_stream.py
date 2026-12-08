@@ -535,7 +535,10 @@ class QueryResult:
         return list(islice(self._cursor, size))
 
     def fetchall(self) -> list[tuple]:
-        return list(self._cursor if self._cursor is not None else self._start_rows(eager=True))
+        # Keep the exhausted cursor so later fetch calls return no rows instead of failing.
+        if self._cursor is None:
+            self._cursor = self._start_rows(eager=True)
+        return list(self._cursor)
 
     def to_arrow(self):
         import pyarrow as pa

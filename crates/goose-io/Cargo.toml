@@ -28,7 +28,11 @@ version.workspace = true
 workspace = true
 
 [features]
+# Test-only fixtures; production builds never enable these. Workspace test builds enable
+# `test-utils` through dev-dependencies; run `cargo test -p goose-io --features test-utils`
+# to include the simulated-store integration tests on their own.
 credential-test-fixtures = []
+test-utils = []
 
 [dependencies]
 apache-avro = { workspace = true }

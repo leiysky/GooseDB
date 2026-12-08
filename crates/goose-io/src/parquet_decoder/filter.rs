@@ -1816,10 +1816,13 @@ fn filter_column_morsel_from_chunk(
             Encoding::PLAIN | Encoding::RLE
                 if parsed.encoding == Encoding::PLAIN || *dt == DataType::Boolean =>
             {
+                // Only BYTE_ARRAY pages carry length-prefixed values. Fixed-width UUID and
+                // binary pages hold bare values and decode through `decode_plain_values`.
                 if parsed.encoding == Encoding::PLAIN
                     && !keep_values
                     && page_active.is_none()
                     && parsed.valid_bm.is_none()
+                    && col_meta.column_type() == PhysicalType::BYTE_ARRAY
                 {
                     if let Some(pass) = super::dictionary_bytes::eval_plain_bytes(
                         dt,

@@ -917,6 +917,9 @@ impl<'a> ManifestWriteGuard<'a> {
                 table_dir,
                 artifacts,
             } => {
+                // Compacted data files, manifests and their new directories must be
+                // durable before metadata that references them is published.
+                artifacts.sync(table_dir)?;
                 write_metadata_and_hint(
                     &table_dir.join("metadata"),
                     next_ver,

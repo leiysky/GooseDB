@@ -49,6 +49,7 @@ use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::discover_local_metadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
 use crate::iceberg::metadata::path_to_file_uri;
@@ -203,13 +204,8 @@ fn resolve_field_ids_from_metadata(
             let mut next_id = meta.last_column_id;
             let mut ids = Vec::with_capacity(schema.len());
             for f in &schema.fields {
-                let expected_ty = ir_type_to_iceberg(&f.data_type)?;
-                if let Some(prev) = prev_schema.fields.iter().find(|pf| {
-                    pf.name == f.name
-                        && pf
-                            .primitive_type()
-                            .is_some_and(|t| t.eq_ignore_ascii_case(&expected_ty))
-                }) {
+                ir_type_to_iceberg(&f.data_type)?;
+                if let Some(prev) = overwrite_reusable_field(prev_schema, &f.name, &f.data_type) {
                     ids.push(prev.id);
                 } else {
                     next_id = next_id
@@ -497,7 +493,7 @@ impl IcebergTableWriter {
             is_v3.then_some(total_rows),
         );
 
-        artifacts.sync()?;
+        artifacts.sync(table_dir)?;
         write_metadata_and_hint(&meta_dir, 1, &metadata, None)?;
         artifacts.paths.clear();
         Ok(())
@@ -659,7 +655,7 @@ impl IcebergTableWriter {
             },
         )?;
 
-        artifacts.sync()?;
+        artifacts.sync(table_dir)?;
         if let Some(catalog) = catalog {
             let bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
             // Publication may succeed before its response is lost.
@@ -1318,6 +1314,21 @@ fn build_empty_table_metadata(
     }
 }
 
+/// The current field an overwrite keeps: the same name with a primitive type that reads as
+/// the written type, however the table spells it (`timestamptz`, `decimal(10, 2)`). Staged
+/// files embed these IDs before commit, so the committed schema must make the same choice.
+fn overwrite_reusable_field<'a>(
+    prior: &'a IcebergSchema,
+    name: &str,
+    data_type: &DataType,
+) -> Option<&'a IcebergField> {
+    prior.fields.iter().find(|field| {
+        field.name == name
+            && field.primitive_type().is_some()
+            && iceberg_type_to_ir(&field.field_type).is_ok_and(|ty| ty == *data_type)
+    })
+}
+
 fn evolve_overwrite_schema(
     updated: &mut IcebergTableMetadata,
     schema: &Schema,
@@ -1339,18 +1350,13 @@ fn evolve_overwrite_schema(
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg schema ID overflow"))?;
     let mut new_ice_schema = ir_schema_to_iceberg(schema, next_schema_id)?;
-    for field in &mut new_ice_schema.fields {
-        let matched_id = reuse_matching
-            .then(|| {
-                prev_ice_schema
-                    .fields
-                    .iter()
-                    .find(|prior| prior.name == field.name && prior.field_type == field.field_type)
-                    .map(|prior| prior.id)
-            })
+    for (field, ir_field) in new_ice_schema.fields.iter_mut().zip(&schema.fields) {
+        let matched = reuse_matching
+            .then(|| overwrite_reusable_field(&prev_ice_schema, &field.name, &ir_field.data_type))
             .flatten();
-        if let Some(id) = matched_id {
-            field.id = id;
+        if let Some(prior) = matched {
+            field.id = prior.id;
+            field.field_type = prior.field_type.clone();
         } else {
             updated.last_column_id = updated
                 .last_column_id
@@ -2173,15 +2179,25 @@ pub(crate) struct CommitArtifacts {
 impl CommitArtifacts {
     /// Flushes every artifact and its directory entry to stable storage, so metadata
     /// published afterwards never references a file a crash could lose.
-    fn sync(&self) -> exn::Result<(), IoError> {
+    ///
+    /// Artifacts under `table_dir` may sit in directories created by this commit
+    /// (`data/snap-*/k=v/`), so every directory between an artifact and `table_dir`
+    /// is synced as well: each sync persists the entry of the level below it.
+    pub(super) fn sync(&self, table_dir: &Path) -> exn::Result<(), IoError> {
         let mut dirs = HashSet::new();
         for path in &self.paths {
             crate::local_io::sync_file(path).map_err(|e| crate::local_access_error(path, e))?;
-            if let Some(parent) = path.parent() {
-                if dirs.insert(parent) {
-                    crate::local_io::sync_parent_dir(path)
-                        .map_err(|e| crate::local_access_error(path, e))?;
+            let mut entry = path.as_path();
+            while let Some(dir) = entry.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if !dirs.insert(dir) {
+                    break;
                 }
+                crate::local_io::sync_parent_dir(entry)
+                    .map_err(|e| crate::local_access_error(dir, e))?;
+                if dir == table_dir || !dir.starts_with(table_dir) {
+                    break;
+                }
+                entry = dir;
             }
         }
         Ok(())
@@ -2735,6 +2751,39 @@ fn compute_batch_bounds(schema: &Schema, batch: &RowVector) -> ColumnBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_artifacts_sync_walks_new_directories_up_to_the_table() {
+        let root = std::env::temp_dir().join(crate::new_run_id());
+        let table_dir = root.join("table");
+        let nested = table_dir.join("data").join("snap-1-c").join("k=1");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut artifacts = CommitArtifacts::default();
+        for path in [
+            nested.join("part-0.parquet"),
+            nested.join("part-1.parquet"),
+            table_dir
+                .join("data")
+                .join("snap-1-c")
+                .join("part-2.parquet"),
+            table_dir.join("metadata-snap.avro"),
+        ] {
+            std::fs::write(&path, b"x").unwrap();
+            artifacts.paths.push(path);
+        }
+        // An artifact outside the table directory syncs only its own parent.
+        let outside = root.join("outside.tmp");
+        std::fs::write(&outside, b"y").unwrap();
+        artifacts.paths.push(outside);
+        artifacts.sync(&table_dir).unwrap();
+        // A missing artifact is reported instead of being treated as durable.
+        artifacts.paths.push(nested.join("missing.parquet"));
+        assert!(artifacts.sync(&table_dir).is_err());
+        // Dropping uncommitted artifacts removes them.
+        drop(artifacts);
+        assert!(!nested.join("part-0.parquet").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn data_entry(partition: &[(&str, Option<ScalarValue>)]) -> ManifestEntry {
         ManifestEntry {

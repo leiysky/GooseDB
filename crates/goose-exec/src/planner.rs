@@ -322,8 +322,19 @@ impl<'a> PhysicalPlanner<'a> {
             }
             LogicalPlan::WithCtes { ctes, body } => sizes.in_cte_scope(ctes, |sizes| {
                 let mut phys_ctes = Vec::with_capacity(ctes.len());
-                for cte in ctes {
-                    let plan = self.plan_node(&cte.plan, num_workers, sizes)?;
+                for (idx, cte) in ctes.iter().enumerate() {
+                    let cte_pref = if num_workers > 1 {
+                        let consumers: Vec<&LogicalPlan> = ctes[idx + 1..]
+                            .iter()
+                            .map(|c| &c.plan)
+                            .chain(std::iter::once(body.as_ref()))
+                            .collect();
+                        cte_join_preference(cte.id, &cte.plan.schema(), &consumers)
+                    } else {
+                        Vec::new()
+                    };
+                    let plan =
+                        self.plan_with_preference(&cte.plan, num_workers, sizes, &cte_pref)?;
                     sizes.record_cte(cte.id, &cte.plan);
                     sizes.record_cte_partitioning(cte.id, hash_partitioning(&plan));
                     phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
@@ -405,6 +416,7 @@ impl<'a> PhysicalPlanner<'a> {
                 schema,
                 num_workers,
                 sizes,
+                preferred,
             ),
             asof @ LogicalPlan::AsofJoin { .. } => self.plan_asof_join(asof, num_workers, sizes),
             LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => {
@@ -513,7 +525,19 @@ impl<'a> PhysicalPlanner<'a> {
             } => {
                 let phys_inputs: Vec<PhysicalPlan> = inputs
                     .iter()
-                    .map(|i| self.plan_node(i, num_workers, sizes))
+                    .map(|i| {
+                        if preferred.is_empty() {
+                            self.plan_node(i, num_workers, sizes)
+                        } else {
+                            let child_schema = i.schema();
+                            let mapped = remap_preference(preferred, schema, |slot| {
+                                let field = child_schema.fields.get(slot)?;
+                                (field.data_type == schema.field(slot).data_type)
+                                    .then(|| col_ref(field))
+                            });
+                            self.plan_with_preference(i, num_workers, sizes, &mapped)
+                        }
+                    })
                     .collect::<Result<_, _>>()?;
                 let u = PhysicalPlan::Union {
                     inputs: phys_inputs,
@@ -708,6 +732,129 @@ fn set_input_provably_distinct(mut logical: &LogicalPlan, physical: &PhysicalPla
             | LogicalPlan::SetOperation { all: false, .. }
             | LogicalPlan::Union { all: false, .. }
     ) || matches!(physical, PhysicalPlan::Distinct { partial: false, .. })
+}
+
+/// Resolve a join key expression through pass-through `Filter`/`Project`/`SubqueryAlias`
+/// wrappers down to a column slot in `CteRef { id: cte_id }`.
+fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Option<usize> {
+    let mut current = expr.clone();
+    loop {
+        match plan {
+            LogicalPlan::CteRef { id, schema } if *id == cte_id => {
+                return goose_ir::properties::column_slot(&current, schema);
+            }
+            LogicalPlan::Filter { input, .. } => {
+                plan = input;
+            }
+            LogicalPlan::SubqueryAlias {
+                input,
+                alias,
+                schema,
+            } => {
+                let qualified = schema.with_qualifier(alias);
+                let slot = goose_ir::properties::column_slot(&current, &qualified)
+                    .or_else(|| goose_ir::properties::column_slot(&current, schema))?;
+                current = col_ref(input.schema().field(slot));
+                plan = input;
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                let slot = goose_ir::properties::column_slot(&current, schema)?;
+                let mapped = match exprs.get(slot)? {
+                    Expr::Alias { expr, .. } => expr.as_ref(),
+                    other => other,
+                };
+                if !matches!(mapped, Expr::Column { .. }) {
+                    return None;
+                }
+                current = mapped.clone();
+                plan = input;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn collect_cte_join_keys(plan: &LogicalPlan, cte_id: u64, counts: &mut Vec<(Vec<usize>, usize)>) {
+    match plan {
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            on,
+            ..
+        } => {
+            let mut record = |side: &LogicalPlan, keys: Vec<&Expr>| {
+                let mut slots = Vec::new();
+                for k in keys {
+                    if let Some(s) = resolve_cte_key_slot(side, cte_id, k) {
+                        if !slots.contains(&s) {
+                            slots.push(s);
+                        }
+                    } else {
+                        slots.clear();
+                        break;
+                    }
+                }
+                if !slots.is_empty() {
+                    if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == slots) {
+                        *n += 1;
+                    } else {
+                        counts.push((slots, 1));
+                    }
+                }
+            };
+            if !on.is_empty() && !matches!(join_type, JoinType::Cross) {
+                record(left, on.iter().map(|(l, _)| l).collect());
+                record(right, on.iter().map(|(_, r)| r).collect());
+            }
+            collect_cte_join_keys(left, cte_id, counts);
+            collect_cte_join_keys(right, cte_id, counts);
+        }
+        LogicalPlan::WithCtes { ctes, body } => {
+            let shadowed = ctes.iter().any(|c| c.id == cte_id);
+            for c in ctes {
+                if c.id == cte_id {
+                    break;
+                }
+                collect_cte_join_keys(&c.plan, cte_id, counts);
+            }
+            if !shadowed {
+                collect_cte_join_keys(body, cte_id, counts);
+            }
+        }
+        other => {
+            for child in other.children() {
+                collect_cte_join_keys(child, cte_id, counts);
+            }
+        }
+    }
+}
+
+/// Infer preferred hash-partitioning keys for a shared CTE from how consumers
+/// equi-join against it, so multi-consumer self-joins stay co-located.
+fn cte_join_preference(cte_id: u64, cte_schema: &Schema, consumers: &[&LogicalPlan]) -> Vec<Expr> {
+    let mut counts: Vec<(Vec<usize>, usize)> = Vec::new();
+    for consumer in consumers {
+        collect_cte_join_keys(consumer, cte_id, &mut counts);
+    }
+    let Some((best_slots, _)) = counts
+        .into_iter()
+        .max_by(|(a_slots, a_cnt), (b_slots, b_cnt)| {
+            a_cnt
+                .cmp(b_cnt)
+                .then_with(|| b_slots.len().cmp(&a_slots.len()))
+        })
+    else {
+        return Vec::new();
+    };
+    best_slots
+        .into_iter()
+        .filter_map(|slot| cte_schema.fields.get(slot).map(col_ref))
+        .collect()
 }
 
 // A pass-through project or relation alias may rename a window partition key.

@@ -355,7 +355,8 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
 }
 
 enum CsvField {
-    Borrowed(std::ops::Range<usize>),
+    /// Input bytes of an unquoted (`false`) or quoted (`true`) field without escapes.
+    Borrowed(std::ops::Range<usize>, bool),
     Unescaped(std::ops::Range<usize>),
 }
 
@@ -369,13 +370,22 @@ impl CsvRecord {
     pub(super) fn len(&self) -> usize {
         self.fields.len()
     }
+
+    /// A quoted field is literal text: `""` is an empty string rather than a missing value.
+    pub(super) fn quoted(&self, index: usize) -> bool {
+        matches!(
+            self.fields[index],
+            CsvField::Borrowed(_, true) | CsvField::Unescaped(_)
+        )
+    }
+
     pub(super) fn get<'a>(
         &'a self,
         input: &'a [u8],
         index: usize,
     ) -> exn::Result<&'a str, IoError> {
         let bytes = match &self.fields[index] {
-            CsvField::Borrowed(range) => &input[range.clone()],
+            CsvField::Borrowed(range, _) => &input[range.clone()],
             CsvField::Unescaped(range) => &self.unescaped[range.clone()],
         };
         std::str::from_utf8(bytes).map_err(|e| {
@@ -623,7 +633,7 @@ impl<'a> CsvCursor<'a> {
                         out.unescaped.extend_from_slice(&self.data[start..quote]);
                         break CsvField::Unescaped(saved..out.unescaped.len());
                     }
-                    break CsvField::Borrowed(start..quote);
+                    break CsvField::Borrowed(start..quote, true);
                 }
             } else {
                 let start = self.pos;
@@ -631,7 +641,7 @@ impl<'a> CsvCursor<'a> {
                     .iter()
                     .position(|&b| b == self.delim || b == b'\r' || b == b'\n')
                     .unwrap_or(self.data.len() - start);
-                CsvField::Borrowed(start..self.pos)
+                CsvField::Borrowed(start..self.pos, false)
             };
             out.fields.push(field);
             // Validate even unprojected text.

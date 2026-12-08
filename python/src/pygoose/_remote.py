@@ -143,6 +143,18 @@ class Job:
     """A submitted SQL statement. Poll, wait for results, or request cancellation."""
 
 
+def _job_record(data):
+    """Decode a Jobs API record, rejecting bodies that would otherwise fail later as KeyError."""
+    try:
+        record = json.loads(data)
+    except ValueError:
+        record = None
+    if (not isinstance(record, dict) or not isinstance(record.get("state"), str)
+            or type(record.get("job_id")) is not int):
+        raise GooseError("Invalid job record from the coordinator")
+    return record
+
+
 class _HttpError(GooseError):
     def __init__(self, status, detail):
         self.status = status
@@ -276,7 +288,7 @@ class RemoteSession:
                 data = response.read((8 << 20) + 1)
                 if len(data) > 8 << 20:
                     raise GooseError("Job record exceeds the size limit")
-                return json.loads(data)
+                return _job_record(data)
         finally:
             if conn is not None:
                 conn.close()

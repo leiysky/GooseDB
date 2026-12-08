@@ -1686,7 +1686,7 @@ impl<'a> TextOutput<'a> {
                             ends.len(),
                             |i| {
                                 let from = if i == 0 { start } else { ends[i - 1] + 1 };
-                                Ok(&text[from..ends[i]])
+                                Ok((&text[from..ends[i]], false))
                             },
                             columns,
                             bytes,
@@ -1717,7 +1717,7 @@ impl<'a> TextOutput<'a> {
             }
             if !self.csv_row(
                 fields.len(),
-                |i| fields.get(data, i),
+                |i| Ok((fields.get(data, i)?, fields.quoted(i))),
                 columns.as_ref().expect("CSV columns set"),
                 row_bytes,
             )? {
@@ -1727,15 +1727,16 @@ impl<'a> TextOutput<'a> {
         Ok(true)
     }
 
+    /// `field` yields the text of a field and whether it was quoted.
     fn csv_row<'r>(
         &mut self,
         count: usize,
-        field: impl Fn(usize) -> exn::Result<&'r str, IoError>,
+        field: impl Fn(usize) -> exn::Result<(&'r str, bool), IoError>,
         columns: &CsvColumns,
         bytes: usize,
     ) -> exn::Result<bool, IoError> {
         let opts = &self.morsel.options;
-        if count == 1 && columns.count > 1 && field(0)?.is_empty() {
+        if count == 1 && columns.count > 1 && field(0)?.0.is_empty() {
             return Ok(true);
         }
         if count > columns.count || (!opts.null_padding && count < columns.count) {
@@ -1750,7 +1751,7 @@ impl<'a> TextOutput<'a> {
         for (phys, previous) in &mut self.csv_validate {
             let phys = *phys;
             if let Some(pos) = columns.positions[phys].filter(|&i| i < count) {
-                let raw = field(pos)?;
+                let (raw, _) = field(pos)?;
                 let dt = &self.morsel.physical_schema.fields[phys].data_type;
                 // Dates and timestamps commonly repeat within a file. Reuse only a
                 // successful validation, and bound the space retained per column.
@@ -1783,7 +1784,8 @@ impl<'a> TextOutput<'a> {
                 .map(&field)
                 .transpose()?;
             let dt = &self.morsel.physical_schema.fields[phys].data_type;
-            if let Err(error) = builder.csv(raw, dt, opts) {
+            let (raw, quoted) = raw.unzip();
+            if let Err(error) = builder.csv(raw, quoted == Some(true), dt, opts) {
                 if opts.ignore_errors && error.code == goose_ir::ErrorCode::DataCorruption {
                     self.rollback_row();
                     return Ok(true);

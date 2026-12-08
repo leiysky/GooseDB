@@ -161,9 +161,14 @@ fn arrow_metadata(
     if let Some(metadata) = cache.and_then(|cache| cache.metadata.get()) {
         return Ok(metadata.clone());
     }
-    let metadata =
-        ArrowReaderMetadata::try_new(Arc::new(metadata.clone()), ArrowReaderOptions::new())
-            .map_err(crate::object_store::parquet_error_to_io)?;
+    // Decode the Parquet physical and logical types. An embedded Arrow schema can request
+    // dictionary, Decimal32/64/256, Date64 or duration arrays, but the table schema and the
+    // scalar decoder both derive their types from the Parquet annotations alone.
+    let metadata = ArrowReaderMetadata::try_new(
+        Arc::new(metadata.clone()),
+        ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+    )
+    .map_err(crate::object_store::parquet_error_to_io)?;
     if let Some(cache) = cache {
         let _ = cache.metadata.set(metadata.clone());
     }
@@ -727,7 +732,6 @@ fn record_batch_to_row_vector(
             values.slice(offset, num_rows)
         } else {
             let arr = rb.column(arrow_idx);
-            let arrow_field = rb.schema().field(arrow_idx).clone();
             let uuid = uuid_roots.get(arrow_idx).and_then(Option::as_ref);
             arrow_idx += 1;
             if variant_roots[idx] {
@@ -735,12 +739,10 @@ fn record_batch_to_row_vector(
             } else if let Some((layout, _)) = evolution[idx] {
                 arrow_array_to_variant_selected(arr.as_ref(), false, uuid, Some(layout))?
             } else {
-                arrow_array_to_vector(
-                    arr,
-                    &field.data_type,
-                    is_arrow_variant_extension(&arrow_field),
-                    uuid,
-                )?
+                // A text root maps to VARIANT only for a JSON annotation or a JSON
+                // extension, so its strings are JSON documents, as in the scalar decoder.
+                // Structured roots decode to lists, structs and maps, never strings.
+                arrow_array_to_vector(arr, &field.data_type, true, uuid)?
             }
         };
         cols.push(Arc::new(vec));

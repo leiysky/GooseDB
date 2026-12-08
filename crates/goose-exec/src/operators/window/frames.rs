@@ -144,7 +144,7 @@ impl Column {
         Ok((Vector::Flat(flat), memory))
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum OffsetTarget {
     InBounds(usize),
     OutOfBounds,
@@ -157,11 +157,16 @@ pub(super) fn resolve_offset_target(
     index: usize,
     len: usize,
 ) -> exn::Result<OffsetTarget, ExecError> {
+    // Any integer width is a valid offset. An offset larger than the address space
+    // cannot reach a row, so it saturates and resolves to the default value.
     let delta = match offset {
         None => 1,
-        Some(ScalarValue::Int64(n)) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
         Some(ScalarValue::Null(_)) => return Ok(OffsetTarget::Null),
-        _ => exn::bail!(ExecError::invalid_sql("Window offset must be non-negative")),
+        Some(value) => match value.as_integer() {
+            Some(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+            Some(_) => exn::bail!(ExecError::invalid_sql("Window offset must be non-negative")),
+            None => exn::bail!(ExecError::type_mismatch("Window offset must be an integer")),
+        },
     };
     let pos = if func == WindowFunc::Lag {
         index.checked_sub(delta)
@@ -411,8 +416,11 @@ pub(super) fn compute(
                     slot = AggSlot::new(spec);
                     end = a;
                 }
+                let selected = |r: usize| w.selected.as_ref().is_none_or(|m| m.is_selected(r));
                 for &r in &rows[end.max(a)..b] {
-                    slot.add_scalar(&vals.unwrap().get_scalar(r as usize));
+                    if selected(r as usize) {
+                        slot.add_scalar(&vals.unwrap().get_scalar(r as usize));
+                    }
                 }
                 out.scalar(slot.finalize(&spec.output_type)?)?;
             }
@@ -543,5 +551,42 @@ mod tests {
         assert!(
             resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Int64(-1)), 2, 5).is_err()
         );
+    }
+
+    #[test]
+    fn resolve_offset_target_accepts_every_integer_width() {
+        let cases = [
+            (ScalarValue::Int8(2), Some(0)),
+            (ScalarValue::Int16(1), Some(1)),
+            (ScalarValue::Int32(0), Some(2)),
+            (ScalarValue::UInt8(2), Some(0)),
+            (ScalarValue::UInt16(3), None),
+            (ScalarValue::UInt32(1), Some(1)),
+            (ScalarValue::UInt64(u64::MAX), None),
+            (ScalarValue::Int64(i64::MAX), None),
+        ];
+        for (offset, lag) in cases {
+            let got = resolve_offset_target(WindowFunc::Lag, Some(offset.clone()), 2, 5).unwrap();
+            match (got, lag) {
+                (OffsetTarget::InBounds(at), Some(want)) => assert_eq!(at, want, "{offset:?}"),
+                (OffsetTarget::OutOfBounds, None) => {}
+                _ => panic!("unexpected LAG target for {offset:?}"),
+            }
+            // LEAD saturates rather than overflowing the row index.
+            let lead = resolve_offset_target(WindowFunc::Lead, Some(offset), usize::MAX - 1, 5);
+            assert!(matches!(lead.unwrap(), OffsetTarget::OutOfBounds));
+        }
+        for negative in [
+            ScalarValue::Int8(-1),
+            ScalarValue::Int16(i16::MIN),
+            ScalarValue::Int32(-3),
+            ScalarValue::Int64(i64::MIN),
+        ] {
+            let error = resolve_offset_target(WindowFunc::Lead, Some(negative), 0, 5).unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        }
+        let error = resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Float64(1.0)), 0, 5)
+            .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
     }
 }

@@ -16,7 +16,8 @@
 
 pub(crate) mod chain;
 mod host;
-#[cfg(feature = "credential-test-fixtures")]
+#[cfg(any(test, feature = "credential-test-fixtures"))]
+#[doc(hidden)]
 pub mod rotation_fixture;
 pub(crate) mod transport;
 

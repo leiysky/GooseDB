@@ -168,6 +168,7 @@ impl PhysicalPlanner<'_> {
         schema: &Schema,
         num_workers: usize,
         sizes: &mut size::PlanSizer,
+        preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
         let input_keys = distribution_keys(join_type, on);
         let same_key_types = |keys: &[(Expr, Expr)], ls: &Schema, rs: &Schema| {
@@ -216,7 +217,7 @@ impl PhysicalPlanner<'_> {
                 } else {
                     !has_int64_float_key
                 };
-            let alignment = can_hash.then(|| {
+            let mut alignment = can_hash.then(|| {
                 properties::JoinAlignment::new(
                     &p_left,
                     &p_right,
@@ -226,6 +227,30 @@ impl PhysicalPlanner<'_> {
                     rbytes,
                 )
             });
+            if let Some(align) = alignment.as_mut() {
+                if align.left.is_some()
+                    && align.right.is_some()
+                    && !preferred.is_empty()
+                    && exchange_keys.len() > 1
+                    && join_type != JoinType::Full
+                {
+                    if let Some((lk, rk)) = preferred_join_subset(
+                        preferred,
+                        exchange_keys,
+                        join_type,
+                        &l_schema,
+                        &r_schema,
+                        schema,
+                        left,
+                        right,
+                        sizes,
+                        num_workers,
+                    ) {
+                        align.left = Some(lk);
+                        align.right = Some(rk);
+                    }
+                }
+            }
             let hash_bytes = alignment.as_ref().map(|a| a.shuffle_bytes(lbytes, rbytes));
             let repart_cost = hash_bytes.map(|h| {
                 goose_ir::stats::repartition_exchange_cost(
@@ -624,4 +649,84 @@ fn flip_join(
         exprs: restored.fields.iter().map(goose_ir::col_ref).collect(),
         schema: schema.clone(),
     })
+}
+
+/// When a multi-key hash join must repartition both inputs anyway, prefer a
+/// high-cardinality subset of its equi-join keys that aligns with the parent's
+/// preferred partitioning (e.g. a downstream `HashAgg` or parent `Join`),
+/// eliminating an entire subsequent shuffle and partial aggregation stage.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches plan_join schemas and sizing context without introducing a one-off wrapper"
+)]
+fn preferred_join_subset(
+    preferred: &[Expr],
+    exchange_keys: &[(Expr, Expr)],
+    join_type: JoinType,
+    l_schema: &Schema,
+    r_schema: &Schema,
+    out_schema: &Schema,
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    sizes: &size::PlanSizer,
+    num_workers: usize,
+) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    let mut sub_idx = Vec::new();
+    for pref in preferred {
+        let Some(out_slot) = goose_ir::properties::column_slot(pref, out_schema) else {
+            continue;
+        };
+        let matched = if join_type == JoinType::Right {
+            out_slot.checked_sub(l_schema.len()).and_then(|r_slot| {
+                exchange_keys.iter().position(|(_, r)| {
+                    goose_ir::properties::column_slot(r, r_schema) == Some(r_slot)
+                })
+            })
+        } else if out_slot < l_schema.len() {
+            exchange_keys
+                .iter()
+                .position(|(l, _)| goose_ir::properties::column_slot(l, l_schema) == Some(out_slot))
+        } else if join_type == JoinType::Inner {
+            let r_slot = out_slot - l_schema.len();
+            exchange_keys
+                .iter()
+                .position(|(_, r)| goose_ir::properties::column_slot(r, r_schema) == Some(r_slot))
+        } else {
+            None
+        };
+        if let Some(i) = matched {
+            if !sub_idx.contains(&i) {
+                sub_idx.push(i);
+            }
+        }
+    }
+    if sub_idx.is_empty() || sub_idx.len() >= exchange_keys.len() {
+        return None;
+    }
+    let min_ndv = (num_workers as u64).saturating_mul(8).max(64);
+    let mut ndv = 1u64;
+    for &i in &sub_idx {
+        let (plan, key, key_schema) = if join_type == JoinType::Right {
+            (right, &exchange_keys[i].1, r_schema)
+        } else {
+            (left, &exchange_keys[i].0, l_schema)
+        };
+        let mut domain = sizes.ndv(plan, key)?;
+        if key.data_type(key_schema).ok() == Some(DataType::Boolean) {
+            domain = domain.min(3);
+        }
+        ndv = ndv.saturating_mul(domain);
+    }
+    if ndv < min_ndv {
+        return None;
+    }
+    let lk = sub_idx
+        .iter()
+        .map(|&i| exchange_keys[i].0.clone())
+        .collect();
+    let rk = sub_idx
+        .iter()
+        .map(|&i| exchange_keys[i].1.clone())
+        .collect();
+    Some((lk, rk))
 }

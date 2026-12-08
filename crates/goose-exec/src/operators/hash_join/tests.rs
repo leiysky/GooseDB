@@ -3312,3 +3312,177 @@ fn int_bitset_semi_anti_match_date32_utf8_and_timestamp_probes() {
         }
     }
 }
+
+/// One hot build key cannot be split by repartitioning, so the spilled join falls
+/// back to joining build chunks. Semi and anti joins must still record only the
+/// probe rows that matched, including under a residual comparing both sides.
+#[test]
+fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
+    const BUILD_ROWS: i64 = 400_000;
+    let probe_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let build_schema = Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("bv", DataType::Int64, false),
+    ]);
+    let probe_rows = [
+        (Some(1), -1),
+        (Some(1), BUILD_ROWS + 10),
+        (Some(2), 0),
+        (None, 0),
+        (Some(1), BUILD_ROWS - 2),
+        (Some(1), BUILD_ROWS - 1),
+    ];
+    let probe = RowVector::new(
+        Arc::new(probe_schema.clone()),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &probe_rows
+                        .iter()
+                        .map(|(k, _)| {
+                            k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &probe_rows
+                        .iter()
+                        .map(|(_, v)| ScalarValue::Int64(*v))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let build: Vec<RowVector> = (0..BUILD_ROWS)
+        .step_by(16_384)
+        .map(|start| {
+            let end = (start + 16_384).min(BUILD_ROWS);
+            RowVector::new(
+                Arc::new(build_schema.clone()),
+                vec![
+                    Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+                        values: goose_vector::AlignedBuffer::from(vec![
+                            1i64;
+                            (end - start) as usize
+                        ]),
+                        nulls: None,
+                    })),
+                    Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+                        values: goose_vector::AlignedBuffer::from((start..end).collect::<Vec<_>>()),
+                        nulls: None,
+                    })),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut catalog: std::collections::HashMap<String, Arc<dyn goose_vector::TableSource>> =
+        std::collections::HashMap::new();
+    catalog.insert(
+        "probe_t".into(),
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "probe_t",
+            probe_schema.clone(),
+            vec![probe],
+        )),
+    );
+    catalog.insert(
+        "build_t".into(),
+        Arc::new(goose_vector::MemoryTableSource::new(
+            "build_t",
+            build_schema.clone(),
+            build,
+        )),
+    );
+    for (join_type, expected) in [
+        (
+            JoinType::LeftSemi,
+            vec![(Some(1), -1), (Some(1), BUILD_ROWS - 2)],
+        ),
+        (
+            JoinType::LeftAnti,
+            vec![
+                (None, 0),
+                (Some(1), BUILD_ROWS - 1),
+                (Some(1), BUILD_ROWS + 10),
+                (Some(2), 0),
+            ],
+        ),
+    ] {
+        let plan = crate::planner::PhysicalPlan::HashJoin {
+            left: Box::new(crate::planner::PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("probe_t", probe_schema.clone()),
+            }),
+            right: Box::new(crate::planner::PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("build_t", build_schema.clone()),
+            }),
+            join_type,
+            on: vec![(col("k"), col("bk"))],
+            null_equals_null: vec![false],
+            filter: Some(goose_ir::binary(
+                col("bv"),
+                goose_ir::BinaryOp::Gt,
+                col("v"),
+            )),
+            schema: probe_schema.clone(),
+            output_projection: None,
+            build_side: Default::default(),
+        };
+        let collect = |batches: &[RowVector]| {
+            let mut rows = Vec::new();
+            for b in batches {
+                for r in b.active_indices() {
+                    let k = match b.column(0).get_scalar(r) {
+                        ScalarValue::Int64(k) => Some(k),
+                        _ => None,
+                    };
+                    let ScalarValue::Int64(v) = b.column(1).get_scalar(r) else {
+                        panic!("unexpected payload");
+                    };
+                    rows.push((k, v));
+                }
+            }
+            rows.sort_unstable();
+            rows
+        };
+        let unbounded = crate::ExecutionConfig::default();
+        let (batches, _) = crate::execute_physical_plan(
+            &plan,
+            &crate::ExecutionContext::local(&unbounded, &catalog),
+        )
+        .unwrap();
+        assert_eq!(collect(&batches), expected, "{join_type:?} in memory");
+
+        let spill_dir = std::env::temp_dir().join(format!(
+            "goose_hot_key_grace_{join_type:?}_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let cfg = crate::ExecutionConfig {
+            num_drivers: 2,
+            memory_limit_bytes: Some(2 << 20),
+            ..Default::default()
+        };
+        let mut ctx = crate::ExecutionContext::local(&cfg, &catalog);
+        ctx.memory_pool = Some(MemoryPool::new(2 << 20));
+        ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(&spill_dir)));
+        let (batches, profile) = crate::execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(collect(&batches), expected, "{join_type:?} after spilling");
+        assert!(
+            profile.root.as_ref().unwrap().metrics.spilled_bytes > 0,
+            "{join_type:?} must spill under a 2 MiB pool"
+        );
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+}

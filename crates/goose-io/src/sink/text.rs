@@ -250,20 +250,11 @@ fn write_scalar_as_json(out: &mut Vec<u8>, sv: &ScalarValue) {
         ScalarValue::UInt32(v) => out.extend_from_slice(v.to_string().as_bytes()),
         ScalarValue::UInt64(v) => out.extend_from_slice(v.to_string().as_bytes()),
         ScalarValue::Int64(v) => out.extend_from_slice(v.to_string().as_bytes()),
-        ScalarValue::Float32(v) => {
-            if v.is_finite() {
-                out.extend_from_slice(v.to_string().as_bytes());
-            } else {
-                out.extend_from_slice(b"null");
-            }
-        }
-        ScalarValue::Float64(v) => {
-            if v.is_finite() {
-                out.extend_from_slice(v.to_string().as_bytes());
-            } else {
-                out.extend_from_slice(b"null");
-            }
-        }
+        // JSON has no spelling for NaN or an infinity.
+        ScalarValue::Float32(v) if !v.is_finite() => out.extend_from_slice(b"null"),
+        ScalarValue::Float64(v) if !v.is_finite() => out.extend_from_slice(b"null"),
+        ScalarValue::Float32(v) => write_float(out, v),
+        ScalarValue::Float64(v) => write_float(out, v),
         ScalarValue::Decimal128(..) => out.extend_from_slice(sv.to_string().as_bytes()),
         ScalarValue::Utf8(s) => write_json_escaped_str(out, s),
         ScalarValue::Binary(_) => write_json_escaped_str(out, &sv.to_string()),
@@ -280,8 +271,18 @@ fn write_scalar_as_json(out: &mut Vec<u8>, sv: &ScalarValue) {
     }
 }
 
+/// Write the shortest round-trip spelling with a fraction or an exponent (`1.0`,
+/// `-0.0`, `1e300`, `5e-324`), so a reader infers a float again and the digits of an
+/// extreme magnitude stay short enough for every JSON number parser.
+fn write_float(out: &mut Vec<u8>, value: &impl std::fmt::Debug) {
+    out.extend_from_slice(format!("{value:?}").as_bytes());
+}
+
+/// Unquoted empty text and `null` read back as NULL, so quote them to keep strings.
 fn write_csv_cell(out: &mut Vec<u8>, s: &str) {
-    let needs_quotes = s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+    let needs_quotes = s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quotes {
         out.extend_from_slice(s.as_bytes());
         return;
@@ -309,8 +310,8 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
         ScalarValue::UInt32(v) => out.extend_from_slice(v.to_string().as_bytes()),
         ScalarValue::UInt64(v) => out.extend_from_slice(v.to_string().as_bytes()),
         ScalarValue::Int64(v) => out.extend_from_slice(v.to_string().as_bytes()),
-        ScalarValue::Float32(v) => out.extend_from_slice(v.to_string().as_bytes()),
-        ScalarValue::Float64(v) => out.extend_from_slice(v.to_string().as_bytes()),
+        ScalarValue::Float32(v) => write_float(out, v),
+        ScalarValue::Float64(v) => write_float(out, v),
         ScalarValue::Decimal128(..) => out.extend_from_slice(sv.to_string().as_bytes()),
         ScalarValue::Utf8(s) => write_csv_cell(out, s),
         ScalarValue::Binary(_) => write_csv_cell(out, &sv.to_string()),

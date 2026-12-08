@@ -2586,3 +2586,145 @@ fn shuffle_wire_compression_policy_toggles_lz4_and_preserves_parity() {
         "expected Never policy to skip LZ4 wire compression:\n{never_tree}"
     );
 }
+
+#[test]
+fn distributed_colocated_anti_join_agg_and_shared_cte_self_join_match_local_on_tcp() {
+    let dir = TestDir::new("dist_colocate_anti_cte");
+    let sales_schema = Arc::new(Schema::new(vec![
+        Field::new("ticket", DataType::Int64, false),
+        Field::new("item", DataType::Int64, false),
+        Field::new("cust", DataType::Int64, false),
+        Field::new("yr", DataType::Int64, false),
+        Field::new("qty", DataType::Int64, false),
+        Field::new("cid", DataType::Utf8, false),
+    ]));
+    let ret_schema = Arc::new(Schema::new(vec![
+        Field::new("r_ticket", DataType::Int64, false),
+        Field::new("r_item", DataType::Int64, false),
+    ]));
+
+    let n_sales = 20_000usize;
+    let s_ticket: Vec<_> = (0..n_sales).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let s_item: Vec<_> = (0..n_sales)
+        .map(|i| ScalarValue::Int64((i % 500) as i64))
+        .collect();
+    let s_cust: Vec<_> = (0..n_sales)
+        .map(|i| ScalarValue::Int64((i % 250) as i64))
+        .collect();
+    let s_yr: Vec<_> = (0..n_sales)
+        .map(|i| ScalarValue::Int64(2000 + ((i / 250) % 2) as i64))
+        .collect();
+    let s_qty: Vec<_> = (0..n_sales)
+        .map(|i| ScalarValue::Int64((i % 13 + 1) as i64))
+        .collect();
+    let s_cid: Vec<_> = (0..n_sales)
+        .map(|i| ScalarValue::Utf8(format!("cust_{:04}", i % 250)))
+        .collect();
+
+    let n_ret = 4_000usize;
+    let r_ticket: Vec<_> = (0..n_ret)
+        .map(|i| ScalarValue::Int64((i * 5) as i64))
+        .collect();
+    let r_item: Vec<_> = (0..n_ret)
+        .map(|i| ScalarValue::Int64(((i * 5) % 500) as i64))
+        .collect();
+
+    let sales_path = dir.join("sales.parquet");
+    let ret_path = dir.join("returns.parquet");
+    write_parquet_file(
+        &sales_path,
+        &sales_schema,
+        &[row_batch(
+            &sales_schema,
+            &[s_ticket, s_item, s_cust, s_yr, s_qty, s_cid],
+        )],
+        4_096,
+    )
+    .unwrap();
+    write_parquet_file(
+        &ret_path,
+        &ret_schema,
+        &[row_batch(&ret_schema, &[r_ticket, r_item])],
+        4_096,
+    )
+    .unwrap();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.broadcast_threshold_bytes = 0;
+
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg.clone());
+    local.register_parquet("sales", vec![sales_path]).unwrap();
+    local.register_parquet("returns", vec![ret_path]).unwrap();
+
+    let tcp_cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: workers.addresses()[..4].to_vec(),
+    });
+    let mut tcp = SessionContext::with_config(tcp_cfg);
+    for (name, source) in local.catalog() {
+        tcp.register_table(name, source.clone());
+    }
+
+    // 1. Multi-key LeftAnti feeding HashAgg aligns on high-NDV `item` and runs Single agg.
+    let anti_sql = "SELECT s.yr, s.item, s.cust, SUM(s.qty) AS total_qty \
+                    FROM sales s \
+                    LEFT JOIN returns r ON s.ticket = r.r_ticket AND s.item = r.r_item \
+                    WHERE r.r_ticket IS NULL \
+                    GROUP BY s.yr, s.item, s.cust \
+                    ORDER BY s.yr, s.item, s.cust";
+    let expected_anti = collect_formatted(&local, anti_sql);
+    let (batches, profile) = tcp
+        .fixture_query(anti_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_anti =
+        format_rows(concat_batches_to_rows(batches[0].schema.clone(), &batches).unwrap());
+    assert_eq!(actual_anti, expected_anti);
+    let anti_tree = profile.format_tree();
+    assert!(
+        anti_tree.contains("HashAggExec (Single)"),
+        "expected co-located Single HashAgg over multi-key LeftAnti:\n{anti_tree}"
+    );
+    assert!(
+        !anti_tree.contains("HashAggExec (Partial)"),
+        "unexpected Partial HashAgg over co-located LeftAnti:\n{anti_tree}"
+    );
+
+    // 2. Shared CTE over UNION ALL self-joined on Utf8 `cid` stays co-located with exact parity.
+    let cte_sql = "WITH totals AS ( \
+                       SELECT cid, yr, SUM(qty) AS amt FROM sales WHERE yr = 2000 GROUP BY cid, yr \
+                       UNION ALL \
+                       SELECT cid, yr, SUM(qty * 2) AS amt FROM sales WHERE yr = 2001 GROUP BY cid, yr \
+                   ) \
+                   SELECT a.cid, a.amt AS y0, b.amt AS y1 \
+                   FROM totals a \
+                   JOIN totals b ON a.cid = b.cid \
+                   WHERE a.yr = 2000 AND b.yr = 2001 \
+                   ORDER BY a.cid";
+    let expected_cte = collect_formatted(&local, cte_sql);
+    assert_eq!(expected_cte.len(), 250);
+    let (cte_batches, cte_profile) = tcp
+        .fixture_query(cte_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_cte =
+        format_rows(concat_batches_to_rows(cte_batches[0].schema.clone(), &cte_batches).unwrap());
+    assert_eq!(actual_cte, expected_cte);
+    // Count non-CTE shuffle exchanges (shared CTE materialization uses the high bit).
+    // Only the 2 CTE-branch HashAgg exchanges + final Single gather should exist
+    // (zero self-join exchanges).
+    let shuffle_exchanges = cte_profile
+        .exchange_profiles
+        .keys()
+        .filter(|&&id| id < (1u64 << 63))
+        .count();
+    assert_eq!(
+        shuffle_exchanges,
+        3,
+        "expected co-located CTE self-join to avoid extra join exchanges:\n{}",
+        cte_profile.format_tree()
+    );
+}

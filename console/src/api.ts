@@ -23,6 +23,8 @@ import type {
 } from "./types";
 
 const BEARER_KEY = "goose_console_bearer";
+// Bound the raw body echoed in an error; a proxy can answer with a whole HTML page.
+const MAX_ERROR_TEXT = 300;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -77,6 +79,27 @@ function authHeaders(extra?: Record<string, string>, tokenOverride?: string): Re
   return headers;
 }
 
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = text ? JSON.parse(text) : null;
+    return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Build the error for a non-2xx response from its JSON detail, else a bounded excerpt of its body. */
+export function errorFromResponse(status: number, text: string): ApiError {
+  const parsed = parseJsonObject(text);
+  const excerpt = text.trim();
+  const msg =
+    (parsed && typeof parsed.error === "string" && parsed.error) ||
+    (excerpt.length > MAX_ERROR_TEXT ? `${excerpt.slice(0, MAX_ERROR_TEXT)}…` : excerpt) ||
+    `HTTP ${status}`;
+  const code = parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined;
+  return new ApiError(status, msg, code, parsed?.sql_location as SqlLocation | undefined);
+}
+
 async function requestJson<T>(
   url: string,
   init: RequestInit & { tokenOverride?: string; suppressAuthPrompt?: boolean } = {},
@@ -85,22 +108,15 @@ async function requestJson<T>(
   const merged = authHeaders(headers as Record<string, string> | undefined, tokenOverride);
   const res = await fetch(url, { ...rest, headers: merged });
   const text = await res.text();
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
-  } catch {
-    parsed = null;
-  }
   if (res.status === 401 && !suppressAuthPrompt && !url.startsWith("/api/v1/internal/")) {
     onUnauthorizedHandler?.();
   }
-  if (!res.ok) {
-    const msg =
-      (parsed && typeof parsed.error === "string" && parsed.error) ||
-      text ||
-      `HTTP ${res.status}`;
-    const code = parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined;
-    throw new ApiError(res.status, msg, code, parsed?.sql_location as SqlLocation | undefined);
+  if (!res.ok) throw errorFromResponse(res.status, text);
+  const parsed = parseJsonObject(text);
+  // A proxy or static host can answer 200 with HTML; surface that here instead of handing
+  // callers a null record that fails later as a property access on null.
+  if (parsed === null && text.trim()) {
+    throw new ApiError(res.status, `Expected a JSON response from ${url} (HTTP ${res.status})`);
   }
   return parsed as T;
 }
@@ -292,7 +308,7 @@ export const api = {
         : undefined,
     });
     if (res.status === 401) onUnauthorizedHandler?.();
-    if (!res.ok) throw new ApiError(res.status, await res.text());
+    if (!res.ok) throw errorFromResponse(res.status, await res.text());
     return res.blob();
   },
   cacheStats(signal?: AbortSignal): Promise<CacheStatsResponse> {

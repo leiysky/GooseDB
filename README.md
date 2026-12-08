@@ -63,7 +63,7 @@ with pygoose.connect(workspace="Goosefile") as db:
     db.sql("SHOW TABLES").show()
 ```
 
-For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `pygoose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/embed/python.md)
+For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `pygoose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
 
 ## From Laptop to Cluster
 
@@ -85,7 +85,7 @@ job_id=$(goose sql --detach 'SELECT 42 AS n')
 goose job result "$job_id" --format jsonl
 ```
 
-[Coordinator & Workers](docs/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/cluster/security-and-deployment.md) · [Operations Runbook](docs/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
+[Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
 
 ## Working Sets (`.goose`) & Workspaces (`Goosefile`)
 
@@ -114,9 +114,9 @@ To create a table in the same warehouse, run `CREATE TABLE lake.sales.clicks (id
 
 Registration records the current metadata revision. To inspect a table directly by path, use `iceberg_scan('path/to/table')`.
 
-Validate a local Goosefile with `goose workspace check`, inspect mounts and credential sources with `goose workspace plan`, and check formatting with `goose workspace fmt --check`. In the SQL REPL, `.settings` shows session values and their sources. [Workspace guide](docs/guide/workspace-dsl.md)
+Validate a local Goosefile with `goose workspace check`, inspect mounts and credential sources with `goose workspace plan`, and check formatting with `goose workspace fmt --check`. In the SQL REPL, `.settings` shows session values and their sources. [Workspace guide](docs/reference/workspace-dsl.md)
 
-Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
+Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/reference/workspace-dsl.md) · [DDL & DML](docs/reference/sql/dml-and-ddl.md)
 
 ## Execution and Testing
 
@@ -137,6 +137,6 @@ export PATH="$PWD/target/release:$PATH"
 cargo x bench --quick
 ```
 
-- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/embed/c-abi-and-rust.md)
-- **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/embed/sdks.md)
+- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
+- **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/guide/embed/sdks.md)
 - **Project**: [Documentation Site](docs/) (`npm --prefix docs ci && npm --prefix docs run dev`) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)

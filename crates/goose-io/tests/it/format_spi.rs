@@ -27,22 +27,10 @@ use goose_io::block_on_io;
 use goose_io::credentials::StorageCredentials;
 use goose_io::open_any_location_with_registry;
 use goose_io::open_with_format;
-use goose_io::CacheSettings;
-use goose_io::CachedObjectReader;
-use goose_io::CachingObjectStore;
 use goose_io::FormatRegistry;
 use goose_io::HttpUrlPolicy;
 use goose_io::LocationPolicy;
-use goose_io::ObjectStore;
-use goose_io::SimulatedObjectStore;
-use goose_io::SimulatedObjectStoreConfig;
-use goose_io::TableSource;
-use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::ErrorCode;
-use goose_ir::Expr;
-use goose_ir::ScalarValue;
 
 use crate::common::TestDir;
 
@@ -220,8 +208,22 @@ fn confinement_and_ssrf_fail_before_driver_open() {
     assert_eq!(driver.opens.load(Ordering::Relaxed), 1);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
+    use goose_io::CacheSettings;
+    use goose_io::CachedObjectReader;
+    use goose_io::CachingObjectStore;
+    use goose_io::ObjectStore;
+    use goose_io::SimulatedObjectStore;
+    use goose_io::SimulatedObjectStoreConfig;
+    use goose_io::TableSource;
+    use goose_ir::BinaryOp;
+    use goose_ir::ColumnId;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+
     let dir = TestDir::new("bcol-cache");
     let path = dir.join("table.bcol");
     let (schema, batches) = dataset(4, 256);

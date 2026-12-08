@@ -12,5 +12,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["goose.ts", "goose.test.ts"]
+  "include": ["goose.ts", "goose.test.ts", "edge.test.ts"]
 }

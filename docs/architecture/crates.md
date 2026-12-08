@@ -23,7 +23,7 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | `goose-sql` | `goose-function`, `goose-ir`, `exn`, `nom`, `nom-rule`, `stacksafe` | Exact |
 | `goose-exec` | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` | Exact |
 | `goose-dataframe` | `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn`, `tikv-jemallocator` | Exact |
-| `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
+| `goose-control` | `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `libc`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` | Exact |
 | `goose-io` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-cli` | Any, except the crates listed under "Forbidden dependencies" | Forbidden list |
 | `goose-test-utils` | Workspace crates plus `exn` and `stacksafe` | Not checked |
@@ -71,12 +71,15 @@ Library code does not read the host directly. Environment variables, the clock, 
 
 ## Library code rules
 
-The library crates are the nine crates from `goose-ir` to `goose-control` in the table. `cargo x lint` checks their `src/` code for two rules:
+The library crates are the nine crates from `goose-ir` to `goose-control` in the table. `cargo x lint` checks their `src/` code for three rules:
 
 - No string errors such as `Result<_, String>`; errors use typed error values.
 - No `println!` or `eprintln!`; output goes through return values or structured logging.
+- No `#[tokio::test]` outside a test-only module.
 
-A third rule comes from the workspace Clippy settings, which the crates inherit: `#[allow(...)]` attributes are denied. Use `#[expect(..., reason = "...")]` instead.
+Code under `#[cfg(test)]`, `#[cfg(all(test, ...))]`, or a file declared by such a module is test code and is exempt. Code under `#[cfg(any(test, feature = "..."))]` compiles into a build that enables the feature, so it is checked as library code. Outside the two host-boundary files, `cargo x lint` also rejects suppressions of `clippy::disallowed_methods` and `clippy::disallowed_types`.
+
+A fourth rule comes from the workspace Clippy settings, which the crates inherit: `#[allow(...)]` attributes are denied. Use `#[expect(..., reason = "...")]` instead.
 
 ## Code entry points
 
