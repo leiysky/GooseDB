@@ -368,7 +368,6 @@ impl Drop for ScopeCompletion<'_> {
 struct ClaimSettlement<'a> {
     shared: &'a PoolState,
     task: &'a ScopeTask,
-    counted: bool,
     settled: bool,
 }
 
@@ -378,9 +377,7 @@ impl Drop for ClaimSettlement<'_> {
             return;
         }
         let mut c = self.task.completion.lock();
-        if self.counted {
-            c.in_flight -= 1;
-        }
+        c.in_flight -= 1;
         c.remaining -= 1;
         if c.remaining == 0 {
             self.task.done_cv.notify_all();
@@ -1026,7 +1023,6 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
     let mut settlement = ClaimSettlement {
         shared,
         task,
-        counted: true,
         settled: false,
     };
     let _node = MorselThreadPool::enter_worker(task.node.clone());
@@ -1086,8 +1082,6 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         q.stop_driver(&task.tenant);
     }
     q.clock.charge(&task.tenant, elapsed);
-    c.in_flight -= 1;
-    settlement.counted = false;
     if c.abandoned {
         next = QuantumStep::Done;
     }
@@ -1124,6 +1118,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             }
         }
     }
+    c.in_flight -= 1;
     settlement.settled = true;
 }
 
@@ -1637,7 +1632,6 @@ mod tests {
             let _settlement = ClaimSettlement {
                 shared: &state,
                 task: &task,
-                counted: true,
                 settled: false,
             };
             panic!("scheduler bookkeeping failed");

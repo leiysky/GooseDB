@@ -571,7 +571,7 @@ impl LocalStreamContext {
             cte_results: Some(&self.ctes),
             cancelled: Some(&self.cancelled),
             parent_cancelled: self.parent_cancelled.as_deref(),
-            shared_cancelled: self.parent_cancelled.clone(),
+            shared_cancelled: Some(Arc::clone(&self.cancelled)),
             sink_runtime: self.sink.clone(),
             spill_runtime: self.spill.clone(),
             memory_pool: Some(Arc::clone(&self.pool)),

@@ -509,7 +509,11 @@ impl LocalSortState {
         self
     }
 
-    fn flush_buffered_to_disk(&mut self) -> exn::Result<(), ExecError> {
+    fn flush_buffered_to_disk_with(
+        &mut self,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+    ) -> exn::Result<(), ExecError> {
         if self.buffered.is_empty() {
             return Ok(());
         }
@@ -535,9 +539,9 @@ impl LocalSortState {
                 let retained = estimate_batches_bytes(&batches);
                 for batch in &batches {
                     if self.deferred.is_some() {
-                        self.defer_input(batch)?;
+                        self.defer_input_with(batch, cancelled, parent_cancelled)?;
                     } else {
-                        self.spill_batch_slices(batch, retained)?;
+                        self.spill_batch_slices_with(batch, retained, cancelled, parent_cancelled)?;
                     }
                 }
             }
@@ -550,7 +554,12 @@ impl LocalSortState {
     /// An upstream build table can leave too little space for even one sorted
     /// row. Append the unsorted suffix to one replayable file until that stage
     /// releases its reservations. The final merge only sees sorted runs.
-    fn defer_input(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    fn defer_input_with(
+        &mut self,
+        batch: &RowVector,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+    ) -> exn::Result<(), ExecError> {
         if self.deferred.is_none() {
             self.deferred = Some(
                 self.spill_runtime
@@ -569,7 +578,7 @@ impl LocalSortState {
         let mut start = 0;
         let mut chunk = self.spill_batch_size;
         while start < batch.num_rows {
-            check_sort_cancelled(self.cancelled.as_deref(), None)?;
+            check_sort_cancelled(cancelled.or(self.cancelled.as_deref()), parent_cancelled)?;
             let len = chunk.min(batch.num_rows - start);
             let slice = batch.slice(start, len);
             if len > 1 && slice.decoded_bytes() > max_bytes {
@@ -586,15 +595,17 @@ impl LocalSortState {
 
     /// Sort one bounded logical slice at a time. Permuting indices avoids
     /// concatenating retained slabs merely to split an oversized input.
-    fn spill_batch_slices(
+    fn spill_batch_slices_with(
         &mut self,
         batch: &RowVector,
         retained_bytes: usize,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<(), ExecError> {
         let mut start = 0;
         let mut next = batch.num_rows;
         while start < batch.num_rows {
-            check_sort_cancelled(self.cancelled.as_deref(), None)?;
+            check_sort_cancelled(cancelled.or(self.cancelled.as_deref()), parent_cancelled)?;
             let len = next.min(batch.num_rows - start);
             let slice = batch.slice(start, len);
             let decoded = slice.decoded_bytes();
@@ -612,7 +623,11 @@ impl LocalSortState {
                     continue;
                 }
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded && self.can_defer => {
-                    return self.defer_input(&batch.slice(start, batch.num_rows - start));
+                    return self.defer_input_with(
+                        &batch.slice(start, batch.num_rows - start),
+                        cancelled,
+                        parent_cancelled,
+                    );
                 }
                 Err(err) => return Err(err),
             }
@@ -630,7 +645,11 @@ impl LocalSortState {
                         continue;
                     }
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded && self.can_defer => {
-                        return self.defer_input(&batch.slice(start, batch.num_rows - start));
+                        return self.defer_input_with(
+                            &batch.slice(start, batch.num_rows - start),
+                            cancelled,
+                            parent_cancelled,
+                        );
                     }
                     Err(err) => return Err(err),
                 }
@@ -694,13 +713,22 @@ impl LocalSortState {
     }
 
     pub(super) fn ingest_unmetered(&mut self, batch: RowVector) -> exn::Result<(), ExecError> {
+        self.ingest_unmetered_with(batch, None, None)
+    }
+
+    fn ingest_unmetered_with(
+        &mut self,
+        batch: RowVector,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+    ) -> exn::Result<(), ExecError> {
         let compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());
         }
 
         if self.deferred.is_some() {
-            return self.defer_input(&compact);
+            return self.defer_input_with(&compact, cancelled, parent_cancelled);
         }
 
         // Deduplicate shared backing allocations (e.g. sliced batches) across buffered inputs.
@@ -743,9 +771,9 @@ impl LocalSortState {
                     return Err(err);
                 }
                 if !self.buffered.is_empty() {
-                    self.flush_buffered_to_disk()?;
+                    self.flush_buffered_to_disk_with(cancelled, parent_cancelled)?;
                     if self.deferred.is_some() {
-                        return self.defer_input(&compact);
+                        return self.defer_input_with(&compact, cancelled, parent_cancelled);
                     }
                 }
                 let fresh_bytes = compact.approx_memory_bytes().saturating_add(overhead);
@@ -766,7 +794,12 @@ impl LocalSortState {
                                 .approx_memory_bytes()
                                 .min(headroom.saturating_sub(headroom / 4))
                         });
-                        self.spill_batch_slices(&compact, retained)?;
+                        self.spill_batch_slices_with(
+                            &compact,
+                            retained,
+                            cancelled,
+                            parent_cancelled,
+                        )?;
                         self.reservation.clear();
                         Ok(())
                     }
@@ -1119,7 +1152,7 @@ pub(crate) fn finish_sort_states_for_output(
 
     let mut inputs = Vec::with_capacity(states.len());
     for mut state in states {
-        state.flush_buffered_to_disk()?;
+        state.flush_buffered_to_disk_with(params.cancelled, params.parent_cancelled)?;
         let deferred = state
             .deferred
             .take()
@@ -1143,9 +1176,13 @@ pub(crate) fn finish_sort_states_for_output(
             replay.can_defer = false;
             for i in 0..reader.num_batches() {
                 check_sort_cancelled(params.cancelled, params.parent_cancelled)?;
-                replay.ingest_unmetered(reader.read_batch(i).map_err(ExecError::from_io)?)?;
+                replay.ingest_unmetered_with(
+                    reader.read_batch(i).map_err(ExecError::from_io)?,
+                    params.cancelled,
+                    params.parent_cancelled,
+                )?;
             }
-            replay.flush_buffered_to_disk()?;
+            replay.flush_buffered_to_disk_with(params.cancelled, params.parent_cancelled)?;
             runs.extend(replay.spilled_runs);
         }
     }

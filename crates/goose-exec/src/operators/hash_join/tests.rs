@@ -3226,3 +3226,89 @@ fn int_bitset_semi_anti_match_cross_type_numeric_probes() {
         }
     }
 }
+
+#[test]
+fn int_bitset_semi_anti_match_date32_utf8_and_timestamp_probes() {
+    let build_schema = Arc::new(Schema::new(vec![Field::new("rk", DataType::Date32, true)]));
+    // 1970-01-01 = 0, 1970-01-11 = 10, 1970-01-21 = 20
+    let build_scalars = vec![
+        ScalarValue::Date32(0),
+        ScalarValue::Date32(10),
+        ScalarValue::Date32(20),
+    ];
+    let build_vec = Arc::new(Vector::from_scalars(&DataType::Date32, &build_scalars).unwrap());
+    let build_batch = RowVector::new(build_schema.clone(), vec![build_vec]).unwrap();
+
+    let probes: Vec<(DataType, Vec<ScalarValue>, Vec<bool>)> = vec![
+        (
+            DataType::Utf8,
+            vec![
+                ScalarValue::Utf8("1970-01-11".into()),
+                ScalarValue::Utf8("1970-01-12".into()),
+                ScalarValue::Utf8("not-a-date".into()),
+                ScalarValue::Utf8("1970-01-01".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+            vec![true, false, false, true, false],
+        ),
+        (
+            DataType::TimestampMicros,
+            vec![
+                ScalarValue::TimestampMicros(10 * 86_400_000_000),
+                ScalarValue::TimestampMicros(10 * 86_400_000_000 + 1),
+                ScalarValue::TimestampMicros(20 * 86_400_000_000),
+                ScalarValue::Null(DataType::TimestampMicros),
+            ],
+            vec![true, false, true, false],
+        ),
+    ];
+
+    for (probe_dt, probe_scalars, hits) in &probes {
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("lk", probe_dt.clone(), true)]));
+        let probe_vec = Arc::new(Vector::from_scalars(probe_dt, probe_scalars).unwrap());
+        let probe_batch = RowVector::new(probe_schema.clone(), vec![probe_vec]).unwrap();
+        for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+            let table = HashJoinTable::build_with_drivers_and_pool(
+                vec![build_batch.clone()],
+                build_schema.clone(),
+                &[col("rk")],
+                join_type,
+                Some(&[]),
+                OperatorMetrics::new_arc(),
+                2,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert!(table.index.as_ref().unwrap().int_bitset_info().is_some());
+            let expected: Vec<usize> = (0..probe_scalars.len())
+                .filter(|&row| hits[row] == (join_type == JoinType::LeftSemi))
+                .collect();
+            let spec = ProbeSpec {
+                probe_keys: &[col("lk")],
+                residual_filter: None,
+                output_schema: &probe_schema,
+                output_projection: None,
+                batch_size: 4096,
+            };
+            let mut got = Vec::new();
+            table
+                .probe_with_scratch(
+                    &probe_batch,
+                    &spec,
+                    &mut JoinProbeScratch::default(),
+                    |out| {
+                        for r in out.active_indices() {
+                            let value = out.column(0).get_scalar(r);
+                            let row = probe_scalars.iter().position(|s| *s == value).unwrap();
+                            got.push(row);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            got.sort_unstable();
+            assert_eq!(got, expected, "{join_type:?} Date32 vs {probe_dt:?}");
+        }
+    }
+}

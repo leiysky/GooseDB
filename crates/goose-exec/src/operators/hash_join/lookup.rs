@@ -174,6 +174,7 @@ fn integer_candidate(probe: &goose_ir::ScalarValue, build: &DataType) -> Option<
         (S::TimestampMicros(us), DataType::Date32) => {
             (us % MICROS_PER_DAY == 0).then_some(us / MICROS_PER_DAY)
         }
+        (S::Utf8(s), DataType::Date32) => goose_ir::types::parse_date32(s).ok().map(i64::from),
         _ => {
             let (value, scale) = goose_ir::decimal::coefficient(probe)?;
             let unit = 10i128.checked_pow(u32::from(scale.unsigned_abs()))?;
@@ -221,7 +222,10 @@ fn pack_cross_type_int_probe(
         }
     }
     let representable = representable.freeze();
-    Some(valid.map_or_else(|| representable.clone(), |v| v.bitwise_and(&representable)))
+    Some(match valid {
+        Some(v) => v.bitwise_and(&representable),
+        None => representable,
+    })
 }
 
 fn short_text_domain<'a>(mut views: impl Iterator<Item = &'a StringView>) -> Option<ShortText> {
