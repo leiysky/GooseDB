@@ -4668,6 +4668,82 @@ fn remote_prefetch_split_sub_stripe_morsels_and_early_limit_release_cleanly() {
 }
 
 #[test]
+fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("remote_dec38.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("d", DataType::Decimal(38, 0), false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // Span exceeds `i128::MAX` (~1.7e38): `max - min` = 2e38 - 2.
+    let extreme_max: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+    let extreme_min: i128 = -extreme_max;
+    let mut ds = Vec::with_capacity(2_048);
+    let mut vs = Vec::with_capacity(2_048);
+    for i in 0..2_048_i64 {
+        ds.push(match i % 4 {
+            0 => extreme_min,
+            1 => extreme_max,
+            2 => 0,
+            _ => i128::from(i),
+        });
+        vs.push(i);
+    }
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&ds),
+                precision: 38,
+                scale: 0,
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&vs),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "dec38", &schema, &[batch]).unwrap();
+
+    let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
+    let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let remote_db = GooseDb::inspect_with_store("s3://test/remote_dec38.goose", obj_store).unwrap();
+    let remote_src = remote_db.open_table("dec38", Some("dec38")).unwrap();
+    let filter = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "d".into(),
+            data_type: DataType::Decimal(38, 0),
+        }),
+        op: BinaryOp::GtEq,
+        right: Box::new(Expr::Literal(ScalarValue::Decimal128(0, 38, 0))),
+        data_type: DataType::Boolean,
+    };
+    let (morsels, _) = remote_src
+        .plan_morsels(None, &[filter], READ_BATCH_ROWS)
+        .unwrap();
+    remote_src.arm_morsels(&morsels);
+    let mut rows = 0usize;
+    for m in &morsels {
+        remote_src
+            .read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+                rows += b.active_rows();
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert_eq!(rows, 1_536);
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");

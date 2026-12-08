@@ -2365,15 +2365,17 @@ fn estimate_stripe_surviving_rows(
                 st.min.as_ref().and_then(scalar_to_ordered_i128),
                 st.max.as_ref().and_then(scalar_to_ordered_i128),
             ) {
-                let eff_lo = lo_b.map_or(mn, |l| l.max(mn));
-                let eff_hi = hi_b.map_or(mx, |h| h.min(mx));
-                if eff_lo > eff_hi {
-                    return 0.0;
+                if mn <= mx {
+                    let eff_lo = lo_b.map_or(mn, |l| l.max(mn));
+                    let eff_hi = hi_b.map_or(mx, |h| h.min(mx));
+                    if eff_lo > eff_hi {
+                        return 0.0;
+                    }
+                    let domain_span = mx.abs_diff(mn) as f64 + 1.0;
+                    let match_span = eff_hi.abs_diff(eff_lo) as f64 + 1.0;
+                    let denom = domain_span.max(col_ndv).max(1.0);
+                    col_sel = col_sel.min((match_span / denom).clamp(1e-9, 1.0));
                 }
-                let domain_span = (mx - mn) as f64 + 1.0;
-                let match_span = (eff_hi - eff_lo) as f64 + 1.0;
-                let denom = domain_span.max(col_ndv).max(1.0);
-                col_sel = col_sel.min((match_span / denom).clamp(1e-9, 1.0));
             }
         } else {
             // Non-ordered predicates (e.g. Utf8 Eq/InList/Like): use NDV for Eq/InList,
