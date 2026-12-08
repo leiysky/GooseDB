@@ -889,10 +889,15 @@ fn build_one_join(
         .iter()
         .map(|(l, r)| coerce_join_key(l, &left_schema, r, &right_schema))
         .unzip();
-    let right_output_indices = filter
-        .is_none()
-        .then(|| output_projection.as_ref().map(|(_, r)| r.as_slice()))
-        .flatten();
+    let right_output_indices = if filter.is_none() {
+        if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+            Some(&[][..])
+        } else {
+            output_projection.as_ref().map(|(_, r)| r.as_slice())
+        }
+    } else {
+        None
+    };
     let grace_spill_rt = ctx.spill_runtime.as_ref().filter(|_| {
         can_grace_spill(
             *join_type,

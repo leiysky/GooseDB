@@ -245,7 +245,11 @@ pub(super) fn fill_exact_bitset_chunks(
                 return false;
             }
             let bit = 1u64 << (off & 63);
-            let prev = atomics[(off >> 6) as usize].fetch_or(bit, Ordering::Relaxed);
+            let slot = &atomics[(off >> 6) as usize];
+            if !unique && (slot.load(Ordering::Relaxed) & bit) != 0 {
+                return true;
+            }
+            let prev = slot.fetch_or(bit, Ordering::Relaxed);
             !unique || (prev & bit) == 0
         });
         if ok != Some(true) {
@@ -444,6 +448,36 @@ impl HashJoinTable {
         };
         if table.is_null_safe_key(index) {
             return None;
+        }
+        if table.is_empty_storage() {
+            return Some(RuntimeFilter::empty_for_type(name, target));
+        }
+        if index == 0 {
+            if let Some((min, max, dt, words)) = table.int_bitset_rf() {
+                let compatible = matches!(
+                    (dt, target),
+                    (
+                        DataType::Int32 | DataType::Int64,
+                        DataType::Int32 | DataType::Int64
+                    ) | (DataType::Date32, DataType::Date32)
+                        | (DataType::TimestampMicros, DataType::TimestampMicros)
+                );
+                if !compatible {
+                    return None;
+                }
+                let narrow = matches!(target, DataType::Int32 | DataType::Date32);
+                if narrow && (i32::try_from(min).is_err() || i32::try_from(max).is_err()) {
+                    return None;
+                }
+                return RuntimeFilter::from_int_domain(
+                    name,
+                    target,
+                    min,
+                    max,
+                    Some(Arc::clone(words).into()),
+                    sel,
+                );
+            }
         }
         let key = table.keys.get(index)?;
         let mut reservation = self.rf_reservation.lock();

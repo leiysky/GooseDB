@@ -506,6 +506,49 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
 /// A direct table emits at most one pair per active probe row. Resolve the
 /// physical width, validity and selection outside the inner lookup loop.
 #[inline(always)]
+fn probe_bitset_slice<const ANTI: bool, T: Copy + Into<i64>>(
+    values: &[T],
+    sel: Option<&SelectivityVector>,
+    valid: Option<&Bitmap>,
+    (min, span): (i64, u64),
+    words: &[u64],
+    probe: &mut Vec<u32>,
+    build: &mut Vec<u32>,
+) {
+    let contains = |value: T| {
+        let offset = (value.into() as u64).wrapping_sub(min as u64);
+        offset <= span && (words[(offset >> 6) as usize] & (1u64 << (offset & 63))) != 0
+    };
+    let mut emit = |row: usize, hit: bool| {
+        if hit != ANTI {
+            probe.push(row as u32);
+            build.push(NULL_ROW_SENTINEL);
+        }
+    };
+    match (sel, valid) {
+        (Some(rows), Some(valid)) => {
+            for row in rows.iter_selected() {
+                emit(row, valid.is_set(row) && contains(values[row]));
+            }
+        }
+        (Some(rows), None) => {
+            for row in rows.iter_selected() {
+                emit(row, contains(values[row]));
+            }
+        }
+        (None, Some(valid)) => {
+            for (row, &value) in values.iter().enumerate() {
+                emit(row, valid.is_set(row) && contains(value));
+            }
+        }
+        (None, None) => {
+            for (row, &value) in values.iter().enumerate() {
+                emit(row, contains(value));
+            }
+        }
+    }
+}
+
 fn probe_direct_slice<const LEFT: bool, const ANTI: bool, T: Copy + Into<i64>>(
     values: &[T],
     sel: Option<&SelectivityVector>,
@@ -758,7 +801,8 @@ impl HashJoinTable {
             _ => None,
         };
 
-        // Tight vectorized batch fast path for unique direct-mapped integer build tables.
+        // Tight vectorized batch fast path for unique direct-mapped integer build tables
+        // and existence-only integer bitsets (LeftSemi / LeftAnti).
         if dictionary.is_none()
             && probe_keys.len() == 1
             && active_in <= chunk_limit
@@ -767,6 +811,22 @@ impl HashJoinTable {
                 JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
             )
         {
+            if let Some((min, span, words, build_dt)) = index.int_bitset_info() {
+                let flat_key = probe_keys[0].to_flat();
+                if let Some(dkey) = DirectIntKey::from_flat(&flat_key, &build_dt) {
+                    return self.probe_int_bitset(
+                        probe_batch,
+                        dkey,
+                        sel,
+                        min,
+                        span,
+                        words,
+                        scratch,
+                        &mut emitter,
+                        t0,
+                    );
+                }
+            }
             if let Some((lo, buckets, build_dt)) = index.unique_direct_info() {
                 let flat_key = probe_keys[0].to_flat();
                 if let Some(dkey) = DirectIntKey::from_flat(&flat_key, &build_dt) {
@@ -834,6 +894,62 @@ impl HashJoinTable {
         });
         emitter.finish_wall(t0);
         result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Existence-only integer bitset probe fast path for LeftSemi/LeftAnti"
+    )]
+    fn probe_int_bitset<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
+        &self,
+        probe_batch: &RowVector,
+        dkey: DirectIntKey<'_>,
+        sel: Option<&SelectivityVector>,
+        min: i64,
+        span: u64,
+        words: &[u64],
+        scratch: &mut JoinProbeScratch,
+        emitter: &mut ProbeEmitter<'_, F>,
+        t0: Instant,
+    ) -> exn::Result<(), ExecError> {
+        let probe_rows = probe_batch.num_rows;
+        let out_p = &mut scratch.out_probe_indices;
+        let out_b = &mut scratch.out_build_indices;
+        macro_rules! probe_as {
+            ($values:expr, $valid:expr) => {
+                match self.join_type {
+                    JoinType::LeftAnti => {
+                        probe_bitset_slice::<true, _>(
+                            $values,
+                            sel,
+                            $valid,
+                            (min, span),
+                            words,
+                            out_p,
+                            out_b,
+                        );
+                    }
+                    _ => {
+                        probe_bitset_slice::<false, _>(
+                            $values,
+                            sel,
+                            $valid,
+                            (min, span),
+                            words,
+                            out_p,
+                            out_b,
+                        );
+                    }
+                }
+            };
+        }
+        match dkey {
+            DirectIntKey::I32(values, valid) => probe_as!(values, valid),
+            DirectIntKey::I64(values, valid) => probe_as!(values, valid),
+        }
+        emitter.flush(out_p, out_b, sel.is_none() && out_p.len() == probe_rows)?;
+        emitter.finish_wall(t0);
+        Ok(())
     }
 
     #[expect(

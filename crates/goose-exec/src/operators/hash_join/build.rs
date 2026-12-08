@@ -662,6 +662,192 @@ fn try_build_typed_exact_rf(
     Ok(Some(rf.with_selectivity(estimated_selectivity)))
 }
 
+/// Builds an existence-only exact integer bitset lookup for residual-free `LeftSemi` /
+/// `LeftAnti` joins directly from incoming build batches, bypassing `compact_batches_fast`,
+/// `build_pruned_right_batch`, `concat_column_fast`, and hash bucket/chain allocation.
+/// Returns `Ok(None)` when the key is not a supported integer type or its domain is too
+/// sparse for a compact bitset, allowing the caller to fall back to the general hash table.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Constructs HashJoinTable directly when the existence-only bitset path succeeds"
+)]
+fn try_build_existence_int_bitset(
+    batches: &[RowVector],
+    build_schema: &Arc<Schema>,
+    build_key_expr: &Expr,
+    join_type: JoinType,
+    drivers: usize,
+    max_direct_bytes: usize,
+    input_bytes: usize,
+    flow_build_bytes: u64,
+    rf_memory_budget: usize,
+    memory_pool: &Option<Arc<MemoryPool>>,
+    metrics: &Arc<OperatorMetrics>,
+    reservation: &mut BuildCharge<'_>,
+    t0: Instant,
+) -> exn::Result<Option<HashJoinTable>, ExecError> {
+    let Ok(key_dt) = build_key_expr.data_type(build_schema) else {
+        return Ok(None);
+    };
+    if !matches!(
+        key_dt,
+        DataType::Int32 | DataType::Date32 | DataType::Int64 | DataType::TimestampMicros
+    ) {
+        return Ok(None);
+    }
+    let total_active: usize = batches.iter().map(RowVector::active_rows).sum();
+    if total_active == 0 {
+        return Ok(None);
+    }
+
+    let eval_batch_minmax = |b: &RowVector| -> BuildKeyStats {
+        if b.active_rows() == 0 {
+            return Ok(Some((None, i64::MAX, i64::MIN, 0)));
+        }
+        let kv = eval_expr(build_key_expr, b)?;
+        if kv.data_type() != key_dt {
+            return Ok(None);
+        }
+        let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
+        let chunk = IntKeyChunk::new(
+            IntKeySource::Vector(kv.as_ref()),
+            b.selection.as_ref(),
+            0..b.num_rows,
+        );
+        if visit_int_chunk(&chunk, false, |v| {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            cnt += 1;
+            true
+        })
+        .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((Some(kv), lo, hi, cnt)))
+    };
+
+    let use_parallel_scan =
+        batches.len() >= 2 && MorselThreadPool::effective_workers(total_active, 8, drivers) > 1;
+    let batch_stats: Vec<BuildKeyStats> = if use_parallel_scan {
+        MorselThreadPool::global().map(batches.len(), drivers.min(batches.len()), |bi| {
+            eval_batch_minmax(&batches[bi])
+        })
+    } else {
+        batches.iter().map(eval_batch_minmax).collect()
+    };
+
+    let mut eval_keys = Vec::with_capacity(batches.len());
+    let mut min_k = i64::MAX;
+    let mut max_k = i64::MIN;
+    let mut valid_cnt = 0usize;
+    for (bi, stat) in batch_stats.into_iter().enumerate() {
+        let Some((kv, lo, hi, cnt)) = stat? else {
+            return Ok(None);
+        };
+        if cnt > 0 {
+            min_k = min_k.min(lo);
+            max_k = max_k.max(hi);
+            valid_cnt += cnt;
+            eval_keys.push((
+                kv.expect("non-empty batch key"),
+                batches[bi].selection.clone(),
+            ));
+        }
+    }
+
+    let empty_batch = RowVector::empty(Arc::new(Schema::empty()));
+    let placeholder_res = MemoryReservation::new(None, "Placeholder");
+    if valid_cnt == 0 {
+        if flow_build_bytes != 0 {
+            metrics.add_bytes_in(flow_build_bytes);
+        }
+        metrics.add_rows_in(total_active as u64);
+        metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+        return Ok(Some(HashJoinTable {
+            build_batch: empty_batch,
+            right_col_map: None,
+            index: Some(Lookup::empty_existence(total_active)),
+            rf_reservation: Mutex::new(MemoryReservation::new(
+                memory_pool.clone(),
+                "RuntimeFilter",
+            )),
+            rf_pool: memory_pool.clone(),
+            build_key_col: None,
+            matched_build: Vec::new(),
+            drivers,
+            rf_memory_budget,
+            join_type,
+            metrics: Arc::clone(metrics),
+            _reservation: placeholder_res,
+        }));
+    }
+
+    let span = min_k.abs_diff(max_k);
+    let max_bitset_bytes = max_direct_bytes.min(64 * 1024 * 1024);
+    let max_words = max_bitset_bytes / 8;
+    if max_words == 0 || span / 64 >= max_words as u64 {
+        return Ok(None);
+    }
+    let num_words = (span / 64 + 1) as usize;
+    let bitset_bytes = num_words.saturating_mul(8);
+    // Keep bitsets compact relative to raw key storage; sparse domains fall back to hashing.
+    let density_cap = valid_cnt.saturating_mul(8).max(4096);
+    if bitset_bytes > max_bitset_bytes || bitset_bytes > density_cap {
+        return Ok(None);
+    }
+
+    // Reserve memory for the bitset (plus temporary AtomicU64 buffer if filling in parallel).
+    let parallel_fill = use_parallel_scan
+        && eval_keys.len() >= 2
+        && valid_cnt >= 16_384
+        && reservation
+            .resize(input_bytes.saturating_add(bitset_bytes.saturating_mul(2)))
+            .is_ok();
+    if !parallel_fill {
+        reservation.resize(input_bytes.saturating_add(bitset_bytes))?;
+    }
+
+    let chunks: Vec<_> = eval_keys
+        .iter()
+        .map(|(kv, sel)| {
+            IntKeyChunk::new(IntKeySource::Vector(kv.as_ref()), sel.as_ref(), 0..kv.len())
+        })
+        .collect();
+    let Some(words) =
+        fill_exact_bitset_chunks(&chunks, (min_k, max_k), false, false, parallel_fill, None)
+    else {
+        let _ = reservation.resize(input_bytes);
+        return Ok(None);
+    };
+
+    if flow_build_bytes != 0 {
+        metrics.add_bytes_in(flow_build_bytes);
+    }
+    metrics.add_rows_in(total_active as u64);
+    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+    Ok(Some(HashJoinTable {
+        build_batch: empty_batch,
+        right_col_map: None,
+        index: Some(Lookup::from_int_bitset(
+            min_k,
+            max_k,
+            key_dt,
+            Arc::new(words),
+            total_active,
+        )),
+        rf_reservation: Mutex::new(MemoryReservation::new(memory_pool.clone(), "RuntimeFilter")),
+        rf_pool: memory_pool.clone(),
+        build_key_col: None,
+        matched_build: Vec::new(),
+        drivers,
+        rf_memory_budget,
+        join_type,
+        metrics: Arc::clone(metrics),
+        _reservation: placeholder_res,
+    }))
+}
+
 /// Borrows a collector's charge while attempting to build an index. Keeping the
 /// loan reserved until success makes rollback atomic even under parallel builds.
 struct BuildCharge<'a> {
@@ -833,6 +1019,35 @@ impl HashJoinTable {
         };
         let input_bytes = estimate_batches_bytes(&batches);
         let mut reservation = BuildCharge::new(memory_pool.clone(), input_charge, input_bytes)?;
+        if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+            && right_output_indices == Some(&[])
+            && build_key_exprs.len() == 1
+            && !null_equals_null.first().copied().unwrap_or(false)
+        {
+            if let Some(table) = try_build_existence_int_bitset(
+                &batches,
+                &build_schema,
+                &build_key_exprs[0],
+                join_type,
+                drivers,
+                max_direct_bytes,
+                input_bytes,
+                flow_build_bytes,
+                rf_memory_budget,
+                &memory_pool,
+                &metrics,
+                &mut reservation,
+                t0,
+            )? {
+                let final_bytes = table.index.as_ref().map_or(0, Lookup::approx_memory_bytes);
+                drop(batches);
+                let final_res = reservation.finish(final_bytes)?;
+                return Ok(Self {
+                    _reservation: final_res,
+                    ..table
+                });
+            }
+        }
         let compacted = {
             let _phase = goose_ir::timeline::phase("compact input");
             compact_batches_fast(batches, drivers)

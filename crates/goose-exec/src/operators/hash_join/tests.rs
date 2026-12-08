@@ -2262,3 +2262,313 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
     drop(f64_ht);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
+    use goose_vector::Bitmap;
+    use goose_vector::DictionaryVector;
+    use goose_vector::SelectivityVector;
+
+    // 1. Multi-batch parallel LeftSemi & LeftAnti on Int64 & Int32 with duplicates, negative keys,
+    //    nulls, build/probe selections, and zero-copy LeftSemi RF.
+    for (dt, probe_dt) in [
+        (DataType::Int64, DataType::Int64),
+        (DataType::Int32, DataType::Int32),
+        (DataType::Int64, DataType::Int32),
+        (DataType::Date32, DataType::Date32),
+        (DataType::TimestampMicros, DataType::TimestampMicros),
+    ] {
+        let make_scalar = |t: &DataType, v: i64| match t {
+            DataType::Int64 => ScalarValue::Int64(v),
+            DataType::Int32 => ScalarValue::Int32(v as i32),
+            DataType::Date32 => ScalarValue::Date32(v as i32),
+            DataType::TimestampMicros => ScalarValue::TimestampMicros(v),
+            _ => unreachable!(),
+        };
+        let build_schema = Arc::new(Schema::new(vec![Field::new("rk", dt.clone(), true)]));
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("lk", probe_dt.clone(), true)]));
+
+        // 4 batches × 6,000 rows = 24,000 rows (>= 16,384 parallel threshold), heavy duplicates.
+        let mut build_batches = Vec::new();
+        let mut present = std::collections::HashSet::new();
+        for bi in 0..4usize {
+            let vals: Vec<ScalarValue> = (0..6000usize)
+                .map(|i| {
+                    if i % 17 == 0 {
+                        ScalarValue::Null(dt.clone())
+                    } else {
+                        let k = ((bi * 1000 + (i % 2500)) as i64) * 2 - 2000;
+                        make_scalar(&dt, k)
+                    }
+                })
+                .collect();
+            let col_vec = Arc::new(Vector::from_scalars(&dt, &vals).unwrap());
+            let mut batch = RowVector::new(build_schema.clone(), vec![col_vec]).unwrap();
+            if bi == 3 {
+                let mask: Vec<bool> = (0..6000).map(|i| i % 2 == 0).collect();
+                batch.selection = Some(SelectivityVector::from_bitmap(Bitmap::from_bools(&mask)));
+            }
+            for r in batch.active_indices() {
+                match batch.column(0).get_scalar(r) {
+                    ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => {
+                        present.insert(v);
+                    }
+                    ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
+                        present.insert(i64::from(v));
+                    }
+                    _ => {}
+                }
+            }
+            build_batches.push(batch);
+        }
+
+        let probe_raw: Vec<Option<i64>> = (-2010..=11_010i64)
+            .step_by(7)
+            .enumerate()
+            .map(|(idx, v)| if idx % 13 == 0 { None } else { Some(v) })
+            .collect();
+        let probe_scalars: Vec<ScalarValue> = probe_raw
+            .iter()
+            .map(|opt| match opt {
+                Some(v) => make_scalar(&probe_dt, *v),
+                None => ScalarValue::Null(probe_dt.clone()),
+            })
+            .collect();
+        let probe_vec = Arc::new(Vector::from_scalars(&probe_dt, &probe_scalars).unwrap());
+        let mut probe_batch = RowVector::new(probe_schema.clone(), vec![probe_vec]).unwrap();
+        let probe_mask: Vec<bool> = (0..probe_raw.len()).map(|i| i % 3 != 1).collect();
+        probe_batch.selection = Some(SelectivityVector::from_bitmap(Bitmap::from_bools(
+            &probe_mask,
+        )));
+
+        for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+            let pool = MemoryPool::new(64 << 20);
+            let table = HashJoinTable::build_with_drivers_and_pool(
+                build_batches.clone(),
+                build_schema.clone(),
+                &[col("rk")],
+                join_type,
+                Some(&[]),
+                OperatorMetrics::new_arc(),
+                4,
+                Some(pool.clone()),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                table.index.as_ref().unwrap().int_bitset_info().is_some(),
+                "expected IntBitset for {join_type:?} {dt:?}"
+            );
+            assert!(
+                pool.reserved_bytes() < 16_384,
+                "final bitset reservation should be tiny, got {}",
+                pool.reserved_bytes()
+            );
+
+            // Check RF publication: LeftSemi publishes exact RF; LeftAnti publishes None.
+            let rf = table.build_runtime_filter_at(0, "lk", &probe_dt, 0.2);
+            if join_type == JoinType::LeftSemi {
+                let rf = rf.expect("LeftSemi IntBitset must emit exact RF");
+                assert!(rf.is_exact());
+            } else {
+                assert!(rf.is_none());
+            }
+
+            let expected: Vec<Option<i64>> = probe_raw
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| probe_mask[*i])
+                .filter(|(_, opt)| {
+                    let hit = opt.is_some_and(|v| present.contains(&v));
+                    if join_type == JoinType::LeftAnti {
+                        !hit
+                    } else {
+                        hit
+                    }
+                })
+                .map(|(_, opt)| *opt)
+                .collect();
+
+            let mut scratch = JoinProbeScratch::default();
+            let mut got = Vec::new();
+            let spec = ProbeSpec {
+                probe_keys: &[col("lk")],
+                residual_filter: None,
+                output_schema: &probe_schema,
+                output_projection: None,
+                batch_size: 4096,
+            };
+            table
+                .probe_with_scratch(&probe_batch, &spec, &mut scratch, |out| {
+                    for r in out.active_indices() {
+                        got.push(match out.column(0).get_scalar(r) {
+                            ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(v),
+                            ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i64::from(v)),
+                            ScalarValue::Null(_) => None,
+                            other => panic!("unexpected scalar {other:?}"),
+                        });
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                got, expected,
+                "mismatch for {join_type:?} {dt:?}->{probe_dt:?}"
+            );
+        }
+    }
+
+    // 2. Dictionary probe key exercises Lookup::probe + Probe::visit fallback on IntBitset.
+    let i64_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let b_vec = Arc::new(
+        Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(20),
+                ScalarValue::Int64(30),
+            ],
+        )
+        .unwrap(),
+    );
+    let b_batch = RowVector::new(i64_schema.clone(), vec![b_vec]).unwrap();
+    let anti_table = HashJoinTable::build_with_drivers_and_pool(
+        vec![b_batch],
+        i64_schema.clone(),
+        &[col("k")],
+        JoinType::LeftAnti,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        2,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(anti_table
+        .index
+        .as_ref()
+        .unwrap()
+        .int_bitset_info()
+        .is_some());
+    let dict_vals = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(15),
+            ScalarValue::Null(DataType::Int64),
+        ],
+    )
+    .unwrap();
+    let dict_indices = goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 1, 0, 1]);
+    let dict_vec = Arc::new(Vector::Dictionary(DictionaryVector {
+        indices: dict_indices,
+        values: Arc::new(dict_vals),
+        nulls: None,
+    }));
+    let dict_probe = RowVector::new(i64_schema.clone(), vec![dict_vec]).unwrap();
+    let mut dict_got = Vec::new();
+    let mut scratch = JoinProbeScratch::default();
+    let spec = ProbeSpec {
+        probe_keys: &[col("k")],
+        residual_filter: None,
+        output_schema: &i64_schema,
+        output_projection: None,
+        batch_size: 4096,
+    };
+    anti_table
+        .probe_with_scratch(&dict_probe, &spec, &mut scratch, |out| {
+            for r in out.active_indices() {
+                dict_got.push(out.column(0).get_scalar(r));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        dict_got,
+        vec![
+            ScalarValue::Int64(15),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(15),
+            ScalarValue::Int64(15),
+        ]
+    );
+
+    // 3. All-null build produces Storage::Empty (zero bytes) + empty LeftSemi RF; sparse
+    //    i64::MIN..i64::MAX falls back to general lookup; null_equals_null skips bitset.
+    let null_batch = RowVector::new(
+        i64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &vec![ScalarValue::Null(DataType::Int64); 8],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let empty_semi = HashJoinTable::build_with_drivers_and_pool(
+        vec![null_batch],
+        i64_schema.clone(),
+        &[col("k")],
+        JoinType::LeftSemi,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        2,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(empty_semi.index.as_ref().unwrap().is_empty_storage());
+    assert!(empty_semi
+        .build_runtime_filter_at(0, "k", &DataType::Int64, 0.1)
+        .is_some());
+
+    let sparse_batch = RowVector::new(
+        i64_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(i64::MIN), ScalarValue::Int64(i64::MAX)],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let sparse_table = HashJoinTable::build_with_drivers_and_pool(
+        vec![sparse_batch.clone()],
+        i64_schema.clone(),
+        &[col("k")],
+        JoinType::LeftAnti,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        2,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(sparse_table
+        .index
+        .as_ref()
+        .unwrap()
+        .int_bitset_info()
+        .is_none());
+
+    let null_safe_table = HashJoinTable::build_with_drivers_and_pool(
+        vec![sparse_batch],
+        i64_schema,
+        &[col("k")],
+        JoinType::LeftAnti,
+        Some(&[]),
+        OperatorMetrics::new_arc(),
+        2,
+        None,
+        &[true],
+    )
+    .unwrap();
+    assert!(null_safe_table
+        .index
+        .as_ref()
+        .unwrap()
+        .int_bitset_info()
+        .is_none());
+}
