@@ -2171,7 +2171,8 @@ fn local_full_outer_join_flips_smaller_left_to_build_and_preserves_results() {
             ));
         }
     }
-    assert_eq!(rows.len(), 502); // 2 unmatched left (1, 999) + 2 matched (2, 3) + 498 unmatched right (4..=501)
+    // 2 unmatched left (1, 999) + 2 matched (2, 3) + 498 unmatched right (4..=501).
+    assert_eq!(rows.len(), 502);
     assert!(rows.contains(&(Some(1), Some(10), None, None)));
     assert!(rows.contains(&(Some(999), Some(99), None, None)));
     assert!(rows.contains(&(Some(2), Some(20), Some(2), Some(200))));
