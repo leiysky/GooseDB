@@ -1082,6 +1082,7 @@ fn scan_parallel_checksum(
     let (morsels, plan_stats) = source
         .plan_morsels_for_drivers(projection, filters, &[], 65_536, threads.max(1))
         .map_err(|e| format!("{e}"))?;
+    source.arm_morsels(&morsels);
     let workers = threads.max(1).min(morsels.len().max(1));
     if workers <= 1 {
         let mut rows = 0u64;
