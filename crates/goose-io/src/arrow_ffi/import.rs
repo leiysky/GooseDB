@@ -14,6 +14,8 @@
 
 mod nested;
 
+use std::collections::btree_map;
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
@@ -441,6 +443,54 @@ unsafe fn read_buffer_ptr(array: &ArrowArray, idx: usize) -> exn::Result<*const 
     Ok(unsafe { *array.buffers.add(idx) })
 }
 
+/// Rejects a null count outside `-1..=length`, where `-1` means the count was not computed.
+fn check_null_count(array: &ArrowArray) -> exn::Result<(), IoError> {
+    if !(-1..=array.length).contains(&array.null_count) {
+        exn::bail!(IoError::data_corruption(format!(
+            "ArrowArray null_count {} is outside -1..={}",
+            array.null_count, array.length
+        )));
+    }
+    Ok(())
+}
+
+/// Imports the validity bitmap for `len` slots starting at `offset`.
+///
+/// Rejects a positive null count without a bitmap, which would otherwise import every slot as
+/// valid.
+unsafe fn import_validity(
+    array: &ArrowArray,
+    offset: usize,
+    len: usize,
+) -> exn::Result<Option<Bitmap>, IoError> {
+    if array.null_count == 0 {
+        return Ok(None);
+    }
+    // SAFETY: Buffer 0 is the validity bitmap of every array that carries one.
+    let validity = unsafe { read_buffer_ptr(array, 0)? };
+    if validity.is_null() && array.null_count > 0 {
+        exn::bail!(IoError::data_corruption(
+            "ArrowArray reports nulls without a validity bitmap"
+        ));
+    }
+    // SAFETY: A non-null bitmap covers `(offset + len).div_ceil(8)` bytes.
+    Ok(unsafe { import_arrow_bitmap(validity, offset, len) })
+}
+
+/// Rejects an offsets buffer whose `offset + len + 1` entries of `O` exceed `isize::MAX` bytes.
+fn check_offsets_extent<O>(offset: usize, len: usize) -> exn::Result<(), IoError> {
+    if offset
+        .checked_add(len)
+        .and_then(|n| n.checked_add(1))
+        .is_none_or(|n| n > isize::MAX as usize / size_of::<O>())
+    {
+        exn::bail!(IoError::data_corruption(
+            "Arrow offsets buffer extent overflow"
+        ));
+    }
+    Ok(())
+}
+
 unsafe fn read_primitive_slice<T: Copy + Default + Send + Sync + 'static>(
     array: &ArrowArray,
     buf_idx: usize,
@@ -534,17 +584,12 @@ unsafe fn import_arrow_column(
                 .is_some_and(|end| end <= isize::MAX as usize)
         })
         .ok_or_else(|| IoError::data_corruption("ArrowArray has an invalid offset"))?;
+    check_null_count(array)?;
     if matches!(kind, ImportedColKind::Null) {
         return Ok(Vector::new_null(DataType::Null, len));
     }
-    // SAFETY: Buffer 0 is always the validity bitmap for non-Null Arrow arrays.
-    let val_ptr = unsafe { read_buffer_ptr(array, 0)? };
-    // SAFETY: Validity buffer holds at least `(offset + len).div_ceil(8)` bytes when non-null.
-    let child_valid = if array.null_count == 0 {
-        None
-    } else {
-        unsafe { import_arrow_bitmap(val_ptr, offset, len) }
-    };
+    // SAFETY: Buffer 0 is the validity bitmap for non-Null Arrow arrays.
+    let child_valid = unsafe { import_validity(array, offset, len)? };
     let nulls = match (child_valid, parent_valid) {
         (Some(child), Some(parent)) => Some(child.bitwise_and(parent)),
         (None, Some(parent)) => Some(parent.clone()),
@@ -927,6 +972,36 @@ struct ViewSlab<'a> {
 
 type ImportedViews<T> = (AlignedBuffer<T>, Arc<Vec<StringBuffer>>);
 
+/// Borrows variadic data buffer `k` of a view array.
+///
+/// # Safety
+/// `k` must be below the array's variadic buffer count and `sizes` must hold its sizes.
+unsafe fn view_slab<'a>(
+    array: &'a ArrowArray,
+    sizes: *const i64,
+    k: usize,
+) -> exn::Result<ViewSlab<'a>, IoError> {
+    // SAFETY: The sizes buffer contains one size per variadic buffer.
+    let size = usize::try_from(unsafe { sizes.add(k).read_unaligned() })
+        .ok()
+        .filter(|&v| v <= isize::MAX as usize)
+        .ok_or_else(|| IoError::data_corruption("Invalid Arrow byte view buffer size"))?;
+    let raw = unsafe { read_buffer_ptr(array, k + 2)? }.cast::<u8>();
+    let bytes = if size == 0 {
+        &[]
+    } else {
+        if raw.is_null() {
+            exn::bail!(IoError::data_corruption("Missing Arrow byte view data"));
+        }
+        // SAFETY: The producer supplies size readable bytes through release of this batch.
+        unsafe { std::slice::from_raw_parts(raw, size) }
+    };
+    Ok(ViewSlab {
+        bytes,
+        copied: None,
+    })
+}
+
 unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
     array: &ArrowArray,
     offset: usize,
@@ -944,8 +1019,11 @@ unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
     if len != 0 && (data.is_null() || offset + len > isize::MAX as usize / 16) {
         exn::bail!(IoError::data_corruption("Invalid Arrow byte view buffer"));
     }
-    // Inline-only producers may omit the empty variadic-size buffer.
-    let n = (array.n_buffers as usize).saturating_sub(3);
+    // Buffers are validity, views, `n` variadic data buffers and their sizes. Inline-only
+    // producers may omit the empty sizes buffer. Views address data buffers with an `i32`.
+    let n = usize::try_from(array.n_buffers)
+        .unwrap_or(0)
+        .saturating_sub(3);
     if n > i32::MAX as usize {
         exn::bail!(IoError::data_corruption("Too many Arrow byte view buffers"));
     }
@@ -957,28 +1035,8 @@ unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
     if n > 0 && sizes.is_null() {
         exn::bail!(IoError::data_corruption("Missing Arrow byte view sizes"));
     }
-    let mut slabs = Vec::with_capacity(n);
-    for k in 0..n {
-        // SAFETY: The last buffer contains one size per variadic buffer.
-        let size = usize::try_from(unsafe { sizes.add(k).read_unaligned() })
-            .ok()
-            .filter(|&v| v <= isize::MAX as usize)
-            .ok_or_else(|| IoError::data_corruption("Invalid Arrow byte view buffer size"))?;
-        let raw = unsafe { read_buffer_ptr(array, k + 2)? }.cast::<u8>();
-        let bytes = if size == 0 {
-            &[]
-        } else {
-            if raw.is_null() {
-                exn::bail!(IoError::data_corruption("Missing Arrow byte view data"));
-            }
-            // SAFETY: The producer supplies size readable bytes through release of this batch.
-            unsafe { std::slice::from_raw_parts(raw, size) }
-        };
-        slabs.push(ViewSlab {
-            bytes,
-            copied: None,
-        });
-    }
+    // The declared buffer count is untrusted, so resolve only the buffers that views reference.
+    let mut slabs = BTreeMap::<usize, ViewSlab<'_>>::new();
     let mut buffers = Vec::new();
     let mut views = MutableBuffer::with_capacity(len);
     for row in 0..len {
@@ -1001,9 +1059,17 @@ unsafe fn import_views<T: Copy + Default + Send + Sync + 'static>(
             }
             StringView::new_inline(bytes)
         } else {
-            let slab = slabs
-                .get_mut(word(2)?)
-                .ok_or_else(|| IoError::data_corruption("Missing Arrow byte view buffer"))?;
+            let k = word(2)?;
+            if k >= n {
+                exn::bail!(IoError::data_corruption("Missing Arrow byte view buffer"));
+            }
+            let slab = match slabs.entry(k) {
+                btree_map::Entry::Occupied(slab) => slab.into_mut(),
+                // SAFETY: `k < n`, so data buffer `k + 2` and size slot `k` exist.
+                btree_map::Entry::Vacant(slot) => {
+                    slot.insert(unsafe { view_slab(array, sizes, k)? })
+                }
+            };
             let pos = word(3)?;
             let end = pos
                 .checked_add(size)
@@ -1068,6 +1134,11 @@ unsafe fn fill_byte_sink<O: ArrowOffset, S: ByteColumnSink>(
                 "Invalid ArrowArray {label} offset range"
             )));
         }
+        if end > isize::MAX as usize {
+            exn::bail!(IoError::data_corruption(format!(
+                "ArrowArray {label} data extent overflow"
+            )));
+        }
         let slice_len = end - start;
         let bytes = if slice_len == 0 {
             &[][..]
@@ -1106,6 +1177,7 @@ unsafe fn import_arrow_bytes<O: ArrowOffset>(
             StringViewBuilder::with_capacity(0).finish()
         });
     }
+    check_offsets_extent::<O>(offset, len)?;
     // SAFETY: Buffer 1 = `O` offsets (length >= offset + len + 1), Buffer 2 = UTF-8 bytes.
     let off_ptr = unsafe { read_buffer_ptr(array, 1)? } as *const O;
     let data_ptr = unsafe { read_buffer_ptr(array, 2)? } as *const u8;
@@ -1344,13 +1416,9 @@ unsafe fn import_arrow_array_with_schema(
                 .is_some_and(|end| end <= isize::MAX as usize)
         })
         .ok_or_else(|| IoError::data_corruption("ArrowArray struct batch has an invalid offset"))?;
-    let parent_valid = if array.null_count != 0 {
-        // SAFETY: The struct validity bitmap covers its offset and logical length.
-        let validity = unsafe { read_buffer_ptr(array, 0)? };
-        unsafe { import_arrow_bitmap(validity, start, num_rows) }
-    } else {
-        None
-    };
+    check_null_count(array)?;
+    // SAFETY: The struct validity bitmap covers its offset and logical length.
+    let parent_valid = unsafe { import_validity(array, start, num_rows)? };
     if array.n_children < 0 || array.n_children as usize != kinds.len() {
         exn::bail!(IoError::data_corruption(format!(
             "ArrowArray child count {} does not match schema field count {}",

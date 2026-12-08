@@ -1130,6 +1130,38 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_mount_rejects_variant_decimal_scale_outside_range() {
+        // Distinct coefficient bytes locate the scale byte that precedes them in the payload.
+        const COEFFICIENT: i128 = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
+        for nested in [false, true] {
+            let mut builder = goose_ir::VariantBuilder::new();
+            if nested {
+                builder.begin_array();
+            }
+            builder.add_decimal128(COEFFICIENT, 2);
+            if nested {
+                builder.end_array().unwrap();
+            }
+            let value = builder.finish().unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Variant, false)]));
+            let column =
+                Vector::from_scalars(&DataType::Variant, &[ScalarValue::Variant(value)]).unwrap();
+            let batch = RowVector::new(schema, vec![Arc::new(column)]).unwrap();
+            let encoded = GooseFrame::encode_batch(&batch);
+            let at = encoded
+                .windows(16)
+                .position(|w| w == COEFFICIENT.to_le_bytes())
+                .unwrap();
+            GooseFrame::mount_slab(AlignedSlab::from_slice(&encoded)).unwrap();
+            for scale in [-128i8, -1, 39, 127] {
+                let mut bytes = encoded.clone();
+                bytes[at - 1] = scale as u8;
+                assert!(GooseFrame::mount_slab(AlignedSlab::from_slice(&bytes)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn zero_copy_mounts_all_types_with_64b_alignment_and_dedup_memory() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("i", DataType::Int64, true),

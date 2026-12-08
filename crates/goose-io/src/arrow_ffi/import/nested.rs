@@ -179,12 +179,19 @@ impl Layout {
             Self::Map { key, value } => {
                 let entries = unsafe { child(array, 0, 1)? };
                 let bounds = unsafe { Offsets::I32.bounds(array, offset, len, entries.length)? };
+                let items = bounds[len] - bounds[0];
+                // Entry slots `start..start + items` are addressed in the entries' buffers.
                 let start = usize::try_from(entries.offset)
                     .ok()
                     .and_then(|n| n.checked_add(bounds[0]))
+                    .filter(|start| {
+                        start
+                            .checked_add(items)
+                            .is_some_and(|end| end <= isize::MAX as usize)
+                    })
                     .ok_or_else(|| IoError::data_corruption("Invalid map entry offset"))?;
-                let items = bounds[len] - bounds[0];
                 let valid = child_visibility(&bounds, nulls);
+                check_null_count(entries)?;
                 if entries.null_count != 0 {
                     let bitmap = unsafe { read_buffer_ptr(entries, 0)? }.cast::<u8>();
                     if bitmap.is_null() && entries.null_count > 0
@@ -269,6 +276,11 @@ impl Offsets {
             .map_err(|_| IoError::data_corruption("Invalid child length"))?;
         if len == 0 {
             return Ok(vec![0]);
+        }
+        match self {
+            Self::Fixed(_) => {}
+            Self::I32 => check_offsets_extent::<i32>(offset, len)?,
+            Self::I64 => check_offsets_extent::<i64>(offset, len)?,
         }
         let raw = match self {
             Self::Fixed(_) => ptr::null(),

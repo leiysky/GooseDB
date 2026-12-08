@@ -96,10 +96,23 @@ impl VariantValue {
         b.finish().expect("fixed-width Variant value")
     }
 
+    /// Builds a decimal `Variant` from a typed decimal whose scale and precision are already
+    /// valid.
+    ///
+    /// # Panics
+    /// Panics when the scale lies outside `0..=38` or the coefficient has more than 38 digits;
+    /// use [`Self::try_decimal128`] for unchecked input.
     pub fn decimal128(v: i128, scale: i8) -> Self {
+        Self::try_decimal128(v, scale).expect("decimal Variant requires a valid scale and digits")
+    }
+
+    /// Builds a decimal `Variant`, rejecting a scale outside `0..=38` or a coefficient with more
+    /// than 38 digits.
+    pub fn try_decimal128(v: i128, scale: i8) -> Result<Self, IrError> {
+        crate::decimal::check_unbounded(v, scale)?;
         let mut b = VariantBuilder::with_capacity(25);
         b.add_decimal128(v, scale);
-        b.finish().expect("fixed-width Variant value")
+        b.finish()
     }
 
     pub fn date32(days: i32) -> Self {
@@ -325,6 +338,9 @@ impl<'a> VariantRef<'a> {
                 let raw = need(17)?;
                 let scale = raw[0] as i8;
                 let value = i128::from_le_bytes(raw[1..17].try_into().unwrap());
+                crate::decimal::check_unbounded(value, scale).map_err(|e| {
+                    IrError::invalid_sql(format!("Invalid Variant decimal payload: {e}"))
+                })?;
                 Ok(Self::Decimal(value, scale))
             }
             Entry::TAG_DATE32 => Ok(Self::Date32(i32::from_le_bytes(
@@ -1238,5 +1254,63 @@ mod tests {
         assert_eq!(exact_budget, 0);
         assert!(value.validate_with_budget(&mut 8).is_err());
         value.validate_deep().unwrap();
+    }
+
+    fn decimal_bytes(value: i128, scale: i8, nested: bool) -> Vec<u8> {
+        let mut builder = super::VariantBuilder::new();
+        if nested {
+            builder.begin_array();
+        }
+        builder.add_decimal128(value, scale);
+        if nested {
+            builder.end_array().unwrap();
+        }
+        builder.finish_into_vec().unwrap()
+    }
+
+    #[test]
+    fn decimal_payloads_reject_invalid_scale_and_digits() {
+        let max = 10i128.pow(38) - 1;
+        for (value, scale) in [(0, 0), (-12_345, 2), (max, 38), (-max, 0)] {
+            let decoded = super::VariantValue::from_bytes(&decimal_bytes(value, scale, false));
+            assert_eq!(
+                decoded.unwrap(),
+                super::VariantValue::decimal128(value, scale)
+            );
+            let nested = super::VariantValue::from_bytes(&decimal_bytes(value, scale, true));
+            let nested = nested.unwrap();
+            let super::VariantRef::Array(items) = nested.as_ref() else {
+                panic!("expected an array");
+            };
+            assert!(matches!(
+                items.iter().next(),
+                Some(super::VariantRef::Decimal(v, s)) if v == value && s == scale
+            ));
+            let built = super::VariantValue::try_decimal128(value, scale).unwrap();
+            assert!(matches!(
+                built.as_ref(),
+                super::VariantRef::Decimal(v, s) if v == value && s == scale
+            ));
+        }
+        let invalid = [
+            (1, -128),
+            (1, -1),
+            (1, 39),
+            (1, 127),
+            (max + 1, 0),
+            (-(max + 1), 2),
+            (i128::MIN, 0),
+            (i128::MAX, 38),
+        ];
+        for (value, scale) in invalid {
+            assert!(super::VariantValue::try_decimal128(value, scale).is_err());
+            let root = decimal_bytes(value, scale, false);
+            assert!(super::VariantRef::from_bytes(&root).is_err());
+            assert!(super::VariantValue::from_bytes(&root).is_err());
+            let nested = decimal_bytes(value, scale, true);
+            let array = super::VariantRef::from_bytes(&nested).unwrap();
+            assert!(array.validate_deep().is_err());
+            assert!(super::VariantValue::from_bytes(&nested).is_err());
+        }
     }
 }

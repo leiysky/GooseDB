@@ -274,19 +274,38 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
     /// Mounts a typed slice directly from a shared 64-byte-aligned [`AlignedSlab`] with zero
     /// payload copy.
     ///
+    /// An empty or zero-sized result does not retain `slab`.
+    ///
+    /// # Panics
+    /// Panics when `align_of::<T>()` exceeds [`CACHE_LINE_ALIGN`], `byte_offset` is not
+    /// 64-byte aligned, or the byte range lies outside `slab`.
+    ///
     /// # Safety
     /// Every bit pattern in `slab[byte_offset..byte_offset + len * size_of::<T>()]` must be a
     /// valid `T` value.
     pub unsafe fn from_shared_slab(slab: &AlignedSlab, byte_offset: usize, len: usize) -> Self {
+        let align = std::mem::align_of::<T>();
+        // The slab base only guarantees cache-line alignment.
+        assert!(
+            align <= CACHE_LINE_ALIGN,
+            "AlignedBuffer::from_shared_slab element alignment {align} exceeds {CACHE_LINE_ALIGN}"
+        );
         if len == 0 {
             return Self::empty();
         }
         let elem_size = std::mem::size_of::<T>();
-        let req_align = CACHE_LINE_ALIGN.max(std::mem::align_of::<T>());
+        if elem_size == 0 {
+            // Zero-sized values occupy no slab bytes, so a dangling pointer suffices.
+            return Self {
+                backing: BufferBacking::Owned(Arc::new(RawAligned::alloc(0))),
+                ptr: NonNull::dangling(),
+                len,
+            };
+        }
         assert_eq!(
-            byte_offset % req_align,
+            byte_offset % CACHE_LINE_ALIGN,
             0,
-            "AlignedBuffer::from_shared_slab byte_offset {byte_offset} is not {req_align}-byte aligned"
+            "AlignedBuffer::from_shared_slab byte_offset {byte_offset} is not {CACHE_LINE_ALIGN}-byte aligned"
         );
         let byte_len = len
             .checked_mul(elem_size)
@@ -299,10 +318,16 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
             "AlignedBuffer::from_shared_slab [{byte_offset}..{end}) out of bounds for slab len {}",
             slab.len
         );
-        // SAFETY: `slab.raw.ptr` is 64B-aligned (`>= align_of::<T>()`), `byte_offset` is a
-        // multiple of `req_align`, and `[byte_offset..end)` lies inside `slab.raw`.
-        let ptr =
-            unsafe { NonNull::new_unchecked(slab.raw.ptr.as_ptr().add(byte_offset).cast::<T>()) };
+        // SAFETY: `end <= slab.len` and `byte_len > 0`, so `byte_offset` lies inside the live
+        // non-empty slab allocation.
+        let base = unsafe { slab.raw.ptr.as_ptr().add(byte_offset) };
+        assert_eq!(
+            base as usize % align,
+            0,
+            "AlignedBuffer::from_shared_slab pointer is not {align}-byte aligned"
+        );
+        // SAFETY: `base` is derived from the non-null slab pointer and is aligned for `T`.
+        let ptr = unsafe { NonNull::new_unchecked(base.cast::<T>()) };
         Self {
             backing: BufferBacking::SharedSlab(Arc::clone(&slab.raw)),
             ptr,
@@ -413,11 +438,8 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
             self.len
         );
         if len == 0 {
-            return Self {
-                backing: self.backing.clone(),
-                ptr: NonNull::dangling(),
-                len: 0,
-            };
+            // An empty view must not keep the parent allocation alive.
+            return Self::empty();
         }
         // SAFETY: `offset + len <= self.len` and `len > 0`, so `self.ptr.add(offset)` is valid and
         // non-null within the same allocation.
@@ -708,6 +730,81 @@ impl<T: Copy + Default + Send + Sync + 'static> DerefMut for MutableBuffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn allocations<T: Copy + Default + Send + Sync + 'static>(buf: &AlignedBuffer<T>) -> usize {
+        let mut count = 0;
+        buf.visit_allocation(&mut |_, _| count += 1);
+        count
+    }
+
+    #[test]
+    fn shared_slab_mounts_typed_values_and_releases_empty_views() {
+        let words: Vec<u8> = (0u64..24).flat_map(u64::to_le_bytes).collect();
+        let slab = AlignedSlab::from_slice(&words);
+        // SAFETY: Every bit pattern is a valid `u64`.
+        let values = unsafe { AlignedBuffer::<u64>::from_shared_slab(&slab, 64, 16) };
+        assert_eq!(values.as_slice(), (8u64..24).collect::<Vec<_>>());
+        assert_eq!(values.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+        assert_eq!(Arc::strong_count(&slab.raw), 2);
+
+        let empty = values.slice(16, 0);
+        let middle = values.slice(3, 2);
+        assert_eq!(middle.as_slice(), [11, 12]);
+        assert!(empty.is_empty());
+        assert_eq!(allocations(&empty), 0);
+        drop(values);
+        drop(middle);
+        assert_eq!(Arc::strong_count(&slab.raw), 1);
+
+        let owned = AlignedBuffer::from_slice(&[1u32, 2, 3]);
+        let empty = owned.slice(1, 0);
+        assert_eq!(allocations(&empty), 0);
+        assert_eq!(allocations(&owned), 1);
+
+        let none = AlignedBuffer::<u8>::from_shared_slab_bytes(&slab, 192, 0);
+        assert!(none.is_empty());
+        assert_eq!(Arc::strong_count(&slab.raw), 1);
+    }
+
+    #[test]
+    fn shared_slab_zero_sized_values_do_not_retain_the_slab() {
+        let slab = AlignedSlab::from_slice(&[7; 8]);
+        // SAFETY: `()` has a single valid value and occupies no bytes.
+        let units = unsafe { AlignedBuffer::<()>::from_shared_slab(&slab, 3, 1000) };
+        assert_eq!(units.len(), 1000);
+        assert_eq!(units.as_slice().len(), 1000);
+        assert_eq!(allocations(&units), 0);
+        assert_eq!(Arc::strong_count(&slab.raw), 1);
+        assert_eq!(units.slice(10, 5).len(), 5);
+    }
+
+    #[test]
+    fn shared_slab_rejects_over_aligned_and_misplaced_values() {
+        #[derive(Clone, Copy)]
+        #[repr(C, align(128))]
+        struct Wide([u8; 128]);
+        impl Default for Wide {
+            fn default() -> Self {
+                Self([0; 128])
+            }
+        }
+        let slab = AlignedSlab::from_slice(&[0; 512]);
+        for len in [0, 1] {
+            let wide = std::panic::catch_unwind(|| {
+                // SAFETY: Every byte pattern is a valid `Wide`; the call must panic first.
+                unsafe { AlignedBuffer::<Wide>::from_shared_slab(&slab, 128, len) }
+            });
+            assert!(wide.is_err());
+        }
+        for (offset, len) in [(8, 1), (64, 64), (usize::MAX - 63, 1)] {
+            let mount = std::panic::catch_unwind(|| {
+                // SAFETY: Every bit pattern is a valid `u64`; the call must panic first.
+                unsafe { AlignedBuffer::<u64>::from_shared_slab(&slab, offset, len) }
+            });
+            assert!(mount.is_err(), "offset={offset} len={len}");
+        }
+        assert_eq!(Arc::strong_count(&slab.raw), 1);
+    }
 
     #[test]
     fn little_endian_value_append_preserves_bits_on_unaligned_input() {

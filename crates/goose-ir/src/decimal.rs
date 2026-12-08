@@ -29,6 +29,28 @@ pub fn decimal_type(precision: i32, scale: i32) -> Result<DataType, IrError> {
     Ok(DataType::Decimal(precision as u8, scale as i8))
 }
 
+/// Largest supported decimal precision and scale.
+const MAX_PRECISION: u8 = 38;
+
+/// Exclusive coefficient magnitude bound for a 38-digit decimal.
+const MAX_COEFFICIENT_EXCLUSIVE: u128 = 10u128.pow(MAX_PRECISION as u32);
+
+/// Validates a self-describing decimal whose precision is not recorded, such as a
+/// `Variant` decimal: the scale lies in `0..=38` and the coefficient has at most 38 digits.
+pub fn check_unbounded(value: i128, scale: i8) -> Result<(), IrError> {
+    if !(0..=MAX_PRECISION as i8).contains(&scale) {
+        return Err(IrError::invalid_decimal(format!(
+            "Decimal scale {scale} is outside 0..={MAX_PRECISION}"
+        )));
+    }
+    if value.unsigned_abs() >= MAX_COEFFICIENT_EXCLUSIVE {
+        return Err(IrError::overflow(format!(
+            "Decimal coefficient exceeds {MAX_PRECISION} digits"
+        )));
+    }
+    Ok(())
+}
+
 pub fn checked(value: i128, p: u8, s: i8) -> Result<ScalarValue, IrError> {
     checked_coefficient(value, p, s).map(|v| ScalarValue::Decimal128(v, p, s))
 }

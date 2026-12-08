@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ffi::CString;
 use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::ptr;
@@ -339,4 +340,468 @@ fn arrow_c_stream_release_callback_always_fires() {
     assert!(batches.is_empty());
     assert_eq!(RELEASED.load(Ordering::SeqCst), before + 1);
     assert!(st.is_released());
+}
+
+/// Hand-built Arrow schema node; buffers and children live as long as the node.
+struct SchemaNode {
+    _format: CString,
+    _name: CString,
+    _children: Vec<SchemaNode>,
+    _child_ptrs: Vec<*mut ArrowSchema>,
+    _dictionary: Option<Box<SchemaNode>>,
+    raw: ArrowSchema,
+}
+
+fn field_node(
+    format: &str,
+    name: &str,
+    children: Vec<SchemaNode>,
+    dictionary: Option<SchemaNode>,
+) -> SchemaNode {
+    let mut node = SchemaNode {
+        _format: CString::new(format).unwrap(),
+        _name: CString::new(name).unwrap(),
+        _children: children,
+        _child_ptrs: Vec::new(),
+        _dictionary: dictionary.map(Box::new),
+        raw: ArrowSchema::empty(),
+    };
+    node._child_ptrs = node
+        ._children
+        .iter_mut()
+        .map(|c| ptr::from_mut(&mut c.raw))
+        .collect();
+    node.raw.format = node._format.as_ptr();
+    node.raw.name = node._name.as_ptr();
+    node.raw.flags = ARROW_FLAG_NULLABLE;
+    node.raw.n_children = node._child_ptrs.len() as i64;
+    node.raw.children = node._child_ptrs.as_mut_ptr();
+    node.raw.dictionary = node
+        ._dictionary
+        .as_mut()
+        .map_or(ptr::null_mut(), |d| ptr::from_mut(&mut d.raw));
+    node
+}
+
+fn leaf(format: &str, name: &str) -> SchemaNode {
+    field_node(format, name, Vec::new(), None)
+}
+
+/// Hand-built Arrow array node referencing caller-owned buffers.
+struct ArrayNode {
+    _buffers: Vec<*const c_void>,
+    _children: Vec<ArrayNode>,
+    _child_ptrs: Vec<*mut ArrowArray>,
+    _dictionary: Option<Box<ArrayNode>>,
+    raw: ArrowArray,
+}
+
+fn array_node(
+    length: i64,
+    null_count: i64,
+    buffers: Vec<*const c_void>,
+    children: Vec<ArrayNode>,
+) -> ArrayNode {
+    let mut node = ArrayNode {
+        _buffers: buffers,
+        _children: children,
+        _child_ptrs: Vec::new(),
+        _dictionary: None,
+        raw: ArrowArray::empty(),
+    };
+    node._child_ptrs = node
+        ._children
+        .iter_mut()
+        .map(|c| ptr::from_mut(&mut c.raw))
+        .collect();
+    node.raw.length = length;
+    node.raw.null_count = null_count;
+    node.raw.n_buffers = node._buffers.len() as i64;
+    node.raw.buffers = node._buffers.as_mut_ptr();
+    node.raw.n_children = node._child_ptrs.len() as i64;
+    node.raw.children = node._child_ptrs.as_mut_ptr();
+    node
+}
+
+fn with_dictionary(mut node: ArrayNode, dictionary: ArrayNode) -> ArrayNode {
+    let dictionary = node._dictionary.insert(Box::new(dictionary));
+    node.raw.dictionary = ptr::from_mut(&mut dictionary.raw);
+    node
+}
+
+fn buf<T>(values: &[T]) -> *const c_void {
+    values.as_ptr().cast()
+}
+
+/// Imports one row-aligned struct batch built from the given fields and columns.
+fn import_columns(
+    fields: Vec<SchemaNode>,
+    columns: Vec<ArrayNode>,
+    rows: i64,
+) -> exn::Result<RowVector, crate::error::IoError> {
+    let schema = field_node("+s", "", fields, None);
+    let array = array_node(rows, 0, vec![ptr::null()], columns);
+    // SAFETY: Every descriptor and buffer is owned by this frame or the caller for the call.
+    unsafe { import_arrow_batch(&schema.raw, &array.raw) }
+}
+
+fn variant(json: &str) -> ScalarValue {
+    ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
+}
+
+fn int32_column(values: &[i32]) -> ArrayNode {
+    array_node(
+        values.len() as i64,
+        0,
+        vec![ptr::null(), buf(values)],
+        Vec::new(),
+    )
+}
+
+fn utf8_column(offsets: &[i32], data: &[u8]) -> ArrayNode {
+    array_node(
+        offsets.len() as i64 - 1,
+        0,
+        vec![ptr::null(), buf(offsets), buf(data)],
+        Vec::new(),
+    )
+}
+
+/// Builds 16-byte Arrow view descriptors: inline values carry their bytes, others point at
+/// `(buffer, offset)` in a variadic data buffer.
+fn view(len: i32, inline: &[u8], buffer: i32, offset: i32) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    if len <= 12 {
+        out[4..4 + inline.len()].copy_from_slice(inline);
+    } else {
+        out[4..8].copy_from_slice(&inline[..4]);
+        out[8..12].copy_from_slice(&buffer.to_le_bytes());
+        out[12..].copy_from_slice(&offset.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn import_nested_struct_list_and_map_columns() {
+    let a = [1i32, 2];
+    let (b_off, b_data) = ([0i32, 1, 3], *b"xyz");
+    let list_off = [0i32, 2, 3];
+    let list_items = [10i32, 20, 30];
+    let list_valid = [0b01u8];
+    let map_off = [0i32, 1, 3];
+    let (key_off, key_data) = ([0i32, 1, 2, 3], *b"kmn");
+    let map_values = [5i32, 6, 7];
+
+    let fields = vec![
+        field_node("+s", "st", vec![leaf("i", "a"), leaf("u", "b")], None),
+        field_node("+l", "list", vec![leaf("i", "item")], None),
+        field_node(
+            "+m",
+            "map",
+            vec![field_node(
+                "+s",
+                "entries",
+                vec![leaf("u", "key"), leaf("i", "value")],
+                None,
+            )],
+            None,
+        ),
+    ];
+    let columns = vec![
+        array_node(
+            2,
+            0,
+            vec![ptr::null()],
+            vec![int32_column(&a), utf8_column(&b_off, &b_data)],
+        ),
+        array_node(
+            2,
+            1,
+            vec![buf(&list_valid), buf(&list_off)],
+            vec![int32_column(&list_items)],
+        ),
+        array_node(
+            2,
+            0,
+            vec![ptr::null(), buf(&map_off)],
+            vec![array_node(
+                3,
+                0,
+                vec![ptr::null()],
+                vec![utf8_column(&key_off, &key_data), int32_column(&map_values)],
+            )],
+        ),
+    ];
+    let batch = import_columns(fields, columns, 2).unwrap();
+    assert_eq!(
+        batch.get_row(0),
+        [
+            variant(r#"{"a":1,"b":"x"}"#),
+            variant("[10,20]"),
+            variant(r#"{"k":5}"#),
+        ]
+    );
+    assert_eq!(
+        batch.get_row(1),
+        [
+            variant(r#"{"a":2,"b":"yz"}"#),
+            ScalarValue::Null(DataType::Variant),
+            variant(r#"{"m":6,"n":7}"#),
+        ]
+    );
+}
+
+#[test]
+fn import_dictionary_float16_date64_and_byte_views() {
+    let indices = [1i32, 0, 1];
+    let (dict_off, dict_data) = ([0i32, 1, 3], *b"abc");
+    let halfs = [0x3c00u16, 0xc000, 0x3800];
+    let millis = [0i64, 3 * 86_400_000, -1];
+    let long = b"an out-of-line view value";
+    let views = [
+        view(2, b"hi", 0, 0),
+        view(long.len() as i32, long, 0, 0),
+        view(0, b"", 0, 0),
+    ]
+    .concat();
+    let sizes = [long.len() as i64];
+
+    let fields = vec![
+        field_node("i", "dict", Vec::new(), Some(leaf("u", "values"))),
+        leaf("e", "half"),
+        leaf("tdm", "date"),
+        leaf("vu", "text"),
+        leaf("vz", "bytes"),
+    ];
+    let view_column = || {
+        array_node(
+            3,
+            0,
+            vec![ptr::null(), buf(&views), buf(long), buf(&sizes)],
+            Vec::new(),
+        )
+    };
+    let columns = vec![
+        with_dictionary(int32_column(&indices), utf8_column(&dict_off, &dict_data)),
+        array_node(3, 0, vec![ptr::null(), buf(&halfs)], Vec::new()),
+        array_node(3, 0, vec![ptr::null(), buf(&millis)], Vec::new()),
+        view_column(),
+        view_column(),
+    ];
+    let batch = import_columns(fields, columns, 3).unwrap();
+    let text = String::from_utf8(long.to_vec()).unwrap();
+    let expected = [
+        ("bc", 1.0, 0, "hi"),
+        ("a", -2.0, 3, text.as_str()),
+        ("bc", 0.5, -1, ""),
+    ];
+    for (row, (dict, half, date, text)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            batch.get_row(row),
+            [
+                ScalarValue::Utf8(dict.into()),
+                ScalarValue::Float32(half),
+                ScalarValue::Date32(date),
+                ScalarValue::Utf8(text.into()),
+                ScalarValue::Binary(text.as_bytes().to_vec()),
+            ]
+        );
+    }
+}
+
+#[test]
+fn import_rejects_offsets_beyond_the_addressable_extent() {
+    let offsets = [0i64; 4];
+    let data = [0u8; 4];
+    for (format, width) in [("u", 4), ("U", 8), ("z", 4), ("+l", 4), ("+L", 8)] {
+        // `offset + len` fits, but the trailing offset slot `offset + len + 1` does not.
+        let start = (isize::MAX as usize / width - 1) as i64;
+        let field = if format.starts_with('+') {
+            field_node(format, "c", vec![leaf("i", "item")], None)
+        } else {
+            leaf(format, "c")
+        };
+        let mut column = array_node(
+            1,
+            0,
+            vec![ptr::null(), buf(&offsets), buf(&data)],
+            if format.starts_with('+') {
+                vec![int32_column(&[1])]
+            } else {
+                Vec::new()
+            },
+        );
+        column.raw.offset = start;
+        let error = import_columns(vec![field], vec![column], 1).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption, "{format}");
+    }
+
+    // Decreasing and negative offsets are rejected as well.
+    for offsets in [[0i32, 3, 1], [0, -1, 2]] {
+        let error = import_columns(vec![leaf("u", "c")], vec![utf8_column(&offsets, b"abc")], 2)
+            .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    }
+}
+
+#[test]
+fn import_rejects_map_entries_beyond_the_addressable_extent() {
+    let map_off = [0i32, 1];
+    let entry_valid = [0xffu8];
+    let keys = [0i32, 1];
+    let field = field_node(
+        "+m",
+        "map",
+        vec![field_node(
+            "+s",
+            "entries",
+            vec![leaf("i", "key"), leaf("i", "value")],
+            None,
+        )],
+        None,
+    );
+    let mut entries = array_node(
+        1,
+        -1,
+        vec![buf(&entry_valid)],
+        vec![int32_column(&keys), int32_column(&keys)],
+    );
+    entries.raw.offset = isize::MAX as i64;
+    let column = array_node(1, 0, vec![ptr::null(), buf(&map_off)], vec![entries]);
+    let error = import_columns(vec![field], vec![column], 1).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+}
+
+#[test]
+fn import_rejects_null_count_without_validity_or_out_of_range() {
+    let values = [7i32, 8];
+    let valid = [0b10u8];
+    let column = |null_count: i64, validity: *const c_void| {
+        array_node(2, null_count, vec![validity, buf(&values)], Vec::new())
+    };
+    for (null_count, validity) in [
+        (1, ptr::null()),
+        (2, ptr::null()),
+        (3, buf(&valid)),
+        (-2, buf(&valid)),
+    ] {
+        let error = import_columns(vec![leaf("i", "c")], vec![column(null_count, validity)], 2)
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            goose_ir::ErrorCode::DataCorruption,
+            "{null_count}"
+        );
+    }
+    // An unknown null count without a bitmap means every slot is valid.
+    let batch = import_columns(vec![leaf("i", "c")], vec![column(-1, ptr::null())], 2).unwrap();
+    assert_eq!(batch.get_row(0), [ScalarValue::Int32(7)]);
+    let batch = import_columns(vec![leaf("i", "c")], vec![column(-1, buf(&valid))], 2).unwrap();
+    assert_eq!(batch.get_row(0), [ScalarValue::Null(DataType::Int32)]);
+    assert_eq!(batch.get_row(1), [ScalarValue::Int32(8)]);
+
+    // The parent struct of the batch follows the same rule.
+    let schema = field_node("+s", "", vec![leaf("i", "c")], None);
+    let mut array = array_node(2, 1, vec![ptr::null()], vec![column(0, ptr::null())]);
+    // SAFETY: All descriptors and buffers outlive the call.
+    let error = unsafe { import_arrow_batch(&schema.raw, &array.raw) }.unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    array.raw.null_count = 0;
+    // SAFETY: As above.
+    unsafe { import_arrow_batch(&schema.raw, &array.raw) }.unwrap();
+}
+
+#[test]
+fn import_views_bound_the_declared_buffer_count() {
+    let long = b"an out-of-line view value";
+    let inline = view(2, b"ok", 0, 0);
+    // Only buffers that views reference are resolved, so a large real buffer table is cheap.
+    let variadic = 1 << 16;
+    let sizes = vec![0i64; variadic];
+    let mut buffers = vec![ptr::null(); variadic + 3];
+    buffers[1] = buf(&inline);
+    buffers[variadic + 2] = buf(&sizes);
+    let batch = import_columns(
+        vec![leaf("vu", "c")],
+        vec![array_node(1, 0, buffers, Vec::new())],
+        1,
+    )
+    .unwrap();
+    assert_eq!(batch.get_row(0), [ScalarValue::Utf8("ok".into())]);
+
+    // A declared count beyond the 32-bit buffer index space is rejected before any read.
+    for n_buffers in [i32::MAX as i64 + 4, i64::MAX] {
+        let mut column = array_node(1, 0, vec![ptr::null(), buf(&inline)], Vec::new());
+        column.raw.n_buffers = n_buffers;
+        let error = import_columns(vec![leaf("vu", "c")], vec![column], 1).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+    }
+
+    // A view naming a buffer past the declared count is rejected.
+    let missing = view(long.len() as i32, long, 1, 0);
+    let sizes = [long.len() as i64];
+    let column = array_node(
+        1,
+        0,
+        vec![ptr::null(), buf(&missing), buf(long), buf(&sizes)],
+        Vec::new(),
+    );
+    let error = import_columns(vec![leaf("vz", "c")], vec![column], 1).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+}
+
+#[test]
+fn exported_descriptors_survive_moves_and_reimport() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("n", DataType::Null, true),
+    ]));
+    let batch = RowVector::new(
+        schema,
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[ScalarValue::Int64(4), ScalarValue::Null(DataType::Int64)],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Null(DataType::Utf8),
+                        ScalarValue::Utf8("ok".into()),
+                    ],
+                )
+                .unwrap(),
+            ),
+            Arc::new(Vector::new_null(DataType::Null, 2)),
+        ],
+    )
+    .unwrap();
+    let (schema, array) = export_arrow_batch(&batch).unwrap();
+    // Moving the descriptors must not invalidate the pointers into their private state.
+    let moved = Box::new((schema, array));
+    let (schema, array) = *moved;
+    assert_eq!(schema.n_children, 3);
+    assert_eq!(array.n_children, 3);
+    // SAFETY: The exporter keeps every child descriptor alive until release.
+    let child = unsafe { &**array.children.add(1) };
+    assert_eq!(child.n_buffers, 3);
+    assert_eq!(child.null_count, 1);
+    // SAFETY: Both descriptors originate in the exporter and remain alive through import.
+    let imported = unsafe { import_arrow_batch(&schema, &array) }.unwrap();
+    for row in 0..2 {
+        assert_eq!(imported.get_row(row), batch.get_row(row));
+    }
+    let (mut schema, mut array) = (schema, array);
+    // SAFETY: Each descriptor is released exactly once and then marked released.
+    unsafe {
+        schema.release.unwrap()(&mut schema);
+        array.release.unwrap()(&mut array);
+    }
+    assert!(schema.is_released() && array.is_released());
 }

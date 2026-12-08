@@ -292,42 +292,43 @@ fn build_arrow_schema(
     let c_name = CString::new(name)
         .map_err(|_| IoError::data_corruption("Arrow schema field name contains interior NUL"))?;
 
-    let mut children_boxed: Box<[ArrowSchema]> = children.into_boxed_slice();
-    let mut children_ptrs: Vec<*mut ArrowSchema> = children_boxed
-        .iter_mut()
-        .map(|c| c as *mut ArrowSchema)
-        .collect();
-
-    let format_ptr = c_format.as_ptr();
-    let name_ptr = c_name.as_ptr();
-    let metadata_ptr = metadata
-        .as_ref()
-        .map_or(ptr::null(), |m| m.as_ptr() as *const c_char);
-    let n_children = children_ptrs.len() as i64;
-    let children_ptr = if children_ptrs.is_empty() {
-        ptr::null_mut()
-    } else {
-        children_ptrs.as_mut_ptr()
-    };
-
-    let priv_data = Box::new(SchemaPrivateData {
+    // Pin the private state at its final heap address before deriving any exported pointer, so
+    // no later move of an owning `Box` invalidates the pointers handed to the consumer.
+    let priv_ptr = Box::into_raw(Box::new(SchemaPrivateData {
         _format: c_format,
         _name: c_name,
         _metadata: metadata,
+        _children_ptrs: Vec::with_capacity(children.len()),
+        _children: children.into_boxed_slice(),
+    }));
+    // SAFETY: `priv_ptr` is a fresh, uniquely owned allocation that stays pinned until
+    // `release_arrow_schema` reclaims it.
+    let priv_data = unsafe { &mut *priv_ptr };
+    let SchemaPrivateData {
+        _format: format,
+        _name: name,
+        _metadata: metadata,
         _children_ptrs: children_ptrs,
-        _children: children_boxed,
-    });
-
+        _children: children,
+    } = priv_data;
+    children_ptrs.extend(children.iter_mut().map(ptr::from_mut));
+    let n_children = children_ptrs.len() as i64;
     Ok(ArrowSchema {
-        format: format_ptr,
-        name: name_ptr,
-        metadata: metadata_ptr,
+        format: format.as_ptr(),
+        name: name.as_ptr(),
+        metadata: metadata
+            .as_ref()
+            .map_or(ptr::null(), |m| m.as_ptr().cast::<c_char>()),
         flags,
         n_children,
-        children: children_ptr,
+        children: if children_ptrs.is_empty() {
+            ptr::null_mut()
+        } else {
+            children_ptrs.as_mut_ptr()
+        },
         dictionary: ptr::null_mut(),
         release: Some(release_arrow_schema),
-        private_data: Box::into_raw(priv_data) as *mut c_void,
+        private_data: priv_ptr.cast::<c_void>(),
     })
 }
 
@@ -395,47 +396,47 @@ fn build_validity_buffer(
 fn build_arrow_array(
     length: i64,
     null_count: i64,
-    mut buffer_ptrs: Vec<*const c_void>,
+    buffer_ptrs: Vec<*const c_void>,
     kept_alive: Vec<Box<dyn Any>>,
     children: Vec<ArrowArray>,
 ) -> ArrowArray {
-    let mut children_boxed: Box<[ArrowArray]> = children.into_boxed_slice();
-    let mut children_ptrs: Vec<*mut ArrowArray> = children_boxed
-        .iter_mut()
-        .map(|c| c as *mut ArrowArray)
-        .collect();
-
-    let n_buffers = buffer_ptrs.len() as i64;
-    let buffers_ptr = if buffer_ptrs.is_empty() {
-        ptr::null_mut()
-    } else {
-        buffer_ptrs.as_mut_ptr()
-    };
-    let n_children = children_ptrs.len() as i64;
-    let children_ptr = if children_ptrs.is_empty() {
-        ptr::null_mut()
-    } else {
-        children_ptrs.as_mut_ptr()
-    };
-
-    let priv_data = Box::new(ArrayPrivateData {
+    // Pin the private state at its final heap address before deriving any exported pointer, so
+    // no later move of an owning `Box` invalidates the pointers handed to the consumer.
+    let priv_ptr = Box::into_raw(Box::new(ArrayPrivateData {
         _kept_alive: kept_alive,
         _buffer_ptrs: buffer_ptrs,
+        _children_ptrs: Vec::with_capacity(children.len()),
+        _children: children.into_boxed_slice(),
+    }));
+    // SAFETY: `priv_ptr` is a fresh, uniquely owned allocation that stays pinned until
+    // `release_arrow_array` reclaims it.
+    let priv_data = unsafe { &mut *priv_ptr };
+    let ArrayPrivateData {
+        _buffer_ptrs: buffer_ptrs,
         _children_ptrs: children_ptrs,
-        _children: children_boxed,
-    });
-
+        _children: children,
+        ..
+    } = priv_data;
+    children_ptrs.extend(children.iter_mut().map(ptr::from_mut));
     ArrowArray {
         length,
         null_count,
         offset: 0,
-        n_buffers,
-        n_children,
-        buffers: buffers_ptr,
-        children: children_ptr,
+        n_buffers: buffer_ptrs.len() as i64,
+        n_children: children_ptrs.len() as i64,
+        buffers: if buffer_ptrs.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer_ptrs.as_mut_ptr()
+        },
+        children: if children_ptrs.is_empty() {
+            ptr::null_mut()
+        } else {
+            children_ptrs.as_mut_ptr()
+        },
         dictionary: ptr::null_mut(),
         release: Some(release_arrow_array),
-        private_data: Box::into_raw(priv_data) as *mut c_void,
+        private_data: priv_ptr.cast::<c_void>(),
     }
 }
 
