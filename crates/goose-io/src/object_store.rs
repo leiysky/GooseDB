@@ -1306,19 +1306,59 @@ pub(crate) fn admitted_range(
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
+    admitted_transfer(
+        store,
+        length as u64,
+        || store.get_range(key, start, length),
+        |bytes| bytes.len() as u64,
+    )
+}
+
+/// Reads a metadata range under host admission and keeps the hot-metadata cache hint.
+pub(crate) fn admitted_metadata_range(
+    store: &dyn ObjectStore,
+    key: &str,
+    start: u64,
+    length: usize,
+) -> exn::Result<Bytes, IoError> {
+    admitted_transfer(
+        store,
+        length as u64,
+        || store.get_with_hint(key, start, length, crate::CacheHint::HotMetadata),
+        |bytes| bytes.len() as u64,
+    )
+}
+
+/// Reads the object length and up to `max_bytes` of its tail in one admitted request.
+/// `None` means the store has no suffix read; the caller then reads the length and a range.
+pub(crate) fn admitted_try_read_suffix(
+    store: &dyn ObjectStore,
+    key: &str,
+    max_bytes: usize,
+) -> exn::Result<Option<(u64, Bytes)>, IoError> {
+    admitted_transfer(
+        store,
+        max_bytes as u64,
+        || store.try_read_suffix(key, max_bytes),
+        |suffix| suffix.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64),
+    )
+}
+
+fn admitted_transfer<T: Send, F: Future<Output = exn::Result<T, IoError>> + Send>(
+    store: &dyn ObjectStore,
+    bytes: u64,
+    read: impl FnOnce() -> F + Send,
+    transferred: impl FnOnce(&T) -> u64 + Send,
+) -> exn::Result<T, IoError> {
     block_on_io(before_deadline(io_deadline(), async {
         let io = crate::IoGlobalContext::current();
-        let mut lease = io.admit_read(store, length as u64).await?;
-        let bytes = crate::io_scheduler::scope_read(
-            lease.as_mut(),
-            &io.weighted_io,
-            store.get_range(key, start, length),
-        )
-        .await?;
+        let mut lease = io.admit_read(store, bytes).await?;
+        let value =
+            crate::io_scheduler::scope_read(lease.as_mut(), &io.weighted_io, read()).await?;
         if let Some(lease) = &mut lease {
-            lease.transferred(bytes.len() as u64);
+            lease.transferred(transferred(&value));
         }
-        Ok(bytes)
+        Ok(value)
     }))
 }
 

@@ -4900,3 +4900,196 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
     }
     assert_eq!(rows, 1_536);
 }
+
+/// Serves one object from memory and counts length requests (HEAD) and GETs separately.
+/// A suffix read counts as one GET, as it does on stores that serve `Range: bytes=-N`.
+struct RootOpenStore {
+    bytes: Bytes,
+    suffix_reads: bool,
+    heads: std::sync::atomic::AtomicUsize,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl RootOpenStore {
+    fn requests(&self) -> (usize, usize) {
+        (
+            self.heads.load(Ordering::SeqCst),
+            self.gets.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl ObjectStore for RootOpenStore {
+    fn file_len<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> crate::object_store::BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async move {
+            self.heads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.bytes.len() as u64)
+        })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> crate::object_store::BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        Box::pin(async move {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let start = start as usize;
+            Ok(self.bytes.slice(start..start + len))
+        })
+    }
+
+    fn try_read_suffix<'a>(
+        &'a self,
+        _key: &'a str,
+        max_bytes: usize,
+    ) -> crate::object_store::BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
+        Box::pin(async move {
+            if !self.suffix_reads {
+                return Ok(None);
+            }
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let start = self.bytes.len().saturating_sub(max_bytes);
+            Ok(Some((self.bytes.len() as u64, self.bytes.slice(start..))))
+        })
+    }
+}
+
+fn hex_label(row: u64) -> String {
+    // SplitMix64 keeps the strings deterministic and poorly compressible.
+    let mut state = row.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    (0..4)
+        .map(|_| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            format!("{:016x}", z ^ (z >> 31))
+        })
+        .collect()
+}
+
+/// Writes table `t(id, label)` and returns its rows in write order.
+fn write_hex_table(path: &Path, rows: usize, stripe_rows: Option<usize>) -> Vec<Vec<ScalarValue>> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ]);
+    let ids: Vec<_> = (0..rows as i64).map(ScalarValue::Int64).collect();
+    let labels: Vec<_> = (0..rows as u64)
+        .map(|row| ScalarValue::Utf8(hex_label(row)))
+        .collect();
+    let data = batch(&schema, &[ids.clone(), labels.clone()]);
+    let opts = GooseWriteOptions {
+        stripe_rows,
+        ..GooseWriteOptions::default()
+    };
+    let _lock = lock_sink_target(path).unwrap();
+    write_table_local_locked(
+        path,
+        "t",
+        &schema,
+        SinkWriteMode::Append,
+        Some(&opts),
+        |file, target| {
+            let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
+            target.push_batch(file, &mut writer, &data)?;
+            target.flush_writer(file, &mut writer)
+        },
+    )
+    .unwrap();
+    ids.into_iter()
+        .zip(labels)
+        .map(|(id, label)| vec![id, label])
+        .collect()
+}
+
+fn scanned_rows(source: &GooseTableSource) -> Vec<Vec<ScalarValue>> {
+    scan(source)
+        .iter()
+        .flat_map(|batch| {
+            let dense = batch.compact();
+            (0..dense.num_rows)
+                .map(|row| dense.get_row(row))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Opens `path` through a counting store and returns the (HEAD, GET) requests of the open.
+fn remote_open_requests(
+    path: &Path,
+    suffix_reads: bool,
+    expected: &[Vec<ScalarValue>],
+) -> (usize, usize) {
+    let store = Arc::new(RootOpenStore {
+        bytes: Bytes::from(std::fs::read(path).unwrap()),
+        suffix_reads,
+        heads: Default::default(),
+        gets: Default::default(),
+    });
+    let db = GooseDb::inspect_with_store("s3://bucket/root_open.goose", store.clone()).unwrap();
+    let requests = store.requests();
+    let source = db.open_table("t", None).unwrap();
+    assert_eq!(scanned_rows(&source), expected);
+    requests
+}
+
+#[test]
+fn remote_open_reads_root_with_one_suffix_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let footer_root = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        match root_from_tail(&bytes, bytes.len() as u64) {
+            RootDecode::Valid(root) => root,
+            other => panic!("unexpected footer {other:?}"),
+        }
+    };
+
+    // A file shorter than the tail: the suffix holds the whole object.
+    let small = dir.path().join("small.goose");
+    let small_rows = write_hex_table(&small, 16, None);
+    assert!(std::fs::metadata(&small).unwrap().len() < REMOTE_TAIL_BYTES);
+    // A file longer than the tail whose footer and catalog fit inside it.
+    let large = dir.path().join("large.goose");
+    let large_rows = write_hex_table(&large, 4_096, None);
+    assert!(std::fs::metadata(&large).unwrap().len() > REMOTE_TAIL_BYTES);
+    assert!(footer_root(&large).compressed_len + (ROOT_BYTES as u64) < REMOTE_TAIL_BYTES);
+    // A catalog larger than the tail needs one more range GET.
+    let wide = dir.path().join("wide_catalog.goose");
+    let wide_rows = write_hex_table(&wide, 4_000, Some(2));
+    assert!(footer_root(&wide).compressed_len > REMOTE_TAIL_BYTES);
+
+    for (path, rows, catalog_gets) in [
+        (&small, &small_rows, 0),
+        (&large, &large_rows, 0),
+        (&wide, &wide_rows, 1),
+    ] {
+        assert_eq!(
+            local_rows_of(path),
+            *rows,
+            "local parity for {}",
+            path.display()
+        );
+        assert_eq!(
+            remote_open_requests(path, true, rows),
+            (0, 1 + catalog_gets),
+            "suffix open of {}",
+            path.display()
+        );
+        assert_eq!(
+            remote_open_requests(path, false, rows),
+            (1, 1 + catalog_gets),
+            "HEAD + range open of {}",
+            path.display()
+        );
+    }
+}
+
+fn local_rows_of(path: &Path) -> Vec<Vec<ScalarValue>> {
+    scanned_rows(&inspect(path).open_table("t", None).unwrap())
+}

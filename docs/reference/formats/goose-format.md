@@ -52,7 +52,7 @@ A reader decodes both slots and uses the valid root with the highest generation.
 
 v1 readers understand no feature bits in either field. Bit `0` of `incompat_features` (`INCOMPAT_FEATURE_OUT_OF_LINE_BLOBS`) is reserved for out-of-line large values in `StripeBatch.blob_spans`; no v1 writer sets it. Any future change to how existing bytes are interpreted must allocate a new `incompat_features` bit so older readers fail explicitly instead of misreading data.
 
-Remote opens fetch the final `65,536` bytes in one range request. The footer and, for small files, the catalog are usually inside that tail.
+A remote open reads the last `65,536` bytes (`REMOTE_TAIL_BYTES`). When the store serves suffix reads (`ObjectStore::try_read_suffix`, currently `http://` and `https://` URLs), one suffix range GET returns both the tail and the object length, so the open takes one round trip and no `HEAD`. Other stores return `None` there, and the reader issues a `HEAD` for the length and then a range GET of the same tail. The reader decodes the footer and, when it fits, the catalog segment from that tail. Each read outside the tail takes one more range GET: a catalog segment larger than the tail, a delta's base segments, or the root slots read when the tail does not end in a valid footer.
 
 ### Commits
 

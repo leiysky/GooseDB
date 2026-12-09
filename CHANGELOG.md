@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Open a remote `.goose` file with one request when the store serves suffix range reads (currently `http://` and `https://` URLs): a single GET returns the object length and the last 64 KiB, so a file whose footer and catalog fit in that tail needs no `HEAD`. Other stores keep the `HEAD` and range GET. Root reads now share host I/O admission with other object reads.
+
 - Preserve query results and errors in more optimizer rewrites. An unused projection, aggregate or window input that can fail is still evaluated, so `SELECT COUNT(*) FROM (SELECT 10 / v FROM t)` now reports division by zero for `v = 0`. A filter that can tell `-0.0` from `0.0`, such as a cast to text, stays above a floating-point `GROUP BY` or `PARTITION BY` key instead of changing the group's aggregates. A scalar subquery in a later `COALESCE` argument or in an aggregate argument with `FILTER` runs only for rows that reach it. A correlated subquery whose row-level expressions can fail reads only the inner rows that some outer row selects.
 
 - CSV and TSV reads keep a quoted empty field or quoted `NULL` in a string column as text; only unquoted fields match NULL markers. CSV writes quote empty and `null` strings so they read back unchanged. CSV and JSONL writes spell integral and extreme floats with a fraction or exponent (`1.0`, `-0.0`, `1e300`), so they read back as `DOUBLE` with the same value and sign. JSONL reads convert floats with correct rounding, and CSV reads reject a decimal value that overflows to infinity instead of returning `inf`.

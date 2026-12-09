@@ -42,6 +42,9 @@ use super::VERSION;
 use crate::credentials::StorageCredentials;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
+use crate::object_store::admitted_file_len;
+use crate::object_store::admitted_metadata_range;
+use crate::object_store::admitted_try_read_suffix;
 use crate::object_store::block_on_io;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
@@ -261,15 +264,19 @@ fn read_local_catalog(file: &PreadFile, len: u64, slots: &[u8]) -> Result<Catalo
     })
 }
 
+/// Opens a remote root with one suffix GET that returns both the object length and its tail.
+/// Stores without suffix reads take a length request and a tail range GET instead.
 fn read_remote_root(store: &dyn ObjectStore, key: &str) -> Result<CatalogRead, IoError> {
-    let len = block_on_io(store.file_len(key))?;
+    let (len, tail) = match admitted_try_read_suffix(store, key, REMOTE_TAIL_BYTES as usize)? {
+        Some(suffix) => suffix,
+        None => {
+            let len = admitted_file_len(store, key)?;
+            let start = len.saturating_sub(REMOTE_TAIL_BYTES);
+            let tail = admitted_metadata_range(store, key, start, (len - start) as usize)?;
+            (len, tail)
+        }
+    };
     let start = len.saturating_sub(REMOTE_TAIL_BYTES);
-    let tail = block_on_io(store.get_with_hint(
-        key,
-        start,
-        (len - start) as usize,
-        crate::CacheHint::HotMetadata,
-    ))?;
     if tail.len() as u64 != len - start {
         exn::bail!(IoError::data_corruption("Short Goose object tail"));
     }
@@ -284,7 +291,7 @@ fn read_remote_root(store: &dyn ObjectStore, key: &str) -> Result<CatalogRead, I
                 }
             }
         }
-        block_on_io(store.get_with_hint(key, offset, size, crate::CacheHint::HotMetadata))
+        admitted_metadata_range(store, key, offset, size)
     })
 }
 
