@@ -1424,11 +1424,20 @@ impl Coordinator {
         } else {
             env.worker_addrs.len()
         };
-        let mut prod_inputs = plan_stage_inputs(&resolved_prod, false, false, env)?;
+        let mut prod_inputs = plan_stage_inputs(
+            &resolved_prod,
+            false,
+            false,
+            matches!(part, Partitioning::Broadcast),
+            env,
+        )?;
         // Catalog encoding can fail without contacting a worker. Finish it before
         // claiming either seat and reuse these descriptors on the fallback path.
         let producer_scans = encode_stage_scans_for_plan(&resolved_prod, env.stages.catalog)?;
         let consumer_scans = encode_stage_scans_for_plan(cons_plan, env.stages.catalog)?;
+        let consumer_broadcast = outgoing
+            .as_ref()
+            .is_some_and(|out| matches!(out.partitioning, Partitioning::Broadcast));
         let run_consumer = |inputs| {
             Self::dispatch_tcp(cons_plan, env, outgoing, inputs, Some(consumer_scans), sink)
         };
@@ -1526,7 +1535,13 @@ impl Coordinator {
                 eid,
                 CompletedExchange::from_stage_result(&part, &prod_out, &stats),
             );
-            let inputs = plan_stage_inputs(cons_plan, false, single_file_consumer, env)?;
+            let inputs = plan_stage_inputs(
+                cons_plan,
+                false,
+                single_file_consumer,
+                consumer_broadcast,
+                env,
+            )?;
             return run_consumer(inputs);
         };
         env.stages.record_completed_exchange(
@@ -1664,6 +1679,9 @@ impl Coordinator {
             plan,
             keep_ring,
             single_reader || sink.is_some_and(|s| s.single_file),
+            outgoing
+                .as_ref()
+                .is_some_and(|out| matches!(out.partitioning, Partitioning::Broadcast)),
             &env,
         )?;
         Self::dispatch_tcp(plan, &env, outgoing, inputs, None, sink)

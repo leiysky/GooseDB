@@ -499,9 +499,16 @@ pub(super) fn plan_stage_inputs(
     stage_plan: &PhysicalPlan,
     keep_worker_ring: bool,
     force_single_sink: bool,
+    broadcast_output: bool,
     env: &TcpExecEnv<'_>,
 ) -> Result<StageInputPlan, DistributedError> {
-    let mut plan = assign_stage_inputs(stage_plan, keep_worker_ring, force_single_sink, env)?;
+    let mut plan = assign_stage_inputs(
+        stage_plan,
+        keep_worker_ring,
+        force_single_sink,
+        broadcast_output,
+        env,
+    )?;
     let completed = env.stages.completed_exchanges.lock();
     for spec in plan.per_worker_specs.iter_mut().flatten() {
         if let Some(exchange) = completed.get(&spec.exchange_id).filter(|e| e.replayable) {
@@ -624,6 +631,7 @@ fn assign_stage_inputs(
     stage_plan: &PhysicalPlan,
     keep_worker_ring: bool,
     force_single_sink: bool,
+    broadcast_output: bool,
     env: &TcpExecEnv<'_>,
 ) -> Result<StageInputPlan, DistributedError> {
     let sources = FragmentSources::inspect(stage_plan, env.stages);
@@ -632,7 +640,11 @@ fn assign_stage_inputs(
         let guard = env.stages.completed_exchanges.lock();
         return Ok(build_default_stage_inputs(&source_eids, 1, &guard));
     }
-    if env.config.aqe_enabled && sources.has_leaf && !keep_worker_ring && env.worker_addrs.len() > 1
+    if env.config.aqe_enabled
+        && broadcast_output
+        && sources.has_leaf
+        && !keep_worker_ring
+        && env.worker_addrs.len() > 1
     {
         let guard = env.stages.completed_exchanges.lock();
         if should_collapse_small_leaf_stage(
@@ -1185,7 +1197,7 @@ mod tests {
                 build_side: BuildSide::Right,
                 left: Box::new(fact_scan),
                 right: Box::new(PhysicalPlan::Exchange {
-                    input: Box::new(dim_scan),
+                    input: Box::new(dim_scan.clone()),
                     partitioning: Partitioning::Broadcast,
                 }),
                 join_type: JoinType::Inner,
@@ -1229,6 +1241,38 @@ mod tests {
         assert!(
             widths.iter().filter(|&&w| w == 1).count() >= 2,
             "expected small dim leaf and root gather to run on 1 worker, got stage widths {widths:?}"
+        );
+
+        // Non-broadcast small leaf stages (e.g. a single-stage distributed scan feeding Single)
+        // must keep full cluster fanout instead of collapsing to worker 0.
+        let small_gather_plan = PhysicalPlan::Exchange {
+            input: Box::new(dim_scan),
+            partitioning: Partitioning::Single,
+        };
+        let gather_job_tag = 77_002u64;
+        DISPATCHED
+            .lock()
+            .unwrap()
+            .retain(|&(j, _, _)| j != gather_job_tag);
+        cfg.dispatch_observer = Some(DispatchObserver {
+            job: gather_job_tag,
+            emit: record,
+        });
+        let (gather_batches, _) = Coordinator::default()
+            .execute_plan(&small_gather_plan, &cfg, &catalog)
+            .unwrap();
+        let gather_rows: usize = gather_batches.iter().map(|b| b.num_rows).sum();
+        assert_eq!(gather_rows, 16);
+        let mut gather_stages: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for &(j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
+            if j == gather_job_tag {
+                gather_stages.entry(stage).or_default().push(shard);
+            }
+        }
+        let gather_widths: Vec<usize> = gather_stages.values().map(Vec::len).collect();
+        assert!(
+            gather_widths.contains(&4),
+            "expected non-broadcast small leaf stage to keep 4-worker fanout, got {gather_widths:?}"
         );
     }
 }
