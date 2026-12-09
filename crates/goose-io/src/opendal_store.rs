@@ -26,6 +26,8 @@ use bytes::Bytes;
 use goose_ir::ErrorCode;
 use opendal::layers::RetryLayer;
 use opendal::layers::TimeoutLayer;
+use opendal::Execute;
+use opendal::Executor;
 use opendal::HttpTransporter;
 use opendal::Metadata;
 use opendal::OperationContext;
@@ -379,6 +381,52 @@ impl Default for OpenDalObjectStore {
     }
 }
 
+/// OpenDAL background task executor backed by GooseDB's async I/O Tokio runtime, propagating
+/// `GlobalContext`, `TenantTag`, `QueryDeadline`, scan budget, and shuffle task-locals into
+/// concurrent OpenDAL tasks (e.g. `writer_with().concurrent(N)`).
+struct GooseOpendalExecutor;
+
+impl Execute for GooseOpendalExecutor {
+    fn execute(&self, f: opendal::raw::BoxedStaticFuture<()>) {
+        let observer = crate::shuffle_store::SHUFFLE_OBSERVER
+            .try_with(Clone::clone)
+            .ok();
+        let upload_cancel = crate::shuffle_store::UPLOAD_CANCEL
+            .try_with(Clone::clone)
+            .ok();
+        let abort_deadline = crate::shuffle_store::ABORT_DEADLINE.try_with(|d| *d).ok();
+        let wrapped = crate::object_store::scope_io(io_deadline(), async move {
+            let f = async move {
+                if let Some(deadline) = abort_deadline {
+                    crate::shuffle_store::ABORT_DEADLINE
+                        .scope(deadline, f)
+                        .await;
+                } else {
+                    f.await;
+                }
+            };
+            let f = async move {
+                if let Some(cancel) = upload_cancel {
+                    crate::shuffle_store::UPLOAD_CANCEL.scope(cancel, f).await;
+                } else {
+                    f.await;
+                }
+            };
+            if let Some(observer) = observer {
+                crate::shuffle_store::SHUFFLE_OBSERVER
+                    .scope(observer, f)
+                    .await;
+            } else {
+                f.await;
+            }
+        });
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn(wrapped)),
+            Err(_) => drop(crate::io_runtime().spawn(wrapped)),
+        }
+    }
+}
+
 impl OpenDalObjectStore {
     /// Creates an anonymous URI-routing OpenDAL object store.
     pub fn new() -> Self {
@@ -437,7 +485,8 @@ impl OpenDalObjectStore {
     }
     fn wrap_operator(op: Operator, client: &Client, local: bool) -> Operator {
         let context = OperationContext::default()
-            .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())));
+            .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())))
+            .with_executor(Executor::with(GooseOpendalExecutor));
         let op = op.with_context(context);
         let op = if local {
             op.layer(
