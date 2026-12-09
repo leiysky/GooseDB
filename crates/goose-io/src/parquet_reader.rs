@@ -269,6 +269,8 @@ impl CachedParquetFile {
 struct LazyParquetFile {
     path: PathBuf,
     key: String,
+    /// Object length recorded at planning time, so a deferred footer read needs no size probe.
+    known_size: Option<u64>,
     loaded: OnceLock<CachedParquetFile>,
 }
 
@@ -533,7 +535,7 @@ impl ParquetTableSource {
 
         for path in &paths {
             let key = path.to_string_lossy().into_owned();
-            let cf = load_single_parquet_file(&key, None, None, false)?;
+            let cf = load_single_parquet_file(&key, None, None, None, false)?;
             total_rows += cf.total_rows;
             total_bytes += cf.file_size;
             keys.push(key);
@@ -653,7 +655,7 @@ impl ParquetTableSource {
         } else {
             expanded
                 .iter()
-                .map(|file| load_single_parquet_file(&file.uri, None, None, false))
+                .map(|file| load_single_parquet_file(&file.uri, None, None, None, false))
                 .collect::<exn::Result<Vec<_>, IoError>>()?
         };
         let physical_schema = unify_file_schemas(&mut files)?;
@@ -779,6 +781,7 @@ impl ParquetTableSource {
                 LazyParquetFile {
                     path: lf.path.clone(),
                     key: lf.key.clone(),
+                    known_size: lf.known_size,
                     loaded: cell,
                 }
             })
@@ -845,6 +848,7 @@ impl ParquetTableSource {
         let cf = load_single_parquet_file(
             &lf.key,
             self.object_store.as_ref(),
+            lf.known_size,
             Some(&self.physical_schema),
             false,
         )?;
@@ -962,6 +966,7 @@ impl ParquetTableSource {
             lazy_files.push(LazyParquetFile {
                 path,
                 key: f.key,
+                known_size: f.file_size,
                 loaded: cell,
             });
         }

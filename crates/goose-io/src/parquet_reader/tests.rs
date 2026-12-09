@@ -2035,3 +2035,143 @@ fn weighted_interval_column_ndv_bounds_sliding_windows_and_fallbacks() {
         })
     );
 }
+
+/// Remote opens use listed lengths and suffix reads to skip size probes, and the scan reads
+/// the same rows either way. One object's footer fits the prefetched tail; the other does not.
+#[test]
+fn remote_opens_skip_size_probes_and_read_every_row() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use crate::object_store::request_log::Request;
+    use crate::object_store::request_log::RequestLogStore;
+    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
+    use crate::table_source::TableSource;
+    use crate::ObjectStore;
+
+    const ROWS: i64 = 20_000;
+    let object = |footer_padding: usize| -> bytes::Bytes {
+        let schema =
+            Arc::new(parse_message_type("message test { REQUIRED INT64 value; }").unwrap());
+        let padding = (footer_padding > 0).then(|| {
+            vec![KeyValue::new(
+                "padding".to_owned(),
+                "p".repeat(footer_padding),
+            )]
+        });
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(padding)
+            .build();
+        let mut writer = SerializedFileWriter::new(Vec::new(), schema, Arc::new(props)).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<parquet::data_type::Int64Type>()
+            .write_batch(&(0..ROWS).collect::<Vec<_>>(), None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        writer.into_inner().unwrap().into()
+    };
+    let objects = vec![
+        ("memory://small_footer.parquet".to_owned(), object(0)),
+        (
+            "memory://large_footer.parquet".to_owned(),
+            object(100 * 1024),
+        ),
+    ];
+    let listed: HashMap<String, u64> = objects
+        .iter()
+        .map(|(key, data)| (key.clone(), data.len() as u64))
+        .collect();
+    let expanded: Vec<_> = objects
+        .iter()
+        .map(|(key, _)| crate::glob_hive::ExpandedFile {
+            uri: key.clone(),
+            scan_root: None,
+        })
+        .collect();
+    let footer_requests = |requests: &[Request], key: &str| {
+        requests
+            .iter()
+            .filter(|request| request.key() == key)
+            .count()
+    };
+
+    for (suffix_reads, listed) in [(false, listed.clone()), (true, HashMap::new())] {
+        let log = Arc::new(RequestLogStore::in_memory(objects.clone(), suffix_reads));
+        let store: Arc<dyn ObjectStore> = log.clone();
+        let table = super::ParquetTableSource::open_expanded(
+            "t",
+            &expanded,
+            &listed,
+            Some(Arc::clone(&store)),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let opened = log.requests();
+        let case = format!("suffix {suffix_reads}, listed {}: {opened:?}", listed.len());
+        assert!(
+            !opened.iter().any(|r| matches!(r, Request::Head(_))),
+            "{case}"
+        );
+        // The large footer needs only the bytes in front of the prefetched tail.
+        assert_eq!(footer_requests(&opened, &objects[0].0), 1, "{case}");
+        assert_eq!(footer_requests(&opened, &objects[1].0), 2, "{case}");
+        assert!(opened.iter().all(|r| match r {
+            Request::Suffix(_, max) => *max as u64 == PARQUET_FOOTER_PREFETCH_BYTES,
+            _ => true,
+        }));
+
+        log.clear();
+        let (morsels, _) = table.plan_morsels(None, &[], 4096).unwrap();
+        let mut values = Vec::new();
+        for morsel in &morsels {
+            for batch in table.read_morsel(morsel, 4096).unwrap() {
+                let batch = batch.compact();
+                values.extend((0..batch.num_rows).map(|row| batch.get_row(row)[0].clone()));
+            }
+        }
+        values.sort_by_key(|value| match value {
+            ScalarValue::Int64(v) => *v,
+            other => panic!("unexpected {other:?}"),
+        });
+        let expected: Vec<_> = (0..ROWS)
+            .flat_map(|v| [ScalarValue::Int64(v), ScalarValue::Int64(v)])
+            .collect();
+        assert_eq!(values, expected, "{case}");
+        let scanned = log.requests();
+        assert!(
+            scanned.iter().all(|r| matches!(r, Request::Range(..))),
+            "the scan reuses opened footers: {scanned:?}"
+        );
+    }
+
+    // A deferred open with the length recorded at planning time reads the footer directly.
+    let log = Arc::new(RequestLogStore::in_memory(objects.clone(), true));
+    let store: Arc<dyn ObjectStore> = log.clone();
+    for (key, data) in &objects {
+        let file = super::metadata::load_single_parquet_file(
+            key,
+            Some(&store),
+            Some(data.len() as u64),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(file.total_rows, ROWS as u64);
+        assert_eq!(file.file_size, data.len() as u64);
+    }
+    let requests = log.requests();
+    assert!(
+        requests.iter().all(|r| matches!(r, Request::Range(..))),
+        "{requests:?}"
+    );
+    assert_eq!(requests.len(), 3, "{requests:?}");
+}

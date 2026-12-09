@@ -679,6 +679,7 @@ mod tests {
             path.to_str().unwrap(),
             None,
             None,
+            None,
             false,
         )
         .unwrap();

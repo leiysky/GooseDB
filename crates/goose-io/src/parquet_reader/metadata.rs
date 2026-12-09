@@ -35,10 +35,12 @@ use parquet::schema::types::ColumnDescriptor;
 
 use super::CachedParquetFile;
 use crate::error::IoError;
-use crate::object_store::load_parquet_metadata_and_tail_from_store;
+use crate::object_store::load_parquet_metadata_and_tail_with_len;
 use crate::object_store::BoxFuture;
 use crate::object_store::JoinAllResults;
 use crate::object_store::ObjectStore;
+use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
+use crate::object_store::PARQUET_TRAILER_BYTES;
 use crate::pread::PreadFile;
 use crate::stats::ColumnStats;
 
@@ -57,7 +59,9 @@ pub(super) fn load_remote_files<'a>(
         let budget = &budget;
         let io = &io;
         async move {
-            let estimated_bytes = listed_len.unwrap_or(64 * 1024).min(64 * 1024);
+            let estimated_bytes = listed_len
+                .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
+                .min(PARQUET_FOOTER_PREFETCH_BYTES);
             let (size, meta, footer, tail) = io
                 .read(
                     store.as_ref(),
@@ -83,7 +87,11 @@ pub(super) fn load_remote_files<'a>(
             )
         }
     };
-    let initial_read = if footer_only { 8 } else { 64 * 1024 };
+    let initial_read = if footer_only {
+        PARQUET_TRAILER_BYTES
+    } else {
+        PARQUET_FOOTER_PREFETCH_BYTES
+    } as usize;
     let width = match options.mode {
         crate::ObjectStoreScanMode::NaiveSerial => 1,
         _ => options.io_concurrency.min(capacity / initial_read).max(1),
@@ -174,15 +182,18 @@ impl<'a> ByteDomain<'a> {
     }
 }
 
+/// Loads one file's footer. With a store, a `known_size` recorded by planning addresses the
+/// tail directly, so the read needs no size probe.
 pub(super) fn load_single_parquet_file(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
+    known_size: Option<u64>,
     table_schema: Option<&Schema>,
     footer_only: bool,
 ) -> exn::Result<CachedParquetFile, IoError> {
     if let Some(st) = store {
         let (file_size, meta, raw_footer, tail) =
-            load_parquet_metadata_and_tail_from_store(st, key, footer_only)?;
+            load_parquet_metadata_and_tail_with_len(st, key, footer_only, known_size)?;
         return build_cached_parquet_file(
             PathBuf::from(key),
             key.to_owned(),

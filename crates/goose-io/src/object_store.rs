@@ -38,6 +38,8 @@ use parquet::file::reader::SerializedFileReader;
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
 
+#[cfg(test)]
+pub(crate) mod request_log;
 #[cfg(any(test, feature = "test-utils"))]
 mod sim;
 #[cfg(test)]
@@ -1002,6 +1004,14 @@ pub fn load_parquet_metadata_with_footer_from_store(
     Ok((len, metadata, footer))
 }
 
+/// Bytes read from the end of a Parquet object to find its footer. Typical footers fit, so one
+/// request returns the trailer and the whole `FileMetaData`.
+pub(crate) const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 64 * 1024;
+/// The Parquet trailer: a little-endian 4-byte footer length followed by the `PAR1` magic.
+pub(crate) const PARQUET_TRAILER_BYTES: u64 = 8;
+/// The smallest valid Parquet object: the leading `PAR1` magic plus the trailer.
+const PARQUET_MIN_FILE_BYTES: u64 = 4 + PARQUET_TRAILER_BYTES;
+
 pub(crate) fn load_parquet_metadata_and_tail_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -1022,7 +1032,7 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
         let io = crate::IoGlobalContext::current();
         io.read(
             store.as_ref(),
-            64 * 1024,
+            PARQUET_FOOTER_PREFETCH_BYTES,
             read_parquet_footer(store, key, footer_only, listed_len, None),
         )
         .await
@@ -1071,8 +1081,19 @@ async fn read_parquet_footer_inner(
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    const INITIAL_TAIL_BYTES: u64 = 64 * 1024;
-    let limit = if footer_only { 8 } else { INITIAL_TAIL_BYTES };
+    let limit = if footer_only {
+        PARQUET_TRAILER_BYTES
+    } else {
+        PARQUET_FOOTER_PREFETCH_BYTES
+    };
+    let too_small = |len: u64| {
+        IoError::data_corruption(format!(
+            "Parquet file {} too small ({len} bytes)",
+            crate::redact_uri(key)
+        ))
+    };
+    // A recorded length addresses the tail directly. Otherwise a suffix read returns the
+    // length and the tail in one request, and stores without one take a size probe first.
     let suffix = if listed_len.is_none() {
         store.try_read_suffix(key, limit as usize).await?
     } else {
@@ -1085,22 +1106,18 @@ async fn read_parquet_footer_inner(
                 Some(len) => len,
                 None => store.file_len(key).await?,
             };
+            if len < PARQUET_MIN_FILE_BYTES {
+                exn::bail!(too_small(len));
+            }
             let n = len.min(limit);
-            let bytes = if len < 8 {
-                Bytes::new()
-            } else {
-                store
-                    .get_with_hint(key, len - n, n as usize, crate::CacheHint::HotMetadata)
-                    .await?
-            };
+            let bytes = store
+                .get_with_hint(key, len - n, n as usize, crate::CacheHint::HotMetadata)
+                .await?;
             (len, bytes)
         }
     };
-    if file_len < 8 {
-        exn::bail!(IoError::data_corruption(format!(
-            "Parquet file {} too small ({file_len} bytes)",
-            crate::redact_uri(key)
-        )));
+    if file_len < PARQUET_MIN_FILE_BYTES {
+        exn::bail!(too_small(file_len));
     }
     let tail_len = file_len.min(limit) as usize;
     let tail_start = file_len - tail_len as u64;
@@ -1120,7 +1137,8 @@ async fn read_parquet_footer_inner(
     let total_footer_bytes = footer_len
         .checked_add(8)
         .ok_or_else(|| IoError::overflow("Parquet footer length overflow"))?;
-    if total_footer_bytes > file_len {
+    // The leading magic precedes the footer, so the footer and trailer end the remaining bytes.
+    if total_footer_bytes > file_len - 4 {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet footer length ({total_footer_bytes}) exceeds file size ({file_len}) in {}",
             crate::redact_uri(key),

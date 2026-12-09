@@ -114,7 +114,7 @@ fn short_stripes_and_footers_return_errors() {
     }
     assert!(load_parquet_metadata_from_store(&store, key).is_err());
     let store: Arc<dyn ObjectStore> = Arc::new(MemObjectStore {
-        data: Bytes::from_static(b"\x20\x00\x00\x00PAR1"),
+        data: Bytes::from_static(b"PAR1\x20\x00\x00\x00PAR1"),
         metrics: ObjectStoreMetrics::new(),
     });
     let error = load_parquet_metadata_from_store(&store, key).unwrap_err();
@@ -575,4 +575,274 @@ fn a_cancelled_read_keeps_its_code_when_a_length_was_recorded() {
         error.message
     );
     assert!(!error.message.contains("does not match the recorded length"));
+}
+
+/// Writes `rows` sequential INT32 values. A non-zero `footer_padding` adds a key-value entry of
+/// that many bytes, which grows the footer without changing the data pages.
+fn parquet_object(rows: i32, footer_padding: usize) -> Bytes {
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(parse_message_type("message test { REQUIRED INT32 value; }").unwrap());
+    let padding = (footer_padding > 0).then(|| {
+        vec![KeyValue::new(
+            "padding".to_owned(),
+            "p".repeat(footer_padding),
+        )]
+    });
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(padding)
+        .build();
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, Arc::new(props)).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<parquet::data_type::Int32Type>()
+        .write_batch(&(0..rows).collect::<Vec<_>>(), None, None)
+        .unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.into_inner().unwrap().into()
+}
+
+/// The footer and trailer: the last `footer_len + 8` bytes of a well-formed object.
+fn footer_of(data: &[u8]) -> &[u8] {
+    let footer_len = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
+    &data[data.len() - 8 - footer_len as usize..]
+}
+
+/// Object length, decoded metadata, raw footer and the tail read to find it.
+type FooterRead = (u64, Arc<ParquetMetaData>, Bytes, Bytes);
+
+/// Opens one footer through a request log and returns the result with the requests it issued.
+fn open_footer(
+    data: &Bytes,
+    known_size: Option<u64>,
+    suffix_reads: bool,
+) -> (exn::Result<FooterRead, IoError>, Vec<request_log::Request>) {
+    let log = Arc::new(request_log::RequestLogStore::in_memory(
+        vec![("obj.parquet".to_owned(), data.clone())],
+        suffix_reads,
+    ));
+    let store: Arc<dyn ObjectStore> = log.clone();
+    let opened = load_parquet_metadata_and_tail_with_len(&store, "obj.parquet", false, known_size);
+    (opened, log.requests())
+}
+
+#[test]
+fn footer_opens_issue_the_fewest_requests_for_each_store_and_length_source() {
+    use request_log::Request::Head;
+    use request_log::Request::Range;
+    use request_log::Request::Suffix;
+
+    let key = || "obj.parquet".to_owned();
+    let prefetch = PARQUET_FOOTER_PREFETCH_BYTES;
+    let small = parquet_object(20_000, 0);
+    let large = parquet_object(20_000, 100 * 1024);
+    let tiny = parquet_object(16, 0);
+    for data in [&small, &large] {
+        assert!(data.len() as u64 > prefetch, "{}", data.len());
+    }
+    assert!(footer_of(&small).len() as u64 <= prefetch);
+    assert!(footer_of(&large).len() as u64 > prefetch);
+    assert!((tiny.len() as u64) < prefetch);
+
+    let len = |data: &Bytes| data.len() as u64;
+    let tail = |data: &Bytes| Range(key(), len(data) - prefetch, prefetch as usize);
+    // The bytes the tail did not cover, and nothing the tail already returned.
+    let prefix = |data: &Bytes| {
+        let start = len(data) - footer_of(data).len() as u64;
+        Range(key(), start, (len(data) - prefetch - start) as usize)
+    };
+    let cases = [
+        // A recorded length addresses the tail directly: no size probe.
+        (&small, Some(len(&small)), false, vec![tail(&small)]),
+        (&small, Some(len(&small)), true, vec![tail(&small)]),
+        (
+            &large,
+            Some(len(&large)),
+            false,
+            vec![tail(&large), prefix(&large)],
+        ),
+        (
+            &tiny,
+            Some(len(&tiny)),
+            false,
+            vec![Range(key(), 0, tiny.len())],
+        ),
+        // An unknown length takes one suffix read where the store serves it.
+        (&small, None, true, vec![Suffix(key(), prefetch as usize)]),
+        (
+            &large,
+            None,
+            true,
+            vec![Suffix(key(), prefetch as usize), prefix(&large)],
+        ),
+        (&tiny, None, true, vec![Suffix(key(), prefetch as usize)]),
+        // Otherwise a size probe precedes the tail read.
+        (&small, None, false, vec![Head(key()), tail(&small)]),
+        (
+            &large,
+            None,
+            false,
+            vec![Head(key()), tail(&large), prefix(&large)],
+        ),
+    ];
+    for (data, known_size, suffix_reads, expected) in cases {
+        let (opened, requests) = open_footer(data, known_size, suffix_reads);
+        let (file_len, meta, footer, tail) = opened.unwrap();
+        let case = format!(
+            "{} bytes, known {known_size:?}, suffix {suffix_reads}",
+            data.len()
+        );
+        assert_eq!(requests, expected, "{case}");
+        assert_eq!(file_len, len(data), "{case}");
+        assert_eq!(&footer[..], footer_of(data), "{case}");
+        assert_eq!(&data[data.len() - tail.len()..], &tail[..], "{case}");
+        let expected_meta = SerializedFileReader::new(data.clone()).unwrap();
+        let expected_meta = expected_meta.metadata().file_metadata();
+        assert_eq!(
+            meta.file_metadata().num_rows(),
+            expected_meta.num_rows(),
+            "{case}"
+        );
+        assert_eq!(
+            meta.file_metadata().key_value_metadata(),
+            expected_meta.key_value_metadata(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn malformed_footers_and_lengths_fail_with_typed_errors() {
+    let valid = parquet_object(64, 0);
+    let len = valid.len();
+    let with_trailer = |footer_len: u32, magic: &[u8; 4]| {
+        let mut data = valid.to_vec();
+        data[len - 8..len - 4].copy_from_slice(&footer_len.to_le_bytes());
+        data[len - 4..].copy_from_slice(magic);
+        Bytes::from(data)
+    };
+    let corrupt = goose_ir::ErrorCode::DataCorruption;
+    // Name, object, recorded length, suffix reads, expected code and message fragment.
+    type Case = (
+        &'static str,
+        Bytes,
+        Option<u64>,
+        bool,
+        goose_ir::ErrorCode,
+        &'static str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "empty object",
+            Bytes::new(),
+            None,
+            false,
+            corrupt,
+            "too small",
+        ),
+        (
+            "empty via suffix",
+            Bytes::new(),
+            None,
+            true,
+            corrupt,
+            "too small",
+        ),
+        (
+            "trailer only",
+            valid.slice(len - 8..),
+            None,
+            true,
+            corrupt,
+            "too small",
+        ),
+        (
+            "short recorded length",
+            valid.clone(),
+            Some(11),
+            false,
+            corrupt,
+            "recorded length",
+        ),
+        (
+            "zero recorded length",
+            valid.clone(),
+            Some(0),
+            false,
+            corrupt,
+            "recorded length",
+        ),
+        (
+            "bad magic",
+            with_trailer(10, b"PAR0"),
+            None,
+            false,
+            corrupt,
+            "magic",
+        ),
+        (
+            "truncated object",
+            valid.slice(..len / 2),
+            None,
+            true,
+            corrupt,
+            "magic",
+        ),
+        (
+            "footer past start",
+            with_trailer(u32::MAX, b"PAR1"),
+            None,
+            true,
+            corrupt,
+            "exceeds",
+        ),
+        (
+            "footer over leading magic",
+            with_trailer(len as u32 - 8, b"PAR1"),
+            None,
+            false,
+            corrupt,
+            "exceeds",
+        ),
+        (
+            "garbage footer",
+            with_trailer(16, b"PAR1"),
+            None,
+            true,
+            corrupt,
+            "metadata",
+        ),
+        (
+            "recorded length too large",
+            valid.clone(),
+            Some(len as u64 + 7),
+            false,
+            goose_ir::ErrorCode::Transport,
+            "recorded length",
+        ),
+        (
+            "recorded length too small",
+            valid.clone(),
+            Some(len as u64 - 3),
+            false,
+            corrupt,
+            "recorded length",
+        ),
+    ];
+    for (case, data, known_size, suffix_reads, code, message) in cases {
+        let (opened, requests) = open_footer(&data, known_size, suffix_reads);
+        let error = opened.expect_err(case);
+        assert_eq!(error.code, code, "{case}: {}", error.message);
+        assert!(error.message.contains(message), "{case}: {}", error.message);
+        assert!(requests.len() <= 2, "{case}: {requests:?}");
+        // A recorded length too short for any Parquet object is rejected before a request.
+        if known_size.is_some_and(|size| size < 12) {
+            assert!(requests.is_empty(), "{case}: {requests:?}");
+        }
+    }
 }

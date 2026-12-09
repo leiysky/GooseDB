@@ -580,3 +580,94 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Each data file's manifest entry records its length, so opening its footer through a store
+/// issues no size probe: one tail read covers the footer of these small files.
+#[test]
+fn manifest_file_sizes_open_data_footers_without_size_probes() {
+    use crate::object_store::request_log::Request;
+    use crate::object_store::request_log::RequestLogStore;
+    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
+
+    let dir = std::env::temp_dir().join(format!("goose_ice_sizes_{}", crate::new_run_id()));
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]);
+    let ids: Vec<_> = (0..4096).map(ScalarValue::Int64).collect();
+    let regions: Vec<_> = (0..4096)
+        .map(|i| ScalarValue::Utf8(["us", "eu", "ap"][i % 3].to_owned()))
+        .collect();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Utf8, &regions).unwrap()),
+        ],
+    )
+    .unwrap();
+    let partition = PartitionConfig {
+        source_col: "region".into(),
+        partition_field_name: "region".into(),
+        transform: PartitionTransform::Identity,
+    };
+    IcebergTableWriter::write_table(&dir, &schema, &[batch], Some(partition), 1024, &[]).unwrap();
+
+    let read_ids = |table: &IcebergTableSource| {
+        let (morsels, _) = table.plan_morsels(None, &[], 1024).unwrap();
+        let mut ids = Vec::new();
+        for morsel in &morsels {
+            for batch in table.read_morsel(morsel, 1024).unwrap() {
+                let batch = batch.compact();
+                ids.extend((0..batch.num_rows).map(|row| batch.get_row(row)[0].clone()));
+            }
+        }
+        ids.sort_by_key(|id| match id {
+            ScalarValue::Int64(v) => *v,
+            other => panic!("unexpected {other:?}"),
+        });
+        ids
+    };
+    let local = IcebergTableSource::open("t", &dir, None).unwrap();
+    let log = Arc::new(RequestLogStore::wrapping(Arc::new(
+        crate::LocalFileStore::default(),
+    )));
+    let remote = IcebergTableSource::open_with_store(
+        "t",
+        local.metadata_location.as_deref().unwrap(),
+        None,
+        log.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(read_ids(&remote), ids);
+    assert_eq!(read_ids(&local), ids);
+    assert_eq!(remote.parquet_footer_reads(), 3);
+
+    let requests = log.requests();
+    let mut data_files: Vec<&str> = requests
+        .iter()
+        .map(Request::key)
+        .filter(|key| key.ends_with(".parquet"))
+        .collect();
+    data_files.sort_unstable();
+    data_files.dedup();
+    assert_eq!(data_files.len(), 3, "{requests:?}");
+    for key in data_files {
+        let len = std::fs::metadata(crate::local_path_from_location(key).unwrap())
+            .unwrap()
+            .len();
+        let tail = len.min(PARQUET_FOOTER_PREFETCH_BYTES);
+        let first = requests.iter().find(|request| request.key() == key);
+        assert_eq!(
+            first,
+            Some(&Request::Range(key.to_owned(), len - tail, tail as usize)),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.contains(&Request::Head(key.to_owned())),
+            "{key} was probed: {requests:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
