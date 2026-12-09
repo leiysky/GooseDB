@@ -2158,11 +2158,11 @@ mod tests {
                 let pread = pread.clone();
                 let calls = Arc::clone(&probe_calls);
                 s.spawn(move || {
-                    let strat = cache.probe_and_record_with(&pread, 4, |_f, _off| {
+                    let strategy = cache.probe_and_record_with(&pread, 4, |_f, _off| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         false
                     });
-                    assert_eq!(strat, first);
+                    assert_eq!(strategy, first);
                 });
             }
         });
@@ -2197,8 +2197,9 @@ mod tests {
 
         // A fresh scan with a warm-probed cache reusing a ring from RING_POOL must bypass io_uring.
         let warm_cache = ScanStrategyCache::new();
-        let warm_strat = warm_cache.probe_and_record_with(&pread, file_len / 2, |_f, _off| false);
-        assert_eq!(warm_strat, imp::FileIoStrategy::BypassToPread);
+        let warm_strategy =
+            warm_cache.probe_and_record_with(&pread, file_len / 2, |_f, _off| false);
+        assert_eq!(warm_strategy, imp::FileIoStrategy::BypassToPread);
         if let Some(mut next_ring) =
             PooledUring::acquire_with_mode_and_cache(LocalIoMode::Auto, Some(warm_cache))
         {
