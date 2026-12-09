@@ -863,6 +863,18 @@ impl ControlPlane {
                     .routed(query_id, routing_mode, count, Some(est_bytes))?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
+            if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode {
+                if let Some(min_cores) = self
+                    .cluster
+                    .healthy_workers()
+                    .iter()
+                    .filter(|w| worker_addrs.contains(&w.rpc_addr))
+                    .map(|w| w.cpu_cores)
+                    .min()
+                {
+                    exec_cfg.distributed_worker_cores = Some(min_cores);
+                }
+            }
             if goose_io::execution_log::enabled() {
                 exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
                     job: query_id,

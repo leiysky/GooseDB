@@ -129,6 +129,9 @@ pub struct ExecutionConfig {
     /// Optional hex hash of the query SQL text (used in execution flow sampling headers without
     /// embedding raw query text or user literals).
     pub query_hash: Option<String>,
+    /// Optional minimum CPU core count of the workers selected for this distributed query.
+    /// When unset, distributed stage scheduling falls back to `num_drivers`.
+    pub distributed_worker_cores: Option<usize>,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
 }
@@ -179,6 +182,7 @@ impl Default for ExecutionConfig {
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
             query_hash: None,
+            distributed_worker_cores: None,
             build_commit: None,
         }
     }
