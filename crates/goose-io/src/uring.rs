@@ -91,7 +91,6 @@ const COALESCE_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(any(target_os = "linux", test))]
 const MAX_URING_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum file size for `Auto` mode to consider `O_DIRECT` (keeps small dimension tables cached).
-#[cfg(target_os = "linux")]
 pub(crate) const DIRECT_MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Coalesces nearby column ranges into contiguous spans while respecting the span cap.
