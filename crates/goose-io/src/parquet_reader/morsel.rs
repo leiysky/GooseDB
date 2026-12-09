@@ -789,6 +789,7 @@ impl NativeColumns<'_> {
         &mut self,
         projection: &[usize],
         cached: &[Option<CachedFilterCol>],
+        max_window_bytes: usize,
     ) -> exn::Result<(), IoError> {
         let (os_ctx, prefetched) = match &mut self.input {
             ColumnInput::Local(file, _, prefetched, Some(ring)) => {
@@ -819,7 +820,12 @@ impl NativeColumns<'_> {
                 if !reqs.is_empty() {
                     let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
                     if ring.should_use_uring(file, first_offset) {
-                        let fetched = ring.read_ranges_blocking(file, reqs)?;
+                        let budget = if max_window_bytes == usize::MAX {
+                            0
+                        } else {
+                            max_window_bytes
+                        };
+                        let fetched = ring.read_ranges_blocking(file, reqs, budget)?;
                         self.fetched.extend(fetched);
                     }
                 }
@@ -939,7 +945,7 @@ fn read_native_columns(
     if rows == 0 {
         return Ok(Some(()));
     }
-    columns.prefetch_payload(projection, &cached)?;
+    columns.prefetch_payload(projection, &cached, output.max_bytes)?;
     if rows > output.window_rows(group, projection, schema) {
         emit_payload_windows(
             &mut columns,
@@ -1514,14 +1520,23 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
                 owned_pread.as_ref().unwrap()
             }
         };
-        let initial_fetched = if local_prefetched.is_none() && pages.is_none() {
+        let initial_fetched = if pages.is_none() {
             if let Some(ring) = local_uring.as_deref_mut() {
-                let reqs = select_local_prefetch_ranges(rg_meta, proj_indices, &stages, morsel)?;
+                let mut reqs =
+                    select_local_prefetch_ranges(rg_meta, proj_indices, &stages, morsel)?;
+                if let Some(pf) = local_prefetched {
+                    reqs.retain(|r| !pf.contains_key(&r.col_idx));
+                }
                 let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
                 if reqs.is_empty() || !ring.should_use_uring(pread_ref, first_offset) {
                     HashMap::new()
                 } else {
-                    ring.read_ranges_blocking(pread_ref, reqs)?
+                    let budget = if output.max_bytes == usize::MAX {
+                        0
+                    } else {
+                        output.max_bytes
+                    };
+                    ring.read_ranges_blocking(pread_ref, reqs, budget)?
                 }
             } else {
                 HashMap::new()

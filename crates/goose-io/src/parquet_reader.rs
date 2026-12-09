@@ -2081,10 +2081,16 @@ impl TableSource for ParquetTableSource {
         }
         let mode = crate::uring::LocalIoMode::from_env();
         if mode == crate::uring::LocalIoMode::Auto {
+            // Sample at most 4 large files so multi-file hot tables avoid O(files) preadv2 probes.
             let has_cold_large_file = self
                 .files
                 .iter()
-                .any(|f| f.pread.as_ref().is_some_and(crate::uring::probe_file_cold));
+                .filter_map(|f| f.pread.as_ref())
+                .filter(|p| {
+                    parquet::file::reader::Length::len(*p) >= crate::uring::DIRECT_MIN_FILE_BYTES
+                })
+                .take(4)
+                .any(crate::uring::probe_file_cold);
             if !has_cold_large_file {
                 return None;
             }
@@ -2135,7 +2141,16 @@ impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
         let prefetched = match handle {
             Some(boxed) => {
                 if let Ok(batch_handle) = boxed.downcast::<crate::uring::UringBatchHandle>() {
-                    Some(self.ring.reap_batch(*batch_handle, false)?)
+                    match self.ring.reap_batch(*batch_handle, false) {
+                        Ok(map) => Some(map),
+                        Err(err) if err.code == goose_ir::ErrorCode::Cancelled => return Err(err),
+                        Err(err) => {
+                            log::debug!(
+                                "Speculative local io_uring prefetch failed ({err}); falling back to on-demand read"
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 }

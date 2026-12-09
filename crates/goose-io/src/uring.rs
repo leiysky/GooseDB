@@ -60,7 +60,7 @@ impl LocalIoMode {
 
 /// A single requested column-chunk byte range within a local Parquet file.
 #[cfg_attr(
-    not(target_os = "linux"),
+    all(not(target_os = "linux"), not(test)),
     expect(
         dead_code,
         reason = "Range fields are consumed by the Linux io_uring backend"
@@ -219,8 +219,6 @@ mod imp {
     // SAFETY: `AlignedChunkBuf` uniquely owns its heap allocation and never aliases it across
     // threads. Moving it to another thread (e.g. inside `Bytes` or `InFlightSlot`) is sound.
     unsafe impl Send for AlignedChunkBuf {}
-    // SAFETY: Shared references only read initialized slices through `AlignedChunkSlice`.
-    unsafe impl Sync for AlignedChunkBuf {}
 
     struct IdleAlignedBuf {
         ptr: NonNull<u8>,
@@ -361,20 +359,35 @@ mod imp {
     }
 
     /// Non-blocking check whether the page at `offset` is currently absent from the OS page cache.
-    /// Returns `true` only when `preadv2(RWF_NOWAIT)` reports `EAGAIN` (cold on disk).
+    /// Returns `true` only when `SYS_preadv2(RWF_NOWAIT)` reports `EAGAIN` (cold on disk).
+    /// Uses raw `libc::syscall` to remain compatible with older glibc and musl targets.
     pub(crate) fn probe_page_cold(file: &File, offset: u64) -> bool {
+        const RWF_NOWAIT: libc::c_int = 0x0000_0008;
         let aligned = align_down_u64(offset, DIRECT_ALIGN as u64);
-        let Ok(off) = libc::off_t::try_from(aligned) else {
-            return false;
+        let pos_l = aligned as libc::c_ulong;
+        let pos_h = if std::mem::size_of::<libc::c_ulong>() >= 8 {
+            0 as libc::c_ulong
+        } else {
+            (aligned >> 32) as libc::c_ulong
         };
         let mut byte = [0u8; 1];
         let iov = libc::iovec {
             iov_base: byte.as_mut_ptr().cast::<libc::c_void>(),
             iov_len: 1,
         };
-        // SAFETY: `file.as_raw_fd()` is valid for the duration of this synchronous syscall and
-        // `iov` points to 1 writable byte on the stack.
-        let ret = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, off, libc::RWF_NOWAIT) };
+        // SAFETY: `file.as_raw_fd()` is valid for this synchronous syscall and `iov` points to 1
+        // writable byte on the stack.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_preadv2,
+                file.as_raw_fd(),
+                &iov as *const libc::iovec,
+                1 as libc::c_int,
+                pos_l,
+                pos_h,
+                RWF_NOWAIT,
+            )
+        };
         if ret < 0 {
             let err = io::Error::last_os_error();
             return err.raw_os_error() == Some(libc::EAGAIN);
@@ -415,8 +428,8 @@ mod imp {
         file: Arc<File>,
         /// Keeps the aligned user-space DMA target alive and pinned until the CQE is reaped.
         buf: AlignedChunkBuf,
-        /// Keeps `local_io::Device` WFQ accounting accurate until the CQE completes.
-        permit: Option<WeightedIoPermit<'static>>,
+        /// Keeps `local_io::Device` WFQ accounting accurate until every span in the batch reaps.
+        permit: Option<Arc<WeightedIoPermit<'static>>>,
         direct: bool,
         pread_ref: PreadFile,
         aligned_start: u64,
@@ -462,16 +475,17 @@ mod imp {
         ring: IoUring,
         slots: Vec<SlotEntry>,
         in_flight: usize,
+        poisoned: bool,
         next_batch_id: u64,
         mode: LocalIoMode,
         /// Per-file `(dev, ino)` I/O strategy cached for this ring's scan checkout.
         strategy_cache: HashMap<(u64, u64), FileIoStrategy>,
     }
 
-    // SAFETY: `io_uring::IoUring` is safe to move across threads when not created with
-    // `IORING_SETUP_SINGLE_ISSUER` and accessed exclusively via `&mut self`. All `SlotEntry`
-    // contents (`Arc<File>`, `AlignedChunkBuf`, `WeightedIoPermit<'static>`) are `Send`.
-    unsafe impl Send for LocalUring {}
+    const _: () = {
+        fn assert_send<T: Send>() {}
+        let _ = assert_send::<LocalUring>;
+    };
 
     impl LocalUring {
         fn try_new(mode: LocalIoMode) -> Option<Self> {
@@ -485,6 +499,17 @@ mod imp {
             }
             match IoUring::new(RING_ENTRIES) {
                 Ok(ring) => {
+                    let mut probe = io_uring::Probe::new();
+                    let supported = ring.submitter().register_probe(&mut probe).is_ok()
+                        && probe.is_supported(opcode::Read::CODE)
+                        && probe.is_supported(opcode::AsyncCancel::CODE);
+                    if !supported {
+                        let _ = URING_AVAILABLE.set(false);
+                        log::debug!(
+                            "io_uring lacks Read/AsyncCancel opcode support; falling back to PreadFile"
+                        );
+                        return None;
+                    }
                     let _ = URING_AVAILABLE.set(true);
                     let slots = (0..RING_ENTRIES as usize)
                         .map(|_| SlotEntry {
@@ -496,6 +521,7 @@ mod imp {
                         ring,
                         slots,
                         in_flight: 0,
+                        poisoned: false,
                         next_batch_id: 1,
                         mode,
                         strategy_cache: HashMap::new(),
@@ -718,11 +744,11 @@ mod imp {
                             op.pread_ref.mark_direct_rejected();
                             self.strategy_cache
                                 .insert(op.pread_ref.file_id(), FileIoStrategy::BufferedUring);
-                            op.outcome = Some(SlotOutcome::FallbackBuffered);
-                        } else {
-                            op.outcome =
-                                Some(SlotOutcome::Err(io::Error::from_raw_os_error(errno)));
                         }
+                        // Delegate all io_uring read errors to synchronous PreadFile so transient
+                        // kernel errors (e.g. ECANCELED on thread exit, EAGAIN, EINVAL) recover
+                        // cleanly while genuine file errors surface with authoritative diagnostics.
+                        op.outcome = Some(SlotOutcome::FallbackBuffered);
                         continue;
                     }
                     let n = res as usize;
@@ -773,6 +799,24 @@ mod imp {
             }
         }
 
+        /// Ensures this ring holds zero in-flight device permits before entering any blocking
+        /// device admission or synchronous `PreadFile` call (eliminating hold-and-wait deadlocks).
+        fn drain_in_flight_before_blocking(
+            &mut self,
+            deadline: goose_vector::QueryDeadline,
+        ) -> exn::Result<(), IoError> {
+            self.reap_ready_cqes();
+            if self.in_flight == 0 {
+                return Ok(());
+            }
+            let _ = self.submit_ignoring_eintr(0);
+            while self.in_flight > 0 {
+                self.submit_wait_with_deadline(deadline)?;
+                self.reap_ready_cqes();
+            }
+            Ok(())
+        }
+
         /// Submits coalesced column reads for `file` without waiting for completions.
         pub(crate) fn submit_batch(
             &mut self,
@@ -802,39 +846,40 @@ mod imp {
                 });
             };
 
-            let mut slot_indices = Vec::with_capacity(spans.len());
-            let mut budgeted = 0usize;
-            let mut submitted_any = false;
+            // Pre-plan spans that fit within slot/budget limits so the entire batch acquires ONE
+            // shared WeightedIoPermit (weighted by total batch bytes), eliminating intra-batch
+            // hold-and-wait deadlocks.
+            struct PlannedSpan {
+                span: CoalescedSpan,
+                aligned_start: u64,
+                aligned_len: usize,
+                head_trim: usize,
+                expected_min_bytes: usize,
+            }
+            let mut planned: Vec<PlannedSpan> = Vec::with_capacity(spans.len());
+            let mut total_aligned_bytes = 0usize;
+            let max_slots = if speculative {
+                MAX_SPECULATIVE_SLOTS.saturating_sub(self.active_slots())
+            } else {
+                self.slots.len().saturating_sub(self.active_slots())
+            };
 
-            let mut build_error: Option<exn::Exn<IoError>> = None;
             for span in spans {
                 let Some(span_end) = span.start.checked_add(span.len as u64) else {
-                    build_error =
-                        Some(IoError::data_corruption("Parquet range offset overflow").into());
-                    break;
+                    exn::bail!(IoError::data_corruption("Parquet range offset overflow"));
                 };
                 if span_end > file_len {
-                    build_error = Some(
-                        IoError::data_corruption(format!(
-                            "Requested Parquet span [{}..{span_end}) exceeds file length {file_len}",
-                            span.start
-                        ))
-                        .into(),
-                    );
-                    break;
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Requested Parquet span [{}..{span_end}) exceeds file length {file_len}",
+                        span.start
+                    )));
                 }
                 let (aligned_start, aligned_len, head_trim, expected_min_bytes) = if use_direct {
                     let a_start = align_down_u64(span.start, DIRECT_ALIGN as u64);
-                    let Some(a_end) = align_up_u64(span_end, DIRECT_ALIGN as u64) else {
-                        build_error =
-                            Some(IoError::overflow("O_DIRECT end alignment overflow").into());
-                        break;
-                    };
-                    let Ok(a_len) = usize::try_from(a_end - a_start) else {
-                        build_error =
-                            Some(IoError::overflow("O_DIRECT span exceeds address space").into());
-                        break;
-                    };
+                    let a_end = align_up_u64(span_end, DIRECT_ALIGN as u64)
+                        .ok_or_else(|| IoError::overflow("O_DIRECT end alignment overflow"))?;
+                    let a_len = usize::try_from(a_end - a_start)
+                        .map_err(|_| IoError::overflow("O_DIRECT span exceeds address space"))?;
                     let trim = (span.start - a_start) as usize;
                     let avail = usize::try_from(file_len - a_start)
                         .unwrap_or(usize::MAX)
@@ -844,43 +889,76 @@ mod imp {
                     (span.start, span.len, 0usize, span.len)
                 };
 
-                if speculative
-                    && (self.active_slots() >= MAX_SPECULATIVE_SLOTS
-                        || (budget_bytes > 0
-                            && budgeted.saturating_add(aligned_len) > budget_bytes))
-                {
+                let over_budget = budget_bytes > 0
+                    && total_aligned_bytes.saturating_add(aligned_len) > budget_bytes
+                    && (speculative || !planned.is_empty());
+                if planned.len() >= max_slots || over_budget {
                     self.push_span_to_deferred(&span, &mut deferred);
                     continue;
                 }
+                total_aligned_bytes = total_aligned_bytes.saturating_add(aligned_len);
+                planned.push(PlannedSpan {
+                    span,
+                    aligned_start,
+                    aligned_len,
+                    head_trim,
+                    expected_min_bytes,
+                });
+            }
 
+            if planned.is_empty() {
+                return Ok(UringBatchHandle {
+                    batch_id,
+                    file: file.clone(),
+                    file_len,
+                    slot_indices: Vec::new(),
+                    deferred,
+                });
+            }
+
+            // Acquire ONE shared device permit for the entire batch without ever blocking while
+            // holding permits from another in-flight batch on this ring.
+            let batch_permit: Arc<WeightedIoPermit<'static>> = if speculative {
+                match file.device().try_acquire_owned(total_aligned_bytes) {
+                    Some(p) => Arc::new(p),
+                    None => {
+                        for p in planned {
+                            self.push_span_to_deferred(&p.span, &mut deferred);
+                        }
+                        return Ok(UringBatchHandle {
+                            batch_id,
+                            file: file.clone(),
+                            file_len,
+                            slot_indices: Vec::new(),
+                            deferred,
+                        });
+                    }
+                }
+            } else {
+                let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
+                if let Some(p) = file.device().try_acquire_owned(total_aligned_bytes) {
+                    Arc::new(p)
+                } else {
+                    let deadline = crate::object_store::io_deadline();
+                    self.drain_in_flight_before_blocking(deadline)?;
+                    Arc::new(file.device().acquire_blocking_owned(total_aligned_bytes)?)
+                }
+            };
+
+            let mut slot_indices = Vec::with_capacity(planned.len());
+            let mut submitted_any = false;
+            let mut build_error: Option<exn::Exn<IoError>> = None;
+
+            for item in planned {
                 let Some(slot_idx) = self.free_slot() else {
-                    self.push_span_to_deferred(&span, &mut deferred);
+                    self.push_span_to_deferred(&item.span, &mut deferred);
                     continue;
                 };
-
-                let permit = if speculative {
-                    match file.device().try_acquire_owned(aligned_len) {
-                        Some(p) => p,
-                        None => {
-                            self.push_span_to_deferred(&span, &mut deferred);
-                            continue;
-                        }
-                    }
-                } else {
-                    match file.device().acquire_blocking_owned(aligned_len) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            build_error = Some(err);
-                            break;
-                        }
-                    }
-                };
-
-                let buf = match AlignedChunkBuf::acquire(aligned_len) {
+                let buf = match AlignedChunkBuf::acquire(item.aligned_len) {
                     Ok(b) => b,
                     Err(err) => {
                         if speculative {
-                            self.push_span_to_deferred(&span, &mut deferred);
+                            self.push_span_to_deferred(&item.span, &mut deferred);
                             continue;
                         }
                         build_error = Some(err);
@@ -895,24 +973,23 @@ mod imp {
                     user_data,
                     file: Arc::clone(&target_file),
                     buf,
-                    permit: Some(permit),
+                    permit: Some(Arc::clone(&batch_permit)),
                     direct: use_direct,
                     pread_ref: file.clone(),
-                    aligned_start,
-                    aligned_len,
-                    head_trim,
-                    user_start: span.start,
-                    user_len: span.len,
-                    expected_min_bytes,
+                    aligned_start: item.aligned_start,
+                    aligned_len: item.aligned_len,
+                    head_trim: item.head_trim,
+                    user_start: item.span.start,
+                    user_len: item.span.len,
+                    expected_min_bytes: item.expected_min_bytes,
                     bytes_done: 0,
-                    slices: span.slices,
+                    slices: item.span.slices,
                     kernel_in_flight: false,
                     cancelled: false,
                     outcome: None,
                 });
 
                 if let Err(err) = self.push_read_sqe(slot_idx) {
-                    // Nothing was submitted for this slot; remove cleanly before failing/deferring.
                     let removed = self.slots[slot_idx].op.take();
                     if speculative {
                         if let Some(op) = removed {
@@ -930,10 +1007,10 @@ mod imp {
                         Some(IoError::transport(format!("io_uring submit push: {err}")).into());
                     break;
                 }
-                budgeted = budgeted.saturating_add(aligned_len);
                 slot_indices.push(slot_idx);
                 submitted_any = true;
             }
+            drop(batch_permit);
 
             if let Some(err) = build_error {
                 if !slot_indices.is_empty() {
@@ -1017,7 +1094,13 @@ mod imp {
                 }
             }
 
+            struct FallbackSpan {
+                start: u64,
+                len: usize,
+                slices: Vec<(usize, usize, usize)>,
+            }
             let mut out: HashMap<usize, ColumnChunkSlice> = HashMap::new();
+            let mut fallback_spans: Vec<FallbackSpan> = Vec::new();
             let mut first_err: Option<exn::Exn<IoError>> = None;
 
             for idx in slot_indices {
@@ -1041,19 +1124,11 @@ mod imp {
                         }
                     }
                     SlotOutcome::FallbackBuffered => {
-                        match file.read_bytes_at(op.user_start, op.user_len) {
-                            Ok(span_bytes) => {
-                                for (col_idx, rel, len) in op.slices {
-                                    let col_start = op.user_start + rel as u64;
-                                    let slice = span_bytes.slice(rel..rel + len);
-                                    out.insert(
-                                        col_idx,
-                                        ColumnChunkSlice::from_bytes(slice, col_start, file_len),
-                                    );
-                                }
-                            }
-                            Err(e) => first_err = Some(e),
-                        }
+                        fallback_spans.push(FallbackSpan {
+                            start: op.user_start,
+                            len: op.user_len,
+                            slices: op.slices,
+                        });
                     }
                     SlotOutcome::Err(e) => {
                         first_err = Some(
@@ -1071,6 +1146,26 @@ mod imp {
                 return Err(err);
             }
 
+            // Before issuing any synchronous PreadFile fallback (which blocks on device.acquire),
+            // drain any overlapping in-flight batches on this ring so we hold zero device permits.
+            let need_sync_fallback =
+                !fallback_spans.is_empty() || (include_deferred && !deferred.is_empty());
+            if need_sync_fallback && self.in_flight > 0 {
+                self.drain_in_flight_before_blocking(deadline)?;
+            }
+
+            for fb in fallback_spans {
+                let span_bytes = file.read_bytes_at(fb.start, fb.len)?;
+                for (col_idx, rel, len) in fb.slices {
+                    let col_start = fb.start + rel as u64;
+                    let slice = span_bytes.slice(rel..rel + len);
+                    out.insert(
+                        col_idx,
+                        ColumnChunkSlice::from_bytes(slice, col_start, file_len),
+                    );
+                }
+            }
+
             if include_deferred {
                 for req in deferred {
                     let chunk = file.read_column_chunk(req.start, req.len)?;
@@ -1082,12 +1177,13 @@ mod imp {
         }
 
         /// Blocking batched read of `reqs` on `file` (used for intra-morsel payload columns).
-        pub(crate) fn read_ranges_blocking(
+        pub(crate) fn read_ranges_blocking_budgeted(
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
+            budget_bytes: usize,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
-            let handle = self.submit_batch(file, reqs, false, 0)?;
+            let handle = self.submit_batch(file, reqs, false, budget_bytes)?;
             self.reap_batch(handle, true)
         }
 
@@ -1137,19 +1233,29 @@ mod imp {
                 if !still_in_flight {
                     break;
                 }
-                if self.submit_ignoring_eintr(1).is_err() {
-                    // Unrecoverable ring failure: leak any buffer the kernel might still DMA into
-                    // rather than risking a use-after-free.
-                    for &idx in slot_indices {
-                        if let Some(op) = self.slots[idx].op.take() {
-                            if op.kernel_in_flight {
-                                self.in_flight = self.in_flight.saturating_sub(1);
-                                std::mem::forget(op.buf);
-                                std::mem::forget(op.file);
+                match self.submit_ignoring_eintr(1) {
+                    Ok(_) => {}
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                        // CQ ring may be full or temporarily busy; reap ready CQEs and retry.
+                        self.reap_ready_cqes();
+                        std::thread::yield_now();
+                    }
+                    Err(_) => {
+                        // Unrecoverable ring failure: poison the ring so it is never returned to
+                        // the pool, and leak any buffer the kernel might still DMA into rather
+                        // than risking a use-after-free.
+                        self.poisoned = true;
+                        for &idx in slot_indices {
+                            if let Some(op) = self.slots[idx].op.take() {
+                                if op.kernel_in_flight {
+                                    self.in_flight = self.in_flight.saturating_sub(1);
+                                    std::mem::forget(op.buf);
+                                    std::mem::forget(op.file);
+                                }
                             }
                         }
+                        return;
                     }
-                    return;
                 }
             }
 
@@ -1247,11 +1353,12 @@ mod imp {
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
+            budget_bytes: usize,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             self.inner
                 .as_mut()
                 .expect("PooledUring active")
-                .read_ranges_blocking(file, reqs)
+                .read_ranges_blocking_budgeted(file, reqs, budget_bytes)
         }
 
         pub(crate) fn discard_batch(&mut self, handle: UringBatchHandle) {
@@ -1265,7 +1372,7 @@ mod imp {
         fn drop(&mut self) {
             if let Some(mut ring) = self.inner.take() {
                 ring.drain_all_in_flight();
-                if ring.in_flight == 0 {
+                if !ring.poisoned && ring.in_flight == 0 {
                     ring.strategy_cache.clear();
                     let mut pool = ring_pool().lock();
                     if pool.len() < max_pooled_rings() {
@@ -1324,6 +1431,7 @@ mod imp {
             &mut self,
             _file: &PreadFile,
             _reqs: Vec<ColumnRangeReq>,
+            _budget_bytes: usize,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             unreachable!("PooledUring is never constructed on non-Linux targets")
         }
@@ -1417,7 +1525,7 @@ mod tests {
                 // Skip cleanly on kernels where io_uring is blocked by seccomp.
                 return;
             };
-            let chunks = ring.read_ranges_blocking(&pread, reqs.clone()).unwrap();
+            let chunks = ring.read_ranges_blocking(&pread, reqs.clone(), 0).unwrap();
             assert_eq!(chunks.len(), 3);
             for req in &reqs {
                 let got = chunks[&req.col_idx].data();
@@ -1475,6 +1583,7 @@ mod tests {
                     start: 100,
                     len: 4096,
                 }],
+                0,
             )
             .unwrap();
         assert_eq!(chunks[&7].data().len(), 4096);
@@ -1565,6 +1674,7 @@ mod tests {
                     start: 200_000,
                     len: 40_000,
                 }],
+                0,
             )
             .unwrap();
         assert_eq!(c2[&20].data().as_ref(), &payload[200_000..240_000]);
@@ -1602,5 +1712,180 @@ mod tests {
             .unwrap();
         let chunks = ring.reap_batch(h, false).unwrap();
         assert!(chunks.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_demand_multi_span_never_deadlocks_under_single_device_slot() {
+        use std::io::Write;
+
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io =
+            std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(1));
+        host.set_extension(io);
+        let _host = host.enter();
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i * 13 + 5) & 0xFF) as u8)
+            .collect();
+        tmp.write_all(&payload).unwrap();
+        tmp.flush().unwrap();
+        let pread = PreadFile::open(tmp.path()).unwrap();
+
+        let Some(mut ring) = PooledUring::acquire_with_mode(LocalIoMode::UringBuffered) else {
+            return;
+        };
+        let reqs = vec![
+            ColumnRangeReq {
+                col_idx: 0,
+                start: 0,
+                len: 8192,
+            },
+            ColumnRangeReq {
+                col_idx: 1,
+                start: 65_536,
+                len: 8192,
+            },
+            ColumnRangeReq {
+                col_idx: 2,
+                start: 196_608,
+                len: 8192,
+            },
+        ];
+        let chunks = ring.read_ranges_blocking(&pread, reqs.clone(), 0).unwrap();
+        for req in &reqs {
+            assert_eq!(
+                chunks[&req.col_idx].data().as_ref(),
+                &payload[req.start as usize..req.start as usize + req.len]
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_overlapping_lookahead_and_demand_never_deadlocks_under_tight_device_slots() {
+        use std::io::Write;
+
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io =
+            std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(2));
+        host.set_extension(io);
+        let _host = host.enter();
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i * 29 + 1) & 0xFF) as u8)
+            .collect();
+        tmp.write_all(&payload).unwrap();
+        tmp.flush().unwrap();
+        let pread = PreadFile::open(tmp.path()).unwrap();
+
+        let Some(mut ring) = PooledUring::acquire_with_mode(LocalIoMode::UringBuffered) else {
+            return;
+        };
+        // Saturate both device slots with lookahead batch 1, then run a 2-span demand batch 2.
+        let h1 = ring
+            .submit_batch(
+                &pread,
+                vec![
+                    ColumnRangeReq {
+                        col_idx: 0,
+                        start: 0,
+                        len: 8192,
+                    },
+                    ColumnRangeReq {
+                        col_idx: 1,
+                        start: 65_536,
+                        len: 8192,
+                    },
+                ],
+                true,
+                0,
+            )
+            .unwrap();
+        let c2 = ring
+            .read_ranges_blocking(
+                &pread,
+                vec![
+                    ColumnRangeReq {
+                        col_idx: 2,
+                        start: 131_072,
+                        len: 8192,
+                    },
+                    ColumnRangeReq {
+                        col_idx: 3,
+                        start: 196_608,
+                        len: 8192,
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        assert_eq!(c2[&2].data().as_ref(), &payload[131_072..139_264]);
+        assert_eq!(c2[&3].data().as_ref(), &payload[196_608..204_800]);
+        let c1 = ring.reap_batch(h1, true).unwrap();
+        assert_eq!(c1[&0].data().as_ref(), &payload[0..8192]);
+        assert_eq!(c1[&1].data().as_ref(), &payload[65_536..73_728]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_lookahead_plus_budget_deferred_demand_never_deadlocks_under_single_slot() {
+        use std::io::Write;
+
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io =
+            std::sync::Arc::new(crate::IoGlobalContext::default().with_local_io_concurrency(1));
+        host.set_extension(io);
+        let _host = host.enter();
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i * 7 + 11) & 0xFF) as u8)
+            .collect();
+        tmp.write_all(&payload).unwrap();
+        tmp.flush().unwrap();
+        let pread = PreadFile::open(tmp.path()).unwrap();
+
+        let Some(mut ring) = PooledUring::acquire_with_mode(LocalIoMode::UringBuffered) else {
+            return;
+        };
+        // Lookahead takes the sole slot; demand batch has 2 spans with tight budget forcing span 2
+        // into deferred synchronous PreadFile fallback — must drain lookahead without deadlocking.
+        let h1 = ring
+            .submit_batch(
+                &pread,
+                vec![ColumnRangeReq {
+                    col_idx: 0,
+                    start: 0,
+                    len: 8192,
+                }],
+                true,
+                0,
+            )
+            .unwrap();
+        let c2 = ring
+            .read_ranges_blocking(
+                &pread,
+                vec![
+                    ColumnRangeReq {
+                        col_idx: 1,
+                        start: 65_536,
+                        len: 8192,
+                    },
+                    ColumnRangeReq {
+                        col_idx: 2,
+                        start: 131_072,
+                        len: 8192,
+                    },
+                ],
+                8192,
+            )
+            .unwrap();
+        assert_eq!(c2[&1].data().as_ref(), &payload[65_536..73_728]);
+        assert_eq!(c2[&2].data().as_ref(), &payload[131_072..139_264]);
+        let c1 = ring.reap_batch(h1, true).unwrap();
+        assert_eq!(c1[&0].data().as_ref(), &payload[0..8192]);
     }
 }

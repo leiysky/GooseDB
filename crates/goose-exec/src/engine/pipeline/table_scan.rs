@@ -43,6 +43,7 @@ type LookaheadMorsel = (
     IoMorsel,
     Option<MemoryReservation>,
     Option<Box<dyn Any + Send>>,
+    Option<MemoryReservation>,
 );
 
 /// An error or unwind may abandon the driver's unclaimed local queue or in-flight lookahead.
@@ -55,7 +56,7 @@ struct ScanTailDriver<'a> {
 
 impl Drop for ScanTailDriver<'_> {
     fn drop(&mut self) {
-        if let (Some(prefetcher), Some((_, _, Some(handle)))) =
+        if let (Some(prefetcher), Some((_, _, Some(handle), _))) =
             (&mut self.prefetcher, self.lookahead.take())
         {
             prefetcher.discard(handle);
@@ -384,6 +385,9 @@ pub(super) fn run_table_source<'a>(
         .div_ceil(effective_drivers);
     let dispatcher =
         MorselDispatcher::new(morsels.into_iter().map(|m| (m, None)), effective_drivers);
+    // Probe once before spawning drivers so warm/non-Linux/disabled scans never probe per driver.
+    let driver0_prefetcher = parking_lot::Mutex::new(tbl_src.create_local_prefetcher());
+    let local_prefetch_enabled = driver0_prefetcher.lock().is_some();
     let pop_next_split =
         |worker: &crossbeam_deque::Worker<(IoMorsel, Option<MemoryReservation>)>,
          driver: usize|
@@ -469,7 +473,13 @@ pub(super) fn run_table_source<'a>(
                 ScanTailDriver {
                     aborted: &aborted,
                     finished: false,
-                    prefetcher: tbl_src.create_local_prefetcher(),
+                    prefetcher: if d == 0 {
+                        driver0_prefetcher.lock().take()
+                    } else if local_prefetch_enabled {
+                        tbl_src.create_local_prefetcher()
+                    } else {
+                        None
+                    },
                     lookahead: None,
                 },
             )
@@ -481,19 +491,20 @@ pub(super) fn run_table_source<'a>(
             if aborted.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            let (morsel, prepaid, prefetched_handle) = if let Some((m, p)) = pending.take() {
-                (m, p, None)
-            } else if let Some(saved) = guard.lookahead.take() {
-                saved
-            } else {
-                let Some((morsel, prepaid)) = pop_next_split(worker, *driver)? else {
-                    state.blocked = (allow_tail && unclaimed.load(Ordering::Acquire) != 0)
-                        .then_some(DriverBlock::ScanIo);
-                    guard.finished = state.blocked.is_none();
-                    return Ok(state.blocked.is_some());
+            let (morsel, prepaid, prefetched_handle, _lookahead_charge) =
+                if let Some((m, p)) = pending.take() {
+                    (m, p, None, None)
+                } else if let Some(saved) = guard.lookahead.take() {
+                    saved
+                } else {
+                    let Some((morsel, prepaid)) = pop_next_split(worker, *driver)? else {
+                        state.blocked = (allow_tail && unclaimed.load(Ordering::Acquire) != 0)
+                            .then_some(DriverBlock::ScanIo);
+                        guard.finished = state.blocked.is_none();
+                        return Ok(state.blocked.is_some());
+                    };
+                    (morsel, prepaid, None, None)
                 };
-                (morsel, prepaid, None)
-            };
             if morsel.waiting_for_io() {
                 if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
                     p.discard(h);
@@ -515,17 +526,28 @@ pub(super) fn run_table_source<'a>(
                             max_bytes.min((pool.available_bytes() / effective_drivers / 2).max(1))
                         })
                     };
-                    let handle = if next_morsel.waiting_for_io() {
-                        None
+                    let planned_bytes = next_morsel
+                        .planned_scan_bytes()
+                        .and_then(|b| usize::try_from(b).ok())
+                        .unwrap_or(0)
+                        .min(prefetch_budget);
+                    let mut lookahead_res =
+                        MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec lookahead");
+                    let (handle, res_opt) = if next_morsel.waiting_for_io()
+                        || (planned_bytes > 0 && lookahead_res.try_resize(planned_bytes).is_err())
+                    {
+                        (None, None)
                     } else {
                         let _scope = ctx.config.query_deadline.enter();
                         let _budget = budget.enter();
-                        guard
+                        let h = guard
                             .prefetcher
                             .as_mut()
-                            .and_then(|p| p.prefetch(&next_morsel, prefetch_budget))
+                            .and_then(|p| p.prefetch(&next_morsel, prefetch_budget));
+                        let r = h.is_some().then_some(lookahead_res);
+                        (h, r)
                     };
-                    guard.lookahead = Some((next_morsel, next_prepaid, handle));
+                    guard.lookahead = Some((next_morsel, next_prepaid, handle, res_opt));
                 }
             }
             read_split(

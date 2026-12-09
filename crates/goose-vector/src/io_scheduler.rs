@@ -274,6 +274,7 @@ impl WeightedIoLimiter {
         if deadline.remaining_ms() == Some(0) {
             return Err(expired().into());
         }
+        let bytes = bytes.max(4096);
         if let Some(mut waiter) = self.enqueue(tenant, bytes) {
             waiter.notification.wait_blocking(deadline)?;
             if deadline.remaining_ms() == Some(0) {
@@ -281,7 +282,6 @@ impl WeightedIoLimiter {
             }
             waiter.accepted = true;
         }
-        let bytes = bytes.max(4096);
         Ok(WeightedIoPermit {
             limiter: LimiterRef::Owned(Arc::clone(self)),
             tenant: tenant.clone(),
