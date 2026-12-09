@@ -3226,3 +3226,174 @@ fn distributed_hash_join_publishes_multi_key_and_non_equi_range_filters_for_row_
         temporal_prof.format_tree()
     );
 }
+
+#[test]
+fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases() {
+    let dir = TestDir::new("dist_mixed_multi_distinct");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, true),
+        Field::new("qty", DataType::Int32, false),
+        Field::new("price", DataType::Decimal(7, 2), true),
+        Field::new("ord_id", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("cost", DataType::Decimal(7, 2), true),
+    ]));
+
+    // Build 4 Parquet row groups so all 4 distributed shards get distinct slices,
+    // including NULL group keys, an all-NULL group (`grp = 2`), duplicate prices/order IDs
+    // across shards, and negative/zero values.
+    let mut batches = Vec::new();
+    for rg in 0..4i64 {
+        let mut grp = Vec::new();
+        let mut qty = Vec::new();
+        let mut price = Vec::new();
+        let mut ord_id = Vec::new();
+        let mut tag = Vec::new();
+        let mut cost = Vec::new();
+        for i in 0..200i64 {
+            let g = match i % 5 {
+                0 => Some(0),
+                1 => Some(1),
+                2 => Some(2), // all distinct columns NULL!
+                3 => None,
+                _ => Some(3),
+            };
+            grp.push(g.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
+            let q = ((rg * 7 + i) % 30) as i32;
+            qty.push(ScalarValue::Int32(q));
+            if g == Some(2) {
+                price.push(ScalarValue::Null(DataType::Decimal(7, 2)));
+                ord_id.push(ScalarValue::Null(DataType::Int64));
+                tag.push(ScalarValue::Null(DataType::Utf8));
+                cost.push(ScalarValue::Decimal128((i * 13) as i128, 7, 2));
+            } else {
+                price.push(if i % 11 == 0 {
+                    ScalarValue::Null(DataType::Decimal(7, 2))
+                } else {
+                    ScalarValue::Decimal128(1000 + ((i + rg * 3) % 25) as i128 * 25, 7, 2)
+                });
+                ord_id.push(if i % 9 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(100 + (i + rg * 5) % 40)
+                });
+                tag.push(if i % 7 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("t{}", (i + rg) % 12))
+                });
+                cost.push(if i % 13 == 0 {
+                    ScalarValue::Null(DataType::Decimal(7, 2))
+                } else {
+                    ScalarValue::Decimal128(500 + ((i * 7 + rg * 11) % 90) as i128 * 10, 7, 2)
+                });
+            }
+        }
+        batches.push(row_batch(&schema, &[grp, qty, price, ord_id, tag, cost]));
+    }
+    let path = dir.join("t.parquet");
+    write_parquet_file(&path, &schema, &batches, 200).unwrap();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_target_stage_bytes_per_worker = 1;
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg);
+    local.register_parquet("t", vec![path]).unwrap();
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+
+    // 1. DS28 shape: global multi-bucket CASE WHEN with DECIMAL AVG, COUNT, COUNT(DISTINCT).
+    let ds28_sql = "SELECT \
+        AVG(CASE WHEN qty BETWEEN 0 AND 9 THEN price END) AS b1_lp, \
+        COUNT(CASE WHEN qty BETWEEN 0 AND 9 THEN price END) AS b1_cnt, \
+        COUNT(DISTINCT CASE WHEN qty BETWEEN 0 AND 9 THEN price END) AS b1_cntd, \
+        AVG(CASE WHEN qty BETWEEN 10 AND 19 THEN price END) AS b2_lp, \
+        COUNT(CASE WHEN qty BETWEEN 10 AND 19 THEN price END) AS b2_cnt, \
+        COUNT(DISTINCT CASE WHEN qty BETWEEN 10 AND 19 THEN price END) AS b2_cntd, \
+        AVG(CASE WHEN qty BETWEEN 20 AND 29 THEN price END) AS b3_lp, \
+        COUNT(CASE WHEN qty BETWEEN 20 AND 29 THEN price END) AS b3_cnt, \
+        COUNT(DISTINCT CASE WHEN qty BETWEEN 20 AND 29 THEN price END) AS b3_cntd \
+        FROM t";
+    let expected_ds28 = collect_formatted(&local, ds28_sql);
+    let (ds28_batches, ds28_prof) = tcp
+        .fixture_query(ds28_sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let actual_ds28 =
+        format_rows(concat_batches_to_rows(ds28_batches[0].schema.clone(), &ds28_batches).unwrap());
+    assert_eq!(actual_ds28, expected_ds28);
+    let ds28_tree = ds28_prof.format_tree();
+    assert!(
+        !ds28_tree.contains("HashAggExec (Single)")
+            && ds28_tree.contains("ExpandExec")
+            && ds28_tree.contains("Stage 2: 4 fragment attempts"),
+        "expected distributed 4-shard multi-distinct plan without HashAgg(Single):\n{ds28_tree}"
+    );
+
+    // 2. DS16/DS94/DS95 shape + mixed DECIMAL AVG / STDDEV_SAMP / SUM / COUNT(*) / FILTER.
+    let mixed_global_sql = "SELECT \
+        COUNT(DISTINCT ord_id) AS cd_ord, \
+        COUNT(DISTINCT tag) AS cd_tag, \
+        SUM(DISTINCT price) AS sum_d_price, \
+        AVG(DISTINCT price) AS avg_d_price, \
+        SUM(cost) AS total_cost, \
+        AVG(cost) AS avg_cost, \
+        STDDEV_SAMP(cost) AS sd_cost, \
+        COUNT(*) AS total_rows, \
+        COUNT(price) AS nn_price, \
+        SUM(cost) FILTER (WHERE qty < 15) AS filtered_cost \
+        FROM t";
+    assert_eq!(
+        collect_formatted(&tcp, mixed_global_sql),
+        collect_formatted(&local, mixed_global_sql)
+    );
+
+    // 3. Empty-input grand total: COUNT(*), COUNT(x), COUNT(DISTINCT x) MUST return 0, while
+    //    AVG/SUM/STDDEV_SAMP/MIN/MAX return NULL.
+    let empty_global_sql = "SELECT \
+        COUNT(*) AS c_all, \
+        COUNT(price) AS c_price, \
+        COUNT(DISTINCT ord_id) AS cd_ord, \
+        COUNT(DISTINCT tag) AS cd_tag, \
+        SUM(cost) AS s_cost, \
+        AVG(price) AS a_price, \
+        STDDEV_SAMP(cost) AS sd_cost, \
+        MIN(DISTINCT price) AS min_d, \
+        MAX(DISTINCT tag) AS max_d \
+        FROM t WHERE qty < 0";
+    let expected_empty = collect_formatted(&local, empty_global_sql);
+    assert_eq!(expected_empty.len(), 1);
+    assert_eq!(collect_formatted(&tcp, empty_global_sql), expected_empty);
+
+    // 4. All-NULL groups (`grp = 2` has all distinct columns NULL; `grp IS NULL` also present):
+    //    both mixed with non-distinct aggregates and distinct-only.
+    let all_null_mixed_sql = "SELECT \
+        grp, \
+        COUNT(*) AS c_all, \
+        COUNT(price) AS c_price, \
+        COUNT(DISTINCT price) AS cd_price, \
+        COUNT(DISTINCT tag) AS cd_tag, \
+        AVG(cost) AS a_cost, \
+        STDDEV_SAMP(cost) AS sd_cost \
+        FROM t \
+        GROUP BY grp \
+        ORDER BY grp NULLS FIRST";
+    assert_eq!(
+        collect_formatted(&tcp, all_null_mixed_sql),
+        collect_formatted(&local, all_null_mixed_sql)
+    );
+
+    let all_null_distinct_only_sql = "SELECT \
+        grp, \
+        COUNT(DISTINCT price) AS cd_price, \
+        COUNT(DISTINCT tag) AS cd_tag, \
+        SUM(DISTINCT ord_id) AS sd_ord \
+        FROM t \
+        GROUP BY grp \
+        ORDER BY grp NULLS FIRST";
+    assert_eq!(
+        collect_formatted(&tcp, all_null_distinct_only_sql),
+        collect_formatted(&local, all_null_distinct_only_sql)
+    );
+}

@@ -2826,3 +2826,140 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         "expected single-pass pruned partial rollup without SharedCte:\n{pruned_tree}"
     );
 }
+
+#[test]
+fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
+    let table_schema = Schema::new(vec![
+        Field::new("grp", DataType::Int64, true),
+        Field::new("p0", DataType::Decimal(7, 2), true),
+        Field::new("p1", DataType::Decimal(7, 2), true),
+        Field::new("tag", DataType::Utf8, true),
+    ]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "t".to_string(),
+        Arc::new(MockTable {
+            name: "t",
+            schema: table_schema.clone(),
+            rows: 20_000_000,
+            bytes: 1_000_000_000,
+            ndvs: vec![("grp", 100), ("p0", 1_000), ("p1", 1_000), ("tag", 500)],
+            eq_rows: vec![],
+        }) as Arc<dyn TableSource>,
+    )]);
+    let scan = L::TableScan(TableScanSpec::new("t", table_schema));
+
+    // 1. Global multi-DISTINCT + mixed AVG/COUNT (DS28 shape): must NOT gather raw rows via
+    //    `HashAggExec (Single) <- ShuffleExchangeExec: Single`.
+    let out_schema = Schema::new(vec![
+        Field::new("avg0", DataType::Float64, true),
+        Field::new("cnt0", DataType::Int64, false),
+        Field::new("cd0", DataType::Int64, false),
+        Field::new("cd1", DataType::Int64, false),
+        Field::new("cd_tag", DataType::Int64, false),
+    ]);
+    let agg = L::Aggregate {
+        input: Box::new(scan.clone()),
+        group_exprs: vec![],
+        aggr_exprs: vec![
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Avg,
+                args: vec![col("p0")],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Float64,
+            },
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("p0")],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("p0")],
+                distinct: true,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("p1")],
+                distinct: true,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("tag")],
+                distinct: true,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+        ],
+        default_groups: vec![],
+        schema: out_schema,
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&agg).unwrap();
+    let tree = plan.display_tree();
+    assert!(
+        !tree.contains("HashAggExec (Single)")
+            && tree.contains("ExpandExec: 4 grouping sets")
+            && tree.contains("FilterExec:")
+            && tree.contains("HashAggExec (Partial):")
+            && tree.contains("ShuffleExchangeExec: Hash(")
+            && tree.contains("HashAggExec (Final):")
+            && tree.contains("ProjectExec:"),
+        "expected three-stage distributed distinct plan without HashAgg(Single):\n{tree}"
+    );
+
+    // 2. Grouped mixed DISTINCT + COUNT(*) (with non-empty GROUP BY): no COALESCE wrapper needed,
+    //    no HashAgg(Single), final hash partitioned by `grp`.
+    let grp_out = Schema::new(vec![
+        Field::new("grp", DataType::Int64, true),
+        Field::new("cnt_all", DataType::Int64, false),
+        Field::new("cd0", DataType::Int64, false),
+    ]);
+    let grp_agg = L::Aggregate {
+        input: Box::new(scan),
+        group_exprs: vec![col("grp")],
+        aggr_exprs: vec![
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+            Expr::Aggregate {
+                func: goose_ir::AggFunc::Count,
+                args: vec![col("p0")],
+                distinct: true,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+            },
+        ],
+        default_groups: vec![],
+        schema: grp_out,
+    };
+    let grp_plan = PhysicalPlanner::new(&cfg, &catalog).plan(&grp_agg).unwrap();
+    let grp_tree = grp_plan.display_tree();
+    assert!(
+        !grp_tree.contains("HashAggExec (Single)")
+            && !grp_tree.contains("ShuffleExchangeExec: Single")
+            && grp_tree.contains("ExpandExec: 2 grouping sets")
+            && grp_tree.contains("HashAggExec (Partial):")
+            && grp_tree.contains("HashAggExec (Final):"),
+        "expected grouped three-stage distributed distinct plan:\n{grp_tree}"
+    );
+}

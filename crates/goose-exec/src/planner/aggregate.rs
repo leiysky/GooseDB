@@ -98,14 +98,6 @@ impl PhysicalPlanner<'_> {
                 }
             }
         }
-        let requires_single_phase = aggr_exprs.iter().any(|aggregate| {
-            let expression = match aggregate {
-                Expr::Alias { expr, .. } => expr.as_ref(),
-                expression => expression,
-            };
-            matches!(expression, Expr::Aggregate { func, distinct, .. }
-                if *distinct || func.is_holistic())
-        });
         let already_partitioned = num_workers > 1
             && default_groups.is_empty()
             && !group_exprs.is_empty()
@@ -115,6 +107,32 @@ impl PhysicalPlanner<'_> {
                 true,
             )
             .needs_exchange(&inp);
+        if num_workers > 1
+            && default_groups.is_empty()
+            && !already_partitioned
+            && !matches!(input, LogicalPlan::Expand { .. })
+        {
+            if let Some(spec) =
+                analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
+            {
+                return plan_distributed_distinct(
+                    inp,
+                    group_exprs,
+                    spec,
+                    schema,
+                    num_workers,
+                    &positions,
+                );
+            }
+        }
+        let requires_single_phase = aggr_exprs.iter().any(|aggregate| {
+            let expression = match aggregate {
+                Expr::Alias { expr, .. } => expr.as_ref(),
+                expression => expression,
+            };
+            matches!(expression, Expr::Aggregate { func, distinct, .. }
+                if *distinct || func.is_holistic())
+        });
         let (input, mode) = if let Some(eager) = eager::plan(
             &inp,
             group_exprs,
@@ -298,6 +316,532 @@ fn plan_pair_count(
     })
 }
 
+fn contains_sample_priority(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| {
+        matches!(
+            node,
+            Expr::ScalarFunction {
+                func: goose_ir::ScalarFunc::SamplePriority,
+                ..
+            }
+        )
+    })
+}
+
+fn is_decomposable_distinct_func(func: AggFunc) -> bool {
+    matches!(
+        func,
+        AggFunc::Count
+            | AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::StddevSamp
+            | AggFunc::StddevPop
+            | AggFunc::VarSamp
+            | AggFunc::VarPop
+            | AggFunc::BoolAnd
+            | AggFunc::BoolOr
+    )
+}
+
+enum DistinctAggItem {
+    Distinct {
+        d_idx: usize,
+        func: AggFunc,
+        data_type: DataType,
+    },
+    NonDistinct {
+        plain_idx: usize,
+        func: AggFunc,
+        data_type: DataType,
+    },
+}
+
+struct NonDistinctAggSpec {
+    func: AggFunc,
+    arg_indices: Vec<usize>,
+    filter_idx: Option<usize>,
+    data_type: DataType,
+}
+
+struct DistributedDistinctSpec {
+    /// Unique distinct argument expressions (`0..m`).
+    distinct_exprs: Vec<Expr>,
+    /// Distinct value slot types (deduplicated by exact `DataType`).
+    distinct_slot_types: Vec<DataType>,
+    /// Slot index in `distinct_slot_types` for each distinct expression.
+    distinct_slot_of: Vec<usize>,
+    /// Unique argument expressions referenced by non-distinct aggregates.
+    plain_arg_exprs: Vec<(Expr, DataType)>,
+    /// Unique filter expressions referenced by non-distinct aggregates.
+    plain_filter_exprs: Vec<Expr>,
+    /// Non-distinct aggregates computed on branch `m`.
+    non_distinct: Vec<NonDistinctAggSpec>,
+    /// Per-output-aggregate dispatch matching `aggr_exprs` order.
+    items: Vec<DistinctAggItem>,
+}
+
+/// Analyze whether a distributed aggregate containing at least one `DISTINCT`
+/// aggregate (optionally mixed with multiple distinct expressions and/or
+/// non-distinct decomposable aggregates) can be lowered to a three-stage
+/// distributed plan (`Expand + Filter + HashAgg(Partial)` -> `HashAgg(Final)`
+/// -> `HashAgg(Partial) -> HashAgg(Final)`) instead of gathering raw rows via
+/// `ShuffleExchangeExec: Single`.
+fn analyze_distributed_distinct(
+    group_exprs: &[Expr],
+    aggr_exprs: &[Expr],
+    input_schema: &Schema,
+    output_schema: &Schema,
+) -> exn::Result<Option<DistributedDistinctSpec>, ExecError> {
+    if aggr_exprs.is_empty()
+        || output_schema.len() != group_exprs.len() + aggr_exprs.len()
+        || group_exprs.iter().any(contains_sample_priority)
+    {
+        return Ok(None);
+    }
+
+    let mut distinct_exprs: Vec<Expr> = Vec::new();
+    let mut distinct_slot_types: Vec<DataType> = Vec::new();
+    let mut distinct_slot_of: Vec<usize> = Vec::new();
+    let mut plain_arg_exprs: Vec<(Expr, DataType)> = Vec::new();
+    let mut plain_filter_exprs: Vec<Expr> = Vec::new();
+    let mut non_distinct: Vec<NonDistinctAggSpec> = Vec::new();
+    let mut items: Vec<DistinctAggItem> = Vec::with_capacity(aggr_exprs.len());
+
+    for (i, agg_expr) in aggr_exprs.iter().enumerate() {
+        let inner = match agg_expr {
+            Expr::Alias { expr, .. } => expr.as_ref(),
+            other => other,
+        };
+        let Expr::Aggregate {
+            func,
+            args,
+            distinct,
+            filter,
+            order_by,
+            ..
+        } = inner
+        else {
+            return Ok(None);
+        };
+        if !order_by.is_empty() || func.is_holistic() {
+            return Ok(None);
+        }
+        let out_dt = output_schema.fields[group_exprs.len() + i]
+            .data_type
+            .clone();
+        if *distinct {
+            if filter.is_some()
+                || args.len() != 1
+                || !is_decomposable_distinct_func(*func)
+                || contains_sample_priority(&args[0])
+            {
+                return Ok(None);
+            }
+            let d_expr = &args[0];
+            let d_idx = if let Some(pos) = distinct_exprs.iter().position(|e| e == d_expr) {
+                pos
+            } else {
+                let dt = d_expr.data_type(input_schema).map_err(ExecError::from)?;
+                if dt == DataType::Null {
+                    return Ok(None);
+                }
+                let slot = if let Some(s) = distinct_slot_types.iter().position(|t| t == &dt) {
+                    s
+                } else {
+                    distinct_slot_types.push(dt);
+                    distinct_slot_types.len() - 1
+                };
+                distinct_exprs.push(d_expr.clone());
+                distinct_slot_of.push(slot);
+                distinct_exprs.len() - 1
+            };
+            items.push(DistinctAggItem::Distinct {
+                d_idx,
+                func: *func,
+                data_type: out_dt,
+            });
+        } else {
+            if args.iter().any(contains_sample_priority)
+                || filter.as_deref().is_some_and(contains_sample_priority)
+            {
+                return Ok(None);
+            }
+            let mut arg_indices = Vec::with_capacity(args.len());
+            for a in args {
+                let idx = if let Some(pos) = plain_arg_exprs.iter().position(|(e, _)| e == a) {
+                    pos
+                } else {
+                    let dt = a.data_type(input_schema).map_err(ExecError::from)?;
+                    plain_arg_exprs.push((a.clone(), dt));
+                    plain_arg_exprs.len() - 1
+                };
+                arg_indices.push(idx);
+            }
+            let filter_idx = if let Some(f) = filter.as_deref() {
+                if let Some(pos) = plain_filter_exprs.iter().position(|e| e == f) {
+                    Some(pos)
+                } else {
+                    plain_filter_exprs.push(f.clone());
+                    Some(plain_filter_exprs.len() - 1)
+                }
+            } else {
+                None
+            };
+            let plain_idx = non_distinct.len();
+            non_distinct.push(NonDistinctAggSpec {
+                func: *func,
+                arg_indices,
+                filter_idx,
+                data_type: out_dt.clone(),
+            });
+            items.push(DistinctAggItem::NonDistinct {
+                plain_idx,
+                func: *func,
+                data_type: out_dt,
+            });
+        }
+    }
+
+    if distinct_exprs.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(DistributedDistinctSpec {
+        distinct_exprs,
+        distinct_slot_types,
+        distinct_slot_of,
+        plain_arg_exprs,
+        plain_filter_exprs,
+        non_distinct,
+        items,
+    }))
+}
+
+fn plan_distributed_distinct(
+    input: PhysicalPlan,
+    group_exprs: &[Expr],
+    spec: DistributedDistinctSpec,
+    output: &Schema,
+    num_workers: usize,
+    positions: &[usize],
+) -> exn::Result<PhysicalPlan, ExecError> {
+    let inp_schema = input.schema();
+    let num_groups = group_exprs.len();
+    let m = spec.distinct_exprs.len();
+    let has_plain = !spec.non_distinct.is_empty();
+    let plain_gid = m as i64;
+    let num_slots = spec.distinct_slot_types.len();
+
+    // 1. Build `Expand` schema: [group_0..g, __dist_gid, __dist_val_0..s, (__dist_is_plain,
+    //    __dist_plain_arg_*, __dist_plain_flt_*)?]
+    let mut expand_fields = Vec::with_capacity(
+        num_groups
+            + 1
+            + num_slots
+            + usize::from(has_plain)
+            + spec.plain_arg_exprs.len()
+            + spec.plain_filter_exprs.len(),
+    );
+    for (j, e) in group_exprs.iter().enumerate() {
+        let f = e
+            .to_field(&inp_schema)
+            .map_err(ExecError::from)?
+            .with_name(format!("__dist_grp_{j}"))
+            .with_id(next_column_id());
+        expand_fields.push(f);
+    }
+    let gid_field = Field::new("__dist_gid", DataType::Int64, false).with_id(next_column_id());
+    expand_fields.push(gid_field.clone());
+
+    let mut val_fields = Vec::with_capacity(num_slots);
+    for (s, dt) in spec.distinct_slot_types.iter().enumerate() {
+        let f = Field::new(format!("__dist_val_{s}"), dt.clone(), true).with_id(next_column_id());
+        val_fields.push(f.clone());
+        expand_fields.push(f);
+    }
+
+    let is_plain_field = has_plain
+        .then(|| Field::new("__dist_is_plain", DataType::Boolean, false).with_id(next_column_id()));
+    if let Some(f) = &is_plain_field {
+        expand_fields.push(f.clone());
+    }
+    let mut plain_arg_fields = Vec::with_capacity(spec.plain_arg_exprs.len());
+    for (k, (_, dt)) in spec.plain_arg_exprs.iter().enumerate() {
+        let f =
+            Field::new(format!("__dist_plain_arg_{k}"), dt.clone(), true).with_id(next_column_id());
+        plain_arg_fields.push(f.clone());
+        expand_fields.push(f);
+    }
+    let mut plain_filter_fields = Vec::with_capacity(spec.plain_filter_exprs.len());
+    for k in 0..spec.plain_filter_exprs.len() {
+        let f = Field::new(format!("__dist_plain_flt_{k}"), DataType::Boolean, true)
+            .with_id(next_column_id());
+        plain_filter_fields.push(f.clone());
+        expand_fields.push(f);
+    }
+
+    let expand_schema = Schema::new(expand_fields.clone());
+    let num_branches = m + usize::from(has_plain);
+    let mut projections = Vec::with_capacity(num_branches);
+    for d_idx in 0..m {
+        let mut row = Vec::with_capacity(expand_fields.len());
+        row.extend(group_exprs.iter().cloned());
+        row.push(Expr::Literal(ScalarValue::Int64(d_idx as i64)));
+        let slot = spec.distinct_slot_of[d_idx];
+        for (s, dt) in spec.distinct_slot_types.iter().enumerate() {
+            if s == slot {
+                row.push(spec.distinct_exprs[d_idx].clone());
+            } else {
+                row.push(Expr::Literal(ScalarValue::Null(dt.clone())));
+            }
+        }
+        if has_plain {
+            row.push(Expr::Literal(ScalarValue::Boolean(false)));
+            for (_, dt) in &spec.plain_arg_exprs {
+                row.push(Expr::Literal(ScalarValue::Null(dt.clone())));
+            }
+            for _ in &spec.plain_filter_exprs {
+                row.push(Expr::Literal(ScalarValue::Boolean(false)));
+            }
+        }
+        projections.push(row);
+    }
+    if has_plain {
+        let mut row = Vec::with_capacity(expand_fields.len());
+        row.extend(group_exprs.iter().cloned());
+        row.push(Expr::Literal(ScalarValue::Int64(plain_gid)));
+        for dt in &spec.distinct_slot_types {
+            row.push(Expr::Literal(ScalarValue::Null(dt.clone())));
+        }
+        row.push(Expr::Literal(ScalarValue::Boolean(true)));
+        for (expr, _) in &spec.plain_arg_exprs {
+            row.push(expr.clone());
+        }
+        for flt in &spec.plain_filter_exprs {
+            row.push(flt.clone());
+        }
+        projections.push(row);
+    }
+
+    let expanded = PhysicalPlan::Expand {
+        input: Box::new(input),
+        projections,
+        schema: expand_schema,
+    };
+
+    // 2. Drop NULL distinct rows on distinct branches while preserving all-NULL groups via branch
+    //    `m` (when non-distinct aggs exist) or branch `0` (when grouped distinct-only). Global
+    //    distinct-only relies on Stage 3's empty-input grand total.
+    let any_val_not_null = val_fields
+        .iter()
+        .map(|f| Expr::IsNotNull(Box::new(col_ref(f))))
+        .reduce(|a, b| goose_ir::binary(a, goose_ir::BinaryOp::Or, b))
+        .expect("at least one distinct slot");
+    let keep_pred = if let Some(is_plain) = &is_plain_field {
+        goose_ir::binary(col_ref(is_plain), goose_ir::BinaryOp::Or, any_val_not_null)
+    } else if num_groups == 0 {
+        any_val_not_null
+    } else {
+        goose_ir::binary(
+            goose_ir::binary(
+                col_ref(&gid_field),
+                goose_ir::BinaryOp::Eq,
+                Expr::Literal(ScalarValue::Int64(0)),
+            ),
+            goose_ir::BinaryOp::Or,
+            any_val_not_null,
+        )
+    };
+    let filtered = PhysicalPlan::Filter {
+        input: Box::new(expanded),
+        predicate: keep_pred,
+    };
+
+    // 3. Stage 1 (local HashAgg Partial) -> Exchange(Hash all stage-1 keys) -> Stage 2 (HashAgg
+    //    Final): deduplicates `(group_keys..., gid, distinct_vals...)` across all workers and
+    //    merges branch `m`'s partial non-distinct states into exact finalized values.
+    let stage1_key_count = num_groups + 1 + num_slots;
+    let stage1_keys: Vec<Expr> = expand_fields[..stage1_key_count]
+        .iter()
+        .map(col_ref)
+        .collect();
+    let stage1_aggs: Vec<Expr> = spec
+        .non_distinct
+        .iter()
+        .map(|plain| {
+            let args = plain
+                .arg_indices
+                .iter()
+                .map(|&idx| col_ref(&plain_arg_fields[idx]))
+                .collect();
+            let filter_col = plain
+                .filter_idx
+                .map(|idx| col_ref(&plain_filter_fields[idx]))
+                .unwrap_or_else(|| col_ref(is_plain_field.as_ref().expect("has_plain")));
+            Expr::Aggregate {
+                func: plain.func,
+                args,
+                distinct: false,
+                filter: Some(Box::new(filter_col)),
+                order_by: vec![],
+                data_type: plain.data_type.clone(),
+            }
+        })
+        .collect();
+
+    let (stage1_partial, _) = partial(filtered, stage1_keys, &stage1_aggs, None)?;
+    let stage1_out_schema = stage1_partial.schema();
+    let stage2_keys: Vec<Expr> = stage1_out_schema.fields[..stage1_key_count]
+        .iter()
+        .map(col_ref)
+        .collect();
+    let stage2_input = Required::partition(
+        Partitioning::Hash(stage2_keys.clone(), num_workers),
+        num_workers,
+        true,
+    )
+    .enforce(stage1_partial);
+
+    let mut stage2_fields: Vec<Field> = stage1_out_schema.fields[..stage1_key_count].to_vec();
+    let mut stage2_plain_fields = Vec::with_capacity(spec.non_distinct.len());
+    for (plain_idx, plain) in spec.non_distinct.iter().enumerate() {
+        let f = Field::new(
+            format!("__dist_plain_final_{plain_idx}"),
+            plain.data_type.clone(),
+            true,
+        )
+        .with_id(next_column_id());
+        stage2_plain_fields.push(f.clone());
+        stage2_fields.push(f);
+    }
+    let stage2 = PhysicalPlan::HashAgg {
+        input: Box::new(stage2_input),
+        group_exprs: stage2_keys,
+        aggr_exprs: stage1_aggs,
+        mode: HashAggMode::Final,
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: Schema::new(stage2_fields.clone()),
+    };
+
+    // 4. Stage 3: aggregate deduplicated distinct rows and pass through branch `m`'s exact
+    //    finalized non-distinct results via `ANY_VALUE(...) FILTER (WHERE gid = m)`.
+    let stage3_group_cols: Vec<Expr> = stage2_fields[..num_groups].iter().map(col_ref).collect();
+    let stage2_gid_col = col_ref(&stage2_fields[num_groups]);
+    let stage2_val_cols: Vec<Expr> = stage2_fields[num_groups + 1..stage1_key_count]
+        .iter()
+        .map(col_ref)
+        .collect();
+
+    let mut stage3_aggs = Vec::with_capacity(spec.items.len());
+    let mut stage3_final_fields: Vec<Field> = output.fields[..num_groups].to_vec();
+    let mut coalesce_count_slots: Vec<Option<Field>> = Vec::with_capacity(spec.items.len());
+
+    for (i, item) in spec.items.iter().enumerate() {
+        let out_field = &output.fields[num_groups + i];
+        match item {
+            DistinctAggItem::Distinct {
+                d_idx,
+                func,
+                data_type,
+            } => {
+                let slot = spec.distinct_slot_of[*d_idx];
+                let filter = (num_branches > 1).then(|| {
+                    Box::new(goose_ir::binary(
+                        stage2_gid_col.clone(),
+                        goose_ir::BinaryOp::Eq,
+                        Expr::Literal(ScalarValue::Int64(*d_idx as i64)),
+                    ))
+                });
+                stage3_aggs.push(Expr::Aggregate {
+                    func: *func,
+                    args: vec![stage2_val_cols[slot].clone()],
+                    distinct: false,
+                    filter,
+                    order_by: vec![],
+                    data_type: data_type.clone(),
+                });
+                stage3_final_fields.push(out_field.clone());
+                coalesce_count_slots.push(None);
+            }
+            DistinctAggItem::NonDistinct {
+                plain_idx,
+                func,
+                data_type,
+            } => {
+                let filter = Some(Box::new(goose_ir::binary(
+                    stage2_gid_col.clone(),
+                    goose_ir::BinaryOp::Eq,
+                    Expr::Literal(ScalarValue::Int64(plain_gid)),
+                )));
+                stage3_aggs.push(Expr::Aggregate {
+                    func: AggFunc::AnyValue,
+                    args: vec![col_ref(&stage2_plain_fields[*plain_idx])],
+                    distinct: false,
+                    filter,
+                    order_by: vec![],
+                    data_type: data_type.clone(),
+                });
+                if num_groups == 0 && *func == AggFunc::Count {
+                    // Global `COUNT` must return 0 (not NULL from `ANY_VALUE`) on empty input.
+                    let tmp =
+                        Field::new(format!("__dist_cnt_{i}"), out_field.data_type.clone(), true)
+                            .with_id(next_column_id());
+                    stage3_final_fields.push(tmp.clone());
+                    coalesce_count_slots.push(Some(tmp));
+                } else {
+                    stage3_final_fields.push(out_field.clone());
+                    coalesce_count_slots.push(None);
+                }
+            }
+        }
+    }
+
+    let (stage3_partial, _) = partial(stage2, stage3_group_cols, &stage3_aggs, None)?;
+    let stage3_final_keys: Vec<Expr> = stage3_partial.schema().fields[..num_groups]
+        .iter()
+        .map(col_ref)
+        .collect();
+    let stage3_part = hash_or_single_partitioning(&stage3_final_keys, positions, num_workers);
+    let stage3_input = Required::partition(stage3_part, num_workers, true).enforce(stage3_partial);
+    let stage3_final = PhysicalPlan::HashAgg {
+        input: Box::new(stage3_input),
+        group_exprs: stage3_final_keys,
+        aggr_exprs: stage3_aggs,
+        mode: HashAggMode::Final,
+        default_groups: vec![],
+        default_key_positions: vec![],
+        schema: Schema::new(stage3_final_fields),
+    };
+
+    if coalesce_count_slots.iter().any(Option::is_some) {
+        let mut proj_exprs = Vec::with_capacity(output.len());
+        for f in &output.fields[..num_groups] {
+            proj_exprs.push(col_ref(f));
+        }
+        for (i, slot) in coalesce_count_slots.iter().enumerate() {
+            if let Some(tmp_field) = slot {
+                proj_exprs.push(Expr::ScalarFunction {
+                    func: goose_ir::ScalarFunc::Coalesce,
+                    args: vec![col_ref(tmp_field), Expr::Literal(ScalarValue::Int64(0))],
+                    data_type: DataType::Int64,
+                });
+            } else {
+                proj_exprs.push(col_ref(&output.fields[num_groups + i]));
+            }
+        }
+        Ok(PhysicalPlan::Project {
+            input: Box::new(stage3_final),
+            exprs: proj_exprs,
+            schema: output.clone(),
+        })
+    } else {
+        Ok(stage3_final)
+    }
+}
+
 pub(super) fn partial(
     input: PhysicalPlan,
     keys: Vec<Expr>,
@@ -476,7 +1020,7 @@ fn choose_rollup_split_prefix(
             .max()
             .unwrap_or(0);
         // When a table publishes dictionary/exact NDVs for low-cardinality columns
-        // (e.g. i_category, i_class, i_brand) but omits NDV for a high-cardinality
+        // (e.g. i_category, i_class, i_braplain) but omits NDV for a high-cardinality
         // non-Boolean column (e.g. plain-encoded i_product_name), treat that column
         // as high-NDV once its fallback domain meets `min_fallback` so we do not
         // stop early on a skewed low-NDV prefix.
