@@ -245,7 +245,15 @@ fn concurrent_multipart_upload_writes_parts_in_parallel_and_completes() {
                         if *seen >= 2 {
                             cv.notify_all();
                         } else {
-                            let _ = cv.wait_for(&mut seen, Duration::from_secs(2));
+                            let deadline = fastant::Instant::now() + Duration::from_secs(15);
+                            while *seen < 2 {
+                                let remaining =
+                                    deadline.saturating_duration_since(fastant::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                cv.wait_for(&mut seen, remaining);
+                            }
                         }
                     }
                     parts.lock().insert(part_num, body);

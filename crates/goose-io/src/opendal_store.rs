@@ -420,10 +420,7 @@ impl Execute for GooseOpendalExecutor {
                 f.await;
             }
         });
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn(wrapped)),
-            Err(_) => drop(crate::io_runtime().spawn(wrapped)),
-        }
+        drop(crate::io_runtime().spawn(wrapped));
     }
 }
 
