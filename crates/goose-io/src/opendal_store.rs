@@ -1049,6 +1049,7 @@ impl OpenDalObjectStore {
         &self,
         key: &str,
         part_bytes: usize,
+        concurrent: usize,
     ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let (op, parsed) =
@@ -1056,9 +1057,77 @@ impl OpenDalObjectStore {
         before_deadline(io_deadline(), async {
             op.writer_with(&parsed.rel_key)
                 .chunk(part_bytes)
-                .concurrent(1)
+                .concurrent(concurrent.max(1))
                 .await
                 .map_err(|e| map_opendal_error(e, "open shuffle writer", key))
+        })
+        .await
+    }
+
+    /// Reads up to `max_len` bytes starting at offset `0`, clamping cleanly at EOF in a single
+    /// request for OpenDAL-backed stores.
+    pub(crate) async fn get_prefix(
+        &self,
+        key: &str,
+        max_len: usize,
+    ) -> exn::Result<Bytes, IoError> {
+        before_deadline(io_deadline(), async move {
+            if max_len == 0 {
+                return Ok(Bytes::new());
+            }
+            let end = u64::try_from(max_len)
+                .map_err(|_| IoError::data_corruption("Prefix read length overflow"))?;
+            let _transfer = self.admit_file(key, end).await?;
+            match self.resolve_target(key)? {
+                ResolvedTarget::HttpDirect(_) => {
+                    let file_len = self.file_len(key).await?;
+                    let want = usize::try_from(file_len).unwrap_or(usize::MAX).min(max_len);
+                    self.get_range(key, 0, want).await
+                }
+                ResolvedTarget::OpenDal(op, parsed, _) => {
+                    use futures_core::Stream as _;
+                    let t0 = fastant::Instant::now();
+                    self.metrics
+                        .bytes_requested
+                        .fetch_add(end, Ordering::Relaxed);
+                    let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
+                    let reader = op
+                        .reader(&parsed.rel_key)
+                        .await
+                        .map_err(|e| map_opendal_error(e, "open_prefix", key))?;
+                    let mut stream = reader
+                        .into_stream(0..end)
+                        .await
+                        .map_err(|e| map_opendal_error(e, "read_prefix", key))?;
+                    let mut out = Vec::new();
+                    while out.len() < max_len {
+                        let next = std::future::poll_fn(|cx| {
+                            std::pin::Pin::new(&mut stream).poll_next(cx)
+                        })
+                        .await;
+                        match next {
+                            None => break,
+                            Some(Ok(buf)) => {
+                                let remaining = max_len - out.len();
+                                let chunk = buf.to_bytes();
+                                let take = chunk.len().min(remaining);
+                                out.extend_from_slice(&chunk[..take]);
+                                if take < chunk.len() {
+                                    break;
+                                }
+                            }
+                            Some(Err(e)) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                return Err(map_opendal_error(e, "read_prefix", key));
+                            }
+                        }
+                    }
+                    self.metrics.record_timed_get(out.len(), t0);
+                    Ok(Bytes::from(out))
+                }
+            }
         })
         .await
     }

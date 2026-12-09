@@ -213,13 +213,16 @@ impl OpenDalShuffleStore {
         Some(seat)
     }
 
-    async fn read_segment_range(
+    async fn read_hedged<F, Fut>(
         &self,
         uri: &str,
-        start: u64,
         len: usize,
-    ) -> exn::Result<bytes::Bytes, IoError> {
-        let read = || self.store.get_range(uri, start, len);
+        read: F,
+    ) -> exn::Result<bytes::Bytes, IoError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = exn::Result<bytes::Bytes, IoError>>,
+    {
         if crate::opendal_store::is_local_location(uri) {
             return read().await;
         }
@@ -268,9 +271,37 @@ impl OpenDalShuffleStore {
         result
     }
 
+    async fn read_segment_range(
+        &self,
+        uri: &str,
+        start: u64,
+        len: usize,
+    ) -> exn::Result<bytes::Bytes, IoError> {
+        self.read_hedged(uri, len, || self.store.get_range(uri, start, len))
+            .await
+    }
+
+    async fn read_segment_prefix(
+        &self,
+        uri: &str,
+        max_len: usize,
+    ) -> exn::Result<bytes::Bytes, IoError> {
+        self.read_hedged(uri, max_len, || self.store.get_prefix(uri, max_len))
+            .await
+    }
+
     fn segment_uri(&self, id: ShuffleSegmentId, index: bool) -> String {
-        let hash = goose_ir::hash::hash_u64(id.attempt ^ u64::from(id.fragment));
         let ext = if index { "idx" } else { "seg" };
+        if is_s3_express_uri(&self.root_uri) {
+            // S3 Express directory buckets discourage hash entropy subdirectories.
+            return format!(
+                "{}/{:016x}-{:08x}.{ext}",
+                self.job_prefix(id.job),
+                id.attempt,
+                id.fragment
+            );
+        }
+        let hash = goose_ir::hash::hash_u64(id.attempt ^ u64::from(id.fragment));
         format!(
             "{}/{:02x}/{:016x}-{:08x}.{ext}",
             self.job_prefix(id.job),
@@ -279,6 +310,17 @@ impl OpenDalShuffleStore {
             id.fragment
         )
     }
+}
+
+fn is_s3_express_uri(uri: &str) -> bool {
+    let Some(rest) = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("s3a://"))
+    else {
+        return false;
+    };
+    let bucket = rest.split('/').next().unwrap_or("");
+    bucket.ends_with("--x-s3")
 }
 
 fn parse_index_len(header: &[u8]) -> exn::Result<u64, IoError> {
@@ -307,14 +349,34 @@ impl ShuffleStore for OpenDalShuffleStore {
         }
     }
 
+    fn segment_upload_concurrency(&self) -> usize {
+        if crate::opendal_store::is_local_location(&self.root_uri) {
+            1
+        } else {
+            4
+        }
+    }
+
     fn segment_writer(
         &self,
         id: ShuffleSegmentId,
     ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError> {
+        self.segment_writer_concurrent(id, 1)
+    }
+
+    fn segment_writer_concurrent(
+        &self,
+        id: ShuffleSegmentId,
+        concurrency: usize,
+    ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError> {
         let data = self.segment_uri(id, false);
         let writer = crate::block_on_io(UPLOAD_CANCEL.scope(
             self.cancelled.clone().unwrap_or_default(),
-            self.while_active(self.store.segment_writer(&data, self.segment_block_bytes())),
+            self.while_active(self.store.segment_writer(
+                &data,
+                self.segment_block_bytes(),
+                concurrency.max(1),
+            )),
         ))?;
         Ok(Box::new(SegmentUpload {
             store: self,
@@ -368,6 +430,41 @@ impl ShuffleStore for OpenDalShuffleStore {
         let uri = self.segment_uri(id, true);
         let header = crate::block_on_io(self.while_active(self.read_segment_range(&uri, 0, 8)))?;
         parse_index_len(&header)
+    }
+
+    fn segment_index_prefix(
+        &self,
+        id: ShuffleSegmentId,
+        prefix_bytes: usize,
+    ) -> exn::Result<(u64, Vec<u8>), IoError> {
+        let uri = self.segment_uri(id, true);
+        let max_len = 8usize.saturating_add(prefix_bytes);
+        let bytes = crate::block_on_io(self.while_active(self.read_segment_prefix(&uri, max_len)))?;
+        let index_len = parse_index_len(&bytes)?;
+        let available = bytes.len() - 8;
+        let expected_prefix = usize::try_from(index_len)
+            .unwrap_or(usize::MAX)
+            .min(prefix_bytes);
+        if available < expected_prefix {
+            exn::bail!(IoError::data_corruption("Truncated shuffle manifest"));
+        }
+        Ok((index_len, bytes[8..8 + expected_prefix].to_vec()))
+    }
+
+    fn segment_coalesce_gap_bytes(&self) -> usize {
+        if crate::opendal_store::is_local_location(&self.root_uri) {
+            64 << 10
+        } else {
+            512 << 10
+        }
+    }
+
+    fn segment_coalesce_max_amplification_pct(&self) -> u64 {
+        if crate::opendal_store::is_local_location(&self.root_uri) {
+            125
+        } else {
+            150
+        }
     }
     fn segment_range(
         &self,
@@ -596,5 +693,58 @@ mod tests {
             .contains("Object shuffle job cancelled"));
         assert_eq!(io.io_semaphore.available_permits(), 1);
         assert!(io.weighted_io.snapshot().iter().all(|s| s.active_refs == 0));
+    }
+
+    #[test]
+    fn s3_express_uri_omits_hash_entropy_prefix_and_prefix_read_handles_small_and_large() {
+        assert!(is_s3_express_uri(
+            "s3://my-bucket--use1-az4--x-s3/shuffle/root"
+        ));
+        assert!(is_s3_express_uri("s3a://bucket--apne1-az1--x-s3"));
+        assert!(!is_s3_express_uri("s3://standard-bucket/shuffle"));
+        assert!(!is_s3_express_uri("oss://oss-bucket/shuffle"));
+
+        let dir =
+            std::env::temp_dir().join(format!("goose-shuffle-prefix-test-{}", crate::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = OpenDalShuffleStore::open(dir.to_str().unwrap(), Default::default()).unwrap();
+        let id_small = ShuffleSegmentId {
+            job: 7,
+            attempt: 1,
+            fragment: 0,
+        };
+        let small_index = vec![0x42u8; 512];
+        store
+            .publish(id_small, small_index.clone(), vec![1, 2, 3])
+            .unwrap();
+        let (len, prefix) = store.segment_index_prefix(id_small, 64 << 10).unwrap();
+        assert_eq!(len, 512);
+        assert_eq!(prefix, small_index);
+
+        let id_large = ShuffleSegmentId {
+            job: 7,
+            attempt: 2,
+            fragment: 0,
+        };
+        let large_index: Vec<u8> = (0..(80 << 10)).map(|i| (i % 251) as u8).collect();
+        store
+            .publish(id_large, large_index.clone(), vec![9, 8, 7])
+            .unwrap();
+        let (len, prefix) = store.segment_index_prefix(id_large, 64 << 10).unwrap();
+        assert_eq!(len as usize, large_index.len());
+        assert_eq!(prefix.len(), 64 << 10);
+        assert_eq!(prefix, large_index[..64 << 10]);
+        let tail = store
+            .segment_range(
+                id_large,
+                true,
+                prefix.len() as u64,
+                large_index.len() - prefix.len(),
+            )
+            .unwrap();
+        assert_eq!(tail, large_index[64 << 10..]);
+
+        store.cleanup_job(7).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

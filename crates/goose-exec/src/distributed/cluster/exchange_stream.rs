@@ -56,7 +56,10 @@ pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>
 const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
 const PREFETCH_MIN_CHUNKS: u64 = 8;
 const PREFETCH_WORKERS: usize = 2;
+const STORE_PREFETCH_WORKERS: usize = 8;
 const PREFETCH_MAX_CHUNKS: usize = 24;
+const STORE_PREFETCH_MAX_CHUNKS: usize = 64;
+const SEGMENT_OPEN_CONCURRENCY: usize = 16;
 const LOCAL_COALESCE_CHUNKS: usize = 4;
 const REMOTE_COALESCE_CHUNKS: usize = 16;
 
@@ -114,6 +117,54 @@ fn committed_chunks_rotated(
             .step_by(stride)
             .map(move |seq| (run, seq))
     }))
+}
+
+/// For unordered multi-producer object-store exchanges, sorts each inline segment's chunks by
+/// physical file offset so contiguous consumer buckets coalesce into single range GETs.
+fn committed_chunks_for_store(
+    spec: &IncomingExchangeSpec,
+    worker_id: u32,
+    segments: &HashMap<(u64, u32), crate::distributed::packed::Segment>,
+) -> Box<dyn Iterator<Item = (ChunkRun, u64)> + Send> {
+    if spec.producer_addrs.len() <= 1 {
+        return committed_chunks_rotated(spec, worker_id);
+    }
+    let mut items: Vec<(ChunkRun, u64)> = committed_chunks_rotated(spec, worker_id).collect();
+    let mut i = 0;
+    while i < items.len() {
+        let key = (items[i].0.attempt, items[i].0.fragment);
+        let mut end = i + 1;
+        while end < items.len() && (items[end].0.attempt, items[end].0.fragment) == key {
+            end += 1;
+        }
+        if end - i > 1 {
+            if let Some(seg) = segments.get(&key).filter(|s| s.inline()) {
+                let mut keyed: Option<Vec<(u64, (ChunkRun, u64))>> =
+                    Some(Vec::with_capacity(end - i));
+                for &item in &items[i..end] {
+                    match seg.extent(item.0, item.1) {
+                        Ok(ext) => {
+                            if let Some(v) = &mut keyed {
+                                v.push((ext.start, item));
+                            }
+                        }
+                        Err(_) => {
+                            keyed = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(mut v) = keyed {
+                    v.sort_unstable_by_key(|(start, _)| *start);
+                    for (dst, (_, item)) in items[i..end].iter_mut().zip(v) {
+                        *dst = item;
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    Box::new(items.into_iter())
 }
 
 /// Minimum wire bytes for a committed-chunk pull RPC to update per-peer link throughput.
@@ -1041,7 +1092,7 @@ impl ChunkSource {
         let Some(&(run, seq)) = cursor.chunks.peek() else {
             return Ok(None);
         };
-        let Self::Store { segments, .. } = self else {
+        let Self::Store { .. } = self else {
             cursor.chunks.next();
             if let Self::Worker {
                 retained, addrs, ..
@@ -1093,8 +1144,26 @@ impl ChunkSource {
             }
             return Ok(Some(ReadRequest::Single(run, seq)));
         };
+        self.claim_packed(cursor, pool)
+    }
+
+    fn claim_packed(
+        &self,
+        cursor: &mut CommittedCursor,
+        pool: &Arc<MemoryPool>,
+    ) -> exn::Result<Option<ReadRequest>, ExecError> {
+        let Self::Store { segments } = self else {
+            return Ok(None);
+        };
+        let Some(&(run, seq)) = cursor.chunks.peek() else {
+            return Ok(None);
+        };
         let segment = &segments[&(run.attempt, run.fragment)];
-        if !segment.inline() && cursor.in_flight > 0 {
+        let has_buffered_or_in_flight = cursor.in_flight > 0
+            || cursor.prefetch_in_flight > 0
+            || !cursor.encoded.is_empty()
+            || !cursor.ready.is_empty();
+        if !segment.inline() && (cursor.in_flight > 0 || cursor.prefetch_in_flight > 0) {
             return Ok(None);
         }
         let first = segment.extent(run, seq)?;
@@ -1104,14 +1173,16 @@ impl ChunkSource {
         let mut ranges = vec![first];
         let mut charge = MemoryReservation::new(Some(pool.clone()), "Shuffle segment read");
         if let Err(error) = charge.try_grow(packed::read_workspace(fetched as usize)) {
-            if cursor.in_flight > 0 {
-                // The next driver retries the same ordinal after a read releases its window.
+            if has_buffered_or_in_flight {
+                // Another driver or prefetch worker retries once buffered/in-flight chunks drain.
                 return Ok(None);
             }
             return Err(error);
         }
         cursor.chunks.next();
         let budget = crate::distributed::packed::WINDOW.min(pool.available_bytes() / 8) as u64;
+        let max_gap = segment.coalesce_gap_bytes();
+        let amp_pct = segment.coalesce_max_amplification_pct();
         while let Some(&(next, seq)) = cursor.chunks.peek() {
             if (next.attempt, next.fragment) != (run.attempt, run.fragment)
                 || ranges.len() >= 256
@@ -1121,9 +1192,10 @@ impl ChunkSource {
             }
             let range = segment.extent(next, seq)?;
             let useful = fetched + (range.end - range.start);
+            let max_span = useful.saturating_mul(amp_pct) / 100;
             if range.start < end
-                || range.start - end > 64 << 10
-                || range.end - start > budget.min(useful + useful / 4)
+                || range.start - end > max_gap
+                || range.end - start > budget.min(max_span)
                 || charge
                     .try_resize(packed::read_workspace((range.end - start) as usize))
                     .is_err()
@@ -1203,6 +1275,12 @@ impl Drop for PrefetchGuard<'_> {
 }
 
 fn run_prefetch_worker(inner: Arc<CommittedInner>) {
+    let is_store = matches!(&inner.source, ChunkSource::Store { .. });
+    let max_chunks = if is_store {
+        STORE_PREFETCH_MAX_CHUNKS
+    } else {
+        PREFETCH_MAX_CHUNKS
+    };
     loop {
         let claimed = {
             let mut cur = inner.cursor.lock();
@@ -1213,11 +1291,42 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 {
                     return;
                 }
-                if cur.encoded.len() + cur.prefetch_in_flight >= PREFETCH_MAX_CHUNKS {
+                if cur.encoded.len() + cur.prefetch_in_flight >= max_chunks {
                     inner
                         .cv
                         .wait_for(&mut cur, std::time::Duration::from_millis(5));
                     continue;
+                }
+                if is_store {
+                    if cur.chunks.peek().is_none() {
+                        return;
+                    }
+                    match inner.source.claim_packed(&mut cur, &inner.pool) {
+                        Ok(Some(ReadRequest::Packed(run, ranges, charge))) => {
+                            let count = ranges.len();
+                            cur.prefetch_in_flight += count;
+                            break (count, ReadRequest::Packed(run, ranges, charge));
+                        }
+                        Ok(None) => {
+                            if cur.in_flight > 0
+                                || cur.prefetch_in_flight > 0
+                                || !cur.encoded.is_empty()
+                                || !cur.ready.is_empty()
+                            {
+                                inner
+                                    .cv
+                                    .wait_for(&mut cur, std::time::Duration::from_millis(5));
+                                continue;
+                            }
+                            return;
+                        }
+                        Ok(Some(_)) => unreachable!(),
+                        Err(err) => {
+                            cur.prefetch_error.get_or_insert_with(|| (*err).clone());
+                            inner.cv.notify_all();
+                            return;
+                        }
+                    }
                 }
                 let Some(&(run, seq)) = cur.chunks.peek() else {
                     return;
@@ -1387,7 +1496,41 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     }
                 }
             }
-            ReadRequest::Buffered(..) | ReadRequest::Packed(..) => unreachable!(),
+            ReadRequest::Packed(run, ranges, charge) => {
+                let ChunkSource::Store { segments } = &inner.source else {
+                    unreachable!()
+                };
+                let peer = inner.peers.get(&run.fragment);
+                let start = peer.map(|_| fastant::Instant::now());
+                let res = segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge);
+                if let (Some(peer), Some(start)) = (peer, start) {
+                    shuffle::record(
+                        peer,
+                        &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
+                    );
+                }
+                match res {
+                    Ok(chunks) => {
+                        let mut cur = inner.cursor.lock();
+                        if inner.prefetch_stopped.load(Ordering::Acquire) {
+                            drop(cur);
+                            return;
+                        }
+                        for chunk in chunks {
+                            cur.encoded.push_back((run.fragment, chunk));
+                        }
+                    }
+                    Err(err) => {
+                        inner
+                            .cursor
+                            .lock()
+                            .prefetch_error
+                            .get_or_insert_with(|| (*err).clone());
+                        return;
+                    }
+                }
+            }
+            ReadRequest::Buffered(..) => unreachable!(),
         }
     }
 }
@@ -1397,9 +1540,13 @@ impl CommittedStream {
         if !self.inner.enable_prefetch {
             return;
         }
+        let is_store = matches!(&self.inner.source, ChunkSource::Store { .. });
         let should_start = {
             let mut cur = self.inner.cursor.lock();
-            if cur.delivered >= 2 && !cur.prefetch_started && cur.chunks.peek().is_some() {
+            if (is_store || cur.delivered >= 2)
+                && !cur.prefetch_started
+                && cur.chunks.peek().is_some()
+            {
                 cur.prefetch_started = true;
                 true
             } else {
@@ -1413,11 +1560,23 @@ impl CommittedStream {
         if !handles.is_empty() || self.inner.prefetch_stopped.load(Ordering::Acquire) {
             return;
         }
-        for _ in 0..PREFETCH_WORKERS {
+        let num_workers = if is_store {
+            STORE_PREFETCH_WORKERS
+        } else {
+            PREFETCH_WORKERS
+        };
+        let host = goose_ir::GlobalContext::current();
+        let deadline = goose_vector::QueryDeadline::current();
+        for _ in 0..num_workers {
             let inner = Arc::clone(&self.inner);
+            let host = host.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name("goose-shuffle-prefetch".into())
-                .spawn(move || run_prefetch_worker(inner))
+                .spawn(move || {
+                    let _host = host.enter();
+                    let _deadline = deadline.enter();
+                    run_prefetch_worker(inner);
+                })
             {
                 handles.push(handle);
             }
@@ -1746,11 +1905,16 @@ pub(super) fn build_stage_exchange_stream_override(
         {
             let source = match &shuffle_store {
                 Some(store) => {
-                    let mut segments = HashMap::new();
-                    for &run in &spec.committed {
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            segments.entry((run.attempt, run.fragment))
-                        {
+                    let mut seen = HashSet::new();
+                    let unique_runs: Vec<ChunkRun> = spec
+                        .committed
+                        .iter()
+                        .copied()
+                        .filter(|run| seen.insert((run.attempt, run.fragment)))
+                        .collect();
+                    let mut segments = HashMap::with_capacity(unique_runs.len());
+                    if unique_runs.len() <= 1 {
+                        for run in unique_runs {
                             let peer = inbox.shuffle_profile(job_id).map(|p| {
                                 p.peer(crate::metrics::shuffle::ShuffleEdge {
                                     exchange: *exchange_id,
@@ -1759,12 +1923,86 @@ pub(super) fn build_stage_exchange_stream_override(
                                 })
                             });
                             let observed = crate::metrics::shuffle::observe_store(store, peer);
-                            e.insert(crate::distributed::packed::Segment::open(
-                                &observed,
-                                job_id,
-                                run,
-                                &directories,
-                            )?);
+                            segments.insert(
+                                (run.attempt, run.fragment),
+                                crate::distributed::packed::Segment::open(
+                                    &observed,
+                                    job_id,
+                                    run,
+                                    &directories,
+                                )?,
+                            );
+                        }
+                    } else {
+                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                        let results: Mutex<Vec<((u64, u32), crate::distributed::packed::Segment)>> =
+                            Mutex::new(Vec::with_capacity(unique_runs.len()));
+                        let first_err: Mutex<Option<exn::Exn<ExecError>>> = Mutex::new(None);
+                        let workers = unique_runs.len().min(SEGMENT_OPEN_CONCURRENCY);
+                        let host = goose_ir::GlobalContext::current();
+                        let deadline = goose_vector::QueryDeadline::current();
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                let unique_runs = &unique_runs;
+                                let next_idx = &next_idx;
+                                let results = &results;
+                                let first_err = &first_err;
+                                let inbox = &inbox;
+                                let directories = &directories;
+                                let cancelled_arc = &cancelled_arc;
+                                let host = host.clone();
+                                scope.spawn(move || {
+                                    let _host = host.enter();
+                                    let _deadline = deadline.enter();
+                                    loop {
+                                        if cancelled_arc.load(Ordering::Acquire)
+                                            || first_err.lock().is_some()
+                                        {
+                                            return;
+                                        }
+                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                        let Some(&run) = unique_runs.get(idx) else {
+                                            return;
+                                        };
+                                        let peer = inbox.shuffle_profile(job_id).map(|p| {
+                                            p.peer(crate::metrics::shuffle::ShuffleEdge {
+                                                exchange: *exchange_id,
+                                                sender: Some(run.fragment),
+                                                receiver: Some(worker_id),
+                                            })
+                                        });
+                                        let observed =
+                                            crate::metrics::shuffle::observe_store(store, peer);
+                                        match crate::distributed::packed::Segment::open(
+                                            &observed,
+                                            job_id,
+                                            run,
+                                            directories,
+                                        ) {
+                                            Ok(seg) => {
+                                                results
+                                                    .lock()
+                                                    .push(((run.attempt, run.fragment), seg));
+                                            }
+                                            Err(err) => {
+                                                first_err.lock().get_or_insert(err);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(err) = first_err.into_inner() {
+                            return Err(err);
+                        }
+                        if cancelled_arc.load(Ordering::Acquire) {
+                            return Err(exn::Exn::new(ExecError::cancelled(
+                                "Worker job cancelled",
+                            )));
+                        }
+                        for (k, seg) in results.into_inner() {
+                            segments.insert(k, seg);
                         }
                     }
                     ChunkSource::Store { segments }
@@ -1793,13 +2031,22 @@ pub(super) fn build_stage_exchange_stream_override(
             // that require strict `seq = 0, 1, 2, ...` delivery, so only prefetch multi-producer
             // unordered exchanges.
             let enable_prefetch = spec.producer_addrs.len() > 1
-                && matches!(
-                    &source,
-                    ChunkSource::Worker { retained, .. }
-                        if retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
-                )
+                && match &source {
+                    ChunkSource::Worker { retained, .. } => {
+                        retained.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
+                    }
+                    ChunkSource::Store { segments } => segments
+                        .values()
+                        .any(crate::distributed::packed::Segment::inline),
+                }
                 && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                 && total_chunks >= PREFETCH_MIN_CHUNKS;
+            let chunks = match &source {
+                ChunkSource::Store { segments } => {
+                    committed_chunks_for_store(spec, worker_id, segments)
+                }
+                ChunkSource::Worker { .. } => committed_chunks_rotated(spec, worker_id),
+            };
             let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(CommittedStream {
                 inner: Arc::new(CommittedInner {
                     peers,
@@ -1809,7 +2056,7 @@ pub(super) fn build_stage_exchange_stream_override(
                     source,
                     cancelled: cancelled_arc.clone(),
                     cursor: Mutex::new(CommittedCursor {
-                        chunks: committed_chunks_rotated(spec, worker_id).peekable(),
+                        chunks: chunks.peekable(),
                         encoded: Default::default(),
                         ready: Default::default(),
                         in_flight: 0,
@@ -2323,6 +2570,124 @@ mod replay_tests {
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(7).unwrap();
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn committed_object_store_offset_ordering_and_prefetch_coalesces_contiguous_buckets() {
+        use goose_vector::ShuffleStore;
+
+        use crate::distributed::packed::Publisher;
+        use crate::distributed::packed::Segment;
+
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io = Arc::new(goose_io::IoGlobalContext::default());
+        host.set_extension(io.clone());
+        let _host = host.enter();
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let pool = MemoryPool::new(128 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let frame = |val, rows| {
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(
+                    ScalarValue::Int64(val),
+                    rows,
+                ))],
+            )
+            .unwrap();
+            goose_vector::encode_row_vector_chunk(&[batch])
+        };
+
+        // Two producers each flush 4 buckets in order (0, 1, 2, 3) across 4 flushes.
+        // Worker 0 owns contiguous buckets 0 and 1, separated from the next flush by
+        // large (>64 KiB) payloads in buckets 2 and 3.
+        let mut committed = Vec::new();
+        let mut segments = HashMap::new();
+        for frag in 0u32..2 {
+            let attempt = 20 + u64::from(frag);
+            let mut writer = Publisher::open(&store, 8, attempt, frag as usize, 4, &pool).unwrap();
+            for seq in 0u64..4 {
+                writer
+                    .append(0, seq, frame((frag * 100 + seq as u32) as i64, 2))
+                    .unwrap();
+                writer
+                    .append(1, seq, frame((frag * 100 + 50 + seq as u32) as i64, 3))
+                    .unwrap();
+                writer.append(2, seq, vec![0u8; 40 << 10]).unwrap();
+                writer.append(3, seq, vec![0u8; 40 << 10]).unwrap();
+            }
+            writer.finish().unwrap().publish(vec![1]).unwrap();
+            for b in 0u16..2 {
+                committed.push(ChunkRun {
+                    attempt,
+                    fragment: frag,
+                    bucket: b,
+                    count: 4,
+                });
+            }
+            let seg = Segment::open(&store, 8, committed[committed.len() - 1], &pool).unwrap();
+            segments.insert((attempt, frag), seg);
+        }
+
+        let spec = IncomingExchangeSpec {
+            exchange_id: 1,
+            is_broadcast: false,
+            total_buckets: 4,
+            assigned_buckets: vec![0, 1],
+            skew_slices: vec![],
+            committed,
+            producer_addrs: vec!["w0".into(), "w1".into()],
+        };
+        let chunks = committed_chunks_for_store(&spec, 0, &segments);
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (1, 0),
+                pool: pool.clone(),
+                job: 8,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: true,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Store { segments },
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: chunks.peekable(),
+                    encoded: Default::default(),
+                    ready: Default::default(),
+                    in_flight: 0,
+                    prefetch_in_flight: 0,
+                    delivered: 0,
+                    prefetch_started: false,
+                    prefetch_error: None,
+                }),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+
+        let before = io.shuffle_metrics.snapshot();
+        let mut total_rows = 0usize;
+        let mut batch_count = 0usize;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            total_rows += batch.num_rows;
+            batch_count += 1;
+        }
+        let after = io.shuffle_metrics.snapshot();
+        assert_eq!(batch_count, 16);
+        assert_eq!(total_rows, 2 * 4 * (2 + 3));
+        // Each flush's bucket 0 and bucket 1 are contiguous (0-byte gap) -> 8 coalesced ranges!
+        assert_eq!(after.coalesced_ranges - before.coalesced_ranges, 8);
+        assert_eq!(after.get_requests - before.get_requests, 8);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(8).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
