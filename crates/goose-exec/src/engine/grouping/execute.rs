@@ -425,24 +425,22 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             return Ok(GroupingOutput::Pipeline(source, steps));
         }
     }
-    if let Some(stream) = shuffle_stream {
-        if deferred_fd.is_none()
-            && req.default_groups.is_empty()
-            && keep_dictionaries.is_none()
-            && unique_bypass_fallback.is_none()
-        {
-            if let Some(passthrough) = super::partial::try_bypass_partial_for_shuffle(
-                &agg_exec_inner,
-                &mut dictionaries,
-                req.schema,
-                &mut source,
-                &steps,
-                stream,
-                ctx,
-            )? {
-                steps.push(passthrough);
-                return Ok(GroupingOutput::Pipeline(source, steps));
-            }
+    if shuffle_stream.is_some()
+        && deferred_fd.is_none()
+        && req.default_groups.is_empty()
+        && keep_dictionaries.is_none()
+        && unique_bypass_fallback.is_none()
+    {
+        if let Some(passthrough) = super::partial::try_bypass_partial_for_shuffle(
+            &agg_exec_inner,
+            &mut dictionaries,
+            req.schema,
+            &source,
+            &steps,
+            ctx,
+        )? {
+            steps.push(passthrough);
+            return Ok(GroupingOutput::Pipeline(source, steps));
         }
     }
     let certified_max_groups = if dictionaries.is_empty() && deferred_fd.is_none() {
