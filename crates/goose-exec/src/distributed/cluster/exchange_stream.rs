@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -36,6 +37,7 @@ use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::protocol::PeerLinkFeedback;
 use crate::distributed::DistributedError;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExchangeStreamOverride;
@@ -119,33 +121,200 @@ fn committed_chunks_rotated(
 const LINK_SAMPLE_MIN_WIRE_BYTES: u64 = 256 * 1024;
 /// Maximum wire bytes for a small committed-chunk RPC used to track baseline per-peer RTT.
 const LINK_RTT_MAX_WIRE_BYTES: u64 = 16 * 1024;
-/// Per-driver effective wire throughput below which LZ4 wire compression turns on (~1.92 Gbps).
+/// Baseline per-peer RTT above which cold-start compression seeds ON before any bulk sample
+/// completes (1.5 ms: cleanly above 0.5 ms same-AZ LAN even on a cold first TCP handshake,
+/// and below >= 2 ms cross-AZ WAN links).
+const LINK_RTT_SEED_COMPRESS_NS: u64 = 1_500_000;
+/// Effective wire throughput below which LZ4 wire compression turns on (~1.92 Gbps).
 const LZ4_ENABLE_BELOW_BPS: u64 = 240_000_000;
-/// Per-driver effective wire throughput at or above which LZ4 wire compression turns off (~2.56
-/// Gbps).
+/// Effective wire throughput at or above which LZ4 wire compression turns off (~2.56 Gbps).
 const LZ4_DISABLE_ABOVE_BPS: u64 = 320_000_000;
 /// Upper bound on distinct peer addresses tracked per worker process.
 const MAX_TRACKED_PEERS: usize = 1024;
+/// Upper bound on active `(job, exchange) -> target_addrs` route tables retained per worker.
+const MAX_TRACKED_EXCHANGES: usize = 4096;
+/// Bounded ring of recent bulk transfers used to detect multi-peer NIC incast without
+/// counting idle compute gaps or kernel `SO_SNDBUF` bursts.
+const MAX_BULK_INTERVALS: usize = 128;
+/// Small interval overlap tolerance (2 ms) to absorb inter-RPC feedback/dispatch jitter.
+const OVERLAP_SLACK_NS: i128 = 2_000_000;
+/// Maximum age (5 s) for piggybacked bulk feedback to participate in live incast detection.
+const MAX_FEEDBACK_AGE_NS: u64 = 5_000_000_000;
+
+struct BulkInterval {
+    peer: Arc<str>,
+    start_ns: i128,
+    end_ns: i128,
+    wire_bytes: u64,
+    rx_bps: u64,
+    credited: bool,
+}
+
+struct IncastOutcome {
+    effective_bps: u64,
+    retroactive_peers: Vec<(Arc<str>, u64)>,
+}
 
 #[derive(Default)]
-struct PeerLinkState {
+struct BulkIntervalRing {
+    entries: VecDeque<BulkInterval>,
+}
+
+impl BulkIntervalRing {
+    fn record(&mut self, entry: BulkInterval, incast_agg_min_bps: u64) -> IncastOutcome {
+        if self.entries.len() >= MAX_BULK_INTERVALS {
+            self.entries.pop_front();
+        }
+        let win_start = entry.start_ns.saturating_sub(OVERLAP_SLACK_NS);
+        let win_end = entry.end_ns.saturating_add(OVERLAP_SLACK_NS);
+        let rx_bps = entry.rx_bps;
+        self.entries.push_back(entry);
+
+        let mut overlap_indices = Vec::new();
+        let mut peers: Vec<&str> = Vec::new();
+        let mut max_peer_bps = 0u64;
+        let mut sum_bytes = 0u64;
+        let mut spans = Vec::new();
+        for (idx, iv) in self.entries.iter().enumerate() {
+            if iv.end_ns >= win_start && iv.start_ns <= win_end {
+                overlap_indices.push(idx);
+                if !peers.iter().any(|&p| p == iv.peer.as_ref()) {
+                    peers.push(iv.peer.as_ref());
+                }
+                max_peer_bps = max_peer_bps.max(iv.rx_bps);
+                sum_bytes = sum_bytes.saturating_add(iv.wire_bytes);
+                spans.push((iv.start_ns, iv.end_ns));
+            }
+        }
+        let distinct_peers = peers.len();
+        if distinct_peers <= 1 {
+            return IncastOutcome {
+                effective_bps: rx_bps,
+                retroactive_peers: Vec::new(),
+            };
+        }
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        let mut union_ns: i128 = 0;
+        let mut cur_start = spans[0].0;
+        let mut cur_end = spans[0].1;
+        for &(s, e) in &spans[1..] {
+            if s <= cur_end {
+                cur_end = cur_end.max(e);
+            } else {
+                union_ns = union_ns.saturating_add((cur_end - cur_start).max(0));
+                cur_start = s;
+                cur_end = e;
+            }
+        }
+        union_ns = union_ns
+            .saturating_add((cur_end - cur_start).max(0))
+            .max(1_000);
+        let agg_bps = ((sum_bytes as u128).saturating_mul(1_000_000_000) / (union_ns as u128))
+            .min(u64::MAX as u128) as u64;
+        if agg_bps < incast_agg_min_bps {
+            return IncastOutcome {
+                effective_bps: rx_bps,
+                retroactive_peers: Vec::new(),
+            };
+        }
+
+        let last_idx = self.entries.len() - 1;
+        let mut effective_bps = rx_bps;
+        let mut retroactive_peers = Vec::new();
+        for idx in overlap_indices {
+            let iv = &mut self.entries[idx];
+            if iv.rx_bps.saturating_mul(2) < max_peer_bps {
+                continue;
+            }
+            let fair_bps = iv
+                .rx_bps
+                .saturating_mul(distinct_peers as u64)
+                .min(agg_bps)
+                .max(iv.rx_bps);
+            if idx == last_idx {
+                iv.credited = true;
+                effective_bps = fair_bps;
+            } else if !iv.credited {
+                iv.credited = true;
+                retroactive_peers.push((Arc::clone(&iv.peer), fair_bps));
+            }
+        }
+        IncastOutcome {
+            effective_bps,
+            retroactive_peers,
+        }
+    }
+}
+
+struct PendingFeedback {
+    min_rtt_ns: u64,
+    wire_bytes: u64,
+    xfer_ns: u64,
+    completed_at_ns: i128,
+    consumer_incast_bps: u64,
+}
+
+#[derive(Default)]
+struct InboundPeerState {
+    min_rtt_ns: Option<u64>,
+    pending_feedback: Option<PendingFeedback>,
+    last_seen: u64,
+}
+
+#[derive(Default)]
+struct OutboundPeerState {
     min_rtt_ns: Option<u64>,
     wire_bps_ewma: Option<u64>,
+    bulk_samples: u64,
     compress: bool,
     last_seen: u64,
 }
 
-/// Union of remote committed-chunk fetch intervals and per-peer link bandwidth estimates on one
-/// worker across all drivers.
-#[derive(Default)]
+fn update_min_rtt(slot: &mut Option<u64>, rtt_ns: u64) {
+    if rtt_ns == 0 {
+        return;
+    }
+    *slot = Some(match *slot {
+        None => rtt_ns,
+        Some(prev) if rtt_ns <= prev => rtt_ns,
+        Some(prev) => prev.saturating_add((rtt_ns - prev) / 32),
+    });
+}
+
+fn evict_oldest<V>(map: &mut HashMap<Arc<str>, V>, last_seen: impl Fn(&V) -> u64) {
+    if map.len() < MAX_TRACKED_PEERS {
+        return;
+    }
+    if let Some(oldest) = map
+        .iter()
+        .min_by_key(|(_, st)| last_seen(st))
+        .map(|(k, _)| Arc::clone(k))
+    {
+        map.remove(&oldest);
+    }
+}
+
+/// Union of remote committed-chunk fetch intervals and directional per-peer link bandwidth
+/// estimates on one worker across all drivers.
 pub(super) struct RemoteReads(Mutex<ReadState>);
 
+impl Default for RemoteReads {
+    fn default() -> Self {
+        Self(Mutex::new(ReadState::default()))
+    }
+}
+
 struct ReadState {
+    epoch: fastant::Instant,
     payload: u64,
     active_ns: u64,
     readers: usize,
     since: Option<fastant::Instant>,
-    peers: HashMap<String, PeerLinkState>,
+    inbound_peers: HashMap<Arc<str>, InboundPeerState>,
+    outbound_peers: HashMap<Arc<str>, OutboundPeerState>,
+    inbound_bulk: BulkIntervalRing,
+    outbound_bulk: BulkIntervalRing,
+    exchange_targets: HashMap<(u64, u64), Arc<[Arc<str>]>>,
     peer_clock: u64,
     fallback_compress: bool,
     enable_below_bps: u64,
@@ -155,16 +324,96 @@ struct ReadState {
 impl Default for ReadState {
     fn default() -> Self {
         Self {
+            epoch: fastant::Instant::now(),
             payload: 0,
             active_ns: 0,
             readers: 0,
             since: None,
-            peers: HashMap::new(),
+            inbound_peers: HashMap::new(),
+            outbound_peers: HashMap::new(),
+            inbound_bulk: BulkIntervalRing::default(),
+            outbound_bulk: BulkIntervalRing::default(),
+            exchange_targets: HashMap::new(),
             peer_clock: 0,
             fallback_compress: false,
             enable_below_bps: LZ4_ENABLE_BELOW_BPS,
             disable_above_bps: LZ4_DISABLE_ABOVE_BPS,
         }
+    }
+}
+
+impl ReadState {
+    fn now_ns(&self) -> i128 {
+        self.epoch.elapsed().as_nanos().min(i128::MAX as u128) as i128
+    }
+
+    fn incast_agg_min_bps(&self) -> u64 {
+        self.disable_above_bps.saturating_mul(7) / 4
+    }
+
+    fn next_clock(&mut self) -> u64 {
+        self.peer_clock = self.peer_clock.saturating_add(1);
+        self.peer_clock
+    }
+
+    fn outbound_peer_mut(&mut self, addr: &str) -> &mut OutboundPeerState {
+        let clock = self.next_clock();
+        if !self.outbound_peers.contains_key(addr) {
+            evict_oldest(&mut self.outbound_peers, |st| st.last_seen);
+            self.outbound_peers
+                .insert(Arc::from(addr), OutboundPeerState::default());
+        }
+        let peer = self
+            .outbound_peers
+            .get_mut(addr)
+            .expect("outbound peer inserted above");
+        peer.last_seen = clock;
+        peer
+    }
+
+    fn apply_outbound_bps(&mut self, addr: &str, effective_bps: u64, retroactive: bool) {
+        let enable_below = self.enable_below_bps;
+        let disable_above = self.disable_above_bps;
+        let peer = self.outbound_peer_mut(addr);
+        let ewma = match peer.wire_bps_ewma {
+            None => effective_bps,
+            Some(_) if retroactive && peer.bulk_samples <= 1 => effective_bps,
+            Some(prev) => ((prev as u128 * 3 + effective_bps as u128) / 4) as u64,
+        };
+        if !retroactive {
+            peer.bulk_samples = peer.bulk_samples.saturating_add(1);
+        }
+        peer.wire_bps_ewma = Some(ewma);
+        if ewma < enable_below {
+            peer.compress = true;
+        } else if ewma >= disable_above {
+            peer.compress = false;
+        }
+    }
+
+    fn recompute_fallback(&mut self) {
+        let (mut bulk_sampled, mut bulk_slow) = (0usize, 0usize);
+        let (mut rtt_sampled, mut rtt_slow) = (0usize, 0usize);
+        for st in self.outbound_peers.values() {
+            if st.wire_bps_ewma.is_some() {
+                bulk_sampled += 1;
+                if st.compress {
+                    bulk_slow += 1;
+                }
+            } else if let Some(rtt_ns) = st.min_rtt_ns {
+                rtt_sampled += 1;
+                if rtt_ns > LINK_RTT_SEED_COMPRESS_NS {
+                    rtt_slow += 1;
+                }
+            }
+        }
+        self.fallback_compress = if bulk_sampled > 0 {
+            bulk_slow.saturating_mul(2) >= bulk_sampled
+        } else if rtt_sampled > 0 {
+            rtt_slow.saturating_mul(2) >= rtt_sampled
+        } else {
+            false
+        };
     }
 }
 
@@ -187,12 +436,44 @@ impl RemoteReads {
         )
     }
 
-    /// Records one completed remote committed-chunk pull from `addr`.
+    /// Registers the downstream `target_addrs` for `(job_id, exchange_id)` so incoming
+    /// `ReadCommittedChunk(s)` feedback carrying `route = (exchange_id, sender, receiver)`
+    /// resolves to the consumer's advertised address.
+    pub(super) fn register_exchange_targets(
+        &self,
+        job_id: u64,
+        exchange_id: u64,
+        target_addrs: &[String],
+    ) {
+        if target_addrs.is_empty() {
+            return;
+        }
+        let mut s = self.0.lock();
+        if !s.exchange_targets.contains_key(&(job_id, exchange_id))
+            && s.exchange_targets.len() >= MAX_TRACKED_EXCHANGES
+        {
+            if let Some(&oldest_key) = s.exchange_targets.keys().min() {
+                s.exchange_targets.remove(&oldest_key);
+            }
+        }
+        let addrs: Arc<[Arc<str>]> = target_addrs.iter().map(|a| Arc::from(a.as_str())).collect();
+        s.exchange_targets.insert((job_id, exchange_id), addrs);
+    }
+
+    /// Drops exchange target mappings associated with a completed or cancelled job.
+    pub(super) fn clear_job_targets(&self, job_id: u64) {
+        self.0
+            .lock()
+            .exchange_targets
+            .retain(|&(job, _), _| job != job_id);
+    }
+
+    /// Records one completed remote committed-chunk pull from `addr` on the consumer side.
     ///
-    /// Committed chunks are already materialized in the producer's retained store, so `elapsed_ns`
-    /// reflects network transfer + baseline RTT without producer compute stalls. Measuring actual
-    /// `wire_bytes` rather than uncompressed bytes prevents LZ4 enablement from feeding back into
-    /// the bandwidth estimate.
+    /// Updates symmetric per-peer baseline RTT (for cold-start RTT seeding) and queues
+    /// directional link feedback to piggyback on the consumer's next `ReadCommittedChunk(s)`
+    /// request back to `addr`. Inbound pull throughput never directly sets outbound
+    /// compression so asymmetric egress-capped links cannot invert decisions.
     pub(super) fn record_peer_transfer(
         &self,
         addr: &str,
@@ -201,6 +482,26 @@ impl RemoteReads {
         elapsed_ns: u64,
     ) {
         let mut s = self.0.lock();
+        let now_ns = s.now_ns();
+        self.record_peer_transfer_locked(
+            &mut s,
+            addr,
+            payload_bytes,
+            wire_bytes,
+            elapsed_ns,
+            now_ns,
+        );
+    }
+
+    fn record_peer_transfer_locked(
+        &self,
+        s: &mut ReadState,
+        addr: &str,
+        payload_bytes: u64,
+        wire_bytes: u64,
+        elapsed_ns: u64,
+        now_ns: i128,
+    ) {
         s.payload += payload_bytes;
         if elapsed_ns == 0 {
             return;
@@ -210,67 +511,206 @@ impl RemoteReads {
         if !is_rtt_sample && !is_bulk_sample {
             return;
         }
-        s.peer_clock = s.peer_clock.saturating_add(1);
-        let clock = s.peer_clock;
-        if !s.peers.contains_key(addr) && s.peers.len() >= MAX_TRACKED_PEERS {
-            if let Some(oldest) = s
-                .peers
-                .iter()
-                .min_by_key(|(_, st)| st.last_seen)
-                .map(|(k, _)| k.clone())
-            {
-                s.peers.remove(&oldest);
+        let clock = s.next_clock();
+        let peer_key: Arc<str> = if let Some((k, _)) = s.inbound_peers.get_key_value(addr) {
+            Arc::clone(k)
+        } else {
+            evict_oldest(&mut s.inbound_peers, |st| st.last_seen);
+            let k: Arc<str> = Arc::from(addr);
+            s.inbound_peers
+                .insert(Arc::clone(&k), InboundPeerState::default());
+            k
+        };
+        let min_rtt_ns = {
+            let peer = s
+                .inbound_peers
+                .get_mut(peer_key.as_ref())
+                .expect("inbound peer inserted above");
+            peer.last_seen = clock;
+            if is_rtt_sample {
+                update_min_rtt(&mut peer.min_rtt_ns, elapsed_ns);
             }
-        }
-        let peer = s.peers.entry(addr.to_string()).or_default();
-        peer.last_seen = clock;
+            peer.min_rtt_ns.unwrap_or(0)
+        };
         if is_rtt_sample {
-            peer.min_rtt_ns = Some(match peer.min_rtt_ns {
-                None => elapsed_ns,
-                Some(prev) if elapsed_ns <= prev => elapsed_ns,
-                Some(prev) => prev.saturating_add((elapsed_ns - prev) / 32),
-            });
-        }
-        if is_bulk_sample {
-            let rtt_ns = peer.min_rtt_ns.unwrap_or(0).min(elapsed_ns / 2);
-            let xfer_ns = elapsed_ns.saturating_sub(rtt_ns).max(1_000);
-            let sample_bps = ((wire_bytes as u128).saturating_mul(1_000_000_000)
-                / (xfer_ns as u128))
-                .min(u64::MAX as u128) as u64;
-            let ewma = match peer.wire_bps_ewma {
-                None => sample_bps,
-                Some(prev) => ((prev as u128 * 3 + sample_bps as u128) / 4) as u64,
-            };
-            let enable_below = s.enable_below_bps;
-            let disable_above = s.disable_above_bps;
-            let peer = s.peers.get_mut(addr).expect("peer inserted above");
-            peer.wire_bps_ewma = Some(ewma);
-            if ewma < enable_below {
-                peer.compress = true;
-            } else if ewma >= disable_above {
-                peer.compress = false;
-            }
-            let (mut sampled, mut slow) = (0usize, 0usize);
-            for st in s.peers.values() {
-                if st.wire_bps_ewma.is_some() {
-                    sampled += 1;
-                    if st.compress {
-                        slow += 1;
+            // RTT is symmetric across `self <-> addr`; record it on the outbound peer table
+            // so fresh clusters with high-RTT links (> 1.5 ms) seed compression before any
+            // bulk stage completes.
+            update_min_rtt(&mut s.outbound_peer_mut(addr).min_rtt_ns, elapsed_ns);
+            s.recompute_fallback();
+            if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
+                match &mut peer.pending_feedback {
+                    Some(pf) => pf.min_rtt_ns = min_rtt_ns,
+                    None => {
+                        peer.pending_feedback = Some(PendingFeedback {
+                            min_rtt_ns,
+                            wire_bytes: 0,
+                            xfer_ns: 0,
+                            completed_at_ns: now_ns,
+                            consumer_incast_bps: 0,
+                        });
                     }
                 }
             }
-            s.fallback_compress = sampled > 0 && slow.saturating_mul(2) >= sampled;
+        }
+        if is_bulk_sample {
+            let rtt_ns = min_rtt_ns.min(elapsed_ns / 2);
+            let xfer_ns = elapsed_ns.saturating_sub(rtt_ns).max(1_000);
+            let rx_bps = ((wire_bytes as u128).saturating_mul(1_000_000_000) / (xfer_ns as u128))
+                .min(u64::MAX as u128) as u64;
+            let incast_min = s.incast_agg_min_bps();
+            let outcome = s.inbound_bulk.record(
+                BulkInterval {
+                    peer: Arc::clone(&peer_key),
+                    start_ns: now_ns.saturating_sub(xfer_ns as i128),
+                    end_ns: now_ns,
+                    wire_bytes,
+                    rx_bps,
+                    credited: false,
+                },
+                incast_min,
+            );
+            let consumer_incast_bps = if outcome.effective_bps > rx_bps {
+                outcome.effective_bps
+            } else {
+                0
+            };
+            if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
+                peer.pending_feedback = Some(PendingFeedback {
+                    min_rtt_ns,
+                    wire_bytes,
+                    xfer_ns,
+                    completed_at_ns: now_ns,
+                    consumer_incast_bps,
+                });
+            }
         }
     }
 
+    /// Takes pending consumer-observed feedback for `addr` to piggyback on the next
+    /// `ReadCommittedChunk(s)` request to that producer.
+    pub(super) fn take_feedback(&self, addr: &str) -> Option<PeerLinkFeedback> {
+        let mut s = self.0.lock();
+        let now_ns = s.now_ns();
+        let pf = s.inbound_peers.get_mut(addr)?.pending_feedback.take()?;
+        let age_ns = now_ns
+            .saturating_sub(pf.completed_at_ns)
+            .max(0)
+            .min(u64::MAX as i128) as u64;
+        Some(PeerLinkFeedback {
+            min_rtt_ns: pf.min_rtt_ns,
+            wire_bytes: pf.wire_bytes,
+            xfer_ns: pf.xfer_ns,
+            age_ns,
+            consumer_incast_bps: pf.consumer_incast_bps,
+        })
+    }
+
+    /// Records consumer-reported outbound delivery feedback on the producer side using the
+    /// registered `(job_id, exchange_id, receiver_id)` target address.
+    pub(super) fn record_outbound_feedback_for_route(
+        &self,
+        job_id: u64,
+        exchange_id: u64,
+        receiver_id: u32,
+        fb: PeerLinkFeedback,
+    ) {
+        let mut s = self.0.lock();
+        let Some(addr) = s
+            .exchange_targets
+            .get(&(job_id, exchange_id))
+            .and_then(|targets| targets.get(receiver_id as usize))
+            .cloned()
+        else {
+            return;
+        };
+        let now_ns = s.now_ns();
+        self.record_outbound_feedback_locked(&mut s, &addr, fb, now_ns);
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_outbound_feedback_at(
+        &self,
+        addr: &str,
+        fb: PeerLinkFeedback,
+        now_ns: i128,
+    ) {
+        let mut s = self.0.lock();
+        self.record_outbound_feedback_locked(&mut s, addr, fb, now_ns);
+    }
+
+    fn record_outbound_feedback_locked(
+        &self,
+        s: &mut ReadState,
+        addr: &str,
+        fb: PeerLinkFeedback,
+        now_ns: i128,
+    ) {
+        if fb.min_rtt_ns > 0 {
+            update_min_rtt(&mut s.outbound_peer_mut(addr).min_rtt_ns, fb.min_rtt_ns);
+        }
+        if fb.wire_bytes >= LINK_SAMPLE_MIN_WIRE_BYTES && fb.xfer_ns > 0 {
+            let rx_bps = ((fb.wire_bytes as u128).saturating_mul(1_000_000_000)
+                / (fb.xfer_ns as u128))
+                .min(u64::MAX as u128) as u64;
+            if fb.age_ns <= MAX_FEEDBACK_AGE_NS {
+                let rtt_half = (fb.min_rtt_ns / 2) as i128;
+                let end_ns = now_ns
+                    .saturating_sub(fb.age_ns as i128)
+                    .saturating_sub(rtt_half);
+                let start_ns = end_ns.saturating_sub(fb.xfer_ns as i128);
+                let peer_key: Arc<str> = if let Some((k, _)) = s.outbound_peers.get_key_value(addr)
+                {
+                    Arc::clone(k)
+                } else {
+                    Arc::from(addr)
+                };
+                let incast_min = s.incast_agg_min_bps();
+                let outcome = s.outbound_bulk.record(
+                    BulkInterval {
+                        peer: peer_key,
+                        start_ns,
+                        end_ns,
+                        wire_bytes: fb.wire_bytes,
+                        rx_bps,
+                        credited: false,
+                    },
+                    incast_min,
+                );
+                let effective_bps = outcome
+                    .effective_bps
+                    .max(fb.consumer_incast_bps)
+                    .max(rx_bps);
+                s.apply_outbound_bps(addr, effective_bps, false);
+                for (other_peer, other_bps) in outcome.retroactive_peers {
+                    s.apply_outbound_bps(&other_peer, other_bps, true);
+                }
+            } else if s
+                .outbound_peers
+                .get(addr)
+                .is_none_or(|p| p.wire_bps_ewma.is_none())
+            {
+                let effective_bps = rx_bps.max(fb.consumer_incast_bps);
+                s.apply_outbound_bps(addr, effective_bps, false);
+            }
+        }
+        s.recompute_fallback();
+    }
+
     /// Returns whether adaptive wire compression should be enabled when sending to `addr`.
-    /// Defaults to `false` before any bulk remote pull has completed so fast links pay no
-    /// cold-start compression penalty.
+    ///
+    /// Precedence:
+    /// 1. Measured outbound delivery throughput (`self -> addr`, incast-adjusted).
+    /// 2. Cold-start RTT seed (`min_rtt_ns > 1.5 ms` seeds ON; `<= 1.5 ms` stays OFF).
+    /// 3. Majority fallback across already-sampled peers (defaults to `false` on cold start).
     pub(super) fn should_compress_peer(&self, addr: &str) -> bool {
         let s = self.0.lock();
-        if let Some(peer) = s.peers.get(addr) {
+        if let Some(peer) = s.outbound_peers.get(addr) {
             if peer.wire_bps_ewma.is_some() {
                 return peer.compress;
+            }
+            if let Some(rtt_ns) = peer.min_rtt_ns {
+                return rtt_ns > LINK_RTT_SEED_COMPRESS_NS;
             }
         }
         s.fallback_compress
@@ -278,7 +718,11 @@ impl RemoteReads {
 
     #[cfg(test)]
     pub(super) fn peer_wire_bps(&self, addr: &str) -> Option<u64> {
-        self.0.lock().peers.get(addr).and_then(|p| p.wire_bps_ewma)
+        self.0
+            .lock()
+            .outbound_peers
+            .get(addr)
+            .and_then(|p| p.wire_bps_ewma)
     }
 
     #[cfg(test)]
@@ -354,6 +798,7 @@ impl ChunkSource {
                     attempt: run.attempt,
                     bucket: run.bucket,
                     seq,
+                    feedback: reads.take_feedback(addr),
                 };
                 let _read = reads.begin();
                 let clock = peer.and_then(|_| shuffle::cpu_now());
@@ -423,12 +868,14 @@ impl ChunkSource {
                     attempt,
                     bucket,
                     seq,
+                    feedback: reads.take_feedback(addr),
                 }
             } else {
                 WireMessage::ReadCommittedChunks {
                     route,
                     job,
                     keys: remaining.to_vec(),
+                    feedback: reads.take_feedback(addr),
                 }
             };
             let _read = reads.begin();
@@ -798,7 +1245,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 let peer = inner.peers.get(&fragment);
                 match inner.source.read_remote_batch(
                     inner.job,
-                    peer.map(|_| (inner.route.0, fragment, inner.route.1)),
+                    Some((inner.route.0, fragment, inner.route.1)),
                     peer,
                     fragment,
                     &keys,
@@ -841,7 +1288,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 let peer = inner.peers.get(&run.fragment);
                 match inner.source.read(
                     inner.job,
-                    peer.map(|_| (inner.route.0, run.fragment, inner.route.1)),
+                    Some((inner.route.0, run.fragment, inner.route.1)),
                     peer,
                     run,
                     seq,
@@ -996,7 +1443,7 @@ impl ExchangeBatchStream for CommittedStream {
                         .source
                         .read_remote_batch(
                             inner.job,
-                            peer.map(|_| (inner.route.0, fragment, inner.route.1)),
+                            Some((inner.route.0, fragment, inner.route.1)),
                             peer,
                             fragment,
                             &keys,
@@ -1025,7 +1472,7 @@ impl ExchangeBatchStream for CommittedStream {
                     }
                     inner.source.read(
                         inner.job,
-                        peer.map(|_| (inner.route.0, fragment, inner.route.1)),
+                        Some((inner.route.0, fragment, inner.route.1)),
                         peer,
                         run,
                         seq,
@@ -2159,7 +2606,7 @@ mod replay_tests {
     }
 
     #[test]
-    fn remote_reads_adaptive_lz4_tracks_per_peer_bandwidth_rtt_and_hysteresis() {
+    fn remote_reads_adaptive_lz4_tracks_directional_outbound_rtt_seed_and_hysteresis() {
         let reads = RemoteReads::default();
         let fast_peer = "10.0.1.10:9001";
         let slow_peer = "10.0.2.20:9001";
@@ -2168,47 +2615,120 @@ mod replay_tests {
         // Cold start defaults to uncompressed so fast links pay no initial penalty.
         assert!(!reads.should_compress_peer(fast_peer));
         assert!(!reads.should_compress_peer(slow_peer));
+        assert!(!reads.should_compress_peer(unseen_peer));
 
-        // Small RTT-only pulls (<= 16 KiB) record baseline RTT without flipping compression on.
-        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 500_000); // 0.5 ms RTT
-        reads.record_peer_transfer(slow_peer, 1_024, 1_033, 5_000_000); // 5.0 ms RTT
+        // Small RTT-only pulls (<= 16 KiB) seed high-RTT (> 1.5 ms) peers ON immediately
+        // while keeping same-AZ LAN (0.5 ms, even cold TCP 1.15 ms) OFF.
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 1_150_000); // cold 10G LAN 1st RPC
         assert!(!reads.should_compress_peer(fast_peer));
-        assert!(!reads.should_compress_peer(slow_peer));
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 540_000); // warm 0.54 ms RTT
+        assert!(!reads.should_compress_peer(fast_peer));
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, 2_110_000); // 2.11 ms cross-AZ RTT
+        assert!(reads.should_compress_peer(slow_peer));
+        // Majority of RTT-seeded peers (1 of 2 => slow*2 >= sampled) sets fallback ON until
+        // bulk outbound observations arrive.
+        assert!(reads.should_compress_peer(unseen_peer));
 
-        // Fast peer: 512 KiB in 950 us with 500 us RTT => 450 us wire time => ~1.16 GB/s => OFF.
-        reads.record_peer_transfer(fast_peer, 512 * 1024, 512 * 1024 + 9, 950_000);
+        // Reverse-direction inbound bulk pulls NEVER override outbound compression decisions:
+        // pulling fast from `slow_peer` (asymmetric egress-capped peer) must not flip our
+        // outbound decision for `slow_peer` OFF.
+        reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 1_500_000);
+        assert!(reads.should_compress_peer(slow_peer));
+        assert!(reads.peer_wire_bps(slow_peer).is_none());
+        // The consumer queues bulk feedback to piggyback on the next pull to `slow_peer`.
+        let fb = reads
+            .take_feedback(slow_peer)
+            .expect("bulk feedback queued for producer");
+        assert_eq!(fb.wire_bytes, 1024 * 1024 + 9);
+        assert!(reads.take_feedback(slow_peer).is_none());
+
+        // Producer receives directional outbound feedback for `self -> fast_peer` (~1.16 GB/s)
+        // and `self -> slow_peer` (~125 MB/s).
+        reads.record_outbound_feedback_at(
+            fast_peer,
+            PeerLinkFeedback {
+                min_rtt_ns: 540_000,
+                wire_bytes: 512 * 1024,
+                xfer_ns: 450_000,
+                age_ns: 0,
+                consumer_incast_bps: 0,
+            },
+            10_000_000,
+        );
         assert!(!reads.should_compress_peer(fast_peer));
 
-        // Slow peer: 1 MiB in 13.4 ms with 5.0 ms RTT => 8.4 ms wire time => ~125 MB/s => ON.
-        reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 13_400_000);
+        reads.record_outbound_feedback_at(
+            slow_peer,
+            PeerLinkFeedback {
+                min_rtt_ns: 2_110_000,
+                wire_bytes: 1024 * 1024,
+                xfer_ns: 8_400_000,
+                age_ns: 0,
+                consumer_incast_bps: 0,
+            },
+            30_000_000,
+        );
         assert!(reads.should_compress_peer(slow_peer));
         // Mixed topology: fast peer remains uncompressed independently of slow peer.
         assert!(!reads.should_compress_peer(fast_peer));
 
-        // No feedback loop once LZ4 shrinks chunks on the slow peer: wire bytes (300 KiB) in
-        // 7.4 ms with 5.0 ms RTT => 2.4 ms wire => ~128 MB/s => stays ON.
-        for _ in 0..8 {
-            reads.record_peer_transfer(slow_peer, 300 * 1024, 300 * 1024 + 9, 7_400_000);
+        // No feedback loop once LZ4 shrinks chunks on the slow peer: 300 KiB in 2.4 ms =>
+        // ~128 MB/s => stays ON.
+        for i in 0..8i128 {
+            reads.record_outbound_feedback_at(
+                slow_peer,
+                PeerLinkFeedback {
+                    min_rtt_ns: 2_110_000,
+                    wire_bytes: 300 * 1024,
+                    xfer_ns: 2_400_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                50_000_000 + i * 20_000_000,
+            );
         }
         assert!(reads.should_compress_peer(slow_peer));
 
-        // Hysteresis band [240 MB/s, 320 MB/s] preserves prior state on both peers.
-        // Push slow peer EWMA into ~280 MB/s: should stay ON until >= 320 MB/s.
-        for _ in 0..16 {
-            // 1 MiB in 8.75 ms with 5 ms RTT => 3.75 ms wire => ~280 MB/s.
-            reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 8_750_000);
+        // Hysteresis band [240 MB/s, 320 MB/s] preserves prior state on slow peer (~280 MB/s).
+        for i in 0..16i128 {
+            reads.record_outbound_feedback_at(
+                slow_peer,
+                PeerLinkFeedback {
+                    min_rtt_ns: 2_110_000,
+                    wire_bytes: 1024 * 1024,
+                    xfer_ns: 3_750_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                300_000_000 + i * 20_000_000,
+            );
         }
         assert!(reads.should_compress_peer(slow_peer));
 
-        // Recovery: if slow peer speeds up to ~600 MB/s, EWMA crosses >= 320 MB/s and turns OFF.
-        for _ in 0..8 {
-            // 2 MiB in 8.5 ms with 5 ms RTT => 3.5 ms wire => ~600 MB/s.
-            reads.record_peer_transfer(slow_peer, 2 * 1024 * 1024, 2 * 1024 * 1024 + 9, 8_500_000);
+        // Recovery: if outbound speed rises to ~600 MB/s, EWMA crosses >= 320 MB/s -> OFF,
+        // overriding the earlier > 1.5 ms RTT seed.
+        for i in 0..8i128 {
+            reads.record_outbound_feedback_at(
+                slow_peer,
+                PeerLinkFeedback {
+                    min_rtt_ns: 2_110_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 3_500_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                700_000_000 + i * 20_000_000,
+            );
         }
         assert!(!reads.should_compress_peer(slow_peer));
         assert!(!reads.should_compress_peer(unseen_peer));
 
-        // Bounded peer map: tracking more than MAX_TRACKED_PEERS evicts stale entries.
+        // Bounded peer maps and exchange target cleanup.
+        reads.register_exchange_targets(99, 1, &[fast_peer.into(), slow_peer.into()]);
+        assert_eq!(reads.0.lock().exchange_targets.len(), 1);
+        reads.clear_job_targets(99);
+        assert!(reads.0.lock().exchange_targets.is_empty());
+
         for i in 0..(MAX_TRACKED_PEERS + 32) {
             reads.record_peer_transfer(
                 &format!("10.9.{}.{}:9001", i / 256, i % 256),
@@ -2217,6 +2737,137 @@ mod replay_tests {
                 500_000,
             );
         }
-        assert!(reads.0.lock().peers.len() <= MAX_TRACKED_PEERS);
+        assert!(reads.0.lock().inbound_peers.len() <= MAX_TRACKED_PEERS);
+        assert!(reads.0.lock().outbound_peers.len() <= MAX_TRACKED_PEERS);
+    }
+
+    #[test]
+    fn remote_reads_incast_distinguishes_10g_all_to_all_from_1g_and_mixed_slow_peers() {
+        // 1. 7-way all-to-all incast on a 10 Gbps (1,164 MB/s) LAN: Each of 7 peers receives 2 MiB
+        //    over ~12.6 ms (~166 MB/s < 240 MB/s per peer), reported with staggered arrivals and a
+        //    400 ms consumer compute pause (`age_ns`). Aggregate producer egress is ~1,164 MB/s >=
+        //    560 MB/s => all 7 peers MUST stay OFF.
+        let lan10g = RemoteReads::default();
+        let peers: Vec<String> = (1..=7).map(|i| format!("10.0.1.{i}:9001")).collect();
+        for (i, p) in peers.iter().enumerate() {
+            lan10g.record_outbound_feedback_at(
+                p,
+                PeerLinkFeedback {
+                    min_rtt_ns: 540_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 12_600_000,
+                    age_ns: 400_000_000,
+                    consumer_incast_bps: 0,
+                },
+                500_000_000 + (i as i128) * 500_000,
+            );
+        }
+        for p in &peers {
+            assert!(
+                !lan10g.should_compress_peer(p),
+                "10G LAN 7-way incast must keep {p} uncompressed (ewma={:?})",
+                lan10g.peer_wire_bps(p)
+            );
+        }
+
+        // 2. 7-way all-to-all incast on a 1 Gbps (118 MB/s) host: Each peer receives 2 MiB over 120
+        //    ms (~17.5 MB/s), aggregate = 122 MB/s < 560 MB/s. All 7 peers MUST compress.
+        let wan1g = RemoteReads::default();
+        for (i, p) in peers.iter().enumerate() {
+            wan1g.record_outbound_feedback_at(
+                p,
+                PeerLinkFeedback {
+                    min_rtt_ns: 2_110_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 120_000_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                200_000_000 + (i as i128) * 1_000_000,
+            );
+        }
+        for p in &peers {
+            assert!(
+                wan1g.should_compress_peer(p),
+                "1G 7-way incast must compress {p}"
+            );
+        }
+
+        // 3. Adversarial sequential 1G pulls: 7 peers pull 2 MiB sequentially (non-overlapping, 17
+        //    ms each, 118 MB/s each) within 119 ms. Interval union grows with sequential spans, so
+        //    aggregate stays 118 MB/s < 560 MB/s => all 7 peers MUST compress.
+        let seq1g = RemoteReads::default();
+        for (i, p) in peers.iter().enumerate() {
+            seq1g.record_outbound_feedback_at(
+                p,
+                PeerLinkFeedback {
+                    min_rtt_ns: 500_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 17_700_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                100_000_000 + ((i + 1) as i128) * 17_700_000,
+            );
+        }
+        for p in &peers {
+            assert!(
+                seq1g.should_compress_peer(p),
+                "1G sequential pulls must not fake incast on {p}"
+            );
+        }
+
+        // 4. Mixed 10G producer serving 3 fast 10G peers (~340 MB/s each) + 1 slow 1G receiver
+        //    (~118 MB/s) concurrently: aggregate is ~1,138 MB/s, but the slow peer's share is <
+        //    max_peer_bps / 2 (118 * 2 < 340) => fast peers stay OFF, slow peer MUST compress.
+        let mixed = RemoteReads::default();
+        for i in 1..=3 {
+            mixed.record_outbound_feedback_at(
+                &format!("10.0.1.{i}:9001"),
+                PeerLinkFeedback {
+                    min_rtt_ns: 540_000,
+                    wire_bytes: 4 * 1024 * 1024,
+                    xfer_ns: 12_300_000, // ~341 MB/s
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                100_000_000,
+            );
+        }
+        mixed.record_outbound_feedback_at(
+            "10.0.2.5:9001",
+            PeerLinkFeedback {
+                min_rtt_ns: 1_320_000,
+                wire_bytes: 1_400_000,
+                xfer_ns: 12_300_000, // ~114 MB/s
+                age_ns: 0,
+                consumer_incast_bps: 0,
+            },
+            100_000_000,
+        );
+        for i in 1..=3 {
+            assert!(!mixed.should_compress_peer(&format!("10.0.1.{i}:9001")));
+        }
+        assert!(mixed.should_compress_peer("10.0.2.5:9001"));
+
+        // 5. 10G producer serving ONLY 4 slow 1G receivers concurrently (118 MB/s each, aggregate =
+        //    472 MB/s < 560 MB/s): NIC is not saturated => all 4 slow peers compress.
+        let four_slow = RemoteReads::default();
+        for i in 5..=8 {
+            four_slow.record_outbound_feedback_at(
+                &format!("10.0.2.{i}:9001"),
+                PeerLinkFeedback {
+                    min_rtt_ns: 1_320_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 17_700_000, // ~118 MB/s
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                100_000_000,
+            );
+        }
+        for i in 5..=8 {
+            assert!(four_slow.should_compress_peer(&format!("10.0.2.{i}:9001")));
+        }
     }
 }

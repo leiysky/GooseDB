@@ -412,6 +412,43 @@ impl ShuffleStreamId {
     }
 }
 
+/// Consumer-observed link measurement piggybacked on committed-chunk pulls so the producer
+/// decides outbound compression from true `producer -> consumer` delivery throughput (immune
+/// to kernel `SO_SNDBUF` buffering) rather than reverse-direction pulls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLinkFeedback {
+    /// Baseline per-peer RTT observed by the consumer in nanoseconds (`0` if unknown).
+    pub min_rtt_ns: u64,
+    /// Actual wire bytes of the last un-reported bulk pull (`0` for RTT-only feedback).
+    pub wire_bytes: u64,
+    /// RTT-adjusted wire transfer duration in nanoseconds.
+    pub xfer_ns: u64,
+    /// Monotonic time elapsed on the consumer since that bulk pull finished.
+    pub age_ns: u64,
+    /// Consumer-side incast-adjusted ingress rate (B/s) when saturated (`0` if not incast).
+    pub consumer_incast_bps: u64,
+}
+
+impl PeerLinkFeedback {
+    fn write(self, w: &mut BufWriter) {
+        w.u64(self.min_rtt_ns);
+        w.u64(self.wire_bytes);
+        w.u64(self.xfer_ns);
+        w.u64(self.age_ns);
+        w.u64(self.consumer_incast_bps);
+    }
+
+    fn read(r: &mut BufReader<'_>) -> exn::Result<Self, DistributedError> {
+        Ok(Self {
+            min_rtt_ns: r.u64()?,
+            wire_bytes: r.u64()?,
+            xfer_ns: r.u64()?,
+            age_ns: r.u64()?,
+            consumer_incast_bps: r.u64()?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum WireMessage {
     Authenticate {
@@ -535,6 +572,7 @@ pub enum WireMessage {
         attempt: u64,
         bucket: u16,
         seq: u64,
+        feedback: Option<PeerLinkFeedback>,
     },
     CommittedChunk {
         bytes: ChunkPayload,
@@ -543,6 +581,7 @@ pub enum WireMessage {
         route: Option<(u64, u32, u32)>,
         job: u64,
         keys: Vec<(u64, u16, u64)>,
+        feedback: Option<PeerLinkFeedback>,
     },
     CommittedChunks {
         chunks: Vec<ChunkPayload>,
@@ -1690,6 +1729,7 @@ impl WireMessage {
                 attempt,
                 bucket,
                 seq,
+                feedback,
             } => {
                 w.u8(Self::READ_COMMITTED_CHUNK_TAG);
                 w.write_opt(*route, |w, (e, s, d)| {
@@ -1701,12 +1741,18 @@ impl WireMessage {
                 w.u64(*attempt);
                 w.u16(*bucket);
                 w.u64(*seq);
+                w.write_opt(*feedback, |w, fb| fb.write(w));
             }
             WireMessage::CommittedChunk { bytes } => {
                 w.u8(Self::COMMITTED_CHUNK_TAG);
                 w.bytes(bytes);
             }
-            WireMessage::ReadCommittedChunks { route, job, keys } => {
+            WireMessage::ReadCommittedChunks {
+                route,
+                job,
+                keys,
+                feedback,
+            } => {
                 w.u8(Self::READ_COMMITTED_CHUNKS_TAG);
                 w.write_opt(*route, |w, (e, s, d)| {
                     w.u64(e);
@@ -1720,6 +1766,7 @@ impl WireMessage {
                     w.u16(bucket);
                     w.u64(seq);
                 }
+                w.write_opt(*feedback, |w, fb| fb.write(w));
             }
             WireMessage::CommittedChunks { chunks, .. } => {
                 w.u8(Self::COMMITTED_CHUNKS_TAG);
@@ -2109,6 +2156,7 @@ impl WireMessage {
                 attempt: r.u64()?,
                 bucket: r.u16()?,
                 seq: r.u64()?,
+                feedback: r.read_opt(PeerLinkFeedback::read)?,
             }),
             Self::COMMITTED_CHUNK_TAG => Ok(WireMessage::CommittedChunk {
                 bytes: r.bytes()?.into(),
@@ -2122,7 +2170,13 @@ impl WireMessage {
                 for _ in 0..count {
                     keys.push((r.u64()?, r.u16()?, r.u64()?));
                 }
-                Ok(WireMessage::ReadCommittedChunks { route, job, keys })
+                let feedback = r.read_opt(PeerLinkFeedback::read)?;
+                Ok(WireMessage::ReadCommittedChunks {
+                    route,
+                    job,
+                    keys,
+                    feedback,
+                })
             }
             Self::COMMITTED_CHUNKS_TAG => {
                 // Each chunk carries at least its u32 length prefix.

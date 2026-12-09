@@ -433,6 +433,7 @@ mod codec {
                 route: Some((1, 2, 3)),
                 job: 4,
                 keys: vec![(1, 2, 3), (4, 5, 6)],
+                feedback: None,
             },
             WireMessage::RestoreExchangeChunks {
                 job_id: 1,

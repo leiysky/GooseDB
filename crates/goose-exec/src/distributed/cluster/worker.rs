@@ -607,6 +607,7 @@ fn dispatch_worker_request(
             let profile = state.inbox.shuffle_profile(job_id);
             let drained = state.inbox.clear(job_id);
             state.retained.clear(job_id);
+            state.reads.clear_job_targets(job_id);
             clear_credit_connections(job_id);
             drained.map_or_else(wire_err, |()| {
                 if matches!(msg, WireMessage::ClearJob { .. }) {
@@ -639,7 +640,13 @@ fn dispatch_worker_request(
             attempt,
             bucket,
             seq,
+            feedback,
         } => {
+            if let (Some((exchange, _, receiver)), Some(fb)) = (route, feedback) {
+                state
+                    .reads
+                    .record_outbound_feedback_for_route(job, exchange, receiver, fb);
+            }
             let peer = route.and_then(|(exchange, sender, receiver)| {
                 state.inbox.shuffle_profile(job).map(|recorder| {
                     recorder.peer(crate::metrics::shuffle::ShuffleEdge {
@@ -664,7 +671,17 @@ fn dispatch_worker_request(
                 Err(e) => wire_err(e),
             }
         }
-        WireMessage::ReadCommittedChunks { route, job, keys } => {
+        WireMessage::ReadCommittedChunks {
+            route,
+            job,
+            keys,
+            feedback,
+        } => {
+            if let (Some((exchange, _, receiver)), Some(fb)) = (route, feedback) {
+                state
+                    .reads
+                    .record_outbound_feedback_for_route(job, exchange, receiver, fb);
+            }
             const MAX_REMOTE_BATCH_CHUNKS: usize = 64;
             const MAX_REMOTE_BATCH_BYTES: usize = 4 << 20;
             let peer = route.and_then(|(exchange, sender, receiver)| {
@@ -1346,6 +1363,9 @@ fn execute_worker_shuffle(
         }
         Ok(())
     };
+    state
+        .reads
+        .register_exchange_targets(job_id, out.exchange_id, &out.target_addrs);
     let peer_compress = |addr: &str| state.reads.should_compress_peer(addr);
     let (mut profile, bucket_stats, sealed) = with_streaming_shuffle_with_transport(
         out,

@@ -256,12 +256,14 @@ fn run_client_once(
                         attempt: 1,
                         bucket: wid as u16,
                         seq: iter as u64,
+                        feedback: None,
                     }
                 } else {
                     WireMessage::ReadCommittedChunks {
                         route: None,
                         job: 1,
                         keys: keys.clone(),
+                        feedback: None,
                     }
                 };
                 let s = Instant::now();

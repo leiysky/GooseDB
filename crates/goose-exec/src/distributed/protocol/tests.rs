@@ -1023,18 +1023,47 @@ fn claimed_collection_counts_reserve_at_most_the_remaining_payload() {
 
     // Fixed-width chunk keys are 18 bytes each; a count the payload cannot hold is rejected.
     let keys = vec![(3, 1, 7), (3, 2, 8)];
+    let fb = crate::distributed::protocol::PeerLinkFeedback {
+        min_rtt_ns: 2_100_000,
+        wire_bytes: 524_288,
+        xfer_ns: 4_200_000,
+        age_ns: 500_000,
+        consumer_incast_bps: 720_000_000,
+    };
     let encoded = WireMessage::ReadCommittedChunks {
         route: None,
         job: 9,
         keys: keys.clone(),
+        feedback: Some(fb),
     }
     .encode();
-    let WireMessage::ReadCommittedChunks { keys: decoded, .. } =
-        WireMessage::decode(&encoded).unwrap()
+    let WireMessage::ReadCommittedChunks {
+        keys: decoded,
+        feedback: decoded_fb,
+        ..
+    } = WireMessage::decode(&encoded).unwrap()
     else {
         unreachable!()
     };
     assert_eq!(decoded, keys);
+    assert_eq!(decoded_fb, Some(fb));
+    let single = WireMessage::ReadCommittedChunk {
+        route: Some((4, 1, 2)),
+        job: 9,
+        attempt: 3,
+        bucket: 1,
+        seq: 7,
+        feedback: Some(fb),
+    }
+    .encode();
+    let WireMessage::ReadCommittedChunk {
+        feedback: single_fb,
+        ..
+    } = WireMessage::decode(&single).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(single_fb, Some(fb));
     let mut forged = vec![83u8, 0];
     forged.extend_from_slice(&9u64.to_le_bytes());
     forged.extend_from_slice(&100u32.to_le_bytes());

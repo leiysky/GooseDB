@@ -686,6 +686,7 @@ fn send_stage_rpc(
                         attempt,
                         bucket,
                         seq: 0,
+                        feedback: None,
                     },
                 ) {
                     Ok(WireMessage::CommittedChunk { bytes }) => Some(bytes),

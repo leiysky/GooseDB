@@ -47,6 +47,7 @@ pub use wire::IncomingExchangeSpec;
 pub use wire::KeyRange;
 pub use wire::ObjectStoreShuffleSpec;
 pub use wire::OutgoingExchange;
+pub use wire::PeerLinkFeedback;
 pub use wire::ScanCreditEndpoint;
 pub use wire::ShuffleStreamId;
 pub use wire::SkewChunkSlice;

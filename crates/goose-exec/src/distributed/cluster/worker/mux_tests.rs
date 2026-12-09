@@ -596,10 +596,10 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
     let slow_addr = slow_proxy.addr();
     // Use debug-CI-safe thresholds between the 1.5 MB/s throttled link and unthrottled loopback
     // (production 240/320 MB/s thresholds are verified deterministically in exchange_stream tests).
-    consumer
-        .state
-        .reads
-        .set_thresholds_for_test(4_000_000, 6_000_000);
+    for w in [&fast_worker, &slow_worker, &consumer] {
+        w.state.reads.set_thresholds_for_test(4_000_000, 6_000_000);
+    }
+    let consumer_addr = consumer.addr();
 
     let schema = Arc::new(goose_ir::Schema::new(vec![Field::new(
         "s",
@@ -638,122 +638,165 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
 
     let job_id = 42u64;
     let cancel = AtomicBool::new(false);
-    // Stage tiny (RTT) + bulk committed frames on both workers.
-    for (w, attempt) in [(&fast_worker, 1u64), (&slow_worker, 2u64)] {
-        w.state
-            .retained
-            .write(
-                job_id,
-                (attempt, 0, 0),
-                Arc::clone(&tiny_frame),
-                None,
-                &cancel,
-            )
-            .unwrap();
-        w.state
-            .retained
-            .write(
-                job_id,
-                (attempt, 0, 1),
-                Arc::clone(&raw_frame),
-                None,
-                &cancel,
-            )
-            .unwrap();
+    // Register target_addrs on each producer as `execute_streaming_stage` does so piggybacked
+    // consumer feedback resolves `route = (exchange, sender, receiver)` -> `consumer_addr`.
+    let targets = vec![fast_addr.clone(), slow_addr.clone(), consumer_addr.clone()];
+    for (w, attempt) in [
+        (&fast_worker, 1u64),
+        (&slow_worker, 2u64),
+        (&consumer, 3u64),
+    ] {
+        w.state.reads.register_exchange_targets(job_id, 7, &targets);
+        w.state.reads.register_exchange_targets(job_id, 8, &targets);
+        // Stage tiny (RTT) + two bulk frames so the second bulk RPC piggybacks feedback from
+        // the first bulk transfer over real TCP.
+        for (seq, frame) in [(0u64, &tiny_frame), (1u64, &raw_frame), (2u64, &raw_frame)] {
+            w.state
+                .retained
+                .write(job_id, (attempt, 0, seq), Arc::clone(frame), None, &cancel)
+                .unwrap();
+        }
     }
 
-    // Pull committed chunks through the real ExchangeStreamOverride path on `consumer`,
-    // injecting a CPU-heavy pause between pulls on the fast peer to verify slow compute
-    // does not trigger false LZ4 compression.
-    let stage_pool = MemoryPool::new(64 << 20);
-    let spec = crate::distributed::protocol::IncomingExchangeSpec {
-        exchange_id: 7,
-        total_buckets: 1,
-        is_broadcast: false,
-        assigned_buckets: vec![0],
-        skew_slices: vec![],
-        committed: vec![
+    // 1. Consumer pulls from fast_worker (unthrottled) and slow_worker (throttled egress proxy),
+    //    injecting a CPU-heavy pause between pulls. Use a < 64 MiB stage pool so each chunk issues
+    //    its own RPC and piggybacks directional feedback back to the producer.
+    let pull_from = |reader: &WorkerNode,
+                     reader_id: u32,
+                     exchange_id: u64,
+                     committed: Vec<crate::distributed::protocol::ChunkRun>,
+                     producer_addrs: Vec<String>| {
+        let stage_pool = MemoryPool::new(32 << 20);
+        let spec = crate::distributed::protocol::IncomingExchangeSpec {
+            exchange_id,
+            total_buckets: 1,
+            is_broadcast: false,
+            assigned_buckets: vec![0],
+            skew_slices: vec![],
+            committed,
+            producer_addrs,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let incoming = [spec];
+        let stream_override = super::super::exchange_stream::build_stage_exchange_stream_override(
+            super::super::exchange_stream::StageStreamParams {
+                worker_id: reader_id,
+                pool: stage_pool,
+                reads: Arc::clone(&reader.state.reads),
+                storage: None,
+                inbox: &reader.state.inbox,
+                job_id,
+                retained: Arc::clone(&reader.state.retained),
+                auth: None,
+                needs_exchange: true,
+                cancelled: &cancelled,
+                incoming_shuffle: None,
+                incoming_exchanges: &incoming,
+            },
+        )
+        .unwrap();
+        let plan = crate::planner::PhysicalPlan::ExchangeSource {
+            exchange_id,
+            schema: (*schema).clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        };
+        let stream = stream_override(&plan).unwrap().expect("exchange stream");
+        let mut pulled_rows = 0usize;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            pulled_rows += batch.num_rows;
+            // Simulate CPU-heavy consumer work between pulls; must not poison wire rate.
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        pulled_rows
+    };
+
+    let pulled = pull_from(
+        &consumer,
+        2,
+        7,
+        vec![
             crate::distributed::protocol::ChunkRun {
                 fragment: 0,
                 attempt: 1,
                 bucket: 0,
-                count: 2,
+                count: 3,
             },
             crate::distributed::protocol::ChunkRun {
                 fragment: 1,
                 attempt: 2,
                 bucket: 0,
-                count: 2,
+                count: 3,
             },
         ],
-        producer_addrs: vec![fast_addr.clone(), slow_addr.clone()],
-    };
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let incoming = [spec];
-    let stream_override = super::super::exchange_stream::build_stage_exchange_stream_override(
-        super::super::exchange_stream::StageStreamParams {
-            worker_id: 2,
-            pool: stage_pool,
-            reads: Arc::clone(&consumer.state.reads),
-            storage: None,
-            inbox: &consumer.state.inbox,
-            job_id,
-            retained: Arc::clone(&consumer.state.retained),
-            auth: None,
-            needs_exchange: true,
-            cancelled: &cancelled,
-            incoming_shuffle: None,
-            incoming_exchanges: &incoming,
-        },
-    )
-    .unwrap();
-    let plan = crate::planner::PhysicalPlan::ExchangeSource {
-        exchange_id: 7,
-        schema: (*schema).clone(),
-        has_filter_or_reduction: false,
-        estimated_base_rows: None,
-    };
-    let stream = stream_override(&plan).unwrap().expect("exchange stream");
-    let mut pulled_rows = 0usize;
-    while let Some(batch) = stream.next_batch().unwrap() {
-        pulled_rows += batch.num_rows;
-        // Simulate CPU-heavy consumer work between pulls; must not poison wire rate.
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert_eq!(pulled_rows, 2 * (1 + n));
+        vec![fast_addr.clone(), slow_addr.clone()],
+    );
+    assert_eq!(pulled, 2 * (1 + 2 * n));
 
-    // Per-peer adaptive decision: fast peer stays OFF even under CPU-heavy consumer work,
-    // while throttled slow peer flips ON independently.
-    let fast_bps = consumer
+    // 2. Asymmetric reverse pull: `slow_worker` pulls directly from `consumer` over unthrottled
+    //    loopback (`consumer -> slow_worker` is fast while `slow_worker -> consumer` is slow).
+    let rev_pulled = pull_from(
+        &slow_worker,
+        1,
+        8,
+        vec![crate::distributed::protocol::ChunkRun {
+            fragment: 0,
+            attempt: 3,
+            bucket: 0,
+            count: 3,
+        }],
+        vec![consumer_addr.clone()],
+    );
+    assert_eq!(rev_pulled, 1 + 2 * n);
+
+    // Directional outbound verification on the actual senders:
+    // - `fast_worker -> consumer`: fast outbound => OFF even under CPU-heavy consumer work.
+    // - `slow_worker -> consumer`: slow outbound => ON via piggybacked consumer feedback.
+    // - `consumer -> slow_worker`: fast outbound => OFF despite `slow_worker -> consumer` being
+    //   slow!
+    let fast_bps = fast_worker
         .state
         .reads
-        .peer_wire_bps(&fast_addr)
-        .expect("fast peer measured");
-    let slow_bps = consumer
+        .peer_wire_bps(&consumer_addr)
+        .expect("fast producer received outbound feedback");
+    let slow_bps = slow_worker
         .state
         .reads
-        .peer_wire_bps(&slow_addr)
-        .expect("slow peer measured");
+        .peer_wire_bps(&consumer_addr)
+        .expect("slow producer received outbound feedback");
     assert!(
         fast_bps > slow_bps * 2,
-        "expected fast peer ({fast_bps} B/s) >> slow peer ({slow_bps} B/s)"
+        "expected fast outbound ({fast_bps} B/s) >> slow outbound ({slow_bps} B/s)"
     );
-    assert!(!consumer.state.reads.should_compress_peer(&fast_addr));
-    assert!(consumer.state.reads.should_compress_peer(&slow_addr));
+    assert!(!fast_worker.state.reads.should_compress_peer(&consumer_addr));
+    assert!(slow_worker.state.reads.should_compress_peer(&consumer_addr));
+    assert!(!consumer.state.reads.should_compress_peer(&slow_addr));
 
-    // Verify end-to-end Auto shuffle emission: buckets for fast_addr stay uncompressed while
-    // buckets for slow_addr are LZ4-compressed.
+    // Verify end-to-end Auto shuffle emission on `slow_worker`: buckets for an unthrottled peer
+    // (`fast_addr`) stay uncompressed while buckets for the slow-egress target (`consumer_addr`)
+    // are LZ4-compressed.
+    slow_worker.state.reads.record_outbound_feedback_at(
+        &fast_addr,
+        crate::distributed::protocol::PeerLinkFeedback {
+            min_rtt_ns: 200_000,
+            wire_bytes: 512 * 1024,
+            xfer_ns: 1_000_000,
+            age_ns: 0,
+            consumer_incast_bps: 0,
+        },
+        10_000_000,
+    );
     let mut out_ex = crate::distributed::protocol::OutgoingExchange::for_targets(
-        8,
+        9,
         goose_ir::Partitioning::Hash(vec![goose_ir::col("s")], 2),
-        vec![fast_addr.clone(), slow_addr.clone()],
+        vec![fast_addr.clone(), consumer_addr.clone()],
         2,
         None,
         crate::ShuffleWireCompression::Auto,
     );
-    out_ex.attempt = Some(3);
+    out_ex.attempt = Some(4);
     let emitted = Mutex::new(std::collections::HashMap::<u16, Vec<Arc<Vec<u8>>>>::new());
-    let peer_compress = |addr: &str| consumer.state.reads.should_compress_peer(addr);
+    let peer_compress = |addr: &str| slow_worker.state.reads.should_compress_peer(addr);
     crate::distributed::shuffle::with_streaming_shuffle_with_transport(
         &out_ex,
         job_id,
@@ -770,7 +813,7 @@ fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp()
                 Ok(())
             }),
             peer_compress: Some(&peer_compress),
-            producer_worker_id: 2,
+            producer_worker_id: 1,
             shuffle_store: None,
         },
         |_, _| unreachable!(),

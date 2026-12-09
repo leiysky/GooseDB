@@ -2056,6 +2056,7 @@ mod tests {
             attempt: 0,
             bucket: 0,
             seq: 0,
+            feedback: None,
         };
         let mut clients = Vec::new();
         for _ in 0..pool_sizes(host_cpus()).0 + 2 {
@@ -2538,6 +2539,7 @@ mod tests {
                     attempt: 1,
                     bucket: 0,
                     seq,
+                    feedback: None,
                 },
             )
             .unwrap();
@@ -2555,6 +2557,7 @@ mod tests {
                         route: None,
                         job: 1,
                         keys: keys.clone(),
+                        feedback: None,
                     },
                 )
                 .unwrap();
