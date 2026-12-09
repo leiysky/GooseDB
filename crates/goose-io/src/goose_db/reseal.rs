@@ -23,6 +23,17 @@ use std::io::Cursor;
 
 use bytes::Bytes;
 
+use super::catalog::encode_snapshot_fb;
+use super::catalog::read_catalog;
+use super::paged::PageIndex;
+use super::paged::PagedColumnMeta;
+use super::root::write_footer;
+use super::root::write_slot;
+use super::root::RootDecode;
+use super::root::RootLayout;
+use super::root::FOOTER;
+use super::root::HEADER;
+use super::stripe::BlockSpan;
 use super::*;
 
 /// Returns `image` with every checksum recomputed over its current bytes, or `None` when no root

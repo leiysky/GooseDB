@@ -12,18 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs::OpenOptions;
+use std::io::SeekFrom;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_ir::SinkOptions;
 use goose_vector::GooseFrame;
+use goose_vector::RuntimeFilter;
+use goose_vector::ScanByteBudget;
 use goose_vector::Vector;
 
+use super::catalog::encode_delta_fb;
+use super::catalog::encode_snapshot_fb;
+use super::catalog::DeltaMutation;
+use super::catalog::VerifiedSegment;
+use super::codec::CodecChoice;
+use super::encoding::EncodingChoice;
+use super::paged::decode_v2_plain_bytes_owned;
+use super::paged::page_pruned_by_predicates;
+use super::paged::PageDecodeScratch;
 use super::paged::PageMinMax;
+use super::paged::PagedColumnMeta;
+use super::root::read_committed_catalog;
+use super::root::root_from_tail;
+use super::root::write_footer;
+use super::root::write_slot;
+use super::scan::check_coalesce_whole_col;
+use super::scan::slice_coalesced_paged_col;
+use super::scan::GooseMorsel;
+use super::scan::SharedStripeMeta;
 use super::stripe::write_stripe;
+use super::stripe::StripeOptions;
+use super::stripe::StripeSizing;
+use super::write::publish_local;
 use super::*;
 use crate::object_store::SimulatedObjectStore;
 use crate::object_store::SimulatedObjectStoreConfig;
+use crate::prefetch::ObjectStoreScanMode;
 use crate::sink::commit_sink;
+use crate::sink::new_run_id;
 use crate::sink::staging_dir_for;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
