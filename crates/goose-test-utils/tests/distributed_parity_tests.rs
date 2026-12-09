@@ -3331,7 +3331,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         "expected distributed 4-shard multi-distinct plan without HashAgg(Single):\n{ds28_tree}"
     );
 
-    // 2. DS16/DS94/DS95 shape + mixed DECIMAL AVG / STDDEV_SAMP / SUM / COUNT(*) / FILTER.
+    // 2. DS16/DS94/DS95 shape + mixed DECIMAL AVG / STDDEV_SAMP / SUM / COUNT(*) / FILTER /
+    //    APPROX_COUNT_DISTINCT with explicit literal error parameter.
     let mixed_global_sql = "SELECT \
         COUNT(DISTINCT ord_id) AS cd_ord, \
         COUNT(DISTINCT tag) AS cd_tag, \
@@ -3342,6 +3343,7 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         STDDEV_SAMP(cost) AS sd_cost, \
         COUNT(*) AS total_rows, \
         COUNT(price) AS nn_price, \
+        APPROX_COUNT_DISTINCT(ord_id, 0.05) AS acd_ord, \
         SUM(cost) FILTER (WHERE qty < 15) AS filtered_cost \
         FROM t";
     assert_eq!(
@@ -3349,13 +3351,15 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         collect_formatted(&local, mixed_global_sql)
     );
 
-    // 3. Empty-input grand total: COUNT(*), COUNT(x), COUNT(DISTINCT x) MUST return 0, while
-    //    AVG/SUM/STDDEV_SAMP/MIN/MAX return NULL.
+    // 3. Empty-input grand total: COUNT(*), COUNT(x), COUNT(DISTINCT x), and
+    //    APPROX_COUNT_DISTINCT(x) MUST return 0, while AVG/SUM/STDDEV_SAMP/MIN/MAX return NULL.
     let empty_global_sql = "SELECT \
         COUNT(*) AS c_all, \
         COUNT(price) AS c_price, \
         COUNT(DISTINCT ord_id) AS cd_ord, \
         COUNT(DISTINCT tag) AS cd_tag, \
+        APPROX_COUNT_DISTINCT(ord_id) AS acd_ord, \
+        APPROX_COUNT_DISTINCT(ord_id, 0.05) AS acd_ord_eps, \
         SUM(cost) AS s_cost, \
         AVG(price) AS a_price, \
         STDDEV_SAMP(cost) AS sd_cost, \
@@ -3365,6 +3369,17 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
     let expected_empty = collect_formatted(&local, empty_global_sql);
     assert_eq!(expected_empty.len(), 1);
     assert_eq!(collect_formatted(&tcp, empty_global_sql), expected_empty);
+
+    // 3b. Fallible argument inside filtered non-distinct aggregate (`100 / grp` when `grp = 0`
+    //     exists in input) must NOT be hoisted into unconditional `Expand` evaluation.
+    let fallible_filter_sql = "SELECT \
+        COUNT(DISTINCT ord_id) AS cd_ord, \
+        SUM(100 / grp) FILTER (WHERE grp <> 0) AS safe_div \
+        FROM t";
+    assert_eq!(
+        collect_formatted(&tcp, fallible_filter_sql),
+        collect_formatted(&local, fallible_filter_sql)
+    );
 
     // 4. All-NULL groups (`grp = 2` has all distinct columns NULL; `grp IS NULL` also present):
     //    both mixed with non-distinct aggregates and distinct-only.

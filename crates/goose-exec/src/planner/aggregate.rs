@@ -360,9 +360,14 @@ enum DistinctAggItem {
 
 struct NonDistinctAggSpec {
     func: AggFunc,
-    arg_indices: Vec<usize>,
+    args: Vec<PlainAggArg>,
     filter_idx: Option<usize>,
     data_type: DataType,
+}
+
+enum PlainAggArg {
+    Column(usize),
+    Literal(ScalarValue),
 }
 
 struct DistributedDistinctSpec {
@@ -465,19 +470,27 @@ fn analyze_distributed_distinct(
         } else {
             if args.iter().any(contains_sample_priority)
                 || filter.as_deref().is_some_and(contains_sample_priority)
+                || (filter.is_some()
+                    && !args
+                        .iter()
+                        .all(|a| goose_function::expr_is_infallible(a, Some(input_schema))))
             {
                 return Ok(None);
             }
-            let mut arg_indices = Vec::with_capacity(args.len());
+            let mut plain_args = Vec::with_capacity(args.len());
             for a in args {
-                let idx = if let Some(pos) = plain_arg_exprs.iter().position(|(e, _)| e == a) {
-                    pos
+                if let Expr::Literal(lit) = a {
+                    plain_args.push(PlainAggArg::Literal(lit.clone()));
                 } else {
-                    let dt = a.data_type(input_schema).map_err(ExecError::from)?;
-                    plain_arg_exprs.push((a.clone(), dt));
-                    plain_arg_exprs.len() - 1
-                };
-                arg_indices.push(idx);
+                    let idx = if let Some(pos) = plain_arg_exprs.iter().position(|(e, _)| e == a) {
+                        pos
+                    } else {
+                        let dt = a.data_type(input_schema).map_err(ExecError::from)?;
+                        plain_arg_exprs.push((a.clone(), dt));
+                        plain_arg_exprs.len() - 1
+                    };
+                    plain_args.push(PlainAggArg::Column(idx));
+                }
             }
             let filter_idx = if let Some(f) = filter.as_deref() {
                 if let Some(pos) = plain_filter_exprs.iter().position(|e| e == f) {
@@ -492,7 +505,7 @@ fn analyze_distributed_distinct(
             let plain_idx = non_distinct.len();
             non_distinct.push(NonDistinctAggSpec {
                 func: *func,
-                arg_indices,
+                args: plain_args,
                 filter_idx,
                 data_type: out_dt.clone(),
             });
@@ -672,9 +685,12 @@ fn plan_distributed_distinct(
         .iter()
         .map(|plain| {
             let args = plain
-                .arg_indices
+                .args
                 .iter()
-                .map(|&idx| col_ref(&plain_arg_fields[idx]))
+                .map(|arg| match arg {
+                    PlainAggArg::Column(idx) => col_ref(&plain_arg_fields[*idx]),
+                    PlainAggArg::Literal(lit) => Expr::Literal(lit.clone()),
+                })
                 .collect();
             let filter_col = plain
                 .filter_idx
@@ -784,8 +800,10 @@ fn plan_distributed_distinct(
                     order_by: vec![],
                     data_type: data_type.clone(),
                 });
-                if num_groups == 0 && *func == AggFunc::Count {
-                    // Global `COUNT` must return 0 (not NULL from `ANY_VALUE`) on empty input.
+                if num_groups == 0 && matches!(*func, AggFunc::Count | AggFunc::ApproxCountDistinct)
+                {
+                    // Global `COUNT` / `APPROX_COUNT_DISTINCT` must return 0 (not NULL from
+                    // `ANY_VALUE`) on empty input.
                     let tmp =
                         Field::new(format!("__dist_cnt_{i}"), out_field.data_type.clone(), true)
                             .with_id(next_column_id());
@@ -1020,7 +1038,7 @@ fn choose_rollup_split_prefix(
             .max()
             .unwrap_or(0);
         // When a table publishes dictionary/exact NDVs for low-cardinality columns
-        // (e.g. i_category, i_class, i_braplain) but omits NDV for a high-cardinality
+        // (e.g. i_category, i_class, i_brand) but omits NDV for a high-cardinality
         // non-Boolean column (e.g. plain-encoded i_product_name), treat that column
         // as high-NDV once its fallback domain meets `min_fallback` so we do not
         // stop early on a skewed low-NDV prefix.
