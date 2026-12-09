@@ -43,6 +43,8 @@ use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
 use crate::goose_db::paged::V2PageDecompressor;
 use crate::goose_db::paged::V2StripeDecomp;
+use crate::goose_db::skip_index::pages_with_selected_codes;
+use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
 use crate::goose_db::stripe::READ_BATCH_ROWS;
@@ -326,16 +328,50 @@ impl GooseTableSource {
             .total_pages
             .fetch_add(assigned_pages as u64, Ordering::Relaxed);
 
+        // Exact per-code predicate results for dictionary columns, one per predicate entry. When
+        // the chunk carries a page-level dictionary bitmap and the predicates reject NULL,
+        // `DictBitPack` pages that hold no selected code are skipped before they are read.
+        let mut pred_dict_masks: Vec<Option<Vec<bool>>> =
+            Vec::with_capacity(morsel.predicates.len());
+        let mut pred_dict_pages: Vec<Option<Vec<bool>>> =
+            Vec::with_capacity(morsel.predicates.len());
+        for (col_idx, preds) in &morsel.predicates {
+            let meta = col_metas[*col_idx].as_ref();
+            let dict_mask = match meta.and_then(|m| m.shared.dict.as_ref()) {
+                Some(dv) => precompute_dict_pred_mask(dv, preds)?,
+                None => None,
+            };
+            let pages = match (
+                meta,
+                dict_mask.as_deref(),
+                columns[*col_idx].paged.page_dict_masks.as_deref(),
+            ) {
+                (Some(meta), Some(mask), Some(bitmap)) if predicates_reject_nulls(preds) => {
+                    pages_with_selected_codes(bitmap, mask, meta.shared.index.pages.len())
+                }
+                _ => None,
+            };
+            pred_dict_masks.push(dict_mask);
+            pred_dict_pages.push(pages);
+        }
+
         let mut surviving_pages: Vec<usize> = Vec::with_capacity(assigned_pages);
         for p_idx in p_start..p_end {
             let mut pruned = false;
-            for (col_idx, preds) in &morsel.predicates {
+            for (entry_idx, (col_idx, preds)) in morsel.predicates.iter().enumerate() {
                 if let Some(meta) = &col_metas[*col_idx] {
-                    if page_pruned_by_predicates(
-                        &meta.shared.index.pages[p_idx],
-                        &morsel.schema.field(*col_idx).data_type,
-                        preds,
-                    ) {
+                    let page = &meta.shared.index.pages[p_idx];
+                    let no_selected_code = page.encoding == PageEncoding::DictBitPack
+                        && pred_dict_pages[entry_idx]
+                            .as_ref()
+                            .is_some_and(|pages| !pages[p_idx]);
+                    if no_selected_code
+                        || page_pruned_by_predicates(
+                            page,
+                            &morsel.schema.field(*col_idx).data_type,
+                            preds,
+                        )
+                    {
                         pruned = true;
                         break;
                     }
@@ -528,7 +564,7 @@ impl GooseTableSource {
             .collect();
 
         let mut evaluated_col = vec![false; col_count];
-        for (col_idx, preds) in &morsel.predicates {
+        for (entry_idx, (col_idx, preds)) in morsel.predicates.iter().enumerate() {
             evaluated_col[*col_idx] = true;
             if active_pages.is_empty() {
                 return Ok(());
@@ -540,10 +576,7 @@ impl GooseTableSource {
             // passes, no row of a `DictBitPack` page and no row of an all-NULL page can pass
             // either (every mask predicate rejects NULL), so drop those pages before charging
             // or reading anything.
-            let dict_mask = match &meta.shared.dict {
-                Some(dv) => precompute_dict_pred_mask(dv, preds)?,
-                None => None,
-            };
+            let dict_mask = pred_dict_masks[entry_idx].take();
             if dict_mask.as_deref().is_some_and(|m| !m.iter().any(|&b| b)) {
                 let pages = &meta.shared.index.pages;
                 let before = active_pages.len();

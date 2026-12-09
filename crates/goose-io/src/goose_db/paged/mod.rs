@@ -28,6 +28,7 @@ mod tests;
 #[cfg(test)]
 mod zstd_dict;
 
+use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 
@@ -93,6 +94,10 @@ pub(super) struct PagedColumnMeta {
     pub(super) zstd_dict: Option<BlockSpan>,
     pub(super) page_count: u32,
     pub(super) physical_type: fb::PhysicalType,
+    /// Optional page-level dictionary inverted bitmap (see `skip_index`).
+    pub(super) page_dict_masks: Option<Bytes>,
+    /// Optional stripe Bloom filter over the chunk's non-null values (see `skip_index`).
+    pub(super) bloom_filter: Option<Bytes>,
 }
 
 impl PagedColumnMeta {

@@ -39,6 +39,7 @@ use super::schema::read_kv_map;
 use super::schema::GooseSchema;
 use super::schema::TableHll;
 use super::schema::MAX_SCALAR_BYTES_LEN;
+use super::skip_index::MAX_SKIP_INDEX_CATALOG_BYTES;
 use super::stripe::BlockSpan;
 use super::stripe::ColumnChunkMeta;
 use super::stripe::DistinctCount;
@@ -724,6 +725,7 @@ impl<'a> StripeView<'a> {
         Ok(ColumnChunkView {
             batch: self.batch,
             chunk_idx,
+            num_chunks: self.num_stripes * self.num_columns,
             stripe_rows: self.num_rows(),
             committed_end: self.committed_end,
         })
@@ -840,10 +842,25 @@ fn pool_slice<'a>(
     Ok((start < end).then_some(&bytes[start..end]))
 }
 
+/// Reads one entry of an advisory skip-index pool. A pool whose offsets do not cover exactly
+/// `num_chunks` entries, or an entry outside the data, reads as absent.
+fn advisory_pool_slice<'a>(
+    pool: Option<fb::PackedBytePool<'a>>,
+    chunk_idx: usize,
+    num_chunks: usize,
+) -> Option<&'a [u8]> {
+    let offsets = pool?.offsets()?;
+    if offsets.len() != num_chunks.checked_add(1)? {
+        return None;
+    }
+    pool_slice(pool, chunk_idx).ok().flatten()
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ColumnChunkView<'a> {
     batch: fb::StripeBatch<'a>,
     chunk_idx: usize,
+    num_chunks: usize,
     stripe_rows: u64,
     committed_end: u64,
 }
@@ -935,6 +952,20 @@ impl<'a> ColumnChunkView<'a> {
         total
     }
 
+    /// Optional page-level dictionary inverted bitmap for this chunk.
+    pub(super) fn page_dict_masks(&self) -> Option<&'a [u8]> {
+        advisory_pool_slice(
+            self.batch.page_dict_masks(),
+            self.chunk_idx,
+            self.num_chunks,
+        )
+    }
+
+    /// Optional stripe Bloom filter for this chunk.
+    pub(super) fn bloom_filter(&self) -> Option<&'a [u8]> {
+        advisory_pool_slice(self.batch.bloom_filters(), self.chunk_idx, self.num_chunks)
+    }
+
     pub(super) fn page_index_bytes(&self) -> u64 {
         self.batch
             .paged_page_index()
@@ -979,6 +1010,8 @@ impl<'a> ColumnChunkView<'a> {
             zstd_dict: find_indexed_span(self.batch.zstd_dict_spans(), idx),
             page_count,
             physical_type,
+            page_dict_masks: None,
+            bloom_filter: None,
         };
         meta.validate(self.committed_end)?;
         Ok(meta)
@@ -1029,7 +1062,11 @@ impl<'a> ColumnChunkView<'a> {
             distinct_count: self.distinct_count(),
             min: st.min,
             max: st.max,
-            paged: self.paged_meta()?,
+            paged: PagedColumnMeta {
+                page_dict_masks: self.page_dict_masks().map(Bytes::copy_from_slice),
+                bloom_filter: self.bloom_filter().map(Bytes::copy_from_slice),
+                ..self.paged_meta()?
+            },
             metadata: read_indexed_kv(self.batch.chunk_metadata(), idx),
         })
     }
@@ -1732,6 +1769,7 @@ fn encode_stripe_batch_fb<'a>(
     fbb: &mut flatbuffers::FlatBufferBuilder<'a>,
     num_columns: usize,
     stripes: &[StripeMeta],
+    skip_index_budget: &mut usize,
 ) -> Result<Option<flatbuffers::WIPOffset<fb::StripeBatch<'a>>>, IoError> {
     if stripes.is_empty() {
         return Ok(None);
@@ -1763,6 +1801,27 @@ fn encode_stripe_batch_fb<'a>(
     let mut max_data = Vec::new();
     min_offsets.push(0u32);
     max_offsets.push(0u32);
+    // Advisory skip indexes are kept in chunk order until `skip_index_budget` is spent.
+    let mut dict_mask_offsets = Vec::with_capacity(n + 1);
+    let mut dict_mask_data = Vec::new();
+    let mut bloom_offsets = Vec::with_capacity(n + 1);
+    let mut bloom_data = Vec::new();
+    dict_mask_offsets.push(0u32);
+    bloom_offsets.push(0u32);
+    let mut push_skip_index = |entry: Option<&Bytes>,
+                               data: &mut Vec<u8>,
+                               offsets: &mut Vec<u32>|
+     -> Result<(), IoError> {
+        if let Some(bytes) = entry.filter(|b| b.len() <= *skip_index_budget) {
+            *skip_index_budget -= bytes.len();
+            data.extend_from_slice(bytes);
+        }
+        offsets.push(
+            u32::try_from(data.len())
+                .map_err(|_| IoError::overflow("Goose skip index pool exceeds 4 GiB"))?,
+        );
+        Ok(())
+    };
 
     let mut dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut fsst_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
@@ -1805,6 +1864,12 @@ fn encode_stripe_batch_fb<'a>(
             max_offsets.push(max_off);
 
             let p = &col.paged;
+            push_skip_index(
+                p.page_dict_masks.as_ref(),
+                &mut dict_mask_data,
+                &mut dict_mask_offsets,
+            )?;
+            push_skip_index(p.bloom_filter.as_ref(), &mut bloom_data, &mut bloom_offsets)?;
             paged_data_offset.push(p.data_offset);
             paged_data_len.push(p.data_len);
             paged_page_index.push(p.page_index.to_fb());
@@ -1848,6 +1913,8 @@ fn encode_stripe_batch_fb<'a>(
     let paged_physical_type_v = fbb.create_vector(&paged_physical_type);
     let min_scalars = encode_packed_pool(fbb, &min_offsets, &min_data);
     let max_scalars = encode_packed_pool(fbb, &max_offsets, &max_data);
+    let page_dict_masks = encode_packed_pool(fbb, &dict_mask_offsets, &dict_mask_data);
+    let bloom_filters = encode_packed_pool(fbb, &bloom_offsets, &bloom_data);
     let dict_spans_v = (!dict_spans.is_empty()).then(|| fbb.create_vector(&dict_spans));
     let fsst_spans_v = (!fsst_spans.is_empty()).then(|| fbb.create_vector(&fsst_spans));
     let zstd_dict_spans_v =
@@ -1877,6 +1944,8 @@ fn encode_stripe_batch_fb<'a>(
             zstd_dict_spans: zstd_dict_spans_v,
             blob_spans: None,
             chunk_metadata: chunk_metadata_v,
+            page_dict_masks,
+            bloom_filters,
         },
     )))
 }
@@ -1884,10 +1953,16 @@ fn encode_stripe_batch_fb<'a>(
 fn encode_table_fb<'a>(
     fbb: &mut flatbuffers::FlatBufferBuilder<'a>,
     table: &OwnedTableEntry,
+    skip_index_budget: &mut usize,
 ) -> Result<flatbuffers::WIPOffset<fb::TableEntry<'a>>, IoError> {
     let name = fbb.create_string(&table.name);
     let schema = table.schema.encode_fb(fbb);
-    let stripes = encode_stripe_batch_fb(fbb, table.schema.fields.len(), &table.stripes)?;
+    let stripes = encode_stripe_batch_fb(
+        fbb,
+        table.schema.fields.len(),
+        &table.stripes,
+        skip_index_budget,
+    )?;
     let mut sum_offs = Vec::with_capacity(table.column_summaries.len());
     for sum in &table.column_summaries {
         sum_offs.push(sum.encode_fb(fbb)?);
@@ -1934,10 +2009,11 @@ fn encode_table_fb<'a>(
 pub(super) fn encode_snapshot_fb(catalog: &OwnedCatalog) -> Result<Vec<u8>, IoError> {
     let est_stripes: usize = catalog.tables.values().map(|t| t.stripes.len()).sum();
     let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(1024 + est_stripes * 1024);
+    let mut skip_index_budget = MAX_SKIP_INDEX_CATALOG_BYTES;
     let metadata = encode_kv_map(&mut fbb, &catalog.metadata);
     let mut table_offs = Vec::with_capacity(catalog.tables.len());
     for table in catalog.tables.values() {
-        table_offs.push(encode_table_fb(&mut fbb, table)?);
+        table_offs.push(encode_table_fb(&mut fbb, table, &mut skip_index_budget)?);
     }
     let tables_vec = fbb.create_vector(&table_offs);
     let seg = fb::CatalogSegment::create(
@@ -1975,10 +2051,11 @@ pub(super) fn encode_delta_fb(
         return Ok(None);
     }
     let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(2048);
+    let mut skip_index_budget = MAX_SKIP_INDEX_CATALOG_BYTES;
     let op = match mutation {
         DeltaMutation::PutTable(table) => {
             let name = fbb.create_string(&table.name);
-            let tbl = encode_table_fb(&mut fbb, table)?;
+            let tbl = encode_table_fb(&mut fbb, table, &mut skip_index_budget)?;
             fb::CatalogDeltaOp::create(
                 &mut fbb,
                 &fb::CatalogDeltaOpArgs {
@@ -2016,7 +2093,8 @@ pub(super) fn encode_delta_fb(
         } => {
             let name = fbb.create_string(table_name);
             let num_columns = delta_summaries.len();
-            let stripes_batch = encode_stripe_batch_fb(&mut fbb, num_columns, stripes)?;
+            let stripes_batch =
+                encode_stripe_batch_fb(&mut fbb, num_columns, stripes, &mut skip_index_budget)?;
             let mut sum_offs = Vec::with_capacity(delta_summaries.len());
             for sum in delta_summaries {
                 sum_offs.push(sum.encode_fb(&mut fbb)?);

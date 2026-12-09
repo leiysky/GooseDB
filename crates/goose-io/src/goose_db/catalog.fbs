@@ -219,6 +219,19 @@ table StripeBatch {
   /// Retired slot (field ID 19), never written; kept so `chunk_metadata` stays field ID 20.
   retired_blocks_columns: [ubyte] (deprecated);
   chunk_metadata: [IndexedKeyValue];
+
+  // Optional advisory pruning indexes (dense `N + 1` offsets when present; an empty entry means
+  // the chunk has none). Readers that do not recognize these fields read the file identically,
+  // and readers ignore a malformed pool or entry instead of rejecting the file.
+
+  /// Per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose pages use
+  /// `DictBitPack`: `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of byte
+  /// `code * ceil(page_count / 8) + p / 8` is set when page `p` contains dictionary code `code`.
+  page_dict_masks: PackedBytePool;
+  /// Per-chunk Split-Block Bloom Filters over non-null values: an 8-byte header
+  /// (`version = 1`, `hash = 1` for XXH3-64 with seed 0, two reserved bytes, `u32` block count)
+  /// followed by `block_count` 256-bit blocks of eight little-endian `u32` words.
+  bloom_filters: PackedBytePool;
 }
 
 /// Table-level sort / clustering key descriptor (references `Field.id`).

@@ -100,12 +100,26 @@ A segment of at most `64 KiB` is stored uncompressed (`catalog_codec = 0`), so r
 | `dict_spans`, `fsst_spans`, `zstd_dict_spans` | sparse | `IndexedBlockSpan` sidecars sorted by chunk index |
 | `blob_spans` | sparse | Reserved; never written by v1 |
 | `chunk_metadata` | sparse | `IndexedKeyValue` entries sorted by chunk index |
+| `page_dict_masks`, `bloom_filters` | `PackedBytePool` | Optional skip indexes (field IDs 21 and 22, see [Skip Indexes](#skip-indexes)) |
 
 Field ID 19 of `StripeBatch` is a retired, deprecated slot. It is never written and keeps `chunk_metadata` at field ID 20.
 
 `BlockSpan` is a 24-byte struct: `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, `crc32: u32` over the stored bytes, and a zero `reserved: u32`. `IndexedBlockSpan` prefixes it with `chunk_idx: u32` and a reserved `u32`.
 
 `PackedBytePool` stores `N` byte strings as `offsets` (`N + 1` entries) and `data`. An empty slice means the chunk has no bound. Each bound starts with a tag: `1` Boolean, `2..=5` `Int8..Int64`, `6..=9` `UInt8..UInt64`, `10` `Float32`, `11` `Float64`, `12` `Utf8`, `13` `Binary`, `14` `Date32`, `15` timestamp in Unix nanoseconds, `16` `Decimal128`. Strings longer than `64` bytes are truncated to a `64`-byte prefix and tagged `17`/`18` for a truncated lower bound or `19`/`20` for an upper bound that the reader treats as inexact. Bounds are omitted for columns holding NaN, for `Variant` and `Null` columns, and for timestamps outside the nanosecond range.
+
+### Skip Indexes
+
+`page_dict_masks` and `bloom_filters` are optional `PackedBytePool` fields with one entry per chunk. An empty entry means the chunk has no index. Neither field sets an `incompat_features` bit, so a reader that predates them skips the fields and reads the file identically. A reader ignores a pool whose offsets do not cover all `S * C` chunks and an entry whose size does not match its column, and then reads every page or stripe.
+
+| Field | Written for | Entry layout |
+| --- | --- | --- |
+| `page_dict_masks` | Dictionary-encoded chunks with at least 2 pages, at most `4,096` codes and at most `4 KiB` of bitmap | `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of byte `code * ceil(page_count / 8) + p / 8` is set when page `p` holds `code`. |
+| `bloom_filters` | Non-dictionary `BIGINT`, `UBIGINT`, `DECIMAL`, `VARCHAR` and `VARBINARY` chunks with at least `1,024` non-null values and `2..=32,768` distinct values | 8-byte header (`version = 1`, `hash = 1`, two zero bytes, little-endian `u32` block count from `1` to `1,024`), then the blocks: 32 bytes each, eight little-endian `u32` words. |
+
+Each distinct non-null value is hashed with XXH3-64 (seed `0`) over its little-endian `i64`, `u64` or `i128` decimal mantissa, or over its raw UTF-8 or binary bytes. Hash `h` selects block `((h >> 32) * block_count) >> 32`. Word `i` of that block sets bit `((h as u32) * SALT[i]) >> 27` (wrapping `u32` multiply), with `SALT = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]`. Writers size the filter at 10 bits per distinct value.
+
+One encoded catalog snapshot or delta holds at most `8 MiB` of skip-index bytes. Chunks past the budget, in chunk-index order, are written without indexes.
 
 ## Types
 
@@ -291,16 +305,16 @@ SELECT id, NOW() AS ts, CAST(id % 100 AS DOUBLE) AS val FROM range(100000) AS t(
 
 Scans narrow the data they read in three levels before decoding rows.
 
-1. **Stripes**: stripe `min`/`max` bounds and NULL counts in the catalog drop stripes that cannot match.
-2. **Pages**: `PGI1` page bounds drop pages within the surviving stripes, and only the remaining byte ranges are fetched, coalesced across adjacent columns.
+1. **Stripes**: stripe `min`/`max` bounds and NULL counts in the catalog drop stripes that cannot match. A stripe Bloom filter also drops a stripe when every literal of a column `=` or `IN` (up to 64 values) predicate is absent. Each literal must convert exactly to the column type.
+2. **Pages**: `PGI1` page bounds drop pages within the surviving stripes, and only the remaining byte ranges are fetched, coalesced across adjacent columns. A page-level dictionary bitmap also drops each `DictBitPack` page that holds no dictionary value passing the predicates.
 3. **Rows**: predicates run on encoded pages. Filter columns decode first, and the remaining projected columns decode only the pages, sub-blocks and rows that survive.
 
 Two encodings answer predicates without decoding values.
 
-- **Dictionary masks**: a predicate on a `DictBitPack` column is evaluated once per stripe against the `dict` sidecar. When no dictionary value passes, the reader drops every `DictBitPack` page and every all-NULL page of the stripe before reading them, because each predicate in the mask also rejects NULL. If no page remains, the stripe is skipped without reading any data page. Predicates that can select NULL rows (`IS NULL`, `IS [NOT] DISTINCT FROM`) never use the mask.
+- **Dictionary masks**: a predicate on a `DictBitPack` column is evaluated once per stripe against the `dict` sidecar. When no dictionary value passes, the reader drops every `DictBitPack` page and every all-NULL page of the stripe before reading them, because each predicate in the mask also rejects NULL. If no page remains, the stripe is skipped without reading any data page. Predicates that can select NULL rows (`IS NULL`, `IS [NOT] DISTINCT FROM`, `OR ... IS NULL`) never use the mask, the page-level dictionary bitmap or the Bloom filter.
 - **FSST**: equality and prefix `LIKE` compare the compressed bytes of each row with the compressed literal, so non-matching rows are never decompressed.
 
-Before decoding, the reader charges a chunk's `logical_bytes` to the scan budget (`max_scan_bytes`) and to the per-scan memory window. Every page, sidecar and page index is verified against its CRC32. Any mismatch, unknown tag or inconsistent length fails with `DataCorruption`.
+Before decoding, the reader charges a chunk's `logical_bytes` to the scan budget (`max_scan_bytes`) and to the per-scan memory window. Every page, sidecar and page index is verified against its CRC32. Any mismatch, unknown tag or inconsistent length fails with `DataCorruption`, except in the advisory skip indexes, which the reader ignores instead.
 
 ## Compaction (`OPTIMIZE`)
 
@@ -335,4 +349,5 @@ A fixture is never regenerated to make a failing check pass. A new fixture is ad
 - `crates/goose-io/src/goose_db/catalog.fbs` and `catalog.rs`: catalog schema, snapshots and delta chains
 - `crates/goose-io/src/goose_db/paged/`: `PGI1`, page encodings, codecs, page pruning and decoders
 - `crates/goose-io/src/goose_db/fsst.rs`: FSST symbol tables and encoded-domain predicates
+- `crates/goose-io/src/goose_db/skip_index.rs`: page-level dictionary bitmaps and stripe Bloom filters
 - `crates/goose-io/src/goose_db/stripe.rs`: stripe sizing and stripe writes

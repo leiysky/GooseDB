@@ -3721,6 +3721,8 @@ pub mod goose {
             pub const VT_ZSTD_DICT_SPANS: ::flatbuffers::VOffsetT = 38;
             pub const VT_BLOB_SPANS: ::flatbuffers::VOffsetT = 40;
             pub const VT_CHUNK_METADATA: ::flatbuffers::VOffsetT = 44;
+            pub const VT_PAGE_DICT_MASKS: ::flatbuffers::VOffsetT = 46;
+            pub const VT_BLOOM_FILTERS: ::flatbuffers::VOffsetT = 48;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3737,6 +3739,12 @@ pub mod goose {
                 args: &'args StripeBatchArgs<'args>,
             ) -> ::flatbuffers::WIPOffset<StripeBatch<'bldr>> {
                 let mut builder = StripeBatchBuilder::new(_fbb);
+                if let Some(x) = args.bloom_filters {
+                    builder.add_bloom_filters(x);
+                }
+                if let Some(x) = args.page_dict_masks {
+                    builder.add_page_dict_masks(x);
+                }
                 if let Some(x) = args.chunk_metadata {
                     builder.add_chunk_metadata(x);
                 }
@@ -4048,6 +4056,39 @@ pub mod goose {
                     >>(StripeBatch::VT_CHUNK_METADATA, None)
                 }
             }
+            /// Per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose pages use
+            /// `DictBitPack`: `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of
+            /// byte `code * ceil(page_count / 8) + p / 8` is set when page `p` contains dictionary
+            /// code `code`.
+            #[inline]
+            pub fn page_dict_masks(&self) -> Option<PackedBytePool<'a>> {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe {
+                    self._tab
+                        .get::<::flatbuffers::ForwardsUOffset<PackedBytePool>>(
+                            StripeBatch::VT_PAGE_DICT_MASKS,
+                            None,
+                        )
+                }
+            }
+            /// Per-chunk Split-Block Bloom Filters over non-null values: an 8-byte header
+            /// (`version = 1`, `hash = 1` for XXH3-64 with seed 0, two reserved bytes, `u32` block
+            /// count) followed by `block_count` 256-bit blocks of eight little-endian `u32` words.
+            #[inline]
+            pub fn bloom_filters(&self) -> Option<PackedBytePool<'a>> {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe {
+                    self._tab
+                        .get::<::flatbuffers::ForwardsUOffset<PackedBytePool>>(
+                            StripeBatch::VT_BLOOM_FILTERS,
+                            None,
+                        )
+                }
+            }
         }
 
         impl ::flatbuffers::Verifiable for StripeBatch<'_> {
@@ -4077,6 +4118,8 @@ pub mod goose {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("zstd_dict_spans", Self::VT_ZSTD_DICT_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("blob_spans", Self::VT_BLOB_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<IndexedKeyValue>>>>("chunk_metadata", Self::VT_CHUNK_METADATA, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<PackedBytePool>>("page_dict_masks", Self::VT_PAGE_DICT_MASKS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<PackedBytePool>>("bloom_filters", Self::VT_BLOOM_FILTERS, false)?
      .finish();
                 Ok(())
             }
@@ -4112,6 +4155,8 @@ pub mod goose {
                     ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<IndexedKeyValue<'a>>>,
                 >,
             >,
+            pub page_dict_masks: Option<::flatbuffers::WIPOffset<PackedBytePool<'a>>>,
+            pub bloom_filters: Option<::flatbuffers::WIPOffset<PackedBytePool<'a>>>,
         }
         impl<'a> Default for StripeBatchArgs<'a> {
             #[inline]
@@ -4137,6 +4182,8 @@ pub mod goose {
                     zstd_dict_spans: None,
                     blob_spans: None,
                     chunk_metadata: None,
+                    page_dict_masks: None,
+                    bloom_filters: None,
                 }
             }
         }
@@ -4348,6 +4395,28 @@ pub mod goose {
                 );
             }
             #[inline]
+            pub fn add_page_dict_masks(
+                &mut self,
+                page_dict_masks: ::flatbuffers::WIPOffset<PackedBytePool<'b>>,
+            ) {
+                self.fbb_
+                    .push_slot_always::<::flatbuffers::WIPOffset<PackedBytePool>>(
+                        StripeBatch::VT_PAGE_DICT_MASKS,
+                        page_dict_masks,
+                    );
+            }
+            #[inline]
+            pub fn add_bloom_filters(
+                &mut self,
+                bloom_filters: ::flatbuffers::WIPOffset<PackedBytePool<'b>>,
+            ) {
+                self.fbb_
+                    .push_slot_always::<::flatbuffers::WIPOffset<PackedBytePool>>(
+                        StripeBatch::VT_BLOOM_FILTERS,
+                        bloom_filters,
+                    );
+            }
+            #[inline]
             pub fn new(
                 _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
             ) -> StripeBatchBuilder<'a, 'b, A> {
@@ -4387,6 +4456,8 @@ pub mod goose {
                 ds.field("zstd_dict_spans", &self.zstd_dict_spans());
                 ds.field("blob_spans", &self.blob_spans());
                 ds.field("chunk_metadata", &self.chunk_metadata());
+                ds.field("page_dict_masks", &self.page_dict_masks());
+                ds.field("bloom_filters", &self.bloom_filters());
                 ds.finish()
             }
         }

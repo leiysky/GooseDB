@@ -50,6 +50,7 @@ use crate::goose_db::fsst::encode_utf8_fsst_rows;
 use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::io_error;
 use crate::goose_db::schema::TableHll;
+use crate::goose_db::skip_index::build_page_dict_masks;
 use crate::goose_db::stripe::DistinctCount;
 use crate::IoError;
 
@@ -489,6 +490,10 @@ pub(super) fn write_bytes_column<'a>(
     } else {
         None
     };
+    let page_dict_masks = dict_entries
+        .as_ref()
+        .zip(dict_codes.as_ref())
+        .and_then(|(dv, codes)| build_page_dict_masks(codes, nulls, page_rows, dv.len()));
     let dict_span = if let Some(dv) = dict_entries {
         let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 12);
         dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
@@ -519,6 +524,7 @@ pub(super) fn write_bytes_column<'a>(
         meta: PagedColumnMeta {
             dict: dict_span,
             fsst: fsst_span,
+            page_dict_masks,
             ..summary.meta(fb::PhysicalType::Binary)
         },
         uncompressed_len: summary.uncompressed_len,

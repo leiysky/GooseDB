@@ -59,6 +59,8 @@ use crate::goose_db::schema::micros_to_nanos;
 use crate::goose_db::schema::nanos_to_micros;
 use crate::goose_db::schema::physical_type_for_ir;
 use crate::goose_db::schema::TableHll;
+use crate::goose_db::skip_index::build_page_dict_masks;
+use crate::goose_db::skip_index::build_stripe_bloom;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::DistinctCount;
 use crate::IoError;
@@ -462,6 +464,8 @@ impl PageSinkSummary {
             zstd_dict: None,
             page_count: self.page_count,
             physical_type,
+            page_dict_masks: None,
+            bloom_filter: None,
         }
     }
 }
@@ -585,7 +589,7 @@ pub(in crate::goose_db) fn write_paged_column(
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
 
     // Dispatch by flat storage family.
-    match &flat {
+    let mut res = match &flat {
         FlatVector::Int8 { values, .. } => {
             let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
             write_int_like_column(out, IntLikeKind::Int8, &vals, nulls.as_ref(), opts)
@@ -736,7 +740,14 @@ pub(in crate::goose_db) fn write_paged_column(
             page_rows,
             false,
         ),
-    }
+    }?;
+    res.meta.bloom_filter = build_stripe_bloom(
+        &field.data_type,
+        &flat,
+        nulls.as_ref(),
+        res.meta.dict.is_some(),
+    );
+    Ok(res)
 }
 
 fn compute_logical_bytes(field: &Field, vector: &Arc<Vector>, nulls: &Option<Bitmap>) -> u64 {
@@ -1046,6 +1057,10 @@ fn write_int_like_column(
     } else {
         None
     };
+    let page_dict_masks = dict_vals
+        .as_ref()
+        .zip(dict_codes.as_ref())
+        .and_then(|(dv, codes)| build_page_dict_masks(codes, nulls, page_rows, dv.len()));
     let dict_span = if let Some(dv) = dict_vals {
         let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 8);
         dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
@@ -1061,6 +1076,7 @@ fn write_int_like_column(
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
+            page_dict_masks,
             ..summary.meta(kind.physical_type())
         },
         uncompressed_len: summary.uncompressed_len,

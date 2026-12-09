@@ -25,6 +25,7 @@ mod reseal;
 mod root;
 mod scan;
 mod schema;
+mod skip_index;
 mod stripe;
 mod write;
 

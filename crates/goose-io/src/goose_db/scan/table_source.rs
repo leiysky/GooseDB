@@ -42,6 +42,7 @@ use crate::goose_db::catalog::OwnedCatalog;
 use crate::goose_db::catalog::OwnedTableEntry;
 use crate::goose_db::catalog::StripeRun;
 use crate::goose_db::root::LocationReader;
+use crate::goose_db::skip_index::bloom_excludes;
 use crate::goose_db::stripe::DistinctCount;
 use crate::goose_db::write::GooseWriteOptions;
 use crate::parquet_decoder::EarlyPredicate;
@@ -447,7 +448,18 @@ impl TableSource for GooseTableSource {
         for s_idx in stripe_lo..stripe_hi {
             let (run, local_idx) = tv.locate_stripe(s_idx)?;
             let sv = self.catalog.stripe_by_loc(run, local_idx)?;
-            if self.prune(sv, &combined)? {
+            // A stripe Bloom filter proves that no row equals any probed literal.
+            let bloom_pruned = || {
+                predicates.iter().any(|(local_col, preds)| {
+                    sv.column(needed[*local_col])
+                        .ok()
+                        .and_then(|c| c.bloom_filter())
+                        .is_some_and(|f| {
+                            bloom_excludes(f, &schema.field(*local_col).data_type, preds)
+                        })
+                })
+            };
+            if self.prune(sv, &combined)? || bloom_pruned() {
                 stats.pruned_files += 1;
                 for c_idx in 0..sv.num_columns() {
                     if let Ok(p) = sv.column(c_idx).and_then(|c| c.paged_meta()) {

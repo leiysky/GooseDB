@@ -25,6 +25,7 @@ use goose_ir::SinkOptions;
 use goose_vector::GooseFrame;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanByteBudget;
+use goose_vector::ScanPlanStats;
 use goose_vector::Vector;
 
 use super::catalog::encode_delta_fb;
@@ -5092,4 +5093,365 @@ fn remote_open_reads_root_with_one_suffix_get() {
 
 fn local_rows_of(path: &Path) -> Vec<Vec<ScalarValue>> {
     scanned_rows(&inspect(path).open_table("t", None).unwrap())
+}
+
+/// Scans `filters` and returns the selected values of output column `col` and the plan stats.
+fn scan_values(
+    src: &GooseTableSource,
+    filters: &[Expr],
+    col: usize,
+) -> (Vec<ScalarValue>, ScanPlanStats) {
+    let (morsels, stats) = src.plan_morsels(None, filters, 4096).unwrap();
+    let mut out = Vec::new();
+    for b in morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+    {
+        for r in 0..b.num_rows {
+            if b.selection.as_ref().is_none_or(|s| s.is_selected(r)) {
+                out.push(b.column(col).get_scalar(r));
+            }
+        }
+    }
+    (out, stats)
+}
+
+/// Rewrites the latest catalog with every paged column chunk passed through `edit`.
+fn rewrite_paged_metas(path: &Path, edit: impl Fn(&mut PagedColumnMeta)) {
+    let db = inspect(path);
+    let mut owned = db.catalog.materialize_owned().unwrap();
+    for table in owned.tables.values_mut() {
+        for stripe in &mut table.stripes {
+            for col in &mut stripe.columns {
+                edit(&mut col.paged);
+            }
+        }
+    }
+    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
+}
+
+fn utf8_lit(s: &str) -> Expr {
+    Expr::Literal(ScalarValue::Utf8(s.into()))
+}
+
+/// One stripe of 8 pages of 4,096 rows. `cat` cycles through 16 dictionary values in every page,
+/// except that rows `i % 64 == 5` of page 2 hold `c07x`, and rows `i % 97 == 3` are NULL.
+fn page_dict_table(path: &Path) -> (Schema, Vec<Option<String>>) {
+    let schema = Schema::new(vec![
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 8 * 4_096;
+    let cats: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            if i % 97 == 3 {
+                None
+            } else if i / 4_096 == 2 && i % 64 == 5 {
+                Some("c07x".to_string())
+            } else {
+                Some(format!("c{:02}", i % 16))
+            }
+        })
+        .collect();
+    let cat_values = cats
+        .iter()
+        .map(|c| match c {
+            Some(s) => ScalarValue::Utf8(s.clone()),
+            None => ScalarValue::Null(DataType::Utf8),
+        })
+        .collect();
+    let vs = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let data = batch(&schema, &[cat_values, vs]);
+    GooseDb::append_batches(path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+    (schema, cats)
+}
+
+#[test]
+fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page_dict.goose");
+    let (_, cats) = page_dict_table(&path);
+    let needle_rows: Vec<ScalarValue> = (0..cats.len())
+        .filter(|&i| cats[i].as_deref() == Some("c07x"))
+        .map(|i| ScalarValue::Int64(i as i64))
+        .collect();
+    assert!(!needle_rows.is_empty());
+
+    let db = inspect(&path);
+    let col = db
+        .catalog
+        .table("t")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(0)
+        .unwrap();
+    let paged = col.paged_meta().unwrap();
+    assert!(paged.dict.is_some());
+    assert_eq!(paged.page_count, 8);
+    // 17 dictionary codes x one byte per code for 8 pages.
+    assert_eq!(col.page_dict_masks().map(<[u8]>::len), Some(17));
+    assert!(col.bloom_filter().is_none());
+
+    // Every page's zone map spans `c07x`, so only the bitmap can skip pages 0, 1 and 3..=7.
+    let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+    let src = db.open_table("t", None).unwrap();
+    let (rows, _) = scan_values(&src, std::slice::from_ref(&eq), 1);
+    assert_eq!(rows, needle_rows);
+    let metrics = src.scan_metrics();
+    assert_eq!((metrics.total_pages, metrics.pruned_pages), (8, 7));
+
+    let in_list = Expr::InList {
+        expr: Box::new(goose_ir::col("cat")),
+        list: vec![utf8_lit("c07x"), utf8_lit("c99")],
+        negated: false,
+    };
+    let src = db.open_table("t", None).unwrap();
+    let (rows, _) = scan_values(&src, std::slice::from_ref(&in_list), 1);
+    assert_eq!(rows, needle_rows);
+    assert_eq!(src.scan_metrics().pruned_pages, 7);
+
+    // A value present in every page skips nothing.
+    let src = db.open_table("t", None).unwrap();
+    let (rows, _) = scan_values(&src, &[goose_ir::col("cat").eq(utf8_lit("c03"))], 0);
+    let expected = cats.iter().filter(|c| c.as_deref() == Some("c03")).count();
+    assert_eq!(rows.len(), expected);
+    assert_eq!(src.scan_metrics().pruned_pages, 0);
+}
+
+#[test]
+fn null_selecting_predicates_never_skip_dictionary_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page_dict_nulls.goose");
+    let (_, cats) = page_dict_table(&path);
+    let db = inspect(&path);
+    let null_rows = cats.iter().filter(|c| c.is_none()).count();
+    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+
+    // `IS NULL` reads every page that holds a NULL and returns every NULL row.
+    let src = db.open_table("t", None).unwrap();
+    let is_null = goose_ir::is_null(goose_ir::col("cat"));
+    let (rows, _) = scan_values(&src, std::slice::from_ref(&is_null), 0);
+    assert_eq!(rows.len(), null_rows);
+    assert!(rows.iter().all(ScalarValue::is_null));
+    assert_eq!(src.scan_metrics().pruned_pages, 0);
+
+    // Predicates that can select NULL are evaluated above the scan, which must return every row
+    // they could select.
+    let not_distinct = goose_ir::binary(
+        goose_ir::col("cat"),
+        goose_ir::BinaryOp::IsNotDistinctFrom,
+        utf8_lit("c07x"),
+    );
+    let not_distinct_null = goose_ir::binary(
+        goose_ir::col("cat"),
+        goose_ir::BinaryOp::IsNotDistinctFrom,
+        Expr::Literal(ScalarValue::Null(DataType::Utf8)),
+    );
+    let or_null = goose_ir::binary(
+        goose_ir::col("cat").eq(utf8_lit("c07x")),
+        goose_ir::BinaryOp::Or,
+        goose_ir::is_null(goose_ir::col("cat")),
+    );
+    for filter in [not_distinct, not_distinct_null, or_null] {
+        let src = db.open_table("t", None).unwrap();
+        let (rows, _) = scan_values(&src, std::slice::from_ref(&filter), 0);
+        let nulls = rows.iter().filter(|v| v.is_null()).count();
+        let needles = rows
+            .iter()
+            .filter(|v| **v == ScalarValue::Utf8("c07x".into()))
+            .count();
+        assert_eq!((nulls, needles), (null_rows, needle_rows), "{filter:?}");
+        assert_eq!(src.scan_metrics().pruned_pages, 0, "{filter:?}");
+    }
+
+    // `= c07x AND IS NOT NULL` rejects NULL and still skips the seven pages without the code.
+    let src = db.open_table("t", None).unwrap();
+    let filters = [
+        goose_ir::col("cat").eq(utf8_lit("c07x")),
+        Expr::IsNotNull(Box::new(goose_ir::col("cat"))),
+    ];
+    let (rows, _) = scan_values(&src, &filters, 0);
+    assert_eq!(rows.len(), needle_rows);
+    assert_eq!(src.scan_metrics().pruned_pages, 7);
+}
+
+/// Four stripes of 4,096 rows; stripe `s` holds `id = 8 * i + s` and `name = user-{id:06}`, so
+/// every stripe's zone map spans the same range. Rows `i % 50 == 7` have a NULL name.
+fn bloom_table(path: &Path) -> Schema {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]);
+    for s in 0..4i64 {
+        let ids: Vec<i64> = (0..4_096).map(|i| 8 * i + s).collect();
+        let names = ids
+            .iter()
+            .map(|&id| {
+                if (id / 8) % 50 == 7 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("user-{id:06}"))
+                }
+            })
+            .collect();
+        let ids = ids.into_iter().map(ScalarValue::Int64).collect();
+        let data = batch(&schema, &[ids, names]);
+        GooseDb::append_batches(path, "u", &schema, std::slice::from_ref(&data)).unwrap();
+    }
+    schema
+}
+
+#[test]
+fn stripe_bloom_filters_skip_stripes_without_probed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bloom.goose");
+    bloom_table(&path);
+    let db = inspect(&path);
+    let table = db.catalog.table("u").unwrap();
+    assert_eq!(table.num_stripes(), 4);
+    for s in 0..4 {
+        let stripe = table.stripe(s).unwrap();
+        for c in 0..2 {
+            let col = stripe.column(c).unwrap();
+            assert!(col.paged_meta().unwrap().dict.is_none());
+            assert!(col.bloom_filter().is_some(), "stripe {s} column {c}");
+            assert!(col.page_dict_masks().is_none());
+        }
+    }
+
+    let id = |v: i64| Expr::Literal(ScalarValue::Int64(v));
+    let cases = [
+        (goose_ir::col("id").eq(id(8 * 100 + 2)), vec![802], 3),
+        (
+            Expr::InList {
+                expr: Box::new(goose_ir::col("id")),
+                list: vec![id(8 * 100 + 2), id(8 * 7 + 1), id(8 * 9 + 5)],
+                negated: false,
+            },
+            vec![57, 802],
+            2,
+        ),
+        (
+            goose_ir::col("name").eq(utf8_lit("user-000803")),
+            vec![803],
+            3,
+        ),
+        (
+            Expr::InList {
+                expr: Box::new(goose_ir::col("name")),
+                list: vec![utf8_lit("user-000016"), utf8_lit("user-000017")],
+                negated: false,
+            },
+            vec![16, 17],
+            2,
+        ),
+        // Inside every zone map but absent from all stripes.
+        (goose_ir::col("id").eq(id(8 * 10 + 5)), vec![], 4),
+    ];
+    for (filter, expected, pruned) in cases {
+        let src = db.open_table("u", None).unwrap();
+        let (mut rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 0);
+        rows.sort_by_key(|v| v.as_integer());
+        let expected: Vec<ScalarValue> = expected.into_iter().map(ScalarValue::Int64).collect();
+        assert_eq!(rows, expected, "{filter:?}");
+        assert_eq!(
+            (stats.total_files, stats.pruned_files),
+            (4, pruned),
+            "{filter:?}"
+        );
+    }
+
+    // NULL-selecting predicates never prune stripes by Bloom filter.
+    let null_names = 4 * (0..4_096).filter(|i| i % 50 == 7).count();
+    let or_null = goose_ir::binary(
+        goose_ir::col("name").eq(utf8_lit("user-000803")),
+        goose_ir::BinaryOp::Or,
+        goose_ir::is_null(goose_ir::col("name")),
+    );
+    let not_distinct_null = goose_ir::binary(
+        goose_ir::col("name"),
+        goose_ir::BinaryOp::IsNotDistinctFrom,
+        Expr::Literal(ScalarValue::Null(DataType::Utf8)),
+    );
+    for filter in [
+        goose_ir::is_null(goose_ir::col("name")),
+        or_null,
+        not_distinct_null,
+    ] {
+        let src = db.open_table("u", None).unwrap();
+        let (rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 1);
+        assert_eq!(
+            rows.iter().filter(|v| v.is_null()).count(),
+            null_names,
+            "{filter:?}"
+        );
+        assert_eq!(stats.pruned_files, 0, "{filter:?}");
+    }
+}
+
+#[test]
+fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
+    fn resize(b: &Option<Bytes>, len: impl Fn(usize) -> usize) -> Option<Bytes> {
+        b.as_ref().map(|b| {
+            let mut v = b.to_vec();
+            v.resize(len(v.len()), 0xFF);
+            v.into()
+        })
+    }
+    type Edit = fn(&mut PagedColumnMeta);
+    let edits: [(&str, Edit); 4] = [
+        ("truncated", |p| {
+            p.page_dict_masks = resize(&p.page_dict_masks, |n| n - 1);
+            p.bloom_filter = resize(&p.bloom_filter, |n| n - 1);
+        }),
+        ("extended", |p| {
+            p.page_dict_masks = resize(&p.page_dict_masks, |n| n + 1);
+            p.bloom_filter = resize(&p.bloom_filter, |n| n + 32);
+        }),
+        ("unknown-version", |p| {
+            p.page_dict_masks = resize(&p.page_dict_masks, |_| 3);
+            p.bloom_filter = p.bloom_filter.as_ref().map(|b| {
+                let mut v = b.to_vec();
+                v[0] = 0xEE;
+                v[8..].fill(0);
+                v.into()
+            });
+        }),
+        ("removed", |p| {
+            p.page_dict_masks = None;
+            p.bloom_filter = None;
+        }),
+    ];
+    for (label, edit) in edits {
+        let dir = tempfile::tempdir().unwrap();
+        let dict_path = dir.path().join("dict_corrupt.goose");
+        let (_, cats) = page_dict_table(&dict_path);
+        let bloom_path = dir.path().join("bloom_corrupt.goose");
+        bloom_table(&bloom_path);
+        rewrite_paged_metas(&dict_path, edit);
+        rewrite_paged_metas(&bloom_path, edit);
+
+        let db = inspect(&dict_path);
+        let src = db.open_table("t", None).unwrap();
+        let (rows, _) = scan_values(&src, &[goose_ir::col("cat").eq(utf8_lit("c07x"))], 0);
+        let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+        assert_eq!(rows.len(), needle_rows, "{label}");
+        assert_eq!(src.scan_metrics().pruned_pages, 0, "{label}");
+
+        let db = inspect(&bloom_path);
+        let src = db.open_table("u", None).unwrap();
+        let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(802)));
+        let (rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 0);
+        assert_eq!(rows, vec![ScalarValue::Int64(802)], "{label}");
+        assert_eq!(stats.pruned_files, 0, "{label}");
+    }
 }
