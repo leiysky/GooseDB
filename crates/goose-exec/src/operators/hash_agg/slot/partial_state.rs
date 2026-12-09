@@ -185,6 +185,106 @@ impl AggSpec {
         if states.len() == 1 && !self.func.uses_moments() && !self.has_signed_sum_state() {
             return Ok(Arc::clone(&states[0]));
         }
+        let validity = |counts: &[i64], threshold: i64| -> Option<Bitmap> {
+            counts.iter().any(|&c| c < threshold).then(|| {
+                let mut bm = MutableBitmap::with_capacity(counts.len());
+                for &c in counts {
+                    bm.push(c >= threshold);
+                }
+                bm.freeze()
+            })
+        };
+        // Fast path: avoid materializing constant zero high-limb / constant count partial columns
+        // into full flat buffers on wide-decimal SUM finalization (e.g. CascadingRollupExec).
+        if self.func == AggFunc::Sum
+            && !self.has_signed_sum_state()
+            && !self.func.uses_moments()
+            && states.len() == 3
+        {
+            if let (
+                Vector::Flat(FlatVector::Decimal128 {
+                    values: low,
+                    precision: lp,
+                    scale: ls,
+                    nulls: None,
+                }),
+                Vector::Constant(hi_const),
+            ) = (states[1].as_ref(), states[2].as_ref())
+            {
+                if matches!(hi_const.value, ScalarValue::Decimal128(0, _, _))
+                    && states[0].len() == low.len()
+                    && hi_const.len == low.len()
+                {
+                    let DataType::Decimal(precision, scale) = self.output_type else {
+                        exn::bail!(ExecError::type_mismatch("Invalid decimal sum type"));
+                    };
+                    let max_abs = 10u128.pow(38);
+                    match states[0].as_ref() {
+                        Vector::Constant(cnt_const) => {
+                            if let ScalarValue::Int64(c) = cnt_const.value {
+                                if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
+                                    exn::bail!(ExecError::overflow("Decimal SUM overflow"));
+                                }
+                                if c < 1 {
+                                    return Ok(Arc::new(Vector::new_null(
+                                        self.output_type.clone(),
+                                        low.len(),
+                                    )));
+                                }
+                                if *lp == precision && *ls == scale {
+                                    return Ok(Arc::clone(&states[1]));
+                                }
+                                return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                                    values: low.clone(),
+                                    precision,
+                                    scale,
+                                    nulls: None,
+                                })));
+                            }
+                        }
+                        Vector::Flat(FlatVector::Int64 { values: counts, .. }) => {
+                            if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
+                                exn::bail!(ExecError::overflow("Decimal SUM overflow"));
+                            }
+                            let nulls = validity(counts.as_slice(), 1);
+                            if nulls.is_none() && *lp == precision && *ls == scale {
+                                return Ok(Arc::clone(&states[1]));
+                            }
+                            return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                                values: low.clone(),
+                                precision,
+                                scale,
+                                nulls,
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Fast path: signed SUM with constant sign-extension high limb (0 for all non-negative
+        // lows, -1 for all negative lows) reuses the flat low buffer zero-copy.
+        if self.has_signed_sum_state() && states.len() == 2 {
+            if let (
+                Vector::Flat(FlatVector::Int64 {
+                    values: low,
+                    nulls: None,
+                }),
+                Vector::Constant(hi_const),
+            ) = (states[0].as_ref(), states[1].as_ref())
+            {
+                if hi_const.len == low.len() {
+                    let exact = match hi_const.value {
+                        ScalarValue::Int64(0) => low.as_slice().iter().all(|&l| l >= 0),
+                        ScalarValue::Int64(-1) => low.as_slice().iter().all(|&l| l < 0),
+                        _ => false,
+                    };
+                    if exact {
+                        return Ok(Arc::clone(&states[0]));
+                    }
+                }
+            }
+        }
         let columns: Vec<_> = states.iter().map(|s| s.to_flat()).collect();
         if self.has_int_centered_stddev_state() {
             let [FlatVector::Int64 {
@@ -301,15 +401,6 @@ impl AggSpec {
                 nulls: nulls.clone(),
             })));
         }
-        let validity = |counts: &[i64], threshold: i64| -> Option<Bitmap> {
-            counts.iter().any(|&c| c < threshold).then(|| {
-                let mut bm = MutableBitmap::with_capacity(counts.len());
-                for &c in counts {
-                    bm.push(c >= threshold);
-                }
-                bm.freeze()
-            })
-        };
         let (values, nulls) = match (self.func, columns.as_slice()) {
             (
                 AggFunc::Sum,

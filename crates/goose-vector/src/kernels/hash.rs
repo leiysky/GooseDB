@@ -379,6 +379,27 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
                         *dst = extend::<PAIR>(*dst, $hash_item(&slice[idx as usize]));
                     }
                 }
+                (None, Some(vn), false) => {
+                    for (dst, &idx) in hashes.iter_mut().zip(indices) {
+                        let i = idx as usize;
+                        *dst = if vn.is_set(i) {
+                            $hash_item(&slice[i])
+                        } else {
+                            NULL_HASH
+                        };
+                    }
+                }
+                (None, Some(vn), true) => {
+                    for (dst, &idx) in hashes.iter_mut().zip(indices) {
+                        let i = idx as usize;
+                        let h = if vn.is_set(i) {
+                            $hash_item(&slice[i])
+                        } else {
+                            NULL_HASH
+                        };
+                        *dst = extend::<PAIR>(*dst, h);
+                    }
+                }
                 _ => {
                     for (row, (dst, &idx)) in hashes.iter_mut().zip(indices).enumerate() {
                         let h = if dict_nulls.is_some_and(|n| !n.is_set(row)) {
