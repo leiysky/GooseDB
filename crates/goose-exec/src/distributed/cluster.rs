@@ -21,6 +21,7 @@ mod coordinator;
 mod exchange_stream;
 mod join_filter;
 mod scan_credit;
+mod stacked_witness;
 mod stage_dag;
 mod stage_join;
 mod stage_layout;

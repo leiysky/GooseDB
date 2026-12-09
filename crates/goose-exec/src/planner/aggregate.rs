@@ -860,7 +860,7 @@ fn plan_distributed_distinct(
     }
 }
 
-pub(super) fn partial(
+pub(crate) fn partial(
     input: PhysicalPlan,
     keys: Vec<Expr>,
     args: &[Expr],
