@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "1/16 个核，是谁在跑"
   link: /zh/blog/2026/thread-heat
+next:
+  text: "Shuffle 压缩这笔账"
+  link: /zh/blog/2026/shuffle-compression
 ---
 
 我们在一台 16 物理核 AWS `i8g.4xlarge`（Graviton4 + AWS Nitro Gen3 本地 NVMe）上把 TPC-H 的 22 道题和 TPC-DS 的 99 道题全部跑了一遍，SF100，GooseDB 对 DuckDB 2.0.1，冷读，每道题 3 对交替运行。把每道题的中位数加起来，GooseDB 用了 **93.8 秒**，DuckDB 用了 **156.4 秒**。整体快 1.67×，墙钟时间少 40%。
