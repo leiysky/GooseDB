@@ -886,6 +886,15 @@ impl ConnectionPool {
         addr: &str,
         scope: &ConnectionScope,
     ) -> exn::Result<PooledStream, DistributedError> {
+        self.checkout_with_status(addr, scope)
+            .map(|(pooled, _)| pooled)
+    }
+
+    fn checkout_with_status(
+        &self,
+        addr: &str,
+        scope: &ConnectionScope,
+    ) -> exn::Result<(PooledStream, bool), DistributedError> {
         rpc_timeout(CONNECT_TIMEOUT)?;
         loop {
             let cached = {
@@ -901,14 +910,14 @@ impl ConnectionPool {
                 if let Some(token) = &scope.auth {
                     authenticate_stream(&mut stream, &mut timeouts, token)?;
                 }
-                return Ok(PooledStream { stream, timeouts });
+                return Ok((PooledStream { stream, timeouts }, false));
             };
             if since.elapsed() < Duration::from_secs(30)
                 && pooled.stream.set_nonblocking(true).is_ok()
             {
                 let healthy = matches!(pooled.stream.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
                 if healthy && pooled.stream.set_nonblocking(false).is_ok() {
-                    return Ok(pooled);
+                    return Ok((pooled, true));
                 }
             }
         }
@@ -980,6 +989,99 @@ pub(super) fn decode_push_outcome(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RpcTiming {
+    /// Post-connect RPC duration (`write_payload` + `read_frame`), excluding TCP connect
+    /// and optional authentication handshake.
+    pub(super) rpc_ns: u64,
+    /// `true` when executed on an already-established pooled keep-alive connection.
+    pub(super) reused: bool,
+    /// Kernel-measured TCP RTT in nanoseconds (`TCP_INFO` `tcpi_min_rtt`, falling back to
+    /// `tcpi_rtt`) on Linux when available.
+    pub(super) kernel_rtt_ns: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_info_rtt_ns(stream: &TcpStream) -> Option<u64> {
+    use std::ffi::c_int;
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+
+    // Linux UAPI `struct tcp_info` prefix through `tcpi_min_rtt` (`<linux/tcp.h>`).
+    // Up to offset 104 every field is `u8` or `u32` (8 + 24 * 4 = 104, 8-byte aligned),
+    // so byte offsets are identical on x86_64, aarch64, and 32-bit Linux targets.
+    #[repr(C)]
+    struct LinuxTcpInfoPrefix {
+        state: u8,
+        _byte_fields: [u8; 7],
+        _pre_rtt: [u32; 15],
+        rtt: u32,
+        rttvar: u32,
+        _post_rtt: [u32; 7],
+        _u64_fields: [u64; 4],
+        _segs: [u32; 3],
+        min_rtt: u32,
+    }
+
+    const _: () = {
+        assert!(std::mem::offset_of!(LinuxTcpInfoPrefix, rtt) == 68);
+        assert!(std::mem::offset_of!(LinuxTcpInfoPrefix, min_rtt) == 148);
+        assert!(std::mem::size_of::<LinuxTcpInfoPrefix>() == 152);
+    };
+
+    const IPPROTO_TCP: c_int = 6;
+    const TCP_INFO: c_int = 11;
+    const TCP_ESTABLISHED: u8 = 1;
+    const RTT_END_OFFSET: u32 = 72;
+    const MIN_RTT_END_OFFSET: u32 = 152;
+
+    unsafe extern "C" {
+        fn getsockopt(
+            sockfd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *mut c_void,
+            optlen: *mut u32,
+        ) -> c_int;
+    }
+
+    let mut info = std::mem::MaybeUninit::<LinuxTcpInfoPrefix>::zeroed();
+    let mut len = std::mem::size_of::<LinuxTcpInfoPrefix>() as u32;
+    // SAFETY: `stream` owns a live TCP socket fd; `info` points to `len` writable bytes and
+    // Linux `getsockopt(TCP_INFO)` writes at most `len` bytes into it, updating `len`.
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_INFO,
+            info.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len < RTT_END_OFFSET {
+        return None;
+    }
+    // SAFETY: `info` was zero-initialized before `getsockopt` and consists solely of primitive
+    // integer fields.
+    let info = unsafe { info.assume_init() };
+    if info.state != TCP_ESTABLISHED {
+        return None;
+    }
+    let rtt_us = if len >= MIN_RTT_END_OFFSET && info.min_rtt > 0 && info.min_rtt != u32::MAX {
+        info.min_rtt
+    } else if info.rtt > 0 {
+        info.rtt
+    } else {
+        return None;
+    };
+    Some(u64::from(rtt_us).saturating_mul(1_000))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_info_rtt_ns(_stream: &TcpStream) -> Option<u64> {
+    None
+}
+
 fn exchange_payload_typed(
     addr: &str,
     payload: &[u8],
@@ -987,10 +1089,21 @@ fn exchange_payload_typed(
     credit_scope: Option<u64>,
     output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
 ) -> exn::Result<WireMessage, DistributedError> {
+    exchange_payload_typed_timed(addr, payload, timeout, credit_scope, output).map(|(msg, _)| msg)
+}
+
+fn exchange_payload_typed_timed(
+    addr: &str,
+    payload: &[u8],
+    timeout: Duration,
+    credit_scope: Option<u64>,
+    output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
+) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let mut pooled = pool.checkout(addr, &scope)?;
+    let (mut pooled, reused) = pool.checkout_with_status(addr, &scope)?;
+    let since = Instant::now();
     let result = (|| {
         pooled
             .timeouts
@@ -1024,6 +1137,12 @@ fn exchange_payload_typed(
                 .write_frame(&mut pooled.stream, &WireMessage::ResultCredit)?;
         }
     })();
+    let rpc_ns = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let kernel_rtt_ns = if result.is_ok() {
+        tcp_info_rtt_ns(&pooled.stream)
+    } else {
+        None
+    };
     // A failed worker can have a credit frame in flight. Only the successful
     // terminal stage frame proves that both ends finished this conversation.
     if matches!(&result, Ok(WireMessage::StageResult { .. }))
@@ -1031,7 +1150,16 @@ fn exchange_payload_typed(
     {
         pool.release(addr, scope, pooled);
     }
-    result
+    result.map(|reply| {
+        (
+            reply,
+            RpcTiming {
+                rpc_ns,
+                reused,
+                kernel_rtt_ns,
+            },
+        )
+    })
 }
 
 /// Outcome of a non-blocking `PushShuffleChunk` RPC.
@@ -1207,6 +1335,13 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
 }
 
 pub fn send_rpc_typed(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
+    send_rpc_typed_timed(addr, msg).map(|(reply, _)| reply)
+}
+
+pub(super) fn send_rpc_typed_timed(
+    addr: &str,
+    msg: &WireMessage,
+) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     let cleanup = matches!(
         msg,
         WireMessage::CancelJob { .. } | WireMessage::ClearJob { .. }
@@ -1229,7 +1364,7 @@ pub fn send_rpc_typed(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage,
         WireMessage::ChargeScanBytes { job_id, .. } => Some(*job_id),
         _ => None,
     };
-    let result = send_scoped_rpc_typed(addr, msg, timeout, credit_scope);
+    let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope);
     if result.is_err() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
         exn::bail!(DistributedError::new(
             goose_ir::ErrorCode::Cancelled,
@@ -1285,6 +1420,15 @@ fn send_scoped_rpc_typed(
     timeout: Duration,
     credit_scope: Option<u64>,
 ) -> exn::Result<WireMessage, DistributedError> {
+    send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope).map(|(resp, _)| resp)
+}
+
+fn send_scoped_rpc_typed_timed(
+    addr: &str,
+    msg: &WireMessage,
+    timeout: Duration,
+    credit_scope: Option<u64>,
+) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     let timeout = goose_vector::QueryDeadline::current().cap(timeout);
     if timeout.is_zero() {
         exn::bail!(DistributedError::new(
@@ -1292,8 +1436,9 @@ fn send_scoped_rpc_typed(
             "Query deadline expired"
         ));
     }
-    let resp = exchange_payload_typed(addr, &msg.encode(), timeout, credit_scope, None)?;
-    unwrap_rpc_response(addr, resp)
+    let (resp, timing) =
+        exchange_payload_typed_timed(addr, &msg.encode(), timeout, credit_scope, None)?;
+    Ok((unwrap_rpc_response(addr, resp)?, timing))
 }
 
 use reactor::IdleReturn;
@@ -2696,5 +2841,60 @@ mod tests {
             .err()
             .expect("zero-length frame must fail");
         assert_eq!(corrupt.code, goose_ir::ErrorCode::DataCorruption);
+    }
+
+    #[test]
+    fn send_rpc_typed_timed_reports_connection_reuse_and_linux_kernel_rtt() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker = start_listener(listener, stopped.clone(), false, |req| match req {
+            WireMessage::Ping { .. } => WireMessage::Pong {
+                instance_id: 1,
+                cpu_cores: 1,
+                slot_capacity: 1,
+                active_tasks: 0,
+            },
+            other => WireMessage::error(
+                goose_ir::ErrorCode::Internal,
+                format!("unexpected {other:?}"),
+            ),
+        })
+        .unwrap();
+
+        let (resp1, t1) = send_rpc_typed_timed(&addr, &WireMessage::ping()).unwrap();
+        assert!(matches!(resp1, WireMessage::Pong { .. }));
+        assert!(
+            !t1.reused,
+            "first RPC on a fresh endpoint must not be reused"
+        );
+        assert!(t1.rpc_ns > 0);
+
+        let (resp2, t2) = send_rpc_typed_timed(&addr, &WireMessage::ping()).unwrap();
+        assert!(matches!(resp2, WireMessage::Pong { .. }));
+        assert!(t2.reused, "second RPC should reuse the pooled connection");
+        assert!(t2.rpc_ns > 0);
+
+        #[cfg(target_os = "linux")]
+        {
+            let rtt1 = t1
+                .kernel_rtt_ns
+                .expect("Linux TCP_INFO should report kernel RTT on first RPC");
+            let rtt2 = t2
+                .kernel_rtt_ns
+                .expect("Linux TCP_INFO should report kernel RTT on reused RPC");
+            assert!(
+                rtt1 > 0 && rtt1 < 1_500_000,
+                "loopback kernel RTT should be well under 1.5 ms, got {rtt1} ns"
+            );
+            assert!(
+                rtt2 > 0 && rtt2 < 1_500_000,
+                "loopback kernel RTT should be well under 1.5 ms, got {rtt2} ns"
+            );
+        }
+
+        stopped.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
     }
 }

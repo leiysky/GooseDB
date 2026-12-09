@@ -38,6 +38,7 @@ use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::PeerLinkFeedback;
+use crate::distributed::transport::RpcTiming;
 use crate::distributed::DistributedError;
 use crate::engine::ExchangeBatchStream;
 use crate::engine::ExchangeStreamOverride;
@@ -119,12 +120,16 @@ fn committed_chunks_rotated(
 /// At 256 KiB, even a 10 Gbps link with 0.5 ms RTT without a prior RTT sample still measures
 /// >360 MB/s (above the 320 MB/s fast-link cutoff), avoiding RTT-induced false positives.
 const LINK_SAMPLE_MIN_WIRE_BYTES: u64 = 256 * 1024;
-/// Maximum wire bytes for a small committed-chunk RPC used to track baseline per-peer RTT.
+/// Maximum wire bytes for a small committed-chunk RPC used by the portable fallback to track
+/// baseline per-peer RTT when kernel `TCP_INFO` is unavailable.
 const LINK_RTT_MAX_WIRE_BYTES: u64 = 16 * 1024;
 /// Baseline per-peer RTT above which cold-start compression seeds ON before any bulk sample
-/// completes (1.5 ms: cleanly above 0.5 ms same-AZ LAN even on a cold first TCP handshake,
-/// and below >= 2 ms cross-AZ WAN links).
+/// completes (1.5 ms: cleanly above 0.5 ms same-AZ LAN once TCP handshake is excluded, and
+/// below >= 2 ms cross-AZ WAN links).
 const LINK_RTT_SEED_COMPRESS_NS: u64 = 1_500_000;
+/// Minimum established keep-alive small RPCs required before the portable fallback confirms a
+/// cold-start RTT seed (minimum across all samples filters user-space scheduling jitter).
+const MIN_ESTABLISHED_RTT_SAMPLES: u32 = 3;
 /// Effective wire throughput below which LZ4 wire compression turns on (~1.92 Gbps).
 const LZ4_ENABLE_BELOW_BPS: u64 = 240_000_000;
 /// Effective wire throughput at or above which LZ4 wire compression turns off (~2.56 Gbps).
@@ -257,6 +262,8 @@ struct PendingFeedback {
 #[derive(Default)]
 struct InboundPeerState {
     min_rtt_ns: Option<u64>,
+    established_rtt_samples: u32,
+    rtt_seed_confirmed: bool,
     pending_feedback: Option<PendingFeedback>,
     last_seen: u64,
 }
@@ -264,6 +271,8 @@ struct InboundPeerState {
 #[derive(Default)]
 struct OutboundPeerState {
     min_rtt_ns: Option<u64>,
+    established_rtt_samples: u32,
+    rtt_seed_confirmed: bool,
     wire_bps_ewma: Option<u64>,
     bulk_samples: u64,
     compress: bool,
@@ -279,6 +288,34 @@ fn update_min_rtt(slot: &mut Option<u64>, rtt_ns: u64) {
         Some(prev) if rtt_ns <= prev => rtt_ns,
         Some(prev) => prev.saturating_add((rtt_ns - prev) / 32),
     });
+}
+
+fn record_rtt_sample(
+    min_rtt: &mut Option<u64>,
+    samples: &mut u32,
+    confirmed: &mut bool,
+    rtt_ns: u64,
+    kernel: bool,
+) {
+    if rtt_ns == 0 {
+        return;
+    }
+    if kernel {
+        update_min_rtt(min_rtt, rtt_ns);
+        *confirmed = true;
+        return;
+    }
+    *samples = samples.saturating_add(1);
+    if !*confirmed {
+        // Exact minimum over the initial keep-alive window so transient scheduling jitter
+        // cannot drift the baseline upward before the seed confirms.
+        *min_rtt = Some(min_rtt.map_or(rtt_ns, |prev| prev.min(rtt_ns)));
+        if *samples >= MIN_ESTABLISHED_RTT_SAMPLES {
+            *confirmed = true;
+        }
+    } else {
+        update_min_rtt(min_rtt, rtt_ns);
+    }
 }
 
 fn evict_oldest<V>(map: &mut HashMap<Arc<str>, V>, last_seen: impl Fn(&V) -> u64) {
@@ -392,28 +429,18 @@ impl ReadState {
     }
 
     fn recompute_fallback(&mut self) {
+        // Fallback for unseen peers is driven strictly by confirmed bulk throughput samples;
+        // cold-start RTT seeds apply per-peer only and never flip unseen peers across a stage.
         let (mut bulk_sampled, mut bulk_slow) = (0usize, 0usize);
-        let (mut rtt_sampled, mut rtt_slow) = (0usize, 0usize);
         for st in self.outbound_peers.values() {
             if st.wire_bps_ewma.is_some() {
                 bulk_sampled += 1;
                 if st.compress {
                     bulk_slow += 1;
                 }
-            } else if let Some(rtt_ns) = st.min_rtt_ns {
-                rtt_sampled += 1;
-                if rtt_ns > LINK_RTT_SEED_COMPRESS_NS {
-                    rtt_slow += 1;
-                }
             }
         }
-        self.fallback_compress = if bulk_sampled > 0 {
-            bulk_slow.saturating_mul(2) >= bulk_sampled
-        } else if rtt_sampled > 0 {
-            rtt_slow.saturating_mul(2) >= rtt_sampled
-        } else {
-            false
-        };
+        self.fallback_compress = bulk_sampled > 0 && bulk_slow.saturating_mul(2) >= bulk_sampled;
     }
 }
 
@@ -470,27 +497,21 @@ impl RemoteReads {
 
     /// Records one completed remote committed-chunk pull from `addr` on the consumer side.
     ///
-    /// Updates symmetric per-peer baseline RTT (for cold-start RTT seeding) and queues
-    /// directional link feedback to piggyback on the consumer's next `ReadCommittedChunk(s)`
-    /// request back to `addr`. Inbound pull throughput never directly sets outbound
-    /// compression so asymmetric egress-capped links cannot invert decisions.
+    /// Updates symmetric per-peer baseline RTT (from Linux `TCP_INFO` when available, or from
+    /// the minimum of at least 3 small RPCs on established keep-alive connections otherwise) and
+    /// queues directional link feedback to piggyback on the consumer's next `ReadCommittedChunk(s)`
+    /// request back to `addr`. Inbound pull throughput never directly sets outbound compression so
+    /// asymmetric egress-capped links cannot invert decisions.
     pub(super) fn record_peer_transfer(
         &self,
         addr: &str,
         payload_bytes: u64,
         wire_bytes: u64,
-        elapsed_ns: u64,
+        timing: RpcTiming,
     ) {
         let mut s = self.0.lock();
         let now_ns = s.now_ns();
-        self.record_peer_transfer_locked(
-            &mut s,
-            addr,
-            payload_bytes,
-            wire_bytes,
-            elapsed_ns,
-            now_ns,
-        );
+        self.record_peer_transfer_locked(&mut s, addr, payload_bytes, wire_bytes, timing, now_ns);
     }
 
     fn record_peer_transfer_locked(
@@ -499,16 +520,20 @@ impl RemoteReads {
         addr: &str,
         payload_bytes: u64,
         wire_bytes: u64,
-        elapsed_ns: u64,
+        timing: RpcTiming,
         now_ns: i128,
     ) {
         s.payload += payload_bytes;
-        if elapsed_ns == 0 {
-            return;
-        }
-        let is_rtt_sample = wire_bytes <= LINK_RTT_MAX_WIRE_BYTES;
-        let is_bulk_sample = wire_bytes >= LINK_SAMPLE_MIN_WIRE_BYTES;
-        if !is_rtt_sample && !is_bulk_sample {
+        let kernel_rtt = timing.kernel_rtt_ns.filter(|&ns| ns > 0);
+        let rtt_sample = if let Some(ns) = kernel_rtt {
+            Some((ns, true))
+        } else if timing.reused && timing.rpc_ns > 0 && wire_bytes <= LINK_RTT_MAX_WIRE_BYTES {
+            Some((timing.rpc_ns, false))
+        } else {
+            None
+        };
+        let is_bulk_sample = wire_bytes >= LINK_SAMPLE_MIN_WIRE_BYTES && timing.rpc_ns > 0;
+        if rtt_sample.is_none() && !is_bulk_sample {
             return;
         }
         let clock = s.next_clock();
@@ -521,40 +546,59 @@ impl RemoteReads {
                 .insert(Arc::clone(&k), InboundPeerState::default());
             k
         };
-        let min_rtt_ns = {
+        let confirmed_rtt_ns = {
             let peer = s
                 .inbound_peers
                 .get_mut(peer_key.as_ref())
                 .expect("inbound peer inserted above");
             peer.last_seen = clock;
-            if is_rtt_sample {
-                update_min_rtt(&mut peer.min_rtt_ns, elapsed_ns);
+            if let Some((rtt_ns, is_kernel)) = rtt_sample {
+                record_rtt_sample(
+                    &mut peer.min_rtt_ns,
+                    &mut peer.established_rtt_samples,
+                    &mut peer.rtt_seed_confirmed,
+                    rtt_ns,
+                    is_kernel,
+                );
             }
-            peer.min_rtt_ns.unwrap_or(0)
+            if peer.rtt_seed_confirmed {
+                peer.min_rtt_ns.unwrap_or(0)
+            } else {
+                0
+            }
         };
-        if is_rtt_sample {
+        if let Some((rtt_ns, is_kernel)) = rtt_sample {
             // RTT is symmetric across `self <-> addr`; record it on the outbound peer table
-            // so fresh clusters with high-RTT links (> 1.5 ms) seed compression before any
-            // bulk stage completes.
-            update_min_rtt(&mut s.outbound_peer_mut(addr).min_rtt_ns, elapsed_ns);
-            s.recompute_fallback();
-            if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
-                match &mut peer.pending_feedback {
-                    Some(pf) => pf.min_rtt_ns = min_rtt_ns,
-                    None => {
-                        peer.pending_feedback = Some(PendingFeedback {
-                            min_rtt_ns,
-                            wire_bytes: 0,
-                            xfer_ns: 0,
-                            completed_at_ns: now_ns,
-                            consumer_incast_bps: 0,
-                        });
+            // so high-RTT peers (> 1.5 ms) seed per-peer compression once confirmed without
+            // flipping `fallback_compress` for unseen peers.
+            let out = s.outbound_peer_mut(addr);
+            record_rtt_sample(
+                &mut out.min_rtt_ns,
+                &mut out.established_rtt_samples,
+                &mut out.rtt_seed_confirmed,
+                rtt_ns,
+                is_kernel,
+            );
+            if confirmed_rtt_ns > 0 {
+                if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
+                    match &mut peer.pending_feedback {
+                        Some(pf) => pf.min_rtt_ns = confirmed_rtt_ns,
+                        None => {
+                            peer.pending_feedback = Some(PendingFeedback {
+                                min_rtt_ns: confirmed_rtt_ns,
+                                wire_bytes: 0,
+                                xfer_ns: 0,
+                                completed_at_ns: now_ns,
+                                consumer_incast_bps: 0,
+                            });
+                        }
                     }
                 }
             }
         }
         if is_bulk_sample {
-            let rtt_ns = min_rtt_ns.min(elapsed_ns / 2);
+            let elapsed_ns = timing.rpc_ns;
+            let rtt_ns = confirmed_rtt_ns.min(elapsed_ns / 2);
             let xfer_ns = elapsed_ns.saturating_sub(rtt_ns).max(1_000);
             let rx_bps = ((wire_bytes as u128).saturating_mul(1_000_000_000) / (xfer_ns as u128))
                 .min(u64::MAX as u128) as u64;
@@ -577,7 +621,7 @@ impl RemoteReads {
             };
             if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
                 peer.pending_feedback = Some(PendingFeedback {
-                    min_rtt_ns,
+                    min_rtt_ns: confirmed_rtt_ns,
                     wire_bytes,
                     xfer_ns,
                     completed_at_ns: now_ns,
@@ -647,7 +691,9 @@ impl RemoteReads {
         now_ns: i128,
     ) {
         if fb.min_rtt_ns > 0 {
-            update_min_rtt(&mut s.outbound_peer_mut(addr).min_rtt_ns, fb.min_rtt_ns);
+            let peer = s.outbound_peer_mut(addr);
+            update_min_rtt(&mut peer.min_rtt_ns, fb.min_rtt_ns);
+            peer.rtt_seed_confirmed = true;
         }
         if fb.wire_bytes >= LINK_SAMPLE_MIN_WIRE_BYTES && fb.xfer_ns > 0 {
             let rx_bps = ((fb.wire_bytes as u128).saturating_mul(1_000_000_000)
@@ -701,16 +747,19 @@ impl RemoteReads {
     ///
     /// Precedence:
     /// 1. Measured outbound delivery throughput (`self -> addr`, incast-adjusted).
-    /// 2. Cold-start RTT seed (`min_rtt_ns > 1.5 ms` seeds ON; `<= 1.5 ms` stays OFF).
-    /// 3. Majority fallback across already-sampled peers (defaults to `false` on cold start).
+    /// 2. Confirmed per-peer cold-start RTT seed (`min_rtt_ns > 1.5 ms` seeds ON; `<= 1.5 ms` stays
+    ///    OFF).
+    /// 3. Majority fallback across bulk-sampled peers only (defaults to `false` on cold start).
     pub(super) fn should_compress_peer(&self, addr: &str) -> bool {
         let s = self.0.lock();
         if let Some(peer) = s.outbound_peers.get(addr) {
             if peer.wire_bps_ewma.is_some() {
                 return peer.compress;
             }
-            if let Some(rtt_ns) = peer.min_rtt_ns {
-                return rtt_ns > LINK_RTT_SEED_COMPRESS_NS;
+            if peer.rtt_seed_confirmed {
+                if let Some(rtt_ns) = peer.min_rtt_ns {
+                    return rtt_ns > LINK_RTT_SEED_COMPRESS_NS;
+                }
             }
         }
         s.fallback_compress
@@ -803,9 +852,10 @@ impl ChunkSource {
                 let _read = reads.begin();
                 let clock = peer.and_then(|_| shuffle::cpu_now());
                 let since = fastant::Instant::now();
-                let response = {
+                let (response, timing) = {
                     let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
-                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
+                    transport::send_rpc_typed_timed(addr, &msg)
+                        .map_err(ExecError::from_distributed)?
                 };
                 let elapsed_ns = since.elapsed().as_nanos() as u64;
                 match response {
@@ -824,7 +874,7 @@ impl ChunkSource {
                                 ],
                             );
                         }
-                        reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
+                        reads.record_peer_transfer(addr, payload_bytes, wire_bytes, timing);
                         Ok(bytes)
                     }
                     _ => Err(ExecError::internal(format!(
@@ -881,9 +931,9 @@ impl ChunkSource {
             let _read = reads.begin();
             let clock = peer.and_then(|_| shuffle::cpu_now());
             let since = fastant::Instant::now();
-            let response = {
+            let (response, timing) = {
                 let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
-                transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
+                transport::send_rpc_typed_timed(addr, &msg).map_err(ExecError::from_distributed)?
             };
             let elapsed_ns = since.elapsed().as_nanos() as u64;
             match response {
@@ -902,7 +952,7 @@ impl ChunkSource {
                             ],
                         );
                     }
-                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
+                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, timing);
                     out.push(bytes);
                     offset += 1;
                 }
@@ -928,7 +978,7 @@ impl ChunkSource {
                             ],
                         );
                     }
-                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
+                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, timing);
                     out.extend(chunks);
                     offset += count;
                 }
@@ -2611,28 +2661,65 @@ mod replay_tests {
         let fast_peer = "10.0.1.10:9001";
         let slow_peer = "10.0.2.20:9001";
         let unseen_peer = "10.0.3.30:9001";
+        let reused_rpc = |rpc_ns| RpcTiming {
+            rpc_ns,
+            reused: true,
+            kernel_rtt_ns: None,
+        };
+        let fresh_rpc = |rpc_ns| RpcTiming {
+            rpc_ns,
+            reused: false,
+            kernel_rtt_ns: None,
+        };
 
         // Cold start defaults to uncompressed so fast links pay no initial penalty.
         assert!(!reads.should_compress_peer(fast_peer));
         assert!(!reads.should_compress_peer(slow_peer));
         assert!(!reads.should_compress_peer(unseen_peer));
 
-        // Small RTT-only pulls (<= 16 KiB) seed high-RTT (> 1.5 ms) peers ON immediately
-        // while keeping same-AZ LAN (0.5 ms, even cold TCP 1.15 ms) OFF.
-        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 1_150_000); // cold 10G LAN 1st RPC
+        // Portable fallback (no kernel RTT): first RPC on a newly connected socket (`!reused`)
+        // is dropped for RTT seeding even if scheduling/handshake makes it > 1.5 ms.
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, fresh_rpc(2_800_000));
         assert!(!reads.should_compress_peer(fast_peer));
-        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 540_000); // warm 0.54 ms RTT
+        assert!(reads.take_feedback(fast_peer).is_none());
+
+        // Fast peer with transient scheduling jitter on 2 of 3 established keep-alive RPCs stays
+        // OFF because the minimum over the 3-RPC window is 0.54 ms <= 1.5 ms.
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, reused_rpc(2_200_000));
         assert!(!reads.should_compress_peer(fast_peer));
-        reads.record_peer_transfer(slow_peer, 1_024, 1_033, 2_110_000); // 2.11 ms cross-AZ RTT
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, reused_rpc(2_100_000));
+        assert!(!reads.should_compress_peer(fast_peer));
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, reused_rpc(540_000));
+        assert!(!reads.should_compress_peer(fast_peer));
+
+        // Slow peer requires at least 3 established keep-alive RPCs before confirming the > 1.5 ms
+        // RTT seed; samples 1 and 2 must NOT trigger compression or queue RTT feedback.
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, fresh_rpc(3_500_000));
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, reused_rpc(2_200_000));
+        assert!(!reads.should_compress_peer(slow_peer));
+        assert!(reads.take_feedback(slow_peer).is_none());
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, reused_rpc(2_150_000));
+        assert!(!reads.should_compress_peer(slow_peer));
+        assert!(reads.take_feedback(slow_peer).is_none());
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, reused_rpc(2_110_000));
         assert!(reads.should_compress_peer(slow_peer));
-        // Majority of RTT-seeded peers (1 of 2 => slow*2 >= sampled) sets fallback ON until
-        // bulk outbound observations arrive.
-        assert!(reads.should_compress_peer(unseen_peer));
+        // An RTT seed must NEVER flip `fallback_compress` for unseen peers before bulk samples.
+        assert!(!reads.should_compress_peer(unseen_peer));
+        let rtt_fb = reads
+            .take_feedback(slow_peer)
+            .expect("confirmed RTT seed queues feedback");
+        assert_eq!(rtt_fb.min_rtt_ns, 2_110_000);
+        assert_eq!(rtt_fb.wire_bytes, 0);
 
         // Reverse-direction inbound bulk pulls NEVER override outbound compression decisions:
         // pulling fast from `slow_peer` (asymmetric egress-capped peer) must not flip our
         // outbound decision for `slow_peer` OFF.
-        reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 1_500_000);
+        reads.record_peer_transfer(
+            slow_peer,
+            1024 * 1024,
+            1024 * 1024 + 9,
+            reused_rpc(1_500_000),
+        );
         assert!(reads.should_compress_peer(slow_peer));
         assert!(reads.peer_wire_bps(slow_peer).is_none());
         // The consumer queues bulk feedback to piggyback on the next pull to `slow_peer`.
@@ -2734,11 +2821,62 @@ mod replay_tests {
                 &format!("10.9.{}.{}:9001", i / 256, i % 256),
                 512,
                 521,
-                500_000,
+                reused_rpc(500_000),
             );
         }
         assert!(reads.0.lock().inbound_peers.len() <= MAX_TRACKED_PEERS);
         assert!(reads.0.lock().outbound_peers.len() <= MAX_TRACKED_PEERS);
+    }
+
+    #[test]
+    fn remote_reads_kernel_rtt_seeds_per_peer_without_flipping_unseen_peers() {
+        let reads = RemoteReads::default();
+        let lan_peer = "10.0.1.1:9001";
+        let wan_peer = "10.0.2.1:9001";
+        let unseen_peer = "10.0.3.1:9001";
+
+        // Even when user-space RPC elapsed time spikes to 4 ms on a fresh connection, kernel
+        // TCP_INFO RTT (0.54 ms) keeps the 10G LAN peer uncompressed immediately.
+        reads.record_peer_transfer(
+            lan_peer,
+            1_024,
+            1_033,
+            RpcTiming {
+                rpc_ns: 4_000_000,
+                reused: false,
+                kernel_rtt_ns: Some(540_000),
+            },
+        );
+        assert!(!reads.should_compress_peer(lan_peer));
+        assert!(!reads.should_compress_peer(unseen_peer));
+
+        // On a 2.11 ms cross-AZ link, kernel TCP_INFO confirms the per-peer RTT seed on the
+        // very first RPC (even for a > 16 KiB broadcast chunk like a dimension table) while
+        // keeping unseen peers OFF until bulk samples arrive.
+        reads.record_peer_transfer(
+            wan_peer,
+            52 * 1024,
+            52 * 1024 + 9,
+            RpcTiming {
+                rpc_ns: 6_000_000,
+                reused: false,
+                kernel_rtt_ns: Some(2_110_000),
+            },
+        );
+        assert!(reads.should_compress_peer(wan_peer));
+        assert!(!reads.should_compress_peer(lan_peer));
+        assert!(!reads.should_compress_peer(unseen_peer));
+
+        // Confirmed RTT feedback piggybacks to the producer and seeds only that peer, never
+        // switching on unseen peers before bulk throughput samples exist.
+        let producer = RemoteReads::default();
+        let fb = reads
+            .take_feedback(wan_peer)
+            .expect("kernel-confirmed RTT feedback queued");
+        assert_eq!(fb.min_rtt_ns, 2_110_000);
+        producer.record_outbound_feedback_at(wan_peer, fb, 1_000_000);
+        assert!(producer.should_compress_peer(wan_peer));
+        assert!(!producer.should_compress_peer(unseen_peer));
     }
 
     #[test]
