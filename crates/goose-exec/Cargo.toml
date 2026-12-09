@@ -39,6 +39,7 @@ parking_lot = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+goose-dataframe = { workspace = true }
 goose-io = { workspace = true }
 proptest.workspace = true
 tempfile = "3"

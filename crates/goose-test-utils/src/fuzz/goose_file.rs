@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Native `.goose` file decoding: superblock slots, catalog, stripes, page indexes, pages, and
-//! statistics.
+//! statistics, through both the local-file and the object-store readers.
 //!
 //! Nearly every byte of a `.goose` file is covered by a CRC32, so plain byte mutations stop at the
 //! first checksum. Inputs are therefore applied as edits to a valid seed file whose checksums are
@@ -26,7 +26,11 @@ use std::sync::OnceLock;
 use goose_io::credentials::StorageCredentials;
 use goose_io::goose_db::reseal_checksums;
 use goose_io::GooseDb;
+use goose_io::IoError;
+use goose_io::SimulatedObjectStore;
+use goose_io::SimulatedObjectStoreConfig;
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -93,13 +97,28 @@ fn apply_edits(seed: &[u8], edits: &[u8]) -> Vec<u8> {
     image
 }
 
+/// Reads the image through the local-file reader and through the object-store reader, which
+/// locates the committed root from the file tail instead of the header slots.
 fn read_image(path: &Path, bytes: &[u8]) -> Depth {
     std::fs::write(path, bytes).expect("write fuzz input");
-    read_all(&path.to_string_lossy())
+    let location = path.to_string_lossy();
+    let local = read_all(GooseDb::inspect_location(
+        &location,
+        StorageCredentials::default(),
+    ));
+    let store = Arc::new(SimulatedObjectStore::new(SimulatedObjectStoreConfig {
+        ttfb_ms: 0.0,
+        ttfb_jitter_ms: 0.0,
+        per_stream_mb_s: 0.0,
+        total_bandwidth_mb_s: 0.0,
+        ..SimulatedObjectStoreConfig::default()
+    }));
+    let remote = read_all(GooseDb::inspect_with_store(&location, store));
+    local.max(remote)
 }
 
-fn read_all(location: &str) -> Depth {
-    let Ok(db) = GooseDb::inspect_location(location, StorageCredentials::default()) else {
+fn read_all(db: exn::Result<GooseDb, IoError>) -> Depth {
+    let Ok(db) = db else {
         return Depth::Rejected;
     };
     let _ = db.storage_stats();
@@ -131,6 +150,19 @@ fn read_all(location: &str) -> Depth {
                     for row in batch.active_indices().take(4) {
                         let _ = batch.get_row(row);
                     }
+                }
+            }
+        }
+        // A projected scan with a pushed-down filter takes the page-pruning and selective
+        // decoding paths.
+        let filter = goose_ir::col(&schema.fields[0].name)
+            .gt(Expr::Literal(ScalarValue::Int64(SEED_ROWS as i64 / 2)));
+        if schema.fields[0].data_type == DataType::Int64 {
+            if let Ok((morsels, _)) =
+                source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), BATCH_ROWS)
+            {
+                for morsel in morsels.iter().take(MAX_MORSELS) {
+                    let _ = source.read_morsel(morsel, BATCH_ROWS);
                 }
             }
         }

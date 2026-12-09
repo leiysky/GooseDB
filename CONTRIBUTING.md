@@ -235,6 +235,23 @@ Run a longer sweep with `GOOSE_SQL_TEST_SEED=1000 GOOSE_SQL_TEST_CASES=1000 carg
 
 The reference evaluator and execution engine share the bound plan, so a type inference or implicit cast error introduced during binding can affect both results equally.
 
+### Adversarial SQL and `.goose` corruption suites
+
+`cargo test -p goose-exec --test sql_adversarial_diff` compares SQL results with a reference
+evaluator written directly over Rust structs, independent of the binder and planner. Its tables
+mix fixed edge rows (NULLs, empty strings, `i64::MAX`, NaN, signed zeros, infinities, decimal
+bounds, duplicate and skewed keys) with seeded random rows. The queries cover three-valued
+logic, `NOT IN` and quantified subqueries, correlated subqueries, shadowed CTE names, window
+frames, `ROLLUP`/`CUBE`/`GROUPING SETS` with `HAVING`, guarded division, and outer, semi, anti
+and non-equi joins, each on one driver and on four drivers with tiny batches. Expected
+semantics follow [the type rules](docs/reference/sql/type-rules.md).
+
+`cargo test -p goose-io --test goose_db_corrupt_adversarial` truncates, bit-flips and re-seals
+valid multi-stripe `.goose` files and reads them through the local-file reader and an in-memory
+object store. A read must fail with an error or return exactly the original rows. One test
+repeats the absurd row-count cases in a child process limited to 2 GiB of address space, so an
+allocation sized from untrusted metadata fails the test instead of passing on overcommit.
+
 ### Fuzzing untrusted input
 
 `fuzz/` holds coverage-guided targets for the `Variant`, `.goose`, distributed wire, HTTP, SQL,

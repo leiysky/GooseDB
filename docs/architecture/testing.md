@@ -19,6 +19,7 @@ Declarative golden tests live in `tests/sqllogictest/` as `.slt` files. Each fil
 
 - Each crate has an integration suite in `tests/it/main.rs`. Every test uses an isolated global context.
 - Differential parity tests compare the four modes directly.
+- `goose-exec/tests/sql_adversarial_diff.rs` checks NULL, NaN, subquery, window, grouping-set and outer-join edge cases against a reference evaluator written over plain Rust values, and `goose-io/tests/goose_db_corrupt_adversarial.rs` checks that truncated, bit-flipped and re-sealed `.goose` files fail cleanly on local and object-store reads.
 - TPC-H runs across storage formats: 264 runs in total.
 - `./scripts/verify-release.sh` checks the 11 `goose.h` exports and builds a C11 smoke test.
 - The Python tests (`python/tests/test_goose.py`) run with `python3 -m unittest discover -s python/tests`. They cover the standard-library path and the PyArrow Arrow C Stream path.

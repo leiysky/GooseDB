@@ -39,8 +39,10 @@ Almost every byte of a `.goose` file is covered by a CRC32. `fuzz_goose_v2` ther
 input that starts with the file magic as a whole file, read both as is and after
 `goose_io::goose_db::reseal_checksums` recomputes its checksums. Any other input is a list of
 5-byte edits (a little-endian `u32` position and an XOR mask) applied to a valid seed file, which
-is re-sealed and read. The smoke test asserts that at least 30% of cases reach morsel and page
-decoding.
+is re-sealed and read. Each image is read through the local-file reader and through the
+object-store reader, which finds the committed root from the file tail, and each table is also
+scanned with a projection and a pushed-down filter. The smoke test asserts that at least 30% of
+cases reach morsel and page decoding.
 
 ## Coverage-guided fuzzing
 
