@@ -185,7 +185,7 @@ fn write_slices_before(
             continue;
         }
         stream.set_write_timeout(Some(time_remaining(deadline)?))?;
-        let mut io_slices = [IoSlice::new(&[]); 32];
+        let mut io_slices = [IoSlice::new(&[]); 160];
         let count = (slices.len() - idx).min(io_slices.len());
         for (dst, src) in io_slices.iter_mut().zip(&slices[idx..idx + count]) {
             *dst = IoSlice::new(src);
@@ -285,8 +285,8 @@ fn write_payload_parts(
             .set_write_timeout(Some(timeout))
             .map_err(|e| DistributedError::transport(format!("TCP write timeout error: {e}")))?;
         let len = (length as u32).to_le_bytes();
-        write_vectored_before(stream, &len, prefix, deadline)
-            .and_then(|()| write_vectored_before(stream, &[], body, deadline))
+        let mut slices: [&[u8]; 3] = [&len, prefix, body];
+        write_slices_before(stream, &mut slices, deadline)
             .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
     })
 }
@@ -455,7 +455,10 @@ pub(super) fn connect(addr: &str) -> io::Result<TcpStream> {
     let deadline = Instant::now() + goose_vector::QueryDeadline::current().cap(CONNECT_TIMEOUT);
     for address in addresses {
         match TcpStream::connect_timeout(&address, time_remaining(deadline)?) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(e) => last_error = Some(e),
         }
     }
@@ -2202,5 +2205,90 @@ mod tests {
         );
         drop(active);
         drop(silent_peers);
+    }
+
+    #[test]
+    fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let single_chunk = crate::distributed::protocol::ChunkPayload::from(vec![0x5Au8; 256]);
+        let batch_chunk = crate::distributed::protocol::ChunkPayload::from(vec![0xA5u8; 64]);
+        let single_srv = single_chunk.clone();
+        let batch_srv = batch_chunk.clone();
+        let handle = start_listener(
+            listener,
+            Arc::clone(&shutdown),
+            false,
+            move |msg| match msg {
+                WireMessage::ReadCommittedChunk { .. } => WireMessage::CommittedChunk {
+                    bytes: single_srv.clone(),
+                },
+                WireMessage::ReadCommittedChunks { keys, .. } => WireMessage::CommittedChunks {
+                    chunks: vec![batch_srv.clone(); keys.len()],
+                    send_profile: None,
+                },
+                other => WireMessage::error(
+                    goose_ir::ErrorCode::Internal,
+                    format!("unexpected message: {other:?}"),
+                ),
+            },
+        )
+        .unwrap();
+
+        let mut client = connect(&addr).unwrap();
+        assert!(
+            client.nodelay().unwrap(),
+            "connect() must enable TCP_NODELAY"
+        );
+
+        let t0 = Instant::now();
+        for seq in 0..50u64 {
+            write_frame(
+                &mut client,
+                &WireMessage::ReadCommittedChunk {
+                    route: None,
+                    job: 1,
+                    attempt: 1,
+                    bucket: 0,
+                    seq,
+                },
+            )
+            .unwrap();
+            match read_frame(&mut client).unwrap() {
+                WireMessage::CommittedChunk { bytes } => assert_eq!(bytes.len(), 256),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        for batch_len in [16usize, 64usize] {
+            let keys: Vec<(u64, u16, u64)> = (0..batch_len as u64).map(|s| (1, 0, s)).collect();
+            for _ in 0..25 {
+                write_frame(
+                    &mut client,
+                    &WireMessage::ReadCommittedChunks {
+                        route: None,
+                        job: 1,
+                        keys: keys.clone(),
+                    },
+                )
+                .unwrap();
+                match read_frame(&mut client).unwrap() {
+                    WireMessage::CommittedChunks { chunks, .. } => {
+                        assert_eq!(chunks.len(), batch_len);
+                        assert_eq!(chunks[0].len(), 64);
+                    }
+                    other => panic!("unexpected response: {other:?}"),
+                }
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "100 sequential single/batch committed chunk pulls took {elapsed:?} (possible Nagle/Delayed-ACK stall)"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        drop(client);
+        handle.join().unwrap();
     }
 }
