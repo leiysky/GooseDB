@@ -825,7 +825,7 @@ impl NativeColumns<'_> {
                         } else {
                             max_window_bytes
                         };
-                        let fetched = ring.read_ranges_blocking(file, reqs, budget)?;
+                        let fetched = ring.read_ranges_blocking(file, reqs, budget, false)?;
                         self.fetched.extend(fetched);
                     }
                 }
@@ -1536,7 +1536,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
                     } else {
                         output.max_bytes
                     };
-                    ring.read_ranges_blocking(pread_ref, reqs, budget)?
+                    ring.read_ranges_blocking(pread_ref, reqs, budget, false)?
                 }
             } else {
                 HashMap::new()

@@ -830,6 +830,19 @@ mod imp {
             let batch_id = BatchId(self.next_batch_id);
             self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
 
+            if self.poisoned {
+                for span in &spans {
+                    self.push_span_to_deferred(span, &mut deferred);
+                }
+                return Ok(UringBatchHandle {
+                    batch_id,
+                    file: file.clone(),
+                    file_len,
+                    slot_indices: Vec::new(),
+                    deferred,
+                });
+            }
+
             let first_offset = spans.first().map_or(0, |s| s.start);
             let Some((target_file, use_direct)) = self.target_file_for_strategy(file, first_offset)
             else {
@@ -916,9 +929,14 @@ mod imp {
             }
 
             // Acquire ONE shared device permit for the entire batch without ever blocking while
-            // holding permits from another in-flight batch on this ring.
+            // holding permits from another in-flight batch on this ring. Speculative lookahead
+            // leaves at least one permit free so synchronous demand reads outside the ring never
+            // wait on lookahead.
             let batch_permit: Arc<WeightedIoPermit<'static>> = if speculative {
-                match file.device().try_acquire_owned(total_aligned_bytes) {
+                match file
+                    .device()
+                    .try_acquire_speculative_owned(total_aligned_bytes)
+                {
                     Some(p) => Arc::new(p),
                     None => {
                         for p in planned {
@@ -1175,15 +1193,18 @@ mod imp {
             Ok(out)
         }
 
-        /// Blocking batched read of `reqs` on `file` (used for intra-morsel payload columns).
+        /// Blocking batched read of `reqs` on `file`. When `include_deferred` is `false`, any
+        /// spans excluded by `budget_bytes` or ring capacity are omitted from the returned map
+        /// so the caller streams them on demand without exceeding its memory window.
         pub(crate) fn read_ranges_blocking_budgeted(
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
             budget_bytes: usize,
+            include_deferred: bool,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             let handle = self.submit_batch(file, reqs, false, budget_bytes)?;
-            self.reap_batch(handle, true)
+            self.reap_batch(handle, include_deferred)
         }
 
         /// Cancels and drains any still-in-flight SQEs belonging to `handle` so its DMA buffers
@@ -1221,6 +1242,8 @@ mod imp {
             }
             let _ = self.submit_ignoring_eintr(0);
 
+            const MAX_BUSY_RETRIES: usize = 1024;
+            let mut busy_retries = 0usize;
             loop {
                 self.reap_ready_cqes();
                 let still_in_flight = slot_indices.iter().any(|&idx| {
@@ -1233,8 +1256,14 @@ mod imp {
                     break;
                 }
                 match self.submit_ignoring_eintr(1) {
-                    Ok(_) => {}
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                    Ok(_) => {
+                        busy_retries = 0;
+                    }
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+                            && busy_retries < MAX_BUSY_RETRIES =>
+                    {
+                        busy_retries += 1;
                         // CQ ring may be full or temporarily busy; reap ready CQEs and retry.
                         self.reap_ready_cqes();
                         std::thread::yield_now();
@@ -1353,11 +1382,12 @@ mod imp {
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
             budget_bytes: usize,
+            include_deferred: bool,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             self.inner
                 .as_mut()
                 .expect("PooledUring active")
-                .read_ranges_blocking_budgeted(file, reqs, budget_bytes)
+                .read_ranges_blocking_budgeted(file, reqs, budget_bytes, include_deferred)
         }
 
         pub(crate) fn discard_batch(&mut self, handle: UringBatchHandle) {
@@ -1431,6 +1461,7 @@ mod imp {
             _file: &PreadFile,
             _reqs: Vec<ColumnRangeReq>,
             _budget_bytes: usize,
+            _include_deferred: bool,
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             unreachable!("PooledUring is never constructed on non-Linux targets")
         }
@@ -1524,7 +1555,9 @@ mod tests {
                 // Skip cleanly on kernels where io_uring is blocked by seccomp.
                 return;
             };
-            let chunks = ring.read_ranges_blocking(&pread, reqs.clone(), 0).unwrap();
+            let chunks = ring
+                .read_ranges_blocking(&pread, reqs.clone(), 0, true)
+                .unwrap();
             assert_eq!(chunks.len(), 3);
             for req in &reqs {
                 let got = chunks[&req.col_idx].data();
@@ -1583,6 +1616,7 @@ mod tests {
                     len: 4096,
                 }],
                 0,
+                true,
             )
             .unwrap();
         assert_eq!(chunks[&7].data().len(), 4096);
@@ -1674,6 +1708,7 @@ mod tests {
                     len: 40_000,
                 }],
                 0,
+                true,
             )
             .unwrap();
         assert_eq!(c2[&20].data().as_ref(), &payload[200_000..240_000]);
@@ -1752,7 +1787,9 @@ mod tests {
                 len: 8192,
             },
         ];
-        let chunks = ring.read_ranges_blocking(&pread, reqs.clone(), 0).unwrap();
+        let chunks = ring
+            .read_ranges_blocking(&pread, reqs.clone(), 0, true)
+            .unwrap();
         for req in &reqs {
             assert_eq!(
                 chunks[&req.col_idx].data().as_ref(),
@@ -1819,6 +1856,7 @@ mod tests {
                     },
                 ],
                 0,
+                true,
             )
             .unwrap();
         assert_eq!(c2[&2].data().as_ref(), &payload[131_072..139_264]);
@@ -1880,11 +1918,82 @@ mod tests {
                     },
                 ],
                 8192,
+                true,
             )
             .unwrap();
         assert_eq!(c2[&1].data().as_ref(), &payload[65_536..73_728]);
         assert_eq!(c2[&2].data().as_ref(), &payload[131_072..139_264]);
         let c1 = ring.reap_batch(h1, true).unwrap();
         assert_eq!(c1[&0].data().as_ref(), &payload[0..8192]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_lookahead_plus_direct_pread_never_deadlocks_under_concurrency_1_and_2() {
+        use std::io::Write;
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i * 19 + 3) & 0xFF) as u8)
+            .collect();
+        tmp.write_all(&payload).unwrap();
+        tmp.flush().unwrap();
+
+        for concurrency in [1usize, 2usize] {
+            let host = goose_ir::GlobalContext::builder_from_host().build();
+            let io = std::sync::Arc::new(
+                crate::IoGlobalContext::default().with_local_io_concurrency(concurrency),
+            );
+            host.set_extension(io);
+            let _host = host.enter();
+
+            let pread = PreadFile::open(tmp.path()).unwrap();
+            let Some(mut ring) = PooledUring::acquire_with_mode(LocalIoMode::UringBuffered) else {
+                return;
+            };
+            // Submit speculative lookahead; then call synchronous PreadFile::read_bytes_at
+            // directly on the same thread (bypassing LocalUring drain). Because speculative
+            // admission always leaves >= 1 permit free, this must never deadlock for any C >= 1.
+            let h1 = ring
+                .submit_batch(
+                    &pread,
+                    vec![ColumnRangeReq {
+                        col_idx: 0,
+                        start: 0,
+                        len: 8192,
+                    }],
+                    true,
+                    0,
+                )
+                .unwrap();
+            let sync_bytes = pread.read_bytes_at(65_536, 8192).unwrap();
+            assert_eq!(sync_bytes.as_ref(), &payload[65_536..73_728]);
+            let c1 = ring.reap_batch(h1, true).unwrap();
+            assert_eq!(c1[&0].data().as_ref(), &payload[0..8192]);
+
+            // Verify budget-capped demand read omits over-budget spans when include_deferred=false.
+            let partial = ring
+                .read_ranges_blocking(
+                    &pread,
+                    vec![
+                        ColumnRangeReq {
+                            col_idx: 1,
+                            start: 0,
+                            len: 8192,
+                        },
+                        ColumnRangeReq {
+                            col_idx: 2,
+                            start: 131_072,
+                            len: 8192,
+                        },
+                    ],
+                    8192,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(partial.len(), 1);
+            assert_eq!(partial[&1].data().as_ref(), &payload[0..8192]);
+            assert!(!partial.contains_key(&2));
+        }
     }
 }

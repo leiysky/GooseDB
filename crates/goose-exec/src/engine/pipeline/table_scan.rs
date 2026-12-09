@@ -526,15 +526,15 @@ pub(super) fn run_table_source<'a>(
                             max_bytes.min((pool.available_bytes() / effective_drivers / 2).max(1))
                         })
                     };
-                    let planned_bytes = next_morsel
+                    let reserve_bytes = next_morsel
                         .planned_scan_bytes()
                         .and_then(|b| usize::try_from(b).ok())
-                        .unwrap_or(0)
+                        .unwrap_or(prefetch_budget)
                         .min(prefetch_budget);
                     let mut lookahead_res =
                         MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec lookahead");
                     let (handle, res_opt) = if next_morsel.waiting_for_io()
-                        || (planned_bytes > 0 && lookahead_res.try_resize(planned_bytes).is_err())
+                        || (reserve_bytes > 0 && lookahead_res.try_resize(reserve_bytes).is_err())
                     {
                         (None, None)
                     } else {
@@ -543,7 +543,7 @@ pub(super) fn run_table_source<'a>(
                         let h = guard
                             .prefetcher
                             .as_mut()
-                            .and_then(|p| p.prefetch(&next_morsel, prefetch_budget));
+                            .and_then(|p| p.prefetch(&next_morsel, reserve_bytes));
                         let r = h.is_some().then_some(lookahead_res);
                         (h, r)
                     };

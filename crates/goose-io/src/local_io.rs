@@ -71,6 +71,14 @@ impl Device {
             .acquire_blocking(&TenantTag::current(), bytes as u64, deadline)
     }
     #[cfg(target_os = "linux")]
+    pub(crate) fn try_acquire_speculative_owned(
+        &self,
+        bytes: usize,
+    ) -> Option<WeightedIoPermit<'static>> {
+        self.0
+            .try_acquire_speculative_owned(&TenantTag::current(), bytes as u64)
+    }
+    #[cfg(target_os = "linux")]
     pub(crate) fn try_acquire_owned(&self, bytes: usize) -> Option<WeightedIoPermit<'static>> {
         self.0
             .try_acquire_owned(&TenantTag::current(), bytes as u64)
