@@ -2444,6 +2444,7 @@ impl ParquetTableSource {
         let meta = cf.metadata.as_ref();
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
+        let mut bloom_state = bloom::BloomProbeState::default();
 
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
@@ -2459,6 +2460,7 @@ impl ParquetTableSource {
                     plan.page_predicates,
                     self.object_store.as_ref(),
                     self.object_store_opts.coalesce,
+                    &mut bloom_state,
                 )?
             {
                 stats.pruned_row_groups += 1;
