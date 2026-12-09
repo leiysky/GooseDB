@@ -331,8 +331,8 @@ A fixture is never regenerated to make a failing check pass. A new fixture is ad
 
 ## Code Entry Points
 
-- `crates/goose-io/src/goose_db/mod.rs`: roots, commits, opening and the scan path
+- `crates/goose-io/src/goose_db/{mod.rs,root.rs,write.rs,scan/}`: roots, commits, opening, compaction and the scan path
 - `crates/goose-io/src/goose_db/catalog.fbs` and `catalog.rs`: catalog schema, snapshots and delta chains
-- `crates/goose-io/src/goose_db/paged.rs`: `PGI1`, page encodings, codecs and page pruning
+- `crates/goose-io/src/goose_db/paged/`: `PGI1`, page encodings, codecs, page pruning and decoders
 - `crates/goose-io/src/goose_db/fsst.rs`: FSST symbol tables and encoded-domain predicates
 - `crates/goose-io/src/goose_db/stripe.rs`: stripe sizing and stripe writes
