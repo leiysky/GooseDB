@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -551,6 +552,7 @@ impl StageDag {
         graph.run(
             state,
             &HashMap::new(),
+            MAX_CONCURRENT_STAGES,
             &|_, _| true,
             &|mut stage, _| {
                 crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
@@ -743,9 +745,15 @@ impl StageDag {
             })
             .map(|(i, stage)| (stage.exchange, i))
             .collect();
+        let worker_cores = env
+            .config
+            .distributed_worker_cores
+            .unwrap_or(env.config.num_drivers);
+        let max_heavy = max_heavy_concurrent_stages(worker_cores);
         let outputs = graph.run(
             env.stages,
             &inline,
+            max_heavy,
             &|stage, outputs| {
                 let Some(limit) = stage.observed_limit else {
                     return true;
@@ -926,11 +934,89 @@ impl StageDag {
             pipeline,
         })
     }
+}
 
+const MAX_CONCURRENT_STAGES: usize = 8;
+
+/// Derives the maximum number of concurrent heavy (full-width hash/round-robin) stages from
+/// per-worker CPU cores so small workers avoid pool-queue thrashing while fat nodes keep enough
+/// concurrency to overlap I/O and stragglers.
+fn max_heavy_concurrent_stages(worker_cores: usize) -> usize {
+    worker_cores.clamp(1, MAX_CONCURRENT_STAGES)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StageScheduleMeta {
+    is_lightweight: bool,
+    has_filter_or_observe: bool,
+    downstream_depth: usize,
+    est_bytes: u64,
+}
+
+impl StageScheduleMeta {
+    fn for_stage(
+        stage: &StageSpec,
+        downstream_depth: usize,
+        catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+    ) -> Self {
+        let has_filter_or_observe = !stage.key_slots.is_empty() || stage.observed_limit.is_some();
+        let is_lightweight = has_filter_or_observe
+            || matches!(
+                stage.partitioning,
+                Partitioning::Broadcast | Partitioning::Single
+            );
+        let mut est_bytes = 0u64;
+        stage.plan.visit(&mut |node| {
+            if let PhysicalPlan::Scan { spec } = node {
+                if let Some(source) = catalog.get(&spec.table_name) {
+                    let bytes = source
+                        .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+                        .or_else(|| source.estimated_size_bytes())
+                        .unwrap_or(0);
+                    est_bytes = est_bytes.saturating_add(bytes);
+                }
+            }
+        });
+        Self {
+            is_lightweight,
+            has_filter_or_observe,
+            downstream_depth,
+            est_bytes,
+        }
+    }
+
+    fn priority_key(self, stage_idx: usize) -> (bool, bool, usize, Reverse<u64>, Reverse<usize>) {
+        (
+            self.is_lightweight,
+            self.has_filter_or_observe,
+            self.downstream_depth,
+            Reverse(self.est_bytes),
+            Reverse(stage_idx),
+        )
+    }
+}
+
+fn select_next_ready(
+    ready: &mut VecDeque<usize>,
+    running_heavy: usize,
+    max_heavy: usize,
+    meta: &[StageScheduleMeta],
+) -> Option<usize> {
+    let best_pos = ready
+        .iter()
+        .enumerate()
+        .filter(|&(_, &idx)| running_heavy < max_heavy || meta[idx].is_lightweight)
+        .max_by_key(|&(_, &idx)| meta[idx].priority_key(idx))
+        .map(|(pos, _)| pos)?;
+    ready.remove(best_pos)
+}
+
+impl StageDag {
     fn run(
         self,
         state: &StageExchanges<'_>,
         inline: &HashMap<u64, usize>,
+        max_heavy: usize,
         observe: &impl Fn(&StageSpec, &[Output]) -> bool,
         work: &(impl Fn(StageSpec, bool) -> Result<Output, DistributedError> + Sync),
         abort: &(impl Fn() + Sync),
@@ -938,6 +1024,7 @@ impl StageDag {
         if self.stages.is_empty() {
             return Ok(Vec::new());
         }
+        let max_heavy = max_heavy.clamp(1, MAX_CONCURRENT_STAGES);
         let mut downstream = vec![Vec::new(); self.stages.len()];
         let mut pending = Vec::with_capacity(self.stages.len());
         let mut ready = VecDeque::new();
@@ -959,6 +1046,22 @@ impl StageDag {
                 ready.push_back(i);
             }
         }
+        let mut downstream_depth = vec![0usize; self.stages.len()];
+        for i in (0..self.stages.len()).rev() {
+            let mut best = 0usize;
+            for &(child, _) in &downstream[i] {
+                best = best.max(downstream_depth[child].saturating_add(1));
+            }
+            downstream_depth[i] = best;
+        }
+        let mut meta: Vec<StageScheduleMeta> = self
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(i, stage)| {
+                StageScheduleMeta::for_stage(stage, downstream_depth[i], state.catalog)
+            })
+            .collect();
         // One dispatcher owns all pending fragments and completed outputs.
         // Workers take their fragments by value and publish one terminal result.
         let mut outputs = Vec::from_iter((0..self.stages.len()).map(|_| Output::Materialized));
@@ -980,6 +1083,7 @@ impl StageDag {
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let mut running = 0usize;
+            let mut running_heavy = 0usize;
             let mut release =
                 |i: usize, early: bool, after: Option<usize>, ready: &mut VecDeque<usize>| {
                     downstream[i].retain(|&(child, optional)| {
@@ -1000,8 +1104,11 @@ impl StageDag {
                     }
                 };
             while !ready.is_empty() || running > 0 {
-                while running < 8 {
-                    let Some(i) = ready.pop_front() else { break };
+                while running < MAX_CONCURRENT_STAGES {
+                    let Some(i) = select_next_ready(&mut ready, running_heavy, max_heavy, &meta)
+                    else {
+                        break;
+                    };
                     state.check_aborted()?;
                     let mut stage = stages[i].take().expect("one dispatch per stage");
                     let enabled = observe(&stage, &outputs);
@@ -1013,10 +1120,23 @@ impl StageDag {
                                 .as_mut()
                                 .expect("right build awaits left decision");
                             build.key_slots = fallback.keys;
+                            meta[fallback.build].has_filter_or_observe =
+                                !build.key_slots.is_empty() || build.observed_limit.is_some();
+                            meta[fallback.build].is_lightweight = meta[fallback.build]
+                                .has_filter_or_observe
+                                || matches!(
+                                    build.partitioning,
+                                    Partitioning::Broadcast | Partitioning::Single
+                                );
                             stage.observed_limit = None;
                             stage.key_slots.clear();
                             stage.promote_from = fallback.promote.then_some(fallback.build);
                             stage.inputs.filter_edges.extend(fallback.filters);
+                            meta[i].has_filter_or_observe = false;
+                            meta[i].is_lightweight = matches!(
+                                stage.partitioning,
+                                Partitioning::Broadcast | Partitioning::Single
+                            );
                             stages[i] = Some(stage);
                             continue;
                         }
@@ -1033,6 +1153,7 @@ impl StageDag {
                         release(i, false, None, &mut ready);
                         continue;
                     }
+                    let is_heavy = !meta[i].is_lightweight;
                     let tx = tx.clone();
                     let execute = &execute;
                     spawn_rpc(scope, move || {
@@ -1042,13 +1163,19 @@ impl StageDag {
                         .unwrap_or_else(|_| {
                             Err(fail(DistributedError::internal("Stage task panicked")))
                         });
-                        let _ = tx.send((i, result));
+                        let _ = tx.send((i, is_heavy, result));
                     });
                     running += 1;
+                    if is_heavy {
+                        running_heavy += 1;
+                    }
                 }
                 if running > 0 {
-                    let (i, result) = rx.recv().expect("stage completion");
+                    let (i, was_heavy, result) = rx.recv().expect("stage completion");
                     running -= 1;
+                    if was_heavy {
+                        running_heavy -= 1;
+                    }
                     outputs[i] = result?;
                     release(i, false, None, &mut ready);
                 }
@@ -1167,5 +1294,153 @@ mod tests {
         graph.stages[1].on_decline = None;
         graph.stages[1].promote_from = Some(2);
         assert_eq!(graph.pipeline_candidates(), [true, false, false]);
+    }
+
+    #[test]
+    fn max_heavy_concurrent_stages_scales_with_worker_cores_and_clamps() {
+        assert_eq!(max_heavy_concurrent_stages(0), 1);
+        assert_eq!(max_heavy_concurrent_stages(1), 1);
+        assert_eq!(max_heavy_concurrent_stages(2), 2);
+        assert_eq!(max_heavy_concurrent_stages(4), 4);
+        assert_eq!(max_heavy_concurrent_stages(8), 8);
+        assert_eq!(max_heavy_concurrent_stages(32), MAX_CONCURRENT_STAGES);
+    }
+
+    #[test]
+    fn select_next_ready_prioritizes_lightweight_filter_then_critical_path_and_smallest_bytes() {
+        let meta = vec![
+            // 0: heavy, depth 1, large
+            StageScheduleMeta {
+                is_lightweight: false,
+                has_filter_or_observe: false,
+                downstream_depth: 1,
+                est_bytes: 100 << 20,
+            },
+            // 1: heavy, depth 3, large (deeper critical path than 0)
+            StageScheduleMeta {
+                is_lightweight: false,
+                has_filter_or_observe: false,
+                downstream_depth: 3,
+                est_bytes: 100 << 20,
+            },
+            // 2: heavy, depth 1, small (smaller than 0 at same depth)
+            StageScheduleMeta {
+                is_lightweight: false,
+                has_filter_or_observe: false,
+                downstream_depth: 1,
+                est_bytes: 10 << 20,
+            },
+            // 3: lightweight broadcast, no filter
+            StageScheduleMeta {
+                is_lightweight: true,
+                has_filter_or_observe: false,
+                downstream_depth: 1,
+                est_bytes: 2 << 20,
+            },
+            // 4: lightweight filter producer (highest priority)
+            StageScheduleMeta {
+                is_lightweight: true,
+                has_filter_or_observe: true,
+                downstream_depth: 0,
+                est_bytes: 5 << 20,
+            },
+        ];
+        let mut ready: VecDeque<usize> = vec![0, 1, 2, 3, 4].into();
+        let mut order = Vec::new();
+        while let Some(idx) = select_next_ready(&mut ready, 0, 2, &meta) {
+            order.push(idx);
+        }
+        assert_eq!(order, vec![4, 3, 1, 2, 0]);
+
+        // When running_heavy == max_heavy, only lightweight stages are admitted.
+        let mut saturated: VecDeque<usize> = vec![0, 1, 3].into();
+        assert_eq!(select_next_ready(&mut saturated, 2, 2, &meta), Some(3));
+        assert_eq!(select_next_ready(&mut saturated, 2, 2, &meta), None);
+        assert_eq!(saturated.len(), 2);
+    }
+
+    #[test]
+    fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let make_stage = |exchange, partitioning, data: Vec<usize>| StageSpec {
+            witness: None,
+            exchange,
+            plan: PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Default::default(),
+            },
+            partitioning,
+            inputs: Inputs {
+                data,
+                ..Default::default()
+            },
+            pipeline_source: None,
+            pipeline: None,
+            key_slots: Vec::new(),
+            observed_limit: None,
+            promote_from: None,
+            on_decline: None,
+        };
+
+        for max_heavy in [1usize, 2usize] {
+            // 5 independent heavy Hash stages + 2 lightweight Broadcast stages -> 1 terminal join.
+            let stages = vec![
+                make_stage(1, Partitioning::RoundRobin(8), vec![]),
+                make_stage(2, Partitioning::RoundRobin(8), vec![]),
+                make_stage(3, Partitioning::RoundRobin(8), vec![]),
+                make_stage(4, Partitioning::RoundRobin(8), vec![]),
+                make_stage(5, Partitioning::RoundRobin(8), vec![]),
+                make_stage(6, Partitioning::Broadcast, vec![]),
+                make_stage(7, Partitioning::Broadcast, vec![]),
+                make_stage(8, Partitioning::Single, vec![0, 1, 2, 3, 4, 5, 6]),
+            ];
+            let graph = StageDag {
+                stages,
+                ..Default::default()
+            };
+            let catalog = HashMap::new();
+            let state = StageExchanges::new(&catalog, None);
+            let cur_heavy = Arc::new(AtomicUsize::new(0));
+            let peak_heavy = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::new(AtomicUsize::new(0));
+
+            let outputs = graph
+                .run(
+                    &state,
+                    &HashMap::new(),
+                    max_heavy,
+                    &|_, _| true,
+                    &|stage, _| {
+                        let is_heavy = !matches!(
+                            stage.partitioning,
+                            Partitioning::Broadcast | Partitioning::Single
+                        );
+                        if is_heavy {
+                            let active = cur_heavy.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_heavy.fetch_max(active, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(15));
+                            cur_heavy.fetch_sub(1, Ordering::SeqCst);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        Ok(Output::Materialized)
+                    },
+                    &|| {},
+                )
+                .unwrap();
+
+            assert_eq!(outputs.len(), 8);
+            assert_eq!(completed.load(Ordering::SeqCst), 8);
+            assert!(
+                peak_heavy.load(Ordering::SeqCst) <= max_heavy,
+                "peak concurrent heavy stages {} exceeded max_heavy={max_heavy}",
+                peak_heavy.load(Ordering::SeqCst)
+            );
+            assert_eq!(cur_heavy.load(Ordering::SeqCst), 0);
+        }
     }
 }
