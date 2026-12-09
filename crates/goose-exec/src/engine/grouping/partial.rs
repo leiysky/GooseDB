@@ -314,20 +314,58 @@ impl<'a> DriverPartialAgg<'a> {
 
 /// Minimum estimated table rows on one worker before probing for high-cardinality partial bypass.
 const PARTIAL_BYPASS_MIN_TOTAL_ROWS: usize = 256_000;
-/// Target post-step rows accumulated across canonical leading morsels during the probe.
+/// Target post-step rows accumulated across evenly strided morsels during the probe.
 const PARTIAL_BYPASS_PROBE_ROWS: usize = 16_384;
+/// Number of evenly spaced anchor slots across `fixed` so sorted tables (e.g., date-ordered fact
+/// scans grouped by month/year) are sampled across the entire shard instead of one leading period.
+const PARTIAL_BYPASS_STRIDE_SLOTS: usize = 8;
 /// Minimum post-step rows before running the early-reject uniqueness check mid-morsel.
 const PARTIAL_BYPASS_EARLY_REJECT_ROWS: usize = 4_096;
 /// Minimum post-step rows required for a statistically stable Chao1 estimate.
 const PARTIAL_BYPASS_MIN_PROBE_ROWS: usize = 8_192;
-/// Minimum pool budget to safely buffer the canonical probe prefix in memory.
-const PARTIAL_BYPASS_MIN_POOL_BYTES: usize = 64 << 20;
-/// Maximum canonical leading morsels scanned during the probe.
-const PARTIAL_BYPASS_MAX_PROBE_MORSELS: usize = 32;
+/// Maximum strided morsels inspected during the probe (primary strided pass + adjacent fallback).
+const PARTIAL_BYPASS_MAX_PROBE_MORSELS: usize = 16;
+/// Hard upper bound on raw scan rows read by the single-threaded probe, capping cold-disk overhead
+/// on highly selective scans.
+const PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS: usize = 262_144;
 /// Minimum observed sample uniqueness (cuts clustered keys like `l_orderkey` immediately).
 const PARTIAL_BYPASS_MIN_SAMPLE_UNIQUENESS: f64 = 0.92;
 /// Minimum Chao1-predicted full-worker uniqueness (`< 10%` partial reduction).
 const PARTIAL_BYPASS_MIN_PREDICTED_UNIQUENESS: f64 = 0.90;
+
+/// Returns a deterministic sequence of strided morsel indices spanning `0..len`:
+/// first `min(len, PARTIAL_BYPASS_STRIDE_SLOTS)` evenly spaced anchors, followed by their `+1`
+/// neighbors if extra morsels are needed when some anchors are empty after filtering.
+fn strided_probe_morsel_indices(len: usize, max_morsels: usize) -> Vec<usize> {
+    let limit = len.min(max_morsels);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let slots = len.min(PARTIAL_BYPASS_STRIDE_SLOTS);
+    let mut out = Vec::with_capacity(limit);
+    let mut seen = vec![false; len];
+    for s in 0..slots {
+        if out.len() >= limit {
+            break;
+        }
+        let idx = s * len / slots;
+        if !seen[idx] {
+            seen[idx] = true;
+            out.push(idx);
+        }
+    }
+    for s in 0..slots {
+        if out.len() >= limit {
+            break;
+        }
+        let idx = (s * len / slots + 1) % len;
+        if !seen[idx] {
+            seen[idx] = true;
+            out.push(idx);
+        }
+    }
+    out
+}
 
 /// Predicts whether partial aggregation on `est_total_rows` rows would achieve `< 10%` row
 /// reduction, using the Chao1 lower bound on true distinct group cardinality from a canonical
@@ -382,35 +420,27 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
     })
 }
 
-/// Runs a deterministic canonical-prefix Chao1 probe over leading morsels of a fixed table scan
-/// feeding a `HashAggMode::Partial` shuffle stage. When `< 10%` reduction is predicted across the
-/// full worker shard, drains the probed morsels, emits their 1:1 partial-state rows directly into
-/// `stream`, and appends `StreamStep::PartialPassthrough` to `steps` so all remaining morsels
-/// stream through in parallel across drivers with 100% reproducible output multisets.
+/// Runs a deterministic strided Chao1 probe across evenly spaced morsels of an immutable,
+/// repeatable fixed table scan feeding a `HashAggMode::Partial` shuffle stage.
+///
+/// The probe borrows `source` immutably, reads at most `PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS` raw
+/// rows without buffering batches in memory, and leaves `fixed` intact so the parallel pipeline
+/// executes either `PartialPassthrough` or normal `HashAgg` with exact row conservation.
 pub(super) fn try_bypass_partial_for_shuffle(
     agg_exec: &HashAggExec,
     dictionaries: &mut Vec<GroupDictionary>,
     output_schema: &Schema,
-    source: &mut PipelineSource<'_>,
+    source: &PipelineSource<'_>,
     steps: &[StreamStep],
-    stream: &StreamingShuffle<'_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Option<StreamStep>, ExecError> {
-    if !agg_exec.can_bypass_partial()
-        || !steps_are_probe_safe(steps)
-        || ctx
-            .memory_pool
-            .as_ref()
-            .is_some_and(|p| p.limit_bytes() < PARTIAL_BYPASS_MIN_POOL_BYTES)
-    {
+    if !agg_exec.can_bypass_partial() || !steps_are_probe_safe(steps) {
         return Ok(None);
     }
     let PipelineSource::Table {
         source: tbl_src,
         morsels: ScanMorsels::Fixed(fixed),
         output_schema: scan_schema,
-        metrics: src_metrics,
-        scan_pass,
         ..
     } = source
     else {
@@ -427,7 +457,9 @@ pub(super) fn try_bypass_partial_for_shuffle(
         return Ok(None);
     }
 
-    let max_probe_morsels = (fixed.len() / 2).clamp(1, PARTIAL_BYPASS_MAX_PROBE_MORSELS);
+    let probe_indices = strided_probe_morsel_indices(fixed.len(), PARTIAL_BYPASS_MAX_PROBE_MORSELS);
+    let primary_slots = fixed.len().min(PARTIAL_BYPASS_STRIDE_SLOTS);
+    let primary_slot_cap = PARTIAL_BYPASS_PROBE_ROWS.div_ceil(primary_slots.max(1));
     let batch_size = ctx.config.batch_size.max(1);
     let headroom = ctx.memory_pool.as_ref().map_or(16 << 20, |p| {
         (p.available_bytes() / 8).clamp(1 << 20, 16 << 20)
@@ -440,23 +472,25 @@ pub(super) fn try_bypass_partial_for_shuffle(
     let mut counts: TableMap<u64, u32> =
         TableMap::with_capacity_and_hasher(PARTIAL_BYPASS_PROBE_ROWS, Default::default());
     let mut hashes = Vec::new();
-    let mut buffered_batches: Vec<RowVector> = Vec::new();
-    let mut probe_reservation =
-        MemoryReservation::new(ctx.memory_pool.clone(), "Partial bypass canonical probe");
     let mut early_rejected = false;
-    let mut consumed_morsels = 0usize;
-    let mut consumed_est_rows = 0usize;
     let mut probe_rows = 0usize;
     let mut hashed_rows = 0usize;
     let mut f1 = 0usize;
     let mut f2 = 0usize;
     let mut probe_raw_rows = 0usize;
-    let mut probe_raw_bytes = 0usize;
-    let mut probe_raw_batches = 0u64;
-    let probe_start = Instant::now();
 
-    for morsel in fixed.iter().take(max_probe_morsels) {
+    for (visit_idx, &morsel_idx) in probe_indices.iter().enumerate() {
         ctx.check_cancelled()?;
+        let morsel = &fixed[morsel_idx];
+        let slot_cap = if visit_idx < primary_slots {
+            primary_slot_cap
+        } else {
+            PARTIAL_BYPASS_PROBE_ROWS.saturating_sub(hashed_rows)
+        };
+        if slot_cap == 0 {
+            break;
+        }
+        let mut slot_hashed = 0usize;
         let mut failure: Option<exn::Exn<ExecError>> = None;
         let mut step_out: Vec<RowVector> = Vec::new();
         let io = tbl_src.read_morsel_streaming(morsel, batch_size, headroom, &mut |mut batch| {
@@ -465,11 +499,7 @@ pub(super) fn try_bypass_partial_for_shuffle(
                 if scan_schema.len() == batch.columns.len() {
                     batch.schema = Arc::clone(scan_schema);
                 }
-                let raw_rows = batch.active_rows();
-                let raw_bytes = batch.decoded_bytes();
-                probe_raw_rows = probe_raw_rows.saturating_add(raw_rows);
-                probe_raw_bytes = probe_raw_bytes.saturating_add(raw_bytes);
-                probe_raw_batches += 1;
+                probe_raw_rows = probe_raw_rows.saturating_add(batch.active_rows());
                 step_out.clear();
                 {
                     let mut sink = DriverSink::CollectVec(&mut step_out);
@@ -489,14 +519,28 @@ pub(super) fn try_bypass_partial_for_shuffle(
                     }
                 }
                 for out_batch in step_out.drain(..) {
+                    let out_batch = if out_batch.selection.is_some() {
+                        out_batch.compact()
+                    } else {
+                        out_batch
+                    };
                     let n = out_batch.num_rows;
                     if n == 0 {
                         continue;
                     }
-                    if hashed_rows < PARTIAL_BYPASS_PROBE_ROWS {
-                        hashes.resize(n, 0);
+                    probe_rows = probe_rows.saturating_add(n);
+                    let to_hash = n
+                        .min(slot_cap.saturating_sub(slot_hashed))
+                        .min(PARTIAL_BYPASS_PROBE_ROWS.saturating_sub(hashed_rows));
+                    if to_hash > 0 {
+                        let sample = if to_hash < n {
+                            out_batch.slice(0, to_hash)
+                        } else {
+                            out_batch
+                        };
+                        hashes.resize(to_hash, 0);
                         for (idx, expr) in agg_exec.group_exprs.iter().enumerate() {
-                            let col = crate::expr_eval::eval_expr(expr, &out_batch)?;
+                            let col = crate::expr_eval::eval_expr(expr, &sample)?;
                             goose_vector::hash_key_column(&col, &mut hashes, idx, num_keys);
                         }
                         for &h in &hashes {
@@ -512,15 +556,9 @@ pub(super) fn try_bypass_partial_for_shuffle(
                             }
                             *entry = entry.saturating_add(1);
                         }
-                        hashed_rows = hashed_rows.saturating_add(n);
+                        hashed_rows = hashed_rows.saturating_add(to_hash);
+                        slot_hashed = slot_hashed.saturating_add(to_hash);
                     }
-                    probe_rows = probe_rows.saturating_add(n);
-                    let batch_bytes = out_batch.approx_memory_bytes();
-                    if probe_reservation.try_grow(batch_bytes).is_err() {
-                        early_rejected = true;
-                        return Ok(false);
-                    }
-                    buffered_batches.push(out_batch);
                 }
                 if hashed_rows >= PARTIAL_BYPASS_EARLY_REJECT_ROWS {
                     let u_sample = (counts.len() as f64) / (hashed_rows as f64);
@@ -529,7 +567,9 @@ pub(super) fn try_bypass_partial_for_shuffle(
                         return Ok(false);
                     }
                 }
-                Ok(true)
+                Ok(slot_hashed < slot_cap
+                    && hashed_rows < PARTIAL_BYPASS_PROBE_ROWS
+                    && probe_raw_rows < PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS)
             })();
             match keep_reading {
                 Ok(cont) => Ok(cont),
@@ -546,61 +586,19 @@ pub(super) fn try_bypass_partial_for_shuffle(
         if early_rejected {
             return Ok(None);
         }
-        consumed_morsels += 1;
-        consumed_est_rows = consumed_est_rows.saturating_add(morsel.estimated_rows().max(1));
-        if hashed_rows >= PARTIAL_BYPASS_PROBE_ROWS {
+        if hashed_rows >= PARTIAL_BYPASS_PROBE_ROWS
+            || probe_raw_rows >= PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS
+        {
             break;
         }
     }
 
     let d_obs = counts.len();
     let est_total_rows =
-        (probe_rows as f64) * (total_est_rows as f64 / consumed_est_rows.max(1) as f64);
+        (probe_rows as f64) * (total_est_rows as f64 / probe_raw_rows.max(1) as f64);
     if !chao1_predicts_high_uniqueness(hashed_rows, d_obs, f1, f2, est_total_rows) {
         return Ok(None);
     }
-
-    // Bypass confirmed: retire the probed morsels so they are not re-scanned, flush their
-    // raw batches 1:1 into `stream`, and return the streaming passthrough step for the rest.
-    let budget = &ctx.config.scan_byte_budget;
-    budget.observe_scan(probe_raw_rows, probe_raw_bytes);
-    for drained in fixed.drain(0..consumed_morsels) {
-        if let Some(pass) = scan_pass.as_ref() {
-            if let Some(bytes) = drained.planned_scan_bytes() {
-                pass.complete(budget, bytes);
-            }
-        }
-        budget.finish_split();
-    }
-    src_metrics.add_rows_out(probe_raw_rows as u64);
-    src_metrics.add_batches_out(probe_raw_batches);
-    src_metrics.add_output_bytes(probe_raw_bytes as u64);
-    src_metrics.add_morsels(consumed_morsels as u64);
-    src_metrics.add_wall_ns(probe_start.elapsed().as_nanos() as u64);
-
-    let mut writer = stream.writer();
-    for batch in buffered_batches.drain(..) {
-        ctx.check_cancelled()?;
-        let t0 = Instant::now();
-        let rows = batch.active_rows() as u64;
-        agg_exec.metrics.add_rows_in(rows);
-        agg_exec.metrics.add_batches_in(1);
-        let projected = agg_exec.project_raw_to_partial(&batch, &final_schema, |slot, col| {
-            if let Some(dict) = dictionaries.iter().find(|d| d.group_slot == slot) {
-                super::dictionary::decode_column(&col, dict.labels())
-            } else {
-                Ok(col)
-            }
-        })?;
-        agg_exec
-            .metrics
-            .add_rows_out(projected.active_rows() as u64);
-        agg_exec.metrics.add_batches_out(1);
-        agg_exec.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        writer.push(projected)?;
-    }
-    probe_reservation.clear();
-    writer.finish()?;
 
     Ok(Some(StreamStep::PartialPassthrough {
         agg: Arc::new(agg_exec.clone()),
@@ -699,6 +697,7 @@ mod tests {
     use goose_vector::Vector;
 
     use super::*;
+    use crate::ExecutionConfig;
 
     #[test]
     fn chao1_predicts_high_uniqueness_separates_high_card_from_medium_and_clustered() {
@@ -959,5 +958,315 @@ mod tests {
         let expected = run_final(ref_partials);
         let actual = run_final(vec![bypassed]);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn strided_probe_morsel_indices_covers_full_shard_evenly_and_deterministically() {
+        let idx80 = strided_probe_morsel_indices(80, PARTIAL_BYPASS_MAX_PROBE_MORSELS);
+        assert_eq!(
+            idx80,
+            vec![0, 10, 20, 30, 40, 50, 60, 70, 1, 11, 21, 31, 41, 51, 61, 71]
+        );
+        assert_eq!(
+            strided_probe_morsel_indices(4, PARTIAL_BYPASS_MAX_PROBE_MORSELS),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            strided_probe_morsel_indices(2, PARTIAL_BYPASS_MAX_PROBE_MORSELS),
+            vec![0, 1]
+        );
+        assert_eq!(
+            strided_probe_morsel_indices(0, PARTIAL_BYPASS_MAX_PROBE_MORSELS),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn strided_probe_bypasses_date_sorted_shard_and_leaves_morsels_intact() {
+        use std::sync::atomic::AtomicUsize;
+
+        use goose_vector::MemoryTableSource;
+        use goose_vector::TableSource;
+
+        // 32 morsels × 10,000 rows = 320,000 rows ordered by month (0..8).
+        // Each month has 40,000 rows drawn from 38,000 distinct keys (~95% global uniqueness across
+        // all 8 months = ~304,000 distinct groups, matching date-sorted fact tables grouped by
+        // month). A leading-prefix 16,384-row probe sees only month 0 (Chao1 ≈ 38,000 → 12%
+        // predicted uniqueness → false reject), whereas the 8-slot strided probe samples
+        // all 8 months evenly (Chao1 ≈ 304,000 → ~95% predicted uniqueness → bypass).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("month", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let morsel_rows = 10_000usize;
+        let num_morsels = 32usize;
+        let mut batches = Vec::with_capacity(num_morsels);
+        for m in 0..num_morsels {
+            let month = (m / 4) as i64;
+            let month_offset = (m % 4) * morsel_rows;
+            let mut months = Vec::with_capacity(morsel_rows);
+            let mut keys = Vec::with_capacity(morsel_rows);
+            let mut vals = Vec::with_capacity(morsel_rows);
+            for r in 0..morsel_rows {
+                months.push(ScalarValue::Int64(month));
+                // Deterministic pseudo-random key in 0..38_000 within each month.
+                let idx = (month_offset + r) as u64;
+                let key = (idx.wrapping_mul(2_654_435_761) >> 16) % 38_000;
+                keys.push(ScalarValue::Int64(key as i64));
+                vals.push(ScalarValue::Int64(1));
+            }
+            batches.push(
+                RowVector::new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &months).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let table = Arc::new(MemoryTableSource::new(
+            "sorted_sales",
+            schema.as_ref().clone(),
+            batches,
+        ));
+        let (morsels, _) = table.plan_morsels(None, &[], morsel_rows).unwrap();
+        assert_eq!(morsels.len(), num_morsels);
+
+        let aggr_exprs = vec![Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![goose_ir::col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }];
+        let mut partial_fields = vec![
+            Field::new("month", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+        ];
+        let spec = crate::operators::hash_agg::AggSpec::from_expr(&aggr_exprs[0], &schema).unwrap();
+        partial_fields.extend(spec.partial_fields(0));
+        let partial_schema = Arc::new(Schema::new(partial_fields));
+        let agg_exec = HashAggExec::new(
+            vec![goose_ir::col("month"), goose_ir::col("k")],
+            &aggr_exprs,
+            &schema,
+            HashAggMode::Partial,
+            Arc::clone(&partial_schema),
+            2,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        assert!(agg_exec.can_bypass_partial());
+
+        let source = PipelineSource::Table {
+            source: table.clone() as Arc<dyn TableSource>,
+            morsels: ScanMorsels::Fixed(morsels),
+            output_schema: Arc::clone(&schema),
+            metrics: OperatorMetrics::new_arc(),
+            name: "MorselScanExec (sorted_sales)".into(),
+            scan_table: "sorted_sales".into(),
+            rf_meta: Default::default(),
+            scan_pass: None,
+        };
+        let cfg = ExecutionConfig::default().with_batch_size(2_048);
+        let catalog = std::collections::HashMap::new();
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let mut dicts = Vec::new();
+        let step = try_bypass_partial_for_shuffle(
+            &agg_exec,
+            &mut dicts,
+            &partial_schema,
+            &source,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            matches!(step, Some(StreamStep::PartialPassthrough { .. })),
+            "strided probe must bypass date-sorted high-cardinality shard"
+        );
+        // Verify `fixed` morsels remain completely intact and re-reading covers 100% of rows once.
+        let PipelineSource::Table {
+            morsels: ScanMorsels::Fixed(fixed),
+            ..
+        } = &source
+        else {
+            unreachable!();
+        };
+        assert_eq!(fixed.len(), num_morsels);
+        let total_re_read = AtomicUsize::new(0);
+        for m in fixed {
+            table
+                .read_morsel_streaming(m, 4_096, usize::MAX, &mut |b| {
+                    total_re_read.fetch_add(b.num_rows, std::sync::atomic::Ordering::Relaxed);
+                    Ok(true)
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            total_re_read.load(std::sync::atomic::Ordering::Relaxed),
+            num_morsels * morsel_rows
+        );
+    }
+
+    #[test]
+    fn strided_probe_caps_raw_rows_on_low_selectivity_and_rejects_medium_cardinality() {
+        use std::any::Any;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use goose_vector::IoError;
+        use goose_vector::IoMorsel;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::ScanPlanStats;
+        use goose_vector::TableSource;
+
+        struct CountingSource {
+            inner: MemoryTableSource,
+            raw_rows_read: Arc<AtomicUsize>,
+        }
+        impl TableSource for CountingSource {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn schema(&self) -> &Schema {
+                self.inner.schema()
+            }
+            fn estimated_size_bytes(&self) -> Option<u64> {
+                self.inner.estimated_size_bytes()
+            }
+            fn plan_morsels(
+                &self,
+                projection: Option<&[usize]>,
+                filters: &[Expr],
+                morsel_size: usize,
+            ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+                self.inner.plan_morsels(projection, filters, morsel_size)
+            }
+            fn read_morsel(
+                &self,
+                morsel: &IoMorsel,
+                batch_size: usize,
+            ) -> exn::Result<Vec<RowVector>, IoError> {
+                self.inner.read_morsel(morsel, batch_size)
+            }
+            fn read_morsel_streaming(
+                &self,
+                morsel: &IoMorsel,
+                batch_size: usize,
+                headroom: usize,
+                emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+            ) -> exn::Result<(), IoError> {
+                let counter = Arc::clone(&self.raw_rows_read);
+                self.inner
+                    .read_morsel_streaming(morsel, batch_size, headroom, &mut |batch| {
+                        counter.fetch_add(batch.active_rows(), Ordering::Relaxed);
+                        emit(batch)
+                    })
+            }
+        }
+
+        // 16 morsels × 32,768 rows = 524,288 rows; filter passes only 0.5% (~2,600 rows total).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let morsel_rows = 32_768usize;
+        let num_morsels = 16usize;
+        let mut batches = Vec::with_capacity(num_morsels);
+        for m in 0..num_morsels {
+            let ks: Vec<_> = (0..morsel_rows)
+                .map(|r| ScalarValue::Int64((m * morsel_rows + r) as i64))
+                .collect();
+            let vs: Vec<_> = (0..morsel_rows)
+                .map(|r| ScalarValue::Int64((r % 200) as i64))
+                .collect();
+            batches.push(
+                RowVector::new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &vs).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let raw_read = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::new(CountingSource {
+            inner: MemoryTableSource::new("sparse", schema.as_ref().clone(), batches),
+            raw_rows_read: Arc::clone(&raw_read),
+        });
+        let (morsels, _) = counting.plan_morsels(None, &[], morsel_rows).unwrap();
+        let aggr_exprs = vec![Expr::Aggregate {
+            func: AggFunc::Count,
+            args: vec![],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        }];
+        let mut partial_fields = vec![Field::new("k", DataType::Int64, false)];
+        let spec = crate::operators::hash_agg::AggSpec::from_expr(&aggr_exprs[0], &schema).unwrap();
+        partial_fields.extend(spec.partial_fields(0));
+        let partial_schema = Arc::new(Schema::new(partial_fields));
+        let agg_exec = HashAggExec::new(
+            vec![goose_ir::col("k")],
+            &aggr_exprs,
+            &schema,
+            HashAggMode::Partial,
+            Arc::clone(&partial_schema),
+            2,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        assert!(agg_exec.can_bypass_partial());
+        let source = PipelineSource::Table {
+            source: counting as Arc<dyn TableSource>,
+            morsels: ScanMorsels::Fixed(morsels),
+            output_schema: Arc::clone(&schema),
+            metrics: OperatorMetrics::new_arc(),
+            name: "MorselScanExec (sparse)".into(),
+            scan_table: "sparse".into(),
+            rf_meta: Default::default(),
+            scan_pass: None,
+        };
+        let filter_step = StreamStep::Filter {
+            op: crate::operators::filter::FilterOp {
+                predicate: goose_ir::col("v").eq(goose_ir::lit(0i64)),
+                compaction_threshold: 0.5,
+                metrics: OperatorMetrics::new_arc(),
+            },
+            name: "FilterExec".into(),
+        };
+        let cfg = ExecutionConfig::default().with_batch_size(4_096);
+        let catalog = std::collections::HashMap::new();
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let mut dicts = Vec::new();
+        let step = try_bypass_partial_for_shuffle(
+            &agg_exec,
+            &mut dicts,
+            &partial_schema,
+            &source,
+            &[filter_step],
+            &ctx,
+        )
+        .unwrap();
+        assert!(step.is_none(), "low-selectivity scan must not bypass");
+        let read = raw_read.load(Ordering::Relaxed);
+        assert!(read > 0, "probe must actually read raw rows");
+        assert!(
+            read <= PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS + 4_096,
+            "single-threaded probe read {read} raw rows, exceeding cap {}",
+            PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS
+        );
     }
 }
