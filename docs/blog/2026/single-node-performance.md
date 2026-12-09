@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "One core out of sixteen: who is running?"
   link: /blog/2026/thread-heat
+next:
+  text: "Does shuffle compression still pay for itself?"
+  link: /blog/2026/shuffle-compression
 ---
 
 We ran all 22 TPC-H and all 99 TPC-DS queries at scale factor 100 on one 16-core AWS `i8g.4xlarge` machine (Graviton4 + AWS Nitro Gen3 local NVMe), GooseDB against DuckDB 2.0.1, cold cache, three alternating pairs per query. Summed over per-query medians, GooseDB took **93.8 s** and DuckDB took **156.4 s**. That's 1.67× faster overall, 40% less wall time.
