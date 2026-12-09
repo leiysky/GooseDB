@@ -432,20 +432,8 @@ fn try_plan_bucket_coalescing(
         return Ok(None);
     }
 
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by_key(|&b| (Reverse(bucket_work[b]), b));
-    let mut loads = vec![0u128; w_eff];
-    let mut buckets_for_worker = vec![Vec::<u16>::new(); w_eff];
-    let mut new_owners = vec![0u16; m];
-    for b in order {
-        let w = (0..w_eff).min_by_key(|&idx| (loads[idx], idx)).unwrap_or(0);
-        loads[w] = loads[w].saturating_add(bucket_work[b]);
-        buckets_for_worker[w].push(b as u16);
-        new_owners[b] = w as u16;
-    }
-    for list in &mut buckets_for_worker {
-        list.sort_unstable();
-    }
+    let (buckets_for_worker, new_owners) =
+        assign_buckets_to_workers(&bucket_work, w_eff, env.shuffle_spec.is_some());
 
     if env.shuffle_spec.is_none() {
         let to_move: Vec<(u64, Vec<u16>)> = {
@@ -746,6 +734,53 @@ pub(super) fn promote_exchange_to_broadcast(
         };
     }
     Ok(())
+}
+
+/// Assigns `bucket_work.len()` virtual buckets across `w_eff` workers.
+///
+/// For object-store shuffles (`prefer_contiguous = true`), keeps contiguous bucket ranges
+/// aligned with `OutgoingExchange::for_targets` so each consumer's frames stay adjacent inside
+/// packed segments for range coalescing, falling back to LPT bin-packing whenever contiguous
+/// blocks would exceed 1.15x the LPT max worker load.
+fn assign_buckets_to_workers(
+    bucket_work: &[u128],
+    w_eff: usize,
+    prefer_contiguous: bool,
+) -> (Vec<Vec<u16>>, Vec<u16>) {
+    let m = bucket_work.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by_key(|&b| (Reverse(bucket_work[b]), b));
+    let mut lpt_loads = vec![0u128; w_eff];
+    let mut lpt_buckets = vec![Vec::<u16>::new(); w_eff];
+    let mut lpt_owners = vec![0u16; m];
+    for b in order {
+        let w = (0..w_eff)
+            .min_by_key(|&idx| (lpt_loads[idx], idx))
+            .unwrap_or(0);
+        lpt_loads[w] = lpt_loads[w].saturating_add(bucket_work[b]);
+        lpt_buckets[w].push(b as u16);
+        lpt_owners[b] = w as u16;
+    }
+    for list in &mut lpt_buckets {
+        list.sort_unstable();
+    }
+    if prefer_contiguous && w_eff > 1 && m > w_eff {
+        let lpt_max = lpt_loads.into_iter().max().unwrap_or(0);
+        let mut contig_loads = vec![0u128; w_eff];
+        let mut contig_buckets = vec![Vec::<u16>::new(); w_eff];
+        let mut contig_owners = vec![0u16; m];
+        for (b, &work) in bucket_work.iter().enumerate() {
+            let w = (b * w_eff) / m;
+            contig_loads[w] = contig_loads[w].saturating_add(work);
+            contig_buckets[w].push(b as u16);
+            contig_owners[b] = w as u16;
+        }
+        let contig_max = contig_loads.into_iter().max().unwrap_or(0);
+        if contig_max.saturating_mul(100) <= lpt_max.saturating_mul(115) {
+            return (contig_buckets, contig_owners);
+        }
+    }
+    (lpt_buckets, lpt_owners)
 }
 
 #[cfg(test)]
@@ -1274,5 +1309,36 @@ mod tests {
             gather_widths.contains(&4),
             "expected non-broadcast small leaf stage to keep 4-worker fanout, got {gather_widths:?}"
         );
+    }
+
+    #[test]
+    fn assign_buckets_preserves_contiguous_blocks_for_uniform_object_store_and_uses_lpt_on_skew() {
+        // Uniform-ish 16 buckets across 4 workers -> contiguous [0..4], [4..8], [8..12], [12..16].
+        let uniform = vec![
+            100, 104, 98, 102, 99, 101, 103, 97, 100, 96, 105, 99, 102, 98, 101, 100,
+        ];
+        let (buckets, owners) = assign_buckets_to_workers(&uniform, 4, true);
+        assert_eq!(
+            buckets,
+            vec![
+                vec![0, 1, 2, 3],
+                vec![4, 5, 6, 7],
+                vec![8, 9, 10, 11],
+                vec![12, 13, 14, 15],
+            ]
+        );
+        assert_eq!(owners, vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+
+        // Heavily skewed buckets 0..4 (all hot) -> contiguous would overload worker 0 (4000 vs
+        // 400), so LPT must spread buckets 0..4 across distinct workers.
+        let mut skewed = vec![100u128; 16];
+        for w in &mut skewed[0..4] {
+            *w = 1000;
+        }
+        let (_, skewed_owners) = assign_buckets_to_workers(&skewed, 4, true);
+        let mut hot_workers: Vec<u16> = skewed_owners[0..4].to_vec();
+        hot_workers.sort_unstable();
+        hot_workers.dedup();
+        assert_eq!(hot_workers.len(), 4);
     }
 }

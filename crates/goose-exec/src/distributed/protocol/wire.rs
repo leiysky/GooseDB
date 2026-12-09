@@ -354,9 +354,19 @@ impl OutgoingExchange {
             Partitioning::RoundRobin(n) => (*n).min(num_targets).clamp(1, u16::MAX as usize) as u16,
             Partitioning::Hash(_, _) => hash_buckets.clamp(1, u16::MAX as usize) as u16,
         };
-        let bucket_owners: Vec<u16> = (0..num_buckets)
-            .map(|b| (b as usize % num_targets) as u16)
-            .collect();
+        let bucket_owners: Vec<u16> =
+            if object_store.is_some() && usize::from(num_buckets) > num_targets {
+                // Assign contiguous bucket blocks per consumer so producer flushes emit each
+                // consumer's frames back-to-back inside the packed segment for range coalescing.
+                let nb = usize::from(num_buckets).max(1);
+                (0..num_buckets)
+                    .map(|b| ((usize::from(b) * num_targets) / nb) as u16)
+                    .collect()
+            } else {
+                (0..num_buckets)
+                    .map(|b| (b as usize % num_targets) as u16)
+                    .collect()
+            };
         Self {
             filter_keys: Vec::new(),
             attempt: None,

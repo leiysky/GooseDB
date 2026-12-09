@@ -33,12 +33,17 @@ use crate::MemoryReservation;
 const MAGIC: &[u8; 8] = b"GOOSSEG1";
 const HEADER: usize = 24;
 const ENTRY: usize = 12;
+const INDEX_PREFIX_BYTES: usize = 64 << 10;
 pub(super) const WINDOW: usize = 8 << 20;
 
-/// Multipart backends may hold the previous and current block while an encoder
-/// copies a slice from a larger frame into the next owned write.
+/// Multipart backends may hold `concurrency` in-flight parts plus the current block while an
+/// encoder copies a slice from a larger frame into the next owned write.
 pub(super) fn writer_workspace(block: usize) -> usize {
-    block.saturating_mul(3)
+    writer_workspace_for(block, 1)
+}
+
+pub(super) fn writer_workspace_for(block: usize, concurrency: usize) -> usize {
+    block.saturating_mul(concurrency.max(1).saturating_add(2))
 }
 
 pub(super) fn directory_budget(limit: usize) -> usize {
@@ -84,6 +89,7 @@ pub(super) struct Publisher<'a> {
     id: ShuffleSegmentId,
     writer: Option<Box<dyn ShuffleSegmentWriter + 'a>>,
     block: usize,
+    concurrency: usize,
     reserved_block: usize,
     records: Vec<(u16, u64, u64, u32)>,
     buckets: usize,
@@ -105,17 +111,38 @@ impl<'a> Publisher<'a> {
             .try_grow((buckets + 1) * 8 + HEADER)
             .map_err(|e| DistributedError::from_exec_value(&e))?;
         let block = store.segment_block_bytes().max(1);
-        // Acquire the multipart window before producers can fill the same pool
-        // with queued frames. Keep small writes possible under a sub-part budget.
-        let reserved_block =
-            if pool.is_bounded() && writer_workspace(block) <= pool.limit_bytes() / 2 {
-                reservation
-                    .try_grow(writer_workspace(block))
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
-                block
-            } else {
-                0
-            };
+        let max_concurrency = store.segment_upload_concurrency().max(1);
+        // Acquire the multipart window before producers can fill the same pool with queued
+        // frames, scaling down concurrency when memory is tight so sub-part writes stay viable.
+        let mut concurrency = 1usize;
+        let mut reserved_block = 0usize;
+        if pool.is_bounded() {
+            let budget = pool.limit_bytes() / 2;
+            let live_budget = pool.available_bytes() / 2;
+            for cand in (1..=max_concurrency).rev() {
+                let ws = writer_workspace_for(block, cand);
+                let fits = if cand > 1 {
+                    ws <= budget && ws <= live_budget
+                } else {
+                    ws <= budget
+                };
+                if fits {
+                    match reservation.try_grow(ws) {
+                        Ok(()) => {
+                            concurrency = cand;
+                            reserved_block = block;
+                            break;
+                        }
+                        Err(e) if cand == 1 => {
+                            return Err(DistributedError::from_exec_value(&e));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        } else {
+            concurrency = max_concurrency;
+        }
         let fragment = u32::try_from(fragment)
             .map_err(|_| DistributedError::internal("Invalid shuffle fragment"))?;
         Ok(Self {
@@ -127,6 +154,7 @@ impl<'a> Publisher<'a> {
             },
             writer: None,
             block,
+            concurrency,
             reserved_block,
             records: Vec::new(),
             buckets,
@@ -159,14 +187,17 @@ impl<'a> Publisher<'a> {
         let required = self.bytes.min(self.block as u64) as usize;
         if required > self.reserved_block {
             self.reservation
-                .try_grow(writer_workspace(required - self.reserved_block))
+                .try_grow(writer_workspace_for(
+                    required - self.reserved_block,
+                    self.concurrency,
+                ))
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
             self.reserved_block = required;
         }
         if self.writer.is_none() {
             self.writer = Some(
                 self.store
-                    .segment_writer(self.id)
+                    .segment_writer_concurrent(self.id, self.concurrency)
                     .map_err(|e| DistributedError::from_io_value(&e))?,
             );
         }
@@ -265,7 +296,10 @@ impl Segment {
         pool: &Arc<MemoryPool>,
     ) -> exn::Result<Self, ExecError> {
         let id = id(job, run);
-        let index_bytes = store.segment_index_len(id).map_err(ExecError::from_io)?;
+        let prefix_bytes = INDEX_PREFIX_BYTES.min(pool.available_bytes().max(HEADER));
+        let (index_bytes, mut prefix) = store
+            .segment_index_prefix(id, prefix_bytes)
+            .map_err(ExecError::from_io)?;
         let size = usize::try_from(index_bytes).map_err(|_| corrupt())?;
         if size < HEADER {
             return Err(corrupt());
@@ -275,11 +309,23 @@ impl Segment {
         let inline = size <= WINDOW
             && size <= pool.available_bytes() / 8
             && reservation.try_grow(read_workspace(size)).is_ok();
-        let len = if inline { size } else { HEADER };
-        let bytes = store
-            .segment_range(id, true, 0, len)
-            .map_err(ExecError::from_io)?;
-        if bytes.len() != len || &bytes[..8] != MAGIC {
+        let bytes = if inline {
+            if prefix.len() < size {
+                let tail = store
+                    .segment_range(id, true, prefix.len() as u64, size - prefix.len())
+                    .map_err(ExecError::from_io)?;
+                prefix.extend_from_slice(&tail);
+            }
+            prefix
+        } else if prefix.len() >= HEADER {
+            prefix
+        } else {
+            store
+                .segment_range(id, true, 0, HEADER)
+                .map_err(ExecError::from_io)?
+        };
+        let min_len = if inline { size } else { HEADER };
+        if bytes.len() < min_len || (inline && bytes.len() != size) || &bytes[..8] != MAGIC {
             return Err(corrupt());
         }
         let data_bytes = word(&bytes[8..]);
@@ -305,6 +351,12 @@ impl Segment {
             index_bytes,
             index,
         })
+    }
+    pub(super) fn coalesce_gap_bytes(&self) -> u64 {
+        self.store.segment_coalesce_gap_bytes() as u64
+    }
+    pub(super) fn coalesce_max_amplification_pct(&self) -> u64 {
+        self.store.segment_coalesce_max_amplification_pct().max(100)
     }
     fn index_part<T>(
         &self,
@@ -497,6 +549,63 @@ mod tests {
         drop(segment);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(50).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn segment_open_handles_large_index_beyond_prefix_and_contiguous_bucket_owners() {
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-large-idx-{}", goose_io::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let pool = MemoryPool::unbounded();
+        // > 6,000 entries -> index > 72 KiB > INDEX_PREFIX_BYTES (64 KiB) to exercise tail fetch.
+        let mut writer = Publisher::open(&store, 51, 1, 0, 8, &pool).unwrap();
+        for seq in 0..760u64 {
+            for b in 0..8u16 {
+                writer.append(b, seq, vec![b as u8; 8]).unwrap();
+            }
+        }
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+        let run = ChunkRun {
+            attempt: 1,
+            fragment: 0,
+            bucket: 5,
+            count: 760,
+        };
+        let seg = Segment::open(&store, 51, run, &pool).unwrap();
+        assert!(seg.inline());
+        let ext = seg.extent(run, 759).unwrap();
+        let got = seg.read(&[ext], &pool).unwrap();
+        assert_eq!(&*got[0], &[5u8; 8]);
+
+        // Verify OutgoingExchange assigns contiguous bucket owners when object_store is set.
+        let obj = crate::distributed::protocol::ObjectStoreShuffleSpec {
+            shuffle_uri: "s3://bucket/shuffle".into(),
+            credentials: vec![],
+        };
+        let ex = crate::distributed::protocol::OutgoingExchange::for_targets(
+            1,
+            goose_ir::Partitioning::Hash(vec![], 16),
+            vec!["w0".into(), "w1".into(), "w2".into(), "w3".into()],
+            16,
+            Some(obj),
+            crate::ShuffleWireCompression::Always,
+        );
+        assert_eq!(
+            ex.bucket_owners,
+            vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+        );
+        drop(got);
+        drop(seg);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(51).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

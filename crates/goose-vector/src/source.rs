@@ -1009,12 +1009,24 @@ pub trait ShuffleStore: Send + Sync {
     ) -> Option<Arc<dyn ShuffleStore>> {
         None
     }
-    /// Maximum size of each upload block. At most two blocks coexist during a write.
+    /// Maximum size of each upload block. At most `concurrency + 1` blocks coexist during a write.
     fn segment_block_bytes(&self) -> usize;
+    /// Preferred concurrent multipart upload parts for this store (`1` for local filesystems).
+    fn segment_upload_concurrency(&self) -> usize {
+        1
+    }
     fn segment_writer(
         &self,
         id: ShuffleSegmentId,
     ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError>;
+    /// Opens a segment writer with up to `concurrency` in-flight upload parts.
+    fn segment_writer_concurrent(
+        &self,
+        id: ShuffleSegmentId,
+        _concurrency: usize,
+    ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError> {
+        self.segment_writer(id)
+    }
     /// Publishes the durable index and completion together after data is sealed.
     fn publish(
         &self,
@@ -1024,6 +1036,24 @@ pub trait ShuffleStore: Send + Sync {
     ) -> exn::Result<(), IoError>;
     fn completion(&self, id: ShuffleSegmentId, max_bytes: usize) -> exn::Result<Vec<u8>, IoError>;
     fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, IoError>;
+    /// Speculatively reads the 8-byte index length header plus up to `prefix_bytes` of index
+    /// bytes in a single request when supported by the backend.
+    fn segment_index_prefix(
+        &self,
+        id: ShuffleSegmentId,
+        prefix_bytes: usize,
+    ) -> exn::Result<(u64, Vec<u8>), IoError> {
+        let index_len = self.segment_index_len(id)?;
+        let want = usize::try_from(index_len)
+            .unwrap_or(usize::MAX)
+            .min(prefix_bytes);
+        let bytes = if want > 0 {
+            self.segment_range(id, true, 0, want)?
+        } else {
+            Vec::new()
+        };
+        Ok((index_len, bytes))
+    }
     fn segment_range(
         &self,
         id: ShuffleSegmentId,
@@ -1031,6 +1061,14 @@ pub trait ShuffleStore: Send + Sync {
         start: u64,
         len: usize,
     ) -> exn::Result<Vec<u8>, IoError>;
+    /// Maximum inter-frame byte gap to bridge when coalescing segment range reads.
+    fn segment_coalesce_gap_bytes(&self) -> usize {
+        64 << 10
+    }
+    /// Maximum total-span / useful-bytes ratio (percent, e.g. `125` = 1.25x) for range coalescing.
+    fn segment_coalesce_max_amplification_pct(&self) -> u64 {
+        125
+    }
     /// Counts additional frames served by the same segment range read.
     fn record_coalesced_ranges(&self, _additional: usize) {}
 
