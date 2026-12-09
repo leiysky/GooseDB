@@ -86,132 +86,528 @@ pub(super) fn time_remaining(deadline: Instant) -> io::Result<Duration> {
     }
 }
 
-pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(), DistributedError> {
-    use crate::metrics::shuffle::ShuffleMetric as M;
-    use crate::metrics::shuffle::{self};
-    if let WireMessage::CommittedChunks {
-        chunks,
-        send_profile,
-    } = msg
-    {
-        let peer = send_profile.as_ref();
+/// Hysteresis applied when caching `SO_RCVTIMEO` / `SO_SNDTIMEO` for long deadlines so
+/// consecutive RPCs with the same nominal timeout (`FRAME_TIMEOUT`) reuse the cached
+/// kernel timeout with zero `setsockopt` syscalls, while still guaranteeing reads/writes
+/// never block past the caller's deadline.
+const TIMEOUT_CACHE_SLACK: Duration = Duration::from_millis(50);
+const TIMEOUT_CACHE_SLACK_MIN: Duration = Duration::from_millis(100);
+
+/// Per-socket cache of `SO_RCVTIMEO` / `SO_SNDTIMEO` to avoid redundant `setsockopt`
+/// syscalls on hot TCP loops while strictly preserving deadline and poll-interval semantics.
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct TimeoutCache {
+    read: Option<Duration>,
+    write: Option<Duration>,
+    #[cfg(test)]
+    read_sets: usize,
+    #[cfg(test)]
+    write_sets: usize,
+}
+
+pub(super) enum PollHeader {
+    Eof,
+    Idle,
+    Frame(FrameHeader),
+}
+
+impl TimeoutCache {
+    #[inline]
+    fn cached_target(remaining: Duration) -> Duration {
+        if remaining > TIMEOUT_CACHE_SLACK_MIN {
+            remaining - TIMEOUT_CACHE_SLACK
+        } else {
+            remaining
+        }
+    }
+
+    #[inline]
+    fn set_read(&mut self, stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+        stream.set_read_timeout(Some(timeout))?;
+        self.read = Some(timeout);
+        #[cfg(test)]
+        {
+            self.read_sets += 1;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn set_write(&mut self, stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+        stream.set_write_timeout(Some(timeout))?;
+        self.write = Some(timeout);
+        #[cfg(test)]
+        {
+            self.write_sets += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_read_timeout(
+        &mut self,
+        stream: &TcpStream,
+        desired: Duration,
+    ) -> io::Result<()> {
+        if self.read != Some(desired) {
+            self.set_read(stream, desired)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_read_within(&mut self, stream: &TcpStream, remaining: Duration) -> io::Result<()> {
+        if self.read.is_none_or(|cached| cached > remaining) {
+            self.set_read(stream, Self::cached_target(remaining))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_write_within(&mut self, stream: &TcpStream, remaining: Duration) -> io::Result<()> {
+        if self.write.is_none_or(|cached| cached > remaining) {
+            self.set_write(stream, Self::cached_target(remaining))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_exact_before(
+        &mut self,
+        stream: &mut TcpStream,
+        mut buf: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            let remaining = time_remaining(deadline)?;
+            self.ensure_read_within(stream, remaining)?;
+            match stream.read(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Incomplete TCP frame",
+                    ));
+                }
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // If the socket woke early on a shorter cached timeout (e.g. a poll timeout
+                    // or hysteresis slack), widen to the remaining deadline and retry.
+                    if self.read.is_some_and(|cached| cached < remaining) {
+                        let next_rem = time_remaining(deadline)?;
+                        self.set_read(stream, Self::cached_target(next_rem))?;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_slices_before(
+        &mut self,
+        stream: &mut TcpStream,
+        slices: &mut [&[u8]],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut idx = 0usize;
+        while idx < slices.len() {
+            if slices[idx].is_empty() {
+                idx += 1;
+                continue;
+            }
+            let remaining = time_remaining(deadline)?;
+            self.ensure_write_within(stream, remaining)?;
+            let mut io_slices = [IoSlice::new(&[]); 160];
+            let count = (slices.len() - idx).min(io_slices.len());
+            for (dst, src) in io_slices.iter_mut().zip(&slices[idx..idx + count]) {
+                *dst = IoSlice::new(src);
+            }
+            match stream.write_vectored(&io_slices[..count]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(mut n) => {
+                    while n > 0 && idx < slices.len() {
+                        if n >= slices[idx].len() {
+                            n -= slices[idx].len();
+                            idx += 1;
+                        } else {
+                            slices[idx] = &slices[idx][n..];
+                            n = 0;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.write.is_some_and(|cached| cached < remaining) {
+                        let next_rem = time_remaining(deadline)?;
+                        self.set_write(stream, Self::cached_target(next_rem))?;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_vectored_before(
+        &mut self,
+        stream: &mut TcpStream,
+        mut a: &[u8],
+        mut b: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        while !a.is_empty() || !b.is_empty() {
+            let remaining = time_remaining(deadline)?;
+            self.ensure_write_within(stream, remaining)?;
+            let written = if a.is_empty() {
+                stream.write(b)
+            } else if b.is_empty() {
+                stream.write(a)
+            } else {
+                stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+            };
+            match written {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    if n >= a.len() {
+                        let rem = n - a.len();
+                        a = &[];
+                        b = &b[rem..];
+                    } else {
+                        a = &a[n..];
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.write.is_some_and(|cached| cached < remaining) {
+                        let next_rem = time_remaining(deadline)?;
+                        self.set_write(stream, Self::cached_target(next_rem))?;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the 4-byte length and 1-byte tag in a single `read()` fast path while preserving
+    /// exact length validation before requesting the tag byte when a truncated 4-byte header
+    /// arrives.
+    fn finish_header(
+        &mut self,
+        stream: &mut TcpStream,
+        mut hdr: [u8; 5],
+        have: usize,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> exn::Result<FrameHeader, DistributedError> {
+        if have < 4 {
+            self.read_exact_before(stream, &mut hdr[have..4], deadline)
+                .map_err(|e| frame_error("TCP read frame length error", e))?;
+        }
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if len == 0 || len > max_bytes {
+            exn::bail!(DistributedError::data_corruption(format!(
+                "TCP frame length {len} is outside the 1..={max_bytes} byte limit"
+            )));
+        }
+        if have < 5 {
+            self.read_exact_before(stream, &mut hdr[4..5], deadline)
+                .map_err(|e| frame_error("TCP read message tag", e))?;
+        }
+        Ok(FrameHeader {
+            len,
+            tag: hdr[4],
+            deadline,
+        })
+    }
+
+    pub(super) fn read_header(
+        &mut self,
+        stream: &mut TcpStream,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> exn::Result<FrameHeader, DistributedError> {
+        let deadline = Instant::now() + rpc_timeout(timeout)?;
+        let mut hdr = [0u8; 5];
+        let have = loop {
+            let remaining = time_remaining(deadline)
+                .map_err(|e| frame_error("TCP read frame length error", e))?;
+            self.ensure_read_within(stream, remaining)
+                .map_err(|e| frame_error("TCP read frame length error", e))?;
+            match stream.read(&mut hdr) {
+                Ok(0) => {
+                    exn::bail!(frame_error(
+                        "TCP read frame length error",
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete TCP frame"),
+                    ));
+                }
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.read.is_some_and(|cached| cached < remaining) {
+                        let next_rem = time_remaining(deadline)
+                            .map_err(|err| frame_error("TCP read frame length error", err))?;
+                        self.set_read(stream, Self::cached_target(next_rem))
+                            .map_err(|err| frame_error("TCP read frame length error", err))?;
+                        continue;
+                    }
+                    exn::bail!(frame_error("TCP read frame length error", e));
+                }
+                Err(e) => exn::bail!(frame_error("TCP read frame length error", e)),
+            }
+        };
+        self.finish_header(stream, hdr, have, max_bytes, deadline)
+    }
+
+    /// Polls for the next frame using `poll_timeout` without a separate `MSG_PEEK` syscall,
+    /// reading the 5-byte `(len, tag)` prefix directly when data is ready.
+    pub(super) fn read_header_with_poll(
+        &mut self,
+        stream: &mut TcpStream,
+        poll_timeout: Duration,
+        max_bytes: usize,
+        frame_timeout: Duration,
+    ) -> exn::Result<PollHeader, DistributedError> {
+        self.ensure_read_timeout(stream, poll_timeout)
+            .map_err(|e| frame_error("Mux poll", e))?;
+        let mut hdr = [0u8; 5];
+        match stream.read(&mut hdr) {
+            Ok(0) => Ok(PollHeader::Eof),
+            Ok(n) => {
+                let deadline = Instant::now() + rpc_timeout(frame_timeout)?;
+                self.finish_header(stream, hdr, n, max_bytes, deadline)
+                    .map(PollHeader::Frame)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(PollHeader::Idle)
+            }
+            Err(e) => exn::bail!(frame_error("Mux read", e)),
+        }
+    }
+
+    pub(super) fn discard_frame_body(
+        &mut self,
+        stream: &mut TcpStream,
+        header: FrameHeader,
+    ) -> io::Result<()> {
+        let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
+        let mut left = header.len - 1;
+        while left > 0 {
+            let n = left.min(scratch.len());
+            self.read_exact_before(stream, &mut scratch[..n], header.deadline)?;
+            left -= n;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_body(
+        &mut self,
+        stream: &mut TcpStream,
+        header: FrameHeader,
+    ) -> exn::Result<WireMessage, DistributedError> {
+        let FrameHeader { len, tag, deadline } = header;
+        let pool = crate::ExecGlobalContext::current().receive_pool();
+        let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
+        if let Err(error) = charge.try_resize(len) {
+            // Small control messages must still run when data has filled the pool.
+            if len <= MAX_SPLIT_FRAME_BYTES && !is_bulk_tag(tag) {
+                let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
+                scratch[0] = tag;
+                self.read_exact_before(stream, &mut scratch[1..len], deadline)
+                    .map_err(|e| frame_error("TCP read payload error", e))?;
+                return WireMessage::decode(&scratch[..len]);
+            }
+            self.discard_frame_body(stream, header)
+                .map_err(|e| frame_error("TCP read payload error", e))?;
+            return Err(DistributedError::from_exec(error));
+        }
+        self.read_admitted_body(stream, header, charge)
+    }
+
+    fn read_admitted_body(
+        &mut self,
+        stream: &mut TcpStream,
+        header: FrameHeader,
+        charge: crate::MemoryReservation,
+    ) -> exn::Result<WireMessage, DistributedError> {
+        let FrameHeader { len, tag, deadline } = header;
+        let receive = || {
+            let mut bytes = vec![0; len];
+            bytes[0] = tag;
+            self.read_exact_before(stream, &mut bytes[1..], deadline)
+                .map_err(|e| frame_error("TCP read payload error", e))?;
+            Ok(bytes)
+        };
+        let bytes = with_scheduled_transfer(Some(tag), len, Some(deadline), receive)?;
+        WireMessage::decode_owned(ReceivedFrame {
+            bytes,
+            _charge: charge,
+        })
+    }
+
+    pub(super) fn read_frame_bounded(
+        &mut self,
+        stream: &mut TcpStream,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> exn::Result<WireMessage, DistributedError> {
+        let frame = self.read_header(stream, max_bytes, timeout)?;
+        self.read_body(stream, frame)
+    }
+
+    fn write_committed_chunks_vectored(
+        &mut self,
+        stream: &mut TcpStream,
+        chunks: &[super::protocol::ChunkPayload],
+    ) -> exn::Result<(usize, usize), DistributedError> {
+        let mut payload_bytes = 0usize;
+        let mut frame_len = 1usize + 4usize; // tag + count
+        let mut chunk_lens = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let len = chunk.len();
+            payload_bytes = payload_bytes.saturating_add(len);
+            frame_len = frame_len.saturating_add(4).saturating_add(len);
+            chunk_lens.push((len as u32).to_le_bytes());
+        }
+        if frame_len > MAX_FRAME_BYTES {
+            exn::bail!(DistributedError::transport(format!(
+                "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        let mut header = [0u8; 9];
+        header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+        header[4] = WireMessage::COMMITTED_CHUNKS_TAG;
+        header[5..9].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len() * 2);
+        slices.push(&header);
+        for (len_bytes, chunk) in chunk_lens.iter().zip(chunks.iter()) {
+            slices.push(len_bytes);
+            if !chunk.is_empty() {
+                slices.push(chunk);
+            }
+        }
+        with_scheduled_write(Some(WireMessage::COMMITTED_CHUNKS_TAG), frame_len, || {
+            let deadline = Instant::now() + rpc_timeout(FRAME_TIMEOUT)?;
+            self.write_slices_before(stream, &mut slices, deadline)
+                .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
+        })?;
+        Ok((payload_bytes, 4 + frame_len))
+    }
+
+    fn write_payload_parts(
+        &mut self,
+        stream: &mut TcpStream,
+        prefix: &[u8],
+        body: &[u8],
+    ) -> exn::Result<(), DistributedError> {
+        let length = prefix.len().saturating_add(body.len());
+        if length > MAX_FRAME_BYTES {
+            exn::bail!(DistributedError::transport(format!(
+                "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        with_scheduled_write(prefix.first().copied(), length, || {
+            let deadline = Instant::now() + rpc_timeout(FRAME_TIMEOUT)?;
+            let len = (length as u32).to_le_bytes();
+            let mut slices: [&[u8]; 3] = [&len, prefix, body];
+            self.write_slices_before(stream, &mut slices, deadline)
+                .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
+        })
+    }
+
+    pub(super) fn write_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        msg: &WireMessage,
+    ) -> exn::Result<(), DistributedError> {
+        use crate::metrics::shuffle::ShuffleMetric as M;
+        use crate::metrics::shuffle::{self};
+        if let WireMessage::CommittedChunks {
+            chunks,
+            send_profile,
+        } = msg
+        {
+            let peer = send_profile.as_ref();
+            let start = peer.and_then(|_| shuffle::cpu_now());
+            let (payload_bytes, wire_bytes) =
+                self.write_committed_chunks_vectored(stream, chunks)?;
+            if let Some(peer) = peer {
+                shuffle::record(
+                    peer,
+                    &[
+                        (M::SentFrames, chunks.len() as u64),
+                        (M::SentBytes, payload_bytes as u64),
+                        (M::SentWireBytes, wire_bytes as u64),
+                        shuffle::cpu_delta(M::PullSendCpuNs, start),
+                    ],
+                );
+            }
+            return Ok(());
+        }
+        let peer = match msg {
+            WireMessage::CommittedChunk { bytes } => bytes.send_profile.as_ref(),
+            _ => None,
+        };
         let start = peer.and_then(|_| shuffle::cpu_now());
-        let (payload_bytes, wire_bytes) = write_committed_chunks_vectored(stream, chunks)?;
+        let (prefix, body) = msg.payload_parts();
+        self.write_payload_parts(stream, &prefix, body)?;
         if let Some(peer) = peer {
             shuffle::record(
                 peer,
                 &[
-                    (M::SentFrames, chunks.len() as u64),
-                    (M::SentBytes, payload_bytes as u64),
-                    (M::SentWireBytes, wire_bytes as u64),
+                    (M::SentFrames, 1),
+                    (M::SentBytes, body.len() as u64),
+                    (M::SentWireBytes, (4 + prefix.len() + body.len()) as u64),
                     shuffle::cpu_delta(M::PullSendCpuNs, start),
                 ],
             );
         }
-        return Ok(());
+        Ok(())
     }
-    let peer = match msg {
-        WireMessage::CommittedChunk { bytes } => bytes.send_profile.as_ref(),
-        _ => None,
-    };
-    let start = peer.and_then(|_| shuffle::cpu_now());
-    let (prefix, body) = msg.payload_parts();
-    write_payload_parts(stream, &prefix, body)?;
-    if let Some(peer) = peer {
-        shuffle::record(
-            peer,
-            &[
-                (M::SentFrames, 1),
-                (M::SentBytes, body.len() as u64),
-                (M::SentWireBytes, (4 + prefix.len() + body.len()) as u64),
-                shuffle::cpu_delta(M::PullSendCpuNs, start),
-            ],
-        );
+
+    fn write_payload(
+        &mut self,
+        stream: &mut TcpStream,
+        payload: &[u8],
+    ) -> exn::Result<(), DistributedError> {
+        self.write_payload_parts(stream, payload, &[])
     }
-    Ok(())
 }
 
-fn write_committed_chunks_vectored(
-    stream: &mut TcpStream,
-    chunks: &[super::protocol::ChunkPayload],
-) -> exn::Result<(usize, usize), DistributedError> {
-    let mut payload_bytes = 0usize;
-    let mut frame_len = 1usize + 4usize; // tag + count
-    let mut chunk_lens = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let len = chunk.len();
-        payload_bytes = payload_bytes.saturating_add(len);
-        frame_len = frame_len.saturating_add(4).saturating_add(len);
-        chunk_lens.push((len as u32).to_le_bytes());
-    }
-    if frame_len > MAX_FRAME_BYTES {
-        exn::bail!(DistributedError::transport(format!(
-            "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
-        )));
-    }
-    let mut header = [0u8; 9];
-    header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
-    header[4] = WireMessage::COMMITTED_CHUNKS_TAG;
-    header[5..9].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len() * 2);
-    slices.push(&header);
-    for (len_bytes, chunk) in chunk_lens.iter().zip(chunks.iter()) {
-        slices.push(len_bytes);
-        if !chunk.is_empty() {
-            slices.push(chunk);
-        }
-    }
-    with_scheduled_write(Some(WireMessage::COMMITTED_CHUNKS_TAG), frame_len, || {
-        let timeout = rpc_timeout(FRAME_TIMEOUT)?;
-        let deadline = Instant::now() + timeout;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| DistributedError::transport(format!("TCP write timeout error: {e}")))?;
-        write_slices_before(stream, &mut slices, deadline)
-            .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
-    })?;
-    Ok((payload_bytes, 4 + frame_len))
-}
-
-fn write_slices_before(
-    stream: &mut TcpStream,
-    slices: &mut [&[u8]],
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut idx = 0usize;
-    while idx < slices.len() {
-        if slices[idx].is_empty() {
-            idx += 1;
-            continue;
-        }
-        stream.set_write_timeout(Some(time_remaining(deadline)?))?;
-        let mut io_slices = [IoSlice::new(&[]); 160];
-        let count = (slices.len() - idx).min(io_slices.len());
-        for (dst, src) in io_slices.iter_mut().zip(&slices[idx..idx + count]) {
-            *dst = IoSlice::new(src);
-        }
-        match stream.write_vectored(&io_slices[..count]) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(mut n) => {
-                while n > 0 && idx < slices.len() {
-                    if n >= slices[idx].len() {
-                        n -= slices[idx].len();
-                        idx += 1;
-                    } else {
-                        slices[idx] = &slices[idx][n..];
-                        n = 0;
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn write_payload(stream: &mut TcpStream, payload: &[u8]) -> exn::Result<(), DistributedError> {
-    write_payload_parts(stream, payload, &[])
+pub fn write_frame(stream: &mut TcpStream, msg: &WireMessage) -> exn::Result<(), DistributedError> {
+    TimeoutCache::default().write_frame(stream, msg)
 }
 
 pub(super) fn with_scheduled_write<T>(
@@ -267,52 +663,6 @@ fn with_scheduled_transfer<T>(
     transfer()
 }
 
-fn write_payload_parts(
-    stream: &mut TcpStream,
-    prefix: &[u8],
-    body: &[u8],
-) -> exn::Result<(), DistributedError> {
-    let length = prefix.len().saturating_add(body.len());
-    if length > MAX_FRAME_BYTES {
-        exn::bail!(DistributedError::transport(format!(
-            "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
-        )));
-    }
-    with_scheduled_write(prefix.first().copied(), length, || {
-        let timeout = rpc_timeout(FRAME_TIMEOUT)?;
-        let deadline = Instant::now() + timeout;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| DistributedError::transport(format!("TCP write timeout error: {e}")))?;
-        let len = (length as u32).to_le_bytes();
-        let mut slices: [&[u8]; 3] = [&len, prefix, body];
-        write_slices_before(stream, &mut slices, deadline)
-            .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
-    })
-}
-
-pub(super) fn read_exact_before(
-    stream: &mut TcpStream,
-    mut buf: &mut [u8],
-    deadline: Instant,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        stream.set_read_timeout(Some(time_remaining(deadline)?))?;
-        match stream.read(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Incomplete TCP frame",
-                ));
-            }
-            Ok(n) => buf = &mut buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 pub fn read_frame(stream: &mut TcpStream) -> exn::Result<WireMessage, DistributedError> {
     read_frame_bounded(stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
 }
@@ -322,33 +672,14 @@ pub(crate) fn read_frame_bounded(
     max_bytes: usize,
     timeout: Duration,
 ) -> exn::Result<WireMessage, DistributedError> {
-    let frame = read_header(stream, max_bytes, timeout)?;
-    read_body(stream, frame)
+    TimeoutCache::default().read_frame_bounded(stream, max_bytes, timeout)
 }
 
 #[derive(Clone, Copy)]
-struct FrameHeader {
-    len: usize,
-    tag: u8,
-    deadline: Instant,
-}
-
-fn read_header(
-    stream: &mut TcpStream,
-    max_bytes: usize,
-    timeout: Duration,
-) -> exn::Result<FrameHeader, DistributedError> {
-    let deadline = Instant::now() + rpc_timeout(timeout)?;
-    let mut len_buf = [0u8; 4];
-    read_exact_before(stream, &mut len_buf, deadline)
-        .map_err(|e| frame_error("TCP read frame length error", e))?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > max_bytes {
-        exn::bail!(DistributedError::data_corruption(format!(
-            "TCP frame length {len} is outside the 1..={max_bytes} byte limit"
-        )));
-    }
-    read_tag(stream, len, deadline)
+pub(super) struct FrameHeader {
+    pub(super) len: usize,
+    pub(super) tag: u8,
+    pub(super) deadline: Instant,
 }
 
 struct ReceivedFrame {
@@ -362,91 +693,27 @@ impl AsRef<[u8]> for ReceivedFrame {
     }
 }
 
-fn read_tag(
-    stream: &mut TcpStream,
-    len: usize,
-    deadline: Instant,
-) -> exn::Result<FrameHeader, DistributedError> {
-    let mut tag = [0];
-    read_exact_before(stream, &mut tag, deadline)
-        .map_err(|e| frame_error("TCP read message tag", e))?;
-    Ok(FrameHeader {
-        len,
-        tag: tag[0],
-        deadline,
-    })
-}
-
-// The tag is already consumed. Drain just this frame, preserving the next message.
-fn discard_frame_body(stream: &mut TcpStream, header: FrameHeader) -> io::Result<()> {
-    let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
-    let mut left = header.len - 1;
-    while left > 0 {
-        let n = left.min(scratch.len());
-        read_exact_before(stream, &mut scratch[..n], header.deadline)?;
-        left -= n;
-    }
-    Ok(())
-}
-
-fn read_body(
-    stream: &mut TcpStream,
-    header: FrameHeader,
-) -> exn::Result<WireMessage, DistributedError> {
-    let FrameHeader { len, tag, deadline } = header;
-    let pool = crate::ExecGlobalContext::current().receive_pool();
-    let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
-    if let Err(error) = charge.try_resize(len) {
-        // Small control messages must still run when data has filled the pool.
-        if len <= MAX_SPLIT_FRAME_BYTES && !is_bulk_tag(tag) {
-            let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
-            scratch[0] = tag;
-            read_exact_before(stream, &mut scratch[1..len], deadline)
-                .map_err(|e| frame_error("TCP read payload error", e))?;
-            return WireMessage::decode(&scratch[..len]);
-        }
-        discard_frame_body(stream, header).map_err(|e| frame_error("TCP read payload error", e))?;
-        return Err(DistributedError::from_exec(error));
-    }
-    read_admitted_body(stream, header, charge)
-}
-
 // A combined restore may exceed the receive pool even when its individual
 // chunks fit. Consume the entire frame before reporting zero accepted chunks.
 fn read_transfer_request(
     stream: &mut TcpStream,
+    timeouts: &mut TimeoutCache,
     header: FrameHeader,
 ) -> exn::Result<Option<WireMessage>, DistributedError> {
     if header.tag != WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG {
-        return read_body(stream, header).map(Some);
+        return timeouts.read_body(stream, header).map(Some);
     }
     let pool = crate::ExecGlobalContext::current().receive_pool();
     let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
     if charge.try_resize(header.len).is_err() {
-        discard_frame_body(stream, header).map_err(|e| frame_error("TCP read payload error", e))?;
+        timeouts
+            .discard_frame_body(stream, header)
+            .map_err(|e| frame_error("TCP read payload error", e))?;
         return Ok(None);
     }
-    read_admitted_body(stream, header, charge).map(Some)
-}
-
-fn read_admitted_body(
-    stream: &mut TcpStream,
-    header: FrameHeader,
-    charge: crate::MemoryReservation,
-) -> exn::Result<WireMessage, DistributedError> {
-    let FrameHeader { len, tag, deadline } = header;
-    let receive = || {
-        let mut bytes = vec![0; len];
-        bytes[0] = tag;
-        read_exact_before(stream, &mut bytes[1..], deadline)
-            .map_err(|e| frame_error("TCP read payload error", e))?;
-        Ok(bytes)
-    };
-    let bytes = with_scheduled_transfer(Some(tag), len, Some(deadline), receive)?;
-    WireMessage::decode_owned(ReceivedFrame {
-        bytes,
-        _charge: charge,
-    })
+    timeouts
+        .read_admitted_body(stream, header, charge)
+        .map(Some)
 }
 
 pub(super) fn connect(addr: &str) -> io::Result<TcpStream> {
@@ -545,15 +812,16 @@ pub fn spawn_rpc<'scope, 'env, T: Send + 'scope>(
 
 fn authenticate_stream(
     stream: &mut TcpStream,
+    timeouts: &mut TimeoutCache,
     token: &RpcAuthToken,
 ) -> exn::Result<(), DistributedError> {
-    write_frame(
+    timeouts.write_frame(
         stream,
         &WireMessage::Authenticate {
             token: token.clone(),
         },
     )?;
-    match read_frame_bounded(stream, 4096, CONNECT_TIMEOUT)? {
+    match timeouts.read_frame_bounded(stream, 4096, CONNECT_TIMEOUT)? {
         WireMessage::Ack => Ok(()),
         _ => exn::bail!(DistributedError::new(
             goose_ir::ErrorCode::AuthRequired,
@@ -584,7 +852,26 @@ impl ConnectionScope {
     }
 }
 
-type IdleConnection = (String, ConnectionScope, Instant, TcpStream);
+struct PooledStream {
+    stream: TcpStream,
+    timeouts: TimeoutCache,
+}
+
+impl std::ops::Deref for PooledStream {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+
+impl std::ops::DerefMut for PooledStream {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stream
+    }
+}
+
+type IdleConnection = (String, ConnectionScope, Instant, PooledStream);
 
 // Bound idle connections across worker and coordinator endpoints.
 #[derive(Default)]
@@ -598,7 +885,7 @@ impl ConnectionPool {
         &self,
         addr: &str,
         scope: &ConnectionScope,
-    ) -> exn::Result<TcpStream, DistributedError> {
+    ) -> exn::Result<PooledStream, DistributedError> {
         rpc_timeout(CONNECT_TIMEOUT)?;
         loop {
             let cached = {
@@ -607,27 +894,27 @@ impl ConnectionPool {
                     .rposition(|(peer, job, _, _)| peer == addr && job.matches(scope))
                     .map(|i| idle.swap_remove(i))
             };
-            let Some((_, _, since, stream)) = cached else {
+            let Some((_, _, since, pooled)) = cached else {
                 let context = format!("Failed to connect to worker {addr}");
                 let mut stream = connect(addr).map_err(|error| frame_error(&context, error))?;
-                stream
-                    .set_nodelay(true)
-                    .map_err(|error| frame_error(&context, error))?;
+                let mut timeouts = TimeoutCache::default();
                 if let Some(token) = &scope.auth {
-                    authenticate_stream(&mut stream, token)?;
+                    authenticate_stream(&mut stream, &mut timeouts, token)?;
                 }
-                return Ok(stream);
+                return Ok(PooledStream { stream, timeouts });
             };
-            if since.elapsed() < Duration::from_secs(30) && stream.set_nonblocking(true).is_ok() {
-                let healthy = matches!(stream.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-                if healthy && stream.set_nonblocking(false).is_ok() {
-                    return Ok(stream);
+            if since.elapsed() < Duration::from_secs(30)
+                && pooled.stream.set_nonblocking(true).is_ok()
+            {
+                let healthy = matches!(pooled.stream.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+                if healthy && pooled.stream.set_nonblocking(false).is_ok() {
+                    return Ok(pooled);
                 }
             }
         }
     }
 
-    fn release(&self, addr: &str, scope: ConnectionScope, stream: TcpStream) {
+    fn release(&self, addr: &str, scope: ConnectionScope, stream: PooledStream) {
         let now = Instant::now();
         let mut idle = self.idle.lock();
         idle.retain(|(_, _, since, _)| {
@@ -703,16 +990,21 @@ fn exchange_payload_typed(
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let mut stream = pool.checkout(addr, &scope)?;
+    let mut pooled = pool.checkout(addr, &scope)?;
     let result = (|| {
-        write_payload(&mut stream, payload).map_err(|e| prefix_worker_error(addr, e))?;
-        loop {
-            let reply = read_frame_bounded(
-                &mut stream,
-                MAX_FRAME_BYTES,
-                goose_vector::QueryDeadline::current().cap(timeout),
-            )
+        pooled
+            .timeouts
+            .write_payload(&mut pooled.stream, payload)
             .map_err(|e| prefix_worker_error(addr, e))?;
+        loop {
+            let reply = pooled
+                .timeouts
+                .read_frame_bounded(
+                    &mut pooled.stream,
+                    MAX_FRAME_BYTES,
+                    goose_vector::QueryDeadline::current().cap(timeout),
+                )
+                .map_err(|e| prefix_worker_error(addr, e))?;
             let WireMessage::StageResultBatch { bytes } = reply else {
                 return Ok(reply);
             };
@@ -722,10 +1014,14 @@ fn exchange_payload_typed(
                 ));
             };
             if let Err(err) = super::result_stream::deliver(sink, pool.clone(), bytes) {
-                let _ = write_frame(&mut stream, &WireMessage::StopResultStream);
+                let _ = pooled
+                    .timeouts
+                    .write_frame(&mut pooled.stream, &WireMessage::StopResultStream);
                 return Err(err);
             }
-            write_frame(&mut stream, &WireMessage::ResultCredit)?;
+            pooled
+                .timeouts
+                .write_frame(&mut pooled.stream, &WireMessage::ResultCredit)?;
         }
     })();
     // A failed worker can have a credit frame in flight. Only the successful
@@ -733,42 +1029,9 @@ fn exchange_payload_typed(
     if matches!(&result, Ok(WireMessage::StageResult { .. }))
         || (output.is_none() && result.is_ok())
     {
-        pool.release(addr, scope, stream);
+        pool.release(addr, scope, pooled);
     }
     result
-}
-
-fn write_vectored_before(
-    stream: &mut TcpStream,
-    mut a: &[u8],
-    mut b: &[u8],
-    deadline: Instant,
-) -> io::Result<()> {
-    while !a.is_empty() || !b.is_empty() {
-        stream.set_write_timeout(Some(time_remaining(deadline)?))?;
-        let written = if a.is_empty() {
-            stream.write(b)
-        } else if b.is_empty() {
-            stream.write(a)
-        } else {
-            stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
-        };
-        match written {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(n) => {
-                if n >= a.len() {
-                    let rem = n - a.len();
-                    a = &[];
-                    b = &b[rem..];
-                } else {
-                    a = &a[n..];
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 /// Outcome of a non-blocking `PushShuffleChunk` RPC.
@@ -896,30 +1159,29 @@ pub(crate) fn push_chunk_vectored(
 
     let scope = ConnectionScope::current(None);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let mut stream = pool.checkout(addr, &scope)?;
+    let mut pooled = pool.checkout(addr, &scope)?;
     with_scheduled_write(
         Some(WireMessage::PUSH_SHUFFLE_CHUNK_TAG),
         payload_len,
         || {
-            let timeout = rpc_timeout(FRAME_TIMEOUT)?;
-            let deadline = Instant::now() + timeout;
-            stream.set_write_timeout(Some(timeout)).map_err(|e| {
-                DistributedError::transport(format!("TCP write timeout error: {e}"))
-            })?;
-            write_vectored_before(&mut stream, &header, chunk_bytes, deadline).map_err(
-                |error| {
+            let deadline = Instant::now() + rpc_timeout(FRAME_TIMEOUT)?;
+            pooled
+                .timeouts
+                .write_vectored_before(&mut pooled.stream, &header, chunk_bytes, deadline)
+                .map_err(|error| {
                     frame_error(
                         &format!("Worker {addr}: TCP write shuffle chunk error"),
                         error,
                     )
-                },
-            )?;
+                })?;
             Ok(())
         },
     )?;
-    let resp = read_frame_bounded(&mut stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
+    let resp = pooled
+        .timeouts
+        .read_frame_bounded(&mut pooled.stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
         .map_err(|e| prefix_worker_error(addr, e))?;
-    pool.release(addr, scope, stream);
+    pool.release(addr, scope, pooled);
     decode_push_outcome(
         resp,
         |msg| format!("Remote worker {addr} error: {msg}"),
@@ -930,14 +1192,12 @@ pub(crate) fn push_chunk_vectored(
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     let mut stream = connect(addr).map_err(|e| DistributedError::transport(e.to_string()))?;
-    stream
-        .set_nodelay(true)
-        .map_err(|e| DistributedError::transport(e.to_string()))?;
+    let mut timeouts = TimeoutCache::default();
     if let Some(token) = RPC_AUTH.with(|auth| auth.borrow().clone()) {
-        authenticate_stream(&mut stream, &token)?;
+        authenticate_stream(&mut stream, &mut timeouts, &token)?;
     }
-    write_frame(&mut stream, &WireMessage::ping())?;
-    match read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
+    timeouts.write_frame(&mut stream, &WireMessage::ping())?;
+    match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
         WireMessage::Pong { .. } => Ok(()),
         WireMessage::Error { code, message } => Err(DistributedError::new(code, message).into()),
         _ => exn::bail!(DistributedError::transport(
@@ -1088,12 +1348,12 @@ impl<T> BoundedQueue<T> {
     }
 }
 
-type StageSessions = super::stage_sessions::StageSessions<(TcpStream, WireMessage)>;
+type StageSessions = super::stage_sessions::StageSessions<(TcpStream, TimeoutCache, WireMessage)>;
 enum IncomingRequest {
     Decoded(Box<WireMessage>),
     Body(FrameHeader),
 }
-type StageQueue = BoundedQueue<(TcpStream, IncomingRequest)>;
+type StageQueue = BoundedQueue<(TcpStream, TimeoutCache, IncomingRequest)>;
 
 #[derive(Clone)]
 struct ListenerQueues {
@@ -1116,11 +1376,12 @@ struct ListenerPolicy {
 
 fn authenticate_connection(
     stream: &mut TcpStream,
+    timeouts: &mut TimeoutCache,
     expected: &RpcAuthToken,
     initial_timeout: Duration,
 ) -> bool {
     let authenticated = matches!(
-        read_frame_bounded(stream, 4096, initial_timeout),
+        timeouts.read_frame_bounded(stream, 4096, initial_timeout),
         Ok(WireMessage::Authenticate { token }) if token == *expected
     );
     let response = if authenticated {
@@ -1131,7 +1392,7 @@ fn authenticate_connection(
             "Worker RPC authentication required",
         )
     };
-    write_frame(stream, &response).is_ok() && authenticated
+    timeouts.write_frame(stream, &response).is_ok() && authenticated
 }
 
 fn serve_connection(
@@ -1145,6 +1406,7 @@ fn serve_connection(
     let QueuedConn {
         mut stream,
         served_any,
+        mut timeouts,
         ..
     } = conn;
     if shutdown.load(Ordering::Acquire) {
@@ -1154,14 +1416,17 @@ fn serve_connection(
     if !served_any {
         if let Some(expected) = policy.auth.as_ref() {
             // Treat an immediate clean EOF before any auth byte as a normal close.
-            if stream.set_read_timeout(Some(initial_timeout)).is_err() {
+            if timeouts
+                .ensure_read_timeout(&stream, initial_timeout)
+                .is_err()
+            {
                 return;
             }
             match stream.peek(&mut [0]) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
-            if !authenticate_connection(&mut stream, expected, initial_timeout) {
+            if !authenticate_connection(&mut stream, &mut timeouts, expected, initial_timeout) {
                 return;
             }
             if !shutdown.load(Ordering::Acquire) {
@@ -1169,20 +1434,22 @@ fn serve_connection(
                     stream,
                     last_activity: Instant::now(),
                     served_any: true,
+                    timeouts,
                 });
             }
             return;
         }
     }
-    let Ok(header) = read_header(&mut stream, policy.max_frame, policy.timeout) else {
+    let Ok(header) = timeouts.read_header(&mut stream, policy.max_frame, policy.timeout) else {
         return;
     };
     if let Some(queues) = work_queues.filter(|_| is_bulk_tag(header.tag)) {
-        if let Err((mut s, _)) = queues
-            .transfers
-            .push((stream, IncomingRequest::Body(header)))
+        if let Err((mut s, mut tc, _)) =
+            queues
+                .transfers
+                .push((stream, timeouts, IncomingRequest::Body(header)))
         {
-            let _ = write_frame(
+            let _ = tc.write_frame(
                 &mut s,
                 &WireMessage::error(
                     goose_ir::ErrorCode::QuotaExceeded,
@@ -1192,10 +1459,11 @@ fn serve_connection(
         }
         return;
     }
-    let msg = match read_body(&mut stream, header) {
+    let msg = match timeouts.read_body(&mut stream, header) {
         Ok(msg) => msg,
         Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-            let _ = write_frame(&mut stream, &WireMessage::error(e.code, e.message.clone()));
+            let _ =
+                timeouts.write_frame(&mut stream, &WireMessage::error(e.code, e.message.clone()));
             return;
         }
         Err(_) => return,
@@ -1211,18 +1479,21 @@ fn serve_connection(
             let accepted = if msg.drains_job() {
                 queues
                     .drains
-                    .push((stream, IncomingRequest::Decoded(Box::new(msg))))
-                    .map_err(|(s, _)| s)
+                    .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                    .map_err(|(s, tc, _)| (s, tc))
             } else if msg.transfers_shuffle() {
                 queues
                     .transfers
-                    .push((stream, IncomingRequest::Decoded(Box::new(msg))))
-                    .map_err(|(s, _)| s)
+                    .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                    .map_err(|(s, tc, _)| (s, tc))
             } else {
-                queues.stages.push((stream, msg)).map_err(|(s, _)| s)
+                queues
+                    .stages
+                    .push((stream, timeouts, msg))
+                    .map_err(|(s, tc, _)| (s, tc))
             };
-            if let Err(mut s) = accepted {
-                let _ = write_frame(
+            if let Err((mut s, mut tc)) = accepted {
+                let _ = tc.write_frame(
                     &mut s,
                     &WireMessage::error(
                         goose_ir::ErrorCode::QuotaExceeded,
@@ -1233,7 +1504,10 @@ fn serve_connection(
             return;
         }
     }
-    if write_frame(&mut stream, &respond(msg, None)).is_err() {
+    if timeouts
+        .write_frame(&mut stream, &respond(msg, None))
+        .is_err()
+    {
         return;
     }
     if !shutdown.load(Ordering::Acquire) {
@@ -1241,6 +1515,7 @@ fn serve_connection(
             stream,
             last_activity: Instant::now(),
             served_any: true,
+            timeouts,
         });
     }
 }
@@ -1319,7 +1594,7 @@ pub(crate) fn start_stage_listener(
                 let stage = StageSessions::new(
                     MAX_QUEUED_STAGES,
                     stage_threads,
-                    move |(mut stream, msg)| {
+                    move |(mut stream, mut timeouts, msg)| {
                         let output = match msg {
                             WireMessage::RunStage {
                                 stream_results: true,
@@ -1334,7 +1609,7 @@ pub(crate) fn start_stage_listener(
                         let reply = respond(msg, output);
                         let reusable =
                             !streaming || matches!(&reply, WireMessage::StageResult { .. });
-                        if write_frame(&mut stream, &reply).is_ok()
+                        if timeouts.write_frame(&mut stream, &reply).is_ok()
                             && reusable
                             && !sh.load(Ordering::Acquire)
                         {
@@ -1342,6 +1617,7 @@ pub(crate) fn start_stage_listener(
                                 stream,
                                 last_activity: Instant::now(),
                                 served_any: true,
+                                timeouts,
                             });
                         }
                     },
@@ -1391,17 +1667,21 @@ pub(crate) fn start_stage_listener(
                             .name(format!("goose-worker-{name}-{idx}"))
                             .spawn(move || {
                                 let _context = context.enter();
-                                while let Some((mut stream, request)) = sq.pop(&sh) {
+                                while let Some((mut stream, mut timeouts, request)) = sq.pop(&sh) {
                                     let reply = match request {
                                         IncomingRequest::Decoded(msg) => resp(*msg, None),
                                         IncomingRequest::Body(header) => {
-                                            match read_transfer_request(&mut stream, header) {
+                                            match read_transfer_request(
+                                                &mut stream,
+                                                &mut timeouts,
+                                                header,
+                                            ) {
                                                 Ok(Some(msg)) => resp(msg, None),
                                                 Ok(None) => {
                                                     WireMessage::RestoredPrefix { count: 0 }
                                                 }
                                                 Err(e) => {
-                                                    let _ = write_frame(
+                                                    let _ = timeouts.write_frame(
                                                         &mut stream,
                                                         &WireMessage::error(
                                                             e.code,
@@ -1413,13 +1693,14 @@ pub(crate) fn start_stage_listener(
                                             }
                                         }
                                     };
-                                    if write_frame(&mut stream, &reply).is_ok()
+                                    if timeouts.write_frame(&mut stream, &reply).is_ok()
                                         && !sh.load(Ordering::Acquire)
                                     {
                                         let _ = idle.return_idle(QueuedConn {
                                             stream,
                                             last_activity: Instant::now(),
                                             served_any: true,
+                                            timeouts,
                                         });
                                     }
                                 }
@@ -1871,8 +2152,13 @@ mod tests {
             },
         )
         .unwrap();
-        let header = read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT).unwrap();
-        assert!(read_transfer_request(&mut peer, header).unwrap().is_none());
+        let mut tc = TimeoutCache::default();
+        let header = tc
+            .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
+            .unwrap();
+        assert!(read_transfer_request(&mut peer, &mut tc, header)
+            .unwrap()
+            .is_none());
         write_frame(
             &mut client,
             &WireMessage::PushShuffleChunk {
@@ -2290,5 +2576,122 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         drop(client);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn timeout_cache_elides_redundant_setsockopt_and_preserves_deadlines_and_stalls() {
+        // 1. 64 consecutive framed write + poll-read cycles on one TCP pair must set SO_SNDTIMEO
+        //    once on the writer and SO_RCVTIMEO once on the reader.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer_handle = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_nodelay(true);
+            let mut tx = TimeoutCache::default();
+            for i in 0..64u64 {
+                tx.write_frame(
+                    &mut client,
+                    &WireMessage::MuxGrantCredit {
+                        stream: crate::distributed::protocol::ShuffleStreamId {
+                            job: 1,
+                            exchange: 2,
+                            producer: 3,
+                        },
+                        credit_bytes: 1024,
+                        acked_seq: i,
+                    },
+                )
+                .unwrap();
+            }
+            tx.write_sets
+        });
+
+        let (mut server, _) = listener.accept().unwrap();
+        let mut rx = TimeoutCache::default();
+        for i in 0..64u64 {
+            let header = match rx
+                .read_header_with_poll(&mut server, Duration::from_millis(250), 256, FRAME_TIMEOUT)
+                .unwrap()
+            {
+                PollHeader::Frame(h) => h,
+                _ => panic!("expected frame {i}"),
+            };
+            let msg = rx.read_body(&mut server, header).unwrap();
+            assert!(matches!(
+                msg,
+                WireMessage::MuxGrantCredit { acked_seq, .. } if acked_seq == i
+            ));
+        }
+        let write_sets = writer_handle.join().unwrap();
+        assert_eq!(write_sets, 1, "expected 1 SO_SNDTIMEO across 64 writes");
+        assert_eq!(
+            rx.read_sets, 1,
+            "expected 1 SO_RCVTIMEO across 64 poll+reads"
+        );
+
+        // 2. Mid-frame stall longer than poll_timeout (15ms poll, 60ms pause, 2s frame timeout)
+        //    must widen the cached socket timeout cleanly and deliver the full frame.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let stall_writer = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr2).unwrap();
+            let _ = client.set_nodelay(true);
+            let payload = WireMessage::MuxPing.encode();
+            let len = (payload.len() as u32).to_le_bytes();
+            // Send only 2 bytes of the length header, pause past poll_timeout, then send the rest.
+            client.write_all(&len[..2]).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            client.write_all(&len[2..]).unwrap();
+            client.write_all(&payload).unwrap();
+        });
+        let (mut server2, _) = listener2.accept().unwrap();
+        let mut rx2 = TimeoutCache::default();
+        let header = match rx2
+            .read_header_with_poll(
+                &mut server2,
+                Duration::from_millis(15),
+                256,
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        {
+            PollHeader::Frame(h) => h,
+            _ => panic!("expected frame after mid-frame stall"),
+        };
+        assert!(matches!(
+            rx2.read_body(&mut server2, header).unwrap(),
+            WireMessage::MuxPing
+        ));
+        stall_writer.join().unwrap();
+
+        // 3. Short deadline (< cached poll timeout) must still time out promptly without blocking
+        //    for the cached longer timeout, and a truncated 4-byte zero-length header must still
+        //    report DataCorruption rather than UnexpectedEof.
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let mut client3 = TcpStream::connect(addr3).unwrap();
+        let (mut server3, _) = listener3.accept().unwrap();
+        let mut rx3 = TimeoutCache::default();
+        rx3.ensure_read_timeout(&server3, Duration::from_secs(5))
+            .unwrap();
+        let t0 = Instant::now();
+        let err = rx3
+            .read_header(&mut server3, 256, Duration::from_millis(30))
+            .err()
+            .expect("short deadline must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "short deadline blocked too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(err.code, goose_ir::ErrorCode::Transport);
+
+        client3.write_all(&0u32.to_le_bytes()).unwrap();
+        drop(client3);
+        let corrupt = rx3
+            .read_header(&mut server3, 256, Duration::from_secs(1))
+            .err()
+            .expect("zero-length frame must fail");
+        assert_eq!(corrupt.code, goose_ir::ErrorCode::DataCorruption);
     }
 }

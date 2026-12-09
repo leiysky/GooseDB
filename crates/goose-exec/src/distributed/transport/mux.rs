@@ -64,6 +64,7 @@ impl Replies {
         shutdown: &AtomicBool,
     ) -> exn::Result<(), DistributedError> {
         let mut sent = HashMap::new();
+        let mut timeouts = TimeoutCache::default();
         loop {
             let mut state = self.inner.lock();
             if state.closed {
@@ -95,7 +96,7 @@ impl Replies {
             }
             drop(state);
             for msg in grants.into_iter().chain(control) {
-                write_frame(stream, &msg)?;
+                timeouts.write_frame(stream, &msg)?;
             }
         }
     }
@@ -247,6 +248,7 @@ impl MuxServer {
         let mut streams: HashMap<ShuffleStreamId, (Arc<ReceiveWindow>, u64)> = HashMap::new();
         let mut pending = CreditQueue::default();
         let mut last_reap = Instant::now();
+        let mut timeouts = TimeoutCache::default();
         while !shutdown.load(Ordering::Acquire) {
             if last_reap.elapsed() >= Duration::from_millis(100) {
                 streams.retain(|id, (w, _)| {
@@ -281,29 +283,17 @@ impl MuxServer {
                     }
                 }
             }
-            socket
-                .set_read_timeout(Some(Duration::from_millis(if pending.is_empty() {
-                    100
-                } else {
-                    1
-                })))
-                .map_err(|e| frame_error("Mux poll", e))?;
-            match socket.peek(&mut [0]) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => exn::bail!(frame_error("Mux read", e)),
-            }
-            let header = read_header(socket, MAX_FRAME_BYTES, FRAME_TIMEOUT)?;
+            let poll_timeout = Duration::from_millis(if pending.is_empty() { 100 } else { 1 });
+            let header = match timeouts.read_header_with_poll(
+                socket,
+                poll_timeout,
+                MAX_FRAME_BYTES,
+                FRAME_TIMEOUT,
+            )? {
+                PollHeader::Eof => break,
+                PollHeader::Idle => continue,
+                PollHeader::Frame(h) => h,
+            };
             let (id, result) = if header.tag == WireMessage::CREDITED_CHUNK_TAG {
                 let mut h = [0u8; 32];
                 if header.len < 1 + h.len() {
@@ -311,7 +301,8 @@ impl MuxServer {
                         "Truncated shuffle envelope"
                     ));
                 }
-                read_exact_before(socket, &mut h, header.deadline)
+                timeouts
+                    .read_exact_before(socket, &mut h, header.deadline)
                     .map_err(|e| frame_error("Mux envelope", e))?;
                 let key = ShuffleStreamId {
                     job: u64::from_le_bytes(h[0..8].try_into().unwrap()),
@@ -350,7 +341,8 @@ impl MuxServer {
                                 let mut prefix = [0u8; 8];
                                 let n = size.min(prefix.len());
                                 let mut read = |buf: &mut [u8]| {
-                                    read_exact_before(socket, buf, header.deadline)
+                                    timeouts
+                                        .read_exact_before(socket, buf, header.deadline)
                                         .map_err(|e| frame_error("Shuffle ingress", e))
                                 };
                                 read(&mut prefix[..n])?;
@@ -389,14 +381,15 @@ impl MuxServer {
                             })
                     }
                     Err(e) => {
-                        discard_frame_body(
-                            socket,
-                            FrameHeader {
-                                len: size + 1,
-                                ..header
-                            },
-                        )
-                        .map_err(|e| frame_error("Discard shuffle ingress", e))?;
+                        timeouts
+                            .discard_frame_body(
+                                socket,
+                                FrameHeader {
+                                    len: size + 1,
+                                    ..header
+                                },
+                            )
+                            .map_err(|e| frame_error("Discard shuffle ingress", e))?;
                         Err(e)
                     }
                 };
@@ -407,7 +400,7 @@ impl MuxServer {
                         "Invalid mux control length"
                     ));
                 }
-                match read_body(socket, header)? {
+                match timeouts.read_body(socket, header)? {
                     WireMessage::MuxStreamOpen {
                         stream,
                         producers,

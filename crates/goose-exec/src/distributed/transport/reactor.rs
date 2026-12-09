@@ -35,6 +35,7 @@ pub(super) struct QueuedConn {
     pub(super) stream: TcpStream,
     pub(super) last_activity: Instant,
     pub(super) served_any: bool,
+    pub(super) timeouts: super::TimeoutCache,
 }
 
 pub(super) struct ReadyQueue {
@@ -409,6 +410,7 @@ mod unix {
                                 stream,
                                 last_activity: Instant::now(),
                                 served_any: false,
+                                timeouts: crate::distributed::transport::TimeoutCache::default(),
                             });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -538,6 +540,7 @@ mod fallback {
                             stream,
                             last_activity: Instant::now(),
                             served_any: false,
+                            timeouts: crate::distributed::transport::TimeoutCache::default(),
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -627,6 +630,7 @@ mod tests {
                 stream: server,
                 last_activity: Instant::now(),
                 served_any: true,
+                timeouts: crate::distributed::transport::TimeoutCache::default(),
             }));
             clients.push(client);
         }

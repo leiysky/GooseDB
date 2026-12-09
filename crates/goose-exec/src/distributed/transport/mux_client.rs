@@ -390,6 +390,7 @@ impl Peer {
         let mut state = self.state.lock();
         let mut last = Instant::now();
         let mut last_probe = Instant::now();
+        let mut timeouts = TimeoutCache::default();
         loop {
             if let Some(e) = &state.failed {
                 exn::bail!(e.clone());
@@ -427,7 +428,7 @@ impl Peer {
             drop(state);
             last = Instant::now();
             match send {
-                Send::Control(msg) => write_frame(socket, &msg)?,
+                Send::Control(msg) => timeouts.write_frame(socket, &msg)?,
                 Send::Chunk(owner, id, seq, frame) => {
                     let _host = owner.host.enter();
                     let _tenant = owner.tenant.enter();
@@ -443,7 +444,7 @@ impl Peer {
                     h[31..33].copy_from_slice(&frame.bucket.to_le_bytes());
                     h[33..].copy_from_slice(&(frame.bytes.len() as u32).to_le_bytes());
                     let write = with_scheduled_write(Some(h[4]), len, || {
-                        Ok(write_vectored_before(
+                        Ok(timeouts.write_vectored_before(
                             socket,
                             &h,
                             &frame.bytes,
@@ -482,21 +483,18 @@ impl Peer {
         }
     }
     fn read(&self, socket: &mut TcpStream) -> exn::Result<(), DistributedError> {
+        let mut timeouts = TimeoutCache::default();
         loop {
-            socket
-                .set_read_timeout(Some(Duration::from_millis(250)))
-                .map_err(|e| frame_error("Mux read timeout", e))?;
-            match socket.peek(&mut [0]) {
-                Ok(0) => exn::bail!(DistributedError::transport("Shuffle peer disconnected")),
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
+            let header = match timeouts.read_header_with_poll(
+                socket,
+                Duration::from_millis(250),
+                256,
+                FRAME_TIMEOUT,
+            )? {
+                PollHeader::Eof => {
+                    exn::bail!(DistributedError::transport("Shuffle peer disconnected"))
+                }
+                PollHeader::Idle => {
                     let mut state = self.state.lock();
                     let State { streams, abort, .. } = &mut *state;
                     let mut reset = false;
@@ -519,9 +517,9 @@ impl Peer {
                     }
                     continue;
                 }
-                Err(e) => exn::bail!(frame_error("Mux response", e)),
-            }
-            let msg = read_frame_bounded(socket, 256, FRAME_TIMEOUT)?;
+                PollHeader::Frame(h) => h,
+            };
+            let msg = timeouts.read_body(socket, header)?;
             let progress = !matches!(msg, WireMessage::MuxPong);
             let mut state = self.state.lock();
             match msg {
