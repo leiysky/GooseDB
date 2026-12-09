@@ -296,3 +296,53 @@ fn signed_sum_emits_its_declared_width() {
         goose_ir::ErrorCode::Overflow
     );
 }
+
+#[test]
+fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
+    let spec = AggSpec {
+        func: AggFunc::Sum,
+        arg_expr: Some(goose_ir::col("v")),
+        extra_arg: None,
+        extra_type: DataType::Null,
+        filter_expr: None,
+        order_by: Default::default(),
+        input_type: DataType::Int64,
+        output_type: DataType::Int64,
+        wide_decimal_sum: false,
+        distinct: false,
+        name: "s".into(),
+    };
+    let col = TypedAccCol::SumI64 {
+        sums: vec![10, 20, 30],
+        has_val: vec![1, 1, 1],
+    };
+    let partial = col.emit_slice(0, 3, &spec, HashAggMode::Partial).unwrap();
+    assert!(matches!(
+        partial[1].as_ref(),
+        Vector::Constant(c) if c.value == ScalarValue::Int64(0) && c.len == 3
+    ));
+    let mut dst = ColumnarAccs::new(Arc::new(vec![spec.clone()]));
+    for _ in 0..3 {
+        dst.push_group();
+    }
+    dst.merge_partials(&[0, 1, 2], &[], &partial).unwrap();
+    let out = dst.emit_columns(0, 3, HashAggMode::Final).unwrap();
+    assert_eq!(out[0].get_scalar(0), ScalarValue::Int64(10));
+    assert_eq!(out[0].get_scalar(2), ScalarValue::Int64(30));
+
+    // Inconsistent validity (nullable low with non-null constant high) must error.
+    let bad_low = Arc::new(
+        Vector::from_scalars(
+            &DataType::Int64,
+            &[ScalarValue::Null(DataType::Int64), ScalarValue::Int64(1)],
+        )
+        .unwrap(),
+    );
+    let const_high = Arc::new(Vector::new_constant(ScalarValue::Int64(0), 2));
+    let err = dst
+        .merge_partials(&[0, 1], &[], &[bad_low, const_high])
+        .unwrap_err();
+    assert!(err
+        .message
+        .contains("Inconsistent signed SUM partial validity"));
+}

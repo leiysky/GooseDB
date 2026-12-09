@@ -196,6 +196,22 @@ pub struct ConstantVector {
     pub len: usize,
 }
 
+impl ConstantVector {
+    /// Returns true when both constants have the exact same logical type and bit-identical value
+    /// (preserving `-0.0` vs `+0.0` and distinct `NaN` payloads on floating-point values).
+    #[inline]
+    pub fn same_value(&self, other: &Self) -> bool {
+        match (&self.value, &other.value) {
+            (ScalarValue::Float32(a), ScalarValue::Float32(b)) => a.to_bits() == b.to_bits(),
+            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => a.to_bits() == b.to_bits(),
+            (ScalarValue::Decimal128(a, pa, sa), ScalarValue::Decimal128(b, pb, sb)) => {
+                a == b && pa == pb && sa == sb
+            }
+            _ => self.value == other.value,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DictionaryVector {
     pub indices: AlignedBuffer<u32>,
@@ -715,6 +731,16 @@ impl Vector {
     }
 
     pub fn try_to_flat(&self) -> exn::Result<FlatVector, VectorError> {
+        self.try_to_flat_impl(true)
+    }
+
+    /// Flattens the vector while sharing underlying variable-width string/variant buffers
+    /// instead of repacking them (useful when the flattened vector is immediately serialized).
+    pub fn try_to_flat_shared(&self) -> exn::Result<FlatVector, VectorError> {
+        self.try_to_flat_impl(false)
+    }
+
+    fn try_to_flat_impl(&self, repack: bool) -> exn::Result<FlatVector, VectorError> {
         let flat = match self {
             Vector::Flat(f) => f.clone(),
             Vector::Constant(c) => {
@@ -862,7 +888,9 @@ impl Vector {
                     let values_len = d.values.len();
                     let raw_indices = d.indices.as_slice();
                     let mut taken = if raw_indices.iter().all(|&idx| (idx as usize) < values_len) {
-                        d.values.take(raw_indices).try_to_flat()?
+                        d.values
+                            .take_impl(raw_indices, repack)
+                            .try_to_flat_impl(repack)?
                     } else {
                         let mut safe_indices = Vec::with_capacity(len);
                         for (i, &idx) in raw_indices.iter().enumerate() {
@@ -872,7 +900,9 @@ impl Vector {
                                 safe_indices.push(0);
                             }
                         }
-                        d.values.take(&safe_indices).try_to_flat()?
+                        d.values
+                            .take_impl(&safe_indices, repack)
+                            .try_to_flat_impl(repack)?
                     };
                     let merged_nulls = Some(match taken.nulls() {
                         Some(inner_n) => inner_n.bitwise_and(dict_nulls),
@@ -881,7 +911,9 @@ impl Vector {
                     taken = taken.with_validity(merged_nulls);
                     taken
                 } else {
-                    d.values.take(d.indices.as_slice()).try_to_flat()?
+                    d.values
+                        .take_impl(d.indices.as_slice(), repack)
+                        .try_to_flat_impl(repack)?
                 }
             }
         };
@@ -969,12 +1001,44 @@ impl Vector {
         Ok(builder.finish())
     }
 
-    /// Concat multiple vectors of the same DataType, preserving a shared `Vector::Dictionary`
-    /// when every non-empty input references the same `values` allocation.
+    /// Concat multiple vectors of the same DataType, preserving an identical `Vector::Constant`
+    /// or a shared `Vector::Dictionary` when every non-empty input qualifies.
     pub fn concat(data_type: &DataType, vectors: &[&Vector]) -> exn::Result<Vector, VectorError> {
         let total_len: usize = vectors.iter().map(|v| v.len()).sum();
         if total_len == 0 {
             return Ok(Vector::new_null(data_type.clone(), 0));
+        }
+        // Fast path: when all non-empty inputs are Constant vectors with the exact same
+        // type and bit-identical scalar value, return a single Constant vector without allocating.
+        let mut shared_const: Option<&ConstantVector> = None;
+        let mut all_same_const = true;
+        for v in vectors {
+            if v.is_empty() {
+                if v.data_type() != *data_type {
+                    all_same_const = false;
+                    break;
+                }
+                continue;
+            }
+            match *v {
+                Vector::Constant(c) if v.data_type() == *data_type => match shared_const {
+                    None => shared_const = Some(c),
+                    Some(first) if first.same_value(c) => {}
+                    Some(_) => {
+                        all_same_const = false;
+                        break;
+                    }
+                },
+                _ => {
+                    all_same_const = false;
+                    break;
+                }
+            }
+        }
+        if all_same_const {
+            if let Some(first) = shared_const {
+                return Ok(Vector::new_constant(first.value.clone(), total_len));
+            }
         }
         // Fast path: when all non-empty inputs are Dictionary vectors sharing the exact same
         // `Arc<Vector>` values allocation (and matching `data_type`), concatenate only indices
@@ -1499,5 +1563,36 @@ mod concat_tests {
             nulls: None,
         });
         assert!(Vector::concat(&DataType::Utf8, &[&d2, &bad]).is_err());
+    }
+
+    #[test]
+    fn concat_preserves_identical_constants_and_flattens_distinct_or_signed_zero() {
+        let dt = DataType::Decimal(38, 0);
+        let c1 = Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 3);
+        let c2 = Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 5);
+        let empty = Vector::new_null(dt.clone(), 0);
+        let out = Vector::concat(&dt, &[&c1, &empty, &c2]).unwrap();
+        assert!(matches!(
+            &out,
+            Vector::Constant(c) if c.value == ScalarValue::Decimal128(0, 38, 0) && c.len == 8
+        ));
+
+        // Distinct scalar values must flatten.
+        let c3 = Vector::new_constant(ScalarValue::Decimal128(1, 38, 0), 2);
+        let flat = Vector::concat(&dt, &[&c1, &c3]).unwrap();
+        assert!(matches!(flat, Vector::Flat(FlatVector::Decimal128 { .. })));
+        assert_eq!(flat.len(), 5);
+        assert_eq!(flat.get_scalar(0), ScalarValue::Decimal128(0, 38, 0));
+        assert_eq!(flat.get_scalar(4), ScalarValue::Decimal128(1, 38, 0));
+
+        // Signed zeros (-0.0 vs +0.0) must not collapse into one constant.
+        let neg_z = Vector::new_constant(ScalarValue::Float64(-0.0), 2);
+        let pos_z = Vector::new_constant(ScalarValue::Float64(0.0), 2);
+        let f_out = Vector::concat(&DataType::Float64, &[&neg_z, &pos_z]).unwrap();
+        let Vector::Flat(FlatVector::Float64 { values, .. }) = f_out else {
+            panic!("expected signed-zero constant concat to flatten");
+        };
+        assert_eq!(values[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(values[2].to_bits(), (0.0f64).to_bits());
     }
 }

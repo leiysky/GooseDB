@@ -17,6 +17,9 @@
 use std::sync::Arc;
 
 use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
 
@@ -84,13 +87,32 @@ impl ColumnarAccs {
         }
     }
 
-    /// Partial state columns have already been flattened once for the input batch.
+    /// Partial state columns are either flat or constant for the input batch.
     pub(in crate::operators::hash_agg) fn merge_partials(
         &mut self,
         gids: &[u32],
         selected: &[usize],
         columns: &[Arc<Vector>],
     ) -> exn::Result<(), ExecError> {
+        enum FlatOrOwned<'a> {
+            Borrowed(&'a FlatVector),
+            Owned(FlatVector),
+        }
+        impl<'a> FlatOrOwned<'a> {
+            fn as_flat(&self) -> &FlatVector {
+                match self {
+                    Self::Borrowed(f) => f,
+                    Self::Owned(f) => f,
+                }
+            }
+        }
+        enum Int64Col<'a> {
+            Flat {
+                values: &'a [i64],
+                nulls: Option<&'a Bitmap>,
+            },
+            Const(Option<i64>),
+        }
         let mut offset = 0;
         for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
             let states = &columns[offset..];
@@ -100,83 +122,180 @@ impl ColumnarAccs {
                     if selected.is_empty() { i } else { selected[i] },
                 )
             });
-            let flat = |i: usize| match states.get(i).map(Arc::as_ref) {
-                Some(Vector::Flat(f)) => Ok(f),
-                _ => Err(ExecError::internal("Missing flat aggregate partial state")),
+            let flat = |i: usize| -> Result<FlatOrOwned<'_>, ExecError> {
+                match states.get(i).map(Arc::as_ref) {
+                    Some(Vector::Flat(f)) => Ok(FlatOrOwned::Borrowed(f)),
+                    Some(Vector::Constant(c)) => {
+                        Ok(FlatOrOwned::Owned(Vector::Constant(c.clone()).to_flat()))
+                    }
+                    _ => Err(ExecError::internal("Missing flat aggregate partial state")),
+                }
+            };
+            let int64_col = |i: usize,
+                             err_msg: &'static str|
+             -> exn::Result<Int64Col<'_>, ExecError> {
+                match states.get(i).map(Arc::as_ref) {
+                    Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Int64Col::Flat {
+                        values: values.as_slice(),
+                        nulls: nulls.as_ref(),
+                    }),
+                    Some(Vector::Constant(c)) => match &c.value {
+                        ScalarValue::Int64(v) => Ok(Int64Col::Const(Some(*v))),
+                        ScalarValue::Null(DataType::Int64) => Ok(Int64Col::Const(None)),
+                        _ => Err(exn::Exn::new(ExecError::invalid_sql(err_msg))),
+                    },
+                    Some(Vector::Flat(_)) => Err(exn::Exn::new(ExecError::invalid_sql(err_msg))),
+                    _ => Err(exn::Exn::new(ExecError::internal(
+                        "Missing flat aggregate partial state",
+                    ))),
+                }
             };
             offset += match col {
                 TypedAccCol::Count(counts) => {
-                    let FlatVector::Int64 { values, nulls } = flat(0)? else {
-                        return Err(exn::Exn::new(ExecError::invalid_sql(
-                            "Invalid partial COUNT",
-                        )));
-                    };
-                    for (g, r) in pairs {
-                        if nulls.as_ref().is_none_or(|n| n.is_set(r)) {
-                            let partial = u64::try_from(values[r]).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
-                            counts[g] += partial;
+                    match int64_col(0, "Invalid partial COUNT")? {
+                        Int64Col::Flat { values, nulls } => {
+                            for (g, r) in pairs {
+                                if nulls.is_none_or(|n| n.is_set(r)) {
+                                    let partial = u64::try_from(values[r]).map_err(|_| {
+                                        ExecError::internal("Negative partial aggregate count")
+                                    })?;
+                                    counts[g] += partial;
+                                }
+                            }
                         }
+                        Int64Col::Const(Some(v)) => {
+                            let mut partial = None;
+                            for (g, _) in pairs {
+                                let c = match partial {
+                                    Some(c) => c,
+                                    None => {
+                                        let c = u64::try_from(v).map_err(|_| {
+                                            ExecError::internal("Negative partial aggregate count")
+                                        })?;
+                                        partial = Some(c);
+                                        c
+                                    }
+                                };
+                                counts[g] += c;
+                            }
+                        }
+                        Int64Col::Const(None) => {}
                     }
                     1
                 }
                 TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
-                    let (
-                        FlatVector::Int64 {
-                            values: low,
-                            nulls: low_valid,
-                        },
-                        FlatVector::Int64 {
-                            values: high,
-                            nulls: high_valid,
-                        },
-                    ) = (flat(0)?, flat(1)?)
-                    else {
-                        exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
-                    };
-                    for (group, row) in pairs {
-                        let valid = low_valid.as_ref().is_none_or(|mask| mask.is_set(row));
-                        if valid != high_valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
-                            exn::bail!(ExecError::invalid_sql(
-                                "Inconsistent signed SUM partial validity"
-                            ));
+                    let err = "Invalid signed SUM partial state";
+                    let low_col = int64_col(0, err)?;
+                    let high_col = int64_col(1, err)?;
+                    match (low_col, high_col) {
+                        (
+                            Int64Col::Flat {
+                                values: low,
+                                nulls: low_valid,
+                            },
+                            Int64Col::Const(Some(high_val)),
+                        ) => {
+                            for (group, row) in pairs {
+                                if low_valid.is_some_and(|mask| !mask.is_set(row)) {
+                                    exn::bail!(ExecError::invalid_sql(
+                                        "Inconsistent signed SUM partial validity"
+                                    ));
+                                }
+                                sums[group] = sums[group]
+                                    .checked_add(signed_sum_from_parts(low[row], high_val))
+                                    .ok_or_else(|| {
+                                        ExecError::overflow(
+                                            "Signed SUM partial state exceeds 128 bits",
+                                        )
+                                    })?;
+                                has_val[group] = 1;
+                            }
                         }
-                        if valid {
-                            sums[group] = sums[group]
-                                .checked_add(signed_sum_from_parts(low[row], high[row]))
-                                .ok_or_else(|| {
-                                    ExecError::overflow("Signed SUM partial state exceeds 128 bits")
-                                })?;
-                            has_val[group] = 1;
+                        (low_col, high_col) => {
+                            for (group, row) in pairs {
+                                let lo = match low_col {
+                                    Int64Col::Flat { values, nulls } => nulls
+                                        .is_none_or(|mask| mask.is_set(row))
+                                        .then(|| values[row]),
+                                    Int64Col::Const(v) => v,
+                                };
+                                let hi = match high_col {
+                                    Int64Col::Flat { values, nulls } => nulls
+                                        .is_none_or(|mask| mask.is_set(row))
+                                        .then(|| values[row]),
+                                    Int64Col::Const(v) => v,
+                                };
+                                match (lo, hi) {
+                                    (Some(l), Some(h)) => {
+                                        sums[group] = sums[group]
+                                            .checked_add(signed_sum_from_parts(l, h))
+                                            .ok_or_else(|| {
+                                                ExecError::overflow(
+                                                    "Signed SUM partial state exceeds 128 bits",
+                                                )
+                                            })?;
+                                        has_val[group] = 1;
+                                    }
+                                    (None, None) => {}
+                                    _ => {
+                                        exn::bail!(ExecError::invalid_sql(
+                                            "Inconsistent signed SUM partial validity"
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     2
                 }
                 TypedAccCol::Avg { sums, counts } => {
-                    let (
-                        FlatVector::Float64 {
-                            values: s,
-                            nulls: sn,
-                        },
-                        FlatVector::Int64 {
-                            values: c,
-                            nulls: cn,
-                        },
-                    ) = (flat(0)?, flat(1)?)
+                    let f0 = flat(0)?;
+                    let FlatVector::Float64 {
+                        values: s,
+                        nulls: sn,
+                    } = f0.as_flat()
                     else {
                         return Err(exn::Exn::new(ExecError::invalid_sql("Invalid partial AVG")));
                     };
-                    for (g, r) in pairs {
-                        if sn.as_ref().is_none_or(|n| n.is_set(r))
-                            && cn.as_ref().is_none_or(|n| n.is_set(r))
-                        {
-                            let partial = u64::try_from(c[r]).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
-                            sums[g] += s[r];
-                            counts[g] += partial;
+                    match int64_col(1, "Invalid partial AVG")? {
+                        Int64Col::Flat {
+                            values: c,
+                            nulls: cn,
+                        } => {
+                            for (g, r) in pairs {
+                                if sn.as_ref().is_none_or(|n| n.is_set(r))
+                                    && cn.is_none_or(|n| n.is_set(r))
+                                {
+                                    let partial = u64::try_from(c[r]).map_err(|_| {
+                                        ExecError::internal("Negative partial aggregate count")
+                                    })?;
+                                    sums[g] += s[r];
+                                    counts[g] += partial;
+                                }
+                            }
                         }
+                        Int64Col::Const(Some(c_val)) => {
+                            let mut partial = None;
+                            for (g, r) in pairs {
+                                if sn.as_ref().is_none_or(|n| n.is_set(r)) {
+                                    let c = match partial {
+                                        Some(c) => c,
+                                        None => {
+                                            let c = u64::try_from(c_val).map_err(|_| {
+                                                ExecError::internal(
+                                                    "Negative partial aggregate count",
+                                                )
+                                            })?;
+                                            partial = Some(c);
+                                            c
+                                        }
+                                    };
+                                    sums[g] += s[r];
+                                    counts[g] += c;
+                                }
+                            }
+                        }
+                        Int64Col::Const(None) => {}
                     }
                     2
                 }
@@ -189,16 +308,24 @@ impl ColumnarAccs {
                             unreachable!()
                         };
                         state.merge_partial(
-                            first.get_scalar(row),
-                            second.map(|v| v.get_scalar(row)),
+                            first.as_flat().get_scalar(row),
+                            second.as_ref().map(|v| v.as_flat().get_scalar(row)),
                         )?;
                     }
                     width
                 }
                 TypedAccCol::Numeric(col) => col.merge_partials(states, pairs)?,
                 _ if matches!(spec.func, AggFunc::Min | AggFunc::Max | AggFunc::Sum) => {
-                    flat(0)?;
-                    col.update_grouped(spec, gids, selected, Some(states[0].as_ref()));
+                    let f0 = flat(0)?;
+                    match f0 {
+                        FlatOrOwned::Borrowed(_) => {
+                            col.update_grouped(spec, gids, selected, Some(states[0].as_ref()));
+                        }
+                        FlatOrOwned::Owned(owned) => {
+                            let v = Vector::Flat(owned);
+                            col.update_grouped(spec, gids, selected, Some(&v));
+                        }
+                    }
                     1
                 }
                 _ => {

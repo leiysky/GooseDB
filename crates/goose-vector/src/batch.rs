@@ -316,9 +316,13 @@ impl RowVector {
                     }
                 }
                 Vector::Dictionary(d) => {
-                    d.indices.len() * 4
-                        + d.nulls.as_ref().map_or(0, |b| b.len().div_ceil(8))
-                        + vector_logical_bytes(&d.values)
+                    if d.values.len() <= d.indices.len() {
+                        d.indices.len() * 4
+                            + d.nulls.as_ref().map_or(0, |b| b.len().div_ceil(8))
+                            + vector_logical_bytes(&d.values)
+                    } else {
+                        v.decoded_bytes()
+                    }
                 }
                 Vector::Flat(f) => {
                     let nulls = f.nulls().map_or(0, |b| b.len().div_ceil(8));
@@ -561,5 +565,27 @@ mod decoded_size_tests {
             dict_vec.payload_bytes_for(0..len, Some(&sel), sel.active_count()),
             ref_sum(&dict_vec, 0..len, Some(&sel))
         );
+    }
+
+    #[test]
+    fn logical_byte_size_scales_with_rows_for_sparse_shared_dictionary() {
+        let dict_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..4096)
+                    .map(|i| ScalarValue::Utf8(format!("long_shared_dictionary_payload_{i:06}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let sparse_dict = Arc::new(Vector::Dictionary(crate::vector::DictionaryVector {
+            values: dict_vals,
+            indices: crate::buffer::AlignedBuffer::from_slice(&[3u32, 17, 4095, 0]),
+            nulls: None,
+        }));
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let batch = RowVector::new(schema, vec![Arc::clone(&sparse_dict)]).unwrap();
+        assert_eq!(batch.logical_byte_size(), sparse_dict.decoded_bytes());
+        assert!(batch.logical_byte_size() < 1024);
     }
 }

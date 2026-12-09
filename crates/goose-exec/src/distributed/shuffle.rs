@@ -120,6 +120,13 @@ pub(crate) struct StreamingShuffle<'a> {
     deposit: &'a (dyn Fn(u16, RowVector) -> Result<(), DistributedError> + Sync),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScatterColSharing {
+    None,
+    SharedDict,
+    SharedConst,
+}
+
 pub(crate) struct DriverShuffleWriter<'a> {
     pending: Vec<RowVector>,
     pending_rows: usize,
@@ -127,12 +134,12 @@ pub(crate) struct DriverShuffleWriter<'a> {
     scatter_slabs: SharedSlabs,
     scatter_private: usize,
     scatter_col_decoded: Vec<usize>,
-    scatter_col_shared_dict: Vec<bool>,
+    scatter_col_sharing: Vec<ScatterColSharing>,
     key_ranges: Vec<KeyRange>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
     chunks: Vec<Chunk>,
-    hash_scratch: Option<Box<[u64; 256]>>,
+    hash_scratch: Option<Box<[u64; 2048]>>,
     charge: MemoryReservation,
 }
 
@@ -542,7 +549,7 @@ impl StreamingShuffle<'_> {
             scatter_slabs: SharedSlabs::default(),
             scatter_private: 0,
             scatter_col_decoded: Vec::new(),
-            scatter_col_shared_dict: Vec::new(),
+            scatter_col_sharing: Vec::new(),
             key_ranges,
             _key_charge: key_charge,
             shuffle: self,
@@ -618,8 +625,9 @@ impl DriverShuffleWriter<'_> {
         s.bucket_rows[bucket].fetch_add(batch.num_rows as u64, Ordering::Relaxed);
         s.bucket_bytes[bucket].fetch_add(batch.logical_byte_size() as u64, Ordering::Relaxed);
         if s.needs_reproducible_output() && !batch.columns.is_empty() {
-            // Hash bounded windows. Reuse the buffer across tiny bucket scatters.
-            let scratch = self.hash_scratch.get_or_insert_with(|| Box::new([0; 256]));
+            // Hash bounded windows up to 2048 rows so dictionary columns with <= 2048
+            // entries hash their dictionary values once per batch rather than every 256 rows.
+            let scratch = self.hash_scratch.get_or_insert_with(|| Box::new([0; 2048]));
             for start in (0..batch.num_rows).step_by(scratch.len()) {
                 let rows = (batch.num_rows - start).min(scratch.len());
                 let hashes = &mut scratch[..rows];
@@ -691,49 +699,42 @@ impl DriverShuffleWriter<'_> {
             std::mem::size_of::<RowVector>()
                 + b.columns.capacity() * std::mem::size_of::<Arc<goose_vector::Vector>>()
         };
-        let batch_col_decoded = |b: &RowVector| -> Vec<usize> {
-            let active = b.active_rows();
-            b.columns
-                .iter()
-                .map(|c| c.decoded_bytes_for(0..b.num_rows, b.selection.as_ref(), active))
-                .collect()
-        };
 
         // A sparse view can pin a large parent arena. On a materialized exchange,
         // pack it before deciding whether its rows fit the scatter buffer.
-        let standalone_workspace = batch
-            .decoded_bytes()
-            .saturating_mul(3)
-            .saturating_add(rows.saturating_mul(16));
-        let standalone_bytes = batch
-            .approx_memory_bytes()
-            .saturating_add(standalone_workspace);
         if s.exchange.attempt.is_some()
-            && standalone_bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
-            && standalone_workspace < limit
             && batch.columns.iter().all(|column| {
                 !matches!(column.as_ref(), goose_vector::Vector::Dictionary(dict) if dict.values.len() > rows)
             })
         {
-            let packing = goose_vector::GooseFrame::encode_workspace_bound(&batch);
-            if packing <= limit {
-                let held = self.scatter_charge.bytes().saturating_add(
-                    self.scatter_slabs
-                        .values()
-                        .copied()
-                        .fold(0usize, usize::saturating_add),
-                );
-                if held.saturating_add(packing) > limit {
-                    self.flush_scatter()?;
-                }
-                if self.scatter_charge.try_grow(packing).is_ok() {
-                    batch = batch.into_compact();
-                    self.scatter_charge.shrink(packing);
+            let approx_mem = batch.approx_memory_bytes();
+            let standalone_decoded = batch.decoded_bytes();
+            let standalone_workspace = standalone_decoded
+                .saturating_mul(3)
+                .saturating_add(rows.saturating_mul(16));
+            let standalone_bytes = approx_mem.saturating_add(standalone_workspace);
+            if standalone_bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
+                && standalone_workspace < limit
+            {
+                let packing = goose_vector::GooseFrame::encode_workspace_bound(&batch);
+                if packing <= limit {
+                    let held = self.scatter_charge.bytes().saturating_add(
+                        self.scatter_slabs
+                            .values()
+                            .copied()
+                            .fold(0usize, usize::saturating_add),
+                    );
+                    if held.saturating_add(packing) > limit {
+                        self.flush_scatter()?;
+                    }
+                    if self.scatter_charge.try_grow(packing).is_ok() {
+                        batch = batch.into_compact();
+                        self.scatter_charge.shrink(packing);
+                    }
                 }
             }
         }
 
-        let col_decoded = batch_col_decoded(&batch);
         let batch_priv = batch_priv_bytes(&batch);
 
         let compute_plan = |pending: &[RowVector],
@@ -741,40 +742,71 @@ impl DriverShuffleWriter<'_> {
                             scatter_private: usize,
                             scatter_slabs: &SharedSlabs,
                             scatter_col_decoded: &[usize],
-                            scatter_col_shared_dict: &[bool],
+                            scatter_col_sharing: &[ScatterColSharing],
                             batch: &RowVector| {
             let next_rows = pending_rows.saturating_add(rows);
-            let mut next_shared_dict = Vec::with_capacity(batch.columns.len());
+            let mut next_sharing = Vec::with_capacity(batch.columns.len());
             let mut next_col_decoded = Vec::with_capacity(batch.columns.len());
             let mut effective_decoded = 0usize;
             for (i, col) in batch.columns.iter().enumerate() {
-                let shared = match pending.first() {
-                    None => matches!(col.as_ref(), goose_vector::Vector::Dictionary(_)),
-                    Some(first) => {
-                        scatter_col_shared_dict.get(i).copied().unwrap_or(false)
-                            && matches!(
-                                (first.columns.get(i).map(Arc::as_ref), col.as_ref()),
-                                (
-                                    Some(goose_vector::Vector::Dictionary(a)),
-                                    goose_vector::Vector::Dictionary(b),
-                                ) if Arc::ptr_eq(&a.values, &b.values)
-                            )
-                    }
-                };
-                let dec = scatter_col_decoded
+                let prev_sharing = scatter_col_sharing
                     .get(i)
                     .copied()
-                    .unwrap_or(0)
-                    .saturating_add(col_decoded[i]);
-                next_shared_dict.push(shared);
-                next_col_decoded.push(dec);
-                // Preserved shared dictionaries only allocate u32 indices + optional null
-                // bitmap during concat and scatter gather rather than flattening strings.
-                let col_work = if shared {
-                    next_rows.saturating_mul(5)
-                } else {
-                    dec
+                    .unwrap_or(ScatterColSharing::None);
+                let sharing = match pending.first() {
+                    None => match col.as_ref() {
+                        goose_vector::Vector::Dictionary(_) => ScatterColSharing::SharedDict,
+                        goose_vector::Vector::Constant(_) => ScatterColSharing::SharedConst,
+                        goose_vector::Vector::Flat(_) => ScatterColSharing::None,
+                    },
+                    Some(first) => match (
+                        prev_sharing,
+                        first.columns.get(i).map(Arc::as_ref),
+                        col.as_ref(),
+                    ) {
+                        (
+                            ScatterColSharing::SharedDict,
+                            Some(goose_vector::Vector::Dictionary(a)),
+                            goose_vector::Vector::Dictionary(b),
+                        ) if Arc::ptr_eq(&a.values, &b.values) => ScatterColSharing::SharedDict,
+                        (
+                            ScatterColSharing::SharedConst,
+                            Some(goose_vector::Vector::Constant(a)),
+                            goose_vector::Vector::Constant(b),
+                        ) if a.same_value(b) => ScatterColSharing::SharedConst,
+                        _ => ScatterColSharing::None,
+                    },
                 };
+                // Preserved constants stay O(1) across concat and scatter gather; preserved
+                // shared dictionaries only allocate u32 indices + optional null bitmap.
+                // Defer per-row `decoded_bytes_for` scans on shared columns unless sharing breaks.
+                let (dec, col_work) = match sharing {
+                    ScatterColSharing::SharedConst => (0, 0),
+                    ScatterColSharing::SharedDict => (0, next_rows.saturating_mul(5)),
+                    ScatterColSharing::None => {
+                        let prev_dec = if prev_sharing != ScatterColSharing::None {
+                            pending.iter().fold(0usize, |acc, pb| {
+                                let p_active = pb.active_rows();
+                                acc.saturating_add(pb.columns[i].decoded_bytes_for(
+                                    0..pb.num_rows,
+                                    pb.selection.as_ref(),
+                                    p_active,
+                                ))
+                            })
+                        } else {
+                            scatter_col_decoded.get(i).copied().unwrap_or(0)
+                        };
+                        let cur_dec = col.decoded_bytes_for(
+                            0..batch.num_rows,
+                            batch.selection.as_ref(),
+                            rows,
+                        );
+                        let dec = prev_dec.saturating_add(cur_dec);
+                        (dec, dec)
+                    }
+                };
+                next_sharing.push(sharing);
+                next_col_decoded.push(dec);
                 effective_decoded = effective_decoded.saturating_add(col_work);
             }
             let next_workspace = effective_decoded
@@ -797,7 +829,7 @@ impl DriverShuffleWriter<'_> {
                 next_charge_private,
                 next_slabs,
                 next_col_decoded,
-                next_shared_dict,
+                next_sharing,
             )
         };
 
@@ -807,7 +839,7 @@ impl DriverShuffleWriter<'_> {
             self.scatter_private,
             &self.scatter_slabs,
             &self.scatter_col_decoded,
-            &self.scatter_col_shared_dict,
+            &self.scatter_col_sharing,
             &batch,
         );
         if !self.pending.is_empty() && plan.0 > limit {
@@ -818,7 +850,7 @@ impl DriverShuffleWriter<'_> {
                 self.scatter_private,
                 &self.scatter_slabs,
                 &self.scatter_col_decoded,
-                &self.scatter_col_shared_dict,
+                &self.scatter_col_sharing,
                 &batch,
             );
         }
@@ -828,7 +860,7 @@ impl DriverShuffleWriter<'_> {
             next_charge_private,
             next_slabs,
             next_col_decoded,
-            next_shared_dict,
+            next_sharing,
         ) = plan;
         if total_bytes > limit
             || self
@@ -842,7 +874,7 @@ impl DriverShuffleWriter<'_> {
         self.scatter_private = next_private;
         self.scatter_slabs = next_slabs;
         self.scatter_col_decoded = next_col_decoded;
-        self.scatter_col_shared_dict = next_shared_dict;
+        self.scatter_col_sharing = next_sharing;
         self.pending.push(batch);
         self.pending_rows += rows;
         if self.pending_rows >= target {
@@ -864,7 +896,7 @@ impl DriverShuffleWriter<'_> {
             self.scatter_private = 0;
             self.scatter_slabs.clear();
             self.scatter_col_decoded.clear();
-            self.scatter_col_shared_dict.clear();
+            self.scatter_col_sharing.clear();
             let res = self.push_inner(batch);
             self.scatter_charge.clear();
             res?;

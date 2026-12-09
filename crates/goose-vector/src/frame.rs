@@ -766,7 +766,7 @@ fn encode_dictionary_or_flat(
 
     let encode_raw_dict =
         |meta: &mut Vec<u8>, body: &mut BodyBuilder| -> exn::Result<(), VectorError> {
-            let flat_values = d.values.try_to_flat()?;
+            let flat_values = d.values.try_to_flat_shared()?;
             let normalized;
             let indices = if let Some(valid) = &d.nulls {
                 normalized = d
@@ -787,7 +787,7 @@ fn encode_dictionary_or_flat(
             return encode_raw_dict(meta, body);
         }
         write_u8(meta, COL_ENC_FLAT);
-        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat_shared()?);
     }
 
     // Already small relative to the batch: keep the dictionary directly with zero remapping.
@@ -799,7 +799,7 @@ fn encode_dictionary_or_flat(
             return encode_raw_dict(meta, body);
         }
         write_u8(meta, COL_ENC_FLAT);
-        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat_shared()?);
     }
 
     // Compact referenced dictionary entries for this batch. Cap uniqueness at 7/8 of rows
@@ -808,8 +808,7 @@ fn encode_dictionary_or_flat(
     let max_unique = (num_rows * 7) / 8;
     let indices = d.indices.as_slice();
     let valid = d.nulls.as_ref();
-    let mut map = TableMap::<u32, u32>::default();
-    let mut used_old = Vec::<u32>::new();
+    let mut used_old = Vec::<u32>::with_capacity(max_unique.min(dict_len).min(256));
     let mut remapped = Vec::<u32>::with_capacity(num_rows);
     let mut unique_payload_bytes = 0usize;
     let mut total_payload_bytes = 0usize;
@@ -822,24 +821,27 @@ fn encode_dictionary_or_flat(
     };
 
     let mut aborted = false;
-    for (row, &old_idx) in indices.iter().enumerate() {
-        if let Some(bm) = valid {
-            if !bm.is_set(row) {
-                remapped.push(0);
-                continue;
+    if dict_len <= num_rows.saturating_mul(4) {
+        let mut dense = vec![u32::MAX; dict_len];
+        for (row, &old_idx) in indices.iter().enumerate() {
+            if let Some(bm) = valid {
+                if !bm.is_set(row) {
+                    remapped.push(0);
+                    continue;
+                }
             }
-        }
-        let idx_usize = old_idx as usize;
-        if idx_usize >= dict_len {
-            exn::bail!(VectorError::data_corruption(
-                "Dictionary index out of bounds during GooseFrame encode"
-            ));
-        }
-        let extra = payload_len(idx_usize);
-        total_payload_bytes = total_payload_bytes.saturating_add(extra);
-        let new_idx = match map.entry(old_idx) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
+            let idx_usize = old_idx as usize;
+            if idx_usize >= dict_len {
+                exn::bail!(VectorError::data_corruption(
+                    "Dictionary index out of bounds during GooseFrame encode"
+                ));
+            }
+            let extra = payload_len(idx_usize);
+            total_payload_bytes = total_payload_bytes.saturating_add(extra);
+            let slot = &mut dense[idx_usize];
+            let new_idx = if *slot != u32::MAX {
+                *slot
+            } else {
                 if used_old.len() >= max_unique {
                     aborted = true;
                     break;
@@ -847,15 +849,51 @@ fn encode_dictionary_or_flat(
                 let next = used_old.len() as u32;
                 used_old.push(old_idx);
                 unique_payload_bytes = unique_payload_bytes.saturating_add(extra);
-                *e.insert(next)
+                *slot = next;
+                next
+            };
+            remapped.push(new_idx);
+        }
+    } else {
+        let mut map = TableMap::<u32, u32>::with_capacity_and_hasher(
+            max_unique.min(dict_len),
+            Default::default(),
+        );
+        for (row, &old_idx) in indices.iter().enumerate() {
+            if let Some(bm) = valid {
+                if !bm.is_set(row) {
+                    remapped.push(0);
+                    continue;
+                }
             }
-        };
-        remapped.push(new_idx);
+            let idx_usize = old_idx as usize;
+            if idx_usize >= dict_len {
+                exn::bail!(VectorError::data_corruption(
+                    "Dictionary index out of bounds during GooseFrame encode"
+                ));
+            }
+            let extra = payload_len(idx_usize);
+            total_payload_bytes = total_payload_bytes.saturating_add(extra);
+            let new_idx = match map.entry(old_idx) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if used_old.len() >= max_unique {
+                        aborted = true;
+                        break;
+                    }
+                    let next = used_old.len() as u32;
+                    used_old.push(old_idx);
+                    unique_payload_bytes = unique_payload_bytes.saturating_add(extra);
+                    *e.insert(next)
+                }
+            };
+            remapped.push(new_idx);
+        }
     }
 
     if aborted || used_old.is_empty() {
         write_u8(meta, COL_ENC_FLAT);
-        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat_shared()?);
     }
 
     // Match `write_arena`'s exact wire layout (8B `VariantSlice` + payload bytes per entry):
@@ -870,7 +908,7 @@ fn encode_dictionary_or_flat(
         .saturating_add(total_payload_bytes);
     if compact_est >= flat_est {
         write_u8(meta, COL_ENC_FLAT);
-        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat_shared()?);
     }
 
     // If most of the parent dictionary is already referenced and fits within `num_rows`,
@@ -879,7 +917,7 @@ fn encode_dictionary_or_flat(
         return encode_raw_dict(meta, body);
     }
 
-    let compact_values = d.values.take(&used_old).try_to_flat()?;
+    let compact_values = d.values.take_shared(&used_old).try_to_flat_shared()?;
     write_dict_direct(meta, body, &compact_values, &remapped, d.nulls.as_ref())
 }
 

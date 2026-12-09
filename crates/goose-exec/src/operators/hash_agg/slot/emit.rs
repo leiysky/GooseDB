@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use goose_ir::AggFunc;
 use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -53,24 +54,57 @@ impl TypedAccCol {
     ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
         let end = start + len;
         match self {
-            Self::Count(counts) => Ok(vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-                values: map_aligned_buffer(&counts[start..end], |c| c as i64),
-                nulls: None,
-            }))]),
+            Self::Count(counts) => {
+                let slice = &counts[start..end];
+                if mode == HashAggMode::Partial {
+                    if let Some(&first) = slice.first() {
+                        if slice[1..].iter().all(|&c| c == first) {
+                            return Ok(vec![Arc::new(Vector::new_constant(
+                                ScalarValue::Int64(first as i64),
+                                slice.len(),
+                            ))]);
+                        }
+                    }
+                }
+                Ok(vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: map_aligned_buffer(slice, |c| c as i64),
+                    nulls: None,
+                }))])
+            }
             Self::SumI64 { sums, has_val } => {
                 let flags = &has_val[start..end];
                 if mode == HashAggMode::Partial && spec.has_signed_sum_state() {
                     let sums = &sums[start..end];
                     let nulls = build_validity_from_flags(flags);
+                    let high = if nulls.is_none() {
+                        if let Some(&first) = sums.first() {
+                            let first_hi = (first >> 64) as i64;
+                            if sums[1..].iter().all(|&s| (s >> 64) as i64 == first_hi) {
+                                Some(Arc::new(Vector::new_constant(
+                                    ScalarValue::Int64(first_hi),
+                                    sums.len(),
+                                )))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let high = high.unwrap_or_else(|| {
+                        Arc::new(Vector::Flat(FlatVector::Int64 {
+                            values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
+                            nulls: nulls.clone(),
+                        }))
+                    });
                     return Ok(vec![
                         Arc::new(Vector::Flat(FlatVector::Int64 {
                             values: map_aligned_buffer(sums, |sum| sum as i64),
-                            nulls: nulls.clone(),
-                        })),
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
-                            values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
                             nulls,
                         })),
+                        high,
                     ]);
                 }
                 if spec.output_type == DataType::UInt64 {
@@ -122,15 +156,31 @@ impl TypedAccCol {
             }
             Self::Avg { sums, counts } => {
                 if mode == HashAggMode::Partial {
+                    let count_slice = &counts[start..end];
+                    let count_vec = if let Some(&first) = count_slice.first() {
+                        if count_slice[1..].iter().all(|&c| c == first) {
+                            Arc::new(Vector::new_constant(
+                                ScalarValue::Int64(first as i64),
+                                count_slice.len(),
+                            ))
+                        } else {
+                            Arc::new(Vector::Flat(FlatVector::Int64 {
+                                values: map_aligned_buffer(count_slice, |c| c as i64),
+                                nulls: None,
+                            }))
+                        }
+                    } else {
+                        Arc::new(Vector::Flat(FlatVector::Int64 {
+                            values: map_aligned_buffer(count_slice, |c| c as i64),
+                            nulls: None,
+                        }))
+                    };
                     Ok(vec![
                         Arc::new(Vector::Flat(FlatVector::Float64 {
                             values: AlignedBuffer::from_slice(&sums[start..end]),
                             nulls: None,
                         })),
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
-                            values: map_aligned_buffer(&counts[start..end], |c| c as i64),
-                            nulls: None,
-                        })),
+                        count_vec,
                     ])
                 } else {
                     let mut mb = MutableBuffer::<f64>::with_capacity(len);

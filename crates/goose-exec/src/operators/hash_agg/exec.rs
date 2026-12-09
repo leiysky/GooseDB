@@ -2253,7 +2253,7 @@ impl HashAggExec {
                 batch.columns[num_keys..]
                     .iter()
                     .map(|v| match v.as_ref() {
-                        Vector::Flat(_) => Arc::clone(v),
+                        Vector::Flat(_) | Vector::Constant(_) => Arc::clone(v),
                         _ => Arc::new(Vector::Flat(v.to_flat())),
                     })
                     .collect(),

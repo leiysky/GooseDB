@@ -136,6 +136,45 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             }
             return;
         }
+        Vector::Dictionary(dict) if matches!(dict.values.as_ref(), Vector::Constant(_)) => {
+            let Vector::Constant(c) = dict.values.as_ref() else {
+                unreachable!()
+            };
+            let h_val = hash_scalar::<PAIR>(&c.value);
+            match (dict.nulls.as_ref(), combine) {
+                (None, false) => hashes.fill(h_val),
+                (None, true) => {
+                    for dst in hashes.iter_mut() {
+                        *dst = extend::<PAIR>(*dst, h_val);
+                    }
+                }
+                (Some(n), false) => {
+                    for (row, dst) in hashes.iter_mut().enumerate() {
+                        *dst = if n.is_set(row) { h_val } else { NULL_HASH };
+                    }
+                }
+                (Some(n), true) => {
+                    for (row, dst) in hashes.iter_mut().enumerate() {
+                        let h = if n.is_set(row) { h_val } else { NULL_HASH };
+                        *dst = extend::<PAIR>(*dst, h);
+                    }
+                }
+            }
+            return;
+        }
+        Vector::Dictionary(dict) if matches!(dict.values.as_ref(), Vector::Flat(_)) => {
+            let Vector::Flat(flat_vals) = dict.values.as_ref() else {
+                unreachable!()
+            };
+            fill_dict_flat_hashes::<PAIR>(
+                flat_vals,
+                dict.indices.as_slice(),
+                dict.nulls.as_ref(),
+                hashes,
+                combine,
+            );
+            return;
+        }
         Vector::Dictionary(_) => {
             flat_holder = vec.to_flat();
             &flat_holder
@@ -313,5 +352,209 @@ fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
         ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
         ScalarValue::Binary(b) => hash_bytes(b),
         ScalarValue::Variant(v) => hash_value(v.as_ref()),
+    }
+}
+
+/// Directly hashes a `Vector::Dictionary` backed by a `FlatVector` without flattening or
+/// repacking variable-width string/binary/variant buffers.
+fn fill_dict_flat_hashes<const PAIR: bool>(
+    flat: &FlatVector,
+    indices: &[u32],
+    dict_nulls: Option<&crate::bitmap::Bitmap>,
+    hashes: &mut [u64],
+    combine: bool,
+) {
+    macro_rules! hash_indexed {
+        ($slice:expr, $val_nulls:expr, $hash_item:expr) => {{
+            let slice = $slice;
+            let val_nulls = $val_nulls.as_ref();
+            match (dict_nulls, val_nulls, combine) {
+                (None, None, false) => {
+                    for (dst, &idx) in hashes.iter_mut().zip(indices) {
+                        *dst = $hash_item(&slice[idx as usize]);
+                    }
+                }
+                (None, None, true) => {
+                    for (dst, &idx) in hashes.iter_mut().zip(indices) {
+                        *dst = extend::<PAIR>(*dst, $hash_item(&slice[idx as usize]));
+                    }
+                }
+                _ => {
+                    for (row, (dst, &idx)) in hashes.iter_mut().zip(indices).enumerate() {
+                        let h = if dict_nulls.is_some_and(|n| !n.is_set(row)) {
+                            NULL_HASH
+                        } else {
+                            let i = idx as usize;
+                            if val_nulls.is_some_and(|n| !n.is_set(i)) {
+                                NULL_HASH
+                            } else {
+                                $hash_item(&slice[i])
+                            }
+                        };
+                        *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+                    }
+                }
+            }
+        }};
+    }
+
+    match flat {
+        FlatVector::Boolean { values, nulls, .. } => {
+            let val_nulls = nulls.as_ref();
+            for (row, (dst, &idx)) in hashes.iter_mut().zip(indices).enumerate() {
+                let h = if dict_nulls.is_some_and(|n| !n.is_set(row)) {
+                    NULL_HASH
+                } else {
+                    let i = idx as usize;
+                    if val_nulls.is_some_and(|n| !n.is_set(i)) {
+                        NULL_HASH
+                    } else {
+                        integer_word::<PAIR>(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
+                    }
+                };
+                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+            }
+        }
+        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &i32| integer_word::<PAIR>(
+                val as i64 as u64
+            ));
+        }
+        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &i64| integer_word::<PAIR>(
+                val as u64
+            ));
+        }
+        FlatVector::Int8 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &i8| integer_word::<PAIR>(
+                val as u64
+            ));
+        }
+        FlatVector::Int16 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &i16| integer_word::<PAIR>(
+                val as u64
+            ));
+        }
+        FlatVector::UInt8 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &u8| integer_word::<PAIR>(
+                u64::from(val)
+            ));
+        }
+        FlatVector::UInt16 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &u16| integer_word::<PAIR>(
+                u64::from(val)
+            ));
+        }
+        FlatVector::UInt32 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &u32| integer_word::<PAIR>(
+                u64::from(val)
+            ));
+        }
+        FlatVector::UInt64 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &u64| integer_word::<PAIR>(
+                val
+            ));
+        }
+        FlatVector::Float32 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &f32| integer_word::<PAIR>(
+                u64::from(canonical_f32_bits(val))
+            ));
+        }
+        FlatVector::Decimal128 {
+            values,
+            nulls,
+            scale,
+            ..
+        } => {
+            hash_indexed!(
+                values.as_slice(),
+                nulls,
+                |&val: &i128| integer_word::<PAIR>(decimal_hash_bits(val, *scale))
+            );
+        }
+        FlatVector::Float64 { values, nulls } => {
+            hash_indexed!(values.as_slice(), nulls, |&val: &f64| integer_word::<PAIR>(
+                canonical_f64_bits(val)
+            ));
+        }
+        FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        } => {
+            hash_indexed!(views.as_slice(), nulls, |view: &StringView| {
+                hash_bytes(view.as_bytes(buffers))
+            });
+        }
+        FlatVector::Binary {
+            views,
+            buffers,
+            nulls,
+        } => {
+            hash_indexed!(
+                views.as_slice(),
+                nulls,
+                |view: &crate::vector::BinaryView| hash_bytes(view.0.as_bytes(buffers))
+            );
+        }
+        FlatVector::Variant {
+            slices,
+            arena,
+            nulls,
+        } => {
+            let arena_bytes = arena.as_slice();
+            hash_indexed!(
+                slices.as_slice(),
+                nulls,
+                |s: &crate::vector::VariantSlice| hash_value(s.as_variant(arena_bytes))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::ScalarValue;
+
+    use super::*;
+    use crate::bitmap::Bitmap;
+    use crate::buffer::AlignedBuffer;
+    use crate::vector::DictionaryVector;
+
+    #[test]
+    fn direct_dictionary_hash_matches_flat_across_nulls_and_combine() {
+        // dict_len (64) > num_rows (8) forces the direct indexed dictionary hash path.
+        let values: Vec<_> = (0..64)
+            .map(|i| {
+                if i % 7 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else if i % 2 == 0 {
+                    ScalarValue::Utf8(format!("short_{i}"))
+                } else {
+                    ScalarValue::Utf8(format!("out_of_line_dictionary_string_entry_{i:04}"))
+                }
+            })
+            .collect();
+        let labels = Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap());
+        let dict = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0u32, 1, 7, 13, 999, 24, 63, 1]),
+            values: labels,
+            nulls: Some(Bitmap::from_bools(&[
+                true, true, true, true, false, true, true, true,
+            ])),
+        });
+        let flat = Vector::Flat(dict.to_flat());
+        for width in [1usize, 2, 3] {
+            for index in 0..width {
+                let mut h_dict = vec![0x9e37_79b9_7f4a_7c15u64; 8];
+                let mut h_flat = h_dict.clone();
+                hash_key_column(&dict, &mut h_dict, index, width);
+                hash_key_column(&flat, &mut h_flat, index, width);
+                assert_eq!(h_dict, h_flat, "mismatch width={width} index={index}");
+            }
+        }
     }
 }
