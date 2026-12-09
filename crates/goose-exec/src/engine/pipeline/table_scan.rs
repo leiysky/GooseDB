@@ -333,6 +333,8 @@ pub(super) fn run_table_source<'a>(
     };
 
     if ordered || effective_drivers == 1 {
+        let prefetchers =
+            parking_lot::Mutex::new(tbl_src.create_local_prefetchers(effective_drivers));
         // Merge contiguous source ranges by their index, independently of completion order.
         return run_sink_driver_tasks_quanta(
             sink_kind,
@@ -344,7 +346,7 @@ pub(super) fn run_table_source<'a>(
                 (
                     driver * morsels.len() / effective_drivers
                         ..(driver + 1) * morsels.len() / effective_drivers,
-                    tbl_src.create_local_prefetcher(),
+                    prefetchers.lock().pop(),
                 )
             },
             |state| {
@@ -385,9 +387,9 @@ pub(super) fn run_table_source<'a>(
         .div_ceil(effective_drivers);
     let dispatcher =
         MorselDispatcher::new(morsels.into_iter().map(|m| (m, None)), effective_drivers);
-    // Probe once before spawning drivers so warm/non-Linux/disabled scans never probe per driver.
-    let driver0_prefetcher = parking_lot::Mutex::new(tbl_src.create_local_prefetcher());
-    let local_prefetch_enabled = driver0_prefetcher.lock().is_some();
+    // Probe once before spawning drivers so warm/non-Linux/disabled scans never probe per driver
+    // and cold scans share one per-scan file-strategy cache across every driver.
+    let prefetchers = parking_lot::Mutex::new(tbl_src.create_local_prefetchers(effective_drivers));
     let pop_next_split =
         |worker: &crossbeam_deque::Worker<(IoMorsel, Option<MemoryReservation>)>,
          driver: usize|
@@ -473,13 +475,7 @@ pub(super) fn run_table_source<'a>(
                 ScanTailDriver {
                     aborted: &aborted,
                     finished: false,
-                    prefetcher: if d == 0 {
-                        driver0_prefetcher.lock().take()
-                    } else if local_prefetch_enabled {
-                        tbl_src.create_local_prefetcher()
-                    } else {
-                        None
-                    },
+                    prefetcher: prefetchers.lock().pop(),
                     lookahead: None,
                 },
             )

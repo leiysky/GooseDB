@@ -2075,13 +2075,22 @@ impl TableSource for ParquetTableSource {
         stream_parquet_or_hive(morsel, batch_size, max_window_bytes, on_batch)
     }
 
-    fn create_local_prefetcher(&self) -> Option<Box<dyn goose_vector::LocalScanPrefetcher>> {
-        if self.object_store.is_some() {
-            return None;
+    fn create_local_prefetchers(
+        &self,
+        num_drivers: usize,
+    ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
+        if self.object_store.is_some() || num_drivers == 0 {
+            return Vec::new();
         }
         let mode = crate::uring::LocalIoMode::from_env();
-        if mode == crate::uring::LocalIoMode::Auto {
-            // Sample at most 4 large files so multi-file hot tables avoid O(files) preadv2 probes.
+        if mode == crate::uring::LocalIoMode::Pread {
+            return Vec::new();
+        }
+        let shared_cache = if mode == crate::uring::LocalIoMode::Auto {
+            let cache = crate::uring::ScanStrategyCache::new();
+            // Sample at most 4 large files once for the entire scan so every driver shares the
+            // probed cold/warm decision without repeating preadv2(RWF_NOWAIT) probes on the same
+            // file (which can trigger async kernel readahead on XFS/ext4 after the first EAGAIN).
             let has_cold_large_file = self
                 .files
                 .iter()
@@ -2090,13 +2099,25 @@ impl TableSource for ParquetTableSource {
                     parquet::file::reader::Length::len(*p) >= crate::uring::DIRECT_MIN_FILE_BYTES
                 })
                 .take(4)
-                .any(crate::uring::probe_file_cold);
+                .any(|p| cache.probe_file_is_uring(p));
             if !has_cold_large_file {
-                return None;
+                return Vec::new();
             }
+            Some(cache)
+        } else {
+            None
+        };
+        let mut out: Vec<Box<dyn goose_vector::LocalScanPrefetcher>> =
+            Vec::with_capacity(num_drivers);
+        for _ in 0..num_drivers {
+            let Some(ring) =
+                crate::uring::PooledUring::acquire_with_mode_and_cache(mode, shared_cache.clone())
+            else {
+                break;
+            };
+            out.push(Box::new(ParquetLocalPrefetcher { ring }));
         }
-        let ring = crate::uring::PooledUring::acquire()?;
-        Some(Box::new(ParquetLocalPrefetcher { ring }))
+        out
     }
 }
 

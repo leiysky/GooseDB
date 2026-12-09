@@ -394,9 +394,78 @@ mod imp {
         false
     }
 
-    pub(crate) fn probe_file_cold(file: &PreadFile) -> bool {
-        let len = parquet::file::reader::Length::len(file);
-        len >= DIRECT_MIN_FILE_BYTES && probe_page_cold(file.buffered_file(), len / 2)
+    pub(super) fn select_probe_offset(file_len: u64, hint_offset: u64) -> u64 {
+        const EDGE_MARGIN: u64 = 1024 * 1024;
+        if hint_offset >= EDGE_MARGIN && file_len.saturating_sub(hint_offset) > EDGE_MARGIN {
+            hint_offset
+        } else {
+            file_len / 2
+        }
+    }
+
+    /// Per-scan shared cache of per-file `(dev, ino)` I/O strategies.
+    ///
+    /// Every driver in a scan shares one `ScanStrategyCache` so each file is probed via
+    /// `preadv2(RWF_NOWAIT)` at most once across the entire scan. This eliminates the Linux
+    /// XFS/ext4 race where driver 0's `preadv2(RWF_NOWAIT)` returning `EAGAIN` triggers
+    /// asynchronous kernel readahead that causes subsequent drivers probing the same file to
+    /// observe a warm page and fall back to synchronous `pread`. Dropped when the scan finishes
+    /// so later warm queries re-probe freshly.
+    #[derive(Clone, Default)]
+    pub(crate) struct ScanStrategyCache {
+        entries: Arc<Mutex<HashMap<(u64, u64), FileIoStrategy>>>,
+    }
+
+    impl ScanStrategyCache {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(crate) fn probe_file_is_uring(&self, file: &PreadFile) -> bool {
+            let len = parquet::file::reader::Length::len(file);
+            self.probe_and_record(file, len / 2) != FileIoStrategy::BypassToPread
+        }
+
+        pub(crate) fn probe_and_record(
+            &self,
+            file: &PreadFile,
+            hint_offset: u64,
+        ) -> FileIoStrategy {
+            self.probe_and_record_with(file, hint_offset, probe_page_cold)
+        }
+
+        pub(crate) fn probe_and_record_with(
+            &self,
+            file: &PreadFile,
+            hint_offset: u64,
+            probe_fn: impl FnOnce(&File, u64) -> bool,
+        ) -> FileIoStrategy {
+            let len = parquet::file::reader::Length::len(file);
+            if len < DIRECT_MIN_FILE_BYTES {
+                return FileIoStrategy::BypassToPread;
+            }
+            let fid = file.file_id();
+            let mut entries = self.entries.lock();
+            if let Some(&cached) = entries.get(&fid) {
+                return cached;
+            }
+            let probe_offset = select_probe_offset(len, hint_offset);
+            let strategy = if !probe_fn(file.buffered_file(), probe_offset) {
+                FileIoStrategy::BypassToPread
+            } else if file.direct_file().is_some() {
+                FileIoStrategy::DirectUring
+            } else {
+                FileIoStrategy::BufferedUring
+            };
+            entries.insert(fid, strategy);
+            strategy
+        }
+
+        pub(crate) fn downgrade_direct(&self, fid: (u64, u64)) {
+            self.entries
+                .lock()
+                .insert(fid, FileIoStrategy::BufferedUring);
+        }
     }
 
     /// Identifier for one submitted batch of spans on a [`LocalUring`].
@@ -479,6 +548,8 @@ mod imp {
         mode: LocalIoMode,
         /// Per-file `(dev, ino)` I/O strategy cached for this ring's scan checkout.
         strategy_cache: HashMap<(u64, u64), FileIoStrategy>,
+        /// Optional per-scan cache shared across all drivers of the active table scan.
+        shared_strategy_cache: Option<ScanStrategyCache>,
     }
 
     const _: () = {
@@ -487,7 +558,10 @@ mod imp {
     };
 
     impl LocalUring {
-        fn try_new(mode: LocalIoMode) -> Option<Self> {
+        fn try_new(
+            mode: LocalIoMode,
+            shared_strategy_cache: Option<ScanStrategyCache>,
+        ) -> Option<Self> {
             if mode == LocalIoMode::Pread {
                 return None;
             }
@@ -524,6 +598,7 @@ mod imp {
                         next_batch_id: 1,
                         mode,
                         strategy_cache: HashMap::new(),
+                        shared_strategy_cache,
                     })
                 }
                 Err(err) => {
@@ -539,10 +614,15 @@ mod imp {
             }
         }
 
-        fn reset_for_checkout(&mut self, mode: LocalIoMode) {
+        fn reset_for_checkout(
+            &mut self,
+            mode: LocalIoMode,
+            shared_strategy_cache: Option<ScanStrategyCache>,
+        ) {
             debug_assert_eq!(self.in_flight, 0);
             self.mode = mode;
             self.strategy_cache.clear();
+            self.shared_strategy_cache = shared_strategy_cache;
         }
 
         fn free_slot(&mut self) -> Option<usize> {
@@ -574,15 +654,24 @@ mod imp {
                 return FileIoStrategy::BypassToPread;
             }
             let fid = file.file_id();
-            *self.strategy_cache.entry(fid).or_insert_with(|| {
-                if !probe_page_cold(file.buffered_file(), first_offset) {
+            if let Some(&cached) = self.strategy_cache.get(&fid) {
+                return cached;
+            }
+            let strategy = if let Some(shared) = &self.shared_strategy_cache {
+                shared.probe_and_record(file, first_offset)
+            } else {
+                let probe_offset =
+                    select_probe_offset(parquet::file::reader::Length::len(file), first_offset);
+                if !probe_page_cold(file.buffered_file(), probe_offset) {
                     FileIoStrategy::BypassToPread
                 } else if file.direct_file().is_some() {
                     FileIoStrategy::DirectUring
                 } else {
                     FileIoStrategy::BufferedUring
                 }
-            })
+            };
+            self.strategy_cache.insert(fid, strategy);
+            strategy
         }
 
         fn target_file_for_strategy(
@@ -596,8 +685,12 @@ mod imp {
                 FileIoStrategy::DirectUring => match file.direct_file() {
                     Some(direct) => Some((direct, true)),
                     None => {
+                        let fid = file.file_id();
                         self.strategy_cache
-                            .insert(file.file_id(), FileIoStrategy::BufferedUring);
+                            .insert(fid, FileIoStrategy::BufferedUring);
+                        if let Some(shared) = &self.shared_strategy_cache {
+                            shared.downgrade_direct(fid);
+                        }
                         Some((Arc::clone(file.buffered_file()), false))
                     }
                 },
@@ -741,8 +834,12 @@ mod imp {
                         op.permit = None;
                         if op.direct && matches!(errno, libc::EINVAL | libc::EOPNOTSUPP) {
                             op.pread_ref.mark_direct_rejected();
+                            let fid = op.pread_ref.file_id();
                             self.strategy_cache
-                                .insert(op.pread_ref.file_id(), FileIoStrategy::BufferedUring);
+                                .insert(fid, FileIoStrategy::BufferedUring);
+                            if let Some(shared) = &self.shared_strategy_cache {
+                                shared.downgrade_direct(fid);
+                            }
                         }
                         // Delegate all io_uring read errors to synchronous PreadFile so transient
                         // kernel errors (e.g. ECANCELED on thread exit, EAGAIN, EINVAL) recover
@@ -1332,19 +1429,23 @@ mod imp {
     }
 
     impl PooledUring {
-        pub(crate) fn acquire() -> Option<Self> {
-            Self::acquire_with_mode(LocalIoMode::from_env())
+        #[cfg(test)]
+        pub(crate) fn acquire_with_mode(mode: LocalIoMode) -> Option<Self> {
+            Self::acquire_with_mode_and_cache(mode, None)
         }
 
-        pub(crate) fn acquire_with_mode(mode: LocalIoMode) -> Option<Self> {
+        pub(crate) fn acquire_with_mode_and_cache(
+            mode: LocalIoMode,
+            shared_strategy_cache: Option<ScanStrategyCache>,
+        ) -> Option<Self> {
             if mode == LocalIoMode::Pread {
                 return None;
             }
             if let Some(mut ring) = ring_pool().lock().pop() {
-                ring.reset_for_checkout(mode);
+                ring.reset_for_checkout(mode, shared_strategy_cache);
                 return Some(Self { inner: Some(ring) });
             }
-            LocalUring::try_new(mode).map(|ring| Self { inner: Some(ring) })
+            LocalUring::try_new(mode, shared_strategy_cache).map(|ring| Self { inner: Some(ring) })
         }
 
         pub(crate) fn should_use_uring(&mut self, file: &PreadFile, first_offset: u64) -> bool {
@@ -1403,6 +1504,7 @@ mod imp {
                 ring.drain_all_in_flight();
                 if !ring.poisoned && ring.in_flight == 0 {
                     ring.strategy_cache.clear();
+                    ring.shared_strategy_cache = None;
                     let mut pool = ring_pool().lock();
                     if pool.len() < max_pooled_rings() {
                         pool.push(ring);
@@ -1418,19 +1520,32 @@ mod imp {
     use std::collections::HashMap;
 
     use super::ColumnRangeReq;
+    use super::LocalIoMode;
     use crate::error::IoError;
     use crate::pread::ColumnChunkSlice;
     use crate::pread::PreadFile;
 
-    pub(crate) fn probe_file_cold(_file: &PreadFile) -> bool {
-        false
+    #[derive(Clone)]
+    pub(crate) struct ScanStrategyCache;
+
+    impl ScanStrategyCache {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+
+        pub(crate) fn probe_file_is_uring(&self, _file: &PreadFile) -> bool {
+            false
+        }
     }
 
     pub(crate) struct UringBatchHandle;
     pub(crate) struct PooledUring;
 
     impl PooledUring {
-        pub(crate) fn acquire() -> Option<Self> {
+        pub(crate) fn acquire_with_mode_and_cache(
+            _mode: LocalIoMode,
+            _shared_strategy_cache: Option<ScanStrategyCache>,
+        ) -> Option<Self> {
             None
         }
 
@@ -1470,8 +1585,8 @@ mod imp {
     }
 }
 
-pub(crate) use imp::probe_file_cold;
 pub(crate) use imp::PooledUring;
+pub(crate) use imp::ScanStrategyCache;
 pub(crate) use imp::UringBatchHandle;
 
 #[cfg(test)]
@@ -1994,6 +2109,100 @@ mod tests {
             assert_eq!(partial.len(), 1);
             assert_eq!(partial[&1].data().as_ref(), &payload[0..8192]);
             assert!(!partial.contains_key(&2));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_strategy_cache_shares_single_probe_across_drivers_and_clears_on_return() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        // Create a sparse >= 8 MiB file so `ScanStrategyCache` admits it as a large file.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let file_len = DIRECT_MIN_FILE_BYTES + 4 * 1024 * 1024;
+        tmp.as_file().set_len(file_len).unwrap();
+        tmp.write_all(b"PAR1").unwrap();
+        tmp.flush().unwrap();
+        let pread = PreadFile::open(tmp.path()).unwrap();
+
+        assert_eq!(imp::select_probe_offset(file_len, 4), file_len / 2);
+        assert_eq!(
+            imp::select_probe_offset(file_len, file_len - 4096),
+            file_len / 2
+        );
+        assert_eq!(
+            imp::select_probe_offset(file_len, 2 * 1024 * 1024),
+            2 * 1024 * 1024
+        );
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let cache = ScanStrategyCache::new();
+        // Simulate Linux XFS/ext4 async readahead: the first RWF_NOWAIT probe sees cold (true),
+        // and any subsequent probe on the same file would see warm (false).
+        let calls_first = Arc::clone(&probe_calls);
+        let first = cache.probe_and_record_with(&pread, file_len / 2, |_f, off| {
+            assert_eq!(off, file_len / 2);
+            calls_first.fetch_add(1, Ordering::SeqCst) == 0
+        });
+        assert_ne!(first, imp::FileIoStrategy::BypassToPread);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Concurrent follow-up probes across 8 threads must all hit the cached decision without
+        // issuing a second probe.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let cache = cache.clone();
+                let pread = pread.clone();
+                let calls = Arc::clone(&probe_calls);
+                s.spawn(move || {
+                    let strat = cache.probe_and_record_with(&pread, 4, |_f, _off| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        false
+                    });
+                    assert_eq!(strat, first);
+                });
+            }
+        });
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // All 16 driver rings sharing `cache` must select io_uring even when queried at offset 4
+        // (Row Group 0 immediately after PAR1), and dropping them must clear per-scan state so a
+        // later warm scan does not inherit the stale cold decision.
+        let mut rings: Vec<PooledUring> = (0..16)
+            .filter_map(|_| {
+                PooledUring::acquire_with_mode_and_cache(LocalIoMode::Auto, Some(cache.clone()))
+            })
+            .collect();
+        if rings.is_empty() {
+            return;
+        }
+        for ring in &mut rings {
+            assert!(ring.should_use_uring(&pread, 4));
+        }
+
+        // Runtime O_DIRECT downgrade recorded on the shared cache must be observed by another ring
+        // sharing the same scan cache.
+        cache.downgrade_direct(pread.file_id());
+        if let Some(mut late_ring) =
+            PooledUring::acquire_with_mode_and_cache(LocalIoMode::Auto, Some(cache.clone()))
+        {
+            assert!(late_ring.should_use_uring(&pread, 4));
+        }
+
+        drop(rings);
+        drop(cache);
+
+        // A fresh scan with a warm-probed cache reusing a ring from RING_POOL must bypass io_uring.
+        let warm_cache = ScanStrategyCache::new();
+        let warm_strat = warm_cache.probe_and_record_with(&pread, file_len / 2, |_f, _off| false);
+        assert_eq!(warm_strat, imp::FileIoStrategy::BypassToPread);
+        if let Some(mut next_ring) =
+            PooledUring::acquire_with_mode_and_cache(LocalIoMode::Auto, Some(warm_cache))
+        {
+            assert!(!next_ring.should_use_uring(&pread, 4));
         }
     }
 }

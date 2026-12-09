@@ -629,10 +629,14 @@ pub trait TableSource: Send + Sync {
     /// (for example when a query hits `LIMIT` early or is cancelled).
     fn release_morsel(&self, _morsel: &IoMorsel) {}
 
-    /// Creates a driver-local asynchronous scan prefetcher (for example backed by Linux
-    /// `io_uring`) owned exclusively by one scan driver across quanta.
-    fn create_local_prefetcher(&self) -> Option<Box<dyn LocalScanPrefetcher>> {
-        None
+    /// Creates up to `num_drivers` driver-local asynchronous scan prefetchers (for example backed
+    /// by Linux `io_uring`), each owned exclusively by one scan driver across quanta.
+    ///
+    /// Probing once per scan allows the source to share per-file cold/warm decisions across all
+    /// drivers without repeating non-blocking page-cache probes per driver.
+    /// Returns an empty `Vec` when local prefetching is disabled or unsupported.
+    fn create_local_prefetchers(&self, _num_drivers: usize) -> Vec<Box<dyn LocalScanPrefetcher>> {
+        Vec::new()
     }
 }
 
