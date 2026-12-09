@@ -116,6 +116,13 @@ pub(super) enum StreamStep {
         kind: Kind,
         name: String,
     },
+    PartialPassthrough {
+        agg: Arc<HashAggExec>,
+        dictionaries: Arc<Vec<super::grouping::dictionary::GroupDictionary>>,
+        output_schema: Arc<Schema>,
+        kind: Kind,
+        name: String,
+    },
 
     Expand(ExpandOp),
     Unnest(UnnestOp),
@@ -175,6 +182,7 @@ impl StreamStep {
     fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
         match self {
             Self::UniqueGroup { agg, .. } => ("UniqueGroup", &agg.metrics),
+            Self::PartialPassthrough { agg, .. } => ("PartialPassthrough", &agg.metrics),
             Self::Expand(op) => ("Expand", &op.metrics),
             Self::Unnest(op) => ("Unnest", &op.metrics),
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
@@ -207,6 +215,7 @@ pub(super) enum DriverSink<'a> {
     ),
     Witness(&'a super::witness::CandidateIndex),
     Collect(SpillableBatchBuffer),
+    CollectVec(&'a mut Vec<RowVector>),
     WindowInput(
         SpillableBatchBuffer,
         Arc<OperatorMetrics>,
@@ -414,6 +423,26 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     Some(op) => op.process(batch)?,
                     None => agg.finalize_unique_partial_batch(&batch)?,
                 };
+                agg.metrics.add_rows_out(batch.active_rows() as u64);
+                agg.metrics.add_batches_out(1);
+                agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
+            }
+            StreamStep::PartialPassthrough {
+                agg,
+                dictionaries,
+                output_schema,
+                ..
+            } => {
+                let started = Instant::now();
+                agg.metrics.add_rows_in(batch.active_rows() as u64);
+                agg.metrics.add_batches_in(1);
+                batch = agg.project_raw_to_partial(&batch, output_schema, |slot, col| {
+                    if let Some(dict) = dictionaries.iter().find(|d| d.group_slot == slot) {
+                        super::grouping::dictionary::decode_column(&col, dict.labels())
+                    } else {
+                        Ok(col)
+                    }
+                })?;
                 agg.metrics.add_rows_out(batch.active_rows() as u64);
                 agg.metrics.add_batches_out(1);
                 agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
@@ -736,7 +765,7 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::Stream(_) => "ExchangeSend",
             DriverSink::Pull(_) | DriverSink::GracePull(..) => "Result",
             DriverSink::Witness(_) => "JoinWitness",
-            DriverSink::Collect(_) => "Collect",
+            DriverSink::Collect(_) | DriverSink::CollectVec(_) => "Collect",
             DriverSink::WindowInput(..) => "WindowInput",
             DriverSink::HashAgg(_) => "AggregateDispatch",
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
@@ -792,6 +821,11 @@ pub(super) fn feed_sink_with_bytes(
         }
         DriverSink::Witness(index) => index.observe(&batch)?,
         DriverSink::Collect(buffer) => buffer.push_with_charge(batch.compact(), donor)?,
+        DriverSink::CollectVec(out) => {
+            if batch.active_rows() > 0 {
+                out.push(batch.compact());
+            }
+        }
         DriverSink::WindowInput(buffer, metrics, prefix) => {
             metrics.add_rows_in(batch.active_rows() as u64);
             metrics.add_batches_in(1);
@@ -874,6 +908,9 @@ pub(super) fn step_profile_node(
 ) -> ExecutionProfileNode {
     match step {
         StreamStep::UniqueGroup {
+            agg, kind, name, ..
+        }
+        | StreamStep::PartialPassthrough {
             agg, kind, name, ..
         } => ExecutionProfileNode {
             kind: kind.clone(),

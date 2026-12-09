@@ -119,7 +119,7 @@ pub struct WideDecimal {
 }
 
 impl WideDecimal {
-    const RADIX: u128 = 10_000_000_000_000_000_000;
+    pub(crate) const RADIX: u128 = 10_000_000_000_000_000_000;
 
     #[inline]
     pub(crate) fn add(&mut self, value: i128) {

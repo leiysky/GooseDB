@@ -547,6 +547,9 @@ fn execute_streaming_stage_inner(
     if let Some(profile) = try_streaming_partial(plan, PartialSink::Shuffle(stream), &ctx)? {
         return Ok(profile);
     }
+    if let Some(profile) = grouping::try_execute_partial_for_shuffle(plan, stream, &ctx)? {
+        return Ok(profile);
+    }
     if root_streams_through_pipeline(plan) {
         return Ok(run_streaming_pipeline(plan, PipelineSinkKind::Stream(stream), &ctx)?.profile);
     }

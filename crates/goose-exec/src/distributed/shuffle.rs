@@ -1575,6 +1575,135 @@ mod tests {
     }
 
     #[test]
+    fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_attempts() {
+        use std::collections::HashMap;
+
+        use goose_ir::AggFunc;
+        use goose_ir::Expr;
+        use goose_ir::TableScanSpec;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::TableSource;
+
+        use crate::config::ExecutionConfig;
+        use crate::engine::ExecutionContext;
+        use crate::operators::hash_agg::HashAggMode;
+        use crate::planner::PhysicalPlan;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(10, 2), false),
+        ]));
+        // 300k distinct rows across 6 chunks (> 256k min threshold).
+        let chunk_rows = 50_000usize;
+        let batches: Vec<RowVector> = (0..6usize)
+            .map(|c| {
+                let base = (c * chunk_rows) as i64;
+                let ks: Vec<ScalarValue> = (0..chunk_rows)
+                    .map(|i| ScalarValue::Int64(base + i as i64))
+                    .collect();
+                let vs: Vec<ScalarValue> = (0..chunk_rows)
+                    .map(|i| ScalarValue::Decimal128((i as i128) * 100 + 5, 10, 2))
+                    .collect();
+                RowVector::new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                        Arc::new(Vector::from_scalars(&DataType::Decimal(10, 2), &vs).unwrap()),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let table: Arc<dyn TableSource> =
+            Arc::new(MemoryTableSource::new("t", (*schema).clone(), batches));
+        let catalog: HashMap<String, Arc<dyn TableSource>> =
+            HashMap::from([("t".to_string(), table)]);
+        let aggr_expr = Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![goose_ir::col("v")],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Decimal(38, 2),
+        };
+        let spec = crate::operators::hash_agg::AggSpec::from_expr(&aggr_expr, &schema).unwrap();
+        let mut partial_fields = vec![Field::new("k", DataType::Int64, false)];
+        partial_fields.extend(spec.partial_fields(0));
+        let partial_schema = Schema::new(partial_fields);
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("t", (*schema).clone()),
+            }),
+            group_exprs: vec![goose_ir::col("k")],
+            aggr_exprs: vec![aggr_expr],
+            mode: HashAggMode::Partial,
+            schema: partial_schema,
+            default_groups: vec![],
+            default_key_positions: vec![],
+        };
+
+        let run_attempt = |attempt: u64, drivers: usize| {
+            let mut out = OutgoingExchange::for_targets(
+                1,
+                Partitioning::Hash(vec![goose_ir::col("k")], 4),
+                vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+                4,
+                None,
+                crate::ShuffleWireCompression::Never,
+            );
+            out.attempt = Some(attempt);
+            let cfg = ExecutionConfig::default()
+                .with_num_drivers(drivers)
+                .with_morsel_size(chunk_rows);
+            let ctx = ExecutionContext::local(&cfg, &catalog);
+            let cancelled = AtomicBool::new(false);
+            let pool = MemoryPool::unbounded();
+            let (profile, stats, _) = with_streaming_shuffle_with_transport(
+                &out,
+                77,
+                &cancelled,
+                ShuffleTransport {
+                    profile: None,
+                    memory_only: true,
+                    mux_producers: None,
+                    stage_limit: usize::MAX,
+                    pool: &pool,
+                    retain_local: None,
+                    retain: Some(&|_, _, _| Ok(())),
+                    peer_compress: None,
+                    producer_worker_id: 0,
+                    shuffle_store: None,
+                },
+                |_, _| Ok(()),
+                |stream| crate::engine::execute_streaming_stage(&plan, &ctx, stream),
+            )
+            .unwrap();
+            (profile, stats)
+        };
+
+        let (p1, s1) = run_attempt(1, 1);
+        let (p2, s2) = run_attempt(2, 4);
+        assert!(
+            p1.operator.contains("PartialPassthrough"),
+            "expected PartialPassthrough, got {}",
+            p1.operator
+        );
+        assert!(
+            p2.operator.contains("PartialPassthrough"),
+            "expected PartialPassthrough, got {}",
+            p2.operator
+        );
+        let summary = |stats: &[BucketStat]| -> Vec<(u16, u64, u64)> {
+            stats
+                .iter()
+                .map(|s| (s.bucket_id, s.rows, s.digest))
+                .collect()
+        };
+        assert_eq!(summary(&s1), summary(&s2));
+        assert_eq!(s1.iter().map(|s| s.rows).sum::<u64>(), 300_000);
+    }
+
+    #[test]
     fn local_inbox_failure_stops_other_writers_and_preserves_cause() {
         let mut ex = OutgoingExchange::for_targets(
             1,

@@ -44,6 +44,7 @@ use goose_ir::Schema;
 
 pub(super) use self::execute::execute_grouping_filtered;
 use self::execute::execute_grouping_filtered_inner;
+pub(super) use self::partial::try_execute_partial_for_shuffle;
 pub(super) use self::standard::aggregate_spill_coordinator;
 pub(super) use self::standard::configure_parallel_groups;
 pub(super) use self::unique_bypass::partial_agg_group_count;
@@ -148,6 +149,7 @@ fn execute_grouping_with_dict_sink(
         None,
         None,
         keep_dictionaries,
+        None,
     )? {
         GroupingOutput::Complete(rows, profile) => Ok((rows, profile, ())),
         GroupingOutput::Pipeline(source, steps) => {

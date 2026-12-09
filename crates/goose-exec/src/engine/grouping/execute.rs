@@ -142,9 +142,22 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     rank: Option<(usize, &[SortExpr])>,
     semi_filter: Option<UnionSemiFilterSpec>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
-    execute_grouping_filtered_inner(req, ctx, filters, output_steps, rank, semi_filter, None)
+    execute_grouping_filtered_inner(
+        req,
+        ctx,
+        filters,
+        output_steps,
+        rank,
+        semi_filter,
+        None,
+        None,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Coordinates optional dictionary retention and streaming partial bypass on the single decomposed grouping pipeline"
+)]
 pub(super) fn execute_grouping_filtered_inner<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
@@ -153,6 +166,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     rank: Option<(usize, &[SortExpr])>,
     semi_filter: Option<UnionSemiFilterSpec>,
     keep_dictionaries: Option<&mut Vec<super::dictionary::GroupDictionary>>,
+    shuffle_stream: Option<&crate::distributed::shuffle::StreamingShuffle<'_>>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
     let agg_kind = Kind::HashAgg(match req.mode {
         HashAggMode::Partial
@@ -409,6 +423,26 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
                 name: format!("{} (unique-passthrough)", req.operator),
             });
             return Ok(GroupingOutput::Pipeline(source, steps));
+        }
+    }
+    if let Some(stream) = shuffle_stream {
+        if deferred_fd.is_none()
+            && req.default_groups.is_empty()
+            && keep_dictionaries.is_none()
+            && unique_bypass_fallback.is_none()
+        {
+            if let Some(passthrough) = super::partial::try_bypass_partial_for_shuffle(
+                &agg_exec_inner,
+                &mut dictionaries,
+                req.schema,
+                &mut source,
+                &steps,
+                stream,
+                ctx,
+            )? {
+                steps.push(passthrough);
+                return Ok(GroupingOutput::Pipeline(source, steps));
+            }
         }
     }
     let certified_max_groups = if dictionaries.is_empty() && deferred_fd.is_none() {
