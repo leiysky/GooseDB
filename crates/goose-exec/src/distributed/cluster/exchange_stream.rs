@@ -273,6 +273,10 @@ struct OutboundPeerState {
     min_rtt_ns: Option<u64>,
     established_rtt_samples: u32,
     rtt_seed_confirmed: bool,
+    /// `true` when `min_rtt_ns` was measured directly from Linux kernel `TCP_INFO`, which is
+    /// immune to handshake/user-space scheduling jitter and eligible to drive cold-start
+    /// `fallback_compress` for unseen peers before bulk throughput samples arrive.
+    kernel_rtt_confirmed: bool,
     wire_bps_ewma: Option<u64>,
     bulk_samples: u64,
     compress: bool,
@@ -429,18 +433,34 @@ impl ReadState {
     }
 
     fn recompute_fallback(&mut self) {
-        // Fallback for unseen peers is driven strictly by confirmed bulk throughput samples;
-        // cold-start RTT seeds apply per-peer only and never flip unseen peers across a stage.
+        // Fallback for unseen peers prefers measured bulk throughput samples. Before any bulk
+        // sample exists, a strict majority (> 50%) of Linux kernel `TCP_INFO`-confirmed peers
+        // with RTT > 1.5 ms may seed unseen peers on fresh high-RTT clusters; non-Linux
+        // keep-alive RTT seeds stay strictly per-peer and never drive fallback.
         let (mut bulk_sampled, mut bulk_slow) = (0usize, 0usize);
+        let (mut kernel_rtt_sampled, mut kernel_rtt_slow) = (0usize, 0usize);
         for st in self.outbound_peers.values() {
             if st.wire_bps_ewma.is_some() {
                 bulk_sampled += 1;
                 if st.compress {
                     bulk_slow += 1;
                 }
+            } else if st.kernel_rtt_confirmed {
+                if let Some(rtt_ns) = st.min_rtt_ns {
+                    kernel_rtt_sampled += 1;
+                    if rtt_ns > LINK_RTT_SEED_COMPRESS_NS {
+                        kernel_rtt_slow += 1;
+                    }
+                }
             }
         }
-        self.fallback_compress = bulk_sampled > 0 && bulk_slow.saturating_mul(2) >= bulk_sampled;
+        self.fallback_compress = if bulk_sampled > 0 {
+            bulk_slow.saturating_mul(2) >= bulk_sampled
+        } else if kernel_rtt_sampled > 0 {
+            kernel_rtt_slow.saturating_mul(2) > kernel_rtt_sampled
+        } else {
+            false
+        };
     }
 }
 
@@ -569,8 +589,8 @@ impl RemoteReads {
         };
         if let Some((rtt_ns, is_kernel)) = rtt_sample {
             // RTT is symmetric across `self <-> addr`; record it on the outbound peer table
-            // so high-RTT peers (> 1.5 ms) seed per-peer compression once confirmed without
-            // flipping `fallback_compress` for unseen peers.
+            // so high-RTT peers (> 1.5 ms) seed per-peer compression once confirmed. Only Linux
+            // kernel `TCP_INFO` RTT samples may also update `fallback_compress` for unseen peers.
             let out = s.outbound_peer_mut(addr);
             record_rtt_sample(
                 &mut out.min_rtt_ns,
@@ -579,6 +599,10 @@ impl RemoteReads {
                 rtt_ns,
                 is_kernel,
             );
+            if is_kernel {
+                out.kernel_rtt_confirmed = true;
+                s.recompute_fallback();
+            }
             if confirmed_rtt_ns > 0 {
                 if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
                     match &mut peer.pending_feedback {
@@ -749,7 +773,8 @@ impl RemoteReads {
     /// 1. Measured outbound delivery throughput (`self -> addr`, incast-adjusted).
     /// 2. Confirmed per-peer cold-start RTT seed (`min_rtt_ns > 1.5 ms` seeds ON; `<= 1.5 ms` stays
     ///    OFF).
-    /// 3. Majority fallback across bulk-sampled peers only (defaults to `false` on cold start).
+    /// 3. Fallback across bulk-sampled peers, or before any bulk sample arrives, strict majority of
+    ///    Linux kernel `TCP_INFO`-confirmed peers with RTT > 1.5 ms (defaults to `false`).
     pub(super) fn should_compress_peer(&self, addr: &str) -> bool {
         let s = self.0.lock();
         if let Some(peer) = s.outbound_peers.get(addr) {
@@ -2829,32 +2854,38 @@ mod replay_tests {
     }
 
     #[test]
-    fn remote_reads_kernel_rtt_seeds_per_peer_without_flipping_unseen_peers() {
-        let reads = RemoteReads::default();
-        let lan_peer = "10.0.1.1:9001";
-        let wan_peer = "10.0.2.1:9001";
+    fn remote_reads_kernel_rtt_drives_fallback_on_slow_links_and_never_on_lan() {
+        let lan_peer_1 = "10.0.1.1:9001";
+        let lan_peer_2 = "10.0.1.2:9001";
+        let wan_peer_1 = "10.0.2.1:9001";
+        let wan_peer_2 = "10.0.2.2:9001";
         let unseen_peer = "10.0.3.1:9001";
 
-        // Even when user-space RPC elapsed time spikes to 4 ms on a fresh connection, kernel
-        // TCP_INFO RTT (0.54 ms) keeps the 10G LAN peer uncompressed immediately.
-        reads.record_peer_transfer(
-            lan_peer,
-            1_024,
-            1_033,
-            RpcTiming {
-                rpc_ns: 4_000_000,
-                reused: false,
-                kernel_rtt_ns: Some(540_000),
-            },
-        );
-        assert!(!reads.should_compress_peer(lan_peer));
-        assert!(!reads.should_compress_peer(unseen_peer));
+        // 1. Pure LAN (kernel RTT < 1.5 ms): even when user-space RPC elapsed time spikes to 4 ms
+        //    on cold connections, kernel TCP_INFO RTT (0.54 ms) keeps every seen peer AND unseen
+        //    peer fallback permanently OFF.
+        let lan = RemoteReads::default();
+        for peer in [lan_peer_1, lan_peer_2] {
+            lan.record_peer_transfer(
+                peer,
+                1_024,
+                1_033,
+                RpcTiming {
+                    rpc_ns: 4_000_000,
+                    reused: false,
+                    kernel_rtt_ns: Some(540_000),
+                },
+            );
+            assert!(!lan.should_compress_peer(peer));
+            assert!(!lan.should_compress_peer(unseen_peer));
+        }
 
-        // On a 2.11 ms cross-AZ link, kernel TCP_INFO confirms the per-peer RTT seed on the
-        // very first RPC (even for a > 16 KiB broadcast chunk like a dimension table) while
-        // keeping unseen peers OFF until bulk samples arrive.
-        reads.record_peer_transfer(
-            wan_peer,
+        // 2. Fresh cross-AZ 1G cluster (kernel RTT > 1.5 ms): the very first kernel TCP_INFO sample
+        //    seeds both the contacted peer AND `fallback_compress` for unseen peers so Stage 4
+        //    compresses immediately even when Stage 1-3 only pulled from 1-2 producers.
+        let wan = RemoteReads::default();
+        wan.record_peer_transfer(
+            wan_peer_1,
             52 * 1024,
             52 * 1024 + 9,
             RpcTiming {
@@ -2863,20 +2894,74 @@ mod replay_tests {
                 kernel_rtt_ns: Some(2_110_000),
             },
         );
-        assert!(reads.should_compress_peer(wan_peer));
-        assert!(!reads.should_compress_peer(lan_peer));
-        assert!(!reads.should_compress_peer(unseen_peer));
+        assert!(wan.should_compress_peer(wan_peer_1));
+        assert!(wan.should_compress_peer(unseen_peer));
 
-        // Confirmed RTT feedback piggybacks to the producer and seeds only that peer, never
-        // switching on unseen peers before bulk throughput samples exist.
+        // Confirmed RTT feedback piggybacks to the producer and seeds that peer per-peer without
+        // flipping unseen peers on the producer (wire feedback is platform-neutral).
         let producer = RemoteReads::default();
-        let fb = reads
-            .take_feedback(wan_peer)
+        let fb = wan
+            .take_feedback(wan_peer_1)
             .expect("kernel-confirmed RTT feedback queued");
         assert_eq!(fb.min_rtt_ns, 2_110_000);
-        producer.record_outbound_feedback_at(wan_peer, fb, 1_000_000);
-        assert!(producer.should_compress_peer(wan_peer));
+        producer.record_outbound_feedback_at(wan_peer_1, fb, 1_000_000);
+        assert!(producer.should_compress_peer(wan_peer_1));
         assert!(!producer.should_compress_peer(unseen_peer));
+
+        // 3. Mixed topology protection: a 50/50 split of 1 LAN peer (0.54 ms) + 1 WAN peer (2.11
+        //    ms) does NOT satisfy strict majority (`1 * 2 > 2` is false), so unseen peers stay
+        //    uncompressed while `wan_peer_1` compresses per-peer and `lan_peer_1` stays OFF.
+        let mixed = RemoteReads::default();
+        mixed.record_peer_transfer(
+            lan_peer_1,
+            1_024,
+            1_033,
+            RpcTiming {
+                rpc_ns: 600_000,
+                reused: false,
+                kernel_rtt_ns: Some(540_000),
+            },
+        );
+        mixed.record_peer_transfer(
+            wan_peer_1,
+            1_024,
+            1_033,
+            RpcTiming {
+                rpc_ns: 2_200_000,
+                reused: false,
+                kernel_rtt_ns: Some(2_110_000),
+            },
+        );
+        assert!(!mixed.should_compress_peer(lan_peer_1));
+        assert!(mixed.should_compress_peer(wan_peer_1));
+        assert!(!mixed.should_compress_peer(unseen_peer));
+
+        // Adding a second WAN peer creates a strict majority (2/3) before bulk samples arrive,
+        // and a fast bulk outbound sample immediately overrides kernel RTT fallback back to OFF.
+        mixed.record_peer_transfer(
+            wan_peer_2,
+            1_024,
+            1_033,
+            RpcTiming {
+                rpc_ns: 2_200_000,
+                reused: false,
+                kernel_rtt_ns: Some(2_110_000),
+            },
+        );
+        assert!(mixed.should_compress_peer(unseen_peer));
+        mixed.record_outbound_feedback_at(
+            lan_peer_1,
+            PeerLinkFeedback {
+                min_rtt_ns: 540_000,
+                wire_bytes: 512 * 1024,
+                xfer_ns: 450_000,
+                age_ns: 0,
+                consumer_incast_bps: 0,
+            },
+            10_000_000,
+        );
+        assert!(!mixed.should_compress_peer(unseen_peer));
+        assert!(mixed.should_compress_peer(wan_peer_1));
     }
 
     #[test]
