@@ -18,7 +18,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_ir::ScalarValue;
+use goose_vector::runtime_filter::probe_mask_for_hash;
 use goose_vector::runtime_filter::CompressedBitsetPlan;
+use goose_vector::runtime_filter::RangeBlock;
 use goose_vector::BloomFilter;
 use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
@@ -258,6 +260,80 @@ pub(super) fn fill_exact_bitset_chunks(
     });
     (!failed.load(Ordering::Relaxed))
         .then(|| atomics.into_iter().map(AtomicU64::into_inner).collect())
+}
+
+fn fill_bloom_words(
+    chunks: &[IntKeyChunk<'_>],
+    narrow: bool,
+    parallel: bool,
+    num_blocks: usize,
+    map_key: impl Fn(i64) -> Option<(usize, u64)> + Sync,
+) -> Option<Vec<u64>> {
+    if !parallel || chunks.len() <= 1 {
+        let mut words = vec![0u64; num_blocks];
+        for chunk in chunks {
+            let ok = visit_int_chunk(chunk, narrow, |v| {
+                let Some((idx, mask)) = map_key(v) else {
+                    return false;
+                };
+                words[idx] |= mask;
+                true
+            });
+            if ok != Some(true) {
+                return None;
+            }
+        }
+        return Some(words);
+    }
+    let atomics: Vec<_> = (0..num_blocks).map(|_| AtomicU64::new(0)).collect();
+    let failed = AtomicBool::new(false);
+    MorselThreadPool::global().scope(chunks.len(), &|ci| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
+            let Some((idx, mask)) = map_key(v) else {
+                return false;
+            };
+            let slot = &atomics[idx];
+            if (slot.load(Ordering::Relaxed) & mask) != mask {
+                slot.fetch_or(mask, Ordering::Relaxed);
+            }
+            true
+        });
+        if ok != Some(true) {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    (!failed.load(Ordering::Relaxed))
+        .then(|| atomics.into_iter().map(AtomicU64::into_inner).collect())
+}
+
+pub(super) fn fill_int_bloom_chunks(
+    chunks: &[IntKeyChunk<'_>],
+    bounds: (i64, i64),
+    narrow: bool,
+    expected_keys: usize,
+    parallel: bool,
+) -> Option<BloomFilter> {
+    let (lo, hi) = bounds;
+    let num_blocks = BloomFilter::block_count_for(expected_keys);
+    if let Some(rb) = RangeBlock::try_new(lo, hi, num_blocks) {
+        let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
+            let idx = rb.block_index(v)?;
+            let mask = probe_mask_for_hash(goose_ir::hash::hash_u64(v as u64));
+            Some((idx, mask))
+        })?;
+        if BloomFilter::range_blocks_healthy(&words) {
+            return Some(BloomFilter::from_built_blocks(words, Some(rb)));
+        }
+    }
+    let mask_idx = num_blocks - 1;
+    let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
+        let h = goose_ir::hash::hash_u64(v as u64);
+        Some(((h as usize) & mask_idx, probe_mask_for_hash(h)))
+    })?;
+    Some(BloomFilter::from_built_blocks(words, None))
 }
 
 /// A small exact set for low-cardinality columns promotes to 1024 HyperLogLog registers.
@@ -626,11 +702,30 @@ impl HashJoinTable {
             } else {
                 0
             };
-            range.with_integer_bloom_budget(
-                (0..key.len()).filter_map(value),
-                bloom_capacity,
-                sparse_bytes,
-            )
+            if sparse_bytes > 0 {
+                range.with_integer_bloom_budget(
+                    (0..key.len()).filter_map(value),
+                    bloom_capacity,
+                    sparse_bytes,
+                )
+            } else {
+                let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
+                let chunk = key.len().div_ceil(workers);
+                let chunks: Vec<_> = (0..workers)
+                    .map(|w| {
+                        IntKeyChunk::new(
+                            IntKeySource::Flat(key),
+                            None,
+                            w * chunk..((w + 1) * chunk).min(key.len()),
+                        )
+                    })
+                    .collect();
+                match fill_int_bloom_chunks(&chunks, (lo, hi), narrow, bloom_capacity, workers > 1)
+                {
+                    Some(bloom) => range.with_bloom(bloom),
+                    None => (sel < super::RF_MAX_SELECTIVITY).then_some(range),
+                }
+            }
         } else {
             (sel < super::RF_MAX_SELECTIVITY).then_some(range)
         }
@@ -713,6 +808,77 @@ mod sketch_tests {
         assert_eq!(
             sketch_utf8_domain(views, buffers, nulls.as_ref(), 4),
             sketch_utf8_domain(views, buffers, nulls.as_ref(), 1)
+        );
+    }
+
+    #[test]
+    fn parallel_int_bloom_uses_range_blocks_for_uniform_keys_and_falls_back_on_skew() {
+        // 1. Uniform 64K keys across [1, 4_000_000]: 16,384 blocks (128 KiB >= 32 KiB).
+        let n = 64_000usize;
+        let uniform_vals: Vec<i64> = (0..n).map(|i| 1 + (i as i64) * 60).collect();
+        let uniform_key = FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(uniform_vals.clone()),
+            nulls: None,
+        };
+        let bounds = (1_i64, *uniform_vals.last().unwrap());
+        let serial_chunks = vec![IntKeyChunk::new(
+            IntKeySource::Flat(&uniform_key),
+            None,
+            0..n,
+        )];
+        let chunk_sz = n / 4;
+        let par_chunks: Vec<_> = (0..4)
+            .map(|w| {
+                IntKeyChunk::new(
+                    IntKeySource::Flat(&uniform_key),
+                    None,
+                    w * chunk_sz..(w + 1) * chunk_sz,
+                )
+            })
+            .collect();
+        let bf_ser = fill_int_bloom_chunks(&serial_chunks, bounds, false, n, false).unwrap();
+        let bf_par = fill_int_bloom_chunks(&par_chunks, bounds, false, n, true).unwrap();
+        assert_eq!(bf_ser, bf_par);
+        assert!(bf_par.range_block().is_some());
+        for &v in &uniform_vals {
+            assert!(bf_par.might_contain_i64(v));
+        }
+        assert!(!bf_par.might_contain_i64(0));
+        assert!(!bf_par.might_contain_i64(bounds.1 + 1));
+        let fps: usize = (0..n)
+            .filter(|&i| bf_par.might_contain_i64(2 + (i as i64) * 60))
+            .count();
+        assert!(fps < n * 2 / 100, "unexpected uniform FP count: {fps}/{n}");
+
+        // 2. Skewed keys (64K keys packed in [0, 64K) plus one distant outlier at 1e9):
+        // skew guard must reject range blocking and fall back to hashed blocks cleanly.
+        let mut skewed_vals: Vec<i64> = (0..n as i64).collect();
+        skewed_vals[n - 1] = 1_000_000_000;
+        let skewed_key = FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(skewed_vals.clone()),
+            nulls: None,
+        };
+        let skewed_chunks: Vec<_> = (0..4)
+            .map(|w| {
+                IntKeyChunk::new(
+                    IntKeySource::Flat(&skewed_key),
+                    None,
+                    w * chunk_sz..(w + 1) * chunk_sz,
+                )
+            })
+            .collect();
+        let bf_skew =
+            fill_int_bloom_chunks(&skewed_chunks, (0, 1_000_000_000), false, n, true).unwrap();
+        assert!(bf_skew.range_block().is_none());
+        for &v in &skewed_vals {
+            assert!(bf_skew.might_contain_i64(v));
+        }
+        let skew_fps: usize = (n as i64..(2 * n) as i64)
+            .filter(|&v| bf_skew.might_contain_i64(v))
+            .count();
+        assert!(
+            skew_fps < n * 2 / 100,
+            "unexpected skewed FP count: {skew_fps}/{n}"
         );
     }
 }
