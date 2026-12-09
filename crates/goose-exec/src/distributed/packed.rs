@@ -196,22 +196,23 @@ impl<'a> Publisher<'a> {
             .filter(|&n| n != 0)
             .ok_or_else(|| DistributedError::internal("Invalid shuffle frame length"))?;
         let len_usize = len as usize;
-        if self.stage_limit == 0 || len_usize >= self.stage_limit {
+        let chunk_charge = len_usize.saturating_add(size_of::<(u16, u64, Vec<u8>)>());
+        if self.stage_limit == 0 || chunk_charge >= self.stage_limit {
             self.flush_staged()?;
             return self.write_chunk(bucket, seq, bytes);
         }
-        if self.staged_bytes.saturating_add(len_usize) > self.stage_limit && !self.staged.is_empty()
+        if self.staged_bytes.saturating_add(chunk_charge) > self.stage_limit
+            && !self.staged.is_empty()
         {
             self.flush_staged()?;
         }
         let bytes = bytes.into_boxed_slice().into_vec();
-        let chunk_charge = bytes.len().saturating_add(size_of::<(u16, u64, Vec<u8>)>());
         if self.stage_reservation.try_grow(chunk_charge).is_err() {
             self.flush_staged()?;
             return self.write_chunk(bucket, seq, bytes);
         }
         self.staged.push((bucket, seq, bytes));
-        self.staged_bytes = self.staged_bytes.saturating_add(len_usize);
+        self.staged_bytes = self.staged_bytes.saturating_add(chunk_charge);
         if self.staged_bytes >= self.stage_limit {
             self.flush_staged()?;
         }
@@ -227,7 +228,10 @@ impl<'a> Publisher<'a> {
         for (bucket, seq, bytes) in batch {
             let chunk_charge = bytes.len().saturating_add(size_of::<(u16, u64, Vec<u8>)>());
             self.stage_reservation.shrink(chunk_charge);
-            self.write_chunk(bucket, seq, bytes)?;
+            if let Err(err) = self.write_chunk(bucket, seq, bytes) {
+                self.stage_reservation.clear();
+                return Err(err);
+            }
         }
         self.stage_reservation.clear();
         Ok(())

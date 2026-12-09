@@ -1311,6 +1311,11 @@ impl Drop for PrefetchGuard<'_> {
 
 fn run_prefetch_worker(inner: Arc<CommittedInner>) {
     let is_store = matches!(&inner.source, ChunkSource::Store { .. });
+    let store_max_bytes = if inner.pool.is_bounded() {
+        STORE_PREFETCH_MAX_BYTES.min(inner.pool.limit_bytes() / 8)
+    } else {
+        STORE_PREFETCH_MAX_BYTES
+    };
     loop {
         let claimed = {
             let mut cur = inner.cursor.lock();
@@ -1322,10 +1327,15 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     return;
                 }
                 let saturated = if is_store {
-                    cur.encoded_bytes
-                        .saturating_add(cur.prefetch_in_flight_bytes)
-                        >= STORE_PREFETCH_MAX_BYTES
+                    let queued_bytes = cur
+                        .encoded_bytes
+                        .saturating_add(cur.prefetch_in_flight_bytes);
+                    let low_headroom = queued_bytes > 0
+                        && inner.pool.is_bounded()
+                        && inner.pool.available_bytes() < inner.pool.limit_bytes() / 4;
+                    queued_bytes >= store_max_bytes
                         || cur.encoded.len() >= STORE_PREFETCH_MAX_CHUNKS
+                        || low_headroom
                 } else {
                     cur.encoded.len() + cur.prefetch_in_flight >= PREFETCH_MAX_CHUNKS
                 };
