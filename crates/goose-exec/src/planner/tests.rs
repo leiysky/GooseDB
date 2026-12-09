@@ -2798,7 +2798,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
     // RollupPrunedPartial with zero SharedCte / Union and co-located Stage-6 Final+Window.
     let win_schema = out_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)]));
     let win = L::Window {
-        input: Box::new(agg),
+        input: Box::new(agg.clone()),
         window_exprs: vec![goose_ir::WindowExpr {
             func: goose_ir::WindowFunc::Rank,
             args: vec![],
@@ -2824,6 +2824,56 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             && pruned_tree.contains("ShuffleExchangeExec: Hash([k0], 8)")
             && pruned_tree.contains("HashAggExec (Final):"),
         "expected single-pass pruned partial rollup without SharedCte:\n{pruned_tree}"
+    );
+
+    // If a Project between ROLLUP and Window computes a fallible non-window expression
+    // (e.g. `100 / total`), RollupPrunedPartial must NOT prune rows before that Project runs
+    // or a division-by-zero on a low-ranked row would be silently swallowed.
+    let proj_schema = out_schema.merge(&Schema::new(vec![Field::new(
+        "ratio",
+        DataType::Int64,
+        true,
+    )]));
+    let fallible_proj = L::Project {
+        input: Box::new(agg),
+        exprs: vec![
+            col("k0"),
+            col("k1"),
+            col("k2"),
+            col("k3"),
+            col("k4"),
+            col("gid"),
+            col("total"),
+            goose_ir::binary(
+                Expr::Literal(ScalarValue::Int64(100)),
+                goose_ir::BinaryOp::Div,
+                col("total"),
+            ),
+        ],
+        schema: proj_schema.clone(),
+    };
+    let fallible_win = L::Window {
+        input: Box::new(fallible_proj),
+        window_exprs: vec![goose_ir::WindowExpr {
+            func: goose_ir::WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("k0")],
+            order_by: vec![SortExpr::new(col("total"), false, false)],
+            frame: None,
+            filter: None,
+            output_name: "rk".into(),
+            data_type: DataType::Int64,
+        }],
+        partition_limit: Some(5),
+        schema: proj_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
+    };
+    let fallible_tree = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&fallible_win)
+        .unwrap()
+        .display_tree();
+    assert!(
+        !fallible_tree.contains("HashAggExec (RollupPrunedPartial):"),
+        "fallible Project above ROLLUP must not fuse into RollupPrunedPartial:\n{fallible_tree}"
     );
 }
 

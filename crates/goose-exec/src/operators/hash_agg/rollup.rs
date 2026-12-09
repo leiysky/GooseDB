@@ -410,6 +410,8 @@ pub(crate) fn execute(
             drivers,
             Vec::<RowVector>::new(),
             0usize,
+            0usize,
+            MemoryReservation::new(pool.cloned(), "RollupPruneCandidates"),
         ))
     } else {
         None
@@ -520,10 +522,18 @@ pub(crate) fn execute(
             .iter()
             .map(|s| s.partial_fields(0).len())
             .collect::<Vec<_>>();
-        if let Some((spec, eval_schema, win_out_schema, drivers, candidates, candidate_rows)) =
-            prune_state
-                .as_mut()
-                .filter(|(s, ..)| level_idx < s.complete_levels)
+        if let Some((
+            spec,
+            eval_schema,
+            win_out_schema,
+            drivers,
+            candidates,
+            candidate_rows,
+            candidate_bytes,
+            candidate_charge,
+        )) = prune_state
+            .as_mut()
+            .filter(|(s, ..)| level_idx < s.complete_levels)
         {
             let emit_eval = |b: &RowVector| -> exn::Result<RowVector, ExecError> {
                 let mut next = 0;
@@ -581,6 +591,8 @@ pub(crate) fn execute(
                     )?;
                     for batch in kept_lists {
                         *candidate_rows += batch.active_rows();
+                        *candidate_bytes += batch.approx_memory_bytes();
+                        candidate_charge.try_resize(*candidate_bytes)?;
                         candidates.push(batch);
                     }
                 }
@@ -597,14 +609,20 @@ pub(crate) fn execute(
                             reduced
                         };
                         *candidate_rows += compact.active_rows();
+                        *candidate_bytes += compact.approx_memory_bytes();
+                        candidate_charge.try_resize(*candidate_bytes)?;
                         candidates.push(compact);
                     }
                     Ok(())
                 })?;
             }
+            const CANDIDATE_COMPACT_ROWS: usize = 131_072;
+            const CANDIDATE_COMPACT_BYTES: usize = 16 << 20;
             let is_last_complete = level_idx + 1 == spec.complete_levels;
-            let need_compact =
-                !candidates.is_empty() && (is_last_complete || *candidate_rows >= 131_072);
+            let need_compact = !candidates.is_empty()
+                && (is_last_complete
+                    || *candidate_rows >= CANDIDATE_COMPACT_ROWS
+                    || *candidate_bytes >= CANDIDATE_COMPACT_BYTES);
             if need_compact {
                 let compacted = crate::operators::window::execute_batches_with_cancel(
                     candidates,
@@ -618,6 +636,8 @@ pub(crate) fn execute(
                 )?;
                 candidates.clear();
                 *candidate_rows = 0;
+                *candidate_bytes = 0;
+                candidate_charge.try_resize(0)?;
                 let state_start = n + args.len();
                 let state_end = eval_schema.len();
                 if is_last_complete {
@@ -653,6 +673,8 @@ pub(crate) fn execute(
                             RowVector::new_with_rows(Arc::clone(eval_schema), cols, b.num_rows)
                                 .map_err(ExecError::from_vector)?;
                         *candidate_rows += row_batch.active_rows();
+                        *candidate_bytes += row_batch.approx_memory_bytes();
+                        candidate_charge.try_resize(*candidate_bytes)?;
                         candidates.push(row_batch);
                     }
                 }

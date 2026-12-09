@@ -3412,3 +3412,57 @@ fn distributed_mixed_and_multi_distinct_aggregates_match_local_across_edge_cases
         collect_formatted(&local, all_null_distinct_only_sql)
     );
 }
+
+#[test]
+fn distributed_rollup_window_preserves_fallible_project_errors_on_pruned_rows() {
+    let dir = TestDir::new("dist_rollup_fallible_project");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int64, false),
+        Field::new("k1", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // Group (k0=1, k1=1, k2=1) has total=100 (rank 1); group (k0=1, k1=2, k2=2) has total=0
+    // (rank 2, below partition_limit=1) so `100 / total` MUST fail with division-by-zero on both
+    // local and distributed engines rather than being silently pruned.
+    let mut k0 = Vec::new();
+    let mut k1 = Vec::new();
+    let mut k2 = Vec::new();
+    let mut v = Vec::new();
+    for i in 0..200_i64 {
+        k0.push(ScalarValue::Int64(1));
+        k1.push(ScalarValue::Int64(if i == 0 { 2 } else { 1 }));
+        k2.push(ScalarValue::Int64(if i == 0 { 2 } else { (i % 4) + 1 }));
+        v.push(ScalarValue::Int64(if i == 0 { 0 } else { 10 }));
+    }
+    let path = dir.join("rollup_div.parquet");
+    write_parquet_file(&path, &schema, &[row_batch(&schema, &[k0, k1, k2, v])], 64).unwrap();
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_target_stage_bytes_per_worker = 1;
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg);
+    local.register_parquet("t", vec![path]).unwrap();
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+
+    let sql = "SELECT k0, k1, ratio, rk FROM ( \
+        SELECT k0, k1, ratio, RANK() OVER (PARTITION BY k0 ORDER BY total DESC) AS rk \
+        FROM ( \
+            SELECT k0, k1, k2, total, 100 / total AS ratio \
+            FROM (SELECT k0, k1, k2, SUM(v) AS total FROM t GROUP BY ROLLUP(k0, k1, k2)) s \
+        ) p \
+    ) w WHERE rk <= 1";
+
+    let local_err = local
+        .fixture_query(sql)
+        .unwrap()
+        .collect()
+        .expect_err("local engine must raise division-by-zero");
+    let dist_err = tcp
+        .fixture_query(sql)
+        .unwrap()
+        .collect()
+        .expect_err("distributed engine must preserve division-by-zero on pruned rollup row");
+    assert_eq!(local_err.code, dist_err.code);
+}

@@ -832,6 +832,13 @@ impl PhysicalPlanner<'_> {
                     exprs,
                     schema,
                 } if project_wrap.is_none() => {
+                    let inner_schema = inner.schema();
+                    if !exprs
+                        .iter()
+                        .all(|e| goose_function::expr_is_infallible(e, Some(&inner_schema)))
+                    {
+                        return Ok(None);
+                    }
                     let map_col = |e: &Expr| {
                         let slot = goose_ir::properties::column_slot(e, schema)?;
                         let mapped = match exprs.get(slot)? {
