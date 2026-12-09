@@ -305,7 +305,7 @@ impl Vector {
         self.decoded_bytes_for(0..self.len(), None, self.len())
     }
 
-    pub(crate) fn decoded_bytes_for(
+    pub fn decoded_bytes_for(
         &self,
         range: std::ops::Range<usize>,
         selection: Option<&crate::bitmap::SelectivityVector>,
@@ -969,11 +969,82 @@ impl Vector {
         Ok(builder.finish())
     }
 
-    /// Concat multiple vectors of the same DataType into one FlatVector.
+    /// Concat multiple vectors of the same DataType, preserving a shared `Vector::Dictionary`
+    /// when every non-empty input references the same `values` allocation.
     pub fn concat(data_type: &DataType, vectors: &[&Vector]) -> exn::Result<Vector, VectorError> {
         let total_len: usize = vectors.iter().map(|v| v.len()).sum();
         if total_len == 0 {
             return Ok(Vector::new_null(data_type.clone(), 0));
+        }
+        // Fast path: when all non-empty inputs are Dictionary vectors sharing the exact same
+        // `Arc<Vector>` values allocation (and matching `data_type`), concatenate only indices
+        // and outer nulls instead of flattening strings/values.
+        let mut shared_dict_values: Option<&Arc<Vector>> = None;
+        let mut all_shared_dict = true;
+        for v in vectors {
+            if v.is_empty() {
+                if v.data_type() != *data_type {
+                    all_shared_dict = false;
+                    break;
+                }
+                continue;
+            }
+            match *v {
+                Vector::Dictionary(d) if d.values.data_type() == *data_type => {
+                    match shared_dict_values {
+                        None => shared_dict_values = Some(&d.values),
+                        Some(first) if Arc::ptr_eq(first, &d.values) => {}
+                        Some(_) => {
+                            all_shared_dict = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    all_shared_dict = false;
+                    break;
+                }
+            }
+        }
+        if all_shared_dict {
+            if let Some(shared_values) = shared_dict_values {
+                let dict_len = shared_values.len();
+                let mut out_indices = MutableBuffer::<u32>::with_capacity(total_len);
+                let any_outer_null = vectors.iter().any(|v| {
+                    matches!(
+                        v,
+                        Vector::Dictionary(d) if !d.indices.is_empty() && d.nulls.is_some()
+                    )
+                });
+                let mut out_nulls = any_outer_null.then(|| MutableBitmap::with_capacity(total_len));
+                for v in vectors {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let Vector::Dictionary(d) = *v else {
+                        unreachable!("checked shared dictionary fast path");
+                    };
+                    let indices = d.indices.as_slice();
+                    let outer_nulls = d.nulls.as_ref();
+                    for (row, &idx) in indices.iter().enumerate() {
+                        if (idx as usize) >= dict_len && outer_nulls.is_none_or(|bm| bm.is_set(row))
+                        {
+                            exn::bail!(VectorError::data_corruption(
+                                "Dictionary index out of bounds during concat"
+                            ));
+                        }
+                    }
+                    out_indices.extend_from_slice(indices);
+                    if let Some(nmb) = &mut out_nulls {
+                        nmb.append_range(outer_nulls, indices.len());
+                    }
+                }
+                return Ok(Vector::Dictionary(DictionaryVector {
+                    indices: out_indices.freeze(),
+                    values: Arc::clone(shared_values),
+                    nulls: out_nulls.map(|b| b.freeze()),
+                }));
+            }
         }
         let any_null = vectors.iter().any(|v| v.may_have_nulls());
         let mut nulls_mb = if any_null {
@@ -1353,5 +1424,80 @@ mod concat_tests {
             nulls: None,
         });
         assert!(Vector::concat(&DataType::Utf8, &[&bad]).is_err());
+    }
+
+    #[test]
+    fn concat_preserves_shared_dictionary_without_flattening() {
+        let labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("inline".into()),
+                    ScalarValue::Utf8("out_of_line_shared_dictionary_payload_alpha".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let d1 = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[1u32, 999, 2]),
+            values: Arc::clone(&labels),
+            nulls: Some(Bitmap::from_bools(&[true, false, true])),
+        });
+        let d2 = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[3u32, 0]),
+            values: Arc::clone(&labels),
+            nulls: None,
+        });
+        let empty = Vector::new_null(DataType::Utf8, 0);
+
+        let out = Vector::concat(&DataType::Utf8, &[&d1, &empty, &d2]).unwrap();
+        let Vector::Dictionary(dict) = &out else {
+            panic!("expected shared dictionary concat to preserve Dictionary encoding");
+        };
+        assert!(Arc::ptr_eq(&dict.values, &labels));
+        let expected = [
+            ScalarValue::Utf8("out_of_line_shared_dictionary_payload_alpha".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
+            ScalarValue::Utf8("inline".into()),
+        ];
+        assert_eq!(out.len(), expected.len());
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(out.get_scalar(i), *exp, "mismatch at row {i}");
+        }
+
+        // Different `Arc` dictionary values must fall back to flat concat.
+        let other_labels = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[ScalarValue::Utf8(
+                    "different_arc_dictionary_payload_gamma".into(),
+                )],
+            )
+            .unwrap(),
+        );
+        let d_other = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0u32]),
+            values: other_labels,
+            nulls: None,
+        });
+        let flat = Vector::concat(&DataType::Utf8, &[&d2, &d_other]).unwrap();
+        assert!(matches!(flat, Vector::Flat(FlatVector::Utf8 { .. })));
+        assert_eq!(flat.len(), 3);
+        assert_eq!(
+            flat.get_scalar(2),
+            ScalarValue::Utf8("different_arc_dictionary_payload_gamma".into())
+        );
+
+        // Non-null OOB index in shared-dict fast path must still return DataCorruption.
+        let bad = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[999u32]),
+            values: Arc::clone(&labels),
+            nulls: None,
+        });
+        assert!(Vector::concat(&DataType::Utf8, &[&d2, &bad]).is_err());
     }
 }

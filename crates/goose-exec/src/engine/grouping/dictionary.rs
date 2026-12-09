@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use fastant::Instant;
@@ -24,6 +25,7 @@ use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
+use goose_vector::RowVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
@@ -34,6 +36,7 @@ use super::*;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::planner::properties::join_input_slots;
+use crate::spill_buffer::SpillableBatchBuffer;
 
 // Price one pass over the build, then require reuse on both sides of the join.
 const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;
@@ -152,6 +155,722 @@ pub(in crate::engine) fn decode_all(
             .push_str(&format!(", decode us={decode_us}"));
     }
     Ok(result)
+}
+
+/// Compact contiguous UTF-8 interning table with power-of-two linear probing.
+/// Frozen instances are immutable and `Send + Sync`, allowing lock-free parallel
+/// dictionary remapping across rollup drivers.
+struct ArenaStringTable {
+    arena: Vec<u8>,
+    offsets: Vec<u32>,
+    slots: Vec<u32>,
+    hasher: goose_ir::hash::TableHashBuilder,
+}
+
+impl ArenaStringTable {
+    fn empty() -> Self {
+        Self {
+            arena: Vec::new(),
+            offsets: vec![0],
+            slots: Vec::new(),
+            hasher: goose_ir::hash::TableHashBuilder,
+        }
+    }
+
+    fn new(reservation: &mut MemoryReservation) -> Option<Self> {
+        const INITIAL_SLOTS: usize = 64;
+        reservation
+            .try_grow(INITIAL_SLOTS * size_of::<u32>())
+            .ok()?;
+        Some(Self {
+            arena: Vec::new(),
+            offsets: vec![0],
+            slots: vec![u32::MAX; INITIAL_SLOTS],
+            hasher: goose_ir::hash::TableHashBuilder,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn bytes_of(&self, id: u32) -> &[u8] {
+        let i = id as usize;
+        &self.arena[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    #[inline]
+    fn hash_bytes(&self, s: &[u8]) -> u64 {
+        self.hasher.hash_one(s)
+    }
+
+    #[inline]
+    fn get(&self, s: &[u8]) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (self.hash_bytes(s) as usize) & mask;
+        loop {
+            let id = self.slots[idx];
+            if id == u32::MAX {
+                return None;
+            }
+            if self.bytes_of(id) == s {
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn intern(
+        &mut self,
+        s: &[u8],
+        max_labels: usize,
+        reservation: &mut MemoryReservation,
+    ) -> Option<u32> {
+        let mask = self.slots.len() - 1;
+        let hash = self.hash_bytes(s);
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let id = self.slots[idx];
+            if id == u32::MAX {
+                break;
+            }
+            if self.bytes_of(id) == s {
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+        }
+        let next_id = self.len();
+        if next_id >= max_labels {
+            return None;
+        }
+        let new_arena_len = self.arena.len().checked_add(s.len())?;
+        let new_arena_u32 = u32::try_from(new_arena_len).ok()?;
+        let next_id_u32 = u32::try_from(next_id).ok()?;
+
+        if (next_id + 1).saturating_mul(2) > self.slots.len() {
+            let old_cap = self.slots.len();
+            let new_cap = old_cap.checked_mul(2)?;
+            reservation
+                .try_grow(new_cap.checked_mul(size_of::<u32>())?)
+                .ok()?;
+            let mut new_slots = vec![u32::MAX; new_cap];
+            let new_mask = new_cap - 1;
+            for existing in 0..next_id_u32 {
+                let mut pos = (self.hash_bytes(self.bytes_of(existing)) as usize) & new_mask;
+                while new_slots[pos] != u32::MAX {
+                    pos = (pos + 1) & new_mask;
+                }
+                new_slots[pos] = existing;
+            }
+            self.slots = new_slots;
+            reservation.shrink(old_cap * size_of::<u32>());
+            idx = (hash as usize) & new_mask;
+            while self.slots[idx] != u32::MAX {
+                idx = (idx + 1) & new_mask;
+            }
+        }
+
+        reservation
+            .try_grow(s.len().checked_add(size_of::<u32>())?)
+            .ok()?;
+        self.arena.extend_from_slice(s);
+        self.offsets.push(new_arena_u32);
+        self.slots[idx] = next_id_u32;
+        Some(next_id_u32)
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.arena
+            .capacity()
+            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u32>()))
+    }
+
+    fn build_labels_vector(&self, reservation: &mut MemoryReservation) -> Option<Arc<Vector>> {
+        let n = self.len();
+        let views_bytes = n.checked_mul(size_of::<StringView>())?;
+        let mut ool_bytes = 0usize;
+        for id in 0..n as u32 {
+            let s = self.bytes_of(id);
+            if s.len() > StringView::INLINE_MAX {
+                ool_bytes = ool_bytes.checked_add(s.len())?;
+            }
+        }
+        u32::try_from(ool_bytes).ok()?;
+        reservation
+            .try_grow(views_bytes.checked_add(ool_bytes)?)
+            .ok()?;
+
+        let mut views = MutableBuffer::<StringView>::with_capacity(n);
+        let mut payload = Vec::with_capacity(ool_bytes);
+        for id in 0..n as u32 {
+            let s = self.bytes_of(id);
+            if s.len() <= StringView::INLINE_MAX {
+                views.push(StringView::new_inline(s));
+            } else {
+                let offset = u32::try_from(payload.len()).ok()?;
+                let view = StringView::try_new_out_of_line(s, 0, offset).ok()?;
+                payload.extend_from_slice(s);
+                views.push(view);
+            }
+        }
+        let buffers = if payload.is_empty() {
+            Arc::new(Vec::new())
+        } else {
+            Arc::new(vec![StringBuffer::from(payload)])
+        };
+        let labels = Arc::new(Vector::Flat(FlatVector::Utf8 {
+            views: views.freeze(),
+            buffers,
+            nulls: None,
+        }));
+        if reservation.pool().is_some() {
+            let mut slabs = crate::memory_pool::SharedSlabs::default();
+            labels.visit_allocations(&mut |id, size| {
+                slabs.insert((id, size), size);
+            });
+            reservation.resize_state(self.memory_bytes(), slabs).ok()?;
+        }
+        Some(labels)
+    }
+}
+
+struct RollupDictCandidate {
+    child_slot: usize,
+    rollup_slot: usize,
+    active: bool,
+    saw_dict: bool,
+    rows_seen: usize,
+    last_dict: Option<(Arc<Vector>, Vec<bool>)>,
+    table: ArenaStringTable,
+    reservation: MemoryReservation,
+}
+
+impl RollupDictCandidate {
+    fn new(
+        child_slot: usize,
+        rollup_slot: usize,
+        pool: Option<Arc<crate::memory_pool::MemoryPool>>,
+    ) -> Self {
+        let mut reservation = MemoryReservation::new(pool, "RollupUnifiedDictionary");
+        match ArenaStringTable::new(&mut reservation) {
+            Some(table) => Self {
+                child_slot,
+                rollup_slot,
+                active: true,
+                saw_dict: false,
+                rows_seen: 0,
+                last_dict: None,
+                table,
+                reservation,
+            },
+            None => Self {
+                child_slot,
+                rollup_slot,
+                active: false,
+                saw_dict: false,
+                rows_seen: 0,
+                last_dict: None,
+                table: ArenaStringTable::empty(),
+                reservation,
+            },
+        }
+    }
+
+    fn abort(&mut self) {
+        self.active = false;
+        self.last_dict = None;
+        self.table = ArenaStringTable::empty();
+        self.reservation.clear();
+    }
+
+    fn observe(&mut self, batch: &RowVector) {
+        if !self.active || batch.num_rows == 0 {
+            return;
+        }
+        let active_rows = batch.active_rows();
+        if active_rows == 0 {
+            return;
+        }
+        self.rows_seen = self.rows_seen.saturating_add(active_rows);
+        let col = batch.column(self.child_slot).as_ref();
+        match col {
+            Vector::Dictionary(d) => {
+                self.saw_dict = true;
+                let Vector::Flat(FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls: val_nulls,
+                }) = d.values.as_ref()
+                else {
+                    self.abort();
+                    return;
+                };
+                let values_len = views.len();
+                let mut seen = match self.last_dict.take() {
+                    Some((prev, seen)) if Arc::ptr_eq(&prev, &d.values) => seen,
+                    _ => vec![false; values_len],
+                };
+                let indices = d.indices.as_slice();
+                let outer_nulls = d.nulls.as_ref();
+                let views_slice = views.as_slice();
+                let mut visit_row = |row: usize| -> bool {
+                    if outer_nulls.is_some_and(|bm| !bm.is_set(row)) {
+                        return true;
+                    }
+                    let idx = indices[row] as usize;
+                    if idx >= values_len {
+                        return false;
+                    }
+                    if seen[idx] {
+                        return true;
+                    }
+                    seen[idx] = true;
+                    if val_nulls.as_ref().is_some_and(|bm| !bm.is_set(idx)) {
+                        return true;
+                    }
+                    let label = views_slice[idx].as_str(buffers.as_slice()).as_bytes();
+                    self.table
+                        .intern(label, MAX_UNIQUE_BUILD_DICT_ROWS, &mut self.reservation)
+                        .is_some()
+                };
+                let ok = match &batch.selection {
+                    Some(sel) => sel.iter_selected().all(&mut visit_row),
+                    None => (0..batch.num_rows).all(&mut visit_row),
+                };
+                if !ok {
+                    self.abort();
+                    return;
+                }
+                self.last_dict = Some((Arc::clone(&d.values), seen));
+            }
+            Vector::Flat(FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            }) => {
+                // Skip unifying purely flat columns that never arrive dictionary-encoded.
+                if !self.saw_dict && self.rows_seen > 8_192 {
+                    self.abort();
+                    return;
+                }
+                let views_slice = views.as_slice();
+                let mut visit_row = |row: usize| -> bool {
+                    if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
+                        return true;
+                    }
+                    let label = views_slice[row].as_str(buffers.as_slice()).as_bytes();
+                    self.table
+                        .intern(label, MAX_UNIQUE_BUILD_DICT_ROWS, &mut self.reservation)
+                        .is_some()
+                };
+                let ok = match &batch.selection {
+                    Some(sel) => sel.iter_selected().all(&mut visit_row),
+                    None => (0..batch.num_rows).all(&mut visit_row),
+                };
+                if !ok {
+                    self.abort();
+                }
+            }
+            Vector::Constant(cv) => match &cv.value {
+                ScalarValue::Null(_) => {}
+                ScalarValue::Utf8(s) => {
+                    if self
+                        .table
+                        .intern(
+                            s.as_bytes(),
+                            MAX_UNIQUE_BUILD_DICT_ROWS,
+                            &mut self.reservation,
+                        )
+                        .is_none()
+                    {
+                        self.abort();
+                    }
+                }
+                _ => self.abort(),
+            },
+            _ => self.abort(),
+        }
+    }
+}
+
+struct UnifiedRollupColumn {
+    child_slot: usize,
+    code_type: DataType,
+    table: ArenaStringTable,
+}
+
+impl UnifiedRollupColumn {
+    fn remap_column(
+        &self,
+        col: &Vector,
+        selection: Option<&goose_vector::SelectivityVector>,
+    ) -> exn::Result<Arc<Vector>, ExecError> {
+        let len = col.len();
+        if let Vector::Constant(cv) = col {
+            return match &cv.value {
+                ScalarValue::Null(_) => Ok(Arc::new(Vector::new_constant(
+                    ScalarValue::Null(self.code_type.clone()),
+                    len,
+                ))),
+                ScalarValue::Utf8(s) => {
+                    let id = self.table.get(s.as_bytes()).ok_or_else(|| {
+                        ExecError::internal("Unified rollup dictionary missing constant label")
+                    })?;
+                    let scalar = match self.code_type {
+                        DataType::UInt8 => ScalarValue::UInt8(id as u8),
+                        DataType::UInt16 => ScalarValue::UInt16(id as u16),
+                        DataType::UInt32 => ScalarValue::UInt32(id),
+                        _ => unreachable!("invalid unified dictionary code type"),
+                    };
+                    Ok(Arc::new(Vector::new_constant(scalar, len)))
+                }
+                _ => Err(exn::Exn::new(ExecError::internal(
+                    "Unexpected constant type in unified rollup dictionary",
+                ))),
+            };
+        }
+
+        let mut codes = MutableBuffer::<u32>::with_capacity(len);
+        let mut nulls_bm: Option<MutableBitmap> = None;
+        let mark_null = |row: usize, nulls_bm: &mut Option<MutableBitmap>| {
+            let bm = nulls_bm.get_or_insert_with(|| {
+                let mut bm = MutableBitmap::with_capacity(len);
+                bm.append_range(None, row);
+                bm
+            });
+            bm.push(false);
+        };
+        let mark_valid = |nulls_bm: &mut Option<MutableBitmap>| {
+            if let Some(bm) = nulls_bm {
+                bm.push(true);
+            }
+        };
+
+        match col {
+            Vector::Dictionary(d) => {
+                let Vector::Flat(FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls: val_nulls,
+                }) = d.values.as_ref()
+                else {
+                    return Err(exn::Exn::new(ExecError::internal(
+                        "Unexpected dictionary values type in unified rollup dictionary",
+                    )));
+                };
+                let views_slice = views.as_slice();
+                let indices = d.indices.as_slice();
+                let outer_nulls = d.nulls.as_ref();
+                // Compact per-batch dictionaries (views.len() <= len) reuse a dense Vec remap;
+                // large shared parent dictionaries (local buckets) use a sparse TableMap cache.
+                const UNMAPPED: u32 = u32::MAX;
+                const INNER_NULL: u32 = u32::MAX - 1;
+                let mut dense_remap = if views_slice.len() <= len {
+                    vec![UNMAPPED; views_slice.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut sparse_remap = if views_slice.len() > len && len >= 32 {
+                    Some(TableMap::<u32, u32>::default())
+                } else {
+                    None
+                };
+
+                for (row, &raw_idx) in indices.iter().enumerate() {
+                    if selection.is_some_and(|sel| !sel.is_selected(row)) {
+                        codes.push(0);
+                        mark_null(row, &mut nulls_bm);
+                        continue;
+                    }
+                    if outer_nulls.is_some_and(|bm| !bm.is_set(row)) {
+                        codes.push(0);
+                        mark_null(row, &mut nulls_bm);
+                        continue;
+                    }
+                    let idx = raw_idx as usize;
+                    if idx >= views_slice.len() {
+                        return Err(exn::Exn::new(ExecError::internal(
+                            "Dictionary index out of bounds in unified rollup remap",
+                        )));
+                    }
+                    let mapped = if !dense_remap.is_empty() {
+                        let slot = &mut dense_remap[idx];
+                        if *slot == UNMAPPED {
+                            *slot = if val_nulls.as_ref().is_some_and(|bm| !bm.is_set(idx)) {
+                                INNER_NULL
+                            } else {
+                                let label = views_slice[idx].as_str(buffers.as_slice()).as_bytes();
+                                self.table.get(label).ok_or_else(|| {
+                                    ExecError::internal(
+                                        "Unified rollup dictionary missing dictionary label",
+                                    )
+                                })?
+                            };
+                        }
+                        *slot
+                    } else if let Some(cache) = sparse_remap.as_mut() {
+                        if let Some(&cached) = cache.get(&raw_idx) {
+                            cached
+                        } else {
+                            let val = if val_nulls.as_ref().is_some_and(|bm| !bm.is_set(idx)) {
+                                INNER_NULL
+                            } else {
+                                let label = views_slice[idx].as_str(buffers.as_slice()).as_bytes();
+                                self.table.get(label).ok_or_else(|| {
+                                    ExecError::internal(
+                                        "Unified rollup dictionary missing dictionary label",
+                                    )
+                                })?
+                            };
+                            cache.insert(raw_idx, val);
+                            val
+                        }
+                    } else if val_nulls.as_ref().is_some_and(|bm| !bm.is_set(idx)) {
+                        INNER_NULL
+                    } else {
+                        let label = views_slice[idx].as_str(buffers.as_slice()).as_bytes();
+                        self.table.get(label).ok_or_else(|| {
+                            ExecError::internal(
+                                "Unified rollup dictionary missing dictionary label",
+                            )
+                        })?
+                    };
+                    if mapped == INNER_NULL {
+                        codes.push(0);
+                        mark_null(row, &mut nulls_bm);
+                    } else {
+                        codes.push(mapped);
+                        mark_valid(&mut nulls_bm);
+                    }
+                }
+            }
+            Vector::Flat(FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            }) => {
+                let views_slice = views.as_slice();
+                for (row, view) in views_slice.iter().enumerate() {
+                    if selection.is_some_and(|sel| !sel.is_selected(row))
+                        || nulls.as_ref().is_some_and(|bm| !bm.is_set(row))
+                    {
+                        codes.push(0);
+                        mark_null(row, &mut nulls_bm);
+                        continue;
+                    }
+                    let label = view.as_str(buffers.as_slice()).as_bytes();
+                    let id = self.table.get(label).ok_or_else(|| {
+                        ExecError::internal("Unified rollup dictionary missing flat label")
+                    })?;
+                    codes.push(id);
+                    mark_valid(&mut nulls_bm);
+                }
+            }
+            _ => {
+                return Err(exn::Exn::new(ExecError::internal(
+                    "Unexpected vector encoding in unified rollup remap",
+                )));
+            }
+        }
+
+        let out_nulls = nulls_bm.map(MutableBitmap::freeze);
+        let out_vec = match self.code_type {
+            DataType::UInt8 => {
+                let mut narrow = MutableBuffer::<u8>::with_capacity(len);
+                for &c in codes.as_slice() {
+                    narrow.push(c as u8);
+                }
+                Vector::Flat(FlatVector::UInt8 {
+                    values: narrow.freeze(),
+                    nulls: out_nulls,
+                })
+            }
+            DataType::UInt16 => {
+                let mut narrow = MutableBuffer::<u16>::with_capacity(len);
+                for &c in codes.as_slice() {
+                    narrow.push(c as u16);
+                }
+                Vector::Flat(FlatVector::UInt16 {
+                    values: narrow.freeze(),
+                    nulls: out_nulls,
+                })
+            }
+            DataType::UInt32 => Vector::Flat(FlatVector::UInt32 {
+                values: codes.freeze(),
+                nulls: out_nulls,
+            }),
+            _ => unreachable!("invalid unified dictionary code type"),
+        };
+        Ok(Arc::new(out_vec))
+    }
+}
+
+pub(in crate::engine) struct UnifiedRollupInput {
+    pub stream: BatchStream,
+    pub schema: Schema,
+    pub decode_slots: Vec<Option<Arc<Vector>>>,
+    pub reservations: Vec<MemoryReservation>,
+}
+
+/// Drains `source` into a spillable buffer for `CascadingRollupExec`. When passthrough `Utf8`
+/// rollup keys arrive dictionary-encoded (for example across a distributed shuffle exchange),
+/// unifies per-chunk dictionaries into compact per-worker integer codes (`UInt8`/`UInt16`/`UInt32`)
+/// so rollup levels can use packed fixed-width keys and decode once on output.
+pub(in crate::engine) fn drain_and_unify_rollup_input(
+    source: BatchStream,
+    orig_child_schema: &Schema,
+    projections: &[Vec<Expr>],
+    num_group_exprs: usize,
+    default_groups: &[Vec<ScalarValue>],
+    ctx: &ExecutionContext<'_>,
+    metrics: &Arc<OperatorMetrics>,
+) -> exn::Result<UnifiedRollupInput, ExecError> {
+    let mut rollup_input_schema = orig_child_schema.clone();
+    let mut decode_slots: Vec<Option<Arc<Vector>>> = vec![None; num_group_exprs];
+    let mut candidates = Vec::new();
+    for (child_slot, field) in orig_child_schema.fields.iter().enumerate() {
+        if field.data_type != DataType::Utf8 {
+            continue;
+        }
+        let mut matching = projections[0][..num_group_exprs]
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| bare_column_index(e, orig_child_schema) == Some(child_slot))
+            .map(|(j, _)| j);
+        let rollup_slot = matching.next().filter(|_| matching.next().is_none());
+        let used_in_states = projections[0][num_group_exprs..]
+            .iter()
+            .any(|e| bare_column_index(e, orig_child_schema) == Some(child_slot));
+        let passthrough_ok = rollup_slot.is_some_and(|slot| {
+            !used_in_states
+                && projections.iter().all(|set| {
+                    bare_column_index(&set[slot], orig_child_schema) == Some(child_slot)
+                        || matches!(&set[slot], Expr::Literal(v) if v.is_null())
+                })
+                && default_groups.iter().all(|row| row[slot].is_null())
+        });
+        if let Some(slot) = rollup_slot.filter(|_| passthrough_ok) {
+            candidates.push(RollupDictCandidate::new(
+                child_slot,
+                slot,
+                ctx.memory_pool.clone(),
+            ));
+        }
+    }
+
+    let mut buffer = SpillableBatchBuffer::new(
+        ctx.memory_pool.clone(),
+        ctx.spill_runtime.clone(),
+        metrics.clone(),
+        "CascadingRollupInput",
+    );
+    if candidates.is_empty() {
+        let buffered = source.into_buffer(buffer, &|| ctx.check_cancelled())?;
+        return Ok(UnifiedRollupInput {
+            stream: buffered,
+            schema: rollup_input_schema,
+            decode_slots,
+            reservations: Vec::new(),
+        });
+    }
+
+    while let Some((batch, mut charge)) = source.next_charged_batch_checking(
+        ctx.memory_pool.clone(),
+        "CascadingRollupInput",
+        &|| ctx.check_cancelled(),
+    )? {
+        for cand in &mut candidates {
+            if cand.active {
+                cand.observe(&batch);
+            }
+        }
+        buffer.push_with_charge(batch, Some(&mut charge))?;
+    }
+    let buffered = buffer.finish()?;
+
+    let mut unified_cols = Vec::new();
+    let mut reservations = Vec::new();
+    for mut cand in candidates {
+        cand.last_dict = None;
+        if !cand.active || !cand.saw_dict || cand.table.is_empty() {
+            cand.reservation.clear();
+            continue;
+        }
+        let Some(labels) = cand.table.build_labels_vector(&mut cand.reservation) else {
+            cand.reservation.clear();
+            continue;
+        };
+        let n = cand.table.len();
+        let code_type = if n <= u8::MAX as usize + 1 {
+            DataType::UInt8
+        } else if n <= u16::MAX as usize + 1 {
+            DataType::UInt16
+        } else {
+            DataType::UInt32
+        };
+        rollup_input_schema.fields[cand.child_slot].data_type = code_type.clone();
+        decode_slots[cand.rollup_slot] = Some(labels);
+        reservations.push(cand.reservation);
+        unified_cols.push(UnifiedRollupColumn {
+            child_slot: cand.child_slot,
+            code_type,
+            table: cand.table,
+        });
+    }
+
+    if unified_cols.is_empty() {
+        return Ok(UnifiedRollupInput {
+            stream: buffered,
+            schema: rollup_input_schema,
+            decode_slots,
+            reservations,
+        });
+    }
+
+    let unified = Arc::new(unified_cols);
+    let remapped_schema = Arc::new(rollup_input_schema.clone());
+    let inner = Arc::new(buffered);
+    let batches = inner.num_batches();
+    let rows = inner.num_rows();
+    let pool = ctx.memory_pool.clone();
+    let remapped = BatchStream::from_shared_pull(
+        Arc::new(move |check_cancelled| {
+            let Some((mut batch, _charge)) = inner.next_charged_batch_checking(
+                pool.clone(),
+                "CascadingRollupInput",
+                check_cancelled,
+            )?
+            else {
+                return Ok(None);
+            };
+            for col_map in unified.iter() {
+                let encoded = col_map.remap_column(
+                    batch.column(col_map.child_slot).as_ref(),
+                    batch.selection.as_ref(),
+                )?;
+                batch.columns[col_map.child_slot] = encoded;
+            }
+            batch.schema = Arc::clone(&remapped_schema);
+            Ok(Some(batch))
+        }),
+        batches,
+        rows,
+    );
+    Ok(UnifiedRollupInput {
+        stream: remapped,
+        schema: rollup_input_schema,
+        decode_slots,
+        reservations,
+    })
 }
 
 /// Use the same structural payload-lineage check as deferred grouping. Every intermediate
@@ -1298,5 +2017,175 @@ mod tests {
         assert_eq!(enc.labels.len(), 10);
         drop(enc);
         assert_eq!(tight_pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_pool() {
+        let schema = Schema::new(vec![
+            goose_ir::Field::new("cat", DataType::Utf8, true),
+            goose_ir::Field::new("amt", DataType::Int64, false),
+        ]);
+        let schema_arc = Arc::new(schema.clone());
+        let projections = vec![
+            vec![goose_ir::col("cat"), goose_ir::col("amt")],
+            vec![
+                Expr::Literal(ScalarValue::Null(DataType::Utf8)),
+                goose_ir::col("amt"),
+            ],
+        ];
+        let defaults = vec![vec![ScalarValue::Null(DataType::Utf8)]];
+
+        // Batch 1: remote compacted dictionary A with outer null + inner null in d.values.
+        let dict_a_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("category_out_of_line_alpha".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("category_out_of_line_beta".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let b1 = RowVector::new(
+            Arc::clone(&schema_arc),
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 99]),
+                    values: dict_a_vals,
+                    nulls: Some(Bitmap::from_bools(&[true, true, true, false])),
+                })),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &[1, 2, 3, 4].map(ScalarValue::Int64))
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        // Batch 2: separate dictionary B overlapping with A plus a new label.
+        let dict_b_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("category_out_of_line_beta".into()),
+                    ScalarValue::Utf8("category_out_of_line_gamma".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let b2 = RowVector::new(
+            Arc::clone(&schema_arc),
+            vec![
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: goose_vector::AlignedBuffer::from_slice(&[1u32, 0]),
+                    values: dict_b_vals,
+                    nulls: None,
+                })),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &[5, 6].map(ScalarValue::Int64))
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        // Batch 3: flat tail batch (e.g. small high-uniqueness tail chunk).
+        let b3 = RowVector::new(
+            Arc::clone(&schema_arc),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &[
+                            ScalarValue::Utf8("category_out_of_line_alpha".into()),
+                            ScalarValue::Null(DataType::Utf8),
+                            ScalarValue::Utf8("category_out_of_line_delta".into()),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &[7, 8, 9].map(ScalarValue::Int64))
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let catalog = std::collections::HashMap::new();
+        let config = crate::ExecutionConfig::default();
+        let pool = crate::MemoryPool::new(8 << 20);
+        let ctx = ExecutionContext {
+            memory_pool: Some(Arc::clone(&pool)),
+            ..ExecutionContext::local(&config, &catalog)
+        };
+        let metrics = OperatorMetrics::new_arc();
+        let source = BatchStream::from_references(vec![b1.clone(), b2.clone(), b3.clone()]);
+
+        let UnifiedRollupInput {
+            stream,
+            schema: unified_schema,
+            decode_slots,
+            reservations,
+        } = drain_and_unify_rollup_input(
+            source,
+            &schema,
+            &projections,
+            1,
+            &defaults,
+            &ctx,
+            &metrics,
+        )
+        .unwrap();
+
+        assert_eq!(stream.num_batches(), 3);
+        assert_eq!(stream.num_rows(), 9);
+        assert_eq!(unified_schema.fields[0].data_type, DataType::UInt8);
+        let labels = decode_slots[0].as_ref().expect("unified labels");
+        assert_eq!(labels.len(), 4);
+
+        let mut recovered = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            assert_eq!(batch.column(0).data_type(), DataType::UInt8);
+            let decoded = decode_column(batch.column(0).as_ref(), labels).unwrap();
+            for r in 0..batch.num_rows {
+                recovered.push((decoded.get_scalar(r), batch.column(1).get_scalar(r)));
+            }
+        }
+        let expected = vec![
+            (
+                ScalarValue::Utf8("category_out_of_line_alpha".into()),
+                ScalarValue::Int64(1),
+            ),
+            (ScalarValue::Null(DataType::Utf8), ScalarValue::Int64(2)),
+            (
+                ScalarValue::Utf8("category_out_of_line_beta".into()),
+                ScalarValue::Int64(3),
+            ),
+            (ScalarValue::Null(DataType::Utf8), ScalarValue::Int64(4)),
+            (
+                ScalarValue::Utf8("category_out_of_line_gamma".into()),
+                ScalarValue::Int64(5),
+            ),
+            (
+                ScalarValue::Utf8("category_out_of_line_beta".into()),
+                ScalarValue::Int64(6),
+            ),
+            (
+                ScalarValue::Utf8("category_out_of_line_alpha".into()),
+                ScalarValue::Int64(7),
+            ),
+            (ScalarValue::Null(DataType::Utf8), ScalarValue::Int64(8)),
+            (
+                ScalarValue::Utf8("category_out_of_line_delta".into()),
+                ScalarValue::Int64(9),
+            ),
+        ];
+        assert_eq!(recovered, expected);
+        drop(stream);
+        drop(decode_slots);
+        drop(reservations);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

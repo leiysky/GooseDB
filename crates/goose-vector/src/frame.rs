@@ -28,6 +28,7 @@
 
 use std::sync::Arc;
 
+use goose_ir::hash::TableMap;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -729,6 +730,159 @@ impl<'a> BodyMount<'a> {
     }
 }
 
+/// Encodes a dictionary column as `COL_ENC_DICTIONARY` directly when already compact,
+/// compacts referenced `Utf8`/`Binary` entries from a larger or sparse parent dictionary into
+/// a dense per-batch dictionary when doing so saves wire bytes, or falls back to `COL_ENC_FLAT`.
+fn encode_dictionary_or_flat(
+    meta: &mut Vec<u8>,
+    body: &mut BodyBuilder,
+    col: &Vector,
+    d: &DictionaryVector,
+    data_type: &DataType,
+    num_rows: usize,
+) -> exn::Result<(), VectorError> {
+    let dict_len = d.values.len();
+    let write_dict_direct = |meta: &mut Vec<u8>,
+                             body: &mut BodyBuilder,
+                             values: &FlatVector,
+                             indices: &[u32],
+                             nulls: Option<&Bitmap>|
+     -> exn::Result<(), VectorError> {
+        write_u8(meta, COL_ENC_DICTIONARY);
+        write_u32(meta, checked_u32(values.len())?);
+        encode_flat_meta_and_body(meta, body, values)?;
+        let idx_desc = body.push_pod_slice(indices);
+        write_buf_desc(meta, idx_desc);
+        match nulls {
+            None => write_u8(meta, 0),
+            Some(n) => {
+                write_u8(meta, 1);
+                let n_desc = body.push_bitmap(n);
+                write_buf_desc(meta, n_desc);
+            }
+        }
+        Ok(())
+    };
+
+    let encode_raw_dict =
+        |meta: &mut Vec<u8>, body: &mut BodyBuilder| -> exn::Result<(), VectorError> {
+            let flat_values = d.values.try_to_flat()?;
+            let normalized;
+            let indices = if let Some(valid) = &d.nulls {
+                normalized = d
+                    .indices
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &index)| if valid.is_set(row) { index } else { 0 })
+                    .collect::<Vec<_>>();
+                &normalized
+            } else {
+                d.indices.as_slice()
+            };
+            write_dict_direct(meta, body, &flat_values, indices, d.nulls.as_ref())
+        };
+
+    if !matches!(data_type, DataType::Utf8 | DataType::Binary) {
+        if dict_len <= num_rows {
+            return encode_raw_dict(meta, body);
+        }
+        write_u8(meta, COL_ENC_FLAT);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+    }
+
+    // Already small relative to the batch: keep the dictionary directly with zero remapping.
+    if dict_len <= num_rows / 4 {
+        return encode_raw_dict(meta, body);
+    }
+    if num_rows < 8 {
+        if dict_len <= num_rows {
+            return encode_raw_dict(meta, body);
+        }
+        write_u8(meta, COL_ENC_FLAT);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+    }
+
+    // Compact referenced dictionary entries for this batch. Cap uniqueness at 7/8 of rows
+    // so the compacted frame stays strictly below `GooseFrame::encoded_size_bound` and aborts
+    // early on high-uniqueness batches.
+    let max_unique = (num_rows * 7) / 8;
+    let indices = d.indices.as_slice();
+    let valid = d.nulls.as_ref();
+    let mut map = TableMap::<u32, u32>::default();
+    let mut used_old = Vec::<u32>::new();
+    let mut remapped = Vec::<u32>::with_capacity(num_rows);
+    let mut unique_payload_bytes = 0usize;
+    let mut total_payload_bytes = 0usize;
+    let payload_len = |idx: usize| -> usize {
+        match d.values.as_ref() {
+            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[idx].len as usize,
+            Vector::Flat(FlatVector::Binary { views, .. }) => views[idx].0.len as usize,
+            _ => 0,
+        }
+    };
+
+    let mut aborted = false;
+    for (row, &old_idx) in indices.iter().enumerate() {
+        if let Some(bm) = valid {
+            if !bm.is_set(row) {
+                remapped.push(0);
+                continue;
+            }
+        }
+        let idx_usize = old_idx as usize;
+        if idx_usize >= dict_len {
+            exn::bail!(VectorError::data_corruption(
+                "Dictionary index out of bounds during GooseFrame encode"
+            ));
+        }
+        let extra = payload_len(idx_usize);
+        total_payload_bytes = total_payload_bytes.saturating_add(extra);
+        let new_idx = match map.entry(old_idx) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if used_old.len() >= max_unique {
+                    aborted = true;
+                    break;
+                }
+                let next = used_old.len() as u32;
+                used_old.push(old_idx);
+                unique_payload_bytes = unique_payload_bytes.saturating_add(extra);
+                *e.insert(next)
+            }
+        };
+        remapped.push(new_idx);
+    }
+
+    if aborted || used_old.is_empty() {
+        write_u8(meta, COL_ENC_FLAT);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+    }
+
+    // Match `write_arena`'s exact wire layout (8B `VariantSlice` + payload bytes per entry):
+    // require compacted dictionary encoding (unique entries + 4B index/row) to beat flat.
+    let compact_est = used_old
+        .len()
+        .saturating_mul(8)
+        .saturating_add(unique_payload_bytes)
+        .saturating_add(num_rows.saturating_mul(4));
+    let flat_est = num_rows
+        .saturating_mul(8)
+        .saturating_add(total_payload_bytes);
+    if compact_est >= flat_est {
+        write_u8(meta, COL_ENC_FLAT);
+        return encode_flat_meta_and_body(meta, body, &col.try_to_flat()?);
+    }
+
+    // If most of the parent dictionary is already referenced and fits within `num_rows`,
+    // avoid copying `d.values`.
+    if dict_len <= num_rows && used_old.len().saturating_mul(4) >= dict_len.saturating_mul(3) {
+        return encode_raw_dict(meta, body);
+    }
+
+    let compact_values = d.values.take(&used_old).try_to_flat()?;
+    write_dict_direct(meta, body, &compact_values, &remapped, d.nulls.as_ref())
+}
+
 /// Zero-copy 64-byte-aligned columnar frame encoder/decoder.
 pub struct GooseFrame;
 
@@ -824,32 +978,15 @@ impl GooseFrame {
                     let one = Vector::new_constant(c.value.clone(), 1).try_to_flat()?;
                     encode_flat_meta_and_body(&mut meta, &mut body, &one)?;
                 }
-                Vector::Dictionary(d) if d.values.len() <= batch.num_rows => {
-                    write_u8(&mut meta, COL_ENC_DICTIONARY);
-                    write_u32(&mut meta, checked_u32(d.values.len())?);
-                    encode_flat_meta_and_body(&mut meta, &mut body, &d.values.try_to_flat()?)?;
-                    let normalized;
-                    let indices = if let Some(valid) = &d.nulls {
-                        normalized = d
-                            .indices
-                            .iter()
-                            .enumerate()
-                            .map(|(row, &index)| if valid.is_set(row) { index } else { 0 })
-                            .collect::<Vec<_>>();
-                        &normalized
-                    } else {
-                        d.indices.as_slice()
-                    };
-                    let idx_desc = body.push_pod_slice(indices);
-                    write_buf_desc(&mut meta, idx_desc);
-                    match &d.nulls {
-                        None => write_u8(&mut meta, 0),
-                        Some(n) => {
-                            write_u8(&mut meta, 1);
-                            let n_desc = body.push_bitmap(n);
-                            write_buf_desc(&mut meta, n_desc);
-                        }
-                    }
+                Vector::Dictionary(d) => {
+                    encode_dictionary_or_flat(
+                        &mut meta,
+                        &mut body,
+                        col.as_ref(),
+                        d,
+                        &field.data_type,
+                        batch.num_rows,
+                    )?;
                 }
                 _ => {
                     write_u8(&mut meta, COL_ENC_FLAT);
@@ -1294,5 +1431,103 @@ mod tests {
         } else {
             panic!("expected Dictionary");
         }
+    }
+
+    #[test]
+    fn frame_compacts_large_parent_utf8_dictionary_and_respects_bounds() {
+        // Parent dictionary is much larger than the batch (200 entries > 64 rows),
+        // but this batch only references 5 distinct entries (plus nulls with OOB sentinel index).
+        let dict_scalars: Vec<ScalarValue> = (0..200)
+            .map(|i| ScalarValue::Utf8(format!("product_name_long_dictionary_entry_{i:04}")))
+            .collect();
+        let parent_vals = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_scalars).unwrap());
+        let picked = [17u32, 42, 88, 131, 199];
+        let mut indices = Vec::with_capacity(64);
+        let mut valid = Vec::with_capacity(64);
+        for row in 0..64 {
+            if row % 16 == 0 {
+                indices.push(u32::MAX);
+                valid.push(false);
+            } else {
+                indices.push(picked[row % picked.len()]);
+                valid.push(true);
+            }
+        }
+        let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&indices),
+            values: parent_vals,
+            nulls: Some(Bitmap::from_bools(&valid)),
+        }));
+        let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Utf8, true)]));
+        let batch = RowVector::new(Arc::clone(&schema), vec![dict_col]).unwrap();
+
+        let bound = GooseFrame::encoded_size_bound(&batch);
+        let encoded = GooseFrame::encode_batch(&batch);
+        assert!(
+            encoded.len() <= bound,
+            "compacted frame {} exceeded encoded_size_bound {}",
+            encoded.len(),
+            bound
+        );
+
+        let flat_batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![Arc::new(Vector::Flat(batch.column(0).to_flat()))],
+        )
+        .unwrap();
+        let flat_encoded = GooseFrame::encode_batch(&flat_batch);
+        assert!(
+            encoded.len() < flat_encoded.len() / 2,
+            "expected compacted dictionary ({}) to be less than half of flat ({})",
+            encoded.len(),
+            flat_encoded.len()
+        );
+
+        let mounted = GooseFrame::mount_slab(MutableAlignedSlab::from_slice(&encoded).freeze())
+            .expect("mount compacted dictionary frame");
+        assert_eq!(mounted, batch);
+        let Vector::Dictionary(d) = mounted.column(0).as_ref() else {
+            panic!("expected compacted dictionary column on mount");
+        };
+        assert_eq!(d.values.len(), picked.len());
+    }
+
+    #[test]
+    fn frame_dictionary_high_uniqueness_and_all_null_fall_back_to_flat() {
+        let dict_scalars: Vec<ScalarValue> = (0..100)
+            .map(|i| ScalarValue::Utf8(format!("unique_long_string_value_{i:04}")))
+            .collect();
+        let parent_vals = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_scalars).unwrap());
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+
+        // 100% unique (64 distinct in 64 rows) -> falls back to flat.
+        let unique_col = Arc::new(Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&(0u32..64).collect::<Vec<_>>()),
+            values: Arc::clone(&parent_vals),
+            nulls: None,
+        }));
+        let unique_batch = RowVector::new(Arc::clone(&schema), vec![unique_col]).unwrap();
+        let mounted_unique =
+            GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&unique_batch)).unwrap();
+        assert_eq!(mounted_unique, unique_batch);
+        assert!(matches!(
+            mounted_unique.column(0).as_ref(),
+            Vector::Flat(FlatVector::Utf8 { .. })
+        ));
+
+        // All-null dictionary with OOB indices -> falls back to flat cleanly.
+        let all_null_col = Arc::new(Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[u32::MAX; 16]),
+            values: parent_vals,
+            nulls: Some(Bitmap::new_all_unset(16)),
+        }));
+        let all_null_batch = RowVector::new(schema, vec![all_null_col]).unwrap();
+        let mounted_null =
+            GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&all_null_batch)).unwrap();
+        assert_eq!(mounted_null, all_null_batch);
+        assert!(matches!(
+            mounted_null.column(0).as_ref(),
+            Vector::Flat(FlatVector::Utf8 { .. })
+        ));
     }
 }

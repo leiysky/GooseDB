@@ -3466,3 +3466,119 @@ fn distributed_rollup_window_preserves_fallible_project_errors_on_pruned_rows() 
         .expect_err("distributed engine must preserve division-by-zero on pruned rollup row");
     assert_eq!(local_err.code, dist_err.code);
 }
+
+#[test]
+fn distributed_dictionary_rollup_matches_local_with_nulls_and_window_pruning() {
+    let dir = TestDir::new("dist_dict_rollup_parity");
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("item_sk", DataType::Int32, false),
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("brand", DataType::Utf8, true),
+        Field::new("product", DataType::Utf8, true),
+    ]));
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("item_sk", DataType::Int32, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("mo", DataType::Int32, false),
+        Field::new("amt", DataType::Decimal(12, 2), true),
+    ]));
+
+    // 400 items with long out-of-line dictionary strings + periodic NULLs.
+    let mut item_sk = Vec::new();
+    let mut cat = Vec::new();
+    let mut brand = Vec::new();
+    let mut product = Vec::new();
+    for i in 0..400_i32 {
+        item_sk.push(ScalarValue::Int32(i));
+        cat.push(if i % 37 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("category_group_{:02}", i % 6))
+        });
+        brand.push(if i % 41 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("out_of_line_brand_label_{:03}", i % 35))
+        });
+        product.push(if i % 53 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("out_of_line_product_descriptor_entry_{i:04}"))
+        });
+    }
+    let dim_path = dir.join("dim.parquet");
+    write_parquet_file(
+        &dim_path,
+        &dim_schema,
+        &[row_batch(&dim_schema, &[item_sk, cat, brand, product])],
+        128,
+    )
+    .unwrap();
+
+    // 4 fact files × 4,000 rows = 16,000 fact rows across 400 items (40 probes/item ->
+    // triggers HashAgg dictionary encoding in Stage 1 and compacted dict shuffle into
+    // Stage 2 CascadingRollupExec dictionary unification).
+    let mut fact_paths = Vec::new();
+    for part in 0..4_i32 {
+        let mut f_sk = Vec::with_capacity(4_000);
+        let mut f_yr = Vec::with_capacity(4_000);
+        let mut f_mo = Vec::with_capacity(4_000);
+        let mut f_amt = Vec::with_capacity(4_000);
+        for r in 0..4_000_i32 {
+            let idx = part * 4_000 + r;
+            f_sk.push(ScalarValue::Int32(idx % 400));
+            f_yr.push(ScalarValue::Int32(2024 + (idx % 2)));
+            f_mo.push(ScalarValue::Int32(1 + (idx % 12)));
+            f_amt.push(if idx % 29 == 0 {
+                ScalarValue::Null(DataType::Decimal(12, 2))
+            } else {
+                ScalarValue::Decimal128(i128::from((idx % 97) * 100 + 25), 12, 2)
+            });
+        }
+        let path = dir.join(format!("fact-{part}.parquet"));
+        write_parquet_file(
+            &path,
+            &fact_schema,
+            &[row_batch(&fact_schema, &[f_sk, f_yr, f_mo, f_amt])],
+            512,
+        )
+        .unwrap();
+        fact_paths.push(path);
+    }
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_target_stage_bytes_per_worker = 1;
+    let workers = TestWorkerCluster::with_storage(4, &cfg, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(cfg);
+    local.register_parquet("dim", vec![dim_path]).unwrap();
+    local.register_parquet("fact", fact_paths).unwrap();
+    let tcp = tcp_with_catalog(&local, &workers, 4);
+
+    // 1. Full ROLLUP parity (including NULL keys & partial-to-rollup dict unification).
+    let rollup_sql = "SELECT cat, brand, product, yr, mo, SUM(COALESCE(amt, 0.00)) AS total \
+                      FROM fact JOIN dim ON fact.item_sk = dim.item_sk \
+                      GROUP BY ROLLUP(cat, brand, product, yr, mo)";
+    assert_eq!(
+        collect_formatted(&tcp, rollup_sql),
+        collect_formatted(&local, rollup_sql)
+    );
+
+    // 2. DS67-shaped ROLLUP + RANK() OVER (PARTITION BY cat ORDER BY total DESC) <= 20.
+    let ds67_like_sql = "SELECT * FROM ( \
+        SELECT cat, brand, product, yr, mo, total, \
+               RANK() OVER (PARTITION BY cat ORDER BY total DESC) AS rk \
+        FROM ( \
+            SELECT cat, brand, product, yr, mo, SUM(COALESCE(amt, 0.00)) AS total \
+            FROM fact JOIN dim ON fact.item_sk = dim.item_sk \
+            GROUP BY ROLLUP(cat, brand, product, yr, mo) \
+        ) s \
+    ) w WHERE rk <= 20 \
+    ORDER BY cat NULLS FIRST, brand NULLS FIRST, product NULLS FIRST, \
+             yr NULLS FIRST, mo NULLS FIRST, total NULLS FIRST, rk NULLS FIRST \
+    LIMIT 100";
+    assert_eq!(
+        collect_formatted(&tcp, ds67_like_sql),
+        collect_formatted(&local, ds67_like_sql)
+    );
+}

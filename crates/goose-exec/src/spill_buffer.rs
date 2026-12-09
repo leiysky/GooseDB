@@ -43,10 +43,13 @@ struct BufferedBatch {
 pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
 type PullBatch =
     Box<dyn FnMut(CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> + Send>;
+type SharedPullBatch =
+    Arc<dyn Fn(CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> + Send + Sync>;
 
 enum Segment {
     Memory(VecDeque<BufferedBatch>),
     Pull(Mutex<PullBatch>),
+    SharedPull(SharedPullBatch),
     Indexed(BatchCursor),
 }
 
@@ -203,7 +206,7 @@ impl BatchStream {
             .segments
             .read()
             .iter()
-            .any(|(s, _)| matches!(s, Segment::Pull(_)));
+            .any(|(s, _)| matches!(s, Segment::Pull(_) | Segment::SharedPull(_)));
         // Blocking operators already expose charged resident slots and immutable spill
         // files. Only a one-shot pull source needs copying into a spillable buffer.
         let stream = if has_pull {
@@ -224,7 +227,9 @@ impl BatchStream {
                     replay_pool: replay_pool.clone(),
                     ..cursor
                 },
-                Segment::Pull(_) => unreachable!("pull source was materialized"),
+                Segment::Pull(_) | Segment::SharedPull(_) => {
+                    unreachable!("pull source was materialized")
+                }
             });
         }
         Ok(ReplayableBatches {
@@ -287,6 +292,17 @@ impl BatchStream {
             // A pull stream is consumed by one driver and has unknown result cardinality.
             batches: 1,
             rows: 0,
+            schema: None,
+        }
+    }
+
+    /// Creates a pull stream whose producer callback is `Sync` and can be polled
+    /// concurrently by multiple drivers with known batch/row counts.
+    pub(crate) fn from_shared_pull(next: SharedPullBatch, batches: usize, rows: usize) -> Self {
+        Self {
+            segments: RwLock::new(VecDeque::from([(Segment::SharedPull(next), None)])),
+            batches,
+            rows,
             schema: None,
         }
     }
@@ -422,7 +438,9 @@ impl BatchStream {
                         visit(batch.batch.clone())?;
                     }
                 }
-                Segment::Pull(_) => exn::bail!(ExecError::internal("Cannot replay a pull stream")),
+                Segment::Pull(_) | Segment::SharedPull(_) => {
+                    exn::bail!(ExecError::internal("Cannot replay a pull stream"))
+                }
                 Segment::Indexed(cursor) => {
                     for index in cursor.next..cursor.end() {
                         let slot = cursor.read(index, pool.cloned(), "BatchStream replay")?;
@@ -440,59 +458,91 @@ impl BatchStream {
         label: &'static str,
         check_cancelled: CheckCancelled<'_>,
     ) -> exn::Result<Option<BufferedBatch>, ExecError> {
-        let claimed = loop {
-            let mut segments = self.segments.write();
-            match segments.front_mut() {
-                None => return Ok(None),
-                Some((Segment::Memory(batches), schema)) => {
-                    if let Some(mut buffered) = batches.pop_front() {
-                        if let Some(schema) = schema {
-                            buffered.batch.schema = Arc::clone(schema);
+        enum PopAction {
+            Indexed(BatchCursor, Option<Arc<Schema>>),
+            SharedPull(SharedPullBatch, Option<Arc<Schema>>),
+        }
+
+        loop {
+            let action = loop {
+                let mut segments = self.segments.write();
+                match segments.front_mut() {
+                    None => return Ok(None),
+                    Some((Segment::Memory(batches), schema)) => {
+                        if let Some(mut buffered) = batches.pop_front() {
+                            if let Some(schema) = schema {
+                                buffered.batch.schema = Arc::clone(schema);
+                            }
+                            return Ok(Some(buffered));
                         }
-                        return Ok(Some(buffered));
                     }
+                    Some((Segment::Pull(next), schema)) => {
+                        if let Some(mut batch) = next.get_mut()(check_cancelled)? {
+                            if let Some(schema) = schema {
+                                batch.schema = Arc::clone(schema);
+                            }
+                            return Ok(Some(BufferedBatch {
+                                batch,
+                                reservation: None,
+                            }));
+                        }
+                    }
+                    Some((Segment::SharedPull(next), schema)) => {
+                        break PopAction::SharedPull(Arc::clone(next), schema.clone());
+                    }
+                    Some((Segment::Indexed(cursor), schema)) if cursor.next < cursor.end() => {
+                        let claimed = cursor.clone();
+                        cursor.next += 1;
+                        let schema = schema.clone();
+                        if cursor.next == cursor.end() {
+                            segments.pop_front();
+                        }
+                        break PopAction::Indexed(claimed, schema);
+                    }
+                    Some((Segment::Indexed(_), _)) => {}
                 }
-                Some((Segment::Pull(next), schema)) => {
-                    if let Some(mut batch) = next.get_mut()(check_cancelled)? {
+                segments.pop_front();
+            };
+
+            match action {
+                PopAction::SharedPull(next, schema) => {
+                    if let Some(mut batch) = next(check_cancelled)? {
                         if let Some(schema) = schema {
-                            batch.schema = Arc::clone(schema);
+                            batch.schema = schema;
                         }
                         return Ok(Some(BufferedBatch {
                             batch,
                             reservation: None,
                         }));
                     }
-                }
-                Some((Segment::Indexed(cursor), schema)) if cursor.next < cursor.end() => {
-                    let claimed = cursor.clone();
-                    cursor.next += 1;
-                    let schema = schema.clone();
-                    if cursor.next == cursor.end() {
+                    let mut segments = self.segments.write();
+                    if matches!(
+                        segments.front(),
+                        Some((Segment::SharedPull(front), _)) if Arc::ptr_eq(front, &next)
+                    ) {
                         segments.pop_front();
                     }
-                    break (claimed, schema);
                 }
-                Some((Segment::Indexed(_), _)) => {}
+                PopAction::Indexed(cursor, schema) => {
+                    // The shared cursor already points past this frame. Keep the claimed index
+                    // until decoding succeeds, so reclaiming memory cannot duplicate or skip rows.
+                    let read = || cursor.read(cursor.next, pool.clone(), label);
+                    let mut slot = match (
+                        &cursor.backing,
+                        pool.as_ref().or(cursor.replay_pool.as_ref()),
+                    ) {
+                        (BatchBacking::Disk(_), Some(owner)) => {
+                            owner.spill_arbiter.retry(read, check_cancelled)?
+                        }
+                        _ => read()?,
+                    };
+                    if let Some(schema) = schema {
+                        slot.batch.schema = schema;
+                    }
+                    return Ok(Some(slot));
+                }
             }
-            segments.pop_front();
-        };
-        let (cursor, schema) = claimed;
-        // The shared cursor already points past this frame. Keep the claimed index until
-        // decoding succeeds, so reclaiming memory cannot duplicate or skip any rows.
-        let read = || cursor.read(cursor.next, pool.clone(), label);
-        let mut slot = match (
-            &cursor.backing,
-            pool.as_ref().or(cursor.replay_pool.as_ref()),
-        ) {
-            (BatchBacking::Disk(_), Some(owner)) => {
-                owner.spill_arbiter.retry(read, check_cancelled)?
-            }
-            _ => read()?,
-        };
-        if let Some(schema) = schema {
-            slot.batch.schema = schema;
         }
-        Ok(Some(slot))
     }
 
     pub(crate) fn into_batches(self) -> exn::Result<Vec<RowVector>, ExecError> {
@@ -1495,5 +1545,59 @@ mod tests {
         drop(stream);
         drop(runtime);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn shared_pull_preserves_counts_and_streams_concurrently_without_duplicates() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let total_batches = 64usize;
+        let rows_per_batch = 16usize;
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&next_idx);
+        let stream = Arc::new(BatchStream::from_shared_pull(
+            Arc::new(move |check| {
+                check()?;
+                let i = counter.fetch_add(1, Ordering::Relaxed);
+                if i >= total_batches {
+                    return Ok(None);
+                }
+                Ok(Some(batch((i * rows_per_batch) as i64, rows_per_batch)))
+            }),
+            total_batches,
+            total_batches * rows_per_batch,
+        ));
+        assert_eq!(stream.num_batches(), total_batches);
+        assert_eq!(stream.num_rows(), total_batches * rows_per_batch);
+
+        let seen = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let s = Arc::clone(&stream);
+                    scope.spawn(move || {
+                        let mut vals = Vec::new();
+                        while let Some(b) = s.next_batch().unwrap() {
+                            for r in 0..b.num_rows {
+                                let ScalarValue::Int64(v) = b.column(0).get_scalar(r) else {
+                                    panic!("expected Int64");
+                                };
+                                vals.push(v);
+                            }
+                        }
+                        vals
+                    })
+                })
+                .collect();
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().unwrap());
+            }
+            all
+        });
+        let mut sorted = seen;
+        sorted.sort_unstable();
+        let expected: Vec<i64> = (0..(total_batches * rows_per_batch) as i64).collect();
+        assert_eq!(sorted, expected);
     }
 }

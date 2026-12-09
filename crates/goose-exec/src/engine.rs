@@ -956,8 +956,9 @@ fn execute_cascading_rollup(
 
     let mut rollup_input_schema = input.schema();
     let mut kept_dicts = Vec::new();
+    let mut unified_reservations = Vec::new();
     let mut decode_slots: Vec<Option<Arc<Vector>>> = vec![None; group_exprs.len()];
-    if !child_dicts.is_empty() {
+    let input = if !child_dicts.is_empty() {
         let orig_child_schema = input.schema();
         let n = group_exprs.len();
         let mut decode_now = Vec::new();
@@ -999,19 +1000,32 @@ fn execute_cascading_rollup(
                 &metrics,
             )?;
         }
-    }
-
-    // Drain the child on this thread into a spillable buffer. Rollup drivers then claim
-    // charged batches from it and release each one after ingestion.
-    let input = source.into_buffer(
-        SpillableBatchBuffer::new(
-            ctx.memory_pool.clone(),
-            ctx.spill_runtime.clone(),
-            metrics.clone(),
-            "CascadingRollupInput",
-        ),
-        &|| ctx.check_cancelled(),
-    )?;
+        // Drain the child on this thread into a spillable buffer. Rollup drivers then claim
+        // charged batches from it and release each one after ingestion.
+        source.into_buffer(
+            SpillableBatchBuffer::new(
+                ctx.memory_pool.clone(),
+                ctx.spill_runtime.clone(),
+                metrics.clone(),
+                "CascadingRollupInput",
+            ),
+            &|| ctx.check_cancelled(),
+        )?
+    } else {
+        let unified = grouping::dictionary::drain_and_unify_rollup_input(
+            source,
+            &rollup_input_schema,
+            projections,
+            group_exprs.len(),
+            default_groups,
+            ctx,
+            &metrics,
+        )?;
+        rollup_input_schema = unified.schema;
+        decode_slots = unified.decode_slots;
+        unified_reservations = unified.reservations;
+        unified.stream
+    };
     metrics.add_rows_in(input.num_rows() as u64);
     let mut output = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
@@ -1058,6 +1072,7 @@ fn execute_cascading_rollup(
     )?;
     // Keep dictionary label reservations alive while `output` acquires shared slab leases.
     drop(kept_dicts);
+    drop(unified_reservations);
     let out = output.finish()?;
     metrics.add_rows_out(out.num_rows() as u64);
     metrics.add_wall_ns(start.elapsed().as_nanos() as u64);

@@ -34,6 +34,7 @@ use super::DistributedError;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::SharedSlabs;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
@@ -123,6 +124,10 @@ pub(crate) struct DriverShuffleWriter<'a> {
     pending: Vec<RowVector>,
     pending_rows: usize,
     scatter_charge: MemoryReservation,
+    scatter_slabs: SharedSlabs,
+    scatter_private: usize,
+    scatter_col_decoded: Vec<usize>,
+    scatter_col_shared_dict: Vec<bool>,
     key_ranges: Vec<KeyRange>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
@@ -534,6 +539,10 @@ impl StreamingShuffle<'_> {
                 Some(self.scatter_pool.clone()),
                 "Shuffle scatter",
             ),
+            scatter_slabs: SharedSlabs::default(),
+            scatter_private: 0,
+            scatter_col_decoded: Vec::new(),
+            scatter_col_shared_dict: Vec::new(),
             key_ranges,
             _key_charge: key_charge,
             shuffle: self,
@@ -671,44 +680,169 @@ impl DriverShuffleWriter<'_> {
             self.flush_scatter()?;
             return self.push_inner(batch);
         }
-        // Charge retained slabs plus dense concatenation, permutation and gather
-        // workspace before staging. Under pressure fall back to the original batch.
+        // Charge retained slabs (deduplicated across staged batches) plus dense
+        // concatenation, permutation and gather workspace before staging. Under
+        // pressure fall back to the original batch.
         let rows = batch.active_rows();
-        let workspace = batch
+        let limit = (s.scatter_pool.limit_bytes() / 2).min(byte_target);
+        let mut batch = batch;
+
+        let batch_priv_bytes = |b: &RowVector| {
+            std::mem::size_of::<RowVector>()
+                + b.columns.capacity() * std::mem::size_of::<Arc<goose_vector::Vector>>()
+        };
+        let batch_col_decoded = |b: &RowVector| -> Vec<usize> {
+            let active = b.active_rows();
+            b.columns
+                .iter()
+                .map(|c| c.decoded_bytes_for(0..b.num_rows, b.selection.as_ref(), active))
+                .collect()
+        };
+
+        // A sparse view can pin a large parent arena. On a materialized exchange,
+        // pack it before deciding whether its rows fit the scatter buffer.
+        let standalone_workspace = batch
             .decoded_bytes()
             .saturating_mul(3)
             .saturating_add(rows.saturating_mul(16));
-        let mut bytes = batch.approx_memory_bytes().saturating_add(workspace);
-        let limit = (s.scatter_pool.limit_bytes() / 2).min(byte_target);
-        let mut batch = batch;
-        // A sparse view can pin a large parent arena. On a materialized exchange,
-        // pack it before deciding whether its rows fit the scatter buffer.
+        let standalone_bytes = batch
+            .approx_memory_bytes()
+            .saturating_add(standalone_workspace);
         if s.exchange.attempt.is_some()
-            && bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
-            && workspace < limit
+            && standalone_bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
+            && standalone_workspace < limit
             && batch.columns.iter().all(|column| {
                 !matches!(column.as_ref(), goose_vector::Vector::Dictionary(dict) if dict.values.len() > rows)
             })
         {
             let packing = goose_vector::GooseFrame::encode_workspace_bound(&batch);
             if packing <= limit {
-                if self.scatter_charge.bytes().saturating_add(packing) > limit {
+                let held = self.scatter_charge.bytes().saturating_add(
+                    self.scatter_slabs
+                        .values()
+                        .copied()
+                        .fold(0usize, usize::saturating_add),
+                );
+                if held.saturating_add(packing) > limit {
                     self.flush_scatter()?;
                 }
                 if self.scatter_charge.try_grow(packing).is_ok() {
                     batch = batch.into_compact();
-                    bytes = batch.approx_memory_bytes().saturating_add(workspace);
                     self.scatter_charge.shrink(packing);
                 }
             }
         }
-        if self.scatter_charge.bytes().saturating_add(bytes) > limit {
+
+        let col_decoded = batch_col_decoded(&batch);
+        let batch_priv = batch_priv_bytes(&batch);
+
+        let compute_plan = |pending: &[RowVector],
+                            pending_rows: usize,
+                            scatter_private: usize,
+                            scatter_slabs: &SharedSlabs,
+                            scatter_col_decoded: &[usize],
+                            scatter_col_shared_dict: &[bool],
+                            batch: &RowVector| {
+            let next_rows = pending_rows.saturating_add(rows);
+            let mut next_shared_dict = Vec::with_capacity(batch.columns.len());
+            let mut next_col_decoded = Vec::with_capacity(batch.columns.len());
+            let mut effective_decoded = 0usize;
+            for (i, col) in batch.columns.iter().enumerate() {
+                let shared = match pending.first() {
+                    None => matches!(col.as_ref(), goose_vector::Vector::Dictionary(_)),
+                    Some(first) => {
+                        scatter_col_shared_dict.get(i).copied().unwrap_or(false)
+                            && matches!(
+                                (first.columns.get(i).map(Arc::as_ref), col.as_ref()),
+                                (
+                                    Some(goose_vector::Vector::Dictionary(a)),
+                                    goose_vector::Vector::Dictionary(b),
+                                ) if Arc::ptr_eq(&a.values, &b.values)
+                            )
+                    }
+                };
+                let dec = scatter_col_decoded
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(col_decoded[i]);
+                next_shared_dict.push(shared);
+                next_col_decoded.push(dec);
+                // Preserved shared dictionaries only allocate u32 indices + optional null
+                // bitmap during concat and scatter gather rather than flattening strings.
+                let col_work = if shared {
+                    next_rows.saturating_mul(5)
+                } else {
+                    dec
+                };
+                effective_decoded = effective_decoded.saturating_add(col_work);
+            }
+            let next_workspace = effective_decoded
+                .saturating_mul(3)
+                .saturating_add(next_rows.saturating_mul(16));
+            let next_private = scatter_private.saturating_add(batch_priv);
+            let next_charge_private = next_private.saturating_add(next_workspace);
+            let mut next_slabs = scatter_slabs.clone();
+            batch.visit_allocations(|id, size| {
+                next_slabs.insert((id, size), size);
+            });
+            let slab_bytes = next_slabs
+                .values()
+                .copied()
+                .fold(0usize, usize::saturating_add);
+            let total_bytes = next_charge_private.saturating_add(slab_bytes);
+            (
+                total_bytes,
+                next_private,
+                next_charge_private,
+                next_slabs,
+                next_col_decoded,
+                next_shared_dict,
+            )
+        };
+
+        let mut plan = compute_plan(
+            &self.pending,
+            self.pending_rows,
+            self.scatter_private,
+            &self.scatter_slabs,
+            &self.scatter_col_decoded,
+            &self.scatter_col_shared_dict,
+            &batch,
+        );
+        if !self.pending.is_empty() && plan.0 > limit {
             self.flush_scatter()?;
+            plan = compute_plan(
+                &self.pending,
+                self.pending_rows,
+                self.scatter_private,
+                &self.scatter_slabs,
+                &self.scatter_col_decoded,
+                &self.scatter_col_shared_dict,
+                &batch,
+            );
         }
-        if bytes > limit || self.scatter_charge.try_grow(bytes).is_err() {
+        let (
+            total_bytes,
+            next_private,
+            next_charge_private,
+            next_slabs,
+            next_col_decoded,
+            next_shared_dict,
+        ) = plan;
+        if total_bytes > limit
+            || self
+                .scatter_charge
+                .resize_state(next_charge_private, next_slabs.clone())
+                .is_err()
+        {
             self.flush_scatter()?;
             return self.push_inner(batch);
         }
+        self.scatter_private = next_private;
+        self.scatter_slabs = next_slabs;
+        self.scatter_col_decoded = next_col_decoded;
+        self.scatter_col_shared_dict = next_shared_dict;
         self.pending.push(batch);
         self.pending_rows += rows;
         if self.pending_rows >= target {
@@ -727,8 +861,13 @@ impl DriverShuffleWriter<'_> {
             };
             self.pending.clear();
             self.pending_rows = 0;
-            self.push_inner(batch)?;
+            self.scatter_private = 0;
+            self.scatter_slabs.clear();
+            self.scatter_col_decoded.clear();
+            self.scatter_col_shared_dict.clear();
+            let res = self.push_inner(batch);
             self.scatter_charge.clear();
+            res?;
         }
         Ok(())
     }
@@ -1967,5 +2106,110 @@ mod tests {
             assert!(!out.is_empty());
             assert!(out.iter().all(|f| is_compressed(f) == expect_compressed));
         }
+    }
+
+    #[test]
+    fn scatter_deduplicates_shared_dictionary_slabs_and_compacts_remote_frames() {
+        // 8,000 long strings (~500 KiB shared dictionary slab) referenced across 16 small batches
+        // hashed into 16 buckets. Without shared-slab deduplication, charging the 500 KiB slab per
+        // batch would overflow a tight scatter pool and flush every batch individually; with
+        // deduplication + dictionary-preserving concat + compacted GooseFrame encoding, all 16
+        // batches stage together and encode compactly as dictionaries.
+        let dict_vals: Vec<ScalarValue> = (0..8_000)
+            .map(|i| ScalarValue::Utf8(format!("shared_product_dictionary_label_{i:05}_payload")))
+            .collect();
+        let shared_dict = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_vals).unwrap());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let mut batches = Vec::new();
+        for b in 0..16u32 {
+            // Only 32 distinct keys across all 16 batches so every bucket has high repetition.
+            let indices: Vec<u32> = (0..256).map(|r| ((r + b) % 32) * 200).collect();
+            let vals: Vec<i32> = (0..256).map(|r| (b * 256 + r) as i32).collect();
+            let k_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                indices: goose_vector::AlignedBuffer::from_slice(&indices),
+                values: Arc::clone(&shared_dict),
+                nulls: None,
+            }));
+            let v_col = Arc::new(Vector::Flat(goose_vector::FlatVector::Int32 {
+                values: goose_vector::AlignedBuffer::from_slice(&vals),
+                nulls: None,
+            }));
+            batches.push(RowVector::new(Arc::clone(&schema), vec![k_col, v_col]).unwrap());
+        }
+
+        let mut exchange = OutgoingExchange::for_targets(
+            9,
+            Partitioning::Hash(vec![goose_ir::col("k")], 16),
+            vec!["worker-0".into(), "worker-1".into()],
+            16,
+            None,
+            crate::ShuffleWireCompression::Never,
+        );
+        exchange.attempt = Some(1);
+        exchange.local_target_idx = Some(0);
+        let retained_frames: Mutex<Vec<Arc<Vec<u8>>>> = Mutex::new(Vec::new());
+        let retain = |_: u16, _: u64, bytes: Arc<Vec<u8>>| {
+            retained_frames.lock().push(bytes);
+            Ok(())
+        };
+        // Pool sized so scatter_pool (limit/8 = 8 MiB, scatter limit = 4 MiB) easily fits the
+        // 500 KiB shared dict ONCE plus 16 batches of indices, whereas 16× naive dict charging
+        // (~8 MiB + flattened workspace) would have flushed prematurely.
+        let pool = MemoryPool::new(64 << 20);
+        with_streaming_shuffle_with_transport(
+            &exchange,
+            10,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                profile: None,
+                memory_only: true,
+                mux_producers: None,
+                stage_limit: 64 << 20,
+                pool: &pool,
+                retain_local: None,
+                retain: Some(&retain),
+                peer_compress: None,
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| Ok(()),
+            |stream| {
+                let mut writer = stream.writer();
+                for batch in batches {
+                    writer.push(batch)?;
+                }
+                // All 16 batches (4096 rows < target 65536) must stay staged together before
+                // finish.
+                assert_eq!(writer.pending.len(), 16);
+                writer.finish()
+            },
+        )
+        .unwrap();
+
+        let frames = retained_frames.into_inner();
+        assert!(!frames.is_empty());
+        let mut total_rows = 0usize;
+        let mut saw_dict = false;
+        for frame in &frames {
+            for decoded in decode_row_vector_chunk(frame).unwrap() {
+                total_rows += decoded.num_rows;
+                if let Vector::Dictionary(d) = decoded.column(0).as_ref() {
+                    saw_dict = true;
+                    assert!(
+                        d.values.len() <= 32,
+                        "expected compacted per-bucket dictionary <= 32 entries, got {}",
+                        d.values.len()
+                    );
+                }
+            }
+        }
+        assert_eq!(total_rows, 16 * 256);
+        assert!(
+            saw_dict,
+            "expected remote shuffle frames to preserve compacted dictionary encoding"
+        );
     }
 }
