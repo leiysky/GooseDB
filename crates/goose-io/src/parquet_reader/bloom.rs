@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
@@ -29,6 +30,19 @@ use crate::object_store::ObjectStore;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::IoError;
 
+/// Largest Bloom filter region read for one column chunk. The footer's offset
+/// and length are untrusted, so a larger region is treated as absent rather
+/// than read.
+const MAX_BLOOM_FILTER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Largest IN list probed against an on-disk filter. Each value is hashed once
+/// per surviving group while planning.
+const MAX_BLOOM_PROBES: usize = 64;
+
+/// Whether the on-disk Bloom filters prove that no row of `group` satisfies the
+/// conjunction of `predicates`. Called only for groups that survive zone maps,
+/// so a filter is fetched for a column only when one of its equality or IN
+/// predicates can be tested. Any failure to obtain a filter keeps the group.
 pub(super) fn excludes(
     file: &CachedParquetFile,
     group: usize,
@@ -57,7 +71,11 @@ pub(super) fn excludes(
                 op: BinaryOp::Eq,
                 lit,
             } => Some(std::slice::from_ref(lit)),
-            EarlyPredicate::InSet(values) if values.len() <= 64 => Some(values.as_slice()),
+            EarlyPredicate::InSet(values)
+                if !values.is_empty() && values.len() <= MAX_BLOOM_PROBES =>
+            {
+                Some(values.as_slice())
+            }
             _ => None,
         });
         let mut filter = None;
@@ -85,6 +103,22 @@ fn read_filter(
     store: Option<&Arc<dyn ObjectStore>>,
     coalesce: CoalesceOptions,
 ) -> exn::Result<Option<Sbbf>, IoError> {
+    match decode_filter(file, column, store, coalesce) {
+        Ok(filter) => Ok(filter),
+        // A filter only skips work, so a failed read or a malformed header keeps
+        // the group and the data pages report any real damage. Cancellation
+        // still ends the query.
+        Err(error) if error.code == ErrorCode::Cancelled => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn decode_filter(
+    file: &CachedParquetFile,
+    column: &parquet::file::metadata::ColumnChunkMetaData,
+    store: Option<&Arc<dyn ObjectStore>>,
+    coalesce: CoalesceOptions,
+) -> exn::Result<Option<Sbbf>, IoError> {
     let Some(mut decoder) =
         SbbfPushDecoder::try_new(column).map_err(crate::object_store::parquet_error_to_io)?
     else {
@@ -102,7 +136,7 @@ fn read_filter(
                 for range in &ranges {
                     if range.end > file.file_size
                         || range.start > range.end
-                        || range.end - range.start > 4 * 1024 * 1024
+                        || range.end - range.start > MAX_BLOOM_FILTER_BYTES
                     {
                         return Ok(None);
                     }
@@ -163,6 +197,21 @@ fn may_contain(
         (DataType::Date32, Type::INT32, ScalarValue::Date32(d)) => {
             Some(filter.check(&d.to_le_bytes()[..]))
         }
+        // Equal floats share one encoding except for the two zeros, so probe both.
+        // NaN payloads differ in their bits, so a NaN literal never proves absence.
+        (DataType::Float32, Type::FLOAT, ScalarValue::Float32(f)) if !f.is_nan() => Some(
+            filter.check(&f.to_le_bytes()[..])
+                || (*f == 0.0 && filter.check(&(-f).to_le_bytes()[..])),
+        ),
+        (DataType::Float32, Type::FLOAT, ScalarValue::Float64(d))
+            if !d.is_nan() && f64::from(*d as f32) == *d =>
+        {
+            may_contain(filter, dtype, physical, &ScalarValue::Float32(*d as f32))
+        }
+        (DataType::Float64, Type::DOUBLE, ScalarValue::Float64(d)) if !d.is_nan() => Some(
+            filter.check(&d.to_le_bytes()[..])
+                || (*d == 0.0 && filter.check(&(-d).to_le_bytes()[..])),
+        ),
         _ => None,
     }
 }
