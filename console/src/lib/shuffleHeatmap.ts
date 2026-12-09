@@ -10,6 +10,28 @@ export interface ExchangeSummary {
   timeMs: number;
   frames: number;
   spillBytes: number;
+  topPair: { senderKey: string; receiverKey: string; wireBytes: number } | null;
+}
+
+export interface WorkerShuffleRow {
+  workerKey: string;
+  sendValue: number;
+  recvValue: number;
+  sendIntensity: number;
+  recvIntensity: number;
+  sendWireBytes: number;
+  recvWireBytes: number;
+  sendTimeMs: number;
+  recvTimeMs: number;
+  topOutgoing: { peerKey: string; value: number } | null;
+  topIncoming: { peerKey: string; value: number } | null;
+}
+
+export interface WorkerSummaryModel {
+  rows: WorkerShuffleRow[];
+  maxSend: number;
+  maxRecv: number;
+  topPairs: ShuffleMatrixCell[];
 }
 
 export interface StageBucketHotspot {
@@ -227,6 +249,8 @@ export function summarizeShuffle(shuffle: ShuffleProfileDto | null | undefined):
     visibleRawBytes += raw;
     visibleTimeMs += ms;
 
+    const sk = endpointKey(e.sender);
+    const rk = endpointKey(e.receiver);
     const prev = byExchange.get(e.exchange);
     if (prev) {
       prev.edgeCount += 1;
@@ -235,6 +259,9 @@ export function summarizeShuffle(shuffle: ShuffleProfileDto | null | undefined):
       prev.timeMs += ms;
       prev.frames += frames;
       prev.spillBytes += spill;
+      if (!prev.topPair || wire > prev.topPair.wireBytes) {
+        prev.topPair = { senderKey: sk, receiverKey: rk, wireBytes: wire };
+      }
     } else {
       byExchange.set(e.exchange, {
         exchange: e.exchange,
@@ -244,6 +271,7 @@ export function summarizeShuffle(shuffle: ShuffleProfileDto | null | undefined):
         timeMs: ms,
         frames,
         spillBytes: spill,
+        topPair: { senderKey: sk, receiverKey: rk, wireBytes: wire },
       });
     }
   }
@@ -374,6 +402,67 @@ export function buildShuffleMatrix(
     omittedValue,
     omittedEdgeCount: exchangeFilter === "all" ? (shuffle.omitted_edge_count ?? 0) : 0,
   };
+}
+
+export function buildWorkerSummary(matrix: ShuffleMatrixModel, topPairLimit = 12): WorkerSummaryModel {
+  const workerSet = new Set<string>([...matrix.senders, ...matrix.receivers]);
+  const workers = [...workerSet].sort(compareEndpointKey);
+  const byWorker = new Map<string, WorkerShuffleRow>();
+  for (const wk of workers) {
+    byWorker.set(wk, {
+      workerKey: wk,
+      sendValue: 0,
+      recvValue: 0,
+      sendIntensity: 0,
+      recvIntensity: 0,
+      sendWireBytes: 0,
+      recvWireBytes: 0,
+      sendTimeMs: 0,
+      recvTimeMs: 0,
+      topOutgoing: null,
+      topIncoming: null,
+    });
+  }
+
+  for (const cell of matrix.cells.values()) {
+    const sRow = byWorker.get(cell.senderKey);
+    if (sRow) {
+      sRow.sendValue += cell.value;
+      sRow.sendWireBytes += cell.wireBytes;
+      sRow.sendTimeMs += cell.timeMs;
+      if (!sRow.topOutgoing || cell.value > sRow.topOutgoing.value) {
+        sRow.topOutgoing = { peerKey: cell.receiverKey, value: cell.value };
+      }
+    }
+    const rRow = byWorker.get(cell.receiverKey);
+    if (rRow) {
+      rRow.recvValue += cell.value;
+      rRow.recvWireBytes += cell.wireBytes;
+      rRow.recvTimeMs += cell.timeMs;
+      if (!rRow.topIncoming || cell.value > rRow.topIncoming.value) {
+        rRow.topIncoming = { peerKey: cell.senderKey, value: cell.value };
+      }
+    }
+  }
+
+  let maxSend = 0;
+  let maxRecv = 0;
+  for (const row of byWorker.values()) {
+    if (row.sendValue > maxSend) maxSend = row.sendValue;
+    if (row.recvValue > maxRecv) maxRecv = row.recvValue;
+  }
+  const rows = workers.map((wk) => {
+    const row = byWorker.get(wk)!;
+    row.sendIntensity = maxSend > 0 ? Math.min(1, row.sendValue / maxSend) : 0;
+    row.recvIntensity = maxRecv > 0 ? Math.min(1, row.recvValue / maxRecv) : 0;
+    return row;
+  });
+
+  const topPairs = [...matrix.cells.values()]
+    .sort((a, b) => b.value - a.value)
+    .slice(0, topPairLimit);
+
+  return { rows, maxSend, maxRecv, topPairs };
 }
 
 /**

@@ -3,8 +3,10 @@ import type { ShuffleProfileDto } from "../types";
 import { fmtBytes, fmtMs, fmtNum } from "../lib/format";
 import {
   buildShuffleMatrix,
+  buildWorkerSummary,
   endpointLabel,
   heatCellBg,
+  heatStrokeColor,
   summarizeShuffle,
   type ShuffleHeatMetric,
   type ShuffleMatrixCell,
@@ -18,6 +20,7 @@ function fmtMetric(metric: ShuffleHeatMetric, val: number): string {
 export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
   const [metric, setMetric] = useState<ShuffleHeatMetric>("wire_bytes");
   const [exchangeFilter, setExchangeFilter] = useState<string>("all");
+  const [layoutMode, setLayoutMode] = useState<"auto" | "workers" | "matrix">("auto");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const summary = useMemo(() => summarizeShuffle(shuffle), [shuffle]);
@@ -31,16 +34,20 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
     [shuffle, metric, activeExchange],
   );
 
+  const workerSummary = useMemo(() => buildWorkerSummary(matrix), [matrix]);
+  const effectiveLayout: "workers" | "matrix" =
+    layoutMode === "auto"
+      ? Math.max(matrix.senders.length, matrix.receivers.length) > 8
+        ? "workers"
+        : "matrix"
+      : layoutMode;
+
   const selectedCell: ShuffleMatrixCell | null = useMemo(() => {
     if (selectedKey && matrix.cells.has(selectedKey)) {
       return matrix.cells.get(selectedKey) ?? null;
     }
-    let hottest: ShuffleMatrixCell | null = null;
-    for (const c of matrix.cells.values()) {
-      if (!hottest || c.value > hottest.value) hottest = c;
-    }
-    return hottest;
-  }, [matrix, selectedKey]);
+    return workerSummary.topPairs[0] ?? null;
+  }, [matrix, workerSummary, selectedKey]);
 
   if (!summary) {
     return (
@@ -52,7 +59,7 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
 
   return (
     <div className="flex flex-col gap-3 p-4">
-      {/* Top KPI Strip */}
+      {/* Top KPI Strip + Layout & Metric Switchers */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
           <span className="pill info">Wire {fmtBytes(summary.totalWireBytes)}</span>
@@ -83,26 +90,44 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
           )}
         </div>
 
-        {/* Metric Switcher */}
-        <div className="nb-seg" role="group" aria-label="Shuffle heatmap metric">
-          <button
-            className={metric === "wire_bytes" ? "active" : ""}
-            onClick={() => setMetric("wire_bytes")}
-          >
-            Wire Bytes
-          </button>
-          <button
-            className={metric === "raw_bytes" ? "active" : ""}
-            onClick={() => setMetric("raw_bytes")}
-          >
-            Raw Bytes
-          </button>
-          <button
-            className={metric === "time_ms" ? "active" : ""}
-            onClick={() => setMetric("time_ms")}
-          >
-            CPU + Wait
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="nb-seg" role="group" aria-label="Shuffle view layout">
+            <button
+              className={effectiveLayout === "workers" ? "active" : ""}
+              onClick={() => setLayoutMode("workers")}
+              title="Linear O(N) per-worker send/receive heatmap + top hot pairs"
+            >
+              Workers (O(N))
+            </button>
+            <button
+              className={effectiveLayout === "matrix" ? "active" : ""}
+              onClick={() => setLayoutMode("matrix")}
+              title="Sender x Receiver matrix heatmap"
+            >
+              Matrix
+            </button>
+          </div>
+
+          <div className="nb-seg" role="group" aria-label="Shuffle heatmap metric">
+            <button
+              className={metric === "wire_bytes" ? "active" : ""}
+              onClick={() => setMetric("wire_bytes")}
+            >
+              Wire Bytes
+            </button>
+            <button
+              className={metric === "raw_bytes" ? "active" : ""}
+              onClick={() => setMetric("raw_bytes")}
+            >
+              Raw Bytes
+            </button>
+            <button
+              className={metric === "time_ms" ? "active" : ""}
+              onClick={() => setMetric("time_ms")}
+            >
+              CPU + Wait
+            </button>
+          </div>
         </div>
       </div>
 
@@ -131,7 +156,7 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
         </div>
       )}
 
-      {/* Sender x Receiver Matrix + Selected Cell Inspector */}
+      {/* Main Heatmap Panel (Workers O(N) or Sender x Receiver Matrix) + Selected Edge Inspector */}
       {matrix.senders.length > 0 && matrix.receivers.length > 0 && (
         <div className="flex flex-col gap-3 lg:flex-row">
           <div
@@ -143,92 +168,226 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
               style={{ borderBottom: "1px solid var(--border-soft)", background: "var(--bg)" }}
             >
               <span className="font-semibold" style={{ color: "var(--ink-2)" }}>
-                Sender → Receiver Heatmap
+                {effectiveLayout === "workers"
+                  ? "Per-Worker Shuffle Heat (O(N))"
+                  : "Sender → Receiver Heatmap"}
                 {activeExchange === "all" ? " (All recorded exchanges)" : ` (Exchange ${activeExchange})`}
               </span>
               <span className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-                Peak cell: {fmtMetric(metric, matrix.maxCell)}
+                Peak pair: {fmtMetric(metric, matrix.maxCell)}
                 {matrix.omittedValue > 0
                   ? ` · Overflow: ${fmtMetric(metric, matrix.omittedValue)}`
                   : ""}
               </span>
             </div>
-            <table className="goose-table mono w-full text-[11px]">
-              <thead>
-                <tr>
-                  <th className="text-left" style={{ width: 68 }}>
-                    S \ R
-                  </th>
-                  {matrix.receivers.map((rk) => (
-                    <th key={rk} className="num">
-                      {endpointLabel(rk)}
+
+            {effectiveLayout === "matrix" ? (
+              <table className="goose-table mono w-full text-[11px]">
+                <thead>
+                  <tr>
+                    <th className="text-left" style={{ width: 68 }}>
+                      S \ R
                     </th>
+                    {matrix.receivers.map((rk) => (
+                      <th key={rk} className="num">
+                        {endpointLabel(rk)}
+                      </th>
+                    ))}
+                    <th className="num" style={{ borderLeft: "1px solid var(--border-soft)" }}>
+                      Send Σ
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {matrix.senders.map((sk) => (
+                    <tr key={sk}>
+                      <th scope="row" className="text-left font-semibold">
+                        {endpointLabel(sk)}
+                      </th>
+                      {matrix.receivers.map((rk) => {
+                        const key = `${sk}->${rk}`;
+                        const cell = matrix.cells.get(key);
+                        const selected =
+                          selectedCell &&
+                          `${selectedCell.senderKey}->${selectedCell.receiverKey}` === key;
+                        return (
+                          <td
+                            key={rk}
+                            className="num cursor-pointer transition-colors"
+                            style={{
+                              background: cell ? heatCellBg(cell.intensity) : "transparent",
+                              outline: selected ? "2px solid var(--accent)" : undefined,
+                              outlineOffset: selected ? "-2px" : undefined,
+                              color: cell ? "var(--ink-1)" : "var(--ink-3)",
+                              fontWeight: cell && cell.intensity >= 0.65 ? 700 : 500,
+                            }}
+                            title={
+                              cell
+                                ? `${endpointLabel(sk)} → ${endpointLabel(rk)}: Wire ${fmtBytes(cell.wireBytes)}, Raw ${fmtBytes(cell.rawBytes)}, Time ${fmtMs(cell.timeMs)}, Frames ${fmtNum(cell.frames)}`
+                                : `${endpointLabel(sk)} → ${endpointLabel(rk)}: no recorded edge`
+                            }
+                            onClick={() => cell && setSelectedKey(key)}
+                          >
+                            {cell ? fmtMetric(metric, cell.value) : "·"}
+                          </td>
+                        );
+                      })}
+                      <td
+                        className="num font-semibold"
+                        style={{ borderLeft: "1px solid var(--border-soft)", color: "var(--ink-2)" }}
+                      >
+                        {fmtMetric(metric, matrix.rowTotals.get(sk) ?? 0)}
+                      </td>
+                    </tr>
                   ))}
-                  <th className="num" style={{ borderLeft: "1px solid var(--border-soft)" }}>
-                    Send Σ
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {matrix.senders.map((sk) => (
-                  <tr key={sk}>
+                </tbody>
+                <tfoot>
+                  <tr style={{ borderTop: "1px solid var(--border-soft)" }}>
                     <th scope="row" className="text-left font-semibold">
-                      {endpointLabel(sk)}
+                      Recv Σ
                     </th>
-                    {matrix.receivers.map((rk) => {
-                      const key = `${sk}->${rk}`;
-                      const cell = matrix.cells.get(key);
-                      const selected = selectedCell && `${selectedCell.senderKey}->${selectedCell.receiverKey}` === key;
-                      return (
-                        <td
-                          key={rk}
-                          className="num cursor-pointer transition-colors"
-                          style={{
-                            background: cell ? heatCellBg(cell.intensity) : "transparent",
-                            outline: selected ? "2px solid var(--accent)" : undefined,
-                            outlineOffset: selected ? "-2px" : undefined,
-                            color: cell ? "var(--ink-1)" : "var(--ink-3)",
-                            fontWeight: cell && cell.intensity >= 0.65 ? 700 : 500,
-                          }}
-                          title={
-                            cell
-                              ? `${endpointLabel(sk)} → ${endpointLabel(rk)}: Wire ${fmtBytes(cell.wireBytes)}, Raw ${fmtBytes(cell.rawBytes)}, Time ${fmtMs(cell.timeMs)}, Frames ${fmtNum(cell.frames)}`
-                              : `${endpointLabel(sk)} → ${endpointLabel(rk)}: no recorded edge`
-                          }
-                          onClick={() => cell && setSelectedKey(key)}
-                        >
-                          {cell ? fmtMetric(metric, cell.value) : "·"}
-                        </td>
-                      );
-                    })}
+                    {matrix.receivers.map((rk) => (
+                      <td key={rk} className="num font-semibold" style={{ color: "var(--ink-2)" }}>
+                        {fmtMetric(metric, matrix.colTotals.get(rk) ?? 0)}
+                      </td>
+                    ))}
                     <td
-                      className="num font-semibold"
-                      style={{ borderLeft: "1px solid var(--border-soft)", color: "var(--ink-2)" }}
+                      className="num font-bold"
+                      style={{ borderLeft: "1px solid var(--border-soft)" }}
                     >
-                      {fmtMetric(metric, matrix.rowTotals.get(sk) ?? 0)}
+                      {fmtMetric(metric, matrix.totalVisible)}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr style={{ borderTop: "1px solid var(--border-soft)" }}>
-                  <th scope="row" className="text-left font-semibold">
-                    Recv Σ
-                  </th>
-                  {matrix.receivers.map((rk) => (
-                    <td key={rk} className="num font-semibold" style={{ color: "var(--ink-2)" }}>
-                      {fmtMetric(metric, matrix.colTotals.get(rk) ?? 0)}
-                    </td>
-                  ))}
-                  <td
-                    className="num font-bold"
-                    style={{ borderLeft: "1px solid var(--border-soft)" }}
+                </tfoot>
+              </table>
+            ) : (
+              <div className="flex flex-col">
+                <table className="goose-table mono w-full text-[11px]">
+                  <thead>
+                    <tr>
+                      <th className="text-left" style={{ width: 68 }}>
+                        Worker
+                      </th>
+                      <th className="text-left" style={{ width: 140 }}>
+                        Send Heat
+                      </th>
+                      <th className="num">Send</th>
+                      <th className="text-left" style={{ width: 140 }}>
+                        Recv Heat
+                      </th>
+                      <th className="num">Recv</th>
+                      <th className="text-left">Top Outgoing</th>
+                      <th className="text-left">Top Incoming</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {workerSummary.rows.map((row) => (
+                      <tr key={row.workerKey}>
+                        <th scope="row" className="text-left font-semibold">
+                          {endpointLabel(row.workerKey)}
+                        </th>
+                        <td>
+                          <div className="bar-track" style={{ height: 8 }}>
+                            <div
+                              className="bar-seg"
+                              style={{
+                                width: `${Math.max(row.sendValue > 0 ? 4 : 0, row.sendIntensity * 100)}%`,
+                                background: heatStrokeColor(row.sendIntensity),
+                              }}
+                            />
+                          </div>
+                        </td>
+                        <td
+                          className="num font-semibold"
+                          style={{ background: heatCellBg(row.sendIntensity * 0.85) }}
+                        >
+                          {fmtMetric(metric, row.sendValue)}
+                        </td>
+                        <td>
+                          <div className="bar-track" style={{ height: 8 }}>
+                            <div
+                              className="bar-seg"
+                              style={{
+                                width: `${Math.max(row.recvValue > 0 ? 4 : 0, row.recvIntensity * 100)}%`,
+                                background: heatStrokeColor(row.recvIntensity),
+                              }}
+                            />
+                          </div>
+                        </td>
+                        <td
+                          className="num font-semibold"
+                          style={{ background: heatCellBg(row.recvIntensity * 0.85) }}
+                        >
+                          {fmtMetric(metric, row.recvValue)}
+                        </td>
+                        <td>
+                          {row.topOutgoing ? (
+                            <button
+                              className="cursor-pointer underline decoration-dotted"
+                              onClick={() =>
+                                setSelectedKey(`${row.workerKey}->${row.topOutgoing!.peerKey}`)
+                              }
+                            >
+                              → {endpointLabel(row.topOutgoing.peerKey)} (
+                              {fmtMetric(metric, row.topOutgoing.value)})
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td>
+                          {row.topIncoming ? (
+                            <button
+                              className="cursor-pointer underline decoration-dotted"
+                              onClick={() =>
+                                setSelectedKey(`${row.topIncoming!.peerKey}->${row.workerKey}`)
+                              }
+                            >
+                              ← {endpointLabel(row.topIncoming.peerKey)} (
+                              {fmtMetric(metric, row.topIncoming.value)})
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {workerSummary.topPairs.length > 0 && (
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 px-3 py-2 text-[10.5px]"
+                    style={{ borderTop: "1px solid var(--border-soft)", background: "var(--bg)" }}
                   >
-                    {fmtMetric(metric, matrix.totalVisible)}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
+                    <span className="font-semibold" style={{ color: "var(--ink-3)" }}>
+                      Hottest pairs:
+                    </span>
+                    {workerSummary.topPairs.slice(0, 8).map((cell) => {
+                      const key = `${cell.senderKey}->${cell.receiverKey}`;
+                      const selected =
+                        selectedCell &&
+                        `${selectedCell.senderKey}->${selectedCell.receiverKey}` === key;
+                      return (
+                        <button
+                          key={key}
+                          className="mono cursor-pointer rounded px-1.5 py-0.5"
+                          style={{
+                            background: heatCellBg(cell.intensity),
+                            border: selected
+                              ? "1.5px solid var(--accent)"
+                              : "1px solid var(--border-soft)",
+                          }}
+                          onClick={() => setSelectedKey(key)}
+                        >
+                          {endpointLabel(cell.senderKey)}→{endpointLabel(cell.receiverKey)}{" "}
+                          {fmtMetric(metric, cell.value)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Selected Edge Inspector */}
@@ -241,23 +400,33 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
                 <span className="mono text-[12px] font-bold">
                   {endpointLabel(selectedCell.senderKey)} → {endpointLabel(selectedCell.receiverKey)}
                 </span>
-                <span className="pill">{selectedCell.edgeCount} edge{selectedCell.edgeCount === 1 ? "" : "s"}</span>
+                <span className="pill">
+                  {selectedCell.edgeCount} edge{selectedCell.edgeCount === 1 ? "" : "s"}
+                </span>
               </div>
               <div className="mono grid grid-cols-2 gap-1.5 text-[11px]">
                 <div className="rounded p-1.5" style={{ background: "var(--bg)" }}>
-                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Wire</div>
+                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                    Wire
+                  </div>
                   <div className="font-bold">{fmtBytes(selectedCell.wireBytes)}</div>
                 </div>
                 <div className="rounded p-1.5" style={{ background: "var(--bg)" }}>
-                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Raw</div>
+                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                    Raw
+                  </div>
                   <div className="font-bold">{fmtBytes(selectedCell.rawBytes)}</div>
                 </div>
                 <div className="rounded p-1.5" style={{ background: "var(--bg)" }}>
-                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Frames</div>
+                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                    Frames
+                  </div>
                   <div className="font-bold">{fmtNum(selectedCell.frames)}</div>
                 </div>
                 <div className="rounded p-1.5" style={{ background: "var(--bg)" }}>
-                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>CPU + Wait</div>
+                  <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                    CPU + Wait
+                  </div>
                   <div className="font-bold">{fmtMs(selectedCell.timeMs)}</div>
                 </div>
               </div>
@@ -272,7 +441,9 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
                     const formatted = isNs ? fmtMs(v / 1e6) : isBytes ? fmtBytes(v) : fmtNum(v);
                     return (
                       <div key={k} className="flex items-center justify-between gap-2">
-                        <span className="truncate" style={{ color: "var(--ink-3)" }}>{label}</span>
+                        <span className="truncate" style={{ color: "var(--ink-3)" }}>
+                          {label}
+                        </span>
                         <span className="mono shrink-0 font-semibold">{formatted}</span>
                       </div>
                     );
@@ -320,7 +491,8 @@ export function ShuffleHeatmap({ shuffle }: { shuffle: ShuffleProfileDto }) {
                   {st.byteMaxMean != null ? `${st.byteMaxMean.toFixed(2)}× skew` : "—"}
                 </span>
                 <span className="mono text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-                  p50 {fmtBytes(st.p50BucketBytes)} · max {fmtBytes(st.maxBucketBytes)} ({st.bucketCount} buckets)
+                  p50 {fmtBytes(st.p50BucketBytes)} · max {fmtBytes(st.maxBucketBytes)} (
+                  {st.bucketCount} buckets)
                 </span>
                 <div className="flex flex-wrap items-center gap-1">
                   {st.topBuckets.slice(0, 8).map((b) => (

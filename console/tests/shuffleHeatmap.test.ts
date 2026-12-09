@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildShuffleMatrix,
+  buildWorkerSummary,
   extractExchangeId,
   heatCellBg,
   summarizeShuffle,
@@ -115,4 +116,31 @@ test("heatCellBg stays transparent for zero and intensifies smoothly", () => {
   assert.ok(heatCellBg(0.2).startsWith("rgba(217, 119, 6,"));
   assert.ok(heatCellBg(0.5).startsWith("rgba(234, 88, 12,"));
   assert.ok(heatCellBg(0.95).startsWith("rgba(220, 38, 38,"));
+});
+
+test("buildWorkerSummary aggregates O(N) per-worker send/recv totals and hottest pairs", () => {
+  const s = summarizeShuffle(SAMPLE_SHUFFLE)!;
+  assert.deepEqual(s.byExchange.get("2")?.topPair, {
+    senderKey: "0",
+    receiverKey: "1",
+    wireBytes: 1_500_000,
+  });
+
+  const matrix = buildShuffleMatrix(SAMPLE_SHUFFLE, "wire_bytes", "all");
+  const workers = buildWorkerSummary(matrix);
+  assert.deepEqual(
+    workers.rows.map((r) => r.workerKey),
+    ["0", "1", "2", "shared"],
+  );
+  const w0 = workers.rows.find((r) => r.workerKey === "0")!;
+  assert.equal(w0.sendValue, 2_000_000);
+  assert.equal(w0.recvValue, 0);
+  assert.equal(w0.sendIntensity, 1);
+  assert.deepEqual(w0.topOutgoing, { peerKey: "1", value: 2_000_000 });
+  const w1 = workers.rows.find((r) => r.workerKey === "1")!;
+  assert.equal(w1.recvValue, 2_000_000);
+  assert.equal(w1.recvIntensity, 1);
+  assert.deepEqual(w1.topIncoming, { peerKey: "0", value: 2_000_000 });
+  assert.equal(workers.topPairs[0].value, 2_000_000);
+  assert.equal(workers.topPairs[1].value, 400_000);
 });

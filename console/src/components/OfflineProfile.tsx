@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
 import { ProfileDag } from "./ProfileDag";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
+import { endpointLabel, summarizeShuffle } from "../lib/shuffleHeatmap";
 
 interface Details { operator_id?: string; input_rows?: number; output_rows?: number; pipeline?: number; driver?: number }
 interface Bucket { count: number; states: Record<string, number> }
@@ -554,17 +555,33 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
       {Boolean(report.profile.shuffle.omitted_edge_count) && <p>Detail limit reached. {report.profile.shuffle.omitted_edge_count_estimated ? "Approximately " : ""}{number(report.profile.shuffle.omitted_edge_count)} edge identities contributed to the overflow totals.</p>}
       {report.profile.shuffle.missing_workers.length > 0 && <p>Missing measurements from {report.profile.shuffle.missing_workers.length} workers.</p>}
       {report.profile.shuffle.edges.length === 0 && <p>No shuffle measurements recorded.</p>}
-      {report.profile.shuffle.edges.map(({exchange, sender, receiver, counters}) =>
-        <details key={`${exchange}/${sender}/${receiver}`}>
-          <summary>Exchange {exchange} · worker {sender ?? "shared"} → {receiver ?? "shared"}</summary>
-          <table className="goose-table"><thead><tr><th>Measurement</th><th>Value</th></tr></thead>
-            <tbody>{Object.entries(counters).map(([metric, value]) => {
-              const duration = metric.endsWith("_ns");
-              const label = (duration ? metric.slice(0, -3) : metric).replaceAll("_", " ");
-              return <tr key={metric}><th scope="row">{label}</th><td>{duration ? number(value / 1e6) + " ms" : number(value)}</td></tr>;
-            })}</tbody>
-          </table>
-        </details>)}
+      {(() => {
+        const s = summarizeShuffle(report.profile.shuffle);
+        if (!s || s.exchanges.length === 0) return null;
+        return <table className="goose-table mono">
+          <thead><tr><th>Exchange</th><th className="num">Wire</th><th className="num">Raw</th><th className="num">Ratio</th><th className="num">Edges</th><th>Hottest Pair</th><th className="num">CPU + Wait</th></tr></thead>
+          <tbody>{s.exchanges.map((exId) => {
+            const ex = s.byExchange.get(exId)!;
+            const ratio = ex.wireBytes > 0 && ex.rawBytes > 0 ? `${(ex.rawBytes / ex.wireBytes).toFixed(2)}×` : "—";
+            const top = ex.topPair ? `${endpointLabel(ex.topPair.senderKey)} → ${endpointLabel(ex.topPair.receiverKey)} (${fmtBytes(ex.topPair.wireBytes)})` : "—";
+            return <tr key={exId}><td>Ex {exId}</td><td className="num">{fmtBytes(ex.wireBytes)}</td><td className="num">{fmtBytes(ex.rawBytes)}</td><td className="num">{ratio}</td><td className="num">{number(ex.edgeCount)}</td><td>{top}</td><td className="num">{number(ex.timeMs)} ms</td></tr>;
+          })}</tbody>
+        </table>;
+      })()}
+      {report.profile.shuffle.edges.length > 0 && <details>
+        <summary>Raw edge counters ({number(report.profile.shuffle.edges.length)} recorded edges)</summary>
+        {report.profile.shuffle.edges.map(({exchange, sender, receiver, counters}) =>
+          <details key={`${exchange}/${sender}/${receiver}`}>
+            <summary>Exchange {exchange} · worker {sender ?? "shared"} → {receiver ?? "shared"}</summary>
+            <table className="goose-table"><thead><tr><th>Measurement</th><th>Value</th></tr></thead>
+              <tbody>{Object.entries(counters).map(([metric, value]) => {
+                const duration = metric.endsWith("_ns");
+                const label = (duration ? metric.slice(0, -3) : metric).replaceAll("_", " ");
+                return <tr key={metric}><th scope="row">{label}</th><td>{duration ? number(value / 1e6) + " ms" : number(value)}</td></tr>;
+              })}</tbody>
+            </table>
+          </details>)}
+      </details>}
     </section>}
     <h2>Operators</h2>
     {report.profile && <ProfileDag profile={report.profile} unknownAttributionLabel={unknownAttribution} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
