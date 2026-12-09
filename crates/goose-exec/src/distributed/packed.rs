@@ -95,6 +95,10 @@ pub(super) struct Publisher<'a> {
     buckets: usize,
     bytes: u64,
     reservation: MemoryReservation,
+    staged: Vec<(u16, u64, Vec<u8>)>,
+    staged_bytes: usize,
+    stage_limit: usize,
+    stage_reservation: MemoryReservation,
 }
 
 impl<'a> Publisher<'a> {
@@ -143,6 +147,21 @@ impl<'a> Publisher<'a> {
         } else {
             concurrency = max_concurrency;
         }
+        let requested_stage = store.segment_stage_bytes();
+        let stage_limit = if requested_stage == 0 {
+            0
+        } else if pool.is_bounded() {
+            let capped = requested_stage
+                .min(pool.limit_bytes() / 8)
+                .min(pool.available_bytes() / 4);
+            if capped >= block.saturating_mul(2) {
+                capped
+            } else {
+                0
+            }
+        } else {
+            requested_stage
+        };
         let fragment = u32::try_from(fragment)
             .map_err(|_| DistributedError::internal("Invalid shuffle fragment"))?;
         Ok(Self {
@@ -160,9 +179,64 @@ impl<'a> Publisher<'a> {
             buckets,
             bytes: 0,
             reservation,
+            staged: Vec::new(),
+            staged_bytes: 0,
+            stage_limit,
+            stage_reservation: MemoryReservation::new(Some(pool.clone()), "Packed shuffle staging"),
         })
     }
     pub(super) fn append(
+        &mut self,
+        bucket: u16,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), DistributedError> {
+        let len = u32::try_from(bytes.len())
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or_else(|| DistributedError::internal("Invalid shuffle frame length"))?;
+        let len_usize = len as usize;
+        let chunk_charge = len_usize.saturating_add(size_of::<(u16, u64, Vec<u8>)>());
+        if self.stage_limit == 0 || chunk_charge >= self.stage_limit {
+            self.flush_staged()?;
+            return self.write_chunk(bucket, seq, bytes);
+        }
+        if self.staged_bytes.saturating_add(chunk_charge) > self.stage_limit
+            && !self.staged.is_empty()
+        {
+            self.flush_staged()?;
+        }
+        let bytes = bytes.into_boxed_slice().into_vec();
+        if self.stage_reservation.try_grow(chunk_charge).is_err() {
+            self.flush_staged()?;
+            return self.write_chunk(bucket, seq, bytes);
+        }
+        self.staged.push((bucket, seq, bytes));
+        self.staged_bytes = self.staged_bytes.saturating_add(chunk_charge);
+        if self.staged_bytes >= self.stage_limit {
+            self.flush_staged()?;
+        }
+        Ok(())
+    }
+    fn flush_staged(&mut self) -> Result<(), DistributedError> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let mut batch = std::mem::take(&mut self.staged);
+        self.staged_bytes = 0;
+        batch.sort_unstable_by_key(|(b, s, _)| (*b, *s));
+        for (bucket, seq, bytes) in batch {
+            let chunk_charge = bytes.len().saturating_add(size_of::<(u16, u64, Vec<u8>)>());
+            self.stage_reservation.shrink(chunk_charge);
+            if let Err(err) = self.write_chunk(bucket, seq, bytes) {
+                self.stage_reservation.clear();
+                return Err(err);
+            }
+        }
+        self.stage_reservation.clear();
+        Ok(())
+    }
+    fn write_chunk(
         &mut self,
         bucket: u16,
         seq: u64,
@@ -218,6 +292,8 @@ impl<'a> Publisher<'a> {
         Ok(())
     }
     pub(super) fn finish(mut self) -> Result<SealedSegment, DistributedError> {
+        self.flush_staged()?;
+        drop(self.stage_reservation);
         self.records.sort_unstable_by_key(|&(b, s, _, _)| (b, s));
         let directory = (self.buckets + 1) * 8;
         let mut index = Vec::with_capacity(HEADER + directory + self.records.len() * ENTRY);
@@ -606,6 +682,196 @@ mod tests {
         drop(seg);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(51).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct StagedShuffleStore {
+        inner: Arc<dyn ShuffleStore>,
+        block_bytes: usize,
+        stage_bytes: usize,
+    }
+
+    impl ShuffleStore for StagedShuffleStore {
+        fn segment_block_bytes(&self) -> usize {
+            self.block_bytes
+        }
+        fn segment_upload_concurrency(&self) -> usize {
+            4
+        }
+        fn segment_stage_bytes(&self) -> usize {
+            self.stage_bytes
+        }
+        fn segment_writer(
+            &self,
+            id: ShuffleSegmentId,
+        ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, goose_io::IoError> {
+            self.inner.segment_writer(id)
+        }
+        fn publish(
+            &self,
+            id: ShuffleSegmentId,
+            index: Vec<u8>,
+            completion: Vec<u8>,
+        ) -> exn::Result<(), goose_io::IoError> {
+            self.inner.publish(id, index, completion)
+        }
+        fn completion(
+            &self,
+            id: ShuffleSegmentId,
+            max_bytes: usize,
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            self.inner.completion(id, max_bytes)
+        }
+        fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, goose_io::IoError> {
+            self.inner.segment_index_len(id)
+        }
+        fn segment_range(
+            &self,
+            id: ShuffleSegmentId,
+            index: bool,
+            start: u64,
+            len: usize,
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            self.inner.segment_range(id, index, start, len)
+        }
+        fn cleanup_job(&self, job: u64) -> exn::Result<(), goose_io::IoError> {
+            self.inner.cleanup_job(job)
+        }
+    }
+
+    #[test]
+    fn bucket_sorted_staging_lays_out_interleaved_chunks_contiguously() {
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-stage-{}", goose_io::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        // 8 KiB stage limit fits the entire interleaved segment (4 buckets x 4 seqs x 256 B = 4
+        // KiB).
+        let store: Arc<dyn ShuffleStore> = Arc::new(StagedShuffleStore {
+            inner,
+            block_bytes: 1024,
+            stage_bytes: 8192,
+        });
+        let pool = MemoryPool::unbounded();
+        let mut writer = Publisher::open(&store, 52, 1, 0, 4, &pool).unwrap();
+        // Append chunks in interleaved round-robin order across buckets 0..4.
+        for seq in 0..4u64 {
+            for b in (0..4u16).rev() {
+                writer
+                    .append(b, seq, vec![(b as u8).wrapping_mul(16) + seq as u8; 256])
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+
+        let seg = Segment::open(
+            &store,
+            52,
+            ChunkRun {
+                attempt: 1,
+                fragment: 0,
+                bucket: 0,
+                count: 4,
+            },
+            &pool,
+        )
+        .unwrap();
+        // Verify all 4 buckets are laid out contiguously in strict (bucket, seq) offset order
+        // with zero inter-chunk gaps.
+        let mut expected_offset = 0u64;
+        for b in 0..4u16 {
+            let run = ChunkRun {
+                attempt: 1,
+                fragment: 0,
+                bucket: b,
+                count: 4,
+            };
+            for seq in 0..4u64 {
+                let ext = seg.extent(run, seq).unwrap();
+                assert_eq!(ext.start, expected_offset);
+                assert_eq!(ext.end, expected_offset + 256);
+                let got = seg.read(&[ext], &pool).unwrap();
+                assert_eq!(&*got[0], &vec![(b as u8).wrapping_mul(16) + seq as u8; 256]);
+                expected_offset += 256;
+            }
+        }
+        drop(seg);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(52).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bucket_sorted_staging_falls_back_cleanly_under_memory_pressure() {
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-stage-oom-{}", goose_io::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let store: Arc<dyn ShuffleStore> = Arc::new(StagedShuffleStore {
+            inner,
+            block_bytes: 1024,
+            stage_bytes: 16 * 1024,
+        });
+        let pool = MemoryPool::new(128 * 1024);
+        let mut writer = Publisher::open(&store, 53, 1, 0, 4, &pool).unwrap();
+        // Pin almost all remaining pool headroom while writing so staging must gracefully flush
+        // and stream directly instead of failing with MemoryLimitExceeded.
+        let mut pressure = MemoryReservation::new(Some(pool.clone()), "pressure");
+        let pin = pool.available_bytes().saturating_sub(4096);
+        pressure.try_grow(pin).unwrap();
+        for seq in 0..6u64 {
+            for b in 0..4u16 {
+                writer
+                    .append(b, seq, vec![b as u8 ^ seq as u8; 512])
+                    .unwrap();
+            }
+        }
+        drop(pressure);
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+
+        let read_pool = MemoryPool::unbounded();
+        let seg = Segment::open(
+            &store,
+            53,
+            ChunkRun {
+                attempt: 1,
+                fragment: 0,
+                bucket: 2,
+                count: 6,
+            },
+            &read_pool,
+        )
+        .unwrap();
+        for seq in 0..6u64 {
+            let ext = seg
+                .extent(
+                    ChunkRun {
+                        attempt: 1,
+                        fragment: 0,
+                        bucket: 2,
+                        count: 6,
+                    },
+                    seq,
+                )
+                .unwrap();
+            let got = seg.read(&[ext], &read_pool).unwrap();
+            assert_eq!(&*got[0], &vec![2u8 ^ seq as u8; 512]);
+        }
+        drop(seg);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(53).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

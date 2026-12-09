@@ -357,6 +357,14 @@ impl ShuffleStore for OpenDalShuffleStore {
         }
     }
 
+    fn segment_stage_bytes(&self) -> usize {
+        if crate::opendal_store::is_local_location(&self.root_uri) {
+            0
+        } else {
+            32 << 20
+        }
+    }
+
     fn segment_writer(
         &self,
         id: ShuffleSegmentId,
