@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
 import { ProfileDag } from "./ProfileDag";
+import { ShuffleHeatmap } from "./ShuffleHeatmap";
 
 interface Details { operator_id?: string; input_rows?: number; output_rows?: number; pipeline?: number; driver?: number }
 interface Bucket { count: number; states: Record<string, number> }
@@ -548,6 +549,7 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
       {report.profile.shuffle.truncated && <p>Profile detail was truncated to fit its size budget.</p>}
       {Boolean(report.profile.shuffle.stages?.length) && <><h2>Fragment task durations</h2>{report.profile.shuffle.stages?.map(stage=><StageTails key={stage.stage} stage={stage}/>)}</>}
       <h2>Shuffle exchanges</h2>
+      <ShuffleHeatmap shuffle={report.profile.shuffle} />
       {report.profile.shuffle.prior_attempt_missing && <p>Shuffle CPU is incomplete because an earlier query attempt was discarded.</p>}
       {Boolean(report.profile.shuffle.omitted_edge_count) && <p>Detail limit reached. {report.profile.shuffle.omitted_edge_count_estimated ? "Approximately " : ""}{number(report.profile.shuffle.omitted_edge_count)} edge identities contributed to the overflow totals.</p>}
       {report.profile.shuffle.missing_workers.length > 0 && <p>Missing measurements from {report.profile.shuffle.missing_workers.length} workers.</p>}

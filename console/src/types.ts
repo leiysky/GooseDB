@@ -221,8 +221,19 @@ export interface TaskStage {
   buckets?: {row_max_mean: number | null; byte_max_mean: number | null; rows: TaskDistribution; bytes: TaskDistribution; largest_by_bytes: [number,number,number][]} | null;
 }
 
+export interface ShuffleProfileDto {
+  stages?: TaskStage[];
+  truncated?: boolean;
+  edges: ShuffleEdge[];
+  missing_workers: string[];
+  omitted_edge_count?: number;
+  omitted_edge_count_estimated?: boolean;
+  omitted_counters?: Record<string, number>;
+  prior_attempt_missing?: boolean;
+}
+
 export interface ProfileNodeDto {
-  shuffle?: { stages?: TaskStage[]; truncated?: boolean; edges: ShuffleEdge[]; missing_workers: string[]; omitted_edge_count?: number; omitted_edge_count_estimated?: boolean; prior_attempt_missing?: boolean };
+  shuffle?: ShuffleProfileDto;
   local_operator_ids?: string[];
   operator: string;
   metrics: MetricsDto;

@@ -1,6 +1,7 @@
 import {
   Flame,
   GitBranch,
+  Grid3x3,
   Layers,
   Maximize2,
   Scan,
@@ -10,7 +11,9 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { fmtBytes, fmtMs, fmtNum, tokenizePlan, tokenizeSql } from "../lib/format";
+import { extractExchangeId, heatStrokeColor, summarizeShuffle } from "../lib/shuffleHeatmap";
 import type { JobRecord, ProfileNodeDto, RboTraceDto } from "../types";
+import { ShuffleHeatmap } from "./ShuffleHeatmap";
 
 export function HighlightedSql({ sql, wrap = true }: { sql: string; wrap?: boolean }) {
   const spans = tokenizeSql(sql);
@@ -490,7 +493,7 @@ export function ProfileDag({
   job?: JobRecord | null;
   running?: boolean;
 }) {
-  const [viewMode, setViewMode] = useState<"graph" | "flame" | "table" | "fragments">("graph");
+  const [viewMode, setViewMode] = useState<"graph" | "flame" | "table" | "fragments" | "shuffle">("graph");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [sortKey, setSortKey] = useState<"self" | "wall" | "rows" | "bytes">("self");
@@ -500,6 +503,15 @@ export function ProfileDag({
   const panOriginRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
 
   const model = useMemo(() => (profile ? buildProfileModel(profile) : null), [profile]);
+  const shuffleSummary = useMemo(() => summarizeShuffle(profile?.shuffle), [profile?.shuffle]);
+  const maxExchangeWire = useMemo(() => {
+    if (!shuffleSummary) return 0;
+    let m = 0;
+    for (const ex of shuffleSummary.byExchange.values()) {
+      if (ex.wireBytes > m) m = ex.wireBytes;
+    }
+    return m;
+  }, [shuffleSummary]);
   const fragmentCount = job?.progress?.fragment_attempts?.length ?? 0;
 
   const fitToScreen = useCallback(() => {
@@ -599,6 +611,15 @@ export function ProfileDag({
             </button>
           )}
           {model.totalBytes > 0 && <span className="pill info">Scan {fmtBytes(model.totalBytes)}</span>}
+          {shuffleSummary && (
+            <button
+              className="pill warn cursor-pointer"
+              onClick={() => setViewMode("shuffle")}
+              title="Click to open Shuffle Heatmap"
+            >
+              Shuffle {fmtBytes(shuffleSummary.totalWireBytes)}
+            </button>
+          )}
           {model.totalPrunedRgs > 0 && (
             <span className="pill accent">{fmtNum(model.totalPrunedRgs)} RGs pruned</span>
           )}
@@ -653,6 +674,12 @@ export function ProfileDag({
               <Layers size={11} />
               Fragments{fragmentCount > 0 ? ` (${fragmentCount})` : ""}
             </button>
+            {shuffleSummary && (
+              <button className={viewMode === "shuffle" ? "active" : ""} onClick={() => setViewMode("shuffle")}>
+                <Grid3x3 size={11} />
+                Shuffle
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -730,32 +757,51 @@ export function ProfileDag({
                         const midY = (y1 + y2) / 2;
                         const d = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
                         const rows = child.node.metrics.rows_out;
-                        const strokeW = rows > 100_000 ? 2.6 : rows > 1_000 ? 2.0 : 1.5;
+                        const exId = extractExchangeId(child.node.operator);
+                        const exStats = exId && shuffleSummary ? shuffleSummary.byExchange.get(exId) : undefined;
+                        const heatIntensity =
+                          exStats && maxExchangeWire > 0 ? exStats.wireBytes / maxExchangeWire : 0;
+                        const strokeW = exStats
+                          ? 2.2 + heatIntensity * 2.2
+                          : rows > 100_000
+                            ? 2.6
+                            : rows > 1_000
+                              ? 2.0
+                              : 1.5;
                         const labelX = (x1 + x2) / 2;
                         const labelY = midY;
                         const activeEdge = effectiveSelectedId === en.id || effectiveSelectedId === cid;
+                        const edgeStroke = exStats
+                          ? heatStrokeColor(heatIntensity)
+                          : activeEdge
+                            ? "var(--border)"
+                            : "var(--border-soft)";
+                        const badgeText = exStats
+                          ? `${fmtNum(rows)} · ${fmtBytes(exStats.wireBytes)}`
+                          : `${fmtNum(rows)} rows`;
+                        const badgeW = Math.max(76, badgeText.length * 6.4 + 14);
                         return (
                           <g key={`${en.id}-${cid}`}>
                             <path
                               d={d}
                               fill="none"
-                              stroke={activeEdge ? "var(--border)" : "var(--border-soft)"}
+                              stroke={edgeStroke}
                               strokeWidth={activeEdge ? strokeW + 0.6 : strokeW}
                             />
                             {/* Upward flow arrow into parent */}
                             <polygon
                               points={`${x2},${y2} ${x2 - 4.5},${y2 + 7} ${x2 + 4.5},${y2 + 7}`}
-                              fill={activeEdge ? "var(--border)" : "var(--ink-muted)"}
+                              fill={exStats ? edgeStroke : activeEdge ? "var(--border)" : "var(--ink-muted)"}
                             />
-                            {/* Row count badge on edge */}
+                            {/* Row / shuffle byte badge on edge */}
                             <rect
-                              x={labelX - 38}
+                              x={labelX - badgeW / 2}
                               y={labelY - 10}
-                              width={76}
+                              width={badgeW}
                               height={18}
                               rx="4"
                               fill="var(--surface)"
-                              stroke="var(--border-soft)"
+                              stroke={exStats ? edgeStroke : "var(--border-soft)"}
                             />
                             <text
                               x={labelX}
@@ -766,7 +812,7 @@ export function ProfileDag({
                               fontWeight="600"
                               fontFamily="var(--font-mono)"
                             >
-                              {fmtNum(rows)} rows
+                              {badgeText}
                             </text>
                           </g>
                         );
@@ -849,9 +895,13 @@ export function ProfileDag({
                         >
                           <span>{fmtNum(m.rows_out)} rows</span>
                           <span>
-                            {m.bytes_scanned > 0
-                              ? fmtBytes(m.bytes_scanned)
-                              : `${fmtNum(m.morsels_processed)} morsels`}
+                            {(() => {
+                              if (m.bytes_scanned > 0) return fmtBytes(m.bytes_scanned);
+                              const exId = extractExchangeId(en.node.operator);
+                              const exStats = exId && shuffleSummary ? shuffleSummary.byExchange.get(exId) : undefined;
+                              if (exStats) return `Shuffle ${fmtBytes(exStats.wireBytes)}`;
+                              return `${fmtNum(m.morsels_processed)} morsels`;
+                            })()}
                           </span>
                         </div>
                       </button>
@@ -1000,6 +1050,12 @@ export function ProfileDag({
         )}
 
         {viewMode === "fragments" && <FragmentAttemptsTable job={job} />}
+
+        {viewMode === "shuffle" && profile.shuffle && (
+          <div className="min-w-0 flex-1 overflow-auto">
+            <ShuffleHeatmap shuffle={profile.shuffle} />
+          </div>
+        )}
       </div>
     </div>
   );
