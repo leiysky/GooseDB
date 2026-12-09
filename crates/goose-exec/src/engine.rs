@@ -504,6 +504,7 @@ fn finish_physical_profile(
         task_tails: None,
         missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
+        query_timing: None,
         root: Some(profile_node),
         sink_summary,
         peak_memory_bytes: memory_pool.peak_bytes() as u64,

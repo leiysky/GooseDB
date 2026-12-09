@@ -125,8 +125,20 @@ pub struct StageMemoryDto {
     pub effective_bytes: std::collections::BTreeSet<Option<u64>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueryTimingDto {
+    pub planning_ns: u64,
+    pub open_job_ns: u64,
+    pub final_stage_ns: u64,
+    pub result_collect_ns: u64,
+    pub clear_job_ns: u64,
+    pub post_exec_ns: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_timing_ns: Option<QueryTimingDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_memory: Vec<StageMemoryDto>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -267,6 +279,14 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
 pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNodeDto> {
     let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
     let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
+    root.query_timing_ns = profile.query_timing.map(|t| QueryTimingDto {
+        planning_ns: t.planning_ns,
+        open_job_ns: t.open_job_ns,
+        final_stage_ns: t.final_stage_ns,
+        result_collect_ns: t.result_collect_ns,
+        clear_job_ns: t.clear_job_ns,
+        post_exec_ns: t.post_exec_ns,
+    });
     for stage in &profile.stage_telemetry {
         let mut reports = stage
             .worker_samples
@@ -339,6 +359,7 @@ fn build_profile_tree(
         }
     }
     ProfileNodeDto {
+        query_timing_ns: None,
         stage_memory: Vec::new(),
         omitted_stage_memory_count: 0,
         shuffle: None,

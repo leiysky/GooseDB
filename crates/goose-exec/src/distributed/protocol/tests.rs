@@ -858,6 +858,17 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
                     span_ns: 8,
                     last_driver: 3,
                 }),
+                worker_wall_ns: 30,
+                breakdown: goose_ir::task_path::RestBreakdown {
+                    rpc_overhead_ns: 0,
+                    stage_setup_ns: 2,
+                    scan_io_ns: 3,
+                    pool_queue_wait_ns: 4,
+                    os_off_cpu_ns: 1,
+                    exchange_finish_ns: 3,
+                    residual_ns: 0,
+                },
+                first_frame_ns: Some(9),
             }),
             progress: Default::default(),
             batches_bytes: vec![],
@@ -893,7 +904,18 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
                 skew: Some(goose_ir::task_path::DriverSkew {
                     span_ns: 8,
                     last_driver: 3
-                })
+                }),
+                worker_wall_ns: 30,
+                breakdown: goose_ir::task_path::RestBreakdown {
+                    rpc_overhead_ns: 0,
+                    stage_setup_ns: 2,
+                    scan_io_ns: 3,
+                    pool_queue_wait_ns: 4,
+                    os_off_cpu_ns: 1,
+                    exchange_finish_ns: 3,
+                    residual_ns: 0,
+                },
+                first_frame_ns: Some(9),
             })
         );
         assert_eq!(effective_memory_limit_bytes, Some(128 << 20));

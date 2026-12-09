@@ -380,6 +380,23 @@ pub struct StageExecutionSummary {
     pub worker_samples: Vec<WorkerStageSample>,
 }
 
+/// Query-level coordinator/control timing breakdown for comparing single-node vs cluster overhead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryTiming {
+    /// SQL parse, logical/RBO/CBO optimization, routing, physical planning, and local admission.
+    pub planning_ns: u64,
+    /// Distributed OpenJob RPC fan-out prior to first stage dispatch.
+    pub open_job_ns: u64,
+    /// Coordinator wall duration of the root/final stage (`outgoing.is_none()`).
+    pub final_stage_ns: u64,
+    /// Root stage result decoding / collection outside worker execution.
+    pub result_collect_ns: u64,
+    /// Distributed ClearJob RPC fan-out and shuffle counter merge.
+    pub clear_job_ns: u64,
+    /// Post-execution profile finalization and plan string rendering inside query wall_ms.
+    pub post_exec_ns: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionProfile {
     /// None if the query did not request a distributed shuffle profile.
@@ -387,6 +404,7 @@ pub struct ExecutionProfile {
     pub task_tails: Option<tails::TaskTails>,
     pub missing_shuffle_workers: Vec<String>,
     pub total_wall_ns: u64,
+    pub query_timing: Option<QueryTiming>,
     pub root: Option<ExecutionProfileNode>,
     pub sink_summary: Option<goose_vector::SinkCommitInfo>,
     pub peak_memory_bytes: u64,

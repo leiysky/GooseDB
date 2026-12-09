@@ -354,6 +354,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         .iter()
         .map(|&(slot, _)| (slot, KeyRange::default()))
         .collect();
+    let mut _finish_wait = None;
     let result = std::thread::scope(|scope| {
         let failed = &failed;
         let error = &error;
@@ -428,6 +429,9 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             });
         }
         let r = produce(&shuffle);
+        _finish_wait = Some(goose_ir::task_path::wait(
+            goose_ir::task_path::Wait::ExchangeFinish,
+        ));
         if let Err(e) = &r {
             record_shuffle_error(error, failed, DistributedError::from_exec_value(e));
         }

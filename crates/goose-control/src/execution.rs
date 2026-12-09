@@ -1127,7 +1127,8 @@ impl ControlPlane {
             } else {
                 None
             };
-            let (batches, profile) = self
+            let planning_ns = t0.elapsed().as_nanos() as u64;
+            let (batches, mut profile) = self
                 .coordinator
                 .execute_plan_with_output(
                     &phys_plan,
@@ -1148,12 +1149,14 @@ impl ControlPlane {
                     };
                     self.map_worker_exec_error(err, workers, evicted_workers)
                 })?;
+            profile.query_timing.get_or_insert_default().planning_ns = planning_ns;
             (
                 batches,
                 profile,
                 output.and_then(|_| self.jobs.emitted_rows(query_id)),
             )
         };
+        let post_exec_t0 = fastant::Instant::now();
         if let Some(commit) = &staged_commit {
             if let Some(error) = commit.refresh_error.lock().take() {
                 return Err(error);
@@ -1168,6 +1171,10 @@ impl ControlPlane {
             profile.sink_summary = Some(info);
         }
         let (logical_tree, opt_tree, phys_tree) = render_plans();
+        let control_post_ns = post_exec_t0.elapsed().as_nanos() as u64;
+        if let Some(timing) = profile.query_timing.as_mut() {
+            timing.post_exec_ns = timing.post_exec_ns.saturating_add(control_post_ns);
+        }
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let bytes_scanned = aggregate_bytes_scanned(&profile);
         let pruned_row_groups = profile.aggregate_pruned_row_groups();

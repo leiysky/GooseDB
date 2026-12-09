@@ -54,10 +54,27 @@ fn distribution(d: &Distribution) -> Value {
            "approximate":d.approximate()})
 }
 
+fn rest_breakdown(b: goose_ir::task_path::RestBreakdown) -> Value {
+    json!({
+        "rpc_overhead_ns": b.rpc_overhead_ns,
+        "stage_setup_ns": b.stage_setup_ns,
+        "scan_io_ns": b.scan_io_ns,
+        "pool_queue_wait_ns": b.pool_queue_wait_ns,
+        "os_off_cpu_ns": b.os_off_cpu_ns,
+        "exchange_finish_ns": b.exchange_finish_ns,
+        "residual_ns": b.residual_ns,
+    })
+}
+
 fn attempt(a: &Attempt) -> Value {
-    json!({"attempt":a.id.map(|id|id.to_string()),"shard":a.shard,"worker":a.worker,"replay":a.replay,
+    let mut obj = json!({"attempt":a.id.map(|id|id.to_string()),"shard":a.shard,"worker":a.worker,"replay":a.replay,
         "start_ns":a.start_ns,"end_ns":a.end_ns,"wall_ns":a.wall(),"input_rows":a.input_rows,"success":a.success,"phase_ns":a.parts,
-        "driver_skew_ns":a.skew.map(|s|s.span_ns), "slowest_driver":a.skew.map(|s|s.last_driver)})
+        "rest_breakdown":rest_breakdown(a.rest_breakdown),
+        "driver_skew_ns":a.skew.map(|s|s.span_ns), "slowest_driver":a.skew.map(|s|s.last_driver)});
+    if let Some(ttff) = a.first_frame_ns {
+        obj["first_frame_ns"] = ttff.into();
+    }
+    obj
 }
 
 fn stage_row(id: u64, stage: &TaskStage, tails: &TaskTails) -> Value {
@@ -69,11 +86,25 @@ fn stage_row(id: u64, stage: &TaskStage, tails: &TaskTails) -> Value {
                "row_max_mean":b.rows.max_mean(),"byte_max_mean":b.bytes.max_mean(),
                "largest_by_bytes":b.largest_bytes})
         });
-    json!({"stage":id.to_string(),"exchange":stage.exchange.map(|e|e.to_string()),"wall_ns":distribution(&stage.elapsed),
+    let mut row = json!({"stage":id.to_string(),"exchange":stage.exchange.map(|e|e.to_string()),"is_root":stage.is_root,"wall_ns":distribution(&stage.elapsed),
            "max_p50":stage.max_p50(),"long_tail":stage.long_tail(),"evidence":stage.evidence(),
            "input_rows":distribution(&stage.inputs),"failures":stage.failures,"replays":stage.replays,
-           "phase_ns":stage.parts.each_ref().map(distribution),"unobserved_fraction":stage.unobserved_fraction(),
-           "slowest":stage.slowest.iter().map(attempt).collect::<Vec<_>>(),"buckets":buckets,"truncated":stage.detail_limited})
+           "phase_ns":stage.parts.each_ref().map(distribution),
+           "rest_breakdown":{
+               "rpc_overhead_ns":distribution(&stage.rest_breakdown[0]),
+               "stage_setup_ns":distribution(&stage.rest_breakdown[1]),
+               "scan_io_ns":distribution(&stage.rest_breakdown[2]),
+               "pool_queue_wait_ns":distribution(&stage.rest_breakdown[3]),
+               "os_off_cpu_ns":distribution(&stage.rest_breakdown[4]),
+               "exchange_finish_ns":distribution(&stage.rest_breakdown[5]),
+               "residual_ns":distribution(&stage.rest_breakdown[6]),
+           },
+           "unobserved_fraction":stage.unobserved_fraction(),
+           "slowest":stage.slowest.iter().map(attempt).collect::<Vec<_>>(),"buckets":buckets,"truncated":stage.detail_limited});
+    if stage.first_frame.n > 0 {
+        row["first_frame_ns"] = distribution(&stage.first_frame);
+    }
+    row
 }
 
 pub(super) fn collect(profile: &mut ShuffleProfileDto, tails: &TaskTails) {
@@ -187,6 +218,11 @@ mod tests {
                 start_ns: 10,
                 end_ns: 16,
                 parts: [2, 1, 1, 1, 1, 0],
+                rest_breakdown: goose_ir::task_path::RestBreakdown {
+                    residual_ns: 1,
+                    ..Default::default()
+                },
+                first_frame_ns: None,
                 skew: None,
                 success: true,
                 input_rows: Some(u64::MAX),
@@ -237,5 +273,74 @@ mod tests {
             .edges
             .iter()
             .all(|e| e.counters.len() == counts.len()));
+    }
+
+    #[test]
+    fn query_timing_rest_breakdown_and_ttff_serialize_cleanly() {
+        let mut tails = TaskTails::default();
+        let mut stage = TaskStage {
+            exchange: None,
+            is_root: true,
+            ..Default::default()
+        };
+        let bd = goose_ir::task_path::RestBreakdown {
+            rpc_overhead_ns: 100,
+            stage_setup_ns: 20,
+            scan_io_ns: 30,
+            pool_queue_wait_ns: 40,
+            os_off_cpu_ns: 15,
+            exchange_finish_ns: 5,
+            residual_ns: 2,
+        };
+        let rest_sum: u64 = bd.as_array().into_iter().sum();
+        let att = Attempt {
+            id: Some(1),
+            shard: 0,
+            worker: "127.0.0.1:9001".into(),
+            start_ns: 10,
+            end_ns: 10 + 50 + rest_sum,
+            input_rows: Some(10),
+            success: true,
+            replay: false,
+            parts: [40, 10, 0, 0, rest_sum, 0],
+            rest_breakdown: bd,
+            first_frame_ns: Some(77),
+            skew: None,
+        };
+        stage.slowest = vec![att.clone()];
+        stage.detail = vec![att];
+        tails.stages.insert(1, stage);
+        let profile = ExecutionProfile {
+            root: Some(ExecutionProfileNode {
+                kind: ProfileOperatorKind::Other,
+                rf_meta: Default::default(),
+                metrics: Default::default(),
+                children: Vec::new(),
+                operator: "Root".into(),
+            }),
+            query_timing: Some(goose_exec::metrics::QueryTiming {
+                planning_ns: 1_000,
+                open_job_ns: 200,
+                final_stage_ns: 500,
+                result_collect_ns: 50,
+                clear_job_ns: 150,
+                post_exec_ns: 25,
+            }),
+            task_tails: Some(tails),
+            shuffle: Some(ShuffleProfile::default()),
+            ..Default::default()
+        };
+        let root = crate::execution_profile_to_dto(&profile).unwrap();
+        let qt = root.query_timing_ns.expect("query_timing_ns present");
+        assert_eq!(qt.planning_ns, 1_000);
+        assert_eq!(qt.clear_job_ns, 150);
+        let st = &root.shuffle.unwrap().stages[0];
+        assert_eq!(st["is_root"], true);
+        assert!(st["rest_breakdown"].is_object());
+        let att = &st["details"][0];
+        assert_eq!(att["first_frame_ns"], 77);
+        let bd_json = att["rest_breakdown"].as_object().unwrap();
+        let sum: u64 = bd_json.values().map(|v| v.as_u64().unwrap()).sum();
+        assert_eq!(sum, att["phase_ns"][4].as_u64().unwrap());
     }
 }

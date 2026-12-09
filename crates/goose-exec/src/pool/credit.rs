@@ -91,10 +91,16 @@ pub(crate) fn wait_for_credit(
 ) -> Result<bool, crate::distributed::DistributedError> {
     CURRENT.with_borrow(|slot| match slot {
         None => Ok(false),
-        Some(c) if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) => Ok(true),
-        Some(_) => Err(crate::distributed::DistributedError::cancelled(
-            "Shuffle driver stopped",
-        )),
+        Some(c) => {
+            let _wait = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::Credit);
+            if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) {
+                Ok(true)
+            } else {
+                Err(crate::distributed::DistributedError::cancelled(
+                    "Shuffle driver stopped",
+                ))
+            }
+        }
     })
 }
 
@@ -107,6 +113,7 @@ pub(crate) fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecEr
             } else if c.pool.state.contended()
                 && c.start.get().elapsed().as_nanos() >= u128::from(DEFAULT_CPU_QUANTUM_NS)
             {
+                let _queue = goose_ir::task_path::wait(goose_ir::task_path::Wait::PoolQueue);
                 c.suspend(Event::Ready)
             } else {
                 true
@@ -128,6 +135,7 @@ pub(crate) fn run<T: Send>(
     let pipeline = goose_ir::timeline::pipeline_id();
     let path = goose_ir::task_path::Fork::detach(count);
     let branch = path.branch();
+    let detach_ns = branch.now_ns();
     let pool = MorselThreadPool::global();
     let host = goose_ir::GlobalContext::current();
     let tenant = goose_ir::TenantTag::current();
@@ -170,6 +178,14 @@ pub(crate) fn run<T: Send>(
                             "Shuffle driver stopped before admission",
                         )
                         .into());
+                    }
+                    if driver == 0 {
+                        if let (Some(start), Some(now)) = (detach_ns, branch.now_ns()) {
+                            branch.add_wait(
+                                goose_ir::task_path::Wait::PoolQueue,
+                                now.saturating_sub(start),
+                            );
+                        }
                     }
                     CURRENT.set(Some(continuation.clone()));
                     let result =

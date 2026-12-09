@@ -1466,6 +1466,7 @@ impl ExchangeBatchStream for CommittedStream {
                         }
                     }
                     if cur.in_flight > 0 || cur.prefetch_in_flight > 0 {
+                        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
                         inner
                             .cv
                             .wait_for(&mut cur, std::time::Duration::from_millis(5));
@@ -1616,6 +1617,73 @@ impl ExchangeBatchStream for CommittedStream {
     }
 }
 
+struct TtffExchangeStream {
+    inner: Arc<dyn crate::engine::ExchangeBatchStream>,
+    stage_ttff_ns: Arc<AtomicU64>,
+    first_poll: std::sync::OnceLock<fastant::Instant>,
+    recorded: AtomicBool,
+}
+
+impl TtffExchangeStream {
+    fn wrap(
+        inner: Arc<dyn crate::engine::ExchangeBatchStream>,
+        stage_ttff_ns: Option<&Arc<AtomicU64>>,
+    ) -> Arc<dyn crate::engine::ExchangeBatchStream> {
+        let Some(slot) = stage_ttff_ns else {
+            return inner;
+        };
+        Arc::new(Self {
+            inner,
+            stage_ttff_ns: Arc::clone(slot),
+            first_poll: std::sync::OnceLock::new(),
+            recorded: AtomicBool::new(false),
+        })
+    }
+
+    #[inline]
+    fn finish_ttff(&self, start: &fastant::Instant) {
+        if self
+            .recorded
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let elapsed = start.elapsed().as_nanos().min(u128::from(u64::MAX - 1)) as u64;
+            self.stage_ttff_ns
+                .fetch_max(elapsed.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+}
+
+impl crate::engine::ExchangeBatchStream for TtffExchangeStream {
+    fn input_signal(&self) -> Option<&Arc<crate::pool::DriverSignal>> {
+        self.inner.input_signal()
+    }
+
+    fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+        let start = (!self.recorded.load(Ordering::Acquire))
+            .then(|| self.first_poll.get_or_init(fastant::Instant::now));
+        let res = self.inner.next_batch();
+        if let (Some(start), Ok(_)) = (start, &res) {
+            self.finish_ttff(start);
+        }
+        res
+    }
+
+    fn poll_batch(&self) -> exn::Result<std::task::Poll<Option<RowVector>>, ExecError> {
+        let start = (!self.recorded.load(Ordering::Acquire))
+            .then(|| self.first_poll.get_or_init(fastant::Instant::now));
+        let res = self.inner.poll_batch();
+        if let (Some(start), Ok(std::task::Poll::Ready(_))) = (start, &res) {
+            self.finish_ttff(start);
+        }
+        res
+    }
+
+    fn take_spill_stats(&self) -> (u64, u64) {
+        self.inner.take_spill_stats()
+    }
+}
+
 pub(super) struct StageStreamParams<'a> {
     pub(super) worker_id: u32,
     pub(super) pool: Arc<MemoryPool>,
@@ -1629,6 +1697,7 @@ pub(super) struct StageStreamParams<'a> {
     pub(super) cancelled: &'a Arc<AtomicBool>,
     pub(super) incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
     pub(super) incoming_exchanges: &'a [IncomingExchangeSpec],
+    pub(super) stage_ttff_ns: Option<Arc<AtomicU64>>,
 }
 
 pub(super) fn build_stage_exchange_stream_override(
@@ -1647,6 +1716,7 @@ pub(super) fn build_stage_exchange_stream_override(
         cancelled,
         incoming_shuffle,
         incoming_exchanges,
+        stage_ttff_ns,
     } = params;
     let spec_map: HashMap<u64, IncomingExchangeSpec> = incoming_exchanges
         .iter()
@@ -1730,7 +1800,7 @@ pub(super) fn build_stage_exchange_stream_override(
                 )
                 && pool.limit_bytes() >= PREFETCH_MIN_POOL_BYTES
                 && total_chunks >= PREFETCH_MIN_CHUNKS;
-            return Ok(Some(Arc::new(CommittedStream {
+            let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(CommittedStream {
                 inner: Arc::new(CommittedInner {
                     peers,
                     route: (*exchange_id, worker_id),
@@ -1753,13 +1823,20 @@ pub(super) fn build_stage_exchange_stream_override(
                     prefetch_stopped: AtomicBool::new(false),
                 }),
                 prefetch_handles: Mutex::default(),
-            })));
+            });
+            return Ok(Some(TtffExchangeStream::wrap(
+                stream,
+                stage_ttff_ns.as_ref(),
+            )));
         }
         inbox.profile_consumer(job_id, *exchange_id, worker_id);
         let stream = inbox
             .open_stream(job_id, *exchange_id, bucket_filter, shared, pool.clone())
             .map_err(|e| ExecError::new(e.code, e.message))?;
-        Ok(Some(stream))
+        Ok(Some(TtffExchangeStream::wrap(
+            stream,
+            stage_ttff_ns.as_ref(),
+        )))
     }))
 }
 
@@ -1888,6 +1965,8 @@ pub(super) struct StageExchanges<'a> {
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) parent_cancelled: Option<&'a AtomicBool>,
     pub(super) peak_memory_bytes: AtomicU64,
+    pub(super) final_stage_ns: AtomicU64,
+    pub(super) result_collect_ns: AtomicU64,
     pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
     pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
     pub(super) completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
@@ -1941,6 +2020,8 @@ impl<'a> StageExchanges<'a> {
             cancelled: Arc::new(AtomicBool::new(false)),
             parent_cancelled: None,
             peak_memory_bytes: AtomicU64::new(0),
+            final_stage_ns: AtomicU64::new(0),
+            result_collect_ns: AtomicU64::new(0),
             stage_telemetry: Mutex::default(),
             exchange_profiles: Mutex::default(),
             completed_exchanges: Mutex::default(),
@@ -2469,6 +2550,7 @@ mod replay_tests {
             cancelled: &cancelled,
             incoming_shuffle: None,
             incoming_exchanges: &[spec],
+            stage_ttff_ns: None,
         })
         .unwrap();
         let node = PhysicalPlan::ExchangeSource {
@@ -3092,5 +3174,57 @@ mod replay_tests {
         for i in 5..=8 {
             assert!(four_slow.should_compress_peer(&format!("10.0.2.{i}:9001")));
         }
+    }
+
+    #[test]
+    fn ttff_exchange_stream_tracks_pull_and_push_paths() {
+        struct DelayedStream {
+            polls: AtomicU64,
+        }
+        impl crate::engine::ExchangeBatchStream for DelayedStream {
+            fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Ok(None)
+            }
+            fn poll_batch(&self) -> exn::Result<std::task::Poll<Option<RowVector>>, ExecError> {
+                if self.polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Ok(std::task::Poll::Pending)
+                } else {
+                    Ok(std::task::Poll::Ready(None))
+                }
+            }
+        }
+
+        // Pull path (`next_batch`): records non-zero TTFF once.
+        let pull_slot = Arc::new(AtomicU64::new(0));
+        let pull = TtffExchangeStream::wrap(
+            Arc::new(DelayedStream {
+                polls: AtomicU64::new(0),
+            }),
+            Some(&pull_slot),
+        );
+        assert!(pull.next_batch().unwrap().is_none());
+        let first = pull_slot.load(Ordering::Relaxed);
+        assert!(first > 1, "expected pull TTFF > 0, got {first}");
+
+        // Push path (`poll_batch`: Pending -> Ready): records TTFF from first poll to Ready.
+        let push_slot = Arc::new(AtomicU64::new(0));
+        let push = TtffExchangeStream::wrap(
+            Arc::new(DelayedStream {
+                polls: AtomicU64::new(0),
+            }),
+            Some(&push_slot),
+        );
+        assert!(matches!(
+            push.poll_batch().unwrap(),
+            std::task::Poll::Pending
+        ));
+        assert_eq!(push_slot.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            push.poll_batch().unwrap(),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(push_slot.load(Ordering::Relaxed) > 1);
     }
 }

@@ -286,6 +286,7 @@ impl CachedObjectReader {
     ) -> exn::Result<Bytes, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
+        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         block_on_io(self.read_range_inner(ByteRange::new(start, len), hint, deadline, budget))
     }
 
@@ -320,6 +321,7 @@ impl CachedObjectReader {
     ) -> exn::Result<Vec<Bytes>, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
+        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         block_on_io(self.read_ranges_inner(ranges, hint, deadline, budget))
     }
 

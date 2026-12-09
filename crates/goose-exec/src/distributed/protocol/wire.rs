@@ -821,6 +821,13 @@ fn write_task_path(w: &mut BufWriter, sample: goose_ir::task_path::Sample) {
         w.u64(skew.span_ns);
         w.u64(skew.last_driver);
     });
+    w.u64(sample.worker_wall_ns);
+    w.u64(sample.breakdown.stage_setup_ns);
+    w.u64(sample.breakdown.scan_io_ns);
+    w.u64(sample.breakdown.pool_queue_wait_ns);
+    w.u64(sample.breakdown.os_off_cpu_ns);
+    w.u64(sample.breakdown.exchange_finish_ns);
+    w.write_opt(sample.first_frame_ns, |w, ttff| w.u64(ttff));
 }
 
 fn read_task_path(
@@ -835,6 +842,17 @@ fn read_task_path(
                 last_driver: r.u64()?,
             })
         })?,
+        worker_wall_ns: r.u64()?,
+        breakdown: goose_ir::task_path::RestBreakdown {
+            rpc_overhead_ns: 0,
+            stage_setup_ns: r.u64()?,
+            scan_io_ns: r.u64()?,
+            pool_queue_wait_ns: r.u64()?,
+            os_off_cpu_ns: r.u64()?,
+            exchange_finish_ns: r.u64()?,
+            residual_ns: 0,
+        },
+        first_frame_ns: r.read_opt(|r| r.u64())?,
     })
 }
 

@@ -194,6 +194,7 @@ impl PreadFile {
         if dst.is_empty() {
             return Ok(());
         }
+        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self.device.acquire(dst.len())?;
         #[cfg(unix)]
         {
@@ -249,6 +250,7 @@ impl Read for PreadStream {
             return Ok(0);
         }
         let max_len = (self.end - self.pos).min(buf.len() as u64) as usize;
+        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self
             .device
             .acquire(max_len)
@@ -311,6 +313,7 @@ impl ChunkReader for PreadFile {
         if length == 0 {
             return Ok(Bytes::new());
         }
+        let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self
             .device
             .acquire(length)

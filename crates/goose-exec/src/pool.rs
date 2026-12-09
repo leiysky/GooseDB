@@ -219,14 +219,16 @@ impl DriverBlock {
             UNNOTIFIED_POLL
         }
     }
-    fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {
-        use goose_ir::task_path::wait;
+    fn task_wait(&self) -> goose_ir::task_path::Wait {
         use goose_ir::task_path::Wait;
         match self {
-            Self::ScanIo => None,
-            Self::ExchangeInput(_) => Some(wait(Wait::Input)),
-            Self::OutputCredit(_) => Some(wait(Wait::Credit)),
+            Self::ScanIo => Wait::ScanIo,
+            Self::ExchangeInput(_) => Wait::Input,
+            Self::OutputCredit(_) => Wait::Credit,
         }
+    }
+    fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {
+        Some(goose_ir::task_path::wait(self.task_wait()))
     }
     pub(crate) fn wait_local(&self) {
         if let Some(t) = self.ticket() {
@@ -386,11 +388,53 @@ impl Drop for ClaimSettlement<'_> {
     }
 }
 
+enum Driver0State {
+    Running,
+    Ready(u64),
+    Parked(goose_ir::task_path::Wait, u64),
+}
+
+struct Driver0Path {
+    handle: goose_ir::task_path::ScopeHandle,
+    state: Driver0State,
+}
+
+impl Driver0Path {
+    fn new(handle: goose_ir::task_path::ScopeHandle) -> Self {
+        Self {
+            handle,
+            state: Driver0State::Running,
+        }
+    }
+
+    fn transition(&mut self, next: Driver0State) {
+        let now = self.handle.now_ns();
+        match self.state {
+            Driver0State::Running => {}
+            Driver0State::Ready(since) => {
+                self.handle.add_wait(
+                    goose_ir::task_path::Wait::PoolQueue,
+                    now.saturating_sub(since),
+                );
+            }
+            Driver0State::Parked(reason, since) => {
+                self.handle.add_wait(reason, now.saturating_sub(since));
+            }
+        }
+        self.state = match next {
+            Driver0State::Running => Driver0State::Running,
+            Driver0State::Ready(_) => Driver0State::Ready(now),
+            Driver0State::Parked(reason, _) => Driver0State::Parked(reason, now),
+        };
+    }
+}
+
 struct ScopeTask {
     profile_pipeline: usize,
     profiling_active: bool,
     profile_owner: Option<goose_ir::timeline::OperatorContext>,
     flow_op: u32,
+    driver0_path: Option<Mutex<Driver0Path>>,
     pool: std::sync::Weak<PoolState>,
     context: Arc<goose_ir::GlobalContext>,
     tenant: goose_ir::TenantTag,
@@ -439,6 +483,11 @@ impl QueueState {
     }
     fn ready_driver(&mut self, task: Arc<ScopeTask>, driver: usize) {
         self.profiling.ready(task.profile_pipeline, driver);
+        if driver == 0 {
+            if let Some(d0) = &task.driver0_path {
+                d0.lock().transition(Driver0State::Ready(0));
+            }
+        }
         if let Some(entry) = self.ready.iter_mut().find(|r| Arc::ptr_eq(&r.task, &task)) {
             entry.drivers.push_back(driver);
         } else {
@@ -776,7 +825,11 @@ impl MorselThreadPool {
                     owner: profile_owner,
                 });
                 with_driver(shared, &tenant, profile_pipeline, 0, || {
-                    branch.run(0, || step(0, init(0), &budget))
+                    let step_res = branch.run(0, || step(0, init(0), &budget));
+                    if matches!(step_res, QuantumStep::Done) {
+                        branch.completed(0);
+                    }
+                    step_res
                 })
             }));
             queue = shared.queue.lock();
@@ -858,6 +911,7 @@ impl MorselThreadPool {
             profiling_active,
             profile_owner,
             flow_op,
+            driver0_path: path.handle().map(|h| Mutex::new(Driver0Path::new(h))),
             pool: Arc::downgrade(shared),
             context: goose_ir::GlobalContext::current(),
             tenant: tenant.clone(),
@@ -885,6 +939,12 @@ impl MorselThreadPool {
         let run_first = participate && initial_wait.is_none();
         let initial_blocked = initial_wait.is_some();
         if let Some((delay, reason)) = initial_wait {
+            if let Some(d0) = &task.driver0_path {
+                let wait = reason
+                    .as_ref()
+                    .map_or(goose_ir::task_path::Wait::PoolQueue, DriverBlock::task_wait);
+                d0.lock().transition(Driver0State::Parked(wait, 0));
+            }
             queue.profiling.park(&task, 0, delay, reason.as_ref());
             queue
                 .waiting
@@ -893,6 +953,11 @@ impl MorselThreadPool {
         }
         let first = usize::from(participate || initial_blocked);
         if first < num_drivers {
+            if first == 0 {
+                if let Some(d0) = &task.driver0_path {
+                    d0.lock().transition(Driver0State::Ready(0));
+                }
+            }
             if task.profiling_active && task.profile_pipeline != 0 {
                 for d in first..num_drivers {
                     queue.profiling.ready(task.profile_pipeline, d);
@@ -1049,14 +1114,22 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             driver,
             owner: task.profile_owner,
         });
-        with_driver(
-            shared,
-            &task.tenant,
-            task.profile_pipeline,
-            driver,
-            || unsafe { (&*task.func)(driver, &budget) },
-        )
+        with_driver(shared, &task.tenant, task.profile_pipeline, driver, || {
+            if driver == 0 {
+                if let Some(d0) = &task.driver0_path {
+                    d0.lock().transition(Driver0State::Running);
+                }
+            }
+            unsafe { (&*task.func)(driver, &budget) }
+        })
     }));
+    let quantum_end_ns = if driver == 0 {
+        task.driver0_path
+            .as_ref()
+            .map(|d0| d0.lock().handle.now_ns())
+    } else {
+        None
+    };
     let elapsed = cpu
         .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
         .max(1);
@@ -1077,6 +1150,11 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
         }
     };
     let mut q = shared.queue.lock();
+    if let (Some(end_ns), Some(d0)) = (quantum_end_ns, &task.driver0_path) {
+        let d0 = d0.lock();
+        let settle_gap = d0.handle.now_ns().saturating_sub(end_ns);
+        d0.handle.add_os_off_cpu(settle_gap);
+    }
     let mut c = task.completion.lock();
     if task.worker_node {
         q.stop_driver(&task.tenant);
@@ -1091,6 +1169,14 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             shared.changed.notify_all();
         }
         QuantumStep::Wait((), delay) => {
+            if driver == 0 {
+                if let Some(d0) = &task.driver0_path {
+                    d0.lock().transition(Driver0State::Parked(
+                        goose_ir::task_path::Wait::PoolQueue,
+                        0,
+                    ));
+                }
+            }
             q.profiling.park(task, driver, delay, None);
             let at = fastant::Instant::now() + delay;
             let earlier = q.waiting.iter().all(|(old, _, _, _)| *old > at);
@@ -1100,6 +1186,12 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             }
         }
         QuantumStep::Blocked((), reason) => {
+            if driver == 0 {
+                if let Some(d0) = &task.driver0_path {
+                    d0.lock()
+                        .transition(Driver0State::Parked(reason.task_wait(), 0));
+                }
+            }
             q.profiling
                 .park(task, driver, reason.timeout(), Some(&reason));
             q.waiting.push((
@@ -1566,6 +1658,7 @@ mod tests {
             profiling_active: false,
             profile_owner: None,
             flow_op: goose_vector::NO_FLOW_OP,
+            driver0_path: None,
             pool: Arc::downgrade(&state),
             context: goose_ir::GlobalContext::current(),
             tenant,
@@ -1639,5 +1732,44 @@ mod tests {
         assert!(result.is_err());
         let c = task.completion.lock();
         assert_eq!((c.remaining, c.in_flight), (1, 0));
+    }
+
+    #[test]
+    fn worker_pool_contention_attributes_driver_zero_queue_wait() {
+        let pool = Arc::new(MorselThreadPool::for_worker(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker_pool = Arc::clone(&pool);
+        let blocker = std::thread::spawn(move || {
+            let release_rx = Mutex::new(release_rx);
+            blocker_pool.scope(1, &|_| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.lock().recv();
+            });
+        });
+        started_rx.recv().unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = release_tx.send(());
+        });
+
+        let attempt = goose_ir::task_path::Attempt::begin(|| {
+            static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
+            ORIGIN
+                .get_or_init(fastant::Instant::now)
+                .elapsed()
+                .as_nanos() as u64
+        });
+        pool.scope(1, &|_| {});
+        let sample = attempt.finish();
+        blocker.join().unwrap();
+        releaser.join().unwrap();
+
+        assert!(
+            sample.breakdown.pool_queue_wait_ns >= 10_000_000,
+            "expected driver-0 pool_queue_wait_ns >= 10ms, got {}ns",
+            sample.breakdown.pool_queue_wait_ns
+        );
     }
 }

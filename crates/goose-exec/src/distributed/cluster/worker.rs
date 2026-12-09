@@ -912,6 +912,7 @@ struct WorkerStageEnvParams<'a> {
     outgoing: Option<&'a OutgoingExchange>,
     sink_stage: bool,
     replay_off_owner: bool,
+    stage_ttff_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 fn prepare_worker_stage_env(
@@ -1013,6 +1014,7 @@ fn prepare_worker_stage_env(
         cancelled: &cancelled,
         incoming_shuffle: params.incoming_shuffle,
         incoming_exchanges: params.incoming_exchanges,
+        stage_ttff_ns: params.stage_ttff_ns,
     })?;
     let stage_spill = open_worker_spill_runtime(state.storage.as_ref())?;
     state
@@ -1049,6 +1051,10 @@ fn execute_worker_stage(
                     .as_nanos() as u64
             })
         });
+    let stage_ttff_ns = task_clock
+        .is_some()
+        .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let setup_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::StageSetup);
     // Extract only the output-specific fields before destructuring the common stage envelope.
     let stream_results = matches!(
         &message,
@@ -1135,6 +1141,7 @@ fn execute_worker_stage(
             outgoing: outgoing.as_ref(),
             sink_stage: sink.is_some(),
             replay_off_owner: split_policy.as_ref().is_some_and(|p| p.replay_off_owner),
+            stage_ttff_ns: stage_ttff_ns.clone(),
         },
     )?;
     let mut ctx = ExecutionContext::local(&env.local_cfg, &env.stage_catalog);
@@ -1186,6 +1193,7 @@ fn execute_worker_stage(
         job: job_id,
         attempt: outgoing.as_ref().and_then(|out| out.attempt),
     };
+    drop(setup_wait);
     let (batches, profile, peak_memory_bytes, bucket_stats, sealed) = if let Some(out) = &outgoing {
         let (profile, stats, sealed) =
             execute_worker_shuffle(state, job_id, worker_id, out, &plan, &ctx, &env)?;
@@ -1220,6 +1228,18 @@ fn execute_worker_stage(
     let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
     progress.mem_bytes = mem_bytes;
     progress.live_disk_bytes = live_disk_bytes;
+    let finish_task_path = |clock: Option<goose_ir::task_path::Attempt>| {
+        clock.map(|c| {
+            let mut sample = c.finish();
+            if let Some(slot) = &stage_ttff_ns {
+                let raw = slot.load(Ordering::Relaxed);
+                if raw > 0 {
+                    sample.first_frame_ns = Some(raw - 1);
+                }
+            }
+            sample
+        })
+    };
     if let Some(cleanup) = cleanup {
         let outcomes = ctx.staged_sink_outcomes.expect("staged collector");
         let outcomes = std::mem::take(&mut *outcomes.lock());
@@ -1228,7 +1248,7 @@ fn execute_worker_stage(
             .encode_worker_outcomes(&outcomes)
             .map_err(|e| DistributedError::from_io_value(&e))?;
         return Ok(WireMessage::SinkStageResult {
-            task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
+            task_path: finish_task_path(task_clock),
             progress,
             outcomes_json,
             effective_memory_limit_bytes,
@@ -1243,7 +1263,7 @@ fn execute_worker_stage(
             .map_err(|e| DistributedError::from_vector_value(&e))?
     };
     let response = WireMessage::StageResult {
-        task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
+        task_path: finish_task_path(task_clock),
         progress,
         batches_bytes,
         effective_memory_limit_bytes,
@@ -1397,6 +1417,7 @@ fn execute_worker_shuffle(
         },
         |stream| crate::engine::execute_streaming_stage(plan, ctx, stream),
     )?;
+    let _finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
     if let Some(writer) = attempt_writer {
         writer.seal()?;
     }

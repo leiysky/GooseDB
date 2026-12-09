@@ -387,6 +387,7 @@ fn finalize_execution_profile(
         shuffle: None,
         missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
+        query_timing: None,
         root: Some(root),
         sink_summary,
         peak_memory_bytes: stages.peak_memory_bytes.load(Ordering::Relaxed),
@@ -604,6 +605,8 @@ pub(super) fn send_tracked_stage(
     }
     let summary = tails.stages.entry(stage).or_default();
     summary.exchange = exchange;
+    summary.is_root = exchange.is_none();
+    let (parts, rest_breakdown) = crate::metrics::tails::partition(end_ns - start_ns, path);
     summary.record(
         crate::metrics::tails::Attempt {
             id: attempt_id,
@@ -615,7 +618,9 @@ pub(super) fn send_tracked_stage(
             success,
             replay,
             skew: path.and_then(|p| p.skew),
-            parts: crate::metrics::tails::partition(end_ns - start_ns, path),
+            parts,
+            rest_breakdown,
+            first_frame_ns: path.and_then(|p| p.first_frame_ns),
         },
         env.stages.task_details,
     );
@@ -1019,6 +1024,7 @@ impl Coordinator {
                 } else {
                     None
                 };
+                let open_job_t0 = Instant::now();
                 let start = run_workers(
                     &stages.failure,
                     job_id,
@@ -1038,6 +1044,7 @@ impl Coordinator {
                         _ => Err(DistributedError::transport("Unexpected OpenJob response")),
                     },
                 );
+                let open_job_ns = open_job_t0.elapsed().as_nanos() as u64;
                 let memory_limit_bytes = config.memory_limit_bytes.map(|n| n as u64);
                 // Pushed inbox partitions and stream credit belong to these physical workers.
                 // Moving a downstream fragment to a different worker loses those rows.
@@ -1209,6 +1216,7 @@ impl Coordinator {
                 // recruited while the cancellation was in flight never received it, and
                 // the ClearJob reply refreshes each worker's activity. Clearing is
                 // idempotent on workers that already dropped the job.
+                let clear_job_t0 = Instant::now();
                 super::broadcast_job_control_observed(
                     &roster.opened(),
                     &WireMessage::ClearJob { job_id },
@@ -1224,6 +1232,7 @@ impl Coordinator {
                         }
                     },
                 );
+                let clear_job_ns = clear_job_t0.elapsed().as_nanos() as u64;
                 // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
                 if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
@@ -1300,12 +1309,23 @@ impl Coordinator {
                     }
                 }
                 let (batches, prof_root, sink_summary) = res.map_err(Exn::new)?;
+                let final_stage_ns = stages.final_stage_ns.load(Ordering::Relaxed);
+                let result_collect_ns = stages.result_collect_ns.load(Ordering::Relaxed);
+                let finalize_t0 = Instant::now();
                 let mut profile = finalize_execution_profile(t0, prof_root, sink_summary, stages);
                 if collect_shuffle {
                     profile.shuffle = Some(totals.into_inner());
                     profile.missing_shuffle_workers = missing.into_inner();
                     profile.missing_shuffle_workers.sort();
                 }
+                profile.query_timing = Some(crate::metrics::QueryTiming {
+                    planning_ns: 0,
+                    open_job_ns,
+                    final_stage_ns,
+                    result_collect_ns,
+                    clear_job_ns,
+                    post_exec_ns: finalize_t0.elapsed().as_nanos() as u64,
+                });
                 Ok((batches, profile))
             }
         }
@@ -1840,8 +1860,15 @@ impl Coordinator {
                         }
                         Vec::new()
                     } else {
-                        decode_row_vector_chunk(&batches_bytes)
-                            .map_err(|e| DistributedError::from_vector_value(&e))?
+                        let decode_t0 = outgoing.is_none().then(Instant::now);
+                        let decoded = decode_row_vector_chunk(&batches_bytes)
+                            .map_err(|e| DistributedError::from_vector_value(&e))?;
+                        if let Some(t0) = decode_t0 {
+                            env.stages
+                                .result_collect_ns
+                                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        decoded
                     };
                     (
                         batches,
@@ -1902,6 +1929,7 @@ impl Coordinator {
             run,
         )?;
 
+        let collect_t0 = outgoing.is_none().then(Instant::now);
         let mut all_batches = BoundedBatchCollector::new(env.stages.coordinator_pool.clone());
         let mut profiles = WorkerProfiles::default();
         let mut all_bucket_stats = Vec::new();
@@ -1914,6 +1942,16 @@ impl Coordinator {
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
             all_bucket_stats.extend(bstats);
             profiles.merge(p, sample);
+        }
+        if let Some(t0) = collect_t0 {
+            env.stages
+                .result_collect_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if outgoing.is_none() {
+            env.stages
+                .final_stage_ns
+                .store(stage_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if let Some(first) = all_bucket_stats.first_mut().filter(|_| {
             outgoing
