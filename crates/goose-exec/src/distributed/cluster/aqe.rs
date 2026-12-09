@@ -516,6 +516,110 @@ pub(super) fn plan_stage_inputs(
     Ok(plan)
 }
 
+/// Upper bound on total estimated resident scan input bytes for collapsing a leaf stage
+/// onto a single worker instead of fanning out to the full cluster.
+const SMALL_LEAF_STAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on total resident row-count upper bound for single-worker leaf collapse.
+const SMALL_LEAF_STAGE_MAX_ROWS: u64 = 256_000;
+
+fn scan_leaf_input_bytes(
+    spec: &goose_ir::TableScanSpec,
+    source: &dyn goose_vector::TableSource,
+) -> Option<u64> {
+    let effective_proj = spec.projection.as_ref().map(|cols| {
+        if spec.filters.is_empty() {
+            return cols.clone();
+        }
+        let mut refs = std::collections::HashSet::new();
+        for f in &spec.filters {
+            f.referenced_columns(&mut refs);
+        }
+        let mut combined = cols.clone();
+        combined.extend(refs.iter().filter_map(|name| spec.schema.index_of(name)));
+        combined.sort_unstable();
+        combined.dedup();
+        combined
+    });
+    source
+        .estimated_scan_input_bytes(effective_proj.as_deref(), &spec.filters)
+        .or_else(|| source.estimated_size_bytes())
+}
+
+/// Returns `true` when a leaf stage only scans small resident-known inputs (e.g., dimension
+/// tables, `VALUES`, `EmptyRelation`) and has no sharded exchange inputs or row-multiplying
+/// operators, so fanning out across all workers would only waste RPCs and broadcast edges.
+fn should_collapse_small_leaf_stage(
+    stage_plan: &PhysicalPlan,
+    source_eids: &[u64],
+    worker_count: usize,
+    byte_cap: u64,
+    catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+    completed: &HashMap<u64, CompletedExchange>,
+) -> bool {
+    if worker_count <= 1 || byte_cap == 0 || source_eids.iter().any(|id| id & SHARED_EXCHANGE != 0)
+    {
+        return false;
+    }
+    let byte_cap = SMALL_LEAF_STAGE_MAX_BYTES.min(byte_cap);
+    let mut total_bytes = 0u64;
+    let mut total_rows = 0u64;
+    for &eid in source_eids {
+        let Some(ce) = completed.get(&eid) else {
+            return false;
+        };
+        if !ce.is_broadcast && !ce.is_single {
+            return false;
+        }
+        total_bytes = total_bytes.saturating_add(ce.total_bytes);
+        total_rows = total_rows.saturating_add(ce.total_rows);
+    }
+    if total_bytes > byte_cap || total_rows > SMALL_LEAF_STAGE_MAX_ROWS {
+        return false;
+    }
+    let mut eligible = true;
+    stage_plan.visit(&mut |node| {
+        if !eligible {
+            return;
+        }
+        match node {
+            PhysicalPlan::Sink { .. }
+            | PhysicalPlan::Unnest { .. }
+            | PhysicalPlan::Expand { .. } => {
+                eligible = false;
+            }
+            PhysicalPlan::HashJoin { join_type, on, .. }
+                if matches!(join_type, goose_ir::JoinType::Cross) || on.is_empty() =>
+            {
+                eligible = false;
+            }
+            PhysicalPlan::Scan { spec } => {
+                let Some(source) = catalog.get(&spec.table_name) else {
+                    eligible = false;
+                    return;
+                };
+                let Some(rows) = source.row_count_upper_bound() else {
+                    eligible = false;
+                    return;
+                };
+                let Some(bytes) = scan_leaf_input_bytes(spec, source.as_ref()) else {
+                    eligible = false;
+                    return;
+                };
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_rows = total_rows.saturating_add(rows);
+            }
+            PhysicalPlan::Values { schema, rows } => {
+                let n = rows.len() as u64;
+                total_rows = total_rows.saturating_add(n);
+                total_bytes =
+                    total_bytes.saturating_add(n.saturating_mul(schema.nominal_row_bytes() as u64));
+            }
+            _ => {}
+        }
+    });
+    eligible && total_bytes <= byte_cap && total_rows <= SMALL_LEAF_STAGE_MAX_ROWS
+}
+
 fn assign_stage_inputs(
     stage_plan: &PhysicalPlan,
     keep_worker_ring: bool,
@@ -527,6 +631,20 @@ fn assign_stage_inputs(
     if force_single_sink || sources.single {
         let guard = env.stages.completed_exchanges.lock();
         return Ok(build_default_stage_inputs(&source_eids, 1, &guard));
+    }
+    if env.config.aqe_enabled && sources.has_leaf && !keep_worker_ring && env.worker_addrs.len() > 1
+    {
+        let guard = env.stages.completed_exchanges.lock();
+        if should_collapse_small_leaf_stage(
+            stage_plan,
+            &source_eids,
+            env.worker_addrs.len(),
+            env.config.aqe_target_stage_bytes_per_worker,
+            env.stages.catalog,
+            &guard,
+        ) {
+            return Ok(build_default_stage_inputs(&source_eids, 1, &guard));
+        }
     }
     if env.config.aqe_enabled
         && !sources.has_leaf
@@ -616,4 +734,501 @@ pub(super) fn promote_exchange_to_broadcast(
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::RowVector;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::TableSource;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::config::DispatchEvent;
+    use crate::config::DispatchObserver;
+    use crate::config::ExecutionConfig;
+    use crate::distributed::cluster::coordinator::Coordinator;
+    use crate::distributed::cluster::worker::WorkerNode;
+    use crate::planner::BuildSide;
+
+    struct StubSource {
+        name: String,
+        schema: Schema,
+        rows: Option<u64>,
+        size_bytes: Option<u64>,
+        col_bytes: Vec<u64>,
+    }
+
+    impl TableSource for StubSource {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.size_bytes
+        }
+        fn estimated_scan_input_bytes(
+            &self,
+            projection: Option<&[usize]>,
+            _filters: &[Expr],
+        ) -> Option<u64> {
+            if self.col_bytes.is_empty() {
+                return None;
+            }
+            let sum: u64 = match projection {
+                Some(cols) => cols
+                    .iter()
+                    .filter_map(|&idx| self.col_bytes.get(idx).copied())
+                    .sum(),
+                None => self.col_bytes.iter().copied().sum(),
+            };
+            Some(sum)
+        }
+        fn row_count_upper_bound(&self) -> Option<u64> {
+            self.rows
+        }
+        fn plan_morsels(
+            &self,
+            _projection: Option<&[usize]>,
+            _filters: &[Expr],
+            _morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            Ok((Vec::new(), ScanPlanStats::default()))
+        }
+        fn read_morsel(
+            &self,
+            _morsel: &IoMorsel,
+            _batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            Ok(vec![RowVector::empty(Arc::new(self.schema.clone()))])
+        }
+    }
+
+    fn test_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ])
+    }
+
+    fn scan_plan(table: &str, projection: Option<Vec<usize>>, filters: Vec<Expr>) -> PhysicalPlan {
+        PhysicalPlan::Scan {
+            spec: TableScanSpec {
+                table_name: table.to_owned(),
+                schema: test_schema(),
+                projection,
+                filters,
+                limit: None,
+                key_set: None,
+            },
+        }
+    }
+
+    fn stub_exchange(
+        is_broadcast: bool,
+        is_single: bool,
+        rows: u64,
+        bytes: u64,
+    ) -> CompletedExchange {
+        CompletedExchange {
+            retain_next: false,
+            replayable: false,
+            committed: Vec::new(),
+            is_single,
+            is_broadcast,
+            is_hash: !is_broadcast && !is_single,
+            num_buckets: 8,
+            total_rows: rows,
+            total_bytes: bytes,
+            per_bucket_rows: Vec::new(),
+            per_bucket_bytes: Vec::new(),
+            bucket_owners: Vec::new(),
+            broadcast_buckets: vec![0],
+        }
+    }
+
+    #[test]
+    fn small_leaf_stage_collapses_within_resident_limits_and_respects_all_guards() {
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "dim_small".into(),
+            Arc::new(StubSource {
+                name: "dim_small".into(),
+                schema: test_schema(),
+                rows: Some(73_049),
+                size_bytes: Some(2 * 1024 * 1024),
+                col_bytes: vec![1024 * 1024, 1024 * 1024],
+            }),
+        );
+        catalog.insert(
+            "dim_many_rows".into(),
+            Arc::new(StubSource {
+                name: "dim_many_rows".into(),
+                schema: test_schema(),
+                rows: Some(SMALL_LEAF_STAGE_MAX_ROWS + 1),
+                size_bytes: Some(1024 * 1024),
+                col_bytes: vec![512 * 1024, 512 * 1024],
+            }),
+        );
+        catalog.insert(
+            "dim_wide_filter_col".into(),
+            Arc::new(StubSource {
+                name: "dim_wide_filter_col".into(),
+                schema: test_schema(),
+                rows: Some(100_000),
+                size_bytes: Some(25 * 1024 * 1024),
+                col_bytes: vec![1024 * 1024, 24 * 1024 * 1024],
+            }),
+        );
+        catalog.insert(
+            "dim_unknown".into(),
+            Arc::new(StubSource {
+                name: "dim_unknown".into(),
+                schema: test_schema(),
+                rows: None,
+                size_bytes: Some(1024),
+                col_bytes: vec![512, 512],
+            }),
+        );
+
+        let mut completed = HashMap::new();
+        completed.insert(10, stub_exchange(true, false, 1_000, 64 * 1024));
+        completed.insert(11, stub_exchange(true, false, 10_000, 20 * 1024 * 1024));
+        completed.insert(12, stub_exchange(false, false, 1_000, 64 * 1024));
+
+        let cap = 64 * 1024 * 1024;
+        let small = scan_plan("dim_small", Some(vec![0]), vec![]);
+        assert!(should_collapse_small_leaf_stage(
+            &small,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        assert!(!should_collapse_small_leaf_stage(
+            &small,
+            &[],
+            1,
+            cap,
+            &catalog,
+            &completed
+        ));
+        // Respects smaller AQE per-worker byte cap.
+        assert!(!should_collapse_small_leaf_stage(
+            &small,
+            &[],
+            8,
+            512 * 1024,
+            &catalog,
+            &completed
+        ));
+
+        // Values and EmptyRelation collapse cleanly.
+        let values = PhysicalPlan::Values {
+            schema: test_schema(),
+            rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Utf8("a".into())]],
+        };
+        assert!(should_collapse_small_leaf_stage(
+            &values,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        let empty = PhysicalPlan::EmptyRelation {
+            produce_one_row: true,
+            schema: test_schema(),
+        };
+        assert!(should_collapse_small_leaf_stage(
+            &empty,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+
+        // Row upper bound, filter-referenced column bytes, and unknown metadata keep full width.
+        let many_rows = scan_plan("dim_many_rows", Some(vec![0]), vec![]);
+        assert!(!should_collapse_small_leaf_stage(
+            &many_rows,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        let wide_proj_only = scan_plan("dim_wide_filter_col", Some(vec![0]), vec![]);
+        assert!(should_collapse_small_leaf_stage(
+            &wide_proj_only,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        let wide_with_filter = scan_plan(
+            "dim_wide_filter_col",
+            Some(vec![0]),
+            vec![col("v").eq(lit("x"))],
+        );
+        assert!(!should_collapse_small_leaf_stage(
+            &wide_with_filter,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        let unknown = scan_plan("dim_unknown", Some(vec![0]), vec![]);
+        assert!(!should_collapse_small_leaf_stage(
+            &unknown,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+
+        // Broadcast exchange within budget collapses; oversized broadcast or sharded exchange does
+        // not.
+        assert!(should_collapse_small_leaf_stage(
+            &small,
+            &[10],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        assert!(!should_collapse_small_leaf_stage(
+            &small,
+            &[11],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        assert!(!should_collapse_small_leaf_stage(
+            &small,
+            &[12],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        assert!(!should_collapse_small_leaf_stage(
+            &small,
+            &[SHARED_EXCHANGE | 10],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+
+        // Cross join, Unnest, and Expand keep full width.
+        let cross = PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(small.clone()),
+            right: Box::new(small.clone()),
+            join_type: JoinType::Cross,
+            on: vec![],
+            null_equals_null: vec![],
+            filter: None,
+            schema: test_schema(),
+            output_projection: None,
+        };
+        assert!(!should_collapse_small_leaf_stage(
+            &cross,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+        let expand = PhysicalPlan::Expand {
+            input: Box::new(small.clone()),
+            projections: vec![
+                vec![col("k")],
+                vec![lit(ScalarValue::Null(DataType::Int64))],
+            ],
+            schema: Schema::new(vec![Field::new("k", DataType::Int64, true)]),
+        };
+        assert!(!should_collapse_small_leaf_stage(
+            &expand,
+            &[],
+            8,
+            cap,
+            &catalog,
+            &completed
+        ));
+    }
+
+    #[test]
+    fn small_dimension_leaf_dispatches_one_fragment_while_large_fact_fans_out() {
+        static DISPATCHED: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
+        fn record(job: u64, _exec: u64, event: DispatchEvent<'_>) {
+            if let DispatchEvent::Fragment { stage, shard, .. } = event {
+                DISPATCHED.lock().unwrap().push((job, stage, shard));
+            }
+        }
+
+        let dim_schema = Arc::new(Schema::new(vec![Field::new("dk", DataType::Int64, false)]));
+        let fact_schema = Arc::new(Schema::new(vec![
+            Field::new("fk", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let dim_batch = RowVector::new(
+            dim_schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..16i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let fact_rows = (SMALL_LEAF_STAGE_MAX_ROWS as usize) + 1_024;
+        let fact_batch = RowVector::new(
+            fact_schema.clone(),
+            vec![
+                Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..fact_rows as i64)
+                            .map(|i| ScalarValue::Int64(i % 32))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(Vector::new_constant(ScalarValue::Int64(1), fact_rows)),
+            ],
+        )
+        .unwrap();
+
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "dim".into(),
+            Arc::new(MemoryTableSource::new(
+                "dim",
+                dim_schema.as_ref().clone(),
+                vec![dim_batch],
+            )),
+        );
+        catalog.insert(
+            "fact".into(),
+            Arc::new(MemoryTableSource::new(
+                "fact",
+                fact_schema.as_ref().clone(),
+                vec![fact_batch],
+            )),
+        );
+
+        let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+        cfg.aqe_enabled = true;
+        let workers: Vec<_> = (0..4)
+            .map(|_| WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap())
+            .collect();
+        let addrs: Vec<String> = workers.iter().map(WorkerNode::addr).collect();
+
+        let join_schema = Schema::new(vec![
+            Field::new("fk", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+            Field::new("dk", DataType::Int64, false),
+        ]);
+        let dim_scan = PhysicalPlan::Scan {
+            spec: TableScanSpec {
+                table_name: "dim".into(),
+                schema: dim_schema.as_ref().clone(),
+                projection: None,
+                filters: vec![],
+                limit: None,
+                key_set: None,
+            },
+        };
+        let fact_scan = PhysicalPlan::Scan {
+            spec: TableScanSpec {
+                table_name: "fact".into(),
+                schema: fact_schema.as_ref().clone(),
+                projection: None,
+                filters: vec![],
+                limit: None,
+                key_set: None,
+            },
+        };
+        let plan = PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: BuildSide::Right,
+                left: Box::new(fact_scan),
+                right: Box::new(PhysicalPlan::Exchange {
+                    input: Box::new(dim_scan),
+                    partitioning: Partitioning::Broadcast,
+                }),
+                join_type: JoinType::Inner,
+                on: vec![(col("fk"), col("dk"))],
+                null_equals_null: vec![],
+                filter: None,
+                schema: join_schema,
+                output_projection: None,
+            }),
+            partitioning: Partitioning::Single,
+        };
+
+        let job_tag = 77_001u64;
+        DISPATCHED.lock().unwrap().retain(|&(j, _, _)| j != job_tag);
+        cfg.dispatch_observer = Some(DispatchObserver {
+            job: job_tag,
+            emit: record,
+        });
+        cfg.execution_mode = crate::config::ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        };
+        let (batches, _profile) = Coordinator::default()
+            .execute_plan(&plan, &cfg, &catalog)
+            .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+        assert_eq!(total_rows, fact_rows / 2);
+
+        let mut per_stage: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for &(j, stage, shard) in DISPATCHED.lock().unwrap().iter() {
+            if j == job_tag {
+                per_stage.entry(stage).or_default().push(shard);
+            }
+        }
+        let widths: Vec<usize> = per_stage.values().map(Vec::len).collect();
+        // Stage 1: small dim leaf collapses to 1 worker; Stage 2: large fact probe fans out to 4;
+        // Stage 3: Single root gather runs on 1 worker.
+        assert!(
+            widths.contains(&4),
+            "expected large fact stage to fan out to 4 workers, got stage widths {widths:?}"
+        );
+        assert!(
+            widths.iter().filter(|&&w| w == 1).count() >= 2,
+            "expected small dim leaf and root gather to run on 1 worker, got stage widths {widths:?}"
+        );
+    }
 }
