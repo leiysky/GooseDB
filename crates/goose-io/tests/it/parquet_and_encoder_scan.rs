@@ -1037,3 +1037,140 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
 
     goose_io::caching::close_process_cache().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_cache() {
+    let context = goose_ir::GlobalContext::isolated().build();
+    let _guard = context.enter();
+    let dir = TestDir::new("local_snapshot_rewrite_with_process_cache");
+    let parquet_path = dir.join("orders.parquet");
+    let (schema, batch_v1) = sample_batch(10, 3, "2026-01-01", true);
+    write_parquet_file(&parquet_path, &schema, std::slice::from_ref(&batch_v1), 128).unwrap();
+
+    let cache_dir = dir.join("cache");
+    let settings = goose_io::CacheSettings {
+        cache_dir: Some(cache_dir.clone()),
+        cache_disk_bytes: 128 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..Default::default()
+    };
+    let cache = Arc::new(
+        goose_io::CachingObjectStore::open(
+            &cache_dir,
+            &settings,
+            Arc::new(goose_io::LocalFileStore::default()),
+        )
+        .await
+        .unwrap(),
+    );
+    goose_io::caching::install_process_cache(cache.clone()).unwrap();
+
+    let read_all_rows = |src: &dyn TableSource| -> Vec<Vec<goose_ir::ScalarValue>> {
+        let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+        let mut rows = Vec::new();
+        for m in &morsels {
+            for b in src.read_morsel(m, 1024).unwrap() {
+                for r in 0..b.num_rows {
+                    rows.push(b.get_row(r));
+                }
+            }
+        }
+        rows
+    };
+
+    let open_shared_parquet = || {
+        goose_io::BuiltinFileFormat::Parquet
+            .open(
+                "orders",
+                &parquet_path.to_string_lossy(),
+                StorageCredentials::default(),
+                None,
+                None,
+                goose_io::TextScanOptions::default(),
+            )
+            .unwrap()
+    };
+
+    // Open twice via both FileFormat::Parquet::open and stage scan decode while remote process
+    // cache is installed: repeated opens hit the local snapshot cache (same Arc on Unix) and
+    // never open process_cache.
+    let shared1 = open_shared_parquet();
+    let shared2 = open_shared_parquet();
+    #[cfg(unix)]
+    assert!(
+        Arc::ptr_eq(&shared1, &shared2),
+        "repeated local Parquet opens should reuse the version-checked snapshot even with process_cache installed"
+    );
+    let payload_v1 = shared1
+        .encode_stage_source(&[])
+        .unwrap()
+        .expect("local stage scan payload");
+    let dec1 =
+        goose_io::stage_scan::decode_stage_source("orders", shared1.schema(), &payload_v1, vec![])
+            .unwrap();
+    let dec2 =
+        goose_io::stage_scan::decode_stage_source("orders", shared1.schema(), &payload_v1, vec![])
+            .unwrap();
+    #[cfg(unix)]
+    assert!(
+        Arc::ptr_eq(&dec1, &dec2),
+        "repeated local stage scans should reuse the version-checked snapshot even with process_cache installed"
+    );
+    let rows_v1 = read_all_rows(dec1.as_ref());
+    assert_eq!(rows_v1.len(), 3);
+    assert_eq!(rows_v1[0], batch_v1.get_row(0));
+
+    // Rewrite the local Parquet file IN PLACE (same pathname and inode, new contents).
+    let (_, batch_v2) = sample_batch(500, 4, "2026-02-02", false);
+    let staging_v2 = dir.join("orders_v2.tmp.parquet");
+    write_parquet_file(&staging_v2, &schema, std::slice::from_ref(&batch_v2), 128).unwrap();
+    let bytes_v2 = std::fs::read(&staging_v2).unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&parquet_path)
+            .unwrap();
+        f.write_all(&bytes_v2).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Re-open via both FileFormat::Parquet::open (ParquetListing::open_shared) and stage scan
+    // decode: the snapshot must detect the version change and return the new rows.
+    let reopened = open_shared_parquet();
+    let rows_v2 = read_all_rows(reopened.as_ref());
+    assert_eq!(rows_v2.len(), 4);
+    for (r, row) in rows_v2.iter().enumerate() {
+        assert_eq!(*row, batch_v2.get_row(r));
+    }
+    let payload_v2 = reopened
+        .encode_stage_source(&[])
+        .unwrap()
+        .expect("local stage scan payload v2");
+    let dec_v2 =
+        goose_io::stage_scan::decode_stage_source("orders", reopened.schema(), &payload_v2, vec![])
+            .unwrap();
+    let dec_rows_v2 = read_all_rows(dec_v2.as_ref());
+    assert_eq!(dec_rows_v2, rows_v2);
+
+    // Also replace via atomic rename (new inode, same row count).
+    let (_, batch_v3) = sample_batch(900, 4, "2026-03-03", true);
+    let staging_v3 = dir.join("orders_v3.tmp.parquet");
+    write_parquet_file(&staging_v3, &schema, std::slice::from_ref(&batch_v3), 128).unwrap();
+    std::fs::rename(&staging_v3, &parquet_path).unwrap();
+
+    let reopened_v3 = open_shared_parquet();
+    let rows_v3 = read_all_rows(reopened_v3.as_ref());
+    assert_eq!(rows_v3.len(), 4);
+    for (r, row) in rows_v3.iter().enumerate() {
+        assert_eq!(*row, batch_v3.get_row(r));
+    }
+
+    let stats = cache.stats().unwrap();
+    assert_eq!(stats.startup_mode, "Unopened");
+    assert_eq!(stats.peak_disk_bytes, 0);
+    assert!(!cache_dir.exists(), "local scans must not open disk cache");
+
+    goose_io::caching::close_process_cache().await.unwrap();
+}

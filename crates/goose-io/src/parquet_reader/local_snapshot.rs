@@ -68,7 +68,6 @@ impl ParquetListing {
         if !cfg!(unix)
             || self.files.len() > MAX_FILES
             || self.files.iter().any(|f| crate::is_remote_uri(&f.uri))
-            || crate::caching::process_cache().is_some()
         {
             return None;
         }
