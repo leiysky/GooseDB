@@ -73,7 +73,7 @@ const LABEL_POS: Record<string, [number, number, 'start' | 'middle' | 'end']> = 
   DS78: [0, -11, 'middle'],
   Q21: [0, 19, 'middle'],
   Q01: [0, 19, 'middle'],
-  DS11: [-9, -10, 'end'],
+  Q16: [-9, -10, 'end'],
 }
 const callouts = computed(() =>
   marks.value
@@ -197,8 +197,8 @@ const suiteLabels = computed(() =>
         class="pr-plot"
         :aria-label="
           isZh
-            ? '121 道题按 GooseDB 与 DuckDB 墙钟时间之比从小到大排列，纵轴是对数坐标的比值，虚线是 1.0。所有点都在 1.0 以下，最低的是 TPC-DS Q88 的 0.08，最高的是 TPC-DS Q11 的 0.99。方块是 TPC-H，圆点是 TPC-DS。'
-            : 'All 121 queries sorted by the ratio of GooseDB to DuckDB wall time, on a log y axis, with a dashed line at 1.0. Every point is below 1.0, from TPC-DS Q88 at 0.08 to TPC-DS Q11 at 0.99. Squares are TPC-H, circles are TPC-DS.'
+            ? '121 道题按 GooseDB 与 DuckDB 墙钟时间之比从小到大排列，纵轴是对数坐标的比值，虚线是 1.0。所有点都在 1.0 以下，最低的是 TPC-DS Q88 的 0.07，最高的是 TPC-H Q16 的 0.97。方块是 TPC-H，圆点是 TPC-DS。'
+            : 'All 121 queries sorted by the ratio of GooseDB to DuckDB wall time, on a log y axis, with a dashed line at 1.0. Every point is below 1.0, from TPC-DS Q88 at 0.07 to TPC-H Q16 at 0.97. Squares are TPC-H, circles are TPC-DS.'
         "
         @pointerdown="ptr.onPointerdown"
         @pointermove="ptr.onPointermove"

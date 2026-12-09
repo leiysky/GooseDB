@@ -62,7 +62,7 @@ const reproCode = `# 1. Install both engines (GooseDB + exact DuckDB baseline)
 pip install duckdb==2.0.1 && cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 
 # 2. Run 3 alternating cold pairs (posix_fadvise + mincore, 0 spill, row parity)
-taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \\
+python3 scripts/bench/paired_cold.py \\
   --parquet-dir ./data/tpch-sf100 --queries ./queries.json \\
   --threads 16 --memory-gib 96 --pairs 3 --duckdb-version 2.0.1 \\
   --out ./sf100-paired.json
@@ -335,7 +335,7 @@ async function copyRepro() {
             </div>
             <div>
               <dt>{{ isZh ? '硬件与隔离' : 'Machine & isolation' }}</dt>
-              <dd>16 physical cores (<code>taskset -c 0-30:2</code>) · 96 GiB · 0 swap</dd>
+              <dd>AWS <code>i8g.4xlarge</code> (Graviton4, 16 physical cores · 128 GiB RAM · Nitro Gen3 NVMe) · 96 GiB cap · 0 swap</dd>
             </div>
             <div>
               <dt>{{ isZh ? '冷启动配对' : 'Cold paired protocol' }}</dt>
