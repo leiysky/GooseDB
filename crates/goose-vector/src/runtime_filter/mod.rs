@@ -18,14 +18,15 @@ mod exact_bitset;
 
 use std::sync::Arc;
 
+pub use bloom::probe_mask_for_hash;
 pub use bloom::BloomFilter;
+pub use bloom::RangeBlock;
 pub use exact_bitset::exact_bitset_allowed_with_budget;
 pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::ExactBitset;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 use goose_ir::col;
 use goose_ir::hash::hash_bytes;
-use goose_ir::hash::hash_u64;
 use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -156,6 +157,16 @@ impl RuntimeFilter {
         distinct: usize,
     ) -> Option<Self> {
         self.with_integer_bloom_budget(keys, distinct, 0)
+    }
+
+    pub fn with_bloom(mut self, filter: BloomFilter) -> Option<Self> {
+        let (RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. }) =
+            &mut self.kind
+        else {
+            return None;
+        };
+        *bloom = Some(Arc::new(filter));
+        Some(self)
     }
 
     pub fn with_integer_bloom_budget(
@@ -762,7 +773,7 @@ impl RuntimeFilter {
                 } else if let Some(bf) = bloom {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
                         let v = slice[i];
-                        v >= lo && v <= hi && bf.might_contain_hash(hash_u64(v as i64 as u64))
+                        v >= lo && v <= hi && bf.might_contain_i64(i64::from(v))
                     })
                 } else {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
@@ -857,7 +868,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(hash_u64(*v as i64 as u64));
+                    return bf.might_contain_i64(i64::from(*v));
                 }
                 true
             }
@@ -878,7 +889,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(hash_u64(*v as u64));
+                    return bf.might_contain_i64(*v);
                 }
                 true
             }
@@ -900,7 +911,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(hash_u64(v64 as u64));
+                    return bf.might_contain_i64(v64);
                 }
                 true
             }
@@ -939,7 +950,7 @@ fn eval_i64(
         })
     } else if let Some(bloom) = bloom {
         eval_words_with_masks(len, active, valid, |r| {
-            checked(r).is_some_and(|v| bloom.might_contain_hash(hash_u64(v as u64)))
+            checked(r).is_some_and(|v| bloom.might_contain_i64(v))
         })
     } else {
         eval_words_with_masks(len, active, valid, |r| checked(r).is_some())

@@ -170,9 +170,31 @@ macro_rules! dispatch_int_compiled {
             }
             $pred_ty::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
-                $run!($s, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(hash_u64($hash_expr(v)))
-                })
+                let blocks = bloom.blocks_slice();
+                if let Some(rb) = bloom.range_block() {
+                    $run!($s, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let v64 = $hash_expr(v) as i64;
+                        rb.block_index(v64).is_some_and(|idx| {
+                            let m = goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(
+                                v64 as u64,
+                            ));
+                            (blocks[idx] & m) == m
+                        })
+                    })
+                } else {
+                    let mask = blocks.len() - 1;
+                    $run!($s, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let h = hash_u64($hash_expr(v));
+                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
+                        (blocks[(h as usize) & mask] & m) == m
+                    })
+                }
             }
             $pred_ty::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);

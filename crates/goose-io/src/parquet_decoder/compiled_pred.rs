@@ -263,14 +263,14 @@ impl<'a> I32Atom<'a> {
         match self {
             I32Atom::RfBitset { min, span, bitset } => rf_bitset_i32(v, *min, *span, bitset),
             I32Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_hash(hash_u64(v as i64 as u64))
+                v >= *min && v <= *max && bloom.might_contain_i64(i64::from(v))
             }
             I32Atom::RfBitsetI64 { min, span, bitset } => {
                 rf_bitset_i64(v as i64, *min, *span, bitset)
             }
             I32Atom::RfBloomI64 { min, max, bloom } => {
                 let v64 = v as i64;
-                v64 >= *min && v64 <= *max && bloom.might_contain_hash(hash_u64(v64 as u64))
+                v64 >= *min && v64 <= *max && bloom.might_contain_i64(v64)
             }
             I32Atom::RfRangeI64 { lo, hi } => {
                 let v64 = v as i64;
@@ -515,7 +515,7 @@ impl<'a> I64Atom<'a> {
         match self {
             I64Atom::RfBitset { min, span, bitset } => rf_bitset_i64(v, *min, *span, bitset),
             I64Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_hash(hash_u64(v as u64))
+                v >= *min && v <= *max && bloom.might_contain_i64(v)
             }
             I64Atom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
             I64Atom::Between { lo, hi } => v >= *lo && v <= *hi,
@@ -959,9 +959,31 @@ pub(super) fn eval_compiled_on_raw_dict(
             }
             CompiledI32::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
-                run_raw::<i32>(raw_buf, num_values, words, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(hash_u64(v as i64 as u64))
-                })
+                let blocks = bloom.blocks_slice();
+                if let Some(rb) = bloom.range_block() {
+                    run_raw::<i32>(raw_buf, num_values, words, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let v64 = i64::from(v);
+                        rb.block_index(v64).is_some_and(|idx| {
+                            let m = goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(
+                                v64 as u64,
+                            ));
+                            (blocks[idx] & m) == m
+                        })
+                    })
+                } else {
+                    let mask = blocks.len() - 1;
+                    run_raw::<i32>(raw_buf, num_values, words, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let h = hash_u64(i64::from(v) as u64);
+                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
+                        (blocks[(h as usize) & mask] & m) == m
+                    })
+                }
             }
             CompiledI32::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
@@ -1000,9 +1022,30 @@ pub(super) fn eval_compiled_on_raw_dict(
             }
             CompiledI64::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
-                run_raw::<i64>(raw_buf, num_values, words, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(hash_u64(v as u64))
-                })
+                let blocks = bloom.blocks_slice();
+                if let Some(rb) = bloom.range_block() {
+                    run_raw::<i64>(raw_buf, num_values, words, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        rb.block_index(v).is_some_and(|idx| {
+                            let m = goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(
+                                v as u64,
+                            ));
+                            (blocks[idx] & m) == m
+                        })
+                    })
+                } else {
+                    let mask = blocks.len() - 1;
+                    run_raw::<i64>(raw_buf, num_values, words, move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let h = hash_u64(v as u64);
+                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
+                        (blocks[(h as usize) & mask] & m) == m
+                    })
+                }
             }
             CompiledI64::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
