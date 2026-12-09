@@ -58,7 +58,8 @@ const PREFETCH_MIN_CHUNKS: u64 = 8;
 const PREFETCH_WORKERS: usize = 2;
 const STORE_PREFETCH_WORKERS: usize = 8;
 const PREFETCH_MAX_CHUNKS: usize = 24;
-const STORE_PREFETCH_MAX_CHUNKS: usize = 64;
+const STORE_PREFETCH_MAX_CHUNKS: usize = 2048;
+const STORE_PREFETCH_MAX_BYTES: usize = 32 << 20;
 const SEGMENT_OPEN_CONCURRENCY: usize = 16;
 const LOCAL_COALESCE_CHUNKS: usize = 4;
 const REMOTE_COALESCE_CHUNKS: usize = 16;
@@ -66,12 +67,47 @@ const REMOTE_COALESCE_CHUNKS: usize = 16;
 struct CommittedCursor {
     chunks: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
     encoded: std::collections::VecDeque<(u32, ChunkPayload)>,
+    encoded_bytes: usize,
     ready: std::collections::VecDeque<(RowVector, MemoryReservation)>,
     in_flight: usize,
     prefetch_in_flight: usize,
+    prefetch_in_flight_bytes: usize,
     delivered: usize,
     prefetch_started: bool,
     prefetch_error: Option<ExecError>,
+}
+
+impl CommittedCursor {
+    fn new(chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>) -> Self {
+        Self {
+            chunks: chunks.peekable(),
+            encoded: Default::default(),
+            encoded_bytes: 0,
+            ready: Default::default(),
+            in_flight: 0,
+            prefetch_in_flight: 0,
+            prefetch_in_flight_bytes: 0,
+            delivered: 0,
+            prefetch_started: false,
+            prefetch_error: None,
+        }
+    }
+
+    fn push_encoded(&mut self, fragment: u32, chunk: ChunkPayload) {
+        self.encoded_bytes = self.encoded_bytes.saturating_add(chunk.len());
+        self.encoded.push_back((fragment, chunk));
+    }
+
+    fn pop_encoded(&mut self) -> Option<(u32, ChunkPayload)> {
+        let (fragment, chunk) = self.encoded.pop_front()?;
+        self.encoded_bytes = self.encoded_bytes.saturating_sub(chunk.len());
+        Some((fragment, chunk))
+    }
+
+    fn take_encoded(&mut self) -> std::collections::VecDeque<(u32, ChunkPayload)> {
+        self.encoded_bytes = 0;
+        std::mem::take(&mut self.encoded)
+    }
 }
 
 /// AQE stripes an entire logical bucket. Continue its ordinal across producer runs.
@@ -1086,7 +1122,7 @@ impl ChunkSource {
         job: u64,
         local_worker_id: u32,
     ) -> exn::Result<Option<ReadRequest>, ExecError> {
-        if let Some((fragment, chunk)) = cursor.encoded.pop_front() {
+        if let Some((fragment, chunk)) = cursor.pop_encoded() {
             return Ok(Some(ReadRequest::Buffered(fragment, chunk)));
         }
         let Some(&(run, seq)) = cursor.chunks.peek() else {
@@ -1185,7 +1221,7 @@ impl ChunkSource {
         let amp_pct = segment.coalesce_max_amplification_pct();
         while let Some(&(next, seq)) = cursor.chunks.peek() {
             if (next.attempt, next.fragment) != (run.attempt, run.fragment)
-                || ranges.len() >= 256
+                || ranges.len() >= 1024
                 || !segment.inline()
             {
                 break;
@@ -1234,10 +1270,7 @@ impl Drop for CommittedStream {
         self.inner.prefetch_stopped.store(true, Ordering::Release);
         let (encoded, ready) = {
             let mut cur = self.inner.cursor.lock();
-            (
-                std::mem::take(&mut cur.encoded),
-                std::mem::take(&mut cur.ready),
-            )
+            (cur.take_encoded(), std::mem::take(&mut cur.ready))
         };
         // Release buffered ReplayLease / ShuffleReady reservations before joining prefetch
         // threads so an early-stopped stream (e.g. LIMIT) cannot deadlock against a worker
@@ -1264,23 +1297,20 @@ impl Drop for DecodeGuard<'_> {
 struct PrefetchGuard<'a> {
     inner: &'a CommittedInner,
     count: usize,
+    bytes: usize,
 }
 
 impl Drop for PrefetchGuard<'_> {
     fn drop(&mut self) {
         let mut cur = self.inner.cursor.lock();
         cur.prefetch_in_flight = cur.prefetch_in_flight.saturating_sub(self.count);
+        cur.prefetch_in_flight_bytes = cur.prefetch_in_flight_bytes.saturating_sub(self.bytes);
         self.inner.cv.notify_all();
     }
 }
 
 fn run_prefetch_worker(inner: Arc<CommittedInner>) {
     let is_store = matches!(&inner.source, ChunkSource::Store { .. });
-    let max_chunks = if is_store {
-        STORE_PREFETCH_MAX_CHUNKS
-    } else {
-        PREFETCH_MAX_CHUNKS
-    };
     loop {
         let claimed = {
             let mut cur = inner.cursor.lock();
@@ -1291,7 +1321,15 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 {
                     return;
                 }
-                if cur.encoded.len() + cur.prefetch_in_flight >= max_chunks {
+                let saturated = if is_store {
+                    cur.encoded_bytes
+                        .saturating_add(cur.prefetch_in_flight_bytes)
+                        >= STORE_PREFETCH_MAX_BYTES
+                        || cur.encoded.len() >= STORE_PREFETCH_MAX_CHUNKS
+                } else {
+                    cur.encoded.len() + cur.prefetch_in_flight >= PREFETCH_MAX_CHUNKS
+                };
+                if saturated {
                     inner
                         .cv
                         .wait_for(&mut cur, std::time::Duration::from_millis(5));
@@ -1304,8 +1342,14 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                     match inner.source.claim_packed(&mut cur, &inner.pool) {
                         Ok(Some(ReadRequest::Packed(run, ranges, charge))) => {
                             let count = ranges.len();
+                            let bytes = usize::try_from(
+                                ranges.last().unwrap().end.saturating_sub(ranges[0].start),
+                            )
+                            .unwrap_or(usize::MAX);
                             cur.prefetch_in_flight += count;
-                            break (count, ReadRequest::Packed(run, ranges, charge));
+                            cur.prefetch_in_flight_bytes =
+                                cur.prefetch_in_flight_bytes.saturating_add(bytes);
+                            break (count, bytes, ReadRequest::Packed(run, ranges, charge));
                         }
                         Ok(None) => {
                             if cur.in_flight > 0
@@ -1364,7 +1408,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         }
                         let count = keys.len();
                         cur.prefetch_in_flight += count;
-                        break (count, ReadRequest::LocalBatch(run.fragment, keys));
+                        break (count, 0, ReadRequest::LocalBatch(run.fragment, keys));
                     } else if run.fragment != inner.route.1 && (run.fragment as usize) < addrs.len()
                     {
                         let mut keys = vec![(run.attempt, run.bucket, seq)];
@@ -1381,18 +1425,19 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         if keys.len() > 1 {
                             let count = keys.len();
                             cur.prefetch_in_flight += count;
-                            break (count, ReadRequest::RemoteBatch(run.fragment, keys));
+                            break (count, 0, ReadRequest::RemoteBatch(run.fragment, keys));
                         }
                     }
                 }
                 cur.prefetch_in_flight += 1;
-                break (1, ReadRequest::Single(run, seq));
+                break (1, 0, ReadRequest::Single(run, seq));
             }
         };
-        let (count, request) = claimed;
+        let (count, bytes, request) = claimed;
         let _guard = PrefetchGuard {
             inner: &inner,
             count,
+            bytes,
         };
         match request {
             ReadRequest::LocalBatch(fragment, keys) => {
@@ -1411,7 +1456,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         }
                         for (idx, item) in items.into_iter().enumerate() {
                             if let Some(chunk) = item {
-                                cur.encoded.push_back((fragment, chunk));
+                                cur.push_encoded(fragment, chunk);
                             } else {
                                 // Missing local chunk falls back to error on consumer.
                                 let _ = idx;
@@ -1447,7 +1492,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             return;
                         }
                         for chunk in chunks {
-                            cur.encoded.push_back((fragment, chunk));
+                            cur.push_encoded(fragment, chunk);
                         }
                     }
                     Err(err) => {
@@ -1490,7 +1535,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             drop(cur);
                             return;
                         }
-                        cur.encoded.push_back((run.fragment, chunk));
+                        cur.push_encoded(run.fragment, chunk);
                     }
                     Err(err) => {
                         inner
@@ -1523,7 +1568,7 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             return;
                         }
                         for chunk in chunks {
-                            cur.encoded.push_back((run.fragment, chunk));
+                            cur.push_encoded(run.fragment, chunk);
                         }
                     }
                     Err(err) => {
@@ -1675,7 +1720,7 @@ impl ExchangeBatchStream for CommittedStream {
                                 "Committed local producer output is unavailable",
                             )
                         })?;
-                        cur.encoded.push_back((fragment, chunk));
+                        cur.push_encoded(fragment, chunk);
                     }
                     first
                 }
@@ -1698,7 +1743,7 @@ impl ExchangeBatchStream for CommittedStream {
                     })?;
                     let mut cur = inner.cursor.lock();
                     for chunk in items {
-                        cur.encoded.push_back((fragment, chunk));
+                        cur.push_encoded(fragment, chunk);
                     }
                     first
                 }
@@ -1737,11 +1782,10 @@ impl ExchangeBatchStream for CommittedStream {
                     }
                     let mut chunks = chunks?.into_iter();
                     let first = chunks.next().expect("nonempty extent window");
-                    inner
-                        .cursor
-                        .lock()
-                        .encoded
-                        .extend(chunks.map(|chunk| (fragment, chunk)));
+                    let mut cur = inner.cursor.lock();
+                    for chunk in chunks {
+                        cur.push_encoded(fragment, chunk);
+                    }
                     first
                 }
             };
@@ -2056,16 +2100,7 @@ pub(super) fn build_stage_exchange_stream_override(
                     job: job_id,
                     source,
                     cancelled: cancelled_arc.clone(),
-                    cursor: Mutex::new(CommittedCursor {
-                        chunks: chunks.peekable(),
-                        encoded: Default::default(),
-                        ready: Default::default(),
-                        in_flight: 0,
-                        prefetch_in_flight: 0,
-                        delivered: 0,
-                        prefetch_started: false,
-                        prefetch_error: None,
-                    }),
+                    cursor: Mutex::new(CommittedCursor::new(chunks)),
                     cv: Default::default(),
                     enable_prefetch,
                     prefetch_stopped: AtomicBool::new(false),
@@ -2532,9 +2567,11 @@ mod replay_tests {
                 cursor: Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
@@ -2661,9 +2698,11 @@ mod replay_tests {
                 cursor: Mutex::new(CommittedCursor {
                     chunks: chunks.peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
@@ -2763,9 +2802,11 @@ mod replay_tests {
             cursor: Mutex::new(CommittedCursor {
                 chunks: chunks.peekable(),
                 encoded: Default::default(),
+                encoded_bytes: 0,
                 ready: Default::default(),
                 in_flight: 0,
                 prefetch_in_flight: 0,
+                prefetch_in_flight_bytes: 0,
                 delivered: 0,
                 prefetch_started: true,
                 prefetch_error: None,
@@ -2791,6 +2832,188 @@ mod replay_tests {
         drop(stream);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(9).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_prefetch_allows_parallel_coalesced_reads_above_64_chunks() {
+        use std::sync::atomic::AtomicUsize;
+
+        use goose_vector::ShuffleSegmentId;
+        use goose_vector::ShuffleSegmentWriter;
+        use goose_vector::ShuffleStore;
+        use parking_lot::Condvar;
+
+        use crate::distributed::packed::Publisher;
+        use crate::distributed::packed::Segment;
+
+        struct BarrierReadStore {
+            inner: Arc<dyn ShuffleStore>,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            barrier: (Mutex<usize>, Condvar),
+        }
+
+        impl ShuffleStore for BarrierReadStore {
+            fn segment_block_bytes(&self) -> usize {
+                self.inner.segment_block_bytes()
+            }
+            fn segment_writer(
+                &self,
+                id: ShuffleSegmentId,
+            ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, goose_io::IoError> {
+                self.inner.segment_writer(id)
+            }
+            fn publish(
+                &self,
+                id: ShuffleSegmentId,
+                index: Vec<u8>,
+                completion: Vec<u8>,
+            ) -> exn::Result<(), goose_io::IoError> {
+                self.inner.publish(id, index, completion)
+            }
+            fn completion(
+                &self,
+                id: ShuffleSegmentId,
+                max_bytes: usize,
+            ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+                self.inner.completion(id, max_bytes)
+            }
+            fn segment_index_len(
+                &self,
+                id: ShuffleSegmentId,
+            ) -> exn::Result<u64, goose_io::IoError> {
+                self.inner.segment_index_len(id)
+            }
+            fn segment_range(
+                &self,
+                id: ShuffleSegmentId,
+                index: bool,
+                start: u64,
+                len: usize,
+            ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+                if !index {
+                    let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                    let (lock, cv) = &self.barrier;
+                    let mut seen = lock.lock();
+                    *seen = (*seen).max(cur);
+                    if *seen >= 2 {
+                        cv.notify_all();
+                    } else {
+                        let deadline = fastant::Instant::now() + std::time::Duration::from_secs(15);
+                        while *seen < 2 {
+                            let rem = deadline.saturating_duration_since(fastant::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            cv.wait_for(&mut seen, rem);
+                        }
+                    }
+                    drop(seen);
+                    let res = self.inner.segment_range(id, index, start, len);
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return res;
+                }
+                self.inner.segment_range(id, index, start, len)
+            }
+            fn cleanup_job(&self, job: u64) -> exn::Result<(), goose_io::IoError> {
+                self.inner.cleanup_job(job)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "goose-store-prefetch-par-{}",
+            goose_io::new_run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner_store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let barrier_store = Arc::new(BarrierReadStore {
+            inner: inner_store,
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            barrier: (Mutex::new(0), Condvar::new()),
+        });
+        let store: Arc<dyn ShuffleStore> = barrier_store.clone();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2))],
+        )
+        .unwrap();
+        let encoded = goose_vector::encode_row_vector_chunk(&[batch]);
+
+        let write_pool = MemoryPool::unbounded();
+        let mut segments = HashMap::new();
+        let mut all_chunks = Vec::new();
+        // Two producer segments each holding 100 (> 64) small contiguous chunks so each coalesces
+        // into a single Range GET; byte-bounded prefetch must let both run concurrently.
+        for fragment in 0..2u32 {
+            let mut pub_w =
+                Publisher::open(&store, 11, 40, fragment as usize, 1, &write_pool).unwrap();
+            for seq in 0..100u64 {
+                pub_w.append(0, seq, encoded.clone()).unwrap();
+            }
+            pub_w.finish().unwrap().publish(vec![1]).unwrap();
+            let run = ChunkRun {
+                attempt: 40,
+                fragment,
+                bucket: 0,
+                count: 100,
+            };
+            segments.insert(
+                (40, fragment),
+                Segment::open(&store, 11, run, &write_pool).unwrap(),
+            );
+            for seq in 0..100u64 {
+                all_chunks.push((run, seq));
+            }
+        }
+
+        let pool = MemoryPool::new(64 << 20);
+        let chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send> =
+            Box::new(all_chunks.into_iter());
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (1, 0),
+                pool: pool.clone(),
+                job: 11,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: true,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Store { segments },
+                cursor: Mutex::new(CommittedCursor::new(chunks)),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+
+        let mut rows = 0usize;
+        while let Some(b) = stream.next_batch().unwrap() {
+            rows += b.num_rows;
+        }
+        assert_eq!(rows, 400);
+        assert!(
+            barrier_store.max_in_flight.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent store Range GETs above 64 chunks, observed {}",
+            barrier_store.max_in_flight.load(Ordering::Acquire)
+        );
+        {
+            let cur = stream.inner.cursor.lock();
+            assert_eq!(cur.encoded_bytes, 0);
+            assert_eq!(cur.prefetch_in_flight_bytes, 0);
+        }
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(11).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2859,9 +3082,11 @@ mod replay_tests {
                     })) as Box<dyn Iterator<Item = _> + Send>)
                         .peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
@@ -2931,9 +3156,11 @@ mod replay_tests {
                     ))) as Box<dyn Iterator<Item = _> + Send>)
                         .peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
@@ -3100,9 +3327,11 @@ mod replay_tests {
                 cursor: Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
@@ -3204,9 +3433,11 @@ mod replay_tests {
                 cursor: Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
+                    encoded_bytes: 0,
                     ready: Default::default(),
                     in_flight: 0,
                     prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,

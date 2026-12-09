@@ -1015,6 +1015,11 @@ pub trait ShuffleStore: Send + Sync {
     fn segment_upload_concurrency(&self) -> usize {
         1
     }
+    /// Preferred bucket-sorted write staging buffer in bytes before flushing a segment run
+    /// (`0` disables staging for local filesystems).
+    fn segment_stage_bytes(&self) -> usize {
+        0
+    }
     fn segment_writer(
         &self,
         id: ShuffleSegmentId,
