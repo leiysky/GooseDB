@@ -78,29 +78,14 @@ trait MatchRows {
     fn visit(&self, row: usize, next: impl FnMut(u32) -> bool);
 }
 
-/// Engage 2-stage software prefetching once the hash directory exceeds L2 cache
+/// Engage split-phase block probing once the hash directory exceeds L2 cache
 /// (131,072 u32 buckets = 512 KiB; combined with build keys + links >= 1.5 MiB).
-#[cfg(target_arch = "x86_64")]
-const PACKED_PREFETCH_MIN_BUCKETS: usize = 131_072;
+const PACKED_BLOCK_MIN_BUCKETS: usize = 131_072;
 
-/// Number of probe rows overlapped per prefetch block. 64 slots hide full DRAM
-/// latency across bucket and build-key/link loads while keeping stack buffers in L1 (~1.75 KiB).
-#[cfg(target_arch = "x86_64")]
-const PACKED_PREFETCH_BLOCK: usize = 64;
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn prefetch_ref<T>(elem: &T) {
-    // SAFETY: `elem` is a valid shared reference to an in-bounds slice element.
-    // `_mm_prefetch` is an architectural cache-line hint with no memory side effects
-    // and cannot fault or alias mutably.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch(
-            std::ptr::from_ref(elem).cast::<i8>(),
-            std::arch::x86_64::_MM_HINT_T0,
-        );
-    }
-}
+/// Number of probe rows overlapped per split-phase block. 64 slots decouple
+/// hashing from bucket loads so hardware out-of-order execution overlaps memory
+/// latency across architectures while keeping stack buffers in L1 (~1.75 KiB).
+const PACKED_BLOCK_SIZE: usize = 64;
 
 struct PackedRows<'a> {
     build: &'a [u64],
@@ -306,14 +291,13 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn probe_packed_u64(
         &mut self,
         packed: &PackedRows<'_>,
         probe: &mut Vec<u32>,
         build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
-        let _phase = goose_ir::timeline::phase("packed u64 prefetch");
+        let _phase = goose_ir::timeline::phase("packed u64 block");
         macro_rules! emit_as {
             ($kind:ident) => {
                 self.emit_packed_u64::<
@@ -321,7 +305,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                     { matches!(JoinType::$kind, JoinType::Left | JoinType::Full | JoinType::LeftAnti) },
                     { matches!(JoinType::$kind, JoinType::LeftSemi) },
                     { matches!(JoinType::$kind, JoinType::LeftAnti) },
-                    PACKED_PREFETCH_BLOCK,
+                    PACKED_BLOCK_SIZE,
                 >(packed, probe, build)
             };
         }
@@ -336,7 +320,6 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn emit_packed_u64<
         const MARK: bool,
         const UNMATCHED: bool,
@@ -397,7 +380,6 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn process_packed_block<
         const MARK: bool,
@@ -419,7 +401,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         let mut slots_buf = [usize::MAX; BLOCK];
         let mut hits_buf = [EMPTY_BUCKET; BLOCK];
 
-        // Stage 1: hash probe keys and prefetch bucket directory entries in parallel.
+        // Stage 1: hash probe keys and record bucket directory slots.
         if let Some(valid) = packed.valid {
             for k in 0..count {
                 let row = rows[k];
@@ -428,7 +410,6 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                     let slot = hash_u64(key) as usize & mask;
                     keys_buf[k] = key;
                     slots_buf[k] = slot;
-                    prefetch_ref(&packed.buckets[slot]);
                 }
             }
         } else {
@@ -437,21 +418,14 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 let slot = hash_u64(key) as usize & mask;
                 keys_buf[k] = key;
                 slots_buf[k] = slot;
-                prefetch_ref(&packed.buckets[slot]);
             }
         }
 
-        // Stage 2: load bucket heads and prefetch build keys + chain links in parallel.
+        // Stage 2: load bucket heads in an independent pass for memory-level parallelism.
         for k in 0..count {
             let slot = slots_buf[k];
             if slot != usize::MAX {
-                let hit = packed.buckets[slot];
-                hits_buf[k] = hit;
-                if hit != EMPTY_BUCKET {
-                    let i = hit as usize;
-                    prefetch_ref(&packed.build[i]);
-                    prefetch_ref(&packed.links[i]);
-                }
+                hits_buf[k] = packed.buckets[slot];
             }
         }
 
@@ -867,15 +841,11 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                #[cfg(target_arch = "x86_64")]
-                let res = if buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS {
+                if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS {
                     emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
                 } else {
                     emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let res = emitter.probe_matches(&packed, out_probe_indices, out_build_indices);
-                res
+                }
             }
             _ => emitter.probe_matches(
                 &LookupRows {
@@ -1269,11 +1239,10 @@ impl HashJoinTable {
             num_rows,
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         );
-        #[cfg(target_arch = "x86_64")]
         if let (Some((build, buckets, links)), Some((values, valid))) =
             (index.hashed_u64_info(), probe.hashed_u64_slices())
         {
-            if buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS {
+            if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS {
                 let packed = PackedRows {
                     build,
                     buckets,
@@ -1281,7 +1250,7 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                mark_packed_u64_prefetch::<PACKED_PREFETCH_BLOCK>(&packed, num_rows, sel, keep);
+                mark_packed_u64_batched::<PACKED_BLOCK_SIZE>(&packed, num_rows, sel, keep);
                 return;
             }
         }
@@ -1301,8 +1270,7 @@ impl HashJoinTable {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn mark_packed_u64_prefetch<const BLOCK: usize>(
+fn mark_packed_u64_batched<const BLOCK: usize>(
     packed: &PackedRows<'_>,
     num_rows: usize,
     sel: Option<&SelectivityVector>,
@@ -1338,7 +1306,6 @@ fn mark_packed_u64_prefetch<const BLOCK: usize>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn mark_packed_u64_block<const BLOCK: usize>(
     rows: &[usize],
@@ -1351,7 +1318,7 @@ fn mark_packed_u64_block<const BLOCK: usize>(
     let mut slots_buf = [usize::MAX; BLOCK];
     let mut hits_buf = [EMPTY_BUCKET; BLOCK];
 
-    // Stage 1: hash probe keys and prefetch bucket directory entries in parallel.
+    // Stage 1: hash probe keys and record bucket directory slots.
     if let Some(valid) = packed.valid {
         for k in 0..count {
             let row = rows[k];
@@ -1360,7 +1327,6 @@ fn mark_packed_u64_block<const BLOCK: usize>(
                 let slot = hash_u64(key) as usize & mask;
                 keys_buf[k] = key;
                 slots_buf[k] = slot;
-                prefetch_ref(&packed.buckets[slot]);
             }
         }
     } else {
@@ -1369,21 +1335,14 @@ fn mark_packed_u64_block<const BLOCK: usize>(
             let slot = hash_u64(key) as usize & mask;
             keys_buf[k] = key;
             slots_buf[k] = slot;
-            prefetch_ref(&packed.buckets[slot]);
         }
     }
 
-    // Stage 2: load bucket heads and prefetch build keys + chain links in parallel.
+    // Stage 2: load bucket heads in an independent pass for memory-level parallelism.
     for k in 0..count {
         let slot = slots_buf[k];
         if slot != usize::MAX {
-            let hit = packed.buckets[slot];
-            hits_buf[k] = hit;
-            if hit != EMPTY_BUCKET {
-                let i = hit as usize;
-                prefetch_ref(&packed.build[i]);
-                prefetch_ref(&packed.links[i]);
-            }
+            hits_buf[k] = packed.buckets[slot];
         }
     }
 
@@ -1407,7 +1366,7 @@ fn mark_packed_u64_block<const BLOCK: usize>(
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use goose_ir::col;
     use goose_ir::DataType;
@@ -1430,7 +1389,7 @@ mod tests {
             Field::new("k2", DataType::Int32, true),
         ]));
         // Include duplicate keys (rows 0,1,2 share (10,20); rows 3,4 share (30,40)) and
-        // 100K unique rows so `buckets.len()` = 262,144 >= PACKED_PREFETCH_MIN_BUCKETS.
+        // 100K unique rows so `buckets.len()` = 262,144 >= PACKED_BLOCK_MIN_BUCKETS.
         let mut bk1 = Vec::with_capacity(build_rows);
         let mut bk2 = Vec::with_capacity(build_rows);
         for i in 0..build_rows as i32 {
@@ -1559,7 +1518,7 @@ mod tests {
                 .unwrap();
                 let index_pref = table_pref.index.as_ref().unwrap();
                 let (build_u64, buckets, links) = index_pref.hashed_u64_info().unwrap();
-                assert!(buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS);
+                assert!(buckets.len() >= PACKED_BLOCK_MIN_BUCKETS);
 
                 let flat = vec![
                     probe_batch.column(0).to_flat(),
@@ -1643,8 +1602,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release-mode DS78/DS97 PackedRows software prefetch microbenchmark"]
-    fn packed_rows_prefetch_bench() {
+    #[ignore = "release-mode PackedRows split-phase block probe microbenchmark"]
+    fn packed_rows_block_bench() {
         const BUILD_N: usize = 20_000_000;
         const PROBE_N: usize = 20_000_000;
         let slots = (BUILD_N * 2).next_power_of_two();
@@ -1701,7 +1660,7 @@ mod tests {
             (t0.elapsed().as_secs_f64() * 1e3, hits_cnt)
         };
 
-        fn bench_pref<const B: usize>(
+        fn bench_block<const B: usize>(
             keys: &[u64],
             build: &[u64],
             buckets: &[u32],
@@ -1717,18 +1676,10 @@ mod tests {
                 let count = (keys.len() - base).min(B);
                 let chunk = &keys[base..base + count];
                 for k in 0..count {
-                    let slot = hash_u64(chunk[k]) as usize & mask;
-                    slots_buf[k] = slot;
-                    prefetch_ref(&buckets[slot]);
+                    slots_buf[k] = hash_u64(chunk[k]) as usize & mask;
                 }
                 for k in 0..count {
-                    let hit = buckets[slots_buf[k]];
-                    hits_buf[k] = hit;
-                    if hit != EMPTY_BUCKET {
-                        let i = hit as usize;
-                        prefetch_ref(&build[i]);
-                        prefetch_ref(&links[i]);
-                    }
+                    hits_buf[k] = buckets[slots_buf[k]];
                 }
                 for k in 0..count {
                     let mut hit = hits_buf[k];
@@ -1753,12 +1704,12 @@ mod tests {
             ("0%_miss_allhit", &probe_all_hit),
         ] {
             let (ms_s, h_s) = bench_scalar(keys);
-            let (ms_32, h_32) = bench_pref::<32>(keys, &build, &buckets, &links);
-            let (ms_64, h_64) = bench_pref::<64>(keys, &build, &buckets, &links);
+            let (ms_32, h_32) = bench_block::<32>(keys, &build, &buckets, &links);
+            let (ms_64, h_64) = bench_block::<64>(keys, &build, &buckets, &links);
             assert_eq!(h_s, h_32);
             assert_eq!(h_s, h_64);
             println!(
-                "{name:<14}: scalar={ms_s:7.1}ms | pref32={ms_32:7.1}ms ({:+.1}%) | pref64={ms_64:7.1}ms ({:+.1}%) | hits={h_s}",
+                "{name:<14}: scalar={ms_s:7.1}ms | block32={ms_32:7.1}ms ({:+.1}%) | block64={ms_64:7.1}ms ({:+.1}%) | hits={h_s}",
                 (ms_32 - ms_s) / ms_s * 100.0,
                 (ms_64 - ms_s) / ms_s * 100.0,
             );
@@ -1804,7 +1755,7 @@ mod tests {
         .unwrap();
         let index = table.index.as_ref().unwrap();
         let (_, buckets, _) = index.hashed_u64_info().unwrap();
-        assert!(buckets.len() >= PACKED_PREFETCH_MIN_BUCKETS);
+        assert!(buckets.len() >= PACKED_BLOCK_MIN_BUCKETS);
 
         let n = 256usize;
         let mut pk1 = Vec::with_capacity(n);
