@@ -332,6 +332,48 @@ impl StageDag {
                 inputs.scans += 1;
             }
             PhysicalPlan::HashJoin { .. } if build.tcp.is_some() => {
+                let tcp_env = build.tcp.expect("TCP graph");
+                if let Some(mut stacked) =
+                    super::stacked_witness::try_match_stacked_witness(node, tcp_env)?
+                {
+                    let producer = self.emit(
+                        &mut stacked.candidate_plan,
+                        inputs,
+                        stacked.candidate_partition,
+                        vec![FilterKeySpec {
+                            slot: stacked.candidate_key_slot,
+                            want_membership: true,
+                        }],
+                        None,
+                        None,
+                        false,
+                        build,
+                    )?;
+                    if let Some(id) =
+                        super::stacked_witness::find_scan_id(&stacked.witness_exchange)
+                    {
+                        self.scan_edges.entry(id).or_default().push((
+                            producer,
+                            stacked.candidate_key_slot,
+                            stacked.witness_scan_key_col,
+                            FilterKind::Equality,
+                        ));
+                    }
+                    self.emit(
+                        &mut stacked.witness_exchange,
+                        inputs,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                        build,
+                    )?;
+                    *node = stacked
+                        .finish
+                        .build(stacked.candidate_plan, stacked.witness_exchange);
+                    return Ok(());
+                }
                 let edge = super::stage_join::join_edge(
                     node,
                     keep,
@@ -339,7 +381,7 @@ impl StageDag {
                         self.scan_edges
                             .contains_key(&super::stage_join::scan_id(spec))
                     },
-                    build.tcp.expect("TCP graph"),
+                    tcp_env,
                 );
                 let witness = edge
                     .as_ref()
