@@ -1574,6 +1574,10 @@ mod tests {
 
     #[test]
     fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
+        use std::io::Read;
+        use std::io::Write;
+        use std::net::TcpListener;
+
         let root = std::env::temp_dir().join(goose_io::new_run_id());
         std::fs::create_dir_all(&root).unwrap();
         let db = Database::open(
@@ -1602,6 +1606,7 @@ mod tests {
                 path.display()
             ),
         );
+        // 1. Local Parquet reads bypass the remote process object cache (no L1/L2 open or hits).
         let initial = stats().unwrap();
         for _ in 0..2 {
             assert_eq!(
@@ -1612,8 +1617,92 @@ mod tests {
                 vec![vec![ScalarValue::Int64(6)]]
             );
         }
+        let after_local = stats().unwrap();
+        assert_eq!(after_local.startup_mode, "Unopened");
+        assert_eq!(after_local.l1_hits, initial.l1_hits);
+        assert_eq!(after_local.l2_hits, initial.l2_hits);
+        assert_eq!(after_local.peak_disk_bytes, 0);
+
+        // 2. Remote HTTP Parquet reads populate and hit the instance-scoped object cache.
+        let payload = Arc::new(std::fs::read(&path).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let payload_bg = Arc::clone(&payload);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let method = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().next())
+                            .unwrap_or("GET");
+                        let range = req.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("range")
+                                .then(|| v.trim().strip_prefix("bytes="))
+                                .flatten()
+                        });
+                        let total = payload_bg.len();
+                        if method == "HEAD" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                        } else if let Some((s, e)) = range.and_then(|r| r.split_once('-')) {
+                            let start = s.parse::<usize>().unwrap_or(0);
+                            let end = e
+                                .parse::<usize>()
+                                .unwrap_or(total.saturating_sub(1))
+                                .min(total.saturating_sub(1));
+                            let slice = &payload_bg[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(slice);
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(&payload_bg);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/data.parquet");
+        for _ in 0..2 {
+            assert_eq!(
+                rows(
+                    &session,
+                    &format!("SELECT sum(n) FROM read_parquet('{url}')")
+                ),
+                vec![vec![ScalarValue::Int64(6)]]
+            );
+        }
         let warm = stats().unwrap();
-        assert!(warm.l1_hits + warm.l2_hits > initial.l1_hits + initial.l2_hits);
+        assert!(warm.l1_hits + warm.l2_hits > after_local.l1_hits + after_local.l2_hits);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
         drop((session, db));
         assert!(stats().is_none());
         std::fs::remove_dir_all(root).unwrap();

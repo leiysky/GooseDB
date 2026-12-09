@@ -521,13 +521,6 @@ impl ParquetTableSource {
     }
 
     pub fn open(name: impl Into<String>, paths: Vec<PathBuf>) -> exn::Result<Self, IoError> {
-        if let Some(store) = crate::caching::process_cache() {
-            let paths = paths
-                .into_iter()
-                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-                .collect();
-            return Self::open_with_object_store(name, paths, store, Default::default());
-        }
         if paths.is_empty() {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "ParquetTableSource requires at least one file",
@@ -617,7 +610,9 @@ impl ParquetTableSource {
                 opendal as Arc<dyn ObjectStore>,
             ))
         } else {
-            crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>)
+            // Local filesystem paths read directly via OS page cache / pread;
+            // never duplicate local NVMe bytes into the remote object disk cache.
+            None
         };
 
         Self::open_expanded(
@@ -885,7 +880,9 @@ impl ParquetTableSource {
         let object_store: Option<Arc<dyn ObjectStore>> = if let Some(remote) = first_remote {
             Some(crate::open_store_for_location(remote, credentials.clone())?)
         } else {
-            crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>)
+            // Local filesystem paths read directly via OS page cache / pread;
+            // never duplicate local NVMe bytes into the remote object disk cache.
+            None
         };
 
         let mut paths = Vec::with_capacity(scan.files.len());

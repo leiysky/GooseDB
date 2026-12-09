@@ -273,7 +273,9 @@ impl IcebergTableSource {
                 credentials.clone(),
             )?)
         } else {
-            crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>)
+            // Local Iceberg data files read directly via OS page cache / pread;
+            // never duplicate local filesystem files into the remote object disk cache.
+            None
         };
 
         let mut active_snapshot_summary = HashMap::new();
@@ -393,7 +395,6 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
-        let store = crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>);
         Self::from_metadata_filtered(IcebergOpenContext {
             name,
             table_dir,
@@ -401,7 +402,7 @@ impl IcebergTableSource {
             snapshot_id,
             allowed_keys: None,
             for_compaction: false,
-            store,
+            store: None,
             storage_credentials: Default::default(),
         })
     }

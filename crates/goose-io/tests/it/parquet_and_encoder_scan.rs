@@ -953,3 +953,87 @@ fn parquet_column_options_validate_schema_and_legacy_task_json() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
+    let context = goose_ir::GlobalContext::isolated().build();
+    let _guard = context.enter();
+    let dir = TestDir::new("local_parquet_bypasses_process_cache");
+    let parquet_path = dir.join("sales.parquet");
+    let hive_dir = dir.join("part=a");
+    std::fs::create_dir_all(&hive_dir).unwrap();
+    let hive_path = hive_dir.join("part.parquet");
+    let (schema, batch) = sample_batch(0, 3, "2026-01-01", true);
+    write_parquet_file(&parquet_path, &schema, std::slice::from_ref(&batch), 128).unwrap();
+    write_parquet_file(&hive_path, &schema, &[batch], 128).unwrap();
+
+    let cache_dir = dir.join("cache");
+    let settings = goose_io::CacheSettings {
+        cache_dir: Some(cache_dir.clone()),
+        cache_disk_bytes: 128 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..Default::default()
+    };
+    let cache = Arc::new(
+        goose_io::CachingObjectStore::open(
+            &cache_dir,
+            &settings,
+            Arc::new(goose_io::LocalFileStore::default()),
+        )
+        .await
+        .unwrap(),
+    );
+    goose_io::caching::install_process_cache(cache.clone()).unwrap();
+
+    // 1. Direct local ParquetTableSource::open.
+    let src = ParquetTableSource::open("sales", vec![parquet_path.clone()]).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let rows: usize = morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 1024).unwrap())
+        .map(|b| b.num_rows)
+        .sum();
+    assert_eq!(rows, 3);
+
+    // 2. Local Hive-partitioned directory via open_locations.
+    let hive_src = ParquetTableSource::open_locations(
+        "hive_sales",
+        vec![dir
+            .path()
+            .join("part=*/*.parquet")
+            .to_string_lossy()
+            .into_owned()],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    let (hmorsels, _) = hive_src.plan_morsels(None, &[], 1024).unwrap();
+    let hrows: usize = hmorsels
+        .iter()
+        .flat_map(|m| hive_src.read_morsel(m, 1024).unwrap())
+        .map(|b| b.num_rows)
+        .sum();
+    assert_eq!(hrows, 3);
+
+    // 3. Distributed worker stage scan decode (ParquetTableSource::from_stage_scan).
+    let payload = src
+        .encode_stage_source(&[])
+        .unwrap()
+        .expect("local stage scan payload");
+    let decoded =
+        goose_io::stage_scan::decode_stage_source("sales", src.schema(), &payload, Vec::new())
+            .unwrap();
+    let (dmorsels, _) = decoded.plan_morsels(None, &[], 1024).unwrap();
+    let drows: usize = dmorsels
+        .iter()
+        .flat_map(|m| decoded.read_morsel(m, 1024).unwrap())
+        .map(|b| b.num_rows)
+        .sum();
+    assert_eq!(drows, 3);
+
+    let stats = cache.stats().unwrap();
+    assert_eq!(stats.startup_mode, "Unopened");
+    assert_eq!(stats.peak_disk_bytes, 0);
+    assert!(!cache_dir.exists(), "local scans must not open disk cache");
+
+    goose_io::caching::close_process_cache().await.unwrap();
+}
