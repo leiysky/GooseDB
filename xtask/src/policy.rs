@@ -259,6 +259,18 @@ const LIBRARIES: &[&str] = &[
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
 const STD_LOCKS: &[&str] = &["goose-ir", "goose-vector"];
 
+/// Core engine and storage crates that must remain CPU-architecture-agnostic so
+/// the compiler chooses instruction scheduling and vectorization uniformly.
+const PORTABLE_CORE: &[&str] = &[
+    "goose-ir",
+    "goose-vector",
+    "goose-function",
+    "goose-optimizer",
+    "goose-sql",
+    "goose-io",
+    "goose-exec",
+];
+
 #[derive(Clone, Copy)]
 struct Token<'a> {
     text: &'a str,
@@ -606,6 +618,44 @@ fn names_std_lock(tokens: &[Token<'_>]) -> bool {
     })
 }
 
+/// Matches CPU-architecture-specific gates, intrinsics, feature probes, or inline
+/// assembly in portable core crates.
+fn is_arch_specific(tokens: &[Token<'_>]) -> bool {
+    let is_arch_path = |path: &[Token<'_>]| {
+        if starts_with(path, &["arch", ":", ":"])
+            || matches!(path, [single] if single.text == "arch")
+        {
+            return true;
+        }
+        if !starts_with(path, &["{"]) {
+            return false;
+        }
+        let group = &path[..after_pair(path, 0, "{", "}")];
+        (0..group.len()).any(|index| {
+            starts_with(&group[index..], &["arch", ":", ":"])
+                || (group[index].text == "arch"
+                    && matches!(group.get(index + 1).map(|t| t.text), Some("," | "}" | "as")))
+        })
+    };
+    match tokens {
+        [ident, ..] if matches!(ident.text, "target_arch" | "target_feature") => true,
+        [root, c1, c2, rest @ ..]
+            if matches!(root.text, "std" | "core") && c1.text == ":" && c2.text == ":" =>
+        {
+            starts_with(rest, &["arch"]) || is_arch_path(rest)
+        }
+        [mac, bang, ..]
+            if bang.text == "!"
+                && (matches!(mac.text, "asm" | "global_asm" | "naked_asm")
+                    || (mac.text.starts_with("is_")
+                        && mac.text.ends_with("_feature_detected"))) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn source_violation(path: &str, source: &str, offset: usize, message: &str) -> String {
     let line = source[..offset]
         .bytes()
@@ -672,6 +722,7 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     }
     let library = LIBRARIES.contains(&package);
     let std_locks = STD_LOCKS.contains(&package);
+    let portable_core = PORTABLE_CORE.contains(&package);
     let tokens = production_tokens(source);
     for (index, token) in tokens.iter().enumerate() {
         let remaining = &tokens[index..];
@@ -691,6 +742,9 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
             }
             _ if !std_locks && names_std_lock(remaining) => {
                 Some("use parking_lot::{Mutex, RwLock, Condvar} instead of std::sync locks")
+            }
+            _ if portable_core && is_arch_specific(remaining) => {
+                Some("core crates must stay architecture-agnostic (no target_arch, std::arch, or inline asm)")
             }
             _ => None,
         };
@@ -1058,6 +1112,48 @@ mod tests {
             "use asyncband::mutex::Mutex;",
             "// std::sync::Mutex",
             "const DOC: &str = \"std::sync::Mutex\";",
+        ] {
+            assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_arch_specific_code_in_portable_core_crates() {
+        for source in [
+            "#[cfg(target_arch = \"x86_64\")] fn f() {}",
+            "fn f() -> bool { cfg!(target_arch = \"aarch64\") }",
+            "#[target_feature(enable = \"avx2\")] fn f() {}",
+            "use std::arch::x86_64::_mm_prefetch;",
+            "use core::arch::aarch64;",
+            "use std::{ptr, arch::x86_64::_mm_prefetch};",
+            "use core::{arch};",
+            "fn f() { unsafe { asm!(\"nop\"); } }",
+            "fn f() -> bool { is_x86_feature_detected!(\"avx2\") }",
+            "fn f() -> bool { is_aarch64_feature_detected!(\"neon\") }",
+        ] {
+            for path in [
+                LIB,
+                "crates/goose-vector/src/lib.rs",
+                "crates/goose-io/src/lib.rs",
+            ] {
+                assert!(check_source(path, source).is_err(), "{path}: {source}");
+            }
+            assert!(
+                check_source("crates/goose-dataframe/src/allocator.rs", source).is_ok(),
+                "{source}"
+            );
+            assert!(
+                check_source("crates/goose-cli/src/profile/memory.rs", source).is_ok(),
+                "{source}"
+            );
+            assert!(check_file(LIB, source, true).is_ok(), "{source}");
+        }
+        for source in [
+            "#[cfg(target_endian = \"little\")] fn f() {}",
+            "#[cfg(target_pointer_width = \"64\")] fn f() {}",
+            "#[cfg(unix)] fn f() {}",
+            "// std::arch::x86_64",
+            "const DOC: &str = \"target_arch\";",
         ] {
             assert!(check_source(LIB, source).is_ok(), "{source}");
         }
