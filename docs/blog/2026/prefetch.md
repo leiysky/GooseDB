@@ -132,7 +132,7 @@ So getting rid of DS75's 1.63× read amplification without giving up large reads
 
 ## Update (2026-12-10): it led somewhere — `io_uring` + `O_DIRECT` on AWS `i8g.4xlarge`
 
-We built that path (`3ed2aecf`): a per-driver Linux `io_uring` local Parquet reader with 1-morsel lookahead and cold/warm adaptive `O_DIRECT` (`GOOSE_LOCAL_IO=auto`). On AWS `i8g.4xlarge` (Graviton4 16 physical cores, AWS Nitro Gen3 local NVMe saturating at **4.61 GiB/s** at 512 KiB `nj=2`), bypassing the page cache on cold reads delivered both halves of what buffered `pread` could not — **large coalesced I/Os AND zero kernel readahead amplification**:
+We built that path (`3ed2aecf`): a per-driver Linux `io_uring` local Parquet reader with 1-morsel lookahead and cold/warm adaptive `O_DIRECT` (`GOOSE_LOCAL_IO=auto`). On AWS `i8g.4xlarge` (Graviton4 16 physical cores, AWS Nitro Gen3 local NVMe saturating at **4.50 GiB/s** / 4,607 MiB/s at 512 KiB `nj=2`), bypassing the page cache on cold reads delivered both halves of what buffered `pread` could not — **large coalesced I/Os AND zero kernel readahead amplification**:
 
 | Query (cold, `i8g.4xlarge`) | `pread` (`3e6885b8`) | `io_uring` + `O_DIRECT` (`3ed2aecf`) | Physical NVMe read |
 |---|---:|---:|---:|
@@ -143,7 +143,7 @@ We built that path (`3ed2aecf`): a per-driver Linux `io_uring` local Parquet rea
 Two details from `strace` and block-layer counters confirmed the model completely:
 
 1. **Zero readahead amplification**: toggling `POSIX_FADV_RANDOM` on `DS75` under `io_uring + O_DIRECT` read the **exact same `3,237,433,344` bytes** from NVMe in both modes, while `pread64` calls on `Q01` dropped from `6,986` to `2` (footer only).
-2. **One more Linux kernel trap**: in our first `auto` run on Linux 7.0 XFS, driver 0 probed `file_len / 2` with `preadv2(RWF_NOWAIT)` and got `EAGAIN` (cold) — which caused XFS to kick off asynchronous kernel readahead for that page, so drivers `1..15` probing milliseconds later hit the freshly warmed page and fell back to `pread64`. Sharing a single per-scan strategy cache across all drivers fixed it (`preadv2 = 1`, `io_uring_setup = 16/16`), cutting the full 121-query SF100 cold suite on `i8g.4xlarge` from **111.2 s** (`111/121` vs DuckDB 2.0.1) to **93.8 s** (**`121/121`**, `0.600×` of DuckDB's `156.4 s`).
+2. **One more Linux kernel trap**: in our first `auto` run on Linux 7.0 XFS, driver 0 probed `file_len / 2` with `preadv2(RWF_NOWAIT)` and got `EAGAIN` (cold) — which caused XFS to kick off asynchronous kernel readahead for that page, so drivers `1..15` probing microseconds later hit the freshly warmed page and fell back to `pread64`. Sharing a single per-scan strategy cache across all drivers fixed it (`preadv2 = 1`, `io_uring_setup = 16/16`), cutting the full 121-query SF100 cold suite on `i8g.4xlarge` from **111.2 s** (`111/121` vs DuckDB 2.0.1) to **93.8 s** (**`121/121`**, `0.600×` of DuckDB's `156.4 s`).
 
 ---
 

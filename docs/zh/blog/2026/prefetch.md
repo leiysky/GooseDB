@@ -132,7 +132,7 @@ prefetch 的理论没毛病，它只是需要一块有余量的盘和一个闲�
 
 ## 2026-12-10 后续：走通了——AWS `i8g.4xlarge` 上的 `io_uring` + `O_DIRECT`
 
-我们把这条路真正落地了（`3ed2aecf`）：每 driver 独立的 Linux `io_uring` 本地 Parquet 读路径 + 1-morsel 预读 + 冷/热自适应 `O_DIRECT`（默认 `GOOSE_LOCAL_IO=auto`）。在 AWS `i8g.4xlarge`（Graviton4 16 物理核，AWS Nitro Gen3 本地 NVMe，512 KiB `nj=2` 读带宽上限 **4.61 GiB/s**）上，冷读绕开 page cache 同时拿到了大块合并读和零内核预读放大：
+我们把这条路真正落地了（`3ed2aecf`）：每 driver 独立的 Linux `io_uring` 本地 Parquet 读路径 + 1-morsel 预读 + 冷/热自适应 `O_DIRECT`（默认 `GOOSE_LOCAL_IO=auto`）。在 AWS `i8g.4xlarge`（Graviton4 16 物理核，AWS Nitro Gen3 本地 NVMe，512 KiB `nj=2` 读带宽上限 **4.50 GiB/s** / 4,607 MiB/s）上，冷读绕开 page cache 同时拿到了大块合并读和零内核预读放大：
 
 | 查询（`i8g.4xlarge` 冷读） | `pread`（`3e6885b8`） | `io_uring` + `O_DIRECT`（`3ed2aecf`） | 物理 NVMe 读量 |
 |---|---:|---:|---:|
