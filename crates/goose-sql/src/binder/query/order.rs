@@ -64,7 +64,7 @@ impl SqlBinder<'_> {
         let mut keys = Vec::new();
         let mut prospective_slot_by_id = HashMap::new();
 
-        if let Some((asc, nulls_first)) = order_by.map(order_all_options).transpose()?.flatten() {
+        if let Some((asc, nulls_first)) = order_by.and_then(order_all_options) {
             keys.extend((0..visible_len).map(|i| (PlannedOrderKey::Slot(i), asc, nulls_first)));
             return Ok(OrderPlan {
                 keys,
@@ -246,7 +246,7 @@ impl SqlBinder<'_> {
         out_scope: &BindScope,
         order_by: &ast::OrderBy,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        if let Some((asc, nulls_first)) = order_all_options(order_by)? {
+        if let Some((asc, nulls_first)) = order_all_options(order_by) {
             let exprs = out_scope
                 .cols
                 .iter()
@@ -379,24 +379,11 @@ fn missing_order_column(error: &SqlError) -> bool {
         && error.message.contains(" not found in scope [")
 }
 
-fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, SqlError> {
-    let opts = match &order.kind {
-        OrderByKind::All(opts) => opts,
-        // GenericDialect represents the unquoted ALL keyword as a bare identifier.
-        OrderByKind::Expressions(exprs) => {
-            let is_all = |e: &ast::OrderByExpr| matches!(&e.expr.kind, ExprKind::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"));
-            if !exprs.iter().any(is_all) {
-                return Ok(None);
-            }
-            if exprs.len() != 1 {
-                exn::bail!(SqlError::invalid_sql(
-                    "ORDER BY ALL requires a single sort specification"
-                ));
-            }
-            &exprs[0].options
-        }
-    };
-    Ok(Some(parse_sort_options(opts)))
+fn order_all_options(order: &ast::OrderBy) -> Option<(bool, bool)> {
+    match &order.kind {
+        OrderByKind::All(options) => Some(parse_sort_options(options)),
+        OrderByKind::Expressions(_) => None,
+    }
 }
 
 fn check_order_expr(expr: Expr) -> exn::Result<Expr, SqlError> {

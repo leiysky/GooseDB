@@ -441,3 +441,89 @@ fn temporal_literals_and_function_calls_have_distinct_trees() {
         assert_eq!(actual, expected, "{sql_expression}");
     }
 }
+
+#[test]
+fn all_keys_group_and_order_by_every_output() {
+    fn select(sql: &str) -> (Select, Option<OrderBy>) {
+        let Statement::Query(q) = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) else {
+            panic!("{sql}: expected a query")
+        };
+        let SetExpr::Select(s) = q.body.as_ref() else {
+            panic!("{sql}: expected SELECT")
+        };
+        (s.as_ref().clone(), q.modifiers.order_by.clone())
+    }
+    let options = |sort, nulls_first| OrderByKind::All(OrderByOptions { sort, nulls_first });
+    for (sql, order) in [
+        ("SELECT a, COUNT(*) FROM t GROUP BY ALL", None),
+        (
+            "select a, count(*) from t group by all order by all",
+            Some(options(None, None)),
+        ),
+        (
+            "SELECT a FROM t GROUP BY All ORDER BY ALL DESC NULLS FIRST",
+            Some(options(Some(OrderBySort::Desc), Some(true))),
+        ),
+        (
+            "SELECT a FROM t GROUP BY ALL ORDER BY all ASC NULLS LAST LIMIT 1",
+            Some(options(Some(OrderBySort::Asc), Some(false))),
+        ),
+    ] {
+        let (s, order_by) = select(sql);
+        assert_eq!(s.group_by, GroupByExpr::All, "{sql}");
+        assert_eq!(order_by.map(|o| o.kind), order, "{sql}");
+    }
+    // A quoted "all" names a column.
+    let (s, order_by) = select(r#"SELECT "all" FROM t GROUP BY "all", b ORDER BY "all""#);
+    assert!(
+        matches!(&s.group_by, GroupByExpr::Expressions(keys) if keys.len() == 2),
+        "{s:?}"
+    );
+    assert!(matches!(
+        order_by.map(|o| o.kind),
+        Some(OrderByKind::Expressions(keys)) if keys.len() == 1
+    ));
+    // The other ALL keywords keep their meaning.
+    let (s, _) = select("SELECT ALL a FROM t WHERE a = ALL (SELECT 1) LIMIT ALL");
+    assert_eq!(s.distinct, Some(Distinct::All));
+    for sql in [
+        "SELECT 1 UNION ALL SELECT 2 ORDER BY ALL",
+        "SELECT COUNT(ALL a) FROM t",
+        "SELECT a AS \"all\" FROM t ORDER BY \"all\"",
+        "SELECT COUNT_IF(a > 0) FILTER (WHERE b) FROM t GROUP BY ALL",
+    ] {
+        parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+#[test]
+fn all_keys_cannot_be_mixed_with_other_keys() {
+    // The marker is removed before parsing and precedes the offending ALL.
+    for (marked, message) in [
+        ("SELECT a FROM t GROUP BY §ALL, a", "GROUP BY ALL"),
+        ("SELECT a FROM t GROUP BY a, §all", "GROUP BY ALL"),
+        ("SELECT a FROM t GROUP BY §ALL, ROLLUP(a)", "GROUP BY ALL"),
+        (
+            "SELECT a FROM t GROUP BY GROUPING SETS ((a)), §ALL",
+            "GROUP BY ALL",
+        ),
+        ("SELECT a FROM t ORDER BY §ALL, a", "ORDER BY ALL"),
+        ("SELECT a FROM t ORDER BY a DESC, §ALL DESC", "ORDER BY ALL"),
+        (
+            "SELECT 1 UNION ALL SELECT 2 ORDER BY §ALL DESC, 1",
+            "ORDER BY ALL",
+        ),
+    ] {
+        let (prefix, suffix) = marked.split_once('§').unwrap();
+        let sql = format!("{prefix}{suffix}");
+        let err = parse(&sql).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql, "{sql}");
+        assert!(
+            err.message
+                .contains(&format!("{message} cannot be combined with other")),
+            "{sql}: {err}"
+        );
+        let span = err.span.unwrap_or_else(|| panic!("{sql}: {err}"));
+        assert_eq!(&sql[span.start..span.end].to_uppercase(), "ALL", "{sql}");
+    }
+}

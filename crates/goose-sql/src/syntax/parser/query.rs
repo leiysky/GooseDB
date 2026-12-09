@@ -49,13 +49,47 @@ pub(super) fn with_clause(i: Grammar<'_>) -> Parsed<'_, With> {
         .parse(i)
 }
 
+/// An unquoted `ALL` key in GROUP BY or ORDER BY selects every SELECT output.
+/// A quoted `"all"` names a column instead.
+fn is_all_keyword(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Identifier(id)
+        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"))
+}
+
+/// Rejects an `ALL` key listed next to other keys, pointing at the `ALL`.
+fn mixed_all<'k>(
+    i: Grammar<'_>,
+    mut keys: impl Iterator<Item = &'k Expr>,
+    message: &'static str,
+) -> nom::Err<SyntaxError> {
+    let error = match keys
+        .find(|key| is_all_keyword(key))
+        .and_then(|key| key.span)
+    {
+        Some(span) => SyntaxError::at_span(span, message),
+        None => SyntaxError::message(i, message),
+    };
+    nom::Err::Failure(error)
+}
+
 fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
-    let options = order_options;
-    let all = rule! {"ALL" ~ #options}.map(|(_, opts)| OrderByKind::All(opts));
-    let terms = clause_list(order).map(OrderByKind::Expressions);
-    rule! {"ORDER" ~ ^"BY" ~ ^(#all | #terms)}
-        .map(|(_, _, kind)| OrderBy { kind })
-        .parse(i)
+    let (rest, (_, _, mut terms)) = rule! {"ORDER" ~ ^"BY" ~ ^#clause_list(order)}.parse(i)?;
+    let all = terms
+        .iter()
+        .filter(|term| is_all_keyword(&term.expr))
+        .count();
+    let kind = match (all, terms.len()) {
+        (0, _) => OrderByKind::Expressions(terms),
+        (1, 1) => OrderByKind::All(terms.pop().unwrap().options),
+        _ => {
+            return Err(mixed_all(
+                i,
+                terms.iter().map(|term| &term.expr),
+                "ORDER BY ALL cannot be combined with other sort keys",
+            ))
+        }
+    };
+    Ok((rest, OrderBy { kind }))
 }
 
 fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, ()> {
@@ -168,11 +202,22 @@ fn distinct(i: Grammar<'_>) -> Parsed<'_, Distinct> {
 }
 
 fn group_by(i: Grammar<'_>) -> Parsed<'_, GroupByExpr> {
-    let all = rule! {"ALL"}.map(|_| GroupByExpr::All);
-    let keys = clause_list(group_key).map(GroupByExpr::Expressions);
-    rule! {"GROUP" ~ ^"BY" ~ ^(#all | #keys)}
-        .map(|(_, _, v)| v)
-        .parse(i)
+    let (rest, (_, _, keys)) = rule! {"GROUP" ~ ^"BY" ~ ^#clause_list(group_key)}.parse(i)?;
+    let group = match (
+        keys.iter().filter(|key| is_all_keyword(key)).count(),
+        keys.len(),
+    ) {
+        (0, _) => GroupByExpr::Expressions(keys),
+        (1, 1) => GroupByExpr::All,
+        _ => {
+            return Err(mixed_all(
+                i,
+                keys.iter(),
+                "GROUP BY ALL cannot be combined with other grouping keys",
+            ))
+        }
+    };
+    Ok((rest, group))
 }
 
 fn window_clause(i: Grammar<'_>) -> Parsed<'_, Vec<NamedWindowDefinition>> {

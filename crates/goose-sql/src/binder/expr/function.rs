@@ -14,6 +14,7 @@
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
@@ -48,7 +49,12 @@ impl SqlBinder<'_> {
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
         let fname = object_name_str(&func.name).to_ascii_uppercase();
-        let aggregate = aggregate_func_kind(&fname);
+        let count_if = fname == "COUNT_IF";
+        let aggregate = if count_if {
+            Some(AggFunc::Count)
+        } else {
+            aggregate_func_kind(&fname)
+        };
         if func.filter.is_some() && aggregate.is_none() && func.over.is_none() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "FILTER on {fname} is not supported"
@@ -127,6 +133,9 @@ impl SqlBinder<'_> {
                 self.lower_fn_args(args_list, scope, aliases)?,
             ));
         }
+        if count_if {
+            return self.lower_count_if(func, (args_list, distinct), (scope, aliases));
+        }
         if let Some(over) = &func.over {
             return self.lower_window_function(
                 func,
@@ -146,6 +155,63 @@ impl SqlBinder<'_> {
             );
         }
         self.lower_scalar_function(&fname, args_list, (scope, aliases))
+    }
+
+    /// `COUNT_IF(p)` is `COUNT(*) FILTER (WHERE p)`: it counts the rows where `p` is true.
+    /// A FILTER clause on the call narrows the rows further, to `p AND filter`. A row where
+    /// either predicate is NULL is not counted, and an empty input counts 0. With OVER it
+    /// is the window COUNT with the same filter.
+    fn lower_count_if(
+        &self,
+        func: &Function,
+        (args_list, distinct): (&[FunctionArg], bool),
+        (scope, aliases): (&BindScope, &SelectAliases),
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = args_list else {
+            exn::bail!(SqlError::invalid_sql(
+                "COUNT_IF expects one Boolean argument"
+            ));
+        };
+        if distinct {
+            exn::bail!(SqlError::invalid_sql("COUNT_IF does not accept DISTINCT"));
+        }
+        let predicate = Self::locate_operand(self.lower_expr(arg, scope, aliases)?, arg);
+        let found = goose_function::type_check(predicate.clone(), &scope.schema())
+            .map_err(SqlError::from_function)?
+            .get_type();
+        if !matches!(found, DataType::Boolean | DataType::Null) {
+            exn::bail!(SqlError::type_mismatch(format!(
+                "COUNT_IF expects a Boolean argument, got {found}"
+            ))
+            .with_span(arg.span));
+        }
+        let star = [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
+        let mut count = match &func.over {
+            Some(over) => {
+                self.lower_window_function(func, "COUNT", (&star, false), over, (scope, aliases))?
+            }
+            None => self.lower_aggregate_function(
+                func,
+                "COUNT",
+                AggFunc::Count,
+                (&star, false),
+                (scope, aliases),
+            )?,
+        };
+        let filter = match &mut count {
+            UntypedExpr::Aggregate { filter, .. } => filter,
+            UntypedExpr::WindowFunction(window) => &mut window.filter,
+            _ => unreachable!("COUNT lowers to an aggregate or a window function"),
+        };
+        *filter = Some(Box::new(match filter.take() {
+            None => predicate,
+            Some(narrowed) => UntypedExpr::BinaryExpr {
+                left: Box::new(predicate),
+                op: BinaryOp::And,
+                right: narrowed,
+            },
+        }));
+        Ok(count)
     }
 
     fn lower_window_function(
@@ -700,4 +766,136 @@ pub(in crate::binder) fn resolve_named_windows(
         }
     }
     Ok(windows)
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::ErrorCode;
+    use goose_ir::Expr;
+    use goose_ir::LogicalPlan;
+
+    use super::*;
+    use crate::binder::test_support::bind;
+    use crate::binder::test_support::bind_error;
+    use crate::binder::test_support::find_plan;
+
+    /// Aggregate and window expressions of the first plan node that has any, as text.
+    fn calls(sql: &str) -> Vec<String> {
+        let plan = bind(sql);
+        let node = find_plan(&plan, &|p| {
+            matches!(
+                p,
+                LogicalPlan::Aggregate { .. } | LogicalPlan::Window { .. }
+            )
+        })
+        .unwrap_or_else(|| panic!("{sql}: no aggregate or window in {plan:?}"));
+        match node {
+            LogicalPlan::Aggregate { aggr_exprs, .. } => {
+                aggr_exprs.iter().map(Expr::to_string).collect()
+            }
+            LogicalPlan::Window { window_exprs, .. } => {
+                window_exprs.iter().map(ToString::to_string).collect()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn count_if_binds_as_a_filtered_count_star() {
+        for (count_if, filtered) in [
+            (
+                "SELECT COUNT_IF(e) FROM w",
+                "SELECT COUNT(*) FILTER (WHERE e) FROM w",
+            ),
+            (
+                "SELECT b, count_if(a > 1) FROM w GROUP BY b",
+                "SELECT b, COUNT(*) FILTER (WHERE a > 1) FROM w GROUP BY b",
+            ),
+            // A FILTER clause narrows the counted rows to both predicates.
+            (
+                "SELECT Count_If(a > 1) FILTER (WHERE e) FROM w",
+                "SELECT COUNT(*) FILTER (WHERE a > 1 AND e) FROM w",
+            ),
+            (
+                "SELECT COUNT_IF(NULL) FROM w",
+                "SELECT COUNT(*) FILTER (WHERE NULL) FROM w",
+            ),
+            (
+                "SELECT COUNT_IF(e) OVER (PARTITION BY b ORDER BY a) FROM w",
+                "SELECT COUNT(*) FILTER (WHERE e) OVER (PARTITION BY b ORDER BY a) FROM w",
+            ),
+            (
+                "SELECT COUNT_IF(a > 1) FILTER (WHERE e) OVER () FROM w",
+                "SELECT COUNT(*) FILTER (WHERE a > 1 AND e) OVER () FROM w",
+            ),
+        ] {
+            assert_eq!(calls(count_if), calls(filtered), "{count_if}");
+        }
+        // The same call in SELECT and HAVING is one aggregate, which returns BIGINT.
+        let sql = "SELECT b, COUNT_IF(e) AS n FROM w GROUP BY b HAVING COUNT_IF(e) > 0";
+        assert_eq!(calls(sql).len(), 1, "{sql}");
+        assert_eq!(bind(sql).schema().field(1).data_type, DataType::Int64);
+    }
+
+    #[test]
+    fn count_if_rejects_invalid_calls() {
+        for (sql, code, message) in [
+            (
+                "SELECT COUNT_IF(a) FROM w",
+                ErrorCode::TypeMismatch,
+                "COUNT_IF expects a Boolean argument, got Int32",
+            ),
+            (
+                "SELECT COUNT_IF() FROM w",
+                ErrorCode::InvalidSql,
+                "COUNT_IF expects one Boolean argument",
+            ),
+            (
+                "SELECT COUNT_IF(e, e) FROM w",
+                ErrorCode::InvalidSql,
+                "COUNT_IF expects one Boolean argument",
+            ),
+            (
+                "SELECT COUNT_IF(*) FROM w",
+                ErrorCode::InvalidSql,
+                "COUNT_IF expects one Boolean argument",
+            ),
+            (
+                "SELECT COUNT_IF(DISTINCT e) FROM w",
+                ErrorCode::InvalidSql,
+                "COUNT_IF does not accept DISTINCT",
+            ),
+            (
+                "SELECT COUNT_IF(e ORDER BY a) FROM w",
+                ErrorCode::InvalidSql,
+                "Unsupported argument clause on COUNT_IF",
+            ),
+            (
+                "SELECT COUNT_IF(e) FILTER (WHERE a) FROM w",
+                ErrorCode::TypeMismatch,
+                "AND expects Boolean, got Int32",
+            ),
+        ] {
+            let error = bind_error(sql);
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (code, message),
+                "{sql}"
+            );
+        }
+        // The diagnostic points at the argument.
+        let sql = "SELECT COUNT_IF(a + 1) FROM w";
+        let span = bind_error(sql).span.expect("located");
+        assert_eq!(&sql[span.start..span.end], "a + 1");
+        for sql in [
+            "SELECT COUNT_IF(COUNT(*) > 0) FROM w",
+            "SELECT COUNT_IF(ROW_NUMBER() OVER () > 1) FROM w",
+        ] {
+            let error = bind_error(sql);
+            assert!(
+                error.message.contains("FILTER expects a Boolean predicate"),
+                "{sql}: {error}"
+            );
+        }
+    }
 }

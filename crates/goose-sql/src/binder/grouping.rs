@@ -620,6 +620,56 @@ mod tests {
         assert_eq!(sets, [vec![true], vec![false]]);
     }
 
+    /// Output names of the grouping keys of the query's aggregate.
+    fn group_keys(sql: &str) -> Vec<String> {
+        let plan = bind(sql);
+        let Some(LogicalPlan::Aggregate { group_exprs, .. }) =
+            find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
+        else {
+            panic!("{sql}: no Aggregate in {plan:?}");
+        };
+        group_exprs.iter().map(Expr::output_name).collect()
+    }
+
+    #[test]
+    fn group_by_all_groups_by_every_plain_select_expression() {
+        for (sql, keys) in [
+            // Wildcards expand first; EXCLUDE removes the aggregated column.
+            (
+                "SELECT * EXCLUDE (c), SUM(c) FROM t GROUP BY ALL",
+                vec!["a", "b"],
+            ),
+            (
+                "SELECT * REPLACE (a + 1 AS a), COUNT(*) FROM t GROUP BY all",
+                vec!["(a + 1)", "b", "c"],
+            ),
+            // Repeated expressions share one key, whatever their aliases.
+            (
+                "SELECT a + 1 AS k, a + 1 AS j, b, COUNT(*) FROM t GROUP BY ALL",
+                vec!["(a + 1)", "b"],
+            ),
+            // Aggregates and window functions are not keys.
+            (
+                "SELECT a, SUM(c) AS s, ROW_NUMBER() OVER (ORDER BY a) FROM t GROUP BY ALL",
+                vec!["a"],
+            ),
+            // Without a plain expression the query is a global aggregate.
+            ("SELECT COUNT(*), SUM(a) FROM t GROUP BY ALL", vec![]),
+        ] {
+            assert_eq!(group_keys(sql), keys, "{sql}");
+        }
+        // HAVING, QUALIFY and ORDER BY reach the grouped expressions through their aliases.
+        let plan = bind(
+            "SELECT a + 1 AS k, COUNT(*) AS n FROM t GROUP BY ALL
+             HAVING k > 1 AND n > 0 QUALIFY ROW_NUMBER() OVER (ORDER BY k) = 1 ORDER BY ALL DESC",
+        );
+        assert_eq!(plan.schema().len(), 2);
+        let error = bind_error("SELECT a, COUNT(*) FROM t GROUP BY ALL HAVING c > 0");
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{error:?}");
+        let error = bind_error("SELECT a + SUM(c) FROM t GROUP BY ALL");
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{error:?}");
+    }
+
     #[test]
     fn a_full_twelve_column_cube_is_the_largest_accepted() {
         let cube = |n: usize| {
