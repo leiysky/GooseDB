@@ -19,7 +19,15 @@ use std::io::Cursor;
 use std::io::Read;
 use std::io::{self};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use parquet::errors::ParquetError;
@@ -29,7 +37,7 @@ use parquet::file::reader::Length;
 
 use crate::error::IoError;
 
-const MAX_POOLED_CHUNKS_PER_THREAD: usize = 4;
+const MAX_POOLED_CHUNKS_PER_THREAD: usize = 12;
 const MAX_POOLED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 type IdleChunk = (Vec<u8>, goose_vector::RetainedBuffer);
@@ -110,21 +118,66 @@ impl Drop for PooledChunkBuf {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct DirectFileState {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    file: OnceLock<Option<Arc<File>>>,
+    rejected: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectFileState {
+    fn open_direct(&self) -> Option<Arc<File>> {
+        if self.rejected.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.file
+            .get_or_init(|| {
+                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::fs::OpenOptionsExt;
+
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(&self.path)
+                    .ok()?;
+                let meta = file.metadata().ok()?;
+                if meta.dev() != self.dev || meta.ino() != self.ino {
+                    return None;
+                }
+                Some(Arc::new(file))
+            })
+            .clone()
+    }
+}
+
+#[derive(Debug)]
+struct PreadFileInner {
+    device: crate::local_io::Device,
+    file: Arc<File>,
+    len: u64,
+    #[cfg(target_os = "linux")]
+    file_id: (u64, u64),
+    #[cfg(target_os = "linux")]
+    direct: Option<DirectFileState>,
+    #[cfg(not(unix))]
+    seek_lock: Arc<parking_lot::Mutex<()>>,
+}
+
 /// Thread-safe file reader using pooled positional reads.
 /// Multiple worker threads can share an `Arc<SerializedFileReader<PreadFile>>` without
 /// calling `dup()`, `File::open()`, or re-parsing Parquet footers per morsel.
 #[derive(Clone, Debug)]
 pub struct PreadFile {
-    device: crate::local_io::Device,
-    file: Arc<File>,
-    len: u64,
-    #[cfg(not(unix))]
-    seek_lock: Arc<parking_lot::Mutex<()>>,
+    inner: Arc<PreadFileInner>,
 }
 
 impl PreadFile {
     pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        self.file.metadata()
+        self.inner.file.metadata()
     }
 
     pub fn open(path: &Path) -> exn::Result<Self, IoError> {
@@ -135,23 +188,79 @@ impl PreadFile {
         let metadata = file
             .metadata()
             .map_err(|e| crate::local_access_error(path, e))?;
-        Ok(Self::with_length(Arc::new(file), &metadata))
+        Ok(Self::with_path_and_length(
+            Some(path),
+            Arc::new(file),
+            &metadata,
+        ))
     }
 
     pub fn from_file(file: Arc<File>) -> exn::Result<Self, IoError> {
         let metadata = file
             .metadata()
             .map_err(|e| IoError::data_corruption(format!("Failed to stat parquet file: {e}")))?;
-        Ok(Self::with_length(file, &metadata))
+        Ok(Self::with_path_and_length(None, file, &metadata))
     }
 
-    fn with_length(file: Arc<File>, metadata: &std::fs::Metadata) -> Self {
+    fn with_path_and_length(
+        path: Option<&Path>,
+        file: Arc<File>,
+        metadata: &std::fs::Metadata,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        let file_id = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(target_os = "linux")]
+        let direct = path.map(|p| DirectFileState {
+            path: p.to_path_buf(),
+            dev: file_id.0,
+            ino: file_id.1,
+            file: OnceLock::new(),
+            rejected: AtomicBool::new(false),
+        });
+        #[cfg(not(target_os = "linux"))]
+        let _ = path;
         Self {
-            device: crate::local_io::Device::for_file(metadata),
-            file,
-            len: metadata.len(),
-            #[cfg(not(unix))]
-            seek_lock: Arc::new(parking_lot::Mutex::new(())),
+            inner: Arc::new(PreadFileInner {
+                device: crate::local_io::Device::for_file(metadata),
+                file,
+                len: metadata.len(),
+                #[cfg(target_os = "linux")]
+                file_id,
+                #[cfg(target_os = "linux")]
+                direct,
+                #[cfg(not(unix))]
+                seek_lock: Arc::new(parking_lot::Mutex::new(())),
+            }),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn buffered_file(&self) -> &Arc<File> {
+        &self.inner.file
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device(&self) -> &crate::local_io::Device {
+        &self.inner.device
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn file_id(&self) -> (u64, u64) {
+        self.inner.file_id
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn direct_file(&self) -> Option<Arc<File>> {
+        self.inner.direct.as_ref()?.open_direct()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_direct_rejected(&self) {
+        if let Some(direct) = &self.inner.direct {
+            direct.rejected.store(true, Ordering::Relaxed);
         }
     }
 
@@ -161,7 +270,7 @@ impl PreadFile {
         len: usize,
     ) -> exn::Result<ColumnChunkSlice, IoError> {
         self.read_bytes_at(start, len)
-            .map(|bytes| ColumnChunkSlice::from_bytes(bytes, start, self.len))
+            .map(|bytes| ColumnChunkSlice::from_bytes(bytes, start, self.inner.len))
     }
 
     pub(crate) fn read_bytes_at(&self, start: u64, len: usize) -> exn::Result<Bytes, IoError> {
@@ -185,21 +294,21 @@ impl PreadFile {
         let end = start
             .checked_add(dst.len() as u64)
             .ok_or_else(|| IoError::data_corruption("PreadFile read offset overflow"))?;
-        if end > self.len {
+        if end > self.inner.len {
             exn::bail!(IoError::data_corruption(format!(
                 "PreadFile read [{start}..{end}) exceeds file length {}",
-                self.len
+                self.inner.len
             )));
         }
         if dst.is_empty() {
             return Ok(());
         }
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        let _permit = self.device.acquire(dst.len())?;
+        let _permit = self.inner.device.acquire(dst.len())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file.read_exact_at(dst, start).map_err(|e| {
+            self.inner.file.read_exact_at(dst, start).map_err(|e| {
                 exn::Exn::new(IoError::data_corruption(format!(
                     "Failed positional read at [{start}..{end}): {e}"
                 )))
@@ -208,8 +317,8 @@ impl PreadFile {
         #[cfg(not(unix))]
         {
             use std::io::Seek;
-            let _g = self.seek_lock.lock();
-            let mut f = self.file.as_ref();
+            let _g = self.inner.seek_lock.lock();
+            let mut f = self.inner.file.as_ref();
             f.seek(io::SeekFrom::Start(start)).map_err(|e| {
                 exn::Exn::new(IoError::data_corruption(format!(
                     "Failed seek to {start}: {e}"
@@ -273,7 +382,7 @@ impl Read for PreadStream {
 
 impl Length for PreadFile {
     fn len(&self) -> u64 {
-        self.len
+        self.inner.len
     }
 }
 
@@ -281,21 +390,21 @@ impl ChunkReader for PreadFile {
     type T = BufReader<PreadStream>;
 
     fn get_read(&self, start: u64) -> ParquetResult<Self::T> {
-        if start > self.len {
+        if start > self.inner.len {
             return Err(ParquetError::EOF(format!(
                 "Read start {start} exceeds file length {}",
-                self.len
+                self.inner.len
             )));
         }
         Ok(BufReader::with_capacity(
             512,
             PreadStream {
-                device: self.device.clone(),
-                file: Arc::clone(&self.file),
+                device: self.inner.device.clone(),
+                file: Arc::clone(&self.inner.file),
                 pos: start,
-                end: self.len,
+                end: self.inner.len,
                 #[cfg(not(unix))]
-                seek_lock: Arc::clone(&self.seek_lock),
+                seek_lock: Arc::clone(&self.inner.seek_lock),
             },
         ))
     }
@@ -304,10 +413,10 @@ impl ChunkReader for PreadFile {
         let end = start
             .checked_add(length as u64)
             .ok_or_else(|| ParquetError::General("Byte range overflow".into()))?;
-        if end > self.len {
+        if end > self.inner.len {
             return Err(ParquetError::EOF(format!(
                 "Requested bytes [{start}..{end}) beyond file length {}",
-                self.len
+                self.inner.len
             )));
         }
         if length == 0 {
@@ -315,21 +424,22 @@ impl ChunkReader for PreadFile {
         }
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self
+            .inner
             .device
             .acquire(length)
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
         let mut pooled = PooledChunkBuf::acquire(length);
         #[cfg(unix)]
         std::os::unix::fs::FileExt::read_exact_at(
-            self.file.as_ref(),
+            self.inner.file.as_ref(),
             pooled.as_mut_slice(),
             start,
         )?;
         #[cfg(not(unix))]
         {
             use std::io::Seek;
-            let _g = self.seek_lock.lock();
-            let mut f = self.file.as_ref();
+            let _g = self.inner.seek_lock.lock();
+            let mut f = self.inner.file.as_ref();
             f.seek(io::SeekFrom::Start(start))?;
             f.read_exact(pooled.as_mut_slice())?;
         }

@@ -15,11 +15,13 @@
 //! Table scan drivers: claim morsels, read them with scan timing, and feed the
 //! pipeline steps and sink of each driver.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
+use goose_vector::LocalScanPrefetcher;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 
@@ -37,14 +39,27 @@ use crate::morsel::MorselDispatcher;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::pool::DriverBlock;
 
-/// An error or unwind may abandon the driver's unclaimed local queue.
+type LookaheadMorsel = (
+    IoMorsel,
+    Option<MemoryReservation>,
+    Option<Box<dyn Any + Send>>,
+);
+
+/// An error or unwind may abandon the driver's unclaimed local queue or in-flight lookahead.
 struct ScanTailDriver<'a> {
     aborted: &'a std::sync::atomic::AtomicBool,
     finished: bool,
+    prefetcher: Option<Box<dyn LocalScanPrefetcher>>,
+    lookahead: Option<LookaheadMorsel>,
 }
 
 impl Drop for ScanTailDriver<'_> {
     fn drop(&mut self) {
+        if let (Some(prefetcher), Some((_, _, Some(handle)))) =
+            (&mut self.prefetcher, self.lookahead.take())
+        {
+            prefetcher.discard(handle);
+        }
         if !self.finished {
             self.aborted
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -150,6 +165,8 @@ pub(super) fn run_table_source<'a>(
     };
     let read_split = |morsel: &IoMorsel,
                       prepaid: Option<MemoryReservation>,
+                      prefetcher: Option<&mut Box<dyn LocalScanPrefetcher>>,
+                      prefetched: Option<Box<dyn Any + Send>>,
                       scratches: &mut [JoinProbeScratch],
                       sink: &mut DriverSink|
      -> exn::Result<(), ExecError> {
@@ -183,7 +200,7 @@ pub(super) fn run_table_source<'a>(
             })
         };
         let read_rows = batch_size.min((headroom / scan_width).max(1));
-        let io = tbl_src.read_morsel_streaming(morsel, read_rows, headroom, &mut |mut batch| {
+        let mut on_batch = |mut batch: goose_vector::RowVector| {
             source_metrics.add_wall_ns(timer.stop());
             let processed = (|| -> exn::Result<(), ExecError> {
                 ctx.check_cancelled()?;
@@ -225,7 +242,19 @@ pub(super) fn run_table_source<'a>(
                 return Ok(false);
             }
             Ok(!pipeline_limit_exhausted(steps) && !sink_kind.branch_done())
-        });
+        };
+        let io = if let Some(prefetcher) = prefetcher {
+            prefetcher.read_morsel_streaming(
+                tbl_src.as_ref(),
+                morsel,
+                prefetched,
+                read_rows,
+                headroom,
+                &mut on_batch,
+            )
+        } else {
+            tbl_src.read_morsel_streaming(morsel, read_rows, headroom, &mut on_batch)
+        };
         source_metrics.add_wall_ns(timer.stop());
         source_metrics.record_scan_timing(&timer.timing);
         source_metrics.add_morsels(1);
@@ -288,7 +317,14 @@ pub(super) fn run_table_source<'a>(
                         *pending = Some((morsel, input));
                         return Ok(true);
                     }
-                    read_split(&morsel, None, &mut state.scratches, &mut state.sink)?;
+                    read_split(
+                        &morsel,
+                        None,
+                        None,
+                        None,
+                        &mut state.scratches,
+                        &mut state.sink,
+                    )?;
                     Ok(true)
                 },
             );
@@ -304,21 +340,32 @@ pub(super) fn run_table_source<'a>(
             ctx,
             source_metrics,
             |driver| {
-                driver * morsels.len() / effective_drivers
-                    ..(driver + 1) * morsels.len() / effective_drivers
+                (
+                    driver * morsels.len() / effective_drivers
+                        ..(driver + 1) * morsels.len() / effective_drivers,
+                    tbl_src.create_local_prefetcher(),
+                )
             },
             |state| {
-                if state.cursor.is_empty() {
+                let (range, prefetcher) = &mut state.cursor;
+                if range.start >= range.end {
                     return Ok(false);
                 }
-                let i = state.cursor.start;
+                let i = range.start;
                 ctx.check_cancelled()?;
                 if morsels[i].waiting_for_io() {
                     state.blocked = Some(DriverBlock::ScanIo);
                     return Ok(true);
                 }
-                state.cursor.start += 1;
-                read_split(&morsels[i], None, &mut state.scratches, &mut state.sink)?;
+                range.start += 1;
+                read_split(
+                    &morsels[i],
+                    None,
+                    prefetcher.as_mut(),
+                    None,
+                    &mut state.scratches,
+                    &mut state.sink,
+                )?;
                 Ok(true)
             },
         )
@@ -328,6 +375,8 @@ pub(super) fn run_table_source<'a>(
     // Count through publication so a peer cannot retire in that interval.
     let unclaimed = std::sync::atomic::AtomicUsize::new(morsels.len());
     let aborted = std::sync::atomic::AtomicBool::new(false);
+    let allow_lookahead = allow_tail && !matches!(sink_kind, PipelineSinkKind::Branch { .. });
+    let lookahead_tail_cutoff = effective_drivers.saturating_mul(2);
     let fair_rows = morsels
         .iter()
         .map(IoMorsel::estimated_rows)
@@ -335,6 +384,77 @@ pub(super) fn run_table_source<'a>(
         .div_ceil(effective_drivers);
     let dispatcher =
         MorselDispatcher::new(morsels.into_iter().map(|m| (m, None)), effective_drivers);
+    let pop_next_split =
+        |worker: &crossbeam_deque::Worker<(IoMorsel, Option<MemoryReservation>)>,
+         driver: usize|
+         -> exn::Result<Option<(IoMorsel, Option<MemoryReservation>)>, ExecError> {
+            use std::sync::atomic::Ordering;
+            let started = Instant::now();
+            let next = dispatcher.pop(worker, driver);
+            source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
+            let Some((mut morsel, mut prepaid)) = next else {
+                return Ok(None);
+            };
+            let split = (|| -> exn::Result<(), ExecError> {
+                let _deadline = ctx.config.query_deadline.enter();
+                let _budget = budget.enter();
+                if !allow_tail {
+                    return Ok(());
+                }
+                loop {
+                    let rows = tbl_src.scan_tail_rows(&morsel);
+                    if rows / 2 < grain
+                        || rows <= fair_rows / 2
+                        || (rows <= fair_rows
+                            && unclaimed.load(Ordering::Relaxed) >= effective_drivers)
+                    {
+                        break;
+                    }
+                    let window = rows.saturating_mul(scan_width);
+                    // Split only if a child can use its seekable native decoder.
+                    // A tight-memory sequential decoder must retain one owner.
+                    if window > max_bytes || (decoder_slot != 0 && window > decoder_slot / 2) {
+                        break;
+                    }
+                    let Some((left, right)) = tbl_src
+                        .split_scan_tail(&morsel, grain)
+                        .map_err(ExecError::from_io)?
+                    else {
+                        break;
+                    };
+                    let right_rows = right.estimated_rows();
+                    if right_rows < grain
+                        || left.estimated_rows() < grain
+                        || left.estimated_rows().checked_add(right_rows) != Some(rows)
+                    {
+                        return Err(ExecError::internal("Invalid scan tail ranges").into());
+                    }
+                    let donor = prepaid.get_or_insert_with(|| {
+                        MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail")
+                    });
+                    if donor.bytes() == 0
+                        && (ctx
+                            .memory_pool
+                            .as_ref()
+                            .is_some_and(|p| window > p.available_bytes() / 2)
+                            || donor.try_resize(window).is_err())
+                    {
+                        break;
+                    }
+                    let mut transferred =
+                        MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail");
+                    transferred.take_charge(donor, right_rows.saturating_mul(scan_width))?;
+                    unclaimed.fetch_add(1, Ordering::Relaxed);
+                    budget.plan_splits(1);
+                    worker.push((right, Some(transferred)));
+                    morsel = left;
+                }
+                Ok(())
+            })();
+            unclaimed.fetch_sub(1, Ordering::Release);
+            split?;
+            Ok(Some((morsel, prepaid)))
+        };
     run_sink_driver_tasks_quanta(
         sink_kind,
         effective_drivers,
@@ -349,6 +469,8 @@ pub(super) fn run_table_source<'a>(
                 ScanTailDriver {
                     aborted: &aborted,
                     finished: false,
+                    prefetcher: tbl_src.create_local_prefetcher(),
+                    lookahead: None,
                 },
             )
         },
@@ -359,84 +481,61 @@ pub(super) fn run_table_source<'a>(
             if aborted.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            let (morsel, prepaid) = if let Some(saved) = pending.take() {
+            let (morsel, prepaid, prefetched_handle) = if let Some((m, p)) = pending.take() {
+                (m, p, None)
+            } else if let Some(saved) = guard.lookahead.take() {
                 saved
             } else {
-                let started = Instant::now();
-                let next = dispatcher.pop(worker, *driver);
-                source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
-                let Some((mut morsel, mut prepaid)) = next else {
+                let Some((morsel, prepaid)) = pop_next_split(worker, *driver)? else {
                     state.blocked = (allow_tail && unclaimed.load(Ordering::Acquire) != 0)
                         .then_some(DriverBlock::ScanIo);
                     guard.finished = state.blocked.is_none();
                     return Ok(state.blocked.is_some());
                 };
-                let split = (|| -> exn::Result<(), ExecError> {
-                    let _deadline = ctx.config.query_deadline.enter();
-                    let _budget = budget.enter();
-                    if !allow_tail {
-                        return Ok(());
-                    }
-                    loop {
-                        let rows = tbl_src.scan_tail_rows(&morsel);
-                        if rows / 2 < grain
-                            || rows <= fair_rows / 2
-                            || (rows <= fair_rows
-                                && unclaimed.load(Ordering::Relaxed) >= effective_drivers)
-                        {
-                            break;
-                        }
-                        let window = rows.saturating_mul(scan_width);
-                        // Split only if a child can use its seekable native decoder.
-                        // A tight-memory sequential decoder must retain one owner.
-                        if window > max_bytes || (decoder_slot != 0 && window > decoder_slot / 2) {
-                            break;
-                        }
-                        let Some((left, right)) = tbl_src
-                            .split_scan_tail(&morsel, grain)
-                            .map_err(ExecError::from_io)?
-                        else {
-                            break;
-                        };
-                        let right_rows = right.estimated_rows();
-                        if right_rows < grain
-                            || left.estimated_rows() < grain
-                            || left.estimated_rows().checked_add(right_rows) != Some(rows)
-                        {
-                            return Err(ExecError::internal("Invalid scan tail ranges").into());
-                        }
-                        let donor = prepaid.get_or_insert_with(|| {
-                            MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail")
-                        });
-                        if donor.bytes() == 0
-                            && (ctx
-                                .memory_pool
-                                .as_ref()
-                                .is_some_and(|p| window > p.available_bytes() / 2)
-                                || donor.try_resize(window).is_err())
-                        {
-                            break;
-                        }
-                        let mut transferred =
-                            MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail");
-                        transferred.take_charge(donor, right_rows.saturating_mul(scan_width))?;
-                        unclaimed.fetch_add(1, Ordering::Relaxed);
-                        budget.plan_splits(1);
-                        worker.push((right, Some(transferred)));
-                        morsel = left;
-                    }
-                    Ok(())
-                })();
-                unclaimed.fetch_sub(1, Ordering::Release);
-                split?;
-                (morsel, prepaid)
+                (morsel, prepaid, None)
             };
             if morsel.waiting_for_io() {
+                if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
+                    p.discard(h);
+                }
                 state.blocked = Some(DriverBlock::ScanIo);
                 *pending = Some((morsel, prepaid));
                 return Ok(true);
             }
-            read_split(&morsel, prepaid, &mut state.scratches, &mut state.sink)?;
+            if allow_lookahead
+                && guard.lookahead.is_none()
+                && guard.prefetcher.is_some()
+                && unclaimed.load(Ordering::Relaxed) >= lookahead_tail_cutoff
+            {
+                if let Some((next_morsel, next_prepaid)) = pop_next_split(worker, *driver)? {
+                    let prefetch_budget = if decoder_slot > 0 {
+                        (decoder_slot / 2).max(1)
+                    } else {
+                        ctx.memory_pool.as_ref().map_or(max_bytes, |pool| {
+                            max_bytes.min((pool.available_bytes() / effective_drivers / 2).max(1))
+                        })
+                    };
+                    let handle = if next_morsel.waiting_for_io() {
+                        None
+                    } else {
+                        let _scope = ctx.config.query_deadline.enter();
+                        let _budget = budget.enter();
+                        guard
+                            .prefetcher
+                            .as_mut()
+                            .and_then(|p| p.prefetch(&next_morsel, prefetch_budget))
+                    };
+                    guard.lookahead = Some((next_morsel, next_prepaid, handle));
+                }
+            }
+            read_split(
+                &morsel,
+                prepaid,
+                guard.prefetcher.as_mut(),
+                prefetched_handle,
+                &mut state.scratches,
+                &mut state.sink,
+            )?;
             Ok(true)
         },
     )

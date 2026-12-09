@@ -534,6 +534,8 @@ enum ColumnInput<'a> {
     Local(
         &'a PreadFile,
         &'a mut dyn FnMut(usize) -> exn::Result<ColumnReader, IoError>,
+        Option<&'a HashMap<usize, ColumnChunkSlice>>,
+        Option<&'a mut crate::uring::PooledUring>,
     ),
     Object(
         &'a ObjectStoreMorselContext,
@@ -560,7 +562,13 @@ impl NativeColumns<'_> {
         let col = self.group.column(idx);
         let m = self.morsel;
         match &self.input {
-            ColumnInput::Local(file, _) => {
+            ColumnInput::Local(file, _, prefetched, _) => {
+                if let Some(slice) = prefetched
+                    .and_then(|map| map.get(&idx))
+                    .or_else(|| self.fetched.get(&idx))
+                {
+                    return Ok(slice.clone());
+                }
                 if let Some(slice) = sparse_column(
                     self.pages,
                     idx,
@@ -619,7 +627,17 @@ impl NativeColumns<'_> {
         fetched: Option<ColumnChunkSlice>,
     ) -> exn::Result<ColumnReader, IoError> {
         match &mut self.input {
-            ColumnInput::Local(_, open) => open(idx),
+            ColumnInput::Local(_, open, prefetched, _) => {
+                if let Some(chunk) = fetched.or_else(|| {
+                    prefetched
+                        .and_then(|m| m.get(&idx))
+                        .or_else(|| self.fetched.get(&idx))
+                        .cloned()
+                }) {
+                    return open_slice_column_reader(self.group, idx, chunk);
+                }
+                open(idx)
+            }
             ColumnInput::Object(ctx, cached) => {
                 let chunk = match fetched.or_else(|| {
                     cached
@@ -695,8 +713,22 @@ impl NativeColumns<'_> {
                 }
                 let range = page.bytes;
                 let slice = match &self.input {
-                    ColumnInput::Local(file, _) => {
-                        file.read_column_chunk(range.start, range.len)?
+                    ColumnInput::Local(file, _, prefetched, _) => {
+                        if let Some(chunk) = prefetched
+                            .and_then(|map| map.get(&col))
+                            .or_else(|| self.fetched.get(&col))
+                        {
+                            let bytes = chunk
+                                .get_bytes(range.start, range.len)
+                                .map_err(crate::object_store::parquet_error_to_io)?;
+                            ColumnChunkSlice::from_bytes(
+                                bytes,
+                                range.start,
+                                parquet::file::reader::Length::len(*file),
+                            )
+                        } else {
+                            file.read_column_chunk(range.start, range.len)?
+                        }
                     }
                     ColumnInput::Object(ctx, prefetched) => {
                         if let Some(chunk) = prefetched
@@ -758,8 +790,43 @@ impl NativeColumns<'_> {
         projection: &[usize],
         cached: &[Option<CachedFilterCol>],
     ) -> exn::Result<(), IoError> {
-        let ColumnInput::Object(os_ctx, prefetched) = self.input else {
-            return Ok(());
+        let (os_ctx, prefetched) = match &mut self.input {
+            ColumnInput::Local(file, _, prefetched, Some(ring)) => {
+                if self.pages.is_some() {
+                    return Ok(());
+                }
+                let mut reqs: Vec<crate::uring::ColumnRangeReq> = Vec::new();
+                for (pos, &col_idx) in projection.iter().enumerate() {
+                    if cached[pos].is_some()
+                        || prefetched
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(&col_idx))
+                        || self.fetched.contains_key(&col_idx)
+                        || reqs.iter().any(|r| r.col_idx == col_idx)
+                    {
+                        continue;
+                    }
+                    let (c_start, c_len) = self.group.column(col_idx).byte_range();
+                    let c_len = usize::try_from(c_len).map_err(|_| {
+                        IoError::data_corruption("Parquet column chunk exceeds addressable size")
+                    })?;
+                    reqs.push(crate::uring::ColumnRangeReq {
+                        col_idx,
+                        start: c_start,
+                        len: c_len,
+                    });
+                }
+                if !reqs.is_empty() {
+                    let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
+                    if ring.should_use_uring(file, first_offset) {
+                        let fetched = ring.read_ranges_blocking(file, reqs)?;
+                        self.fetched.extend(fetched);
+                    }
+                }
+                return Ok(());
+            }
+            ColumnInput::Local(..) => return Ok(()),
+            ColumnInput::Object(os_ctx, prefetched) => (*os_ctx, *prefetched),
         };
         if os_ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced && self.pages.is_none() {
             let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
@@ -1119,10 +1186,113 @@ pub(crate) fn stream_parquet_morsel(
     stream_planned_parquet_morsel(morsel, None, None, batch_size, max_window_bytes, emit)
 }
 
+/// Selects the column byte ranges to prefetch for a local Parquet row group using both
+/// static stage estimates and empirical `AdaptiveFilterFeedback` pass rates.
+fn select_local_prefetch_ranges(
+    rg_meta: &RowGroupMetaData,
+    proj_indices: &[usize],
+    stages: &[FilterStage],
+    morsel: &ParquetMorsel,
+) -> exn::Result<Vec<crate::uring::ColumnRangeReq>, IoError> {
+    let cols = super::filter::select_prefetch_columns_with_feedback(
+        proj_indices,
+        stages,
+        morsel.num_rows.max(1),
+        morsel.filter_feedback.as_deref(),
+    );
+    let mut reqs = Vec::with_capacity(cols.len());
+    for col_idx in cols {
+        let (start, len) = rg_meta.column(col_idx).byte_range();
+        let len = usize::try_from(len).map_err(|_| {
+            IoError::data_corruption("Parquet column chunk exceeds addressable size")
+        })?;
+        reqs.push(crate::uring::ColumnRangeReq {
+            col_idx,
+            start,
+            len,
+        });
+    }
+    Ok(reqs)
+}
+
+/// Plans non-blocking `io_uring` column-chunk prefetch ranges for a local [`ParquetMorsel`].
+/// Returns `None` for non-local, nested, empty, or page-indexed morsels.
+pub(crate) fn plan_local_morsel_prefetch<'a>(
+    morsel: &'a ParquetMorsel,
+    pages: Option<&PageScanPlan>,
+) -> Option<(&'a PreadFile, Vec<crate::uring::ColumnRangeReq>)> {
+    if morsel.object_store.is_some()
+        || pages.is_some()
+        || morsel.num_rows == 0
+        || morsel
+            .runtime_filters
+            .iter()
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
+    {
+        return None;
+    }
+    let pread = morsel.pread_file.as_ref()?;
+    let meta = morsel.cached_reader.as_ref()?.metadata();
+    if crate::parquet_variant::has_nested_parquet_fields(meta) {
+        return None;
+    }
+    let rg_meta = meta.row_group(morsel.row_group_idx);
+    let proj_indices: Vec<usize> = match &morsel.projection {
+        Some(idxs) => idxs.clone(),
+        None => (0..morsel.full_schema.len()).collect(),
+    };
+    if proj_indices.is_empty()
+        && morsel.scan_filters.is_empty()
+        && morsel.runtime_filters.is_empty()
+    {
+        return None;
+    }
+    let mut stages = collect_early_stages(
+        &proj_indices,
+        &morsel.full_schema,
+        rg_meta,
+        Some(meta.file_metadata()),
+        &morsel.runtime_filters,
+        &morsel.scan_filters,
+    );
+    reorder_stages_with_feedback(&mut stages, morsel.filter_feedback.as_deref());
+    if !can_use_native_morsel(&stages, rg_meta, &proj_indices, &morsel.full_schema) {
+        return None;
+    }
+    let reqs = select_local_prefetch_ranges(rg_meta, &proj_indices, &stages, morsel).ok()?;
+    (!reqs.is_empty()).then_some((pread, reqs))
+}
+
 pub(crate) fn stream_planned_parquet_morsel(
     morsel: &ParquetMorsel,
     pages: Option<&PageScanPlan>,
     arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,
+    batch_size: usize,
+    max_window_bytes: usize,
+    emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    stream_planned_parquet_morsel_with_uring(
+        morsel,
+        pages,
+        arrow_cache,
+        None,
+        None,
+        batch_size,
+        max_window_bytes,
+        emit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Streaming Parquet morsel entry point wires optional page plan, Variant cache, and driver-local io_uring state"
+)]
+pub(crate) fn stream_planned_parquet_morsel_with_uring(
+    morsel: &ParquetMorsel,
+    pages: Option<&PageScanPlan>,
+    arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,
+    local_prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
+    mut local_uring: Option<&mut crate::uring::PooledUring>,
     batch_size: usize,
     max_window_bytes: usize,
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
@@ -1344,6 +1514,21 @@ pub(crate) fn stream_planned_parquet_morsel(
                 owned_pread.as_ref().unwrap()
             }
         };
+        let initial_fetched = if local_prefetched.is_none() && pages.is_none() {
+            if let Some(ring) = local_uring.as_deref_mut() {
+                let reqs = select_local_prefetch_ranges(rg_meta, proj_indices, &stages, morsel)?;
+                let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
+                if reqs.is_empty() || !ring.should_use_uring(pread_ref, first_offset) {
+                    HashMap::new()
+                } else {
+                    ring.read_ranges_blocking(pread_ref, reqs)?
+                }
+            } else {
+                HashMap::new()
+            }
+        } else {
+            HashMap::new()
+        };
         let mut fallback_rg: Option<Box<dyn parquet::file::reader::RowGroupReader>> = None;
         let mut open = |col_idx| {
             if fallback_rg.is_none() {
@@ -1361,11 +1546,11 @@ pub(crate) fn stream_planned_parquet_morsel(
         };
         if read_native_columns(
             NativeColumns {
-                input: ColumnInput::Local(pread_ref, &mut open),
+                input: ColumnInput::Local(pread_ref, &mut open, local_prefetched, local_uring),
                 group: rg_meta,
                 pages,
                 morsel,
-                fetched: HashMap::new(),
+                fetched: initial_fetched,
             },
             proj_indices,
             &proj_schema,

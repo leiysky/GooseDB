@@ -72,6 +72,7 @@ pub mod storage_provider;
 pub mod table_source;
 pub mod text_source;
 mod text_stream;
+mod uring;
 pub mod workspace;
 
 pub use adaptive_encoder::plan_parquet_encoding;

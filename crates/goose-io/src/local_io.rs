@@ -70,6 +70,20 @@ impl Device {
         self.0
             .acquire_blocking(&TenantTag::current(), bytes as u64, deadline)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_acquire_owned(&self, bytes: usize) -> Option<WeightedIoPermit<'static>> {
+        self.0
+            .try_acquire_owned(&TenantTag::current(), bytes as u64)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn acquire_blocking_owned(
+        &self,
+        bytes: usize,
+    ) -> exn::Result<WeightedIoPermit<'static>, IoError> {
+        let deadline = crate::object_store::io_deadline();
+        self.0
+            .acquire_blocking_owned(&TenantTag::current(), bytes as u64, deadline)
+    }
 }
 
 /// Release admission before yielding entries so recursive traversal never waits on its parent.

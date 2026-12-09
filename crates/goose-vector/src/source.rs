@@ -628,6 +628,38 @@ pub trait TableSource: Send + Sync {
     /// Optional hint allowing the source to release prefetched data associated with a morsel
     /// (for example when a query hits `LIMIT` early or is cancelled).
     fn release_morsel(&self, _morsel: &IoMorsel) {}
+
+    /// Creates a driver-local asynchronous scan prefetcher (for example backed by Linux
+    /// `io_uring`) owned exclusively by one scan driver across quanta.
+    fn create_local_prefetcher(&self) -> Option<Box<dyn LocalScanPrefetcher>> {
+        None
+    }
+}
+
+/// Driver-local asynchronous I/O prefetch context owned exclusively by a single scan driver.
+///
+/// Implementations must be `Send` so drivers can yield and resume across worker threads in
+/// quantum-scheduled execution without sharing an underlying ring across threads.
+pub trait LocalScanPrefetcher: Send {
+    /// Submits non-blocking asynchronous reads for `morsel` up to `budget_bytes` and returns an
+    /// opaque handle for [`Self::read_morsel_streaming`], or `None` if lookahead is skipped.
+    fn prefetch(&mut self, morsel: &IoMorsel, budget_bytes: usize) -> Option<Box<dyn Any + Send>>;
+
+    /// Streams decoded batches for `morsel`, consuming any prefetched bytes from `handle` and
+    /// optionally batching remaining on-demand reads on the same driver-local ring.
+    fn read_morsel_streaming(
+        &mut self,
+        source: &dyn TableSource,
+        morsel: &IoMorsel,
+        handle: Option<Box<dyn Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError>;
+
+    /// Cancels and drains any in-flight reads tied to `handle` when a prefetched morsel will not
+    /// be consumed (for example due to `LIMIT`, cancellation, or an error in an earlier morsel).
+    fn discard(&mut self, handle: Box<dyn Any + Send>);
 }
 
 /// Pure in-memory [`TableSource`] usable directly by `goose-exec` without `goose-io`.
