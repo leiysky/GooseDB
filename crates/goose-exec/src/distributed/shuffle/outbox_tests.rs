@@ -49,7 +49,14 @@ fn eight_backpressured_destinations_leave_the_ninth_free_to_drain_broadcasts() {
         WireMessage::PushShuffleAck
     })
     .unwrap();
-    let ex = OutgoingExchange::for_targets(1, Partitioning::Broadcast, targets, 1, None, false);
+    let ex = OutgoingExchange::for_targets(
+        1,
+        Partitioning::Broadcast,
+        targets,
+        1,
+        None,
+        crate::ShuffleWireCompression::Never,
+    );
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(5_000)).enter();
     let result = with_streaming_shuffle(
         &ex,
@@ -86,7 +93,7 @@ fn flushes_largest_buffer_on_pressure_and_holds_frame_charge_through_delivery() 
         vec![socket.local_addr().unwrap().to_string()],
         3,
         None,
-        false,
+        crate::ShuffleWireCompression::Never,
     );
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -126,6 +133,7 @@ fn flushes_largest_buffer_on_pressure_and_holds_frame_charge_through_delivery() 
             pool: &pool,
             retain_local: None,
             retain: None,
+            peer_compress: None,
             producer_worker_id: 0,
             shuffle_store: None,
         },
@@ -166,7 +174,14 @@ fn cancellation_during_retry_releases_queued_frame_charge() {
     })
     .unwrap();
     let pool = MemoryPool::new(64 * 1024);
-    let ex = OutgoingExchange::for_targets(1, Partitioning::Single, vec![target], 1, None, false);
+    let ex = OutgoingExchange::for_targets(
+        1,
+        Partitioning::Single,
+        vec![target],
+        1,
+        None,
+        crate::ShuffleWireCompression::Never,
+    );
     let error = with_streaming_shuffle_with_transport(
         &ex,
         1,
@@ -179,6 +194,7 @@ fn cancellation_during_retry_releases_queued_frame_charge() {
             pool: &pool,
             retain_local: None,
             retain: None,
+            peer_compress: None,
             producer_worker_id: 0,
             shuffle_store: None,
         },
@@ -209,8 +225,14 @@ fn mixed_retained_frames_keep_bucket_order_while_sender_is_busy() {
         )
         .unwrap()
     };
-    let mut ex =
-        OutgoingExchange::for_targets(1, Partitioning::Single, vec!["w".into()], 1, None, false);
+    let mut ex = OutgoingExchange::for_targets(
+        1,
+        Partitioning::Single,
+        vec!["w".into()],
+        1,
+        None,
+        crate::ShuffleWireCompression::Never,
+    );
     ex.attempt = Some(1);
     ex.local_target_idx = Some(0);
     let rows = Mutex::new(std::collections::BTreeMap::new());
@@ -249,6 +271,7 @@ fn mixed_retained_frames_keep_bucket_order_while_sender_is_busy() {
             }),
             stage_limit: usize::MAX,
             pool: &MemoryPool::unbounded(),
+            peer_compress: None,
             producer_worker_id: 0,
             shuffle_store: None,
         },
@@ -277,8 +300,14 @@ fn mixed_retained_frames_keep_bucket_order_while_sender_is_busy() {
 fn one_row_encoder_waits_for_a_competing_driver_to_settle_its_workspace() {
     let pool = MemoryPool::new(32 << 10);
     let batch = RowVector::new_with_rows(Arc::new(Schema::empty()), vec![], 1).unwrap();
-    let mut ex =
-        OutgoingExchange::for_targets(1, Partitioning::Single, vec!["w".into()], 1, None, false);
+    let mut ex = OutgoingExchange::for_targets(
+        1,
+        Partitioning::Single,
+        vec!["w".into()],
+        1,
+        None,
+        crate::ShuffleWireCompression::Never,
+    );
     ex.attempt = Some(1);
     with_streaming_shuffle_with_transport(
         &ex,
@@ -292,6 +321,7 @@ fn one_row_encoder_waits_for_a_competing_driver_to_settle_its_workspace() {
             retain: Some(&|_, _, _| Ok(())),
             stage_limit: pool.limit_bytes(),
             pool: &pool,
+            peer_compress: None,
             producer_worker_id: 0,
             shuffle_store: None,
         },

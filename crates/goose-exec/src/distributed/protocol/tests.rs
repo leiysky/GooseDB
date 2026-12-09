@@ -1106,7 +1106,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         vec!["127.0.0.1:9000".into()],
         4,
         None,
-        false,
+        crate::ShuffleWireCompression::Auto,
     );
     out.filter_keys = vec![(0, 64), (2, 128), (5, 0)];
     let req = WireMessage::RunStage {
@@ -1137,6 +1137,47 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         unreachable!()
     };
     assert_eq!(decoded_out.filter_keys, vec![(0, 64), (2, 128), (5, 0)]);
+    assert_eq!(
+        decoded_out.wire_compression,
+        crate::ShuffleWireCompression::Auto
+    );
+
+    for policy in [
+        crate::ShuffleWireCompression::Never,
+        crate::ShuffleWireCompression::Always,
+        crate::ShuffleWireCompression::Auto,
+    ] {
+        let mut p_out = out.clone();
+        p_out.wire_compression = policy;
+        let p_req = WireMessage::RunStage {
+            job_id: 1,
+            stage_id: 2,
+            worker_id: 0,
+            num_workers: 1,
+            plan: PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Default::default(),
+            },
+            stage_scans: vec![],
+            outgoing: Some(p_out),
+            incoming_shuffle: None,
+            incoming_exchanges: vec![],
+            stream_results: false,
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        };
+        let WireMessage::RunStage {
+            outgoing: Some(decoded),
+            ..
+        } = WireMessage::decode(&p_req.encode()).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(decoded.wire_compression, policy);
+    }
 
     // Duplicate slots or total capacity exceeding MAX_WORDS must be rejected on decode.
     let mut dup_out = out.clone();

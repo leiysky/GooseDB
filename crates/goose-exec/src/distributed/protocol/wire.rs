@@ -327,7 +327,7 @@ pub struct OutgoingExchange {
     pub target_addrs: Vec<String>,
     pub num_buckets: u16,
     pub bucket_owners: Vec<u16>,
-    pub compress_wire: bool,
+    pub wire_compression: crate::ShuffleWireCompression,
     pub stream_overlap: bool,
     pub object_store: Option<ObjectStoreShuffleSpec>,
 }
@@ -346,7 +346,7 @@ impl OutgoingExchange {
         target_addrs: Vec<String>,
         hash_buckets: usize,
         object_store: Option<ObjectStoreShuffleSpec>,
-        compress_wire: bool,
+        wire_compression: crate::ShuffleWireCompression,
     ) -> Self {
         let num_targets = target_addrs.len().max(1);
         let num_buckets = match &partitioning {
@@ -366,7 +366,7 @@ impl OutgoingExchange {
             target_addrs,
             num_buckets,
             bucket_owners,
-            compress_wire,
+            wire_compression,
             stream_overlap: false,
             object_store,
         }
@@ -930,7 +930,11 @@ fn write_outgoing_exchange(w: &mut BufWriter, outgoing: &Option<OutgoingExchange
         w.write_slice(&out.target_addrs, |w, a| w.str(a));
         w.u16(out.num_buckets);
         w.write_slice(&out.bucket_owners, |w, &owner| w.u16(owner));
-        w.bool(out.compress_wire);
+        w.u8(match out.wire_compression {
+            crate::ShuffleWireCompression::Never => 0,
+            crate::ShuffleWireCompression::Always => 1,
+            crate::ShuffleWireCompression::Auto => 2,
+        });
         w.bool(out.stream_overlap);
         write_object_store_shuffle(w, &out.object_store);
     });
@@ -996,7 +1000,16 @@ fn read_outgoing_exchange(
             }
             bucket_owners.push(owner);
         }
-        let compress_wire = r.bool()?;
+        let wire_compression = match r.u8()? {
+            0 => crate::ShuffleWireCompression::Never,
+            1 => crate::ShuffleWireCompression::Always,
+            2 => crate::ShuffleWireCompression::Auto,
+            _ => {
+                return Err(exn::Exn::new(DistributedError::data_corruption(
+                    "Invalid outgoing exchange wire compression tag",
+                )));
+            }
+        };
         let stream_overlap = r.bool()?;
         let object_store = read_object_store_shuffle(r)?;
         Ok(OutgoingExchange {
@@ -1008,7 +1021,7 @@ fn read_outgoing_exchange(
             target_addrs,
             num_buckets,
             bucket_owners,
-            compress_wire,
+            wire_compression,
             stream_overlap,
             object_store,
         })

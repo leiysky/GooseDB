@@ -1346,6 +1346,7 @@ fn execute_worker_shuffle(
         }
         Ok(())
     };
+    let peer_compress = |addr: &str| state.reads.should_compress_peer(addr);
     let (mut profile, bucket_stats, sealed) = with_streaming_shuffle_with_transport(
         out,
         job_id,
@@ -1361,6 +1362,7 @@ fn execute_worker_shuffle(
             pool: &env.pool,
             retain_local: (!force_spill).then_some(&retain_local_cb),
             retain: Some(&retain_cb),
+            peer_compress: Some(&peer_compress),
             producer_worker_id: worker_id,
             shuffle_store: env.shuffle_writer_store.as_ref(),
         },

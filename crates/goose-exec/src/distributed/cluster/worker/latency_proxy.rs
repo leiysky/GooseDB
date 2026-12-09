@@ -38,6 +38,10 @@ pub(super) struct LatencyProxy {
 }
 impl LatencyProxy {
     pub(super) fn new(worker: String, rtt: Duration) -> Self {
+        Self::with_rate(worker, rtt, None)
+    }
+
+    pub(super) fn with_rate(worker: String, rtt: Duration, bytes_per_sec: Option<u64>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -60,8 +64,8 @@ impl LatencyProxy {
                     drop(save);
                     let rev_input = back.try_clone().unwrap();
                     let rev_output = front.try_clone().unwrap();
-                    scope.spawn(move || forward(front, back, rtt / 2));
-                    scope.spawn(move || forward(rev_input, rev_output, rtt / 2));
+                    scope.spawn(move || forward(front, back, rtt / 2, bytes_per_sec));
+                    scope.spawn(move || forward(rev_input, rev_output, rtt / 2, bytes_per_sec));
                 }
             })
         });
@@ -86,7 +90,7 @@ impl Drop for LatencyProxy {
         self.listener.take().unwrap().join().unwrap();
     }
 }
-fn forward(mut src: TcpStream, mut dst: TcpStream, delay: Duration) {
+fn forward(mut src: TcpStream, mut dst: TcpStream, delay: Duration, bytes_per_sec: Option<u64>) {
     let cancel = src.try_clone().unwrap();
     let (tx, rx) = mpsc::sync_channel(64);
     thread::scope(|scope| {
@@ -106,10 +110,20 @@ fn forward(mut src: TcpStream, mut dst: TcpStream, delay: Duration) {
             }
             drop(tx);
         });
+        let mut pacing_cursor: Option<Instant> = None;
         for (arrival, bytes) in rx {
-            let delay = arrival.saturating_duration_since(Instant::now());
-            if !delay.is_zero() {
-                thread::sleep(delay);
+            let mut ready = arrival;
+            if let Some(bps) = bytes_per_sec.filter(|&b| b > 0) {
+                let base = pacing_cursor.map_or(arrival, |prev| prev.max(arrival));
+                let xfer_ns = (bytes.len() as u128)
+                    .saturating_mul(1_000_000_000)
+                    .div_ceil(bps as u128) as u64;
+                ready = base + Duration::from_nanos(xfer_ns);
+                pacing_cursor = Some(ready);
+            }
+            let wait = ready.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                thread::sleep(wait);
             }
             if dst.write_all(&bytes).is_err() {
                 break;

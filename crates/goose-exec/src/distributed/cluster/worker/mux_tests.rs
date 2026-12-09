@@ -575,3 +575,215 @@ fn idle_nonspill_flows_hold_no_unrequested_credit() {
         assert_eq!(worker.state.memory.reserved_bytes(), 0);
     }
 }
+
+#[test]
+fn adaptive_lz4_distinguishes_throttled_peer_from_fast_cpu_heavy_peer_over_tcp() {
+    goose_io::ensure_wire_chunk_compression();
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let fast_worker = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+    let slow_worker = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+    let consumer = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
+
+    // Fast peer: direct loopback TCP (unthrottled).
+    let fast_addr = fast_worker.addr();
+    // Slow peer: 2 ms RTT, throttled to 1.5 MB/s so even under heavy parallel debug-test CPU
+    // load on CI runners it remains well below unthrottled loopback.
+    let slow_proxy = LatencyProxy::with_rate(
+        slow_worker.addr(),
+        Duration::from_millis(2),
+        Some(1_500_000),
+    );
+    let slow_addr = slow_proxy.addr();
+    // Use debug-CI-safe thresholds between the 1.5 MB/s throttled link and unthrottled loopback
+    // (production 240/320 MB/s thresholds are verified deterministically in exchange_stream tests).
+    consumer
+        .state
+        .reads
+        .set_thresholds_for_test(4_000_000, 6_000_000);
+
+    let schema = Arc::new(goose_ir::Schema::new(vec![Field::new(
+        "s",
+        DataType::Utf8,
+        false,
+    )]));
+    let n = 4_096usize;
+    let vals: Vec<_> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(format!(
+                "compressible_chunk_payload_{:02}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                i % 8
+            ))
+        })
+        .collect();
+    let big_batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &vals).unwrap(),
+        )],
+    )
+    .unwrap();
+    let raw_frame = Arc::new(goose_vector::encode_row_vector_chunk(std::slice::from_ref(
+        &big_batch,
+    )));
+    assert!(raw_frame.len() >= 256 * 1024);
+    let tiny_batch = RowVector::new(
+        schema.clone(),
+        vec![Arc::new(Vector::new_constant(
+            ScalarValue::Utf8("hi".into()),
+            1,
+        ))],
+    )
+    .unwrap();
+    let tiny_frame = Arc::new(goose_vector::encode_row_vector_chunk(&[tiny_batch]));
+
+    let job_id = 42u64;
+    let cancel = AtomicBool::new(false);
+    // Stage tiny (RTT) + bulk committed frames on both workers.
+    for (w, attempt) in [(&fast_worker, 1u64), (&slow_worker, 2u64)] {
+        w.state
+            .retained
+            .write(
+                job_id,
+                (attempt, 0, 0),
+                Arc::clone(&tiny_frame),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        w.state
+            .retained
+            .write(
+                job_id,
+                (attempt, 0, 1),
+                Arc::clone(&raw_frame),
+                None,
+                &cancel,
+            )
+            .unwrap();
+    }
+
+    // Pull committed chunks through the real ExchangeStreamOverride path on `consumer`,
+    // injecting a CPU-heavy pause between pulls on the fast peer to verify slow compute
+    // does not trigger false LZ4 compression.
+    let stage_pool = MemoryPool::new(64 << 20);
+    let spec = crate::distributed::protocol::IncomingExchangeSpec {
+        exchange_id: 7,
+        total_buckets: 1,
+        is_broadcast: false,
+        assigned_buckets: vec![0],
+        skew_slices: vec![],
+        committed: vec![
+            crate::distributed::protocol::ChunkRun {
+                fragment: 0,
+                attempt: 1,
+                bucket: 0,
+                count: 2,
+            },
+            crate::distributed::protocol::ChunkRun {
+                fragment: 1,
+                attempt: 2,
+                bucket: 0,
+                count: 2,
+            },
+        ],
+        producer_addrs: vec![fast_addr.clone(), slow_addr.clone()],
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let incoming = [spec];
+    let stream_override = super::super::exchange_stream::build_stage_exchange_stream_override(
+        super::super::exchange_stream::StageStreamParams {
+            worker_id: 2,
+            pool: stage_pool,
+            reads: Arc::clone(&consumer.state.reads),
+            storage: None,
+            inbox: &consumer.state.inbox,
+            job_id,
+            retained: Arc::clone(&consumer.state.retained),
+            auth: None,
+            needs_exchange: true,
+            cancelled: &cancelled,
+            incoming_shuffle: None,
+            incoming_exchanges: &incoming,
+        },
+    )
+    .unwrap();
+    let plan = crate::planner::PhysicalPlan::ExchangeSource {
+        exchange_id: 7,
+        schema: (*schema).clone(),
+        has_filter_or_reduction: false,
+        estimated_base_rows: None,
+    };
+    let stream = stream_override(&plan).unwrap().expect("exchange stream");
+    let mut pulled_rows = 0usize;
+    while let Some(batch) = stream.next_batch().unwrap() {
+        pulled_rows += batch.num_rows;
+        // Simulate CPU-heavy consumer work between pulls; must not poison wire rate.
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(pulled_rows, 2 * (1 + n));
+
+    // Per-peer adaptive decision: fast peer stays OFF even under CPU-heavy consumer work,
+    // while throttled slow peer flips ON independently.
+    let fast_bps = consumer
+        .state
+        .reads
+        .peer_wire_bps(&fast_addr)
+        .expect("fast peer measured");
+    let slow_bps = consumer
+        .state
+        .reads
+        .peer_wire_bps(&slow_addr)
+        .expect("slow peer measured");
+    assert!(
+        fast_bps > slow_bps * 2,
+        "expected fast peer ({fast_bps} B/s) >> slow peer ({slow_bps} B/s)"
+    );
+    assert!(!consumer.state.reads.should_compress_peer(&fast_addr));
+    assert!(consumer.state.reads.should_compress_peer(&slow_addr));
+
+    // Verify end-to-end Auto shuffle emission: buckets for fast_addr stay uncompressed while
+    // buckets for slow_addr are LZ4-compressed.
+    let mut out_ex = crate::distributed::protocol::OutgoingExchange::for_targets(
+        8,
+        goose_ir::Partitioning::Hash(vec![goose_ir::col("s")], 2),
+        vec![fast_addr.clone(), slow_addr.clone()],
+        2,
+        None,
+        crate::ShuffleWireCompression::Auto,
+    );
+    out_ex.attempt = Some(3);
+    let emitted = Mutex::new(std::collections::HashMap::<u16, Vec<Arc<Vec<u8>>>>::new());
+    let peer_compress = |addr: &str| consumer.state.reads.should_compress_peer(addr);
+    crate::distributed::shuffle::with_streaming_shuffle_with_transport(
+        &out_ex,
+        job_id,
+        &AtomicBool::new(false),
+        crate::distributed::shuffle::ShuffleTransport {
+            profile: None,
+            memory_only: true,
+            mux_producers: None,
+            stage_limit: usize::MAX,
+            pool: &MemoryPool::unbounded(),
+            retain_local: None,
+            retain: Some(&|bucket, _, bytes| {
+                emitted.lock().entry(bucket).or_default().push(bytes);
+                Ok(())
+            }),
+            peer_compress: Some(&peer_compress),
+            producer_worker_id: 2,
+            shuffle_store: None,
+        },
+        |_, _| unreachable!(),
+        |s| {
+            let mut w = s.writer();
+            w.push(big_batch.clone())?;
+            w.finish()
+        },
+    )
+    .unwrap();
+    let emitted = emitted.into_inner();
+    let is_compressed =
+        |frame: &[u8]| (u32::from_le_bytes(frame[..4].try_into().unwrap()) & 0x8000_0000) != 0;
+    assert!(emitted[&0].iter().all(|f| !is_compressed(f)));
+    assert!(emitted[&1].iter().all(|f| is_compressed(f)));
+}

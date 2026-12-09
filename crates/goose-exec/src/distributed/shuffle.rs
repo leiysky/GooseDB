@@ -93,6 +93,7 @@ pub(crate) struct StreamingShuffle<'a> {
     codec_workspace: Option<RwLock<()>>,
     retain_local: Option<&'a RetainLocal<'a>>,
     inline_retained: Option<&'a RetainFrame<'a>>,
+    peer_compress: Option<&'a PeerCompress<'a>>,
     chunk_seq: &'a [AtomicU64],
     key_ranges: Mutex<Vec<(u32, KeyRange)>>,
     membership_words: Vec<usize>,
@@ -135,6 +136,8 @@ type RetainLocal<'a> =
 
 type RetainFrame<'a> = dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
 
+type PeerCompress<'a> = dyn Fn(&str) -> bool + Sync + 'a;
+
 pub(super) struct ShuffleTransport<'a> {
     pub(super) profile: Option<&'a shuffle::ShuffleRecorder>,
     pub(super) memory_only: bool,
@@ -143,6 +146,7 @@ pub(super) struct ShuffleTransport<'a> {
     pub(super) stage_limit: usize,
     pub(super) pool: &'a Arc<MemoryPool>,
     pub(super) retain: Option<&'a RetainFrame<'a>>,
+    pub(super) peer_compress: Option<&'a PeerCompress<'a>>,
     pub(super) producer_worker_id: usize,
     pub(super) shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
 }
@@ -195,6 +199,7 @@ pub(super) fn with_streaming_shuffle<T>(
             pool: &MemoryPool::unbounded(),
             retain_local: None,
             retain: None,
+            peer_compress: None,
             producer_worker_id: 0,
             shuffle_store: None,
         },
@@ -358,6 +363,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             codec_workspace: transport.pool.is_bounded().then(RwLock::default),
             retain_local: transport.retain_local,
             inline_retained,
+            peer_compress: transport.peer_compress,
             chunk_seq: &chunk_seq,
             key_ranges: Mutex::new(initial_ranges),
             membership_words,
@@ -476,6 +482,35 @@ fn record_shuffle_error(
 impl StreamingShuffle<'_> {
     pub(crate) fn needs_reproducible_output(&self) -> bool {
         self.exchange.attempt.is_some() && self.exchange.object_store.is_none()
+    }
+
+    fn should_compress_bucket(&self, bucket: usize) -> bool {
+        match self.exchange.wire_compression {
+            crate::ShuffleWireCompression::Always => true,
+            crate::ShuffleWireCompression::Never => false,
+            crate::ShuffleWireCompression::Auto => {
+                let Some(peer_compress) = self.peer_compress else {
+                    return false;
+                };
+                if matches!(self.exchange.partitioning, Partitioning::Broadcast) {
+                    self.exchange
+                        .target_addrs
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, addr)| {
+                            Some(idx) != self.exchange.local_target_idx && peer_compress(addr)
+                        })
+                } else {
+                    let owner = self.exchange.bucket_owners[bucket] as usize;
+                    Some(owner) != self.exchange.local_target_idx
+                        && self
+                            .exchange
+                            .target_addrs
+                            .get(owner)
+                            .is_some_and(|addr| peer_compress(addr))
+                }
+            }
+        }
     }
 
     pub(crate) fn writer(&self) -> DriverShuffleWriter<'_> {
@@ -953,7 +988,7 @@ impl DriverShuffleWriter<'_> {
             .take_charge(&mut self.charge, capacity)
             .map_err(|e| DistributedError::from_exec_value(&e))?;
         let encoding = s.codec_workspace.as_ref().map(RwLock::read);
-        let compress = s.exchange.compress_wire
+        let compress = s.should_compress_bucket(bucket)
             && charge
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();
@@ -1140,7 +1175,7 @@ mod tests {
             vec!["local".into()],
             1,
             None,
-            true,
+            crate::ShuffleWireCompression::Always,
         );
         ex.local_target_idx = Some(0);
         let rows = Mutex::new(Vec::new());
@@ -1173,7 +1208,7 @@ mod tests {
             vec!["local".into()],
             1,
             None,
-            true,
+            crate::ShuffleWireCompression::Always,
         );
         ex.local_target_idx = Some(0);
         let cancel = AtomicBool::new(false);
@@ -1249,7 +1284,14 @@ mod tests {
         let plan = PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", schema),
         };
-        let ex = OutgoingExchange::for_targets(1, Partitioning::Single, vec![addr], 1, None, true);
+        let ex = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Single,
+            vec![addr],
+            1,
+            None,
+            crate::ShuffleWireCompression::Always,
+        );
         let (profile, _) = with_streaming_shuffle(
             &ex,
             1,
@@ -1326,7 +1368,7 @@ mod tests {
             vec!["local".into()],
             1,
             None,
-            true,
+            crate::ShuffleWireCompression::Always,
         );
         ex.local_target_idx = Some(0);
         let sums = Mutex::new(vec![0i64; ROWS]);
@@ -1369,7 +1411,7 @@ mod tests {
             vec!["local".into()],
             1,
             None,
-            true,
+            crate::ShuffleWireCompression::Always,
         );
         ex.local_target_idx = Some(0);
         let b = RowVector::new_with_rows(Arc::new(Schema::empty()), vec![], 1).unwrap();
@@ -1413,7 +1455,7 @@ mod tests {
             vec!["retained".into()],
             1,
             None,
-            false,
+            crate::ShuffleWireCompression::Never,
         );
         ex.attempt = Some(1);
         with_streaming_shuffle_with_transport(
@@ -1428,6 +1470,7 @@ mod tests {
                 pool: &MemoryPool::unbounded(),
                 retain_local: None,
                 retain: Some(&|_, _, _| Ok(())),
+                peer_compress: None,
                 producer_worker_id: 0,
                 shuffle_store: None,
             },
@@ -1473,7 +1516,7 @@ mod tests {
                 vec!["local".into()],
                 64,
                 None,
-                false,
+                crate::ShuffleWireCompression::Never,
             );
             exchange.local_target_idx = Some(0);
             exchange.stream_overlap = overlap;
@@ -1494,6 +1537,7 @@ mod tests {
                         Ok(true)
                     }),
                     retain: None,
+                    peer_compress: None,
                     producer_worker_id: 0,
                     shuffle_store: None,
                 },
@@ -1532,7 +1576,7 @@ mod tests {
             vec!["retained".into()],
             64,
             None,
-            false,
+            crate::ShuffleWireCompression::Never,
         );
         exchange.attempt = Some(1);
         let run = |limit, memory_only| {
@@ -1568,6 +1612,7 @@ mod tests {
                         }
                         Ok(())
                     }),
+                    peer_compress: None,
                     producer_worker_id: 0,
                     shuffle_store: None,
                 },
@@ -1620,7 +1665,7 @@ mod tests {
             vec!["self".into()],
             1,
             None,
-            false,
+            crate::ShuffleWireCompression::Never,
         );
         out.local_target_idx = Some(0);
         out.attempt = Some(3);
@@ -1641,6 +1686,7 @@ mod tests {
                     retained.try_write_local(1, 3, bucket, seq, batch, &cancelled)
                 }),
                 retain: Some(&|_, _, _| unreachable!("self shard fits the decode window")),
+                peer_compress: None,
                 producer_worker_id: 0,
                 shuffle_store: None,
             },
@@ -1676,7 +1722,7 @@ mod tests {
             vec!["local".into()],
             2,
             None,
-            false,
+            crate::ShuffleWireCompression::Never,
         );
         exchange.local_target_idx = Some(0);
         exchange.attempt = Some(1);
@@ -1706,6 +1752,7 @@ mod tests {
                     }
                     Ok(())
                 }),
+                peer_compress: None,
                 producer_worker_id: 0,
                 shuffle_store: None,
             },
@@ -1748,8 +1795,14 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
         let col = Arc::new(Vector::new_constant(ScalarValue::Int32(3), 10));
         let b = RowVector::new(schema, vec![col.clone()]).unwrap();
-        let mut exchange =
-            OutgoingExchange::for_targets(2, Partitioning::Broadcast, addrs, 1, None, false);
+        let mut exchange = OutgoingExchange::for_targets(
+            2,
+            Partitioning::Broadcast,
+            addrs,
+            1,
+            None,
+            crate::ShuffleWireCompression::Never,
+        );
         exchange.local_target_idx = Some(0);
         let locals = AtomicUsize::new(0);
         with_streaming_shuffle(
@@ -1778,6 +1831,141 @@ mod tests {
             stop.store(true, Ordering::Release);
             h.thread().unpark();
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn auto_wire_compression_decides_per_peer_bucket_and_skips_local() {
+        goose_io::ensure_wire_chunk_compression();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let n = 4_096usize;
+        let ks: Vec<_> = (0..n as i64).map(ScalarValue::Int64).collect();
+        let ss: Vec<_> = (0..n)
+            .map(|i| {
+                ScalarValue::Utf8(format!(
+                    "highly_compressible_payload_{:02}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    i % 4
+                ))
+            })
+            .collect();
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &ss).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let addrs = vec![
+            "10.0.0.1:9001".to_string(),
+            "10.0.0.2:9001".to_string(),
+            "10.0.1.3:9001".to_string(),
+        ];
+        let mut ex = OutgoingExchange::for_targets(
+            11,
+            Partitioning::Hash(vec![goose_ir::col("k")], 3),
+            addrs.clone(),
+            3,
+            None,
+            crate::ShuffleWireCompression::Auto,
+        );
+        ex.local_target_idx = Some(0);
+        ex.attempt = Some(1);
+
+        let frames = Mutex::new(std::collections::HashMap::<u16, Vec<Arc<Vec<u8>>>>::new());
+        let peer_compress = |addr: &str| addr == "10.0.1.3:9001";
+        with_streaming_shuffle_with_transport(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                profile: None,
+                memory_only: true,
+                mux_producers: None,
+                stage_limit: usize::MAX,
+                pool: &MemoryPool::unbounded(),
+                retain_local: None,
+                retain: Some(&|bucket, _, bytes| {
+                    frames.lock().entry(bucket).or_default().push(bytes);
+                    Ok(())
+                }),
+                peer_compress: Some(&peer_compress),
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| unreachable!(),
+            |s| {
+                let mut w = s.writer();
+                w.push(batch.clone())?;
+                w.finish()
+            },
+        )
+        .unwrap();
+
+        let frames = frames.into_inner();
+        let is_compressed =
+            |frame: &[u8]| (u32::from_le_bytes(frame[..4].try_into().unwrap()) & 0x8000_0000) != 0;
+        // Bucket 0 (local) and bucket 1 (fast peer 10.0.0.2) stay uncompressed.
+        assert!(frames[&0].iter().all(|f| !is_compressed(f)));
+        assert!(frames[&1].iter().all(|f| !is_compressed(f)));
+        // Bucket 2 (slow peer 10.0.1.3) is compressed via LZ4 and strictly smaller.
+        assert!(frames[&2].iter().all(|f| is_compressed(f)));
+        let fast_bytes: usize = frames[&1].iter().map(|f| f.len()).sum();
+        let slow_bytes: usize = frames[&2].iter().map(|f| f.len()).sum();
+        assert!(
+            slow_bytes * 2 < fast_bytes,
+            "slow={slow_bytes} fast={fast_bytes}"
+        );
+
+        // Broadcast under Auto compresses when any remote peer is slow, and skips when all are
+        // fast.
+        for (slow_remote, expect_compressed) in [(true, true), (false, false)] {
+            let mut bcast = OutgoingExchange::for_targets(
+                12,
+                Partitioning::Broadcast,
+                addrs.clone(),
+                1,
+                None,
+                crate::ShuffleWireCompression::Auto,
+            );
+            bcast.local_target_idx = Some(0);
+            bcast.attempt = Some(2);
+            let out = Mutex::new(Vec::<Arc<Vec<u8>>>::new());
+            let pred = |addr: &str| slow_remote && addr == "10.0.1.3:9001";
+            with_streaming_shuffle_with_transport(
+                &bcast,
+                1,
+                &AtomicBool::new(false),
+                ShuffleTransport {
+                    profile: None,
+                    memory_only: true,
+                    mux_producers: None,
+                    stage_limit: usize::MAX,
+                    pool: &MemoryPool::unbounded(),
+                    retain_local: None,
+                    retain: Some(&|_, _, bytes| {
+                        out.lock().push(bytes);
+                        Ok(())
+                    }),
+                    peer_compress: Some(&pred),
+                    producer_worker_id: 0,
+                    shuffle_store: None,
+                },
+                |_, _| unreachable!(),
+                |s| {
+                    let mut w = s.writer();
+                    w.push(batch.clone())?;
+                    w.finish()
+                },
+            )
+            .unwrap();
+            let out = out.into_inner();
+            assert!(!out.is_empty());
+            assert!(out.iter().all(|f| is_compressed(f) == expect_compressed));
         }
     }
 }

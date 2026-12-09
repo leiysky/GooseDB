@@ -113,16 +113,59 @@ fn committed_chunks_rotated(
     }))
 }
 
-/// Union of remote committed-chunk fetch intervals on one worker, across all drivers.
+/// Minimum wire bytes for a committed-chunk pull RPC to update per-peer link throughput.
+/// At 256 KiB, even a 10 Gbps link with 0.5 ms RTT without a prior RTT sample still measures
+/// >360 MB/s (above the 320 MB/s fast-link cutoff), avoiding RTT-induced false positives.
+const LINK_SAMPLE_MIN_WIRE_BYTES: u64 = 256 * 1024;
+/// Maximum wire bytes for a small committed-chunk RPC used to track baseline per-peer RTT.
+const LINK_RTT_MAX_WIRE_BYTES: u64 = 16 * 1024;
+/// Per-driver effective wire throughput below which LZ4 wire compression turns on (~1.92 Gbps).
+const LZ4_ENABLE_BELOW_BPS: u64 = 240_000_000;
+/// Per-driver effective wire throughput at or above which LZ4 wire compression turns off (~2.56
+/// Gbps).
+const LZ4_DISABLE_ABOVE_BPS: u64 = 320_000_000;
+/// Upper bound on distinct peer addresses tracked per worker process.
+const MAX_TRACKED_PEERS: usize = 1024;
+
+#[derive(Default)]
+struct PeerLinkState {
+    min_rtt_ns: Option<u64>,
+    wire_bps_ewma: Option<u64>,
+    compress: bool,
+    last_seen: u64,
+}
+
+/// Union of remote committed-chunk fetch intervals and per-peer link bandwidth estimates on one
+/// worker across all drivers.
 #[derive(Default)]
 pub(super) struct RemoteReads(Mutex<ReadState>);
 
-#[derive(Default)]
 struct ReadState {
     payload: u64,
     active_ns: u64,
     readers: usize,
     since: Option<fastant::Instant>,
+    peers: HashMap<String, PeerLinkState>,
+    peer_clock: u64,
+    fallback_compress: bool,
+    enable_below_bps: u64,
+    disable_above_bps: u64,
+}
+
+impl Default for ReadState {
+    fn default() -> Self {
+        Self {
+            payload: 0,
+            active_ns: 0,
+            readers: 0,
+            since: None,
+            peers: HashMap::new(),
+            peer_clock: 0,
+            fallback_compress: false,
+            enable_below_bps: LZ4_ENABLE_BELOW_BPS,
+            disable_above_bps: LZ4_DISABLE_ABOVE_BPS,
+        }
+    }
 }
 
 struct RemoteRead<'a>(&'a RemoteReads);
@@ -135,12 +178,114 @@ impl RemoteReads {
         s.readers += 1;
         RemoteRead(self)
     }
+
     pub(super) fn snapshot(&self) -> (u64, u64) {
         let s = self.0.lock();
         (
             s.payload,
             s.active_ns + s.since.map_or(0, |t| t.elapsed().as_nanos() as u64),
         )
+    }
+
+    /// Records one completed remote committed-chunk pull from `addr`.
+    ///
+    /// Committed chunks are already materialized in the producer's retained store, so `elapsed_ns`
+    /// reflects network transfer + baseline RTT without producer compute stalls. Measuring actual
+    /// `wire_bytes` rather than uncompressed bytes prevents LZ4 enablement from feeding back into
+    /// the bandwidth estimate.
+    pub(super) fn record_peer_transfer(
+        &self,
+        addr: &str,
+        payload_bytes: u64,
+        wire_bytes: u64,
+        elapsed_ns: u64,
+    ) {
+        let mut s = self.0.lock();
+        s.payload += payload_bytes;
+        if elapsed_ns == 0 {
+            return;
+        }
+        let is_rtt_sample = wire_bytes <= LINK_RTT_MAX_WIRE_BYTES;
+        let is_bulk_sample = wire_bytes >= LINK_SAMPLE_MIN_WIRE_BYTES;
+        if !is_rtt_sample && !is_bulk_sample {
+            return;
+        }
+        s.peer_clock = s.peer_clock.saturating_add(1);
+        let clock = s.peer_clock;
+        if !s.peers.contains_key(addr) && s.peers.len() >= MAX_TRACKED_PEERS {
+            if let Some(oldest) = s
+                .peers
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen)
+                .map(|(k, _)| k.clone())
+            {
+                s.peers.remove(&oldest);
+            }
+        }
+        let peer = s.peers.entry(addr.to_string()).or_default();
+        peer.last_seen = clock;
+        if is_rtt_sample {
+            peer.min_rtt_ns = Some(match peer.min_rtt_ns {
+                None => elapsed_ns,
+                Some(prev) if elapsed_ns <= prev => elapsed_ns,
+                Some(prev) => prev.saturating_add((elapsed_ns - prev) / 32),
+            });
+        }
+        if is_bulk_sample {
+            let rtt_ns = peer.min_rtt_ns.unwrap_or(0).min(elapsed_ns / 2);
+            let xfer_ns = elapsed_ns.saturating_sub(rtt_ns).max(1_000);
+            let sample_bps = ((wire_bytes as u128).saturating_mul(1_000_000_000)
+                / (xfer_ns as u128))
+                .min(u64::MAX as u128) as u64;
+            let ewma = match peer.wire_bps_ewma {
+                None => sample_bps,
+                Some(prev) => ((prev as u128 * 3 + sample_bps as u128) / 4) as u64,
+            };
+            let enable_below = s.enable_below_bps;
+            let disable_above = s.disable_above_bps;
+            let peer = s.peers.get_mut(addr).expect("peer inserted above");
+            peer.wire_bps_ewma = Some(ewma);
+            if ewma < enable_below {
+                peer.compress = true;
+            } else if ewma >= disable_above {
+                peer.compress = false;
+            }
+            let (mut sampled, mut slow) = (0usize, 0usize);
+            for st in s.peers.values() {
+                if st.wire_bps_ewma.is_some() {
+                    sampled += 1;
+                    if st.compress {
+                        slow += 1;
+                    }
+                }
+            }
+            s.fallback_compress = sampled > 0 && slow.saturating_mul(2) >= sampled;
+        }
+    }
+
+    /// Returns whether adaptive wire compression should be enabled when sending to `addr`.
+    /// Defaults to `false` before any bulk remote pull has completed so fast links pay no
+    /// cold-start compression penalty.
+    pub(super) fn should_compress_peer(&self, addr: &str) -> bool {
+        let s = self.0.lock();
+        if let Some(peer) = s.peers.get(addr) {
+            if peer.wire_bps_ewma.is_some() {
+                return peer.compress;
+            }
+        }
+        s.fallback_compress
+    }
+
+    #[cfg(test)]
+    pub(super) fn peer_wire_bps(&self, addr: &str) -> Option<u64> {
+        self.0.lock().peers.get(addr).and_then(|p| p.wire_bps_ewma)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_thresholds_for_test(&self, enable_below_bps: u64, disable_above_bps: u64) {
+        let mut s = self.0.lock();
+        s.enable_below_bps = enable_below_bps;
+        s.disable_above_bps = disable_above_bps;
     }
 }
 impl Drop for RemoteRead<'_> {
@@ -212,26 +357,29 @@ impl ChunkSource {
                 };
                 let _read = reads.begin();
                 let clock = peer.and_then(|_| shuffle::cpu_now());
-                let since = peer.map(|_| fastant::Instant::now());
+                let since = fastant::Instant::now();
                 let response = {
                     let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
                     transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
                 };
+                let elapsed_ns = since.elapsed().as_nanos() as u64;
                 match response {
                     WireMessage::CommittedChunk { bytes } => {
-                        if let (Some(peer), Some(since)) = (peer, since) {
+                        let payload_bytes = bytes.len() as u64;
+                        let wire_bytes = payload_bytes + 9;
+                        if let Some(peer) = peer {
                             shuffle::record(
                                 peer,
                                 &[
                                     (M::ReceivedFrames, 1),
-                                    (M::ReceivedBytes, bytes.len() as u64),
-                                    (M::ReceivedWireBytes, bytes.len() as u64 + 9),
-                                    (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                    (M::ReceivedBytes, payload_bytes),
+                                    (M::ReceivedWireBytes, wire_bytes),
+                                    (M::PullReadNs, elapsed_ns),
                                     shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
                                 ],
                             );
                         }
-                        reads.0.lock().payload += bytes.len() as u64;
+                        reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
                         Ok(bytes)
                     }
                     _ => Err(ExecError::internal(format!(
@@ -285,26 +433,29 @@ impl ChunkSource {
             };
             let _read = reads.begin();
             let clock = peer.and_then(|_| shuffle::cpu_now());
-            let since = peer.map(|_| fastant::Instant::now());
+            let since = fastant::Instant::now();
             let response = {
                 let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
                 transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
             };
+            let elapsed_ns = since.elapsed().as_nanos() as u64;
             match response {
                 WireMessage::CommittedChunk { bytes } => {
-                    if let (Some(peer), Some(since)) = (peer, since) {
+                    let payload_bytes = bytes.len() as u64;
+                    let wire_bytes = payload_bytes + 9;
+                    if let Some(peer) = peer {
                         shuffle::record(
                             peer,
                             &[
                                 (M::ReceivedFrames, 1),
-                                (M::ReceivedBytes, bytes.len() as u64),
-                                (M::ReceivedWireBytes, bytes.len() as u64 + 9),
-                                (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                (M::ReceivedBytes, payload_bytes),
+                                (M::ReceivedWireBytes, wire_bytes),
+                                (M::PullReadNs, elapsed_ns),
                                 shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
                             ],
                         );
                     }
-                    reads.0.lock().payload += bytes.len() as u64;
+                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
                     out.push(bytes);
                     offset += 1;
                 }
@@ -318,19 +469,19 @@ impl ChunkSource {
                     let count = chunks.len();
                     let payload_bytes: u64 = chunks.iter().map(|c| c.len() as u64).sum();
                     let wire_bytes = 9 + (count as u64) * 4 + payload_bytes;
-                    if let (Some(peer), Some(since)) = (peer, since) {
+                    if let Some(peer) = peer {
                         shuffle::record(
                             peer,
                             &[
                                 (M::ReceivedFrames, count as u64),
                                 (M::ReceivedBytes, payload_bytes),
                                 (M::ReceivedWireBytes, wire_bytes),
-                                (M::PullReadNs, since.elapsed().as_nanos() as u64),
+                                (M::PullReadNs, elapsed_ns),
                                 shuffle::cpu_delta(M::PullReceiveCpuNs, clock),
                             ],
                         );
                     }
-                    reads.0.lock().payload += payload_bytes;
+                    reads.record_peer_transfer(addr, payload_bytes, wire_bytes, elapsed_ns);
                     out.extend(chunks);
                     offset += count;
                 }
@@ -2005,5 +2156,67 @@ mod replay_tests {
         stopped.store(true, Ordering::Release);
         worker.thread().unpark();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn remote_reads_adaptive_lz4_tracks_per_peer_bandwidth_rtt_and_hysteresis() {
+        let reads = RemoteReads::default();
+        let fast_peer = "10.0.1.10:9001";
+        let slow_peer = "10.0.2.20:9001";
+        let unseen_peer = "10.0.3.30:9001";
+
+        // Cold start defaults to uncompressed so fast links pay no initial penalty.
+        assert!(!reads.should_compress_peer(fast_peer));
+        assert!(!reads.should_compress_peer(slow_peer));
+
+        // Small RTT-only pulls (<= 16 KiB) record baseline RTT without flipping compression on.
+        reads.record_peer_transfer(fast_peer, 1_024, 1_033, 500_000); // 0.5 ms RTT
+        reads.record_peer_transfer(slow_peer, 1_024, 1_033, 5_000_000); // 5.0 ms RTT
+        assert!(!reads.should_compress_peer(fast_peer));
+        assert!(!reads.should_compress_peer(slow_peer));
+
+        // Fast peer: 512 KiB in 950 us with 500 us RTT => 450 us wire time => ~1.16 GB/s => OFF.
+        reads.record_peer_transfer(fast_peer, 512 * 1024, 512 * 1024 + 9, 950_000);
+        assert!(!reads.should_compress_peer(fast_peer));
+
+        // Slow peer: 1 MiB in 13.4 ms with 5.0 ms RTT => 8.4 ms wire time => ~125 MB/s => ON.
+        reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 13_400_000);
+        assert!(reads.should_compress_peer(slow_peer));
+        // Mixed topology: fast peer remains uncompressed independently of slow peer.
+        assert!(!reads.should_compress_peer(fast_peer));
+
+        // No feedback loop once LZ4 shrinks chunks on the slow peer: wire bytes (300 KiB) in
+        // 7.4 ms with 5.0 ms RTT => 2.4 ms wire => ~128 MB/s => stays ON.
+        for _ in 0..8 {
+            reads.record_peer_transfer(slow_peer, 300 * 1024, 300 * 1024 + 9, 7_400_000);
+        }
+        assert!(reads.should_compress_peer(slow_peer));
+
+        // Hysteresis band [240 MB/s, 320 MB/s] preserves prior state on both peers.
+        // Push slow peer EWMA into ~280 MB/s: should stay ON until >= 320 MB/s.
+        for _ in 0..16 {
+            // 1 MiB in 8.75 ms with 5 ms RTT => 3.75 ms wire => ~280 MB/s.
+            reads.record_peer_transfer(slow_peer, 1024 * 1024, 1024 * 1024 + 9, 8_750_000);
+        }
+        assert!(reads.should_compress_peer(slow_peer));
+
+        // Recovery: if slow peer speeds up to ~600 MB/s, EWMA crosses >= 320 MB/s and turns OFF.
+        for _ in 0..8 {
+            // 2 MiB in 8.5 ms with 5 ms RTT => 3.5 ms wire => ~600 MB/s.
+            reads.record_peer_transfer(slow_peer, 2 * 1024 * 1024, 2 * 1024 * 1024 + 9, 8_500_000);
+        }
+        assert!(!reads.should_compress_peer(slow_peer));
+        assert!(!reads.should_compress_peer(unseen_peer));
+
+        // Bounded peer map: tracking more than MAX_TRACKED_PEERS evicts stale entries.
+        for i in 0..(MAX_TRACKED_PEERS + 32) {
+            reads.record_peer_transfer(
+                &format!("10.9.{}.{}:9001", i / 256, i % 256),
+                512,
+                521,
+                500_000,
+            );
+        }
+        assert!(reads.0.lock().peers.len() <= MAX_TRACKED_PEERS);
     }
 }
