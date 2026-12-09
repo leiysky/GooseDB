@@ -39,6 +39,68 @@ const MAX_BLOOM_FILTER_BYTES: u64 = 4 * 1024 * 1024;
 /// per surviving group while planning.
 const MAX_BLOOM_PROBES: usize = 64;
 
+/// Number of consecutive surviving row groups with zero Bloom-filter prunes for a
+/// column within one file before skipping further on-disk Bloom reads for that column.
+/// Avoids thousands of synchronous QD1 reads on low-cardinality columns whose filter
+/// values appear in every row group while preserving pruning on selective columns.
+pub(super) const ADAPTIVE_BAILOUT_PROBES: usize = 16;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ColumnBloomState {
+    probes: usize,
+    pruned: usize,
+}
+
+/// Per-file adaptive state tracking whether on-disk Bloom filter reads are pruning
+/// row groups for each predicate column.
+#[derive(Debug, Default)]
+pub(super) struct BloomProbeState {
+    columns: Vec<(usize, ColumnBloomState)>,
+}
+
+impl BloomProbeState {
+    #[inline]
+    fn is_disabled(&self, root: usize) -> bool {
+        self.columns
+            .iter()
+            .any(|&(col, st)| col == root && st.probes >= ADAPTIVE_BAILOUT_PROBES && st.pruned == 0)
+    }
+
+    #[inline]
+    fn record_probe(&mut self, root: usize, excluded: bool) {
+        if let Some((_, st)) = self.columns.iter_mut().find(|(col, _)| *col == root) {
+            st.probes += 1;
+            if excluded {
+                st.pruned += 1;
+            }
+        } else {
+            self.columns.push((
+                root,
+                ColumnBloomState {
+                    probes: 1,
+                    pruned: usize::from(excluded),
+                },
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn probes(&self, root: usize) -> usize {
+        self.columns
+            .iter()
+            .find_map(|&(col, st)| (col == root).then_some(st.probes))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pruned(&self, root: usize) -> usize {
+        self.columns
+            .iter()
+            .find_map(|&(col, st)| (col == root).then_some(st.pruned))
+            .unwrap_or(0)
+    }
+}
+
 /// Whether the on-disk Bloom filters prove that no row of `group` satisfies the
 /// conjunction of `predicates`. Called only for groups that survive zone maps,
 /// so a filter is fetched for a column only when one of its equality or IN
@@ -49,9 +111,13 @@ pub(super) fn excludes(
     predicates: &[(usize, Vec<EarlyPredicate>)],
     store: Option<&Arc<dyn ObjectStore>>,
     coalesce: CoalesceOptions,
+    state: &mut BloomProbeState,
 ) -> exn::Result<bool, IoError> {
     let row_group = file.metadata.row_group(group);
     for (root, tests) in predicates {
+        if state.is_disabled(*root) {
+            continue;
+        }
         let range = &file.root_leaf_ranges[*root];
         if range.len() != 1 {
             continue;
@@ -90,8 +156,12 @@ pub(super) fn excludes(
                 .iter()
                 .all(|v| may_contain(filter, dtype, column.column_type(), v) == Some(false))
             {
+                state.record_probe(*root, true);
                 return Ok(true);
             }
+        }
+        if filter.is_some() {
+            state.record_probe(*root, false);
         }
     }
     Ok(false)

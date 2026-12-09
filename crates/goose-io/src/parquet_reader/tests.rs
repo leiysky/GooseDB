@@ -784,6 +784,131 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
 }
 
 #[test]
+fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() {
+    use std::sync::Arc;
+
+    use arrow_array::Int32Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_schema::DataType as ArrowType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Schema as ArrowSchema;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+
+    use super::bloom;
+    use crate::parquet_decoder::EarlyPredicate;
+    use crate::TableSource;
+
+    const GROUPS: usize = 32;
+    let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("mode", ArrowType::Utf8, false),
+        ArrowField::new("key", ArrowType::Int32, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        schema.clone(),
+        Some(props),
+    )
+    .unwrap();
+    for rg in 0..GROUPS {
+        // Every row group contains both "MAIL" and "SHIP" (low-cardinality),
+        // and spans [0, 100] on `key` so zone maps never prune `key = 42`,
+        // while only row group 0 actually contains 42.
+        let keys = if rg == 0 {
+            vec![0, 42, 100]
+        } else {
+            vec![0, 50, 100]
+        };
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["MAIL", "SHIP", "TRUCK"])),
+                Arc::new(Int32Array::from(keys)),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+
+    let table = crate::ParquetTableSource::open("data", vec![path.clone()]).unwrap();
+    let cf = &table.files[0];
+
+    // 1. Unproductive low-cardinality column bails out after ADAPTIVE_BAILOUT_PROBES reads.
+    let low_card = vec![(
+        0usize,
+        vec![EarlyPredicate::InSet(vec![
+            ScalarValue::Utf8("MAIL".into()),
+            ScalarValue::Utf8("SHIP".into()),
+        ])],
+    )];
+    let mut state = bloom::BloomProbeState::default();
+    let mut excluded = 0usize;
+    for rg in 0..GROUPS {
+        if bloom::excludes(cf, rg, &low_card, None, Default::default(), &mut state).unwrap() {
+            excluded += 1;
+        }
+    }
+    assert_eq!(excluded, 0);
+    assert_eq!(state.probes(0), bloom::ADAPTIVE_BAILOUT_PROBES);
+    assert_eq!(state.pruned(0), 0);
+
+    // 2. Productive selective column keeps probing across all 32 row groups.
+    let high_card = vec![(
+        1usize,
+        vec![EarlyPredicate::Cmp {
+            op: goose_ir::BinaryOp::Eq,
+            lit: ScalarValue::Int32(42),
+        }],
+    )];
+    let mut state = bloom::BloomProbeState::default();
+    let mut excluded = 0usize;
+    for rg in 0..GROUPS {
+        if bloom::excludes(cf, rg, &high_card, None, Default::default(), &mut state).unwrap() {
+            excluded += 1;
+        }
+    }
+    assert_eq!(excluded, GROUPS - 1);
+    assert_eq!(state.probes(1), GROUPS);
+    assert_eq!(state.pruned(1), GROUPS - 1);
+
+    // 3. Combined predicate disables only the unproductive column while pruning all absent RGs.
+    let combined = vec![low_card[0].clone(), high_card[0].clone()];
+    let mut state = bloom::BloomProbeState::default();
+    let mut excluded = 0usize;
+    for rg in 0..GROUPS {
+        if bloom::excludes(cf, rg, &combined, None, Default::default(), &mut state).unwrap() {
+            excluded += 1;
+        }
+    }
+    assert_eq!(excluded, GROUPS - 1);
+    assert_eq!(state.probes(0), bloom::ADAPTIVE_BAILOUT_PROBES);
+    assert_eq!(state.probes(1), GROUPS);
+    assert_eq!(state.pruned(1), GROUPS - 1);
+
+    // End-to-end plan_morsels matches exact surviving row groups.
+    let (morsels, stats) = table
+        .plan_morsels(
+            None,
+            &[col("mode").eq(lit("MAIL")), col("key").eq(lit(42i32))],
+            100,
+        )
+        .unwrap();
+    assert_eq!(stats.pruned_row_groups, GROUPS - 1);
+    assert_eq!(morsels.len(), 1);
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn integer_membership_prunes_metadata_gaps_only_with_a_complete_key_set() {
     use goose_ir::DataType;
     use goose_ir::Field;
