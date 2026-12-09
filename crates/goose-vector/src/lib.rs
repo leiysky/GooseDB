@@ -147,6 +147,7 @@ pub use source::wire_chunk_compression;
 pub use source::CustomMorsel;
 pub use source::IoError;
 pub use source::IoMorsel;
+pub use source::LocalScanPrefetcher;
 pub use source::MemoryMorsel;
 pub use source::MemoryTableSource;
 pub use source::MorselCursor;

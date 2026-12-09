@@ -241,6 +241,79 @@ impl WeightedIoLimiter {
         }
     }
 
+    /// Non-blocking owned admission for speculative prefetch. Yields to any queued demand waiter
+    /// and always reserves at least one slot (`available > 1`) so synchronous demand reads outside
+    /// the ring (e.g. `PreadFile`, spill writers) can always make forward progress without cycles.
+    pub fn try_acquire_speculative_owned(
+        self: &Arc<Self>,
+        tenant: &TenantTag,
+        bytes: u64,
+    ) -> Option<WeightedIoPermit<'static>> {
+        let bytes = bytes.max(4096);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.available <= 1 || !state.waiting.is_empty() {
+            return None;
+        }
+        state.clock.activate(tenant);
+        state.available -= 1;
+        state.reserve(tenant.id(), bytes);
+        Some(WeightedIoPermit {
+            limiter: LimiterRef::Owned(Arc::clone(self)),
+            tenant: tenant.clone(),
+            bytes,
+            service: Some(bytes),
+        })
+    }
+
+    /// Non-blocking owned admission for demand batches that can retry or drain before blocking.
+    pub fn try_acquire_owned(
+        self: &Arc<Self>,
+        tenant: &TenantTag,
+        bytes: u64,
+    ) -> Option<WeightedIoPermit<'static>> {
+        let bytes = bytes.max(4096);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.available == 0 || !state.waiting.is_empty() {
+            return None;
+        }
+        state.clock.activate(tenant);
+        state.available -= 1;
+        state.reserve(tenant.id(), bytes);
+        Some(WeightedIoPermit {
+            limiter: LimiterRef::Owned(Arc::clone(self)),
+            tenant: tenant.clone(),
+            bytes,
+            service: Some(bytes),
+        })
+    }
+
+    /// Synchronous owned admission for kernel-asynchronous reads (e.g. `io_uring`) whose
+    /// completion is reaped after submission while the permit stays pinned to the in-flight slot.
+    pub fn acquire_blocking_owned(
+        self: &Arc<Self>,
+        tenant: &TenantTag,
+        bytes: u64,
+        deadline: QueryDeadline,
+    ) -> exn::Result<WeightedIoPermit<'static>, IoError> {
+        if deadline.remaining_ms() == Some(0) {
+            return Err(expired().into());
+        }
+        let bytes = bytes.max(4096);
+        if let Some(mut waiter) = self.enqueue(tenant, bytes) {
+            waiter.notification.wait_blocking(deadline)?;
+            if deadline.remaining_ms() == Some(0) {
+                return Err(expired().into());
+            }
+            waiter.accepted = true;
+        }
+        Ok(WeightedIoPermit {
+            limiter: LimiterRef::Owned(Arc::clone(self)),
+            tenant: tenant.clone(),
+            bytes,
+            service: Some(bytes),
+        })
+    }
+
     /// Synchronous callers sleep only when the resource is busy.
     pub fn acquire_blocking(
         &self,

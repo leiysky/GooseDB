@@ -119,6 +119,17 @@ impl AdaptiveFilterFeedback {
         })
     }
 
+    /// Observed pass rate (`rows_out / rows_in`) once warmup rows have been sampled for `col_idx`.
+    #[inline]
+    pub fn observed_pass_rate(&self, col_idx: usize) -> Option<f64> {
+        let c = self.cols.get(col_idx)?;
+        let sample = c.sample.lock();
+        if sample.rows_in < Self::REORDER_WARMUP_ROWS {
+            return None;
+        }
+        Some((sample.rows_out as f64 / sample.rows_in as f64).clamp(0.0, 1.0))
+    }
+
     #[inline]
     pub fn record(
         &self,

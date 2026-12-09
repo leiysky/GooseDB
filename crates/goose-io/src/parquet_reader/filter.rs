@@ -818,6 +818,15 @@ pub(super) fn select_prefetch_columns(
     stages: &[FilterStage],
     rg_rows: usize,
 ) -> Vec<usize> {
+    select_prefetch_columns_with_feedback(proj_indices, stages, rg_rows, None)
+}
+
+pub(super) fn select_prefetch_columns_with_feedback(
+    proj_indices: &[usize],
+    stages: &[FilterStage],
+    rg_rows: usize,
+    feedback: Option<&AdaptiveFilterFeedback>,
+) -> Vec<usize> {
     let mut cols = Vec::with_capacity(proj_indices.len() + stages.len());
     if stages.is_empty() {
         for &ci in proj_indices {
@@ -826,7 +835,12 @@ pub(super) fn select_prefetch_columns(
         return cols;
     }
 
-    let combined_sel: f64 = stages.iter().map(|s| s.est_selectivity).product();
+    let stage_sel = |s: &FilterStage| {
+        feedback
+            .and_then(|fb| fb.observed_pass_rate(s.col_idx))
+            .unwrap_or(s.est_selectivity)
+    };
+    let combined_sel: f64 = stages.iter().map(stage_sel).product();
     let expected_surviving = combined_sel * (rg_rows as f64);
     if expected_surviving >= 1.0 {
         for stage in stages {
@@ -842,7 +856,7 @@ pub(super) fn select_prefetch_columns(
     let mut running_expected = rg_rows as f64;
     for stage in stages {
         push_unique_col(&mut cols, stage.col_idx);
-        running_expected *= stage.est_selectivity;
+        running_expected *= stage_sel(stage);
         if running_expected < 1.0 {
             break;
         }
