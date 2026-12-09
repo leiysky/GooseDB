@@ -15,8 +15,8 @@ source: /benchmarks/reproduce
 ```sh
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
-# 2026-12-08 基准图表对应的精确提交：
-git checkout 259eb758dc2e57aeba5468b6d3d02b9b3b93c34c
+# 2026-12-10 AWS i8g.4xlarge 基准图表对应的精确提交：
+git checkout 3ed2aecf29a2da4d90f41dfe898012e665b0ffa1
 
 # 以 release 模式构建 GooseDB Python 扩展（pygoose）
 cargo build --release -p goose-dataframe
@@ -78,10 +78,10 @@ cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 
 ### 运行 16 线程、3 组冷启动配对协议
 
-在 Linux 上绑定 16 个物理核心（与 16 核 / 96 GiB / 0 swap 主机配置一致）：
+在 16 物理核 Linux 主机上运行（与 AWS `i8g.4xlarge` Graviton4 / 128 GiB 内存 / 96 GiB 引擎内存上限 / 0 swap 配置一致；若在开启超线程的机器上运行，可前置 `taskset -c 0-30:2` 绑定 16 个物理核）：
 
 ```sh
-taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
+python3 scripts/bench/paired_cold.py \
   --parquet-dir ./data/tpch-sf100 \
   --queries ./queries-tpch.json \
   --threads 16 \
@@ -93,7 +93,7 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 
 将参数替换为 `--parquet-dir ./data/tpcds-sf100 --queries ./queries-tpcds.json` 即可跑 TPC-DS。每条查询交替执行 3 组冷启动配对（`goose → duck`、`duck → goose`、`goose → duck`），每次运行前校验 `resident_input_bytes == 0`，运行后校验双方 `spill_bytes == 0` 且输出逐行一致。每条查询耗时取 3 次冷运行中位数，总耗时为中位数之和，总体耗时比与峰值内存比为跨查询几何平均。
 
-已发布图表中 `DS97` 跑了 5 组配对而非 3 组。如需单独复现该查询，在 TPC-DS 命令中加上 `--filter DS97 --pairs 5`。
+已发布图表中 `DS67` 与 `DS97` 跑了 5 组配对而非 3 组（共 `367` 组配对）。如需单独复现其中某条查询，在 TPC-DS 命令中加上 `--filter DS97 --pairs 5`。
 
 > 在 macOS 或较小规格笔记本上复现时，可调整 `--threads` 与 `--memory-gib`，并在无法使用 Linux `mincore()` 驱逐缓存时传入 `--allow-warm-cache`。
 
@@ -106,7 +106,7 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-08
+  --date 2026-12-10
 ```
 
 脚本通过 `git log` 读取 GooseDB 提交日期，因此需要在包含被测修订版的检出目录中运行。未标记为完整、存在任一组结果不一致或发生落盘的运行会被拒绝。仅在测试日期未知时省略 `--date`，此时页面显示提交日期并注明。对同一修订版重复执行会替换该次运行。删除某个运行文件后，可用 `--reindex` 重建 `index.json`。

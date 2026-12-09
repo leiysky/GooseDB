@@ -7,7 +7,7 @@ hideAuthor: true
 editorial: true
 readingTime: "10 min read"
 tags: [benchmarks, performance, execution]
-summary: "All 121 TPC-H and TPC-DS queries at SF100 on one 16-core machine: 139.0 s vs 201.7 s for DuckDB 2.0.1, faster on every query by median, at about half the peak memory. Where the time goes, why the memory is lower, and the parts that are closer than the headline suggests."
+summary: "All 121 TPC-H and TPC-DS queries at SF100 on AWS i8g.4xlarge (Graviton4, 16 physical cores): 93.8 s vs 156.4 s for DuckDB 2.0.1, faster on all 121 queries and all 367 pairs, at roughly half the peak memory. Where the time goes, why the memory is lower, and what the headline leaves out."
 translation: /zh/blog/2026/single-node-performance
 outline: [2, 3]
 aside: true
@@ -17,7 +17,9 @@ prev:
   link: /blog/2026/thread-heat
 ---
 
-We ran all 22 TPC-H and all 99 TPC-DS queries at scale factor 100 on one 16-core machine, GooseDB against DuckDB 2.0.1, cold cache, three alternating pairs per query. Summed over per-query medians, GooseDB took **139.0 s** and DuckDB took **201.7 s**. That's 1.45× faster overall, 31% less wall time.
+We ran all 22 TPC-H and all 99 TPC-DS queries at scale factor 100 on one 16-core AWS `i8g.4xlarge` machine (Graviton4 + AWS Nitro Gen3 local NVMe), GooseDB against DuckDB 2.0.1, cold cache, three alternating pairs per query. Summed over per-query medians, GooseDB took **93.8 s** and DuckDB took **156.4 s**. That's 1.67× faster overall, 40% less wall time.
+
+*(Updated 2026-12-10 with AWS `i8g.4xlarge` Graviton4 measurements on commit `3ed2aecf`, including Linux `io_uring` + adaptive `O_DIRECT`. The earlier x86-64 Intel Xeon Platinum 8369B snapshots remain archived under `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`.)*
 
 This is part 1 of a two-part series, and it starts where every long journey does: with a single step, one machine. Part 2 is about what happens when you add more of them.
 
@@ -25,18 +27,19 @@ This is part 1 of a two-part series, and it starts where every long journey does
 
 | | GooseDB | DuckDB 2.0.1 | GooseDB / DuckDB |
 |---|---:|---:|---:|
-| Total wall time, 121 queries | 139.0 s | 201.7 s | 0.69× |
-| TPC-H (22) | 45.8 s | 57.3 s | 0.80× |
-| TPC-DS (99) | 93.2 s | 144.4 s | 0.65× |
-| Per-query geometric mean | | | 0.67× |
+| Total wall time, 121 queries | 93.8 s | 156.4 s | 0.60× |
+| TPC-H (22) | 31.8 s | 42.3 s | 0.75× |
+| TPC-DS (99) | 62.0 s | 114.1 s | 0.54× |
+| Per-query geometric mean | | | 0.58× |
 | Queries with a lower median | 121 / 121 | 0 / 121 | |
-| Total CPU time | 1,333 core-s | 2,051 core-s | 0.65× |
-| Peak RSS, geometric mean | | | 0.47× |
-| Peak RSS, median across queries | 377 MiB | 907 MiB | |
-| Queries at or below DuckDB's peak RSS | 120 / 121 | | |
+| Individual alternating pairs won | 367 / 367 | 0 / 367 | |
+| Total CPU time | 1,178 core-s | 1,882 core-s | 0.63× |
+| Peak RSS, geometric mean | | | 0.54× |
+| Peak RSS, median across queries | 349 MiB | 708 MiB | |
+| Queries at or below DuckDB's peak RSS | 117 / 121 | | |
 | Result parity | 367 / 367 runs | | |
 
-The ratios run from 0.08× (TPC-DS Q88, 0.31 s vs 3.86 s) to 0.99× (TPC-DS Q11, a tie). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
+The ratios run from 0.07× (TPC-DS Q88, 0.26 s vs 3.47 s) to 0.97× (TPC-H Q16, 0.41 s vs 0.43 s). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
 
 <PerfRatioWidget>
 
@@ -45,29 +48,27 @@ Figure 1. Every query's median wall time on GooseDB divided by its median on Duc
 </PerfRatioWidget>
 
 
-"Faster on every query" needs a footnote, and we'll get to it. Two days earlier the same comparison was 174.5 s with 27 queries slower than DuckDB; a day after that, 147.8 s with 6. This post covers where the remaining margin comes from, not how we got there week by week.
+When we first moved this suite onto AWS `i8g.4xlarge` (`2928c9eb`), GooseDB took 117.4 s with 15 queries slower than DuckDB; removing an x86-only hash-probe fork and parallelizing integer Bloom builds (`3e6885b8`) brought that to 111.2 s with 10 slower; adding Linux `io_uring` + adaptive `O_DIRECT` with 1-morsel lookahead (`3ed2aecf`) dropped another 17.4 s to 93.8 s and swept all 121 queries. This post covers where the core margin comes from, not just the I/O layer.
 
 ## How we measured
 
 The details of the method have [their own post](/blog/2026/benchmark-faster). The short version:
 
-- **Machine**: Alibaba Cloud ecs.i4g.8xlarge, one local NVMe SSD. Both engines are pinned to the same 16 physical cores (`taskset -c 0-30:2`), inside a cgroup with a 96 GiB memory cap and no swap
-- **Settings**: 16 threads and a 96 GiB memory limit on both sides. DuckDB reads the Parquet files through views over `read_parquet`, with its temp directory disabled. Neither engine spilled a single byte on any query
+- **Machine**: AWS `i8g.4xlarge` (AWS Graviton4 / Neoverse-V2, 16 physical cores at 1 thread/core, 128 GiB RAM, AWS Nitro Gen3 local NVMe on XFS, Ubuntu 24.04 Linux 7.0, no swap)
+- **Settings**: 16 threads and a 96 GiB memory limit on both sides, zero environment overrides (default `GOOSE_LOCAL_IO=auto`). DuckDB reads the Parquet files through views over `read_parquet`, with its temp directory disabled. Neither engine spilled a single byte on any query
 - **Data**: TPC-H and TPC-DS SF100 as local Zstandard Parquet files
 - **Cold cache**: before every run, all input files are evicted from the page cache with `posix_fadvise(DONTNEED)`, and `mincore()` confirms zero resident bytes. Every run is a fresh process
 - **Pairs**: each query runs as three alternating pairs (GooseDB→DuckDB, DuckDB→GooseDB, GooseDB→DuckDB). We report the median; totals are sums of medians. Two noisier queries, TPC-DS Q67 and Q97, got five pairs
 - **Timing**: from submitting the SQL to the last row arriving in Python, the same scope on both sides
 - **Parity**: every run's output is compared row by row against the other engine (absolute tolerance 1e-9, relative 1e-10). All 367 pairs matched
 
-Engines: GooseDB at commit `259eb758`, DuckDB `2.0.1` from PyPI. The harness is in the repo, and the [reproduce guide](/benchmarks/reproduce) walks through running it.
+Engines: GooseDB at commit `3ed2aecf`, DuckDB `2.0.1` from PyPI. The harness is in the repo, and the [reproduce guide](/benchmarks/reproduce) walks through running it.
 
-## Not more cores, less work
+## Less work, and now better I/O concurrency too
 
-The first thing we checked was whether we were winning by keeping the 16 cores busier. We weren't. Divide each engine's total CPU time by its total wall time and you get the average number of cores in use: **9.6 for GooseDB, 10.2 for DuckDB**. If anything, DuckDB keeps the machine slightly busier.
+Divide each engine's total CPU time by its total wall time and you get the average number of active cores: **12.5 for GooseDB, 12.0 for DuckDB**. Before `io_uring`, GooseDB averaged fewer active cores than DuckDB because synchronous buffered `pread` stalled cold-scan threads; with `io_uring` + `O_DIRECT`, GooseDB keeps slightly more cores busy while still doing **37% less total CPU work** (1,178 vs 1,882 core-seconds). GooseDB used less CPU than DuckDB on 113 of the 121 queries.
 
-So nearly all of the 31% saved in wall time comes from the 35% saved in CPU time. GooseDB used less CPU than DuckDB on 109 of the 121 queries.
-
-That's the result we'd hope for. DuckDB's executor is morsel-driven and parallel, and we don't expect a structural edge in how well 16 cores get fed. Where we can differ is in how much work each query turns into: how many times a table is scanned, how many rows reach a hash table, how many bytes get decoded and copied along the way. Five queries show the main patterns.
+The core edge is still how much work each query turns into: how many times a table is scanned, how many rows reach a hash table, how many bytes get decoded and copied along the way. Five queries show the main patterns.
 
 <PerfWorkWidget>
 
@@ -228,7 +229,7 @@ Q88 is eight scalar subqueries cross-joined together. Each one counts `store_sal
 
 We have an optimizer rule that merges scalar aggregates over the same scan into one scan, with each original aggregate getting its own `CASE WHEN` on whatever is specific to its branch. Q88 didn't trigger it, for a slightly silly reason: one of the shared household filters is written `hd_vehicle_count <= 4+2`. Until constants were folded, the eight branches didn't look identical to the rule. Folding constants first, then lifting the conditions shared by every branch into one filter that can be pushed down to the scan and joins, turns Q88 into one scan of `store_sales` with eight conditional counts.
 
-Result: **0.31 s vs 3.86 s**, 3.6 vs 37.2 core-seconds, and peak memory dropped from 1.38 GiB in our previous full run to 0.20 GiB (DuckDB: 0.75 GiB). TPC-DS Q28, six aggregate branches over `store_sales` with different quantity and price ranges, works the same way: 1.17 s vs 4.21 s.
+Result: **0.26 s vs 3.47 s**, 3.1 vs 34.8 core-seconds, and 0.15 GiB peak memory (DuckDB: 0.69 GiB). TPC-DS Q28, six aggregate branches over `store_sales` with different quantity and price ranges, works the same way: 0.76 s vs 3.66 s.
 
 ### TPC-DS Q78: don't aggregate groups nobody will keep
 
@@ -320,7 +321,7 @@ Q78 aggregates store, web and catalog sales separately by year, item and custome
 
 That final filter rejects every row where both left joins failed to match. So a store group whose key doesn't appear on either the web or the catalog side can never reach the output, and there's no point aggregating it. We push a semi-filter on the group keys below the store-side hash aggregation: a row survives only if its key exists in at least one of the two other tables. This only applies when the engine can prove that dropping those groups early can't hide anything, such as an overflow error in a `SUM` the query would otherwise have raised.
 
-Result: **2.83 s vs 4.62 s**, and 6.05 GiB peak vs 15.78 GiB, because most of those groups never get a slot in the hash table.
+Result: **2.19 s vs 3.51 s**, and 5.30 GiB peak vs 15.27 GiB, because most of those groups never get a slot in the hash table.
 
 ### TPC-H Q21: two EXISTS checks, one pass
 
@@ -374,7 +375,7 @@ Q21 asks for suppliers whose shipment was late on an order where another supplie
 
 Both checks key on the same order and compare the same supplier column, only with different filters. We fuse them into one build over one scan that keeps a small state per order: for "any line" and for "late lines only", it records whether exactly one supplier was seen or more than one. Both checks are then answered from that state, without a second hash table or a second scan of `lineitem`.
 
-Result: **3.97 s vs 5.77 s**, 33.3 vs 62.4 core-seconds. Q21 was 4.78 s in our previous full run. (Early on it took 13 s, because a memory-admission check refused to build on the small side and the engine built on `lineitem` instead. That one was fixed a while ago.)
+Result: **3.60 s vs 4.26 s**, 33.9 vs 54.7 core-seconds. (Early on it took 13 s, because a memory-admission check refused to build on the small side and the engine built on `lineitem` instead. That one was fixed a while ago.)
 
 ### TPC-H Q01: no plan trick available
 
@@ -411,7 +412,7 @@ Q01 is the honest one. It scans `lineitem`, filters on one date, and computes ei
 
 The changes that moved it were in the Parquet decoder and in aggregation. On the decode side, dictionary-encoded runs are gathered in batches and `Decimal128` values are decoded in a fused loop, instead of passing through an intermediate vector. On the aggregation side, expressions like `SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax))` with few groups are computed in a single pass over 64-bit values. The 128-bit path is still there, and the fast loop checks magnitude as it goes; any value too wide, a NULL, or an unexpected encoding sends the batch back to the general evaluator without touching the accumulators.
 
-Result: **1.86 s vs 2.04 s**, 25.2 vs 27.8 core-seconds. A 9% margin, our narrowest win among the large TPC-H scans. ([Prefetching didn't help here](/blog/2026/prefetch), by the way. The time was CPU, not I/O.)
+Result: **1.46 s vs 1.92 s**, 21.0 vs 26.6 core-seconds — down from 1.76 s on `3e6885b8` once Linux `io_uring` + `O_DIRECT` eliminated page-cache readahead stalls (see the [2026-12-10 follow-up on our prefetch post](/blog/2026/prefetch)).
 
 ### TPC-DS Q67: rollup over a big join
 
@@ -471,24 +472,24 @@ Q67 is a `ROLLUP` over eight grouping columns, with a `rank()` window on top. It
 
 Two things changed. The partial rollup now groups on dictionary codes rather than full string values, with multi-column keys packed into fixed-width integers. And the window operator now keeps one copy of its buffered input instead of duplicates, which lowers its peak memory. Earlier we had also removed a lock that most worker threads were waiting on (the [thread heat map](/blog/2026/thread-heat) is the tool for spotting that kind of thing).
 
-Result: **3.56 s vs 7.24 s** (6.17 s in the previous full run), 44.9 vs 108.0 core-seconds, and 10.7 GiB peak vs 20.6 GiB.
+Result: **3.24 s vs 6.81 s**, 36.9 vs 97.7 core-seconds, and 7.33 GiB peak vs 19.66 GiB.
 
 ## Why memory is about half
 
-Across the 121 queries, the geometric mean of GooseDB's peak RSS over DuckDB's is 0.47×, and 120 of 121 queries peak at or below DuckDB. The biggest gaps:
+Across the 121 queries, the geometric mean of GooseDB's peak RSS over DuckDB's is 0.54×, and 117 of 121 queries peak at or below DuckDB. The biggest gaps:
 
 | Query | GooseDB peak | DuckDB peak |
 |---|---:|---:|
-| TPC-DS Q14 | 0.45 GiB | 8.80 GiB |
-| TPC-DS Q23 | 3.80 GiB | 16.59 GiB |
-| TPC-DS Q78 | 6.05 GiB | 15.78 GiB |
-| TPC-H Q18 | 1.51 GiB | 8.03 GiB |
-| TPC-DS Q47 | 0.60 GiB | 3.80 GiB |
-| TPC-DS Q95 | 0.68 GiB | 4.29 GiB |
+| TPC-DS Q14 | 0.47 GiB | 8.44 GiB |
+| TPC-DS Q23 | 2.86 GiB | 15.53 GiB |
+| TPC-DS Q78 | 5.30 GiB | 15.27 GiB |
+| TPC-DS Q67 | 7.33 GiB | 19.66 GiB |
+| TPC-H Q18 | 1.42 GiB | 7.36 GiB |
+| TPC-DS Q95 | 0.58 GiB | 4.05 GiB |
 
 <PerfMemoryWidget>
 
-Figure 3. Median peak RSS per query, DuckDB on the x axis and GooseDB on the y axis, both logarithmic. Points below the solid line used less memory on GooseDB; below the dashed line, less than half. The one point above the line is TPC-DS Q75, covered below.
+Figure 3. Median peak RSS per query, DuckDB on the x axis and GooseDB on the y axis, both logarithmic. Points below the solid line used less memory on GooseDB; below the dashed line, less than half. Four queries sit above the line, led by TPC-DS Q75, covered below.
 
 </PerfMemoryWidget>
 
@@ -499,20 +500,20 @@ The rest is about representation: holding less per row we do keep.
 
 - **Don't store what you can recompute.** The partitioned hash aggregation used to stage an 8-byte hash for every row with a multi-column key. For fixed-width keys we now recompute the hash during the merge instead; on TPC-DS Q97 (55.3M rows) that staging was about 440 MB
 - **Codes, not strings.** Grouping on dictionary codes and packed integer keys, as in Q67, keeps wide strings out of the hash tables
-- **Exact-size bitsets.** For semi and anti joins on integer keys, membership is a bitset over the key range. TPC-H Q04's needed 71.5 MiB, just over a 64 MiB cap, so it fell back to a much larger general structure. Aligning the cap brought Q04 from 1.12 GiB to 0.59 GiB (DuckDB: 1.00 GiB)
+- **Exact-size bitsets.** For semi and anti joins on integer keys, membership is a bitset over the key range. TPC-H Q04's needed 71.5 MiB, just over a 64 MiB cap, so it fell back to a much larger general structure. Aligning the cap kept Q04 down to 0.47 GiB (DuckDB: 0.83 GiB)
 
 ## What the headline doesn't tell you
 
-**One query still uses more memory.** On TPC-DS Q75, GooseDB peaks at 4.31 GiB vs DuckDB's 2.94 GiB. A memory profile splits that 4.3 GiB into roughly 2.3 GiB of live allocations and 1.7 GiB of freed pages that jemalloc hasn't returned to the OS yet. A change that has since landed removes a duplicate copy of the hash join's build columns and lowers the live allocation peak to 2.41 GiB. The RSS the OS sees barely changes, though, because the freed pages are still being held. Making jemalloc return pages sooner was tested and isn't free: a 1 s decay made Q67 8.3% slower, and returning pages immediately made it 84% slower. We kept the default 5 s decay. So Q75 is still on the list.
+**Four queries still use more memory.** The main outlier is TPC-DS Q75, where GooseDB peaks at 3.91 GiB vs DuckDB's 2.56 GiB (three tiny queries — `DS15`, `DS10`, and `DS99` — sit 20–100 MiB above DuckDB, all under 0.40 GiB). On Q75, jemalloc retains recently freed pages under its default 5 s decay rather than immediately returning them to the OS. Making jemalloc decay faster isn't free: a 1 s decay previously slowed Q67 by 8.3%, and immediate purge slowed it by 84%, so we keep the default 5 s decay and track Q75's RSS openly.
 
-**"121 of 121" includes ties.** TPC-DS Q11 is 1.551 s vs 1.566 s, a 0.99× median, and GooseDB lost one of its three pairs by 1%. Q10, DS30, Q12 and DS01 are all between 0.96× and 0.98×. At the pair level, 2 of the 367 pairs went to DuckDB: that Q11 pair, and one Q97 pair at 1.12×. If you rerun this, expect a few of these to flip from time to time. Ties are ties.
+**A few margins are still single-digit.** On `3ed2aecf`, GooseDB won all 121 medians and all 367/367 individual pairs with zero ties within 1%, but the closest query is TPC-H Q16 at 0.414 s vs 0.425 s (`0.969×`), followed by `DS30` (`0.932×`), `DS83` (`0.930×`), and `DS38` (`0.926×`).
 
 **It's one machine, one dataset, one version of DuckDB.** Local NVMe, cold cache, 16 threads, enough memory that nothing spills. Object storage, a warm cache, or a smaller memory budget would each change the picture, and we haven't measured those here. DuckDB ran with its defaults apart from the thread count, memory limit and temp directory.
 
-**We looked at these 121 queries very closely.** Every change above is a general rewrite or execution path, with semantic guards and differential correctness tests. But we found them by profiling these workloads, so expect the margin on queries we haven't studied to be smaller than 1.45×.
+**We looked at these 121 queries very closely.** Every change above is a general rewrite or execution path, with semantic guards and differential correctness tests. But we found them by profiling these workloads, so expect the margin on queries we haven't studied to be smaller than 1.67×.
 
 ## Next: more than one machine
 
 Everything here runs in one process on one box. GooseDB also runs the same plans across stateless workers, and the obvious next question is what happens to these numbers with 2, 4 or 8 of them, and at SF1000. Part 2 will cover that.
 
-<p class="blog-foot">Test setup: Alibaba Cloud ecs.i4g.8xlarge (16 physical cores / 32 threads, local NVMe SSD), pinned with <code>taskset -c 0-30:2</code>, 96 GiB cgroup MemoryMax, no swap. GooseDB <code>259eb758</code> via <code>pygoose</code>, DuckDB 2.0.1, both at 16 threads and a 96 GiB memory limit. TPC-H + TPC-DS SF100, local Zstandard Parquet, 121 queries; cold reads verified with <code>mincore()</code>; three alternating pairs per query (five for TPC-DS Q67 and Q97), medians reported; 367/367 runs result-identical, 0 bytes spilled. "Previous full run" means GooseDB <code>fe142524</code> on the same machine and protocol. CPU time is the process's user + system time across all threads; peak RSS is the process high-water mark (<code>ru_maxrss</code>).</p>
+<p class="blog-foot">Test setup: AWS <code>i8g.4xlarge</code> (AWS Graviton4 / Neoverse-V2, 16 physical cores, 128 GiB RAM, AWS Nitro Gen3 local NVMe on XFS, Ubuntu 24.04 Linux 7.0, no swap). GooseDB <code>3ed2aecf</code> via <code>pygoose</code> (default <code>GOOSE_LOCAL_IO=auto</code>, zero environment overrides), DuckDB 2.0.1, both at 16 threads and a 96 GiB memory limit. TPC-H + TPC-DS SF100, local Zstandard Parquet, 121 queries; cold reads verified with <code>mincore()</code>; three alternating pairs per query (five for TPC-DS Q67 and Q97), medians reported; 367/367 runs result-identical, 0 bytes spilled. Earlier Intel Xeon Platinum 8369B snapshots are archived under <code>docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/</code>. CPU time is the process's user + system time across all threads; peak RSS is the process high-water mark (<code>ru_maxrss</code>).</p>

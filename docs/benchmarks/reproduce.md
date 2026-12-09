@@ -14,8 +14,8 @@ Requirements: Linux x86-64/arm64 (for `posix_fadvise` + `mincore` cold-cache ver
 ```sh
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
-# Exact commit measured in the 2026-12-08 chart:
-git checkout 259eb758dc2e57aeba5468b6d3d02b9b3b93c34c
+# Exact commit measured in the 2026-12-10 AWS i8g.4xlarge chart:
+git checkout 3ed2aecf29a2da4d90f41dfe898012e665b0ffa1
 
 # Build the GooseDB Python extension (`pygoose`) in release mode
 cargo build --release -p goose-dataframe
@@ -77,10 +77,10 @@ Both engines run inside a fresh Python subprocess per query repetition under ide
 
 ### Running the exact 16-thread, 3-pair cold protocol
 
-On Linux, pin to 16 physical cores (matching our 16-core / 96 GiB / 0-swap host configuration):
+On a 16-physical-core Linux host (matching our AWS `i8g.4xlarge` Graviton4 / 128 GiB RAM / 96 GiB engine cap / 0-swap configuration; on SMT hosts add `taskset -c 0-30:2` to pin 16 physical cores):
 
 ```sh
-taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
+python3 scripts/bench/paired_cold.py \
   --parquet-dir ./data/tpch-sf100 \
   --queries ./queries-tpch.json \
   --threads 16 \
@@ -92,7 +92,7 @@ taskset -c 0-30:2 python3 scripts/bench/paired_cold.py \
 
 Repeat with `--parquet-dir ./data/tpcds-sf100 --queries ./queries-tpcds.json` for TPC-DS. Each query executes 3 alternating cold pairs (`goose → duck`, `duck → goose`, `goose → duck`), verifies `resident_input_bytes == 0` before every run, checks `spill_bytes == 0` on both engines, and validates exact row parity. Per-query wall time is the median of the 3 cold runs; suite totals sum those medians, and overall time/memory ratios are geometric means across queries.
 
-The published chart ran `DS97` with 5 pairs instead of 3. To repeat that query alone, add `--filter DS97 --pairs 5` to the TPC-DS command.
+The published chart ran `DS67` and `DS97` with 5 pairs instead of 3 (`367` pairs total). To repeat either query alone, add `--filter DS97 --pairs 5` to the TPC-DS command.
 
 > If you run on macOS or a smaller laptop, adjust `--threads` and `--memory-gib` and pass `--allow-warm-cache` when Linux `mincore()` eviction is unavailable.
 
@@ -105,7 +105,7 @@ One command converts the raw paired JSON, writes `sf100-history/<revision>.json`
 ```sh
 python3 scripts/bench/export_site_json.py \
   --input ./sf100-paired.json \
-  --date 2026-12-08
+  --date 2026-12-10
 ```
 
 The script reads the GooseDB commit date from `git log`, so run it in a checkout that contains the measured revision. It rejects a run that is not marked complete, has any pair without exact parity, or spilled. Omit `--date` only when the measurement date is unknown; the page then shows the commit date and labels it as such. Re-running the command for the same revision replaces that run. To rebuild `index.json` after deleting a run file, use `--reindex`.

@@ -130,8 +130,8 @@ function labelPos(m: { name: string; cx: number; cy: number }) {
         class="pm-plot"
         :aria-label="
           isZh
-            ? '双对数散点图：横轴 DuckDB 峰值 RSS，纵轴 GooseDB 峰值 RSS，每个点一道题。实线是两边相等，虚线是一半。121 道题里 120 道在实线下方，只有 TPC-DS Q75 在上方（4.31 GiB 对 2.94 GiB）。'
-            : 'Log-log scatter: DuckDB peak RSS on the x axis, GooseDB peak RSS on the y axis, one point per query. The solid line is equal memory, the dashed line is half. 120 of 121 points are below the solid line; only TPC-DS Q75 is above it (4.31 GiB vs 2.94 GiB).'
+            ? '双对数散点图：横轴 DuckDB 峰值 RSS，纵轴 GooseDB 峰值 RSS，每个点一道题。实线是两边相等，虚线是一半。121 道题里 117 道在实线下方或相等，4 道在上方，差距最大的是 TPC-DS Q75（3.91 GiB 对 2.56 GiB）。'
+            : 'Log-log scatter: DuckDB peak RSS on the x axis, GooseDB peak RSS on the y axis, one point per query. The solid line is equal memory, the dashed line is half. 117 of 121 points are at or below the solid line; 4 are above it, led by TPC-DS Q75 (3.91 GiB vs 2.56 GiB).'
         "
         @pointerdown="ptr.onPointerdown"
         @pointermove="ptr.onPointermove"

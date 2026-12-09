@@ -7,7 +7,7 @@ hideAuthor: true
 editorial: true
 readingTime: "10 分钟阅读"
 tags: [benchmarks, performance, execution]
-summary: "一台 16 核机器，TPC-H + TPC-DS SF100 全部 121 道题：GooseDB 139.0 秒，DuckDB 2.0.1 201.7 秒，按中位数每道题都更快，峰值内存约一半。时间花在哪、内存为什么少，以及那些比标题更接近的地方。"
+summary: "一台 AWS i8g.4xlarge（Graviton4，16 物理核），TPC-H + TPC-DS SF100 全部 121 道题：GooseDB 93.8 秒，DuckDB 2.0.1 156.4 秒，121 题与全部 367 组配对全胜，峰值内存约一半。时间花在哪、内存为什么少，以及标题之外的边界。"
 translation: /blog/2026/single-node-performance
 outline: [2, 3]
 aside: true
@@ -17,7 +17,9 @@ prev:
   link: /zh/blog/2026/thread-heat
 ---
 
-我们在一台 16 核机器上把 TPC-H 的 22 道题和 TPC-DS 的 99 道题全部跑了一遍，SF100，GooseDB 对 DuckDB 2.0.1，冷读，每道题 3 对交替运行。把每道题的中位数加起来，GooseDB 用了 **139.0 秒**，DuckDB 用了 **201.7 秒**。整体快 1.45×，墙钟时间少 31%。
+我们在一台 16 物理核 AWS `i8g.4xlarge`（Graviton4 + AWS Nitro Gen3 本地 NVMe）上把 TPC-H 的 22 道题和 TPC-DS 的 99 道题全部跑了一遍，SF100，GooseDB 对 DuckDB 2.0.1，冷读，每道题 3 对交替运行。把每道题的中位数加起来，GooseDB 用了 **93.8 秒**，DuckDB 用了 **156.4 秒**。整体快 1.67×，墙钟时间少 40%。
+
+*（2026-12-10 更新：数据与图表已切换为 AWS `i8g.4xlarge` Graviton4 上提交 `3ed2aecf` 的最新权威实测，包含默认开启的 Linux `io_uring` + 冷热自适应 `O_DIRECT`。早期在 Intel Xeon Platinum 8369B 上采集的 5 组历史快照完整归档在 `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`。）*
 
 千里之行，始于足下。这是性能系列的 Part 1，只讲一台机器；机器多起来之后会怎样，留给 Part 2。
 
@@ -25,18 +27,19 @@ prev:
 
 | | GooseDB | DuckDB 2.0.1 | GooseDB / DuckDB |
 |---|---:|---:|---:|
-| 121 道题总耗时 | 139.0 s | 201.7 s | 0.69× |
-| TPC-H（22 道） | 45.8 s | 57.3 s | 0.80× |
-| TPC-DS（99 道） | 93.2 s | 144.4 s | 0.65× |
-| 逐题几何平均 | | | 0.67× |
+| 121 道题总耗时 | 93.8 s | 156.4 s | 0.60× |
+| TPC-H（22 道） | 31.8 s | 42.3 s | 0.75× |
+| TPC-DS（99 道） | 62.0 s | 114.1 s | 0.54× |
+| 逐题几何平均 | | | 0.58× |
 | 中位数更快的题数 | 121 / 121 | 0 / 121 | |
-| CPU 总耗时 | 1,333 核·秒 | 2,051 核·秒 | 0.65× |
-| 峰值 RSS 几何平均 | | | 0.47× |
-| 峰值 RSS 逐题中位数 | 377 MiB | 907 MiB | |
-| 峰值 RSS 不高于 DuckDB 的题数 | 120 / 121 | | |
+| 独立交替配对获胜组数 | 367 / 367 | 0 / 367 | |
+| CPU 总耗时 | 1,178 核·秒 | 1,882 核·秒 | 0.63× |
+| 峰值 RSS 几何平均 | | | 0.54× |
+| 峰值 RSS 逐题中位数 | 349 MiB | 708 MiB | |
+| 峰值 RSS 不高于 DuckDB 的题数 | 117 / 121 | | |
 | 结果一致 | 367 / 367 次 | | |
 
-逐题的比值从 0.08×（TPC-DS Q88，0.31 秒对 3.86 秒）一直到 0.99×（TPC-DS Q11，基本打平）。完整的逐题表格、历次运行和趋势小图都在 [Benchmarks 页面](/zh/benchmarks/)上。
+逐题的比值从 0.07×（TPC-DS Q88，0.26 秒对 3.47 秒）一直到 0.97×（TPC-H Q16，0.41 秒对 0.43 秒）。完整的逐题表格、历次运行和趋势小图都在 [Benchmarks 页面](/zh/benchmarks/)上。
 
 <PerfRatioWidget>
 
@@ -45,29 +48,27 @@ prev:
 </PerfRatioWidget>
 
 
-"每道题都更快"这句话需要一个脚注，后面会讲。顺便交代一下来路：12 月 6 日同样的对比还是 174.5 秒，有 27 道题比 DuckDB 慢；12 月 7 日是 147.8 秒，还剩 6 道。这篇不讲一周里怎么一点点抠出来的，只讲现在这些差距是从哪来的。
+把整套基准刚搬到 AWS `i8g.4xlarge` 时（`2928c9eb`），GooseDB 用了 117.4 秒，还有 15 道题慢于 DuckDB；去掉仅针对 x86 的 probe 分叉并并行化整数 Bloom 构建后（`3e6885b8`），降到 111.2 秒、剩 10 道；加上 Linux `io_uring` + 冷热自适应 `O_DIRECT` 与 1-morsel 预读后（`3ed2aecf`），又砍掉 17.4 秒来到 93.8 秒，直接实现 121/121 全胜。这篇重点讲的还是执行器与优化器本身省出来的核心差距，不只是 I/O 层。
 
 ## 怎么测的
 
 测法本身已经有[单独一篇](/zh/blog/2026/benchmark-faster)讲得很细了，这里只列要点：
 
-- **机器**：阿里云 ecs.i4g.8xlarge，一块本地 NVMe SSD。两个引擎用 `taskset -c 0-30:2` 绑在同样 16 个物理核上，cgroup 内存上限 96 GiB，不开 swap
-- **配置**：两边都是 16 线程、96 GiB 内存上限。DuckDB 通过 `read_parquet` 建 view 读 Parquet，关掉 temp directory。所有题两边都没有 spill 过一个字节
+- **机器**：AWS `i8g.4xlarge`（AWS Graviton4 / Neoverse-V2，16 个物理核、每核 1 线程、128 GiB 内存、AWS Nitro Gen3 本地 NVMe + XFS，Ubuntu 24.04 Linux 7.0，不开 swap）
+- **配置**：两边都是 16 线程、96 GiB 内存上限，零环境变量覆盖（默认 `GOOSE_LOCAL_IO=auto`）。DuckDB 通过 `read_parquet` 建 view 读 Parquet，关掉 temp directory。所有题两边都没有 spill 过一个字节
 - **数据**：TPC-H 和 TPC-DS SF100，本地 Zstandard Parquet 文件
 - **冷读**：每次运行前用 `posix_fadvise(DONTNEED)` 把所有输入文件踢出 page cache，再用 `mincore()` 确认驻留字节为 0；每次运行都是新进程
 - **配对**：每道题 3 对交替运行（GooseDB→DuckDB、DuckDB→GooseDB、GooseDB→DuckDB），取中位数，总耗时是中位数之和。噪声比较大的 TPC-DS Q67 和 Q97 跑了 5 对
 - **计时口径**：从提交 SQL 到最后一行回到 Python，两边一致
 - **结果比对**：每次运行的输出都和另一个引擎逐行比对（绝对误差 1e-9，相对误差 1e-10），367 对全部一致
 
-版本：GooseDB `259eb758`，DuckDB `2.0.1`（PyPI）。测试脚本就在仓库里，[复现指南](/zh/benchmarks/reproduce)里有完整步骤。
+版本：GooseDB `3ed2aecf`，DuckDB `2.0.1`（PyPI）。测试脚本就在仓库里，[复现指南](/zh/benchmarks/reproduce)里有完整步骤。
 
-## 不是多用了核，是少干了活
+## 少干了活，现在 I/O 并发也追上来了
 
-我们先查的是：是不是因为我们把 16 个核喂得更满？答案是没有。拿每个引擎的 CPU 总耗时除以墙钟总耗时，得到平均同时在用的核数：**GooseDB 9.6 个，DuckDB 10.2 个**。真要说的话，DuckDB 还把机器用得更满一点。
+拿每个引擎的 CPU 总耗时除以墙钟总耗时，得到平均同时在用的核数：**GooseDB 12.5 个，DuckDB 12.0 个**。在上 `io_uring` 之前，GooseDB 的平均有效核数一直低于 DuckDB，因为同步缓冲 `pread` 会卡住冷扫描线程；上了 `io_uring` + `O_DIRECT` 之后，GooseDB 的核心利用率反超了一点，同时总 CPU 耗时依然比 DuckDB **少了 37%**（1,178 对 1,882 核·秒）。121 道题里有 113 道，GooseDB 用的 CPU 比 DuckDB 少。
 
-所以墙钟上省下的 31%，几乎全部来自 CPU 上省下的 35%。121 道题里有 109 道，GooseDB 用的 CPU 比 DuckDB 少。
-
-这其实是我们希望看到的结果。DuckDB 的执行器本身就是 morsel 驱动、多核友好的，在"把 16 个核喂满"这件事上我们不指望有什么结构性优势。能拉开差距的，是一条查询最终变成了多少活：一张表扫几遍，多少行进了 hash table，一路上解码、拷贝了多少字节。下面挑 5 道题，各代表一种模式。
+核心差距依然来自一条查询最终变成了多少活：一张表扫几遍，多少行进了 hash table，一路上解码、拷贝了多少字节。下面挑 5 道题，各代表一种模式。
 
 <PerfWorkWidget>
 
@@ -228,7 +229,7 @@ Q88 是 8 个标量子查询 cross join 在一起。每个子查询都在数 `st
 
 我们本来就有一条优化规则：同一个 scan 上的多个标量聚合合并成一次 scan，每个原来的聚合带上自己那部分条件，变成一个 `CASE WHEN`。但 Q88 一直没触发它，原因有点好笑：共享的家庭条件里有一句写的是 `hd_vehicle_count <= 4+2`。常量没折叠之前，在规则眼里这 8 个分支长得不一样（是的，就差一个加法）。先做常量折叠，再把 8 个分支共有的条件提到一个外层 filter 上，让它能下推到 scan 和 join，Q88 就变成了对 `store_sales` 扫 1 遍、同时算 8 个带条件的 count。
 
-结果：**0.31 秒对 3.86 秒**，3.6 对 37.2 核·秒；峰值内存从上一次全量运行的 1.38 GiB 降到 0.20 GiB（DuckDB 0.75 GiB）。TPC-DS Q28 是同一个模式，6 个聚合分支在 `store_sales` 上按不同的数量和价格区间统计，1.17 秒对 4.21 秒。
+结果：**0.26 秒对 3.47 秒**，3.1 对 34.8 核·秒，峰值内存 0.15 GiB（DuckDB 0.69 GiB）。TPC-DS Q28 是同一个模式，6 个聚合分支在 `store_sales` 上按不同的数量和价格区间统计，0.76 秒对 3.66 秒。
 
 ### TPC-DS Q78：没人要的分组就别聚合了
 
@@ -320,7 +321,7 @@ Q78 把门店、网店、目录三条渠道的销售分别按年、商品、客�
 
 最后那个 filter 会把两个 left join 都没匹配上的行全部丢掉。也就是说，一个门店分组的 key 如果在网店和目录两边都不存在，它不可能出现在结果里，那就没必要聚合它。于是我们在门店侧的 hash aggregation 下面插一个基于分组 key 的 semi-filter：只有 key 在另外两张表里至少出现一次的行才往上走。这一步只在引擎能证明"提前丢掉这些分组不会藏住任何东西"时才做，比如原本会在 `SUM` 上报出来的溢出错误。
 
-结果：**2.83 秒对 4.62 秒**，峰值内存 6.05 GiB 对 15.78 GiB，因为大部分分组根本没在 hash table 里占过位置。
+结果：**2.19 秒对 3.51 秒**，峰值内存 5.30 GiB 对 15.27 GiB，因为大部分分组根本没在 hash table 里占过位置。
 
 ### TPC-H Q21：两个 EXISTS，一遍搞定
 
@@ -374,7 +375,7 @@ Q21 找的是这样的供应商：某个订单里它发货晚了，同一个订�
 
 可以看到，两个检查关联的是同一个订单、比较的是同一个供应商列，只是过滤条件不同。我们把它们融合成一次 scan 上的一次 build，每个订单只留一个很小的状态：分别对"所有行"和"只看晚到的行"，记下见过的供应商是正好一个还是不止一个。两个检查都从这个状态里直接回答，不用第二个 hash table，也不用再扫一遍 `lineitem`。
 
-结果：**3.97 秒对 5.77 秒**，33.3 对 62.4 核·秒。上一次全量运行时 Q21 是 4.78 秒。（再早一些它要跑 13 秒，因为内存准入检查拒绝在小的一侧 build，结果引擎在 `lineitem` 上 build 了。那个问题早就修了。）
+结果：**3.60 秒对 4.26 秒**，33.9 对 54.7 核·秒。（再早一些它要跑 13 秒，因为内存准入检查拒绝在小的一侧 build，结果引擎在 `lineitem` 上 build 了。那个问题早就修了。）
 
 ### TPC-H Q01：没有计划上的捷径
 
@@ -411,7 +412,7 @@ Q01 是最老实的一道。扫 `lineitem`，按一个日期过滤，4 个分组
 
 起作用的改动在 Parquet 解码器和聚合里。解码这边，字典编码的 run 按批 gather，`Decimal128` 在一个融合的循环里解码，不再经过中间 vector。聚合这边，像 `SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax))` 这种分组很少的表达式，直接在 64 位整数上一遍算完。128 位的路径还在，快速循环一边算一边检查数值范围；遇到太宽的值、NULL 或者不认识的编码，就不动累加器，整批退回通用路径。
 
-结果：**1.86 秒对 2.04 秒**，25.2 对 27.8 核·秒。9% 的领先，是大的 TPC-H 扫描题里赢得最少的一道。（顺便说一句，[prefetch 在这里没帮上忙](/zh/blog/2026/prefetch)，因为时间花在 CPU 上，不在 I/O 上。）
+结果：**1.46 秒对 1.92 秒**，21.0 对 26.6 核·秒——在 `3e6885b8` 上还是 1.76 秒，换上 Linux `io_uring` + `O_DIRECT` 消除 page cache 预读阻塞后又快了 17%（见 [prefetch 那篇的 2026-12-10 后续更新](/zh/blog/2026/prefetch)）。
 
 ### TPC-DS Q67：大 join 上的 rollup
 
@@ -471,24 +472,24 @@ Q67 是 8 个分组列上的 `ROLLUP`，上面再套一个 `rank()` 窗口。它
 
 这里改了两件事。部分 rollup 现在按字典编码分组，而不是拿完整字符串当 key，多列 key 打包成定长整数。窗口算子缓存输入时只留一份拷贝，不再存重复的，峰值内存跟着降下来。更早之前我们还去掉了一把大部分 worker 线程都在等的锁（找这种问题，[线程热力图](/zh/blog/2026/thread-heat)就是干这个的）。
 
-结果：**3.56 秒对 7.24 秒**（上一次全量运行是 6.17 秒），44.9 对 108.0 核·秒，峰值内存 10.7 GiB 对 20.6 GiB。
+结果：**3.24 秒对 6.81 秒**，36.9 对 97.7 核·秒，峰值内存 7.33 GiB 对 19.66 GiB。
 
 ## 内存为什么只用一半
 
-121 道题上，GooseDB 峰值 RSS 和 DuckDB 之比的几何平均是 0.47×，有 120 道不高于 DuckDB。差距最大的几道：
+121 道题上，GooseDB 峰值 RSS 和 DuckDB 之比的几何平均是 0.54×，有 117 道不高于 DuckDB。差距最大的几道：
 
 | 题 | GooseDB 峰值 | DuckDB 峰值 |
 |---|---:|---:|
-| TPC-DS Q14 | 0.45 GiB | 8.80 GiB |
-| TPC-DS Q23 | 3.80 GiB | 16.59 GiB |
-| TPC-DS Q78 | 6.05 GiB | 15.78 GiB |
-| TPC-H Q18 | 1.51 GiB | 8.03 GiB |
-| TPC-DS Q47 | 0.60 GiB | 3.80 GiB |
-| TPC-DS Q95 | 0.68 GiB | 4.29 GiB |
+| TPC-DS Q14 | 0.47 GiB | 8.44 GiB |
+| TPC-DS Q23 | 2.86 GiB | 15.53 GiB |
+| TPC-DS Q78 | 5.30 GiB | 15.27 GiB |
+| TPC-DS Q67 | 7.33 GiB | 19.66 GiB |
+| TPC-H Q18 | 1.42 GiB | 7.36 GiB |
+| TPC-DS Q95 | 0.58 GiB | 4.05 GiB |
 
 <PerfMemoryWidget>
 
-图 3　每道题的峰值 RSS 中位数，横轴 DuckDB，纵轴 GooseDB，都是对数坐标。在实线下方的点，GooseDB 用的内存更少；在虚线下方，不到一半。唯一在实线上方的是 TPC-DS Q75，后面会讲。
+图 3　每道题的峰值 RSS 中位数，横轴 DuckDB，纵轴 GooseDB，都是对数坐标。在实线下方的点，GooseDB 用的内存更少；在虚线下方，不到一半。有 4 道题在实线上方，差距最大的是 TPC-DS Q75，后面会讲。
 
 </PerfMemoryWidget>
 
@@ -499,20 +500,20 @@ Q67 是 8 个分组列上的 `ROLLUP`，上面再套一个 `rank()` 窗口。它
 
 - **能重算的就别存。** 分区 hash aggregation 以前会给多列 key 的每一行都暂存一个 8 字节的 hash。对定长 key，现在改成合并时重算；TPC-DS Q97（5,530 万行）光这部分暂存就有约 440 MB
 - **存编码，不存字符串。** 像 Q67 那样按字典编码和打包后的整数 key 分组，宽字符串就不会进 hash table
-- **大小刚好的 bitset。** 整数 key 上的 semi / anti join，用 key 范围上的 bitset 判断是否存在。TPC-H Q04 需要 71.5 MiB，刚好超过 64 MiB 的上限，于是退回到一个大得多的通用结构。把上限对齐之后，Q04 从 1.12 GiB 降到 0.59 GiB（DuckDB 1.00 GiB）
+- **大小刚好的 bitset。** 整数 key 上的 semi / anti join，用 key 范围上的 bitset 判断是否存在。TPC-H Q04 需要 71.5 MiB，刚好超过 64 MiB 的上限，于是退回到一个大得多的通用结构。把上限对齐之后，Q04 压到了 0.47 GiB（DuckDB 0.83 GiB）
 
 ## 标题没告诉你的
 
-**还有一道题内存更高。** TPC-DS Q75 上 GooseDB 峰值 4.31 GiB，DuckDB 2.94 GiB。用内存 profile 拆开看，这 4.3 GiB 里大约 2.3 GiB 是活着的分配，1.7 GiB 是已经释放、但 jemalloc 还没还给操作系统的 dirty page。之后合进去的一个改动去掉了 hash join 里 build 列的一份重复拷贝，把活跃分配的峰值降到了 2.41 GiB；但操作系统看到的 RSS 几乎没变，因为释放出来的页还被 jemalloc 留着。让 jemalloc 更早还页我们也试过，代价不小：decay 设成 1 秒，Q67 慢 8.3%；立刻归还，Q67 慢 84%。所以还是保留默认的 5 秒。Q75 还在待办列表上。
+**有 4 道题内存更高。** 唯一差距明显的是 TPC-DS Q75（GooseDB 3.91 GiB 对 DuckDB 2.56 GiB；另外 `DS15`、`DS10`、`DS99` 三道小查询高出 20–100 MiB，均在 0.40 GiB 以内）。Q75 的原因在于 jemalloc 默认 5 秒 decay 会暂时留住刚释放的页而不是立刻还给操作系统。让 jemalloc 更早还页之前测过，代价不小：decay 设成 1 秒会让 Q67 慢 8.3%，立刻归还则慢 84%。因此继续保留默认 5 秒，并把 Q75 留在公开追踪列表里。
 
-**"121 / 121"里有平局。** TPC-DS Q11 是 1.551 秒对 1.566 秒，中位数比 0.99×，3 对里还输了 1 对（慢 1%）。Q10、DS30、Q12、DS01 都在 0.96× 到 0.98× 之间。按单对算，367 对里有 2 对是 DuckDB 更快：就是那一对 Q11，还有一对 Q97（1.12×）。如果你自己复现，这几道偶尔翻过来很正常。平局就是平局。
+**少数查询的领先仍是微弱个位数。** 在 `3ed2aecf` 上，GooseDB 赢下了全部 121 道中位数以及全部 367/367 组独立配对、且没有 1% 内的平局，但最接近的 TPC-H Q16 依然只有 0.414 秒对 0.425 秒（`0.969×`），紧随其后的是 `DS30`（`0.932×`）、`DS83`（`0.930×`）和 `DS38`（`0.926×`）。
 
 **一台机器、一份数据、一个 DuckDB 版本。** 本地 NVMe、冷读、16 线程、内存给够、不 spill。换成对象存储、热缓存或者更紧的内存预算，结果都会不一样，这些这篇都没测。DuckDB 除了线程数、内存上限和 temp directory 之外都是默认配置。
 
-**这 121 道题我们看得非常仔细。** 上面每个改动都是通用的改写或执行路径，带语义检查和差分正确性测试。但它们确实是对着这些 workload 做 profile 找出来的，所以在没研究过的查询上，领先幅度大概率会比 1.45× 小。
+**这 121 道题我们看得非常仔细。** 上面每个改动都是通用的改写或执行路径，带语义检查和差分正确性测试。但它们确实是对着这些 workload 做 profile 找出来的，所以在没研究过的查询上，领先幅度大概率会比 1.67× 小。
 
 ## 下一步：不止一台机器
 
 这篇里所有东西都跑在一台机器的一个进程里。GooseDB 也能把同样的计划分到多个无状态 worker 上执行，接下来自然要问：2 台、4 台、8 台的时候这些数字会怎样，到了 SF1000 又会怎样。这是 Part 2 的内容，敬请期待。
 
-<p class="blog-foot">测试环境：阿里云 ecs.i4g.8xlarge（16 物理核 / 32 线程，本地 NVMe SSD），<code>taskset -c 0-30:2</code> 绑核，cgroup MemoryMax 96 GiB，无 swap。GooseDB <code>259eb758</code>（<code>pygoose</code>），DuckDB 2.0.1，两边都是 16 线程、96 GiB 内存上限。TPC-H + TPC-DS SF100，本地 Zstandard Parquet，共 121 题；冷读并用 <code>mincore()</code> 验证；每题 3 对交替运行（TPC-DS Q67、Q97 为 5 对），取中位数；367/367 次结果一致，0 字节 spill。"上一次全量运行"指同一台机器、同一套方法下的 GooseDB <code>fe142524</code>。CPU 时间是进程所有线程的 user + system 时间；峰值 RSS 是进程的最高水位（<code>ru_maxrss</code>）。</p>
+<p class="blog-foot">测试环境：AWS <code>i8g.4xlarge</code>（AWS Graviton4 / Neoverse-V2，16 个物理核，128 GiB 内存，AWS Nitro Gen3 本地 NVMe + XFS，Ubuntu 24.04 Linux 7.0，无 swap）。GooseDB <code>3ed2aecf</code>（<code>pygoose</code>，默认 <code>GOOSE_LOCAL_IO=auto</code>，零环境变量覆盖），DuckDB 2.0.1，两边都是 16 线程、96 GiB 内存上限。TPC-H + TPC-DS SF100，本地 Zstandard Parquet，共 121 题；冷读并用 <code>mincore()</code> 验证；每题 3 对交替运行（TPC-DS Q67、Q97 为 5 对），取中位数；367/367 次结果一致，0 字节 spill。早期 Intel Xeon Platinum 8369B 快照归档在 <code>docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/</code>。CPU 时间是进程所有线程的 user + system 时间；峰值 RSS 是进程的最高水位（<code>ru_maxrss</code>）。</p>

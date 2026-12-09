@@ -130,6 +130,21 @@ prefetch 的理论没毛病，它只是需要一块有余量的盘和一个闲�
 
 所以想去掉 DS75 那 1.63 倍的读放大，又不想丢掉大块读，就只能绕开 page cache 自己来：`O_DIRECT`，或者 io_uring。正好我们的缓存层 cache2 已经支持 io_uring 了，下一篇就来聊聊这条路走不走得通。敬请期待。
 
+## 2026-12-10 后续：走通了——AWS `i8g.4xlarge` 上的 `io_uring` + `O_DIRECT`
+
+我们把这条路真正落地了（`3ed2aecf`）：每 driver 独立的 Linux `io_uring` 本地 Parquet 读路径 + 1-morsel 预读 + 冷/热自适应 `O_DIRECT`（默认 `GOOSE_LOCAL_IO=auto`）。在 AWS `i8g.4xlarge`（Graviton4 16 物理核，AWS Nitro Gen3 本地 NVMe，512 KiB `nj=2` 读带宽上限 **4.50 GiB/s** / 4,607 MiB/s）上，冷读绕开 page cache 同时拿到了大块合并读和零内核预读放大：
+
+| 查询（`i8g.4xlarge` 冷读） | `pread`（`3e6885b8`） | `io_uring` + `O_DIRECT`（`3ed2aecf`） | 物理 NVMe 读量 |
+|---|---:|---:|---:|
+| `Q01` | 1.785 s | **1.470 s**（-17.6%） | 4,932 MB → **4,163 MB**（-15.6%） |
+| `DS75` | 2.110 s | **1.869 s**（-11.4%） | 4,193 MB → **3,237 MB**（-22.8%） |
+| `Q06`（`f9f801a6` 同机对照） | 1.179 s | **0.751 s**（-36.3%） | 4,836 MB → **3,791 MB**（-21.6%，1.01× 理论列字节） |
+
+`strace` 和块层统计把模型彻底钉死了：
+
+1. **零预读放大**：在 `io_uring + O_DIRECT` 下开关 `POSIX_FADV_RANDOM` 跑 `DS75`，物理 NVMe 读字节一字不差都是 **`3,237,433,344` 字节**；`Q01` 的 `pread64` 调用从 `6,986` 次降到了 `2` 次（仅读 footer）。
+2. **还顺手踩到一个 Linux 7.0 XFS 坑**：首版 `auto` 在 Linux 7.0 XFS 上，driver 0 用 `preadv2(RWF_NOWAIT)` 探测 `file_len / 2` 返回 `EAGAIN`（冷）的同时，XFS 会顺手异步触发该页的内核 readahead，导致几微秒后 drivers `1..15` 再去探同一位置时命中刚拉进来的页并退回 `pread64`。改成扫描级共享探测缓存后（`preadv2 = 1`、`io_uring_setup = 16/16`），`i8g.4xlarge` 全量 121 题 SF100 冷读总耗时从 **111.2 秒**（111/121 胜 DuckDB 2.0.1）一口气打到了 **93.8 秒**（**121/121 全胜**，仅为 DuckDB `156.4 秒` 的 `0.600×`）。
+
 ---
 
 ## 参考文献

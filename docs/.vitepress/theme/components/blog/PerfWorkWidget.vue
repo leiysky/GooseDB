@@ -123,8 +123,8 @@ const ptr = plotPointer(pick)
         @click="ptr.onClick"
         :aria-label="
           isZh
-            ? '五道题的墙钟时间和 CPU 核·秒，GooseDB 与 DuckDB 对比。TPC-DS Q88 0.31 对 3.86 秒、3.6 对 37.2 核·秒；Q78 2.83 对 4.62 秒；TPC-H Q21 3.97 对 5.77 秒；Q01 1.86 对 2.04 秒；TPC-DS Q67 3.56 对 7.24 秒。'
-            : 'Wall time and CPU core-seconds for five queries, GooseDB vs DuckDB. TPC-DS Q88: 0.31 vs 3.86 s and 3.6 vs 37.2 core-s; Q78: 2.83 vs 4.62 s; TPC-H Q21: 3.97 vs 5.77 s; Q01: 1.86 vs 2.04 s; TPC-DS Q67: 3.56 vs 7.24 s.'
+            ? '五道题的墙钟时间和 CPU 核·秒，GooseDB 与 DuckDB 对比。TPC-DS Q88 0.26 对 3.47 秒、3.1 对 34.8 核·秒；Q78 2.19 对 3.51 秒；TPC-H Q21 3.60 对 4.26 秒；Q01 1.46 对 1.92 秒；TPC-DS Q67 3.24 对 6.81 秒。'
+            : 'Wall time and CPU core-seconds for five queries, GooseDB vs DuckDB. TPC-DS Q88: 0.26 vs 3.47 s and 3.1 vs 34.8 core-s; Q78: 2.19 vs 3.51 s; TPC-H Q21: 3.60 vs 4.26 s; Q01: 1.46 vs 1.92 s; TPC-DS Q67: 3.24 vs 6.81 s.'
         "
       >
         <g v-for="p in geo.panels" :key="p.key" :transform="`translate(0 ${p.oy})`">
