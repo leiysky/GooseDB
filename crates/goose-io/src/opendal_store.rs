@@ -1077,7 +1077,6 @@ impl OpenDalObjectStore {
             }
             let end = u64::try_from(max_len)
                 .map_err(|_| IoError::data_corruption("Prefix read length overflow"))?;
-            let _transfer = self.admit_file(key, end).await?;
             match self.resolve_target(key)? {
                 ResolvedTarget::HttpDirect(_) => {
                     let file_len = self.file_len(key).await?;
@@ -1086,6 +1085,7 @@ impl OpenDalObjectStore {
                 }
                 ResolvedTarget::OpenDal(op, parsed, _) => {
                     use futures_core::Stream as _;
+                    let _transfer = self.admit_file(key, end).await?;
                     let t0 = fastant::Instant::now();
                     self.metrics
                         .bytes_requested
@@ -1095,8 +1095,11 @@ impl OpenDalObjectStore {
                         .reader(&parsed.rel_key)
                         .await
                         .map_err(|e| map_opendal_error(e, "open_prefix", key))?;
+                    // Use an unbounded `0..` stream rather than `0..end`: OpenDAL's S3 backend
+                    // rejects `Content-Range` when an object is shorter than a bounded upper
+                    // range, whereas `0..` succeeds in one RTT for small indexes without `HEAD`.
                     let mut stream = reader
-                        .into_stream(0..end)
+                        .into_stream(0..)
                         .await
                         .map_err(|e| map_opendal_error(e, "read_prefix", key))?;
                     let mut out = Vec::new();

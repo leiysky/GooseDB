@@ -118,9 +118,15 @@ impl<'a> Publisher<'a> {
         let mut reserved_block = 0usize;
         if pool.is_bounded() {
             let budget = pool.limit_bytes() / 2;
+            let live_budget = pool.available_bytes() / 2;
             for cand in (1..=max_concurrency).rev() {
                 let ws = writer_workspace_for(block, cand);
-                if ws <= budget {
+                let fits = if cand > 1 {
+                    ws <= budget && ws <= live_budget
+                } else {
+                    ws <= budget
+                };
+                if fits {
                     match reservation.try_grow(ws) {
                         Ok(()) => {
                             concurrency = cand;
@@ -290,8 +296,9 @@ impl Segment {
         pool: &Arc<MemoryPool>,
     ) -> exn::Result<Self, ExecError> {
         let id = id(job, run);
+        let prefix_bytes = INDEX_PREFIX_BYTES.min(pool.available_bytes().max(HEADER));
         let (index_bytes, mut prefix) = store
-            .segment_index_prefix(id, INDEX_PREFIX_BYTES)
+            .segment_index_prefix(id, prefix_bytes)
             .map_err(ExecError::from_io)?;
         let size = usize::try_from(index_bytes).map_err(|_| corrupt())?;
         if size < HEADER {

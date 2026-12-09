@@ -1321,6 +1321,12 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                             return;
                         }
                         Ok(Some(_)) => unreachable!(),
+                        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                            // Speculative prefetch must never fail a query when downstream
+                            // operators temporarily hold the memory pool; exit quietly and let
+                            // the consumer drive on-demand reads once memory frees up.
+                            return;
+                        }
                         Err(err) => {
                             cur.prefetch_error.get_or_insert_with(|| (*err).clone());
                             inner.cv.notify_all();
@@ -1941,57 +1947,52 @@ pub(super) fn build_stage_exchange_stream_override(
                         let workers = unique_runs.len().min(SEGMENT_OPEN_CONCURRENCY);
                         let host = goose_ir::GlobalContext::current();
                         let deadline = goose_vector::QueryDeadline::current();
-                        std::thread::scope(|scope| {
-                            for _ in 0..workers {
-                                let unique_runs = &unique_runs;
-                                let next_idx = &next_idx;
-                                let results = &results;
-                                let first_err = &first_err;
-                                let inbox = &inbox;
-                                let directories = &directories;
-                                let cancelled_arc = &cancelled_arc;
-                                let host = host.clone();
-                                scope.spawn(move || {
-                                    let _host = host.enter();
-                                    let _deadline = deadline.enter();
-                                    loop {
-                                        if cancelled_arc.load(Ordering::Acquire)
-                                            || first_err.lock().is_some()
-                                        {
-                                            return;
-                                        }
-                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                        let Some(&run) = unique_runs.get(idx) else {
-                                            return;
-                                        };
-                                        let peer = inbox.shuffle_profile(job_id).map(|p| {
-                                            p.peer(crate::metrics::shuffle::ShuffleEdge {
-                                                exchange: *exchange_id,
-                                                sender: Some(run.fragment),
-                                                receiver: Some(worker_id),
-                                            })
-                                        });
-                                        let observed =
-                                            crate::metrics::shuffle::observe_store(store, peer);
-                                        match crate::distributed::packed::Segment::open(
-                                            &observed,
-                                            job_id,
-                                            run,
-                                            directories,
-                                        ) {
-                                            Ok(seg) => {
-                                                results
-                                                    .lock()
-                                                    .push(((run.attempt, run.fragment), seg));
-                                            }
-                                            Err(err) => {
-                                                first_err.lock().get_or_insert(err);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                });
+                        let open_loop = || loop {
+                            if cancelled_arc.load(Ordering::Acquire) || first_err.lock().is_some() {
+                                return;
                             }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(&run) = unique_runs.get(idx) else {
+                                return;
+                            };
+                            let peer = inbox.shuffle_profile(job_id).map(|p| {
+                                p.peer(crate::metrics::shuffle::ShuffleEdge {
+                                    exchange: *exchange_id,
+                                    sender: Some(run.fragment),
+                                    receiver: Some(worker_id),
+                                })
+                            });
+                            let observed = crate::metrics::shuffle::observe_store(store, peer);
+                            match crate::distributed::packed::Segment::open(
+                                &observed,
+                                job_id,
+                                run,
+                                &directories,
+                            ) {
+                                Ok(seg) => {
+                                    results.lock().push(((run.attempt, run.fragment), seg));
+                                }
+                                Err(err) => {
+                                    first_err.lock().get_or_insert(err);
+                                    return;
+                                }
+                            }
+                        };
+                        std::thread::scope(|scope| {
+                            for _ in 1..workers {
+                                let host = host.clone();
+                                let open_loop = &open_loop;
+                                // Fall back gracefully to the current thread if OS thread
+                                // creation fails under tight process limits.
+                                let _ = std::thread::Builder::new()
+                                    .name("goose-seg-open".into())
+                                    .spawn_scoped(scope, move || {
+                                        let _host = host.enter();
+                                        let _deadline = deadline.enter();
+                                        open_loop();
+                                    });
+                            }
+                            open_loop();
                         });
                         if let Some(err) = first_err.into_inner() {
                             return Err(err);
@@ -2687,6 +2688,109 @@ mod replay_tests {
         drop(stream);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(8).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_prefetch_memory_pressure_does_not_fail_stream() {
+        use std::sync::Arc;
+
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+        use goose_ir::Schema;
+        use goose_vector::RowVector;
+        use goose_vector::ShuffleStore;
+        use goose_vector::Vector;
+
+        use crate::distributed::packed::Publisher;
+        use crate::distributed::packed::Segment;
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let write_pool = MemoryPool::unbounded();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let frame = |val| {
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(val), 4))],
+            )
+            .unwrap();
+            goose_vector::encode_row_vector_chunk(&[batch])
+        };
+
+        let mut writer = Publisher::open(&store, 9, 30, 0, 1, &write_pool).unwrap();
+        for seq in 0u64..4 {
+            writer.append(0, seq, frame(seq as i64)).unwrap();
+        }
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+
+        let run = ChunkRun {
+            attempt: 30,
+            fragment: 0,
+            bucket: 0,
+            count: 4,
+        };
+        let pool = MemoryPool::new(4 << 20);
+        let seg = Segment::open(&store, 9, run, &pool).unwrap();
+        let mut segments = HashMap::new();
+        segments.insert((30, 0), seg);
+
+        // Hold almost the entire pool to simulate a downstream operator retaining memory while
+        // the speculative store prefetch worker runs.
+        let mut downstream = crate::MemoryReservation::new(Some(pool.clone()), "downstream");
+        let hold = pool.available_bytes().saturating_sub(16);
+        downstream.try_grow(hold).unwrap();
+
+        let chunks: Box<dyn Iterator<Item = (ChunkRun, u64)> + Send> =
+            Box::new((0u64..4).map(move |seq| (run, seq)));
+        let inner = Arc::new(CommittedInner {
+            peers: HashMap::new(),
+            route: (1, 0),
+            pool: pool.clone(),
+            job: 9,
+            cancelled: Default::default(),
+            cv: Default::default(),
+            enable_prefetch: true,
+            prefetch_stopped: AtomicBool::new(false),
+            source: ChunkSource::Store { segments },
+            cursor: Mutex::new(CommittedCursor {
+                chunks: chunks.peekable(),
+                encoded: Default::default(),
+                ready: Default::default(),
+                in_flight: 0,
+                prefetch_in_flight: 0,
+                delivered: 0,
+                prefetch_started: true,
+                prefetch_error: None,
+            }),
+        });
+
+        // Running the prefetch worker under full memory pressure must back off quietly without
+        // recording a fatal `prefetch_error`.
+        run_prefetch_worker(Arc::clone(&inner));
+        assert!(inner.cursor.lock().prefetch_error.is_none());
+
+        // Once downstream frees memory, the consumer must drain every chunk cleanly.
+        drop(downstream);
+        let stream = CommittedStream {
+            inner,
+            prefetch_handles: Mutex::default(),
+        };
+        let mut rows = 0usize;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            rows += batch.num_rows;
+        }
+        assert_eq!(rows, 16);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(9).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
