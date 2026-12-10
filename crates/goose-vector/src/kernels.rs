@@ -61,7 +61,8 @@ pub(crate) fn combine_nulls(a: Option<&Bitmap>, b: Option<&Bitmap>) -> Option<Bi
 pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if let Vector::Constant(c) = vec {
         if c.value.is_null() {
-            return Ok(vec.clone());
+            // An untyped NULL operand still produces a BOOLEAN result.
+            return Ok(Vector::new_null(DataType::Boolean, c.len));
         }
         if let ScalarValue::Boolean(b) = c.value {
             return Ok(Vector::new_constant(ScalarValue::Boolean(!b), c.len));

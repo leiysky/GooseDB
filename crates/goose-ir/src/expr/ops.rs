@@ -196,6 +196,9 @@ macro_rules! scalar_functions {
         pub enum ScalarFunc { $($variant),+ }
 
         impl ScalarFunc {
+            /// Every scalar function, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
             pub const fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
