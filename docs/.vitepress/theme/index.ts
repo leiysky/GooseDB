@@ -33,6 +33,8 @@ import PrefetchTimelineWidget from './components/blog/PrefetchTimelineWidget.vue
 import PrologueFormatsWidget from './components/blog/PrologueFormatsWidget.vue'
 import PrologueScaleWidget from './components/blog/PrologueScaleWidget.vue'
 import PrologueTimelineWidget from './components/blog/PrologueTimelineWidget.vue'
+import ScaleClusterCurveWidget from './components/blog/ScaleClusterCurveWidget.vue'
+import ScaleSingleNodeWidget from './components/blog/ScaleSingleNodeWidget.vue'
 import ShuffleBreakevenWidget from './components/blog/ShuffleBreakevenWidget.vue'
 import ShuffleQuerySplitWidget from './components/blog/ShuffleQuerySplitWidget.vue'
 import ShuffleTrendWidget from './components/blog/ShuffleTrendWidget.vue'
@@ -67,5 +69,7 @@ export default {
     app.component('ShuffleBreakevenWidget', ShuffleBreakevenWidget)
     app.component('ShuffleTrendWidget', ShuffleTrendWidget)
     app.component('ShuffleQuerySplitWidget', ShuffleQuerySplitWidget)
+    app.component('ScaleSingleNodeWidget', ScaleSingleNodeWidget)
+    app.component('ScaleClusterCurveWidget', ScaleClusterCurveWidget)
   },
 } satisfies Theme

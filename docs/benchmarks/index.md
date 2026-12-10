@@ -52,7 +52,7 @@ Use the **Higher RSS** filter below to list them.
 - **Machine & limits**: Single AWS `i8g.4xlarge` instance (AWS Graviton4 / Neoverse-V2, 16 physical cores, 1 thread/core, 128 GiB RAM, AWS Nitro Gen3 local NVMe on XFS, Ubuntu 24.04 Linux 7.0, 0 swap). Both engines ran with 16 threads and a 96 GiB memory limit, completing all 121 queries with **0 bytes spilled**.
 - **Cold paired runs**: Driven by `scripts/bench/paired_cold.py`. Each query ran 3 alternating cold pairs (`goose → duck`, `duck → goose`, `goose → duck`) in fresh isolated worker processes. Before every run, `scripts/bench/cache_state.py` evicted all input Parquet files via `posix_fadvise(POSIX_FADV_DONTNEED)` and verified `resident_input_bytes = 0` via `mincore()`. `DS67` and `DS97` ran 5 pairs instead of 3 (`367` pairs total). Reported per-query timings are medians across each query's pairs; total wall time is the sum of per-query medians.
 - **Exact parity**: Output rows and values were checked with `scripts/bench/check.py` for all 121 queries (`367/367` verified pairs on both engines).
-- **Scope**: Single-machine local Zstandard Parquet only. Distributed cluster benchmarks are reported separately.
+- **Scope**: Single-machine local Zstandard Parquet only. For 1 TB (SF1000) single-node and 4 → 8 → 16 node S3 cluster results, see [Performance, part 2](/blog/2026/scaling-to-one-terabyte).
 
 All three active runs (`2928c9eb`, `3e6885b8`, and `3ed2aecf`) used the same `i8g.4xlarge` hardware, limits, and `367/367`-pair protocol. The five earlier Intel Xeon Platinum 8369B runs (`a80c653d` through `259eb758`) remain archived in `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`.
 
