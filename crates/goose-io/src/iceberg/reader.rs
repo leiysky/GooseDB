@@ -1667,6 +1667,8 @@ impl TableSource for IcebergTableSource {
         let mut morsel_slot_ids: Vec<Option<usize>> = Vec::new();
         let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
+        let full_schema_arc = Arc::new(self.schema.clone());
+        let proj_arc: Option<Arc<[usize]>> = proj_opt.as_deref().map(Arc::from);
 
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
@@ -1682,6 +1684,7 @@ impl TableSource for IcebergTableSource {
                 Some(&self.table_location),
                 &df.file_path,
             );
+            let resolved_key_arc: Arc<str> = Arc::from(resolved_key.as_str());
 
             let delete_positions = pos_deletes.get(&file_key).cloned();
             let raw_eq_deletes = eq_deletes_map.get(&file_key);
@@ -1707,7 +1710,7 @@ impl TableSource for IcebergTableSource {
             let adapted = if !use_fast_path {
                 let (schema, _) = crate::parquet_variant::top_level_parquet_schema_lenient(meta)?;
                 let template = ParquetMorsel {
-                    file_key: resolved_key.clone(),
+                    file_key: Arc::clone(&resolved_key_arc),
                     row_group_idx: 0,
                     start_row_in_rg: 0,
                     num_rows: 0,
@@ -1716,7 +1719,7 @@ impl TableSource for IcebergTableSource {
                     rg_rows: 0,
                     projection: None,
                     struct_leaf_paths: None,
-                    full_schema: schema,
+                    full_schema: Arc::new(schema),
                     delete_positions: None,
                     cached_reader: footer.local.as_ref().map(|(_, r)| r.clone()),
                     pread_file: footer.local.as_ref().map(|(file, _)| file.clone()),
@@ -1884,16 +1887,16 @@ impl TableSource for IcebergTableSource {
                             morsel_slot_ids.push(slot_id_opt);
                             raw_morsels.push(PendingIcebergMorsel::Parquet(
                                 ParquetMorsel {
-                                    file_key: resolved_key.clone(),
+                                    file_key: Arc::clone(&resolved_key_arc),
                                     row_group_idx: rg_idx,
                                     start_row_in_rg: start,
                                     num_rows: count,
                                     rg_file_row_offset: cur_offset,
                                     rg_rows,
                                     rg_planned_bytes,
-                                    projection: proj_opt.clone(),
+                                    projection: proj_arc.as_ref().map(Arc::clone),
                                     struct_leaf_paths: None,
-                                    full_schema: self.schema.clone(),
+                                    full_schema: Arc::clone(&full_schema_arc),
                                     delete_positions: delete_positions.clone(),
                                     cached_reader: footer
                                         .local

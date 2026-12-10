@@ -237,7 +237,7 @@ pub(crate) fn native_scalar_layout(
         .map(|&index| root_to_leaf[index])
         .collect();
     let mut native = morsel.clone();
-    native.full_schema = Schema::new(fields);
+    native.full_schema = Arc::new(Schema::new(fields));
     if let Some(context) = native.object_store.as_mut() {
         // Prefetch was planned in the original top-level column index space.
         if let Some(ticket) = context.prefetch_ticket.take() {
@@ -397,7 +397,7 @@ pub(crate) fn read_arrow_rows(
         }
         let chunk_reader = crate::object_store::ObjectStoreChunkReader::new(
             Arc::clone(&os_ctx.store),
-            &morsel.file_key,
+            &*morsel.file_key,
             os_ctx.file_len,
         )
         .with_small_chunks(

@@ -1244,7 +1244,7 @@ pub(crate) fn plan_local_morsel_prefetch<'a>(
     }
     let rg_meta = meta.row_group(morsel.row_group_idx);
     let proj_indices: Vec<usize> = match &morsel.projection {
-        Some(idxs) => idxs.clone(),
+        Some(idxs) => idxs.to_vec(),
         None => (0..morsel.full_schema.len()).collect(),
     };
     if proj_indices.is_empty()
@@ -1319,7 +1319,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
 
     let b_size = batch_size.max(1);
     let proj_indices: Vec<usize> = match &morsel.projection {
-        Some(idxs) => idxs.clone(),
+        Some(idxs) => idxs.to_vec(),
         None => (0..morsel.full_schema.len()).collect(),
     };
     let proj_schema = Arc::new(
@@ -1420,7 +1420,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         if morsel.object_store.is_none() && morsel.cached_reader.is_none() {
             let pread = match &morsel.pread_file {
                 Some(p) => p.clone(),
-                None => PreadFile::open(Path::new(&morsel.file_key))?,
+                None => PreadFile::open(Path::new(&*morsel.file_key))?,
             };
             let reader = Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
                 IoError::internal(format!("Failed to read {}: {e}", morsel.file_key))
@@ -1516,7 +1516,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
             (Some(p), _) => p,
             (None, Some(p)) => p,
             (None, None) => {
-                owned_pread = Some(PreadFile::open(Path::new(&morsel.file_key))?);
+                owned_pread = Some(PreadFile::open(Path::new(&*morsel.file_key))?);
                 owned_pread.as_ref().unwrap()
             }
         };
