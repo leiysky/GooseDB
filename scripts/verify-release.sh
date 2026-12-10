@@ -57,6 +57,7 @@ goose_session_cancel
 goose_session_close
 goose_session_import_arrow_stream
 goose_session_last_error
+goose_session_last_error_json
 goose_session_open
 goose_session_progress
 goose_session_query_arrow_stream
@@ -71,4 +72,4 @@ diff -u "$scratch/expected" "$scratch/sorted"
 "$cc" -std=c11 -Wall -Wextra -Werror -I "$source_dir/../crates/goose-dataframe/include" \
     "$source_dir/goose-c-abi-smoke.c" "$build_dir/libgoose_dataframe.a" "$@" -o "$scratch/static"
 "$scratch/static" "$scratch/static-a" "$scratch/static-b"
-printf 'Eleven C exports verified. C11 shared and static binaries passed.\n'
+printf 'Twelve C exports verified. C11 shared and static binaries passed.\n'
