@@ -26,6 +26,8 @@ use goose_vector::VectorError;
 use crate::error::ExecError;
 
 pub mod cluster;
+#[cfg(test)]
+mod fault_matrix;
 pub mod protocol;
 mod result_stream;
 mod retained;
