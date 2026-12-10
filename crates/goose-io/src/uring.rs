@@ -450,12 +450,17 @@ mod imp {
                 return cached;
             }
             let probe_offset = select_probe_offset(len, hint_offset);
-            let strategy = if !probe_fn(file.buffered_file(), probe_offset) {
-                FileIoStrategy::BypassToPread
-            } else if file.direct_file().is_some() {
-                FileIoStrategy::DirectUring
-            } else {
-                FileIoStrategy::BufferedUring
+            let strategy = match file.buffered_file() {
+                Ok(buffered) => {
+                    if !probe_fn(&buffered, probe_offset) {
+                        FileIoStrategy::BypassToPread
+                    } else if file.direct_file().is_some() {
+                        FileIoStrategy::DirectUring
+                    } else {
+                        FileIoStrategy::BufferedUring
+                    }
+                }
+                Err(_) => FileIoStrategy::BypassToPread,
             };
             entries.insert(fid, strategy);
             strategy
@@ -662,12 +667,17 @@ mod imp {
             } else {
                 let probe_offset =
                     select_probe_offset(parquet::file::reader::Length::len(file), first_offset);
-                if !probe_page_cold(file.buffered_file(), probe_offset) {
-                    FileIoStrategy::BypassToPread
-                } else if file.direct_file().is_some() {
-                    FileIoStrategy::DirectUring
-                } else {
-                    FileIoStrategy::BufferedUring
+                match file.buffered_file() {
+                    Ok(buffered) => {
+                        if !probe_page_cold(&buffered, probe_offset) {
+                            FileIoStrategy::BypassToPread
+                        } else if file.direct_file().is_some() {
+                            FileIoStrategy::DirectUring
+                        } else {
+                            FileIoStrategy::BufferedUring
+                        }
+                    }
+                    Err(_) => FileIoStrategy::BypassToPread,
                 }
             };
             self.strategy_cache.insert(fid, strategy);
@@ -681,7 +691,7 @@ mod imp {
         ) -> Option<(Arc<File>, bool)> {
             match self.strategy_for(file, first_offset) {
                 FileIoStrategy::BypassToPread => None,
-                FileIoStrategy::BufferedUring => Some((Arc::clone(file.buffered_file()), false)),
+                FileIoStrategy::BufferedUring => file.buffered_file().ok().map(|f| (f, false)),
                 FileIoStrategy::DirectUring => match file.direct_file() {
                     Some(direct) => Some((direct, true)),
                     None => {
@@ -691,7 +701,7 @@ mod imp {
                         if let Some(shared) = &self.shared_strategy_cache {
                             shared.downgrade_direct(fid);
                         }
-                        Some((Arc::clone(file.buffered_file()), false))
+                        file.buffered_file().ok().map(|f| (f, false))
                     }
                 },
             }
