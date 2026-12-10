@@ -67,6 +67,104 @@ fn find_skew_split_join(
     }
 }
 
+/// The exchange that supplies every row of a join input, through row-preserving or
+/// row-removing operators only.
+fn only_source(mut plan: &PhysicalPlan) -> Option<u64> {
+    loop {
+        match plan {
+            PhysicalPlan::ExchangeSource { exchange_id, .. } => return Some(*exchange_id),
+            PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } => {
+                plan = input
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The exchange that supplies every row of a join input without post-exchange filtering.
+fn unfiltered_only_source(mut plan: &PhysicalPlan) -> Option<u64> {
+    loop {
+        match plan {
+            PhysicalPlan::ExchangeSource { exchange_id, .. } => return Some(*exchange_id),
+            PhysicalPlan::Project { input, .. } => plan = input,
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a hash join reads two committed, co-partitioned hash exchanges whose observed
+/// right (build) bytes reach the configured multiple of the left (probe) bytes.
+fn build_swap_wanted(
+    join: &PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+    config: &crate::ExecutionConfig,
+) -> bool {
+    let PhysicalPlan::HashJoin { left, right, .. } = join else {
+        return false;
+    };
+    let (Some(probe_eid), Some(build_eid)) = (only_source(left), unfiltered_only_source(right))
+    else {
+        return false;
+    };
+    if probe_eid == build_eid {
+        return false;
+    }
+    let (Some(probe), Some(build)) = (completed.get(&probe_eid), completed.get(&build_eid)) else {
+        return false;
+    };
+    probe.is_hash
+        && build.is_hash
+        && probe.num_buckets == build.num_buckets
+        && build.total_bytes >= config.aqe_swap_build_min_bytes
+        && build.total_bytes
+            >= probe
+                .total_bytes
+                .saturating_mul(config.aqe_swap_build_ratio)
+}
+
+#[stacksafe::stacksafe]
+fn swap_build_sides(
+    node: &mut PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+    config: &crate::ExecutionConfig,
+) -> u64 {
+    if build_swap_wanted(node, completed, config) {
+        if let Some(swapped) = crate::planner::swap_build_side(node) {
+            *node = swapped;
+            return 1;
+        }
+    }
+    let mut swaps = 0;
+    node.for_each_child_mut(|child| swaps += swap_build_sides(child, completed, config));
+    swaps
+}
+
+/// Reverses each hash join of a stage whose inputs were both committed by earlier stages
+/// and whose observed build is much larger than its probe. The decision reads only
+/// existing exchange statistics, so it never adds or delays a stage boundary.
+pub(super) fn swap_committed_build_sides(
+    stage_plan: &PhysicalPlan,
+    env: &TcpExecEnv<'_>,
+) -> Option<PhysicalPlan> {
+    if !env.config.aqe_enabled || env.config.aqe_swap_build_ratio == 0 {
+        return None;
+    }
+    let completed = env.stages.completed_exchanges.lock();
+    let mut wanted = false;
+    stage_plan.visit(&mut |node| wanted |= build_swap_wanted(node, &completed, env.config));
+    if !wanted {
+        return None;
+    }
+    let mut plan = stage_plan.clone();
+    let swaps = swap_build_sides(&mut plan, &completed, env.config);
+    drop(completed);
+    if swaps == 0 {
+        return None;
+    }
+    env.stages.aqe.lock().build_swaps += swaps;
+    Some(plan)
+}
+
 impl IncomingExchangeSpec {
     /// Bucket ownership is set by the stage planner. Fragment replay attaches
     /// committed runs and producer addresses at the dispatch boundary.
@@ -136,13 +234,6 @@ fn try_plan_skew_split(
         return None;
     }
     let (left, right, _) = find_skew_split_join(stage_plan)?;
-    let only_source = |mut p: &PhysicalPlan| loop {
-        match p {
-            PhysicalPlan::ExchangeSource { exchange_id, .. } => break Some(*exchange_id),
-            PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } => p = input,
-            _ => break None,
-        }
-    };
     let probe_eid = only_source(left)?;
     let build_eid = only_source(right)?;
     if probe_eid == build_eid {
@@ -236,9 +327,14 @@ fn try_plan_skew_split(
             probe_runs[order[idx % k]].push(run);
         }
     }
-    if !is_hot.iter().any(|hot| *hot) {
+    let hot = is_hot.iter().filter(|hot| **hot).count() as u64;
+    if hot == 0 {
         return None;
     }
+    let mut counters = env.stages.aqe.lock();
+    counters.skew_splits += 1;
+    counters.skew_hot_buckets += hot;
+    drop(counters);
 
     let mut non_hot: Vec<usize> = (0..m).filter(|&b| !is_hot[b]).collect();
     non_hot.sort_by_key(|&b| {
@@ -434,6 +530,11 @@ fn try_plan_bucket_coalescing(
 
     let (buckets_for_worker, new_owners) =
         assign_buckets_to_workers(&bucket_work, w_eff, env.shuffle_spec.is_some());
+    if w_eff < env.worker_addrs.len() {
+        let mut counters = env.stages.aqe.lock();
+        counters.bucket_coalesces += 1;
+        counters.coalesced_workers_released += (env.worker_addrs.len() - w_eff) as u64;
+    }
 
     if env.shuffle_spec.is_none() {
         let to_move: Vec<(u64, Vec<u16>)> = {
@@ -669,6 +770,7 @@ fn assign_stage_inputs(
             env.stages.catalog,
             &guard,
         ) {
+            env.stages.aqe.lock().small_leaf_collapses += 1;
             return Ok(build_default_stage_inputs(&source_eids, 1, &guard));
         }
     }
@@ -1335,6 +1437,192 @@ mod tests {
             gather_widths.contains(&4),
             "expected non-broadcast small leaf stage to keep 4-worker fanout, got {gather_widths:?}"
         );
+    }
+
+    fn hash_input(rows: Vec<Vec<ScalarValue>>) -> PhysicalPlan {
+        PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Values {
+                schema: Schema::new(vec![
+                    Field::new("k", DataType::Int64, true),
+                    Field::new("id", DataType::Int64, false),
+                ]),
+                rows,
+            }),
+            partitioning: Partitioning::Hash(vec![col("k")], 4),
+        }
+    }
+
+    #[test]
+    fn build_swap_requires_two_committed_hash_inputs_and_the_configured_ratio() {
+        let mut cfg = ExecutionConfig {
+            aqe_swap_build_ratio: 3,
+            aqe_swap_build_min_bytes: 1_000,
+            ..ExecutionConfig::default()
+        };
+        let source = |exchange_id| PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id,
+            schema: test_schema(),
+        };
+        let join = |left, right| PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(PhysicalPlan::Filter {
+                input: Box::new(source(left)),
+                predicate: col("k").eq(lit(1i64)),
+            }),
+            right: Box::new(PhysicalPlan::Project {
+                input: Box::new(source(right)),
+                exprs: vec![col("k"), col("v")],
+                schema: test_schema(),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: test_schema().merge(&test_schema()),
+            output_projection: None,
+        };
+        let filtered_build = PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(source(1)),
+            right: Box::new(PhysicalPlan::Filter {
+                input: Box::new(source(2)),
+                predicate: col("k").eq(lit(1i64)),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: test_schema().merge(&test_schema()),
+            output_projection: None,
+        };
+        let completed = HashMap::from([
+            (1, stub_exchange(false, false, 10, 1_000)),
+            (2, stub_exchange(false, false, 30, 3_000)),
+            (3, stub_exchange(false, false, 29, 2_999)),
+            (4, stub_exchange(true, false, 30, 3_000)),
+            (5, stub_exchange(false, false, 1, 300)),
+            (6, stub_exchange(false, false, 1, 900)),
+        ]);
+        assert!(build_swap_wanted(&join(1, 2), &completed, &cfg));
+        // A post-exchange filter on the build side invalidates its pre-filter exchange size;
+        // self-joins on the same exchange, below-ratio, replicated, uncommitted, and tiny builds
+        // stay.
+        assert!(!build_swap_wanted(&filtered_build, &completed, &cfg));
+        assert!(!build_swap_wanted(&join(2, 2), &completed, &cfg));
+        assert!(!build_swap_wanted(&join(1, 3), &completed, &cfg));
+        assert!(!build_swap_wanted(&join(1, 4), &completed, &cfg));
+        assert!(!build_swap_wanted(&join(1, 7), &completed, &cfg));
+        assert!(!build_swap_wanted(&join(5, 6), &completed, &cfg));
+        cfg.aqe_swap_build_min_bytes = 0;
+        assert!(build_swap_wanted(&join(5, 6), &completed, &cfg));
+    }
+
+    /// Runs one co-partitioned join with the swap off and on, and checks that the swapped
+    /// stage returns identical rows, NULL padding and positional schema.
+    #[test]
+    fn build_swap_over_committed_inputs_preserves_rows_nulls_and_column_order() {
+        let base = ExecutionConfig::default().with_num_drivers(2);
+        let workers: Vec<_> = (0..4)
+            .map(|_| WorkerNode::start("127.0.0.1:0", base.clone()).unwrap())
+            .collect();
+        let mut cfg = base.with_execution_mode(crate::ExecutionMode::DistributedTcp {
+            worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+        });
+        // Keep both inputs hash partitioned so the join stage reads two committed exchanges.
+        cfg.aqe_broadcast_join_threshold_bytes = 0;
+        cfg.aqe_swap_build_min_bytes = 0;
+        let key = |k: i64| {
+            if k % 17 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(k)
+            }
+        };
+        let probe: Vec<_> = (0..64)
+            .map(|i| vec![key(i), ScalarValue::Int64(1_000 + i)])
+            .collect();
+        let build: Vec<_> = (0..1_280)
+            .map(|i| vec![key(i % 48), ScalarValue::Int64(i)])
+            .collect();
+        let pair = Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("id", DataType::Int64, false),
+        ]);
+        let cases = [
+            (JoinType::Inner, None),
+            (JoinType::Inner, Some((vec![1], vec![1, 0]))),
+            (JoinType::Left, None),
+            (JoinType::Left, Some((vec![1], vec![1]))),
+            (JoinType::LeftSemi, None),
+            (JoinType::LeftSemi, Some((vec![1], vec![]))),
+        ];
+        for (join_type, projection) in cases {
+            let padded = |f: &Field| {
+                let mut f = f.clone();
+                f.nullable |= join_type == JoinType::Left;
+                f
+            };
+            let schema = match &projection {
+                Some((l, r)) => Schema::new(
+                    l.iter()
+                        .map(|&i| pair.field(i).clone())
+                        .chain(r.iter().map(|&i| padded(pair.field(i))))
+                        .collect(),
+                ),
+                None if join_type == JoinType::LeftSemi => pair.clone(),
+                None => Schema::new(
+                    pair.fields
+                        .iter()
+                        .cloned()
+                        .chain(pair.fields.iter().map(padded))
+                        .collect(),
+                ),
+            };
+            let plan = PhysicalPlan::Exchange {
+                input: Box::new(PhysicalPlan::HashJoin {
+                    build_side: BuildSide::Right,
+                    left: Box::new(hash_input(probe.clone())),
+                    right: Box::new(hash_input(build.clone())),
+                    join_type,
+                    on: vec![(col("k"), col("k"))],
+                    null_equals_null: vec![false],
+                    filter: None,
+                    schema,
+                    output_projection: projection.clone(),
+                }),
+                partitioning: Partitioning::Single,
+            };
+            let mut arms = Vec::new();
+            for ratio in [0, 3] {
+                cfg.aqe_swap_build_ratio = ratio;
+                let (batches, profile) =
+                    Coordinator::execute(&plan, &cfg, &HashMap::new()).unwrap();
+                let fields: Vec<_> = batches
+                    .first()
+                    .map(|b| b.schema.fields.iter().map(|f| f.nullable).collect())
+                    .unwrap_or_default();
+                let mut rows: Vec<_> = batches
+                    .iter()
+                    .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+                    .collect();
+                rows.sort();
+                assert_eq!(
+                    profile.aqe.build_swaps,
+                    u64::from(ratio > 0),
+                    "{join_type:?} {projection:?}"
+                );
+                arms.push((fields, rows));
+            }
+            assert!(!arms[0].1.is_empty());
+            assert_eq!(arms[0], arms[1], "{join_type:?} {projection:?}");
+            if join_type == JoinType::Left && projection.is_none() {
+                let padded = arms[1].1.iter().filter(|row| row[2].is_null()).count();
+                // NULL keys and keys 48..64 without a build match.
+                assert_eq!(padded, 4 + 16 - 1);
+            }
+        }
     }
 
     #[test]

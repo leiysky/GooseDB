@@ -109,6 +109,12 @@ pub struct ExecutionConfig {
     pub aqe_target_stage_bytes_per_worker: u64,
     pub aqe_skew_bucket_min_bytes: u64,
     pub aqe_skew_factor: u64,
+    /// Swap the build and probe inputs of a distributed hash join whose inputs are both
+    /// committed hash exchanges when the observed build bytes are at least this multiple of
+    /// the probe bytes. Zero disables the swap.
+    pub aqe_swap_build_ratio: u64,
+    /// Smallest observed build exchange, in bytes, that the swap considers.
+    pub aqe_swap_build_min_bytes: u64,
     pub virtual_shuffle_buckets: usize,
     pub pipeline_overlap_enabled: bool,
     pub exchange_credit_window_bytes: usize,
@@ -147,6 +153,15 @@ const DEFAULT_BROADCAST_BYTES: u64 = 32 * 1024 * 1024;
 /// container memory envelope overrides it.
 pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+/// Observed build-to-probe byte ratio at which the opt-in build swap reverses a join.
+pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
+
+/// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
+/// adaptive stage planning and `GOOSE_AQE_SWAP_BUILD=1` enables the committed-input build swap.
+fn env_flag(name: &str) -> bool {
+    goose_ir::GlobalContext::current().env_var(name).as_deref() == Some("1")
+}
+
 impl Default for ExecutionConfig {
     fn default() -> Self {
         let cpus = goose_ir::GlobalContext::current().available_parallelism();
@@ -163,11 +178,17 @@ impl Default for ExecutionConfig {
             worker_inbox_limit_bytes: DEFAULT_WORKER_INBOX_LIMIT_BYTES,
             shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
-            aqe_enabled: true,
+            aqe_enabled: !env_flag("GOOSE_AQE_DISABLE"),
             aqe_broadcast_join_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
             aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
             aqe_skew_factor: 8,
+            aqe_swap_build_ratio: if env_flag("GOOSE_AQE_SWAP_BUILD") {
+                DEFAULT_AQE_SWAP_BUILD_RATIO
+            } else {
+                0
+            },
+            aqe_swap_build_min_bytes: 1024 * 1024,
             virtual_shuffle_buckets: 64,
             pipeline_overlap_enabled: true,
             exchange_credit_window_bytes: 32 * 1024 * 1024,

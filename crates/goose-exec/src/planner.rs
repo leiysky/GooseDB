@@ -19,6 +19,7 @@ mod order;
 mod physical;
 mod prune;
 use aggregate::plan_distinct;
+pub(crate) use join::swap_build_side;
 pub use physical::PhysicalCteDef;
 pub use physical::PhysicalPlan;
 pub(crate) use prune::prune_join_outputs;

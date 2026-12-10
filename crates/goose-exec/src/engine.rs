@@ -512,6 +512,7 @@ fn finish_physical_profile(
         spill_files,
         stage_telemetry: Vec::new(),
         exchange_profiles: HashMap::new(),
+        aqe: Default::default(),
     };
     profile.spilled_bytes = profile.aggregate_spilled_bytes();
     profile.spill_files = profile.aggregate_spill_files();

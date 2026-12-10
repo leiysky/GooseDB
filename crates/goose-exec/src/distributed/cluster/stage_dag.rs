@@ -916,6 +916,9 @@ impl StageDag {
                         super::aqe::promote_exchange_to_broadcast(eid, env)?;
                         env.stages.replicated.lock().insert(eid);
                         layouts.promoted(eid);
+                        env.stages.aqe.lock().broadcast_promotions += 1;
+                    } else {
+                        env.stages.aqe.lock().broadcast_declines += 1;
                     }
                     small
                 } else {

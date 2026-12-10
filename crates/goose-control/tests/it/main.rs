@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod aqe_e2e;
+mod aqe_study;
 mod authn_authz_e2e;
 mod catalog_free_workers_e2e;
 mod catalog_lifecycle;

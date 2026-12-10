@@ -289,7 +289,8 @@ impl PhysicalPlanner<'_> {
                         null_equals_null,
                         filter,
                         schema,
-                        num_workers,
+                        None,
+                        Some(num_workers),
                     )
                 });
             let strategy = if join_type == JoinType::LeftMarkIn && !can_hash {
@@ -339,7 +340,8 @@ impl PhysicalPlanner<'_> {
                         null_equals_null,
                         filter,
                         schema,
-                        num_workers,
+                        None,
+                        Some(num_workers),
                     ) {
                         return Ok(flipped);
                     }
@@ -379,7 +381,8 @@ impl PhysicalPlanner<'_> {
                     null_equals_null,
                     filter,
                     schema,
-                    num_workers,
+                    None,
+                    Some(num_workers),
                 ) {
                     return Ok(flipped);
                 }
@@ -619,7 +622,8 @@ fn flip_join(
     null_equals_null: &[bool],
     filter: &Option<Expr>,
     schema: &Schema,
-    workers: usize,
+    output_projection: Option<&(Vec<usize>, Vec<usize>)>,
+    broadcast_workers: Option<usize>,
 ) -> Option<PhysicalPlan> {
     let ls = left.schema();
     let rs = right.schema();
@@ -632,8 +636,16 @@ fn flip_join(
             == s.len()
     };
     let semi = kind == JoinType::LeftSemi;
-    let width = if semi { ls.len() } else { ls.len() + rs.len() };
-    if !unique(&ls) || !unique(&rs) || schema.len() != width {
+    // Input columns that form the caller's positional output.
+    let (l_idxs, r_idxs) = output_projection.cloned().unwrap_or_else(|| {
+        let r_idxs = if semi {
+            Vec::new()
+        } else {
+            (0..rs.len()).collect()
+        };
+        ((0..ls.len()).collect(), r_idxs)
+    });
+    if !unique(&ls) || !unique(&rs) || schema.len() != l_idxs.len() + r_idxs.len() {
         return None;
     }
     let mut probe_schema = rs.clone();
@@ -694,16 +706,33 @@ fn flip_join(
             null_equals_null: null_equals_null.to_vec(),
             filter: residual,
             schema: schema.clone(),
-            output_projection: Some((Vec::new(), (0..ls.len()).collect())),
+            output_projection: Some((Vec::new(), l_idxs)),
         });
     }
+    // Committed co-partitioned inputs already give each build row a single owner.
+    let build = match broadcast_workers {
+        Some(workers) => Required::partition(Partitioning::Broadcast, workers, false)
+            .enforce_distribution(left.clone()),
+        None => left.clone(),
+    };
+    // A pruned join keeps only the columns its restoring projection reads.
+    let (join_schema, join_projection) = match output_projection {
+        Some(_) => (
+            Schema::new(
+                r_idxs
+                    .iter()
+                    .map(|&i| probe_schema.field(i).clone())
+                    .chain(l_idxs.iter().map(|&i| ls.field(i).clone()))
+                    .collect(),
+            ),
+            Some((r_idxs.clone(), l_idxs.clone())),
+        ),
+        None => (probe_schema.merge(&ls), None),
+    };
     let join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: Box::new(probe),
-        right: Box::new(
-            Required::partition(Partitioning::Broadcast, workers, false)
-                .enforce_distribution(left.clone()),
-        ),
+        right: Box::new(build),
         join_type: match kind {
             JoinType::Right => JoinType::Left,
             JoinType::Left => JoinType::Right,
@@ -713,14 +742,59 @@ fn flip_join(
         on,
         null_equals_null: null_equals_null.to_vec(),
         filter: residual,
-        schema: probe_schema.merge(&ls),
-        output_projection: None,
+        schema: join_schema,
+        output_projection: join_projection,
     };
+    let exprs = l_idxs
+        .iter()
+        .copied()
+        .chain(r_idxs.iter().map(|&i| ls.len() + i))
+        .map(|i| goose_ir::col_ref(restored.field(i)))
+        .collect();
     Some(PhysicalPlan::Project {
         input: Box::new(join),
-        exprs: restored.fields.iter().map(goose_ir::col_ref).collect(),
+        exprs,
         schema: schema.clone(),
     })
+}
+
+/// Reverses the hash build of a join whose inputs are already co-partitioned, keeping
+/// the caller's positional schema. The left semi form requires no residual, matching
+/// the planner's semi flip; witness and membership builds keep their dedicated left build.
+pub(crate) fn swap_build_side(join: &PhysicalPlan) -> Option<PhysicalPlan> {
+    let PhysicalPlan::HashJoin {
+        build_side: BuildSide::Right,
+        left,
+        right,
+        join_type,
+        on,
+        null_equals_null,
+        filter,
+        schema,
+        output_projection,
+    } = join
+    else {
+        return None;
+    };
+    let supported = match join_type {
+        JoinType::Inner | JoinType::Left => true,
+        JoinType::LeftSemi => filter.is_none(),
+        _ => false,
+    };
+    if !supported || on.is_empty() {
+        return None;
+    }
+    flip_join(
+        left,
+        right,
+        *join_type,
+        on,
+        null_equals_null,
+        filter,
+        schema,
+        output_projection.as_ref(),
+        None,
+    )
 }
 
 /// When a multi-key hash join must repartition both inputs anyway, prefer a
