@@ -908,13 +908,22 @@ fn read_native_columns(
             let dt = &morsel.full_schema.field(idx).data_type;
             if let ColumnInput::Object(ctx, prefetched) = columns.input {
                 let column = group.column(idx);
-                if prefetched.is_none_or(|map| !map.contains_key(&idx)) {
+                let feedback = morsel.filter_feedback.as_deref();
+                // A dictionary that has stopped rejecting morsels is read with its chunk.
+                if prefetched.is_none_or(|map| !map.contains_key(&idx))
+                    && !feedback.is_some_and(|fb| fb.should_skip_dict_first(idx))
+                {
                     if let Some(range) =
                         dictionary_first_range(column, dt, ctx.file_len, ctx.opts.coalesce)
                     {
                         let dictionary =
                             fetch_object_chunk(ctx, &morsel.file_key, range.start, range.len)?;
-                        if !dictionary_may_match(column, dt, &stage.preds, dictionary.data())? {
+                        let matched =
+                            dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
+                        if let Some(fb) = feedback {
+                            fb.record_dict_probe(idx, !matched);
+                        }
+                        if !matched {
                             return Ok(Some((Vec::new(), None)));
                         }
                     }

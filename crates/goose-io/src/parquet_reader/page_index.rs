@@ -24,7 +24,6 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use parking_lot::Mutex;
 use parquet::file::metadata::ColumnChunkMetaData;
-use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::index_reader::decode_offset_index;
@@ -146,12 +145,6 @@ impl PageScanPlan {
     }
 }
 
-#[derive(Clone, Copy)]
-enum IndexKind {
-    Bounds,
-    Offset,
-}
-
 pub(crate) struct IndexFile<'a> {
     pub key: &'a str,
     pub file_size: u64,
@@ -174,6 +167,46 @@ impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
     }
 }
 
+/// Number of probed row groups in which a predicate column's page index rejected no
+/// page before an object-store scan stops reading that column's page index. Each
+/// probe is a synchronous metadata GET, so a column whose values are spread across
+/// every page would otherwise cost one round trip per surviving row group.
+pub(super) const ADAPTIVE_BAILOUT_PROBES: usize = 16;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ColumnPageProbe {
+    probes: usize,
+    pruned: usize,
+}
+
+/// Per-scan adaptive state tracking whether page-index reads prune pages for each
+/// predicate column.
+#[derive(Debug, Default)]
+pub(super) struct PageIndexProbeState {
+    columns: Vec<(usize, ColumnPageProbe)>,
+}
+
+impl PageIndexProbeState {
+    pub(super) fn is_disabled(&self, col_idx: usize) -> bool {
+        self.columns.iter().any(|&(col, st)| {
+            col == col_idx && st.probes >= ADAPTIVE_BAILOUT_PROBES && st.pruned == 0
+        })
+    }
+
+    pub(super) fn record(&mut self, col_idx: usize, pruned_any_page: bool) {
+        let index = match self.columns.iter().position(|(col, _)| *col == col_idx) {
+            Some(index) => index,
+            None => {
+                self.columns.push((col_idx, ColumnPageProbe::default()));
+                self.columns.len() - 1
+            }
+        };
+        let st = &mut self.columns[index].1;
+        st.probes += 1;
+        st.pruned += usize::from(pruned_any_page);
+    }
+}
+
 impl PageIndexCache {
     pub(crate) fn plan(
         &self,
@@ -184,74 +217,120 @@ impl PageIndexCache {
         store: Option<&Arc<dyn ObjectStore>>,
         coalesce: CoalesceOptions,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
+        self.plan_probed(file, rg_idx, projection, predicates, store, coalesce, None)
+    }
+
+    /// Plans candidate pages for one row group. The column indexes of the predicate
+    /// columns are read first; offset indexes are read only when a column index
+    /// rejects at least one page. `probe` skips predicate columns whose page index
+    /// has stopped pruning and records the outcome for the rest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Page planning threads file metadata, I/O options, and the scan's probe state"
+    )]
+    pub(super) fn plan_probed(
+        &self,
+        file: &IndexFile<'_>,
+        rg_idx: usize,
+        projection: &[usize],
+        predicates: Option<&[(usize, Vec<EarlyPredicate>)]>,
+        store: Option<&Arc<dyn ObjectStore>>,
+        coalesce: CoalesceOptions,
+        mut probe: Option<&mut PageIndexProbeState>,
+    ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
         let rg = file.metadata.row_group(rg_idx);
         let num_rows = super::row_group_rows(rg)?;
         let only_offsets = predicates.is_none();
-        let predicates = predicates.unwrap_or_default();
+        let predicates = predicates
+            .unwrap_or_default()
+            .iter()
+            .filter(|(col, _)| !probe.as_deref().is_some_and(|p| p.is_disabled(*col)))
+            .collect::<Vec<_>>();
         if num_rows == 0 || !only_offsets && predicates.is_empty() {
             return Ok(None);
         }
         let cache = self.groups.lock().entry(rg_idx).or_default().clone();
         let mut cache = cache.lock();
-        let mut requests = Vec::new();
-        for &(col, _) in predicates {
-            let meta = rg.column(col);
-            if !cache.bounds.contains_key(&col) {
-                if let Some(range) = meta
-                    .column_index_range()
-                    .and_then(|r| checked_range(r, file.file_size))
-                {
-                    requests.push((col, IndexKind::Bounds, range));
+
+        let mut page_masks = Vec::new();
+        if !only_offsets {
+            let requests = predicates
+                .iter()
+                .filter(|(col, _)| !cache.bounds.contains_key(col))
+                .filter_map(|&&(col, _)| {
+                    let range = rg.column(col).column_index_range()?;
+                    Some((col, checked_range(range, file.file_size)?))
+                })
+                .collect::<Vec<_>>();
+            let ranges = requests.iter().map(|&(_, range)| range).collect::<Vec<_>>();
+            let buffers = read_metadata_ranges(file, store, &ranges, coalesce)?;
+            for ((col, _), bytes) in requests.into_iter().zip(buffers) {
+                let meta = rg.column(col);
+                let order = file.metadata.file_metadata().column_order(col);
+                let decoded =
+                    super::metadata::is_column_order_compatible(order, meta.column_descr())
+                        .then(|| decode_column_index(&bytes, meta.column_type()).ok())
+                        .flatten()
+                        .filter(|idx| {
+                            idx.nan_counts().is_none_or(|nc| {
+                                nc.len() as u64 == idx.num_pages() && nc.iter().all(|&c| c >= 0)
+                            })
+                        });
+                cache.bounds.insert(col, decoded);
+            }
+            for &&(col, ref tests) in &predicates {
+                let mask = cache
+                    .bounds
+                    .get(&col)
+                    .and_then(Option::as_ref)
+                    .map(|bounds| {
+                        let descr = rg.column(col).column_descr();
+                        let tp = &file.file_schema.field(col).data_type;
+                        (0..bounds.num_pages() as usize)
+                            .map(|idx| page_matches(bounds, idx, descr, tp, tests))
+                            .collect::<Vec<_>>()
+                    });
+                let pruned = mask.as_ref().is_some_and(|mask| mask.contains(&false));
+                if let Some(probe) = probe.as_deref_mut() {
+                    probe.record(col, pruned);
+                }
+                if pruned {
+                    page_masks.extend(mask.map(|mask| (col, mask)));
                 }
             }
+            // Every page may match, so the offset index cannot narrow the scan.
+            if page_masks.is_empty() {
+                return Ok(None);
+            }
         }
+
         let mut columns = projection.to_vec();
         columns.extend(predicates.iter().map(|(col, _)| *col));
         columns.sort_unstable();
         columns.dedup();
-        for &col in &columns {
-            let meta = rg.column(col);
-            if !cache.data_pages.contains_key(&col) {
-                if let Some(range) = meta
-                    .offset_index_range()
-                    .and_then(|r| checked_range(r, file.file_size))
-                {
-                    requests.push((col, IndexKind::Offset, range));
-                }
-            }
-        }
-
-        let ranges = requests
+        let requests = columns
             .iter()
-            .map(|(_, _, range)| *range)
+            .filter(|col| !cache.data_pages.contains_key(col))
+            .filter_map(|&col| {
+                let range = rg.column(col).offset_index_range()?;
+                Some((col, checked_range(range, file.file_size)?))
+            })
             .collect::<Vec<_>>();
+        let ranges = requests.iter().map(|&(_, range)| range).collect::<Vec<_>>();
         let buffers = read_metadata_ranges(file, store, &ranges, coalesce)?;
-        for ((col, kind, _), bytes) in requests.into_iter().zip(buffers) {
-            let meta = rg.column(col);
-            match kind {
-                IndexKind::Bounds => {
-                    let order = file.metadata.file_metadata().column_order(col);
-                    let decoded =
-                        super::metadata::is_column_order_compatible(order, meta.column_descr())
-                            .then(|| decode_column_index(&bytes, meta.column_type()).ok())
-                            .flatten()
-                            .filter(|idx| {
-                                idx.nan_counts().is_none_or(|nc| {
-                                    nc.len() as u64 == idx.num_pages() && nc.iter().all(|&c| c >= 0)
-                                })
-                            });
-                    cache.bounds.insert(col, decoded);
-                }
-                IndexKind::Offset => {
-                    let decoded = decode_offset_index(&bytes).ok().and_then(|idx| {
-                        indexed_pages(meta, idx.page_locations(), num_rows, file.file_size)
-                    });
-                    cache.data_pages.insert(col, decoded);
-                }
-            }
+        for ((col, _), bytes) in requests.into_iter().zip(buffers) {
+            let decoded = decode_offset_index(&bytes).ok().and_then(|idx| {
+                indexed_pages(
+                    rg.column(col),
+                    idx.page_locations(),
+                    num_rows,
+                    file.file_size,
+                )
+            });
+            cache.data_pages.insert(col, decoded);
         }
 
-        let rows = candidate_ranges(&cache, rg, file.file_schema, predicates, num_rows);
+        let rows = candidate_ranges(&cache, &page_masks, num_rows);
         if !only_offsets && rows.len() == 1 && rows[0] == (0..num_rows) {
             return Ok(None);
         }
@@ -410,48 +489,20 @@ fn indexed_pages(
 
 fn candidate_ranges(
     cache: &CachedIndexes,
-    rg: &RowGroupMetaData,
-    schema: &Schema,
-    predicates: &[(usize, Vec<EarlyPredicate>)],
+    page_masks: &[(usize, Vec<bool>)],
     num_rows: usize,
 ) -> Vec<Range<usize>> {
     let mut ranges = std::iter::once(0..num_rows).collect::<Vec<_>>();
-    for (col, predicates) in predicates {
-        let (Some(Some(bounds)), Some(Some(pages))) =
-            (cache.bounds.get(col), cache.data_pages.get(col))
-        else {
+    for (col, mask) in page_masks {
+        let Some(Some(pages)) = cache.data_pages.get(col) else {
             continue;
         };
-        if bounds.num_pages() != pages.len() as u64 {
+        if mask.len() != pages.len() {
             continue;
         }
         let mut kept = Vec::new();
-        let descr = rg.column(*col).column_descr();
-        let tp = &schema.field(*col).data_type;
-        for (idx, page) in pages.iter().enumerate() {
-            let (min, max) = page_bounds(bounds, idx, descr, tp);
-            let usable_bounds = min.zip(max).filter(|(lo, hi)| {
-                matches!(
-                    lo.sql_partial_cmp(hi),
-                    Some(Ordering::Less | Ordering::Equal)
-                )
-            });
-            if predicates.iter().all(|p| {
-                page_may_match(
-                    p,
-                    bounds.is_null_page(idx),
-                    bounds.null_count(idx),
-                    bounds
-                        .nan_counts()
-                        .filter(|nc| nc.len() as u64 == bounds.num_pages())
-                        .and_then(|nc| nc.get(idx).copied())
-                        .filter(|&c| c >= 0),
-                    tp,
-                    usable_bounds.as_ref(),
-                )
-            }) {
-                append_range(&mut kept, page.rows.clone());
-            }
+        for (page, _) in pages.iter().zip(mask).filter(|(_, &keep)| keep) {
+            append_range(&mut kept, page.rows.clone());
         }
         ranges = intersect(&ranges, &kept);
         if ranges.is_empty() {
@@ -459,6 +510,38 @@ fn candidate_ranges(
         }
     }
     ranges
+}
+
+/// Whether page `idx` of a column chunk may hold a row satisfying every predicate.
+fn page_matches(
+    bounds: &ColumnIndexMetaData,
+    idx: usize,
+    descr: &parquet::schema::types::ColumnDescriptor,
+    tp: &DataType,
+    predicates: &[EarlyPredicate],
+) -> bool {
+    let (min, max) = page_bounds(bounds, idx, descr, tp);
+    let usable_bounds = min.zip(max).filter(|(lo, hi)| {
+        matches!(
+            lo.sql_partial_cmp(hi),
+            Some(Ordering::Less | Ordering::Equal)
+        )
+    });
+    let nan_count = bounds
+        .nan_counts()
+        .filter(|nc| nc.len() as u64 == bounds.num_pages())
+        .and_then(|nc| nc.get(idx).copied())
+        .filter(|&c| c >= 0);
+    predicates.iter().all(|p| {
+        page_may_match(
+            p,
+            bounds.is_null_page(idx),
+            bounds.null_count(idx),
+            nan_count,
+            tp,
+            usable_bounds.as_ref(),
+        )
+    })
 }
 
 fn page_bounds(
@@ -685,7 +768,7 @@ mod tests {
         .unwrap();
         let plan = |filter: RuntimeFilter| {
             let predicates = vec![(0, vec![EarlyPredicate::Runtime(filter)])];
-            file.plan_pages(0, &[0], &predicates, None, CoalesceOptions::default())
+            file.plan_pages(0, &[0], &predicates, None, CoalesceOptions::default(), None)
                 .unwrap()
         };
         let decimal = DataType::Decimal(10, 2);

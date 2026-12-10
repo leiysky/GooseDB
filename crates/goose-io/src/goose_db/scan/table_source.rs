@@ -620,6 +620,7 @@ impl TableSource for GooseTableSource {
                         file_len: self.data_end,
                         cols: plan_cols,
                         morsel_count,
+                        ..Default::default()
                     });
                     Some(id)
                 }
