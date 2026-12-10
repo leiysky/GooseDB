@@ -65,6 +65,10 @@ r*(B/c) = 1 / (1 − (B/c) / R_codec)      (only solvable when B/c < R_codec)
 
 That bottom row hides a neat boundary. Once `B/c` passes `R_codec` (475 MB/s/core), someone could hand you a magic compressor that shrinks every frame to zero bytes and, as long as it costs as much CPU as LZ4, it would still be a losing trade on `c7gn.2xlarge` and `i8g.large`.
 
+<ShuffleBreakevenWidget>
+Breakeven phase diagram: effective per-core bandwidth <code>B/c</code> versus minimum break-even ratio <code>r*</code>. Compression wins in the blue region above the curve and loses below it or past the vertical zero-byte wall (<code>R_codec</code>). Switch codecs or hover/scrub any point on the plot to inspect the tipping point.
+</ShuffleBreakevenWidget>
+
 One common objection is worth answering inline: what about compressing in parallel across multiple threads? That depends on whether the node has idle cores. Parallel compression breaks the 636 MB/s single-core send cap and trims per-batch latency — our workers already compress across edges concurrently — but it doesn't conjure extra core-seconds out of thin air. When the CPU is busy, total codec core-seconds are conserved and the inequality already accounts for all c cores; more threads just mean more threads competing with operators for the same time slices. Conversely, when a slow link or slow disk leaves cores idle, parallel compression drops into spare cycles at almost zero wall-clock cost, flipping the trade immediately.
 
 Check the Amdahl ceiling against our opening four-node `i8g.xlarge` run and the arithmetic holds up. Uncompressed, the four nodes sent 64.37 GB over the wire; always-on LZ4 cut that to 26.70 GB, saving `(64.37 − 26.70) / 4 ≈ 9.42 GB` per node. Even if 100% of those bytes sat exposed on the critical path of a 1,241 MB/s link, they could save at most `9,420 / 1,241 ≈ 7.6 s`. Meanwhile, the codec burned `105.96 + 35.86 = 141.82` extra core-s, which spread perfectly across 16 cores is `141.82 / 16 ≈ 8.9 s`. Even the idealized model predicts a `8.9 − 7.6 = 1.3 s` net penalty, and reality came in at 10.96 s — because on a 10G link most network transfer overlaps with compute anyway, leaving much of that 7.6 s off the critical path while the 141.82 core-s come straight out of operator CPU.
@@ -107,6 +111,10 @@ Adaptive mode beat Off by 12.18 s (−15.4%) and beat Always-On by another 3.83 
 
 DS04 and DS11 make the sharpest case. Because DS04 compresses poorly (1.84×), Always-On actually ran slower than Off (6.05 s vs. 5.63 s) — the CPU wasted on the three fast nodes outweighed the bytes saved on the one slow node. Adaptive compressed only the slow edges and finished in 5.50 s, beating both. DS11 did the exact same thing: Off 3.63 s, Always-On 3.70 s, adaptive 3.48 s. And on the heaviest query, DS67, adaptive dropped time from 14.71 s (Off) and 13.59 s (Always-On) down to 12.47 s — dragging a 2.33 Gbps crippled node across two AZs and still matching our healthy same-AZ four-node cluster (12.53 s).
 
+<ShuffleQuerySplitWidget>
+Per-query evidence on both sides of the tipping point: the default 2+2 cross-AZ view (1×2.33G + 3×10G) highlights DS04 (+7.4% → −2.4%) and DS11 (+1.8% → −4.1%) flipping from regressions to wins alongside 10/11 double-wins; switch to 38G <code>c7gn</code> warm cache to see Always-On slow 8/8 queries while Auto stays flat at 0.00 core-s.
+</ShuffleQuerySplitWidget>
+
 The design sounds like fifty lines of code: each worker tracks effective throughput per peer, sends raw on fast edges, and switches on LZ4 on slow ones. Easy enough so far? In practice we walked straight into two symmetric traps.
 
 ### Trap 1: misclassifying a fast link as slow
@@ -130,6 +138,10 @@ Here are all five live AWS clusters side by side. Every run uses the exact same 
 | `2 × i8g.2xlarge` same-AZ (8 cores/node) | 11.91 Gbps (50% loopback) | 11 heavy | 73.53 s | 84.80 s (+15.3%) | **76.64 s** (−9.6% vs. Always) | 9.52 (−82.2% vs. Always) |
 | `4 × i8g.xlarge` 2+2 cross-AZ | 1×2.33G (73) + 3×10G (310) | 11 heavy | 79.27 s | 70.92 s (−10.5%) | **67.09 s** (−15.4% / −5.4%) | 29.76 (−51.8% vs. Always) |
 | `2 × c7gn.2xlarge` warm cache (8 cores/node) | 37.70 Gbps (589 MB/s/core) | 8 heavy (0 disk) | 50.26 s | 61.00 s (+21.4%) | **49.67 s** (−18.6% vs. Always) | 0.00 (100% off) |
+
+<ShuffleTrendWidget>
+All five live AWS clusters ordered by effective per-core bandwidth: once past the 279 MB/s/core tipping point, Always-On LZ4 (orange) flips from −10.5% into +4.2% to +21.4% regressions, while Auto (blue) tracks the lower envelope (−15.4% on the mixed cluster, flat around 0% on fast links). Toggle to Compress CPU to compare the compute bill.
+</ShuffleTrendWidget>
 
 Scan down the table by per-core bandwidth and the simple model tracks reality right across the spectrum.
 

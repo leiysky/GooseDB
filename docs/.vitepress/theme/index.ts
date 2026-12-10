@@ -33,6 +33,9 @@ import PrefetchTimelineWidget from './components/blog/PrefetchTimelineWidget.vue
 import PrologueFormatsWidget from './components/blog/PrologueFormatsWidget.vue'
 import PrologueScaleWidget from './components/blog/PrologueScaleWidget.vue'
 import PrologueTimelineWidget from './components/blog/PrologueTimelineWidget.vue'
+import ShuffleBreakevenWidget from './components/blog/ShuffleBreakevenWidget.vue'
+import ShuffleQuerySplitWidget from './components/blog/ShuffleQuerySplitWidget.vue'
+import ShuffleTrendWidget from './components/blog/ShuffleTrendWidget.vue'
 import ThreadHeatWidget from './components/blog/ThreadHeatWidget.vue'
 import Layout from './Layout.vue'
 import './style.css'
@@ -61,5 +64,8 @@ export default {
     app.component('PerfRatioWidget', PerfRatioWidget)
     app.component('PerfWorkWidget', PerfWorkWidget)
     app.component('PerfMemoryWidget', PerfMemoryWidget)
+    app.component('ShuffleBreakevenWidget', ShuffleBreakevenWidget)
+    app.component('ShuffleTrendWidget', ShuffleTrendWidget)
+    app.component('ShuffleQuerySplitWidget', ShuffleQuerySplitWidget)
   },
 } satisfies Theme
