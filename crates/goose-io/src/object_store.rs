@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::BufReader;
@@ -173,6 +174,18 @@ where
     block_on_with_deadline(goose_vector::QueryDeadline::after_ms(Some(15_000)), fut)
 }
 
+thread_local! {
+    static IN_BLOCK_ON_IO: Cell<bool> = const { Cell::new(false) };
+}
+
+struct BlockOnIoGuard(bool);
+
+impl Drop for BlockOnIoGuard {
+    fn drop(&mut self) {
+        IN_BLOCK_ON_IO.set(self.0);
+    }
+}
+
 fn block_on_with_deadline<F: Future + Send>(
     deadline: goose_vector::QueryDeadline,
     fut: F,
@@ -181,15 +194,36 @@ where
     F::Output: Send,
 {
     let fut = scope_io(deadline, fut);
+    let run_on_scoped_thread = move |fut| {
+        let runtime = io_runtime();
+        let join = move || {
+            std::thread::scope(|s| match s.spawn(|| runtime.block_on(fut)).join() {
+                Ok(out) => out,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread =>
+            {
+                tokio::task::block_in_place(join)
+            }
+            _ => join(),
+        }
+    };
+    // Avoid re-entering `block_on` on the same OS thread: Tokio's `CachedParkThread`
+    // shares a thread-local parker token, so a nested `block_on` that yields `Pending`
+    // can consume the outer future's `NOTIFIED` wakeup and stall the outer `block_on`.
+    if IN_BLOCK_ON_IO.get() {
+        return run_on_scoped_thread(fut);
+    }
+    let _guard = BlockOnIoGuard(IN_BLOCK_ON_IO.replace(true));
     match tokio::runtime::Handle::try_current() {
         Err(_) => io_runtime().block_on(fut),
         Ok(handle) if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
             tokio::task::block_in_place(|| handle.block_on(fut))
         }
-        Ok(_) => {
-            let runtime = io_runtime();
-            std::thread::scope(|s| s.spawn(|| runtime.block_on(fut)).join().unwrap())
-        }
+        Ok(_) => run_on_scoped_thread(fut),
     }
 }
 
@@ -851,10 +885,24 @@ pub trait ObjectStore: Send + Sync {
         Ok(())
     }
 
+    /// Async counterpart to [`ObjectStore::authorize_read`] for callers already running on
+    /// an async runtime so workload credential refreshes never invoke blocking runtime bridges.
+    fn authorize_read_async<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<(), IoError>> {
+        Box::pin(async move { self.authorize_read(key) })
+    }
+
     /// Authorizes a cached read and returns the namespace associated with that decision.
     fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
         self.authorize_read(key)?;
         Ok(self.cache_namespace(key))
+    }
+
+    /// Async counterpart to [`ObjectStore::authorized_cache_namespace`] for async store paths.
+    fn authorized_cache_namespace_async<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<String>, IoError>> {
+        Box::pin(async move { self.authorized_cache_namespace(key) })
     }
 
     /// Maximum age of a successful version probe that can be reused by a cache.
@@ -1048,7 +1096,7 @@ pub trait ObjectStore: Send + Sync {
         expected: ObjectReadMetadata,
     ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
         Box::pin(async move {
-            self.authorize_read(key)?;
+            self.authorize_read_async(key).await?;
             verify_pinned_ranges(ranges, expected)?;
             verify_pinned_metadata(self.file_metadata(key).await, expected)?;
             let result = self

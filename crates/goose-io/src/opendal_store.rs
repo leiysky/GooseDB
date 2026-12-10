@@ -675,10 +675,29 @@ impl OpenDalObjectStore {
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing(key)?;
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref())
+    }
+
+    async fn resolve_target_async(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
+        self.credentials.location_policy().check_read_path(key)?;
+        let parsed = parse_location(key)?;
+        // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
+        // expired or out-of-prefix locations whenever scoped credentials are configured,
+        // eliminating both confused-deputy fallback and clock TOCTOU.
+        let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref())
+    }
+
+    fn resolve_target_with_cred(
+        &self,
+        key: &str,
+        parsed: ParsedLocation,
+        resolved_cred: Option<&(ScopedGrant, Option<i64>)>,
+    ) -> exn::Result<ResolvedTarget, IoError> {
         if let ParsedScheme::HttpDirect { url } = parsed.scheme {
             return Ok(ResolvedTarget::HttpDirect(url));
         }
-        let (grant, cred_fingerprint, expiry) = match resolved_cred.as_deref() {
+        let (grant, cred_fingerprint, expiry) = match resolved_cred {
             Some((grant, expiry)) => (
                 Some(grant),
                 crate::credentials::grant_fingerprint(grant),
@@ -803,7 +822,7 @@ impl OpenDalObjectStore {
             &limits,
         )
         .await;
-        self.credentials.lookup_location_now(url)?;
+        self.credentials.lookup_location_now_async(url).await?;
         permit.transferred(0);
         Ok(permit)
     }
@@ -824,12 +843,12 @@ impl OpenDalObjectStore {
         })
     }
 
-    fn open_dal_target(
+    async fn open_dal_target_async(
         &self,
         key: &str,
         http_direct_err: impl FnOnce() -> String,
     ) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        match self.resolve_target(key)? {
+        match self.resolve_target_async(key).await? {
             ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
             ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
         }
@@ -927,7 +946,7 @@ impl OpenDalObjectStore {
         if limit == 0 {
             return Ok(None);
         }
-        self.authorize_read(key)?;
+        self.authorize_read_async(key).await?;
         // Plain HTTP keys are normalized and escaped by OpenDAL. Use its normal
         // path whenever the original URL could identify a different resource.
         let parsed = parse_location(key)?;
@@ -1028,12 +1047,14 @@ impl OpenDalObjectStore {
     ) -> exn::Result<Vec<ListedEntry>, IoError> {
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(prefix_uri, 0).await?;
-            let (op, parsed) = self.open_dal_target(prefix_uri, || {
-                format!(
-                    "Cannot list directory prefix on query-bearing HTTP URL '{}'",
-                    redact_uri(prefix_uri)
-                )
-            })?;
+            let (op, parsed) = self
+                .open_dal_target_async(prefix_uri, || {
+                    format!(
+                        "Cannot list directory prefix on query-bearing HTTP URL '{}'",
+                        redact_uri(prefix_uri)
+                    )
+                })
+                .await?;
             let mut prefix = parsed.rel_key;
             if !prefix.is_empty() && !prefix.ends_with('/') {
                 prefix.push('/');
@@ -1098,8 +1119,9 @@ impl OpenDalObjectStore {
         concurrent: usize,
     ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
-        let (op, parsed) =
-            self.open_dal_target(key, || "Cannot write shuffle to a query-bearing URL".into())?;
+        let (op, parsed) = self
+            .open_dal_target_async(key, || "Cannot write shuffle to a query-bearing URL".into())
+            .await?;
         before_deadline(io_deadline(), async {
             op.writer_with(&parsed.rel_key)
                 .chunk(part_bytes)
@@ -1123,7 +1145,7 @@ impl OpenDalObjectStore {
             }
             let end = u64::try_from(max_len)
                 .map_err(|_| IoError::data_corruption("Prefix read length overflow"))?;
-            match self.resolve_target(key)? {
+            match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(_) => {
                     let file_len = self.file_len(key).await?;
                     let want = usize::try_from(file_len).unwrap_or(usize::MAX).min(max_len);
@@ -1186,7 +1208,7 @@ impl OpenDalObjectStore {
         key: &str,
         len: usize,
     ) -> exn::Result<Option<crate::io_scheduler::ObjectIoPermit>, IoError> {
-        let _grant = self.credentials.lookup_location_now(key)?;
+        let _grant = self.credentials.lookup_location_now_async(key).await?;
         before_deadline(io_deadline(), self.admit_file(key, len as u64)).await
     }
 
@@ -1211,7 +1233,7 @@ impl OpenDalObjectStore {
         let staging = format!("{key}.pending");
         self.write_buffer(&staging, bytes).await?;
         self.credentials.location_policy().check_write_path(key)?;
-        let _grant = self.credentials.lookup_location_now(key)?;
+        let _grant = self.credentials.lookup_location_now_async(key).await?;
         let _slot = self.admit_file(key, 0).await?;
         let target = local_path_from_location(key)?;
         tokio::fs::rename(local_path_from_location(&staging)?, &target)
@@ -1229,12 +1251,14 @@ impl OpenDalObjectStore {
         let _invalidate = InvalidateCacheLease::Object(key);
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, bytes.len() as u64).await?;
-            let (op, parsed) = self.open_dal_target(key, || {
-                format!(
-                    "Cannot write to query-bearing HTTP URL '{}'",
-                    redact_uri(key)
-                )
-            })?;
+            let (op, parsed) = self
+                .open_dal_target_async(key, || {
+                    format!(
+                        "Cannot write to query-bearing HTTP URL '{}'",
+                        redact_uri(key)
+                    )
+                })
+                .await?;
             op.write(&parsed.rel_key, bytes)
                 .await
                 .map_err(|e| map_opendal_error(e, "write", key))?;
@@ -1258,12 +1282,14 @@ impl OpenDalObjectStore {
         before_deadline(io_deadline(), async {
             let bytes = bytes.into();
             let _transfer = self.admit_file(key, bytes.len() as u64).await?;
-            let (op, parsed) = self.open_dal_target(key, || {
-                format!(
-                    "Cannot conditionally write to query-bearing HTTP URL '{}'",
-                    redact_uri(key)
-                )
-            })?;
+            let (op, parsed) = self
+                .open_dal_target_async(key, || {
+                    format!(
+                        "Cannot conditionally write to query-bearing HTTP URL '{}'",
+                        redact_uri(key)
+                    )
+                })
+                .await?;
             if matches!(parsed.scheme, ParsedScheme::Fs) {
                 let path = PathBuf::from("/").join(&parsed.rel_key);
                 if let Some(parent) = path.parent() {
@@ -1304,7 +1330,7 @@ impl OpenDalObjectStore {
 
     /// Returns the ETag required to publish a new generation without losing another write.
     pub(crate) async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
-        let (op, parsed) = self.conditional_target(key)?;
+        let (op, parsed) = self.conditional_target_async(key).await?;
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, 0).await?;
             match op.stat(&parsed.rel_key).await {
@@ -1319,7 +1345,7 @@ impl OpenDalObjectStore {
     }
 
     pub(crate) async fn read_if_match(&self, key: &str, etag: &str) -> exn::Result<Bytes, IoError> {
-        let (op, parsed) = self.conditional_target(key)?;
+        let (op, parsed) = self.conditional_target_async(key).await?;
         let result = before_deadline(io_deadline(), async {
             let mut transfer = self.admit_file(key, 0).await?;
             let data = op
@@ -1352,7 +1378,7 @@ impl OpenDalObjectStore {
     ) -> exn::Result<(), IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let _invalidate = InvalidateCacheLease::Object(key);
-        let (op, parsed) = self.conditional_target(key)?;
+        let (op, parsed) = self.conditional_target_async(key).await?;
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, data.len() as u64).await?;
             op.write_with(&parsed.rel_key, data)
@@ -1364,10 +1390,14 @@ impl OpenDalObjectStore {
         .await
     }
 
-    fn conditional_target(&self, key: &str) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        self.open_dal_target(key, || {
+    async fn conditional_target_async(
+        &self,
+        key: &str,
+    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
+        self.open_dal_target_async(key, || {
             "Goose object writes require a writable object store URL".to_owned()
         })
+        .await
     }
 
     /// Deletes a single object at `key`.
@@ -1379,9 +1409,11 @@ impl OpenDalObjectStore {
         let _invalidate = InvalidateCacheLease::Object(key);
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, 0).await?;
-            let (op, parsed) = self.open_dal_target(key, || {
-                format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key))
-            })?;
+            let (op, parsed) = self
+                .open_dal_target_async(key, || {
+                    format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key))
+                })
+                .await?;
             op.delete(&parsed.rel_key)
                 .await
                 .map_err(|e| map_opendal_error(e, "delete", key))?;
@@ -1398,10 +1430,13 @@ impl OpenDalObjectStore {
         if keys.is_empty() {
             return Ok(());
         }
-        let (op, parent) = self.open_dal_target(prefix, || "Invalid shuffle prefix".into())?;
+        let (op, parent) = self
+            .open_dal_target_async(prefix, || "Invalid shuffle prefix".into())
+            .await?;
         let fingerprint = self
             .credentials
-            .lookup_location_now(prefix)?
+            .lookup_location_now_async(prefix)
+            .await?
             .map(|(_, hash)| hash);
         let directory = format!("{}/", parent.rel_key.trim_end_matches('/'));
         for batch in keys.chunks(512) {
@@ -1414,7 +1449,8 @@ impl OpenDalObjectStore {
                 }
                 if self
                     .credentials
-                    .lookup_location_now(key)?
+                    .lookup_location_now_async(key)
+                    .await?
                     .map(|(_, hash)| hash)
                     == fingerprint
                 {
@@ -1440,7 +1476,7 @@ impl OpenDalObjectStore {
         self.credentials
             .location_policy()
             .check_write_path(prefix)?;
-        let _grant = self.credentials.lookup_location_now(prefix)?;
+        let _grant = self.credentials.lookup_location_now_async(prefix).await?;
         let _slot = self.admit_file(prefix, 0).await?;
         match tokio::fs::remove_dir_all(path).await {
             Ok(()) => Ok(()),
@@ -1472,7 +1508,7 @@ impl OpenDalObjectStore {
     pub async fn read_all(&self, key: &str) -> exn::Result<Bytes, IoError> {
         before_deadline(io_deadline(), async {
             let mut transfer = self.admit_file(key, 0).await?;
-            let bytes = match self.resolve_target(key)? {
+            let bytes = match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
                 ResolvedTarget::OpenDal(op, parsed, _) => {
                     let buf = op
@@ -1558,6 +1594,14 @@ impl ObjectStore for OpenDalObjectStore {
         Ok(())
     }
 
+    fn authorize_read_async<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<(), IoError>> {
+        Box::pin(async move {
+            self.credentials.location_policy().check_read_path(key)?;
+            self.credentials.lookup_location_now_async(key).await?;
+            Ok(())
+        })
+    }
+
     fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
         self.credentials.location_policy().check_read_path(key)?;
         let parsed = parse_location(key)?;
@@ -1566,6 +1610,21 @@ impl ObjectStore for OpenDalObjectStore {
             parsed.scheme,
             credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)),
         ))
+    }
+
+    fn authorized_cache_namespace_async<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<String>, IoError>> {
+        Box::pin(async move {
+            self.credentials.location_policy().check_read_path(key)?;
+            let parsed = parse_location(key)?;
+            let credential = self.credentials.lookup_location_now_async(key).await?;
+            Ok(self.namespace_for(
+                parsed.scheme,
+                credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)),
+            ))
+        })
     }
 
     fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {
@@ -1636,7 +1695,7 @@ impl ObjectStore for OpenDalObjectStore {
     ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
         Box::pin(before_deadline(io_deadline(), async move {
             let _transfer = self.admit_file(key, 0).await?;
-            match self.resolve_target(key)? {
+            match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(url) => {
                     let (length, version) = self.http_direct_head(&url).await?;
                     Ok(ObjectReadMetadata { length, version })
@@ -1671,7 +1730,7 @@ impl ObjectStore for OpenDalObjectStore {
             }
             let end = ByteRange::new(start, len).checked_end()?;
             let _transfer = self.admit_file(key, len as u64).await?;
-            match self.resolve_target(key)? {
+            match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(url) => {
                     self.http_direct_get(&url, Some((start, end))).await
                 }
@@ -1701,7 +1760,7 @@ impl ObjectStore for OpenDalObjectStore {
         _hint: crate::CacheHint,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(before_deadline(io_deadline(), async move {
-            match self.resolve_target(key)? {
+            match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
                 ResolvedTarget::OpenDal(op, parsed, _) => {
                     // Admission control needs a size, and asking for it here would be

@@ -991,3 +991,63 @@ fn staged_interleaved_pipeline_starts_stage2_before_slow_stage1_finishes() {
     assert_eq!(decoded_footers.load(Ordering::Relaxed), 12);
     assert!(stage2_started.load(Ordering::Relaxed) >= 4);
 }
+
+#[test]
+fn nested_block_on_io_preserves_outer_parker_wakeup() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::task::Context;
+    use std::task::Poll;
+
+    struct NestedBlockOnFuture {
+        polled: bool,
+        completed: Arc<AtomicBool>,
+    }
+
+    impl Future for NestedBlockOnFuture {
+        type Output = usize;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.completed.load(Ordering::Acquire) {
+                return Poll::Ready(42);
+            }
+            if !self.polled {
+                self.polled = true;
+                let waker = cx.waker().clone();
+                let completed = Arc::clone(&self.completed);
+                let (woke_tx, woke_rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    completed.store(true, Ordering::Release);
+                    waker.wake();
+                    let _ = woke_tx.send(());
+                });
+                // Ensure the outer `CURRENT_PARKER` token is set to NOTIFIED BEFORE
+                // the nested `block_on_io` runs on this same OS thread.
+                woke_rx.recv().unwrap();
+                let inner = block_on_io(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    7usize
+                });
+                assert_eq!(inner, 7);
+            }
+            Poll::Pending
+        }
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let out = block_on_io(NestedBlockOnFuture {
+            polled: false,
+            completed: Arc::new(AtomicBool::new(false)),
+        });
+        let _ = done_tx.send(out);
+    });
+
+    assert_eq!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("nested block_on_io must not steal outer parker wakeup"),
+        42
+    );
+}

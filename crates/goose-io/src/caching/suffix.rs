@@ -104,7 +104,7 @@ impl CachingObjectStore {
         key: &str,
         max_bytes: usize,
     ) -> exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError> {
-        let namespace = self.inner.authorized_cache_namespace(key)?;
+        let namespace = self.inner.authorized_cache_namespace_async(key).await?;
         let (leased, probe) = self.lease_probe(key, namespace.as_deref());
         let identity = probe
             .as_ref()
