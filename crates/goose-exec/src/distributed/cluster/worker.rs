@@ -118,7 +118,10 @@ impl WorkerState {
     fn job_stage_pool(&self, job_id: u64, requested: Option<u64>) -> Arc<MemoryPool> {
         let limit = self.stage_limit(requested);
         match self.inbox.job_spill_arbiter(job_id, limit) {
-            Some(arbiter) => self.memory.child_with_arbiter(limit, arbiter),
+            Some(arbiter) => {
+                self.retained.set_job_arbiter(job_id, arbiter.clone());
+                self.memory.child_with_arbiter(limit, arbiter)
+            }
             None => self.memory.child(limit),
         }
     }

@@ -25,11 +25,14 @@ use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 
 use super::DistributedError;
 use crate::distributed::protocol::ChunkPayload;
+use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::spill_arbiter::SpillArbiter;
 
 /// Maximum number of concurrent coalesced spill files per producer attempt (single digits per
 /// worker per exchange, aligned with 1 file per downstream consumer worker up to 8).
@@ -242,6 +245,7 @@ pub(crate) struct RetainedFrames {
     pool: Arc<MemoryPool>,
     force_spill: bool,
     jobs: Mutex<HashMap<u64, JobFrames>>,
+    job_arbiters: Mutex<HashMap<u64, Arc<SpillArbiter>>>,
     replays: Arc<Replays>,
 }
 
@@ -289,8 +293,19 @@ impl RetainedFrames {
             pool,
             force_spill,
             jobs: Mutex::default(),
+            job_arbiters: Mutex::default(),
             replays: Arc::default(),
         }
+    }
+
+    /// Registers a job's spill arbiter so cold replay and lazy wire encoding can spill
+    /// stateful operators of that job when the worker's root memory pool is tight.
+    pub(super) fn set_job_arbiter(&self, job: u64, arbiter: Arc<SpillArbiter>) {
+        self.job_arbiters.lock().insert(job, arbiter);
+    }
+
+    fn job_arbiter(&self, job: u64) -> Option<Arc<SpillArbiter>> {
+        self.job_arbiters.lock().get(&job).cloned()
     }
 
     pub(super) fn begin_attempt<'a>(
@@ -314,6 +329,7 @@ impl RetainedFrames {
 
     pub(super) fn clear(&self, job: u64) {
         self.jobs.lock().remove(&job);
+        self.job_arbiters.lock().remove(&job);
     }
 
     /// Releases every frame of a producer attempt that never published its completion record.
@@ -482,6 +498,36 @@ impl RetainedFrames {
         )
     }
 
+    fn is_frame_cancelled(&self, job: u64, key: FrameKey, frame: &Arc<Frame>) -> bool {
+        self.jobs
+            .lock()
+            .get(&job)
+            .and_then(|frames| frames.get(&key))
+            .is_none_or(|current| !Arc::ptr_eq(current, frame))
+            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+    }
+
+    fn retry_job_reservation<T>(
+        &self,
+        job: u64,
+        key: FrameKey,
+        frame: &Arc<Frame>,
+        mut op: impl FnMut() -> exn::Result<T, ExecError>,
+    ) -> Result<T, DistributedError> {
+        let Some(arbiter) = self.job_arbiter(job) else {
+            return op().map_err(|e| DistributedError::from_exec_value(&e));
+        };
+        let check_cancelled = || {
+            if self.is_frame_cancelled(job, key, frame) {
+                exn::bail!(ExecError::cancelled("Retained replay cancelled"));
+            }
+            Ok(())
+        };
+        arbiter
+            .retry(op, check_cancelled)
+            .map_err(|e| DistributedError::from_exec_value(&e))
+    }
+
     fn reserve_replay(
         &self,
         job: u64,
@@ -492,18 +538,36 @@ impl RetainedFrames {
         let mut users = self.replays.users.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "RetainedReplay");
         loop {
-            if self
-                .jobs
-                .lock()
-                .get(&job)
-                .and_then(|frames| frames.get(&key))
-                .is_none_or(|current| !Arc::ptr_eq(current, frame))
-                || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-            {
+            if self.is_frame_cancelled(job, key, frame) {
                 return Err(DistributedError::cancelled("Retained replay cancelled"));
             }
             match memory.try_grow(peak) {
                 Ok(()) => {
+                    *users += 1;
+                    return Ok(ReplayLease {
+                        memory,
+                        replays: self.replays.clone(),
+                    });
+                }
+                Err(e) if *users == 0 && peak <= self.pool.limit_bytes() => {
+                    let Some(arbiter) = self.job_arbiter(job) else {
+                        return Err(DistributedError::from_exec_value(&e));
+                    };
+                    let check_cancelled = || {
+                        if self.is_frame_cancelled(job, key, frame) {
+                            exn::bail!(ExecError::cancelled("Retained replay cancelled"));
+                        }
+                        Ok(())
+                    };
+                    // Release `users` before arbitrating spills so concurrent replays are never
+                    // blocked behind spill I/O and no lock is held across consumer spill callbacks.
+                    let retry_res = MutexGuard::unlocked(&mut users, || {
+                        arbiter.retry(|| memory.try_grow(peak), check_cancelled)
+                    });
+                    retry_res.map_err(|err| DistributedError::from_exec_value(&err))?;
+                    if self.is_frame_cancelled(job, key, frame) {
+                        return Err(DistributedError::cancelled("Retained replay cancelled"));
+                    }
                     *users += 1;
                     return Ok(ReplayLease {
                         memory,
@@ -576,10 +640,25 @@ impl RetainedFrames {
                             ],
                         );
                     }
-                    wire_charge
-                        .lock()
-                        .try_resize(bytes.capacity())
-                        .map_err(|e| DistributedError::from_exec_value(&e))?;
+                    let capacity = bytes.capacity();
+                    let resized = wire_charge.lock().try_resize(capacity);
+                    if let Err(err) = resized {
+                        if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                            MutexGuard::unlocked(&mut cached, || {
+                                self.retry_job_reservation(job, key, &frame, || {
+                                    wire_charge.lock().try_resize(capacity)
+                                })
+                            })?;
+                            if let Some(existing) = cached.as_ref() {
+                                return Ok(Some(ChunkPayload::from_owner(ChargedPayload {
+                                    bytes: existing.clone(),
+                                    _reservation: wire_charge.clone(),
+                                })));
+                            }
+                        } else {
+                            return Err(DistributedError::from_exec_value(&err));
+                        }
+                    }
                     *cached = Some(bytes.clone());
                     bytes
                 };
@@ -608,10 +687,10 @@ impl RetainedFrames {
                         "Invalid retained shuffle frame length",
                     ));
                 }
-                reservation
-                    .memory
-                    .try_resize(bytes.capacity())
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                let capacity = bytes.capacity();
+                self.retry_job_reservation(job, key, &frame, || {
+                    reservation.memory.try_resize(capacity)
+                })?;
                 Ok(Some(ChunkPayload::from_owner(ChargedPayload {
                     bytes: Arc::new(bytes),
                     _reservation: reservation,
@@ -760,7 +839,17 @@ impl RetainedFrames {
                 i = end;
                 continue;
             }
-            let mut lease = self.reserve_replay(job, keys[i], first_frame, peak)?;
+            let mut lease = match self.reserve_replay(job, keys[i], first_frame, peak) {
+                Ok(lease) => lease,
+                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                    for &k in &keys[i..end] {
+                        out.push(self.read_profiled(job, k, peer)?);
+                    }
+                    i = end;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let spans = first_reader
                 .read_wire_chunks(&indices)
                 .map_err(|e| DistributedError::from_io_value(&e))?;
@@ -773,8 +862,10 @@ impl RetainedFrames {
             let mut len_iter = expected_lens.into_iter();
             for span in spans {
                 let mut res = MemoryReservation::new(Some(self.pool.clone()), "RetainedReplay");
-                res.take_charge(&mut lease.memory, span.bytes.capacity())
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                let cap = span.bytes.capacity();
+                self.retry_job_reservation(job, keys[i], first_frame, || {
+                    res.take_charge(&mut lease.memory, cap)
+                })?;
                 let owned = Arc::new(OwnedSpan {
                     bytes: span.bytes,
                     _reservation: res,
@@ -1264,5 +1355,81 @@ mod tests {
         drop(spill);
         drop(disk);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retained_replay_spills_registered_job_operator_instead_of_failing() {
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+        use goose_vector::Vector;
+
+        use crate::metrics::OperatorMetrics;
+        use crate::operators::hash_join::spill::GraceBuildCollector;
+        use crate::spill_arbiter::SpillConsumer;
+
+        const LIMIT: usize = 512 << 10;
+        let root_dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root_dir));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        let root_pool = MemoryPool::new(LIMIT);
+        let shuffle_pool = root_pool.child(LIMIT);
+        let store = RetainedFrames::new_with_force_spill(shuffle_pool, true);
+        let cancelled = AtomicBool::new(false);
+
+        let writer = store.begin_attempt(1, 7, 1, Some(spill.clone()), &cancelled);
+        for seq in 0..3u64 {
+            let mut payload = vec![0xCD; 24 * 1024];
+            payload[..8].copy_from_slice(&seq.to_le_bytes());
+            writer.write(0, 0, seq, Arc::new(payload)).unwrap();
+        }
+        writer.seal().unwrap();
+
+        let arbiter = Arc::new(SpillArbiter::new(LIMIT));
+        store.set_job_arbiter(1, arbiter.clone());
+        let exec_pool = MemoryPool::for_execution(
+            Some(&root_pool.child_with_arbiter(LIMIT, arbiter.clone())),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let collector = Arc::new(GraceBuildCollector::new(
+            vec![goose_ir::col("x")],
+            spill.clone(),
+            OperatorMetrics::new_arc(),
+            Some(exec_pool.clone()),
+            1,
+            1,
+        ));
+        let registration = exec_pool.spill_arbiter.register(&collector);
+        let mut next = 1i64;
+        while root_pool.available_bytes() >= 32 * 1024 {
+            let vals: Vec<_> = (next..next + 512).map(ScalarValue::Int64).collect();
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+                )],
+            )
+            .unwrap();
+            collector.ingest_batch(batch).unwrap();
+            next += 512;
+        }
+        assert!(collector.reclaimable_bytes() > LIMIT / 2);
+        let spilled_before = disk.bytes_spilled();
+
+        let keys: Vec<FrameKey> = (0..3u64).map(|s| (7, 0, s)).collect();
+        let batch = store.read_batch(1, &keys).unwrap();
+        assert_eq!(batch.len(), 3);
+        for (i, item) in batch.iter().enumerate() {
+            let bytes = item.as_ref().expect("replayed frame");
+            assert_eq!(&bytes[..8], &(i as u64).to_le_bytes());
+            assert_eq!(bytes.len(), 24 * 1024);
+        }
+        assert!(disk.bytes_spilled() > spilled_before);
+        drop((batch, registration, collector));
+        store.clear(1);
+        assert_eq!(root_pool.reserved_bytes(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 }
