@@ -325,6 +325,7 @@ fn integer_filter(
                 slot,
                 base: min,
                 max,
+                is_bloom: false,
                 words: Arc::new(words),
             },
         )));
@@ -409,6 +410,7 @@ fn integer_filter(
             slot,
             base: min,
             max,
+            is_bloom: true,
             words: Arc::new(words),
         },
     )))

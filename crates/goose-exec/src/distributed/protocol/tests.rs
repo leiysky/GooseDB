@@ -466,7 +466,7 @@ mod scan_projection_tests {
                 schema: Schema::new(vec![Field::new("a", DataType::Int64, false)]),
                 projection: Some(vec![3]),
                 filters: vec![],
-                key_set: None,
+                key_sets: Vec::new(),
                 limit: None,
             },
         };
@@ -937,7 +937,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             "t",
             Schema::new(vec![Field::new("k", DataType::Int64, true)]),
         );
-        spec.key_set = range.into_scan_set(0);
+        spec.key_sets.extend(range.into_scan_set(0));
         let mut wire = BufWriter::new();
         encode_physical_plan(&mut wire, &PhysicalPlan::Scan { spec });
         let PhysicalPlan::Scan { spec } =
@@ -947,7 +947,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         };
         let rf = goose_vector::RuntimeFilter::from_exchange_keys(
             spec.schema.field(0),
-            spec.key_set.as_deref().unwrap(),
+            &spec.key_sets[0],
         );
         let keys = goose_vector::Vector::from_scalars(
             &DataType::Int64,
@@ -1004,10 +1004,18 @@ fn worker_open_encodes_read_caps_only_when_configured() {
 
 #[test]
 fn key_range_max_words_scales_to_multi_million_keys_and_trims_exact_spans() {
-    assert_eq!(KeyRange::MAX_WORDS, 1 << 20);
-    assert_eq!(KeyRange::capacity(Some(15_000_000.0)), KeyRange::MAX_WORDS);
+    assert_eq!(KeyRange::MAX_WORDS, 1 << 24);
+    assert_eq!(KeyRange::capacity(Some(146_000_000.0)), KeyRange::MAX_WORDS);
+    for rows in [67_108_864.0, 1e12, f64::MAX] {
+        assert_eq!(KeyRange::capacity(Some(rows)), KeyRange::MAX_WORDS);
+    }
     // Small builds still allocate proportionally, not MAX_WORDS.
     assert!(KeyRange::capacity(Some(1_000.0)) < 1024);
+    assert_eq!(
+        KeyRange::capacity(Some(-1.0)),
+        KeyRange::capacity(Some(0.0))
+    );
+    assert!((1..40).all(|e| KeyRange::capacity(Some((1u64 << e) as f64)).is_power_of_two()));
 
     // Exact span well below MAX_WORDS shrinks its backing vector when converted.
     let mut exact = KeyRange {
@@ -1611,5 +1619,174 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
             ScalarValue::Int64(2),
         ]]
     )
+    .is_err());
+}
+
+#[test]
+fn key_range_keeps_tens_of_millions_of_keys_below_bloom_saturation() {
+    // 32M distinct keys saturated the former 1M-word ring past the 75% cutoff.
+    const KEYS: i64 = 32_000_000;
+    let words = KeyRange::capacity(Some(KEYS as f64));
+    assert_eq!(words, 1 << 23);
+    let shared: Vec<std::sync::atomic::AtomicU64> = (0..words)
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
+    let key = |i: i64| i.wrapping_mul(7_919) + 1;
+    (0..KEYS).for_each(|i| KeyRange::insert_shared(&shared, key(i)));
+    let words: Vec<u64> = shared
+        .into_iter()
+        .map(std::sync::atomic::AtomicU64::into_inner)
+        .collect();
+    let ones: u64 = words.iter().map(|w| u64::from(w.count_ones())).sum();
+    assert!(ones * 2 < words.len() as u64 * 64, "{ones} bits set");
+    let range = KeyRange::from_shared(key(0), key(KEYS - 1), u64::MAX, words, None);
+    let set = range
+        .into_scan_set(0)
+        .expect("an unsaturated Bloom survives");
+    assert!(set.is_bloom);
+    assert_eq!(set.words.len(), 1 << 23);
+    let bloom = goose_vector::BloomFilter::from_blocks(set.words);
+    assert!((0..KEYS)
+        .step_by(997)
+        .all(|i| bloom.might_contain_hash(goose_ir::hash::hash_u64(key(i) as u64))));
+}
+
+#[test]
+fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    // A small observed span inside a large shared Bloom ring.
+    let keys: Vec<i64> = (1_000..1_400).step_by(7).collect();
+    let mut bloom = KeyRange {
+        words: vec![0; 1 << 15],
+        is_bloom: true,
+        ..Default::default()
+    };
+    let mut exact = KeyRange {
+        words: vec![0; 64],
+        ..Default::default()
+    };
+    for &k in &keys {
+        bloom.insert(k, None);
+        exact.insert(k * 2, None);
+    }
+    assert!(!exact.is_bloom);
+    let msg = WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: ExecutionProfileNode {
+            kind: ProfileOperatorKind::Other,
+            rf_meta: Default::default(),
+            operator: "source".into(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_ranges: vec![(0, bloom.clone()), (1, exact.clone())],
+            bucket_id: 0,
+            rows: keys.len() as u64,
+            bytes: 8,
+            digest: 0,
+            output: None,
+        }],
+    };
+    let WireMessage::StageResult {
+        mut bucket_stats, ..
+    } = WireMessage::decode(&msg.encode()).unwrap()
+    else {
+        unreachable!()
+    };
+    let ranges = std::mem::take(&mut bucket_stats[0].key_ranges);
+    assert_eq!(ranges, vec![(0, bloom), (1, exact)]);
+    let mut spec = TableScanSpec::new(
+        "t",
+        Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]),
+    );
+    for (slot, range) in ranges {
+        spec.key_sets.extend(range.into_scan_set(slot as usize));
+    }
+    assert_eq!(spec.key_sets.len(), 2);
+    assert!(spec.key_sets[0].is_bloom);
+    assert_eq!(spec.key_sets[0].words.len(), 1 << 15);
+    assert!(!spec.key_sets[1].is_bloom);
+    let mut wire = BufWriter::new();
+    encode_physical_plan(&mut wire, &PhysicalPlan::Scan { spec: spec.clone() });
+    let PhysicalPlan::Scan { spec: decoded } =
+        decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(decoded, spec);
+    for (set, ty, scale) in [
+        (&decoded.key_sets[0], DataType::Int64, 1),
+        (&decoded.key_sets[1], DataType::Int32, 2),
+    ] {
+        let rf =
+            goose_vector::RuntimeFilter::from_exchange_keys(decoded.schema.field(set.slot), set);
+        assert_eq!(rf.is_exact(), !set.is_bloom);
+        let values: Vec<_> = keys
+            .iter()
+            .map(|&k| match ty {
+                DataType::Int32 => ScalarValue::Int32((k * scale) as i32),
+                _ => ScalarValue::Int64(k * scale),
+            })
+            .collect();
+        let vector = goose_vector::Vector::from_scalars(&ty, &values).unwrap();
+        assert_eq!(rf.eval_on_vector(&vector, None).active_count(), keys.len());
+    }
+}
+
+#[test]
+fn scan_memberships_reject_excess_count_total_words_and_bad_bloom_rings() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScanKeySet;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    let width = KeyRange::MAX_FILTER_KEYS + 1;
+    let schema = Schema::new(
+        (0..width)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+            .collect(),
+    );
+    let set = |slot, is_bloom, words: usize| ScanKeySet {
+        slot,
+        base: 0,
+        max: 64 * words as i64 - 1,
+        is_bloom,
+        words: std::sync::Arc::new(vec![1; words]),
+    };
+    let roundtrip = |key_sets: Vec<ScanKeySet>| {
+        let mut spec = TableScanSpec::new("t", schema.clone());
+        spec.key_sets = key_sets;
+        let mut wire = BufWriter::new();
+        encode_physical_plan(&mut wire, &PhysicalPlan::Scan { spec });
+        decode_physical_plan(&mut BufReader::new(&wire.buf))
+    };
+    assert!(roundtrip((0..width - 1).map(|i| set(i, false, 2)).collect()).is_ok());
+    assert!(roundtrip((0..width).map(|i| set(i, false, 2)).collect()).is_err());
+    assert!(roundtrip(vec![set(0, false, 2), set(0, false, 2)]).is_err());
+    // A Bloom ring is any non-empty power of two, independent of its span.
+    let mut small_span = set(0, true, 1 << 10);
+    small_span.max = 200;
+    assert!(roundtrip(vec![small_span.clone()]).is_ok());
+    small_span.words = std::sync::Arc::new(vec![1; 3 << 8]);
+    assert!(roundtrip(vec![small_span]).is_err());
+    let half = KeyRange::MAX_WORDS / 2;
+    assert!(roundtrip(vec![set(0, true, half), set(1, true, half)]).is_ok());
+    assert!(roundtrip(vec![
+        set(0, true, half),
+        set(1, true, half),
+        set(2, true, 1)
+    ])
     .is_err());
 }

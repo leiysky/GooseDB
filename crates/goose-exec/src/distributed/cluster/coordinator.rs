@@ -56,6 +56,7 @@ use crate::distributed::protocol::KeyRange;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::shuffle::DIRECT_BLOOM_MIN_WORDS;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::spawn_rpc;
 use crate::distributed::transport::RpcAuthScope;
@@ -1345,11 +1346,15 @@ impl Coordinator {
             build_outgoing_exchange(eid, part.clone(), env.worker_addrs.to_vec(), env, false);
         if !filter_keys.is_empty() {
             let rows = crate::engine::estimated_filter_rows(input, env.stages.catalog);
-            let default_words = KeyRange::capacity(rows) as u32;
             out.filter_keys = filter_keys
                 .iter()
                 .map(|&(slot, want_membership)| {
-                    (slot, if want_membership { default_words } else { 0 })
+                    let words = if want_membership {
+                        key_words(input, slot, rows, env.stages.catalog)
+                    } else {
+                        0
+                    };
+                    (slot, words)
                 })
                 .collect();
         }
@@ -1732,7 +1737,8 @@ impl Coordinator {
                     super::join_filter::key_source_exchange(stage_plan, *slot as usize)
                 {
                     if let Some(source) = env.stages.completed_exchanges.lock().get(&eid) {
-                        *words = KeyRange::capacity(Some(source.total_rows as f64)) as u32;
+                        let rows = Some(source.total_rows as f64);
+                        *words = key_words(stage_plan, *slot, rows, env.stages.catalog);
                     }
                 }
             }
@@ -1757,9 +1763,23 @@ impl Coordinator {
                 env.config
                     .remote_stage_memory_limit_bytes
                     .unwrap_or(usize::MAX),
-            ) / 4
-                / env.config.num_drivers.max(1);
-            while total_words(&out.filter_keys).saturating_mul(8) > worker_budget
+            ) / 4;
+            // A large key is one Bloom shared by a worker's drivers. Each driver
+            // keeps its own copy of a small exact ring.
+            let drivers = env.config.num_drivers.max(1);
+            let worker_bytes = |keys: &[(u32, u32)]| -> usize {
+                keys.iter()
+                    .map(|&(_, w)| {
+                        let copies = if w as usize > DIRECT_BLOOM_MIN_WORDS {
+                            1
+                        } else {
+                            drivers
+                        };
+                        (w as usize).saturating_mul(8).saturating_mul(copies)
+                    })
+                    .fold(0, usize::saturating_add)
+            };
+            while worker_bytes(&out.filter_keys) > worker_budget
                 && shrink_largest(&mut out.filter_keys)
             {}
             // Each response can overlap its encoded frame. Merging two exact rings
@@ -2034,6 +2054,23 @@ fn parse_canonical_ip(addr: &str) -> Option<std::net::IpAddr> {
     addr.parse::<std::net::SocketAddr>()
         .ok()
         .map(|socket| socket.ip().to_canonical())
+}
+
+/// Membership words for one published key. Duplicate keys set no new bits, so the
+/// row estimate is capped by the key's distinct count where the plan derives one.
+fn key_words(
+    plan: &PhysicalPlan,
+    slot: u32,
+    rows: Option<f64>,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> u32 {
+    let ndv = plan
+        .schema()
+        .fields
+        .get(slot as usize)
+        .and_then(|field| crate::planner::cardinality::key_ndv(plan, &field.name, catalog));
+    let keys = rows.map(|rows| ndv.map_or(rows, |ndv| rows.min(ndv as f64)));
+    KeyRange::capacity(keys) as u32
 }
 
 fn loopback_endpoints(addrs: &[String]) -> bool {

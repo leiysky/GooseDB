@@ -1840,12 +1840,13 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
         })
     };
     let mut lookup = TableScanSpec::new("lookup", schema.clone());
-    lookup.key_set = Some(Box::new(ScanKeySet {
+    lookup.key_sets = vec![ScanKeySet {
         slot: 0,
         base: 0,
         max: 257,
+        is_bloom: false,
         words: Arc::new(vec![2, 0, 0, 0, 2]),
-    }));
+    }];
     let join = |lookup| PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: exchange(lookup, "v"),
@@ -2275,6 +2276,155 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
         "expected exact RF at 8w without filter_pool halving, got: {op}"
     );
     assert_eq!(scanned, 2);
+}
+
+#[test]
+fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::BinaryOp;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::TableScanSpec;
+
+    const WORKERS: usize = 4;
+    const LINEITEM_ROWS: i64 = 40_000;
+    const PARTS: i64 = 4_000;
+    const SUPPLIERS: i64 = 100;
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+    cfg.broadcast_threshold_bytes = 0;
+    let ints = |names: &[&str]| {
+        Schema::new(
+            names
+                .iter()
+                .map(|n| Field::new(*n, DataType::Int64, false))
+                .collect(),
+        )
+    };
+    let column = |values: Vec<i64>| {
+        values
+            .into_iter()
+            .map(ScalarValue::Int64)
+            .collect::<Vec<_>>()
+    };
+    let lineitem = ints(&["l_partkey", "l_suppkey"]);
+    let part = ints(&["p_partkey", "p_size"]);
+    let partsupp = ints(&["ps_partkey", "ps_suppkey"]);
+    let supp_of = |pk: i64, j: i64| (pk * 7 + j * 31) % SUPPLIERS;
+    let mut base = SessionContext::with_config(cfg.clone());
+    base.register_memory(
+        "lineitem",
+        lineitem.clone(),
+        vec![row_batch(
+            &lineitem,
+            &[
+                column((0..LINEITEM_ROWS).map(|i| (i * 13) % PARTS).collect()),
+                column((0..LINEITEM_ROWS).map(|i| i % SUPPLIERS).collect()),
+            ],
+        )],
+    );
+    base.register_memory(
+        "part",
+        part.clone(),
+        vec![row_batch(
+            &part,
+            &[
+                column((0..PARTS).collect()),
+                column((0..PARTS).map(|pk| pk % 50).collect()),
+            ],
+        )],
+    );
+    // Each part has four suppliers. The filtered parts are selective on the part
+    // key, while their suppliers still cover most of the supplier domain.
+    let (ps_part, ps_supp): (Vec<i64>, Vec<i64>) = (0..PARTS)
+        .flat_map(|pk| (0..4).map(move |j| (pk, supp_of(pk, j))))
+        .unzip();
+    base.register_memory(
+        "partsupp",
+        partsupp.clone(),
+        vec![row_batch(&partsupp, &[column(ps_part), column(ps_supp)])],
+    );
+    let exchange = |input: PhysicalPlan, key: &str| {
+        Box::new(PhysicalPlan::Exchange {
+            input: Box::new(input),
+            partitioning: Partitioning::Hash(vec![col(key)], WORKERS),
+        })
+    };
+    let scan = |name: &str, schema: &Schema| PhysicalPlan::Scan {
+        spec: TableScanSpec::new(name, schema.clone()),
+    };
+    // The left side is already partitioned on the part key by its own join, so only
+    // the filtered partsupp build has a top-level exchange.
+    let left = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: exchange(scan("lineitem", &lineitem), "l_partkey"),
+        right: exchange(scan("part", &part), "p_partkey"),
+        on: vec![(col("l_partkey"), col("p_partkey"))],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0, 1], vec![])),
+        schema: lineitem.clone(),
+    };
+    let build = PhysicalPlan::Filter {
+        input: Box::new(scan("partsupp", &partsupp)),
+        predicate: binary(
+            binary(col("ps_partkey"), BinaryOp::Mod, lit(100i64)),
+            BinaryOp::Eq,
+            lit(0i64),
+        ),
+    };
+    let plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(left),
+        right: exchange(build, "ps_partkey"),
+        on: vec![
+            (col("l_partkey"), col("ps_partkey")),
+            (col("l_suppkey"), col("ps_suppkey")),
+        ],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0, 1], vec![])),
+        schema: lineitem.clone(),
+    };
+    let mut expected: Vec<Vec<String>> = (0..LINEITEM_ROWS)
+        .map(|i| ((i * 13) % PARTS, i % SUPPLIERS))
+        .filter(|&(pk, sk)| pk % 100 == 0 && (0..4).any(|j| supp_of(pk, j) == sk))
+        .map(|(pk, sk)| vec![pk.to_string(), sk.to_string()])
+        .collect();
+    expected.sort();
+    assert!(!expected.is_empty());
+
+    let workers = TestWorkerCluster::start(WORKERS, &cfg);
+    let tcp = tcp_with_catalog(&base, &workers, WORKERS);
+    let (batches, profile) =
+        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+    let mut rows = format_rows(concat_batches_to_rows(Arc::new(lineitem), &batches).unwrap());
+    rows.sort();
+    assert_eq!(rows, expected);
+    fn scan_op(node: &goose_exec::ExecutionProfileNode) -> Option<String> {
+        if node.operator.contains("ScanExec (lineitem)") {
+            return Some(node.operator.clone());
+        }
+        node.children.iter().find_map(scan_op)
+    }
+    // The lineitem stage sends only the rows its scan keeps.
+    let (op, scanned) = profile
+        .exchange_profiles
+        .values()
+        .find_map(|stage| scan_op(stage).map(|op| (op, stage.metrics.rows_out)))
+        .expect("lineitem scan in profile");
+    // 40 of 4,000 parts pass. Without the right build's keys every row is scanned.
+    assert!(op.contains("l_partkey"), "{op}");
+    assert!(
+        scanned < LINEITEM_ROWS as u64 / 10,
+        "expected lineitem pruning, scanned {scanned} rows ({op})"
+    );
 }
 
 #[test]

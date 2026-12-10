@@ -194,7 +194,7 @@ pub(super) fn build_scan_source(
     mut runtime_filters: Vec<RuntimeFilter>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
-    if let Some(set) = spec.key_set.as_deref() {
+    for set in &spec.key_sets {
         let filter = RuntimeFilter::from_exchange_keys(spec.schema.field(set.slot), set);
         // Local join IDs start at one. Zero marks a completed exchange in scan feedback.
         runtime_filters.push(filter.with_producer_join_id(0).advisory());

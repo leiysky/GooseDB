@@ -118,6 +118,7 @@ impl Inputs {
         plan: &mut PhysicalPlan,
         outputs: &[Output],
         candidates: &HashMap<u64, usize>,
+        catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
     ) {
         if self.filter_edges.is_empty() && candidates.is_empty() {
             return;
@@ -128,6 +129,7 @@ impl Inputs {
             edges: &[FilterEdge],
             outputs: &[Output],
             candidates: &HashMap<u64, usize>,
+            catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
         ) {
             match p {
                 PhysicalPlan::Scan { spec } => {
@@ -136,7 +138,7 @@ impl Inputs {
                             if let Some((_, domain)) =
                                 domains.iter().find(|(slot, _)| *slot == edge.producer_slot)
                             {
-                                domain.attach_kind(spec, edge.column, edge.kind);
+                                domain.attach_kind(spec, edge.column, edge.kind, catalog);
                             }
                         }
                     }
@@ -149,10 +151,19 @@ impl Inputs {
                         *p = fragment.clone();
                     }
                 }
-                p => p.for_each_child_mut(|c| apply(c, ordinal, edges, outputs, candidates)),
+                p => {
+                    p.for_each_child_mut(|c| apply(c, ordinal, edges, outputs, candidates, catalog))
+                }
             }
         }
-        apply(plan, &mut 0, &self.filter_edges, outputs, candidates);
+        apply(
+            plan,
+            &mut 0,
+            &self.filter_edges,
+            outputs,
+            candidates,
+            catalog,
+        );
     }
 }
 
@@ -814,7 +825,12 @@ impl StageDag {
                                     .iter()
                                     .find(|(slot, _)| *slot == edge.producer_slot)
                                     .map(|(_, domain)| {
-                                        domain.attach_kind(&mut scan, edge.column, edge.kind);
+                                        domain.attach_kind(
+                                            &mut scan,
+                                            edge.column,
+                                            edge.kind,
+                                            env.stages.catalog,
+                                        );
                                         domain
                                     }),
                                 _ => None,
@@ -968,7 +984,7 @@ impl StageDag {
                 );
             },
         )?;
-        inputs.prepare(&mut root, &outputs, &inline);
+        inputs.prepare(&mut root, &outputs, &inline, env.stages.catalog);
         let mut pipeline = outputs.into_iter().find_map(|out| match out {
             Output::Pipeline(edge) => Some(edge),
             _ => None,
@@ -1192,7 +1208,9 @@ impl StageDag {
                         };
                         stage.pipeline = Some(edge);
                     }
-                    stage.inputs.prepare(&mut stage.plan, &outputs, inline);
+                    stage
+                        .inputs
+                        .prepare(&mut stage.plan, &outputs, inline, state.catalog);
                     if ready.is_empty() && running == 0 {
                         outputs[i] = execute(stage, enabled)?;
                         release(i, false, None, &mut ready);

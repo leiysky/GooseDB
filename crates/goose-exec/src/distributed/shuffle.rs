@@ -42,6 +42,13 @@ mod outbox;
 use outbox::Outbox;
 
 const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
+/// A membership above 128 KiB is one Bloom shared by every driver of a producer.
+/// Smaller ones stay per-driver exact rings that can still prune range gaps.
+pub(crate) const DIRECT_BLOOM_MIN_WORDS: usize = 16_384;
+/// A shared Bloom whose producer observed at most this many key values (apart
+/// from consecutive repeats) is rebuilt as an exact ring when their span fits,
+/// so a build that turns out tiny stays exact.
+pub(crate) const EXACT_REPLAY_KEYS: usize = 1_024;
 // Wire input, inflated frames and mounted rows coexist during decoding.
 const DECODE_WINDOW_BYTES: usize = 5 * COMMITTED_CHUNK_TARGET_BYTES;
 
@@ -98,6 +105,10 @@ pub(crate) struct StreamingShuffle<'a> {
     chunk_seq: &'a [AtomicU64],
     key_ranges: Mutex<Vec<(u32, KeyRange)>>,
     membership_words: Vec<usize>,
+    /// One Bloom per large filter key, written concurrently by every driver.
+    shared_blooms: Vec<&'a [AtomicU64]>,
+    /// Keys observed for each shared Bloom until they exceed `EXACT_REPLAY_KEYS`.
+    observed_keys: Mutex<Vec<Option<Vec<i64>>>>,
     exchange: &'a OutgoingExchange,
     producer_worker_id: usize,
     num_buckets: usize,
@@ -136,6 +147,7 @@ pub(crate) struct DriverShuffleWriter<'a> {
     scatter_col_decoded: Vec<usize>,
     scatter_col_sharing: Vec<ScatterColSharing>,
     key_ranges: Vec<KeyRange>,
+    observed_keys: Vec<Option<Vec<i64>>>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
     chunks: Vec<Chunk>,
@@ -335,9 +347,11 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         num_buckets,
         transport.pool.limit_bytes(),
     );
+    // Charged once per key: the merged ring, or the Bloom all drivers share. A
+    // declined key still reports its range and residue mask without words.
     let mut summary_charge =
         MemoryReservation::new(Some(transport.pool.clone()), "Shuffle key summary");
-    let membership_words: Vec<usize> = exchange
+    let granted: Vec<usize> = exchange
         .filter_keys
         .iter()
         .map(|&(_, words)| {
@@ -347,6 +361,27 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             } else {
                 0
             }
+        })
+        .collect();
+    let mut shared_words: Vec<Vec<u64>> = granted
+        .iter()
+        .map(|&w| {
+            if w > DIRECT_BLOOM_MIN_WORDS {
+                vec![0; w]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let membership_words: Vec<usize> = granted
+        .iter()
+        .map(|&w| if w > DIRECT_BLOOM_MIN_WORDS { 0 } else { w })
+        .collect();
+    let observed_keys: Vec<Option<Vec<i64>>> = shared_words
+        .iter()
+        .map(|words| {
+            (!words.is_empty() && summary_charge.try_grow(EXACT_REPLAY_KEYS * 8).is_ok())
+                .then(Vec::new)
         })
         .collect();
     let initial_ranges: Vec<(u32, KeyRange)> = exchange
@@ -380,6 +415,11 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             chunk_seq: &chunk_seq,
             key_ranges: Mutex::new(initial_ranges),
             membership_words,
+            shared_blooms: shared_words
+                .iter_mut()
+                .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
+                .collect(),
+            observed_keys: Mutex::new(observed_keys),
             exchange,
             producer_worker_id,
             num_buckets,
@@ -455,7 +495,8 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         {
             stat.key_ranges = std::mem::take(&mut *shuffle.key_ranges.lock());
         }
-        r.map(|val| (val, stats))
+        let observed = std::mem::take(&mut *shuffle.observed_keys.lock());
+        r.map(|val| (val, stats, observed))
     });
     if let Some(e) = error.into_inner() {
         return Err(e);
@@ -463,7 +504,16 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     if cancelled.load(Ordering::Acquire) {
         return Err(DistributedError::cancelled("Worker job cancelled"));
     }
-    let (value, mut stats) = result.map_err(|e| DistributedError::from_exec_value(&e))?;
+    let (value, mut stats, observed) = result.map_err(|e| DistributedError::from_exec_value(&e))?;
+    if let Some(stat) = stats.iter_mut().find(|stat| !stat.key_ranges.is_empty()) {
+        for (((_, range), words), keys) in
+            stat.key_ranges.iter_mut().zip(shared_words).zip(observed)
+        {
+            if !words.is_empty() && range.mask != 0 {
+                *range = KeyRange::from_shared(range.min, range.max, range.mask, words, keys);
+            }
+        }
+    }
     let sealed = segment
         .map(|segment| segment.into_inner().finish())
         .transpose()?;
@@ -543,6 +593,14 @@ impl StreamingShuffle<'_> {
                 range
             })
             .collect();
+        let observed_keys = self
+            .shared_blooms
+            .iter()
+            .map(|words| {
+                (!words.is_empty() && key_charge.try_grow(EXACT_REPLAY_KEYS * 8).is_ok())
+                    .then(Vec::new)
+            })
+            .collect();
         DriverShuffleWriter {
             pending: Vec::new(),
             pending_rows: 0,
@@ -555,6 +613,7 @@ impl StreamingShuffle<'_> {
             scatter_col_decoded: Vec::new(),
             scatter_col_sharing: Vec::new(),
             key_ranges,
+            observed_keys,
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,
@@ -910,12 +969,34 @@ impl DriverShuffleWriter<'_> {
 
     fn push_inner(&mut self, b: RowVector) -> Result<(), DistributedError> {
         let s = self.shuffle;
-        for (&(index, _), key_range) in s.exchange.filter_keys.iter().zip(&mut self.key_ranges) {
+        for (((&(index, _), key_range), &shared), observed) in s
+            .exchange
+            .filter_keys
+            .iter()
+            .zip(&mut self.key_ranges)
+            .zip(&s.shared_blooms)
+            .zip(&mut self.observed_keys)
+        {
             let column = b
                 .columns
                 .get(index as usize)
                 .ok_or_else(|| DistributedError::data_corruption("Invalid build key index"))?;
-            let mut add = |value| key_range.insert(value, Some(s.pool));
+            let mut add = |value| {
+                key_range.insert(value, Some(s.pool));
+                if !shared.is_empty() {
+                    KeyRange::insert_shared(shared, value);
+                    if observed
+                        .as_ref()
+                        .is_some_and(|keys| keys.len() >= EXACT_REPLAY_KEYS)
+                    {
+                        *observed = None;
+                    } else if let Some(keys) = observed.as_mut() {
+                        if keys.last() != Some(&value) {
+                            keys.push(value);
+                        }
+                    }
+                }
+            };
             match (column.as_ref(), &b.selection) {
                 (
                     goose_vector::Vector::Flat(
@@ -1247,6 +1328,19 @@ impl DriverShuffleWriter<'_> {
             let mut shared = self.shuffle.key_ranges.lock();
             for ((_, dst), src) in shared.iter_mut().zip(std::mem::take(&mut self.key_ranges)) {
                 dst.merge(src, Some(self.shuffle.pool));
+            }
+            drop(shared);
+            let mut observed = self.shuffle.observed_keys.lock();
+            for (dst, src) in observed
+                .iter_mut()
+                .zip(std::mem::take(&mut self.observed_keys))
+            {
+                match (dst.as_mut(), src) {
+                    (Some(dst), Some(src)) if dst.len() + src.len() <= EXACT_REPLAY_KEYS => {
+                        dst.extend(src);
+                    }
+                    _ => *dst = None,
+                }
             }
         }
         for i in 0..self.chunks.len() {
@@ -2376,5 +2470,147 @@ mod tests {
             saw_dict,
             "expected remote shuffle frames to preserve compacted dictionary encoding"
         );
+    }
+
+    #[test]
+    fn large_filter_keys_share_one_bloom_across_concurrent_drivers() {
+        const DRIVERS: i64 = 4;
+        const PER_DRIVER: i64 = 20_000;
+        const LARGE: usize = DIRECT_BLOOM_MIN_WORDS * 2;
+        const SMALL: usize = 64;
+        let mut ex = OutgoingExchange::for_targets(
+            3,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            crate::ShuffleWireCompression::Never,
+        );
+        ex.local_target_idx = Some(0);
+        ex.filter_keys = vec![(0, LARGE as u32), (1, SMALL as u32), (2, LARGE as u32)];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("wide", DataType::Int64, false),
+            Field::new("narrow", DataType::Int64, false),
+            Field::new("few", DataType::Int64, false),
+        ]));
+        let wide = |d: i64, i: i64| (d * PER_DRIVER + i) * 7_919 - 3_000_000;
+        let narrow = |d: i64, i: i64| 1_000 + d * 100 + i % 5;
+        let few = |d: i64| 5_000 + d * 1_000;
+        let pool = MemoryPool::unbounded();
+        let ((), stats, _) = with_streaming_shuffle_with_transport(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                profile: None,
+                memory_only: false,
+                mux_producers: None,
+                stage_limit: usize::MAX,
+                pool: &pool,
+                retain_local: None,
+                retain: None,
+                peer_compress: None,
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| Ok(()),
+            |s| {
+                // Shared Blooms and the merged small ring are charged once.
+                let summary = pool.reserved_bytes();
+                assert!(summary >= (2 * LARGE + SMALL + 2 * EXACT_REPLAY_KEYS) * 8);
+                let barrier = std::sync::Barrier::new(DRIVERS as usize);
+                std::thread::scope(|scope| {
+                    for d in 0..DRIVERS {
+                        let (barrier, pool) = (&barrier, &pool);
+                        let schema = schema.clone();
+                        scope.spawn(move || {
+                            let mut writer = s.writer();
+                            barrier.wait();
+                            // Each driver holds its small exact ring and observed keys only.
+                            assert_eq!(
+                                pool.reserved_bytes() - summary,
+                                DRIVERS as usize * (SMALL + 2 * EXACT_REPLAY_KEYS) * 8
+                            );
+                            barrier.wait();
+                            let column = |values: Vec<i64>| {
+                                Arc::new(
+                                    Vector::from_scalars(
+                                        &DataType::Int64,
+                                        &values
+                                            .into_iter()
+                                            .map(ScalarValue::Int64)
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .unwrap(),
+                                )
+                            };
+                            for chunk in (0..PER_DRIVER).collect::<Vec<_>>().chunks(4_096) {
+                                let batch = RowVector::new(
+                                    schema.clone(),
+                                    vec![
+                                        column(chunk.iter().map(|&i| wide(d, i)).collect()),
+                                        column(chunk.iter().map(|&i| narrow(d, i)).collect()),
+                                        column(chunk.iter().map(|_| few(d)).collect()),
+                                    ],
+                                )
+                                .unwrap();
+                                writer.push(batch).unwrap();
+                            }
+                            writer.finish().unwrap();
+                        });
+                    }
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        let ranges = &stats[0].key_ranges;
+        assert_eq!(ranges.len(), 3);
+        // A shared Bloom that observed few keys replays them into an exact ring.
+        let (slot, tiny) = &ranges[2];
+        assert_eq!(*slot, 2);
+        assert!(!tiny.is_bloom);
+        let set = tiny.clone().into_scan_set(2).unwrap();
+        assert!(!set.is_bloom);
+        assert_eq!(set.words.len(), 48);
+        let decoded: Vec<i64> = (set.base..=set.max)
+            .filter(|&n| {
+                let offset = (n - set.base) as usize;
+                set.words[offset / 64] & (1 << (offset % 64)) != 0
+            })
+            .collect();
+        assert_eq!(decoded, (0..DRIVERS).map(few).collect::<Vec<_>>());
+        let (slot, large) = &ranges[0];
+        assert_eq!(*slot, 0);
+        assert!(large.is_bloom);
+        assert_eq!(large.words.len(), LARGE);
+        assert_eq!(large.min, wide(0, 0));
+        assert_eq!(large.max, wide(DRIVERS - 1, PER_DRIVER - 1));
+        let mut mask = 0u64;
+        let bloom = goose_vector::BloomFilter::from_blocks(Arc::new(large.words.clone()));
+        for d in 0..DRIVERS {
+            for i in 0..PER_DRIVER {
+                let key = wide(d, i);
+                mask |= 1 << (key as u64 & 63);
+                assert!(bloom.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
+            }
+        }
+        assert_eq!(large.mask, mask);
+        let (slot, small) = &ranges[1];
+        assert_eq!(*slot, 1);
+        assert!(!small.is_bloom);
+        assert_eq!((small.min, small.max), (1_000, narrow(DRIVERS - 1, 4)));
+        let set = small.clone().into_scan_set(1).unwrap();
+        assert!(!set.is_bloom);
+        let decoded: Vec<i64> = (set.base..=set.max)
+            .filter(|&n| {
+                let offset = (n - set.base) as usize;
+                set.words[offset / 64] & (1 << (offset % 64)) != 0
+            })
+            .collect();
+        let expected: Vec<i64> = (0..DRIVERS)
+            .flat_map(|d| (0..5).map(move |i| narrow(d, i)))
+            .collect();
+        assert_eq!(decoded, expected);
     }
 }

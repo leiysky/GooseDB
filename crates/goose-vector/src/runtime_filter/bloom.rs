@@ -14,6 +14,8 @@
 
 //! Probabilistic membership tests and their optional complete list of pruning keys.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use goose_ir::hash::hash_u64;
@@ -185,9 +187,26 @@ impl BloomFilter {
         }
     }
 
+    /// Block index and probe bits of `hash` in a ring of `len` (a power of two) words.
+    #[inline(always)]
+    fn block_probe(len: usize, hash: u64) -> (usize, u64) {
+        ((hash as usize) & (len - 1), probe_mask(hash))
+    }
+
     pub fn insert_block_hash(blocks: &mut [u64], hash: u64) {
-        let i = (hash as usize) & (blocks.len() - 1);
-        blocks[i] |= probe_mask(hash);
+        let (i, m) = Self::block_probe(blocks.len(), hash);
+        blocks[i] |= m;
+    }
+
+    /// Concurrent form of [`Self::insert_block_hash`] with the same bit layout.
+    /// Reads first so duplicate keys do not contend for the cache line.
+    #[inline]
+    pub fn insert_block_hash_atomic(blocks: &[AtomicU64], hash: u64) {
+        let (i, m) = Self::block_probe(blocks.len(), hash);
+        let slot = &blocks[i];
+        if slot.load(Ordering::Relaxed) & m != m {
+            slot.fetch_or(m, Ordering::Relaxed);
+        }
     }
 
     #[inline]

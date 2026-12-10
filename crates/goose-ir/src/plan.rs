@@ -577,12 +577,14 @@ impl AsofMatchOp {
     }
 }
 
-/// Advisory membership from a completed exchange, indexed from a word-aligned signed base.
+/// Advisory membership from a completed exchange. An exact set is indexed from a
+/// word-aligned signed base; a Bloom set hashes every key into a power-of-two ring.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScanKeySet {
     pub slot: usize,
     pub base: i64,
     pub max: i64,
+    pub is_bloom: bool,
     pub words: Arc<Vec<u64>>,
 }
 
@@ -593,7 +595,8 @@ pub struct TableScanSpec {
     pub schema: Schema,
     pub projection: Option<Vec<usize>>,
     pub filters: Vec<Expr>,
-    pub key_set: Option<Box<ScanKeySet>>,
+    /// At most one conjunctive membership per scan column slot.
+    pub key_sets: Vec<ScanKeySet>,
     pub limit: Option<usize>,
 }
 
@@ -604,7 +607,7 @@ impl TableScanSpec {
             schema,
             projection: None,
             filters: Vec::new(),
-            key_set: None,
+            key_sets: Vec::new(),
             limit: None,
         }
     }

@@ -467,7 +467,7 @@ fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {
     loop {
         match plan {
             PhysicalPlan::Scan { spec } => {
-                return spec.filters.is_empty() && spec.key_set.is_none() && spec.limit.is_none();
+                return spec.filters.is_empty() && spec.key_sets.is_empty() && spec.limit.is_none();
             }
             PhysicalPlan::ExchangeSource {
                 has_filter_or_reduction,

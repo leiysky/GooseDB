@@ -43,6 +43,7 @@ use goose_ir::WindowFunc;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
+use super::wire::KeyRange;
 use crate::distributed::DistributedError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::MetricsSnapshot;
@@ -871,6 +872,57 @@ fn decode_window(r: &mut BufReader) -> exn::Result<WindowExpr, DistributedError>
     })
 }
 
+/// Scan memberships are bounded like the exchange summaries they come from:
+/// one per column, at most `MAX_FILTER_KEYS`, sharing `MAX_WORDS` words.
+fn decode_scan_key_sets(
+    r: &mut BufReader<'_>,
+    schema: &Schema,
+) -> exn::Result<Vec<goose_ir::ScanKeySet>, DistributedError> {
+    let invalid = || DistributedError::data_corruption("Invalid integer scan membership");
+    let n = r.collection_len()?;
+    if n > KeyRange::MAX_FILTER_KEYS {
+        return Err(invalid().into());
+    }
+    let mut sets: Vec<goose_ir::ScanKeySet> = Vec::with_capacity(n);
+    let mut total_words = 0usize;
+    for _ in 0..n {
+        let slot = r.u32()? as usize;
+        let base = r.i64()?;
+        let max = r.i64()?;
+        let is_bloom = r.bool()?;
+        let words = super::wire::read_key_words(r)?;
+        let span = KeyRange::word_count(base, max);
+        let len = words.len() as u64;
+        total_words = total_words.saturating_add(words.len());
+        let shape = if is_bloom {
+            len.is_power_of_two()
+        } else {
+            len == span || len < span && len.is_power_of_two()
+        };
+        if base > max
+            || base & 63 != 0
+            || !shape
+            || total_words > KeyRange::MAX_WORDS
+            || sets.iter().any(|set| set.slot == slot)
+            || !schema.fields.get(slot).is_some_and(|f| match f.data_type {
+                DataType::Int32 => i32::try_from(base).is_ok() && i32::try_from(max).is_ok(),
+                DataType::Int64 => true,
+                _ => false,
+            })
+        {
+            return Err(invalid().into());
+        }
+        sets.push(goose_ir::ScanKeySet {
+            slot,
+            base,
+            max,
+            is_bloom,
+            words: std::sync::Arc::new(words),
+        });
+    }
+    Ok(sets)
+}
+
 #[stacksafe::stacksafe]
 pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
     match plan {
@@ -883,10 +935,11 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             });
             w.write_slice(&spec.filters, encode_expr);
             w.opt_u64(spec.limit.map(|l| l as u64));
-            w.write_opt(spec.key_set.as_deref(), |w, set| {
+            w.write_slice(&spec.key_sets, |w, set| {
                 w.u32(set.slot as u32);
                 w.i64(set.base);
                 w.i64(set.max);
+                w.bool(set.is_bloom);
                 w.write_slice(&set.words, |w, word| w.u64(*word));
             });
         }
@@ -1407,39 +1460,10 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
             })?;
             let filters = r.read_vec(decode_expr)?;
             let limit = r.opt_u64()?.map(|l| l as usize);
-            let key_set = r.read_opt(|r| {
-                let slot = r.u32()? as usize;
-                let base = r.i64()?;
-                let max = r.i64()?;
-                let words = super::wire::read_key_words(r)?;
-                let span = super::wire::KeyRange::word_count(base, max);
-                let len = words.len() as u64;
-                if base > max
-                    || base & 63 != 0
-                    || !(len == span || len < span && len.is_power_of_two())
-                    || !schema.fields.get(slot).is_some_and(|f| match f.data_type {
-                        DataType::Int32 => {
-                            i32::try_from(base).is_ok() && i32::try_from(max).is_ok()
-                        }
-                        DataType::Int64 => true,
-                        _ => false,
-                    })
-                {
-                    return Err(DistributedError::data_corruption(
-                        "Invalid integer scan membership",
-                    )
-                    .into());
-                }
-                Ok(Box::new(goose_ir::ScanKeySet {
-                    slot,
-                    base,
-                    max,
-                    words: std::sync::Arc::new(words),
-                }))
-            })?;
+            let key_sets = decode_scan_key_sets(r, &schema)?;
             Ok(PhysicalPlan::Scan {
                 spec: TableScanSpec {
-                    key_set,
+                    key_sets,
                     table_name,
                     schema,
                     projection,
