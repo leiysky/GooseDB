@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::hash::TableMap;
+use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_vector::Bitmap;
@@ -873,8 +874,22 @@ pub(in crate::engine) fn drain_and_unify_rollup_input(
     })
 }
 
+/// Whether `expr` may read `slot`. Any reference by the field's name also counts, so an
+/// unresolved or ambiguous column conservatively keeps the payload in its SQL type.
+fn reads_slot(expr: &Expr, schema: &Schema, slot: usize) -> bool {
+    let field = schema.field(slot);
+    let mut keys = HashSet::new();
+    expr.referenced_keys_in(schema, &mut keys);
+    keys.contains(&field.key())
+        || keys
+            .iter()
+            .any(|key| matches!(key, ColumnKey::Name(name) if *name == field.name))
+        || expr.any_expr(&mut |e| matches!(e, Expr::Column { name, .. } if *name == field.name))
+}
+
 /// Use the same structural payload-lineage check as deferred grouping. Every intermediate
-/// step must pass the column through exactly once without consuming it as a key.
+/// step must pass the column through exactly once without consuming it as a key. Row
+/// filters keep every input slot in place, so they qualify when they do not read the payload.
 /// Returns `(route_slots, suffix_join_indices)` where each suffix join must be verified
 /// unique before rewriting the payload column.
 fn payload_route<'a>(
@@ -885,6 +900,25 @@ fn payload_route<'a>(
     let mut slots = vec![slot];
     let mut suffix_joins = Vec::new();
     for (step_idx, step) in steps.iter().enumerate() {
+        match step {
+            StreamStep::Filter { op, .. } => {
+                if reads_slot(&op.predicate, schema, slot) {
+                    return None;
+                }
+                slots.push(slot);
+                continue;
+            }
+            StreamStep::NotIn(membership) => {
+                let output = membership.output_schema();
+                if membership.probe_slot() == slot || output.len() != schema.len() + 1 {
+                    return None;
+                }
+                schema = output;
+                slots.push(slot);
+                continue;
+            }
+            _ => {}
+        }
         let lineage = through_single_int_probes(std::slice::from_ref(step), schema)?;
         if !lineage.suffix_joins.is_empty() {
             suffix_joins.push(step_idx);
@@ -1361,6 +1395,19 @@ fn probe_rows(
                 slot = bare_column_index(exprs.get(slot)?, &input.schema_ref())?;
                 plan = input;
             }
+            PhysicalPlan::Filter { input, .. } => plan = input,
+            PhysicalPlan::HashJoin {
+                left,
+                join_type: JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMarkIn,
+                output_projection,
+                ..
+            } => {
+                // Probe columns pass through in place. A mark column follows them.
+                let (probe, _) =
+                    join_input_slots(slot, left.schema_ref().len(), output_projection.as_ref());
+                slot = probe?;
+                plan = left;
+            }
             PhysicalPlan::HashJoin {
                 left,
                 join_type: JoinType::Inner,
@@ -1618,6 +1665,8 @@ pub(super) fn prepare(
                         op.exprs[path[1]] = goose_ir::col_ref(&field);
                         &mut op.output_schema
                     }
+                    StreamStep::NotIn(membership) => membership.output_schema_mut(),
+                    StreamStep::Filter { .. } => continue,
                     _ => unreachable!("verified payload path"),
                 };
                 let out = &mut Arc::make_mut(schema).fields[path[1]];
@@ -2187,5 +2236,160 @@ mod tests {
         drop(decode_slots);
         drop(reservations);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn row_filters_after_the_join_encode_only_unread_payloads() {
+        use std::collections::BTreeMap;
+
+        use goose_ir::binary;
+        use goose_ir::col_ref;
+        use goose_ir::lit;
+        use goose_ir::next_column_id;
+        use goose_ir::sum;
+        use goose_ir::unary;
+        use goose_ir::BinaryOp;
+        use goose_ir::Field;
+        use goose_ir::UnaryOp;
+
+        let field = |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
+        let fk = field("fk", DataType::Int32);
+        let units = field("units", DataType::Int64);
+        let dk = field("dk", DataType::Int32);
+        let label = field("label", DataType::Utf8);
+        let labels = [
+            "long label alpha",
+            "long label bravo",
+            "long label charlie",
+            "long label delta",
+        ];
+        let fact_rows = 4096;
+        let fact = PhysicalPlan::Values {
+            schema: Schema::new(vec![fk.clone(), units.clone()]),
+            rows: (0..fact_rows)
+                .map(|r| {
+                    vec![
+                        ScalarValue::Int32(r % 32),
+                        ScalarValue::Int64(i64::from(r % 7)),
+                    ]
+                })
+                .collect(),
+        };
+        let dim = PhysicalPlan::Values {
+            schema: Schema::new(vec![dk.clone(), label.clone()]),
+            rows: (0..32)
+                .map(|k| {
+                    vec![
+                        ScalarValue::Int32(k),
+                        ScalarValue::Utf8(labels[k as usize % 4].into()),
+                    ]
+                })
+                .collect(),
+        };
+        let join_schema = Schema::new(vec![fk.clone(), units.clone(), dk.clone(), label.clone()]);
+        let join = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(fact),
+            right: Box::new(dim),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(&fk), col_ref(&dk))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: join_schema.clone(),
+            output_projection: None,
+        };
+        let filter = |predicate| PhysicalPlan::Filter {
+            input: Box::new(join.clone()),
+            predicate,
+        };
+        // The executor fuses `NOT <mark>` over a mark join into a NOT IN probe selection.
+        let not_in = |probe: &Field, value: ScalarValue| {
+            let member = field("member", probe.data_type.clone());
+            let mark = field("mark", DataType::Boolean);
+            let mut schema = join_schema.clone();
+            schema.fields.push(mark.clone());
+            PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::HashJoin {
+                    build_side: Default::default(),
+                    left: Box::new(join.clone()),
+                    right: Box::new(PhysicalPlan::Values {
+                        schema: Schema::new(vec![member.clone()]),
+                        rows: vec![vec![value]],
+                    }),
+                    join_type: JoinType::LeftMarkIn,
+                    on: vec![(col_ref(probe), col_ref(&member))],
+                    null_equals_null: vec![false],
+                    filter: None,
+                    schema,
+                    output_projection: None,
+                }),
+                predicate: unary(UnaryOp::Not, col_ref(&mark)),
+            }
+        };
+        let alpha = || ScalarValue::Utf8(labels[0].into());
+        type RowKeepFn = fn(i32, i64, &str) -> bool;
+        let cases: [(PhysicalPlan, bool, RowKeepFn); 4] = [
+            (
+                filter(binary(
+                    col_ref(&units),
+                    BinaryOp::Gt,
+                    lit(ScalarValue::Int64(0)),
+                )),
+                true,
+                |_, units, _| units > 0,
+            ),
+            (
+                filter(binary(col_ref(&label), BinaryOp::NotEq, lit(alpha()))),
+                false,
+                |_, _, label| label != "long label alpha",
+            ),
+            (not_in(&fk, ScalarValue::Int32(5)), true, |key, _, _| {
+                key != 5
+            }),
+            (not_in(&label, alpha()), false, |_, _, label| {
+                label != "long label alpha"
+            }),
+        ];
+        let config = crate::ExecutionConfig::default().with_num_drivers(2);
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&config, &catalog);
+        for (input, encoded, keep) in cases {
+            let agg = PhysicalPlan::HashAgg {
+                default_key_positions: vec![],
+                default_groups: vec![],
+                input: Box::new(input),
+                group_exprs: vec![col_ref(&label)],
+                aggr_exprs: vec![sum(col_ref(&units))],
+                mode: HashAggMode::Single,
+                schema: Schema::new(vec![label.clone(), field("total", DataType::Int64)]),
+            };
+            let (batches, profile) = crate::engine::execute_physical_plan(&agg, &ctx).unwrap();
+            let tree = profile.format_tree();
+            assert_eq!(
+                tree.contains("dictionary group key=label"),
+                encoded,
+                "{tree}"
+            );
+            let mut actual = BTreeMap::new();
+            for batch in &batches {
+                for i in batch.active_indices() {
+                    let row = batch.get_row(i);
+                    let (ScalarValue::Utf8(text), ScalarValue::Int64(total)) = (&row[0], &row[1])
+                    else {
+                        panic!("expected a label and a total, got {row:?}");
+                    };
+                    assert!(actual.insert(text.clone(), *total).is_none());
+                }
+            }
+            let mut expected = BTreeMap::new();
+            for r in 0..fact_rows {
+                let (key, units) = (r % 32, i64::from(r % 7));
+                let text = labels[key as usize % 4];
+                if keep(key, units, text) {
+                    *expected.entry(text.to_owned()).or_insert(0) += units;
+                }
+            }
+            assert_eq!(actual, expected);
+        }
     }
 }

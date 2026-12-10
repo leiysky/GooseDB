@@ -143,6 +143,20 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    /// Input slot whose value is tested for membership.
+    pub(super) fn probe_slot(&self) -> usize {
+        self.probe
+    }
+
+    /// The input columns followed by the appended, always-false mark.
+    pub(super) fn output_schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub(super) fn output_schema_mut(&mut self) -> &mut Arc<Schema> {
+        &mut self.schema
+    }
+
     pub(super) fn filter(
         &self,
         mut batch: RowVector,
