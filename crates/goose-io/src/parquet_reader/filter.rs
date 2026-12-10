@@ -441,7 +441,7 @@ fn pred_int_interval(pred: &EarlyPredicate, dt: &DataType) -> Option<(i128, i128
     }
 }
 
-fn is_rg_tautology(
+pub(super) fn is_rg_tautology(
     pred: &EarlyPredicate,
     dt: &DataType,
     non_null: bool,

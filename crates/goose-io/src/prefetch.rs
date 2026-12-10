@@ -36,6 +36,7 @@ use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
 use crate::pread::ColumnChunkSlice;
+use crate::table_source::AdaptiveFilterFeedback;
 
 const MAX_SEMAPHORE_PERMITS: usize = 1_048_576;
 
@@ -93,7 +94,11 @@ impl Default for ObjectStoreScanOptions {
 }
 
 /// Prefetch plan for one unique `(file, row_group)` unit shared by 1 or more sub-RG morsels.
-#[derive(Debug, Clone)]
+///
+/// Planning estimates selectivity from static statistics. Columns it withholds are kept in
+/// `deferred_cols` and `dict_first_cols` and join the coalesced request once the scan's
+/// observed filter feedback shows that they will be read anyway.
+#[derive(Debug, Clone, Default)]
 pub struct RgPrefetchPlan {
     pub file_key: String,
     pub file_len: u64,
@@ -102,6 +107,17 @@ pub struct RgPrefetchPlan {
     pub cols: Vec<(usize, u64, usize)>,
     /// Number of `ParquetMorsel`s referencing this RG slot.
     pub morsel_count: usize,
+    /// Filter and payload chunks withheld because static estimates expect no surviving row.
+    /// They are fetched once observed pass rates predict at least one surviving row.
+    pub deferred_cols: Vec<(usize, u64, usize)>,
+    /// Filter chunks whose dictionary is probed with a separate read. Each is fetched once
+    /// `filter_feedback` reports that its dictionary probes stopped rejecting morsels.
+    pub dict_first_cols: Vec<(usize, u64, usize)>,
+    /// `(col_idx, static_selectivity)` of each filter stage in the row group.
+    pub stage_static_sels: Vec<(usize, f64)>,
+    pub rg_rows: usize,
+    /// Scan feedback that decides whether withheld chunks are fetched.
+    pub filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
 }
 
 impl RgPrefetchPlan {
@@ -112,7 +128,20 @@ impl RgPrefetchPlan {
         col_indices: impl IntoIterator<Item = usize>,
         morsel_count: usize,
     ) -> exn::Result<Self, IoError> {
-        let cols = col_indices
+        Ok(Self {
+            file_key,
+            file_len,
+            cols: Self::column_ranges(rg_meta, col_indices)?,
+            morsel_count,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn column_ranges(
+        rg_meta: &parquet::file::metadata::RowGroupMetaData,
+        col_indices: impl IntoIterator<Item = usize>,
+    ) -> exn::Result<Vec<(usize, u64, usize)>, IoError> {
+        col_indices
             .into_iter()
             .map(|ci| {
                 let (start, len) = rg_meta.column(ci).byte_range();
@@ -121,20 +150,55 @@ impl RgPrefetchPlan {
                 })?;
                 Ok((ci, start, len))
             })
-            .collect::<exn::Result<Vec<_>, IoError>>()?;
-        Ok(Self {
-            file_key,
-            file_len,
-            cols,
-            morsel_count,
-        })
+            .collect()
     }
 
-    fn total_bytes(&self) -> usize {
-        self.cols
-            .iter()
-            .fold(0usize, |acc, &(_, _, len)| acc.saturating_add(len))
+    fn may_fetch(&self) -> bool {
+        !(self.cols.is_empty() && self.deferred_cols.is_empty() && self.dict_first_cols.is_empty())
     }
+
+    /// Column chunks to fetch when the slot starts, given the feedback observed so far.
+    fn resolve_columns(&self) -> Vec<(usize, u64, usize)> {
+        let mut cols = self.cols.clone();
+        let Some(fb) = self.filter_feedback.as_deref() else {
+            return cols;
+        };
+        let mut include = |chunk: &(usize, u64, usize)| {
+            if !cols.iter().any(|&(col, ..)| col == chunk.0) {
+                cols.push(*chunk);
+            }
+        };
+        self.dict_first_cols
+            .iter()
+            .filter(|&&(col, ..)| fb.should_skip_dict_first(col))
+            .for_each(&mut include);
+        if !self.deferred_cols.is_empty() {
+            let mut observed = false;
+            let sel = self
+                .stage_static_sels
+                .iter()
+                .map(|&(col, est)| {
+                    let rate = fb.observed_pass_rate(col);
+                    observed |= rate.is_some();
+                    rate.unwrap_or(est)
+                })
+                .product::<f64>();
+            let sel = if sel.is_nan() {
+                0.0
+            } else {
+                sel.clamp(0.0, 1.0)
+            };
+            if observed && sel * self.rg_rows as f64 >= 1.0 {
+                self.deferred_cols.iter().for_each(&mut include);
+            }
+        }
+        cols
+    }
+}
+
+fn total_bytes(cols: &[(usize, u64, usize)]) -> usize {
+    cols.iter()
+        .fold(0usize, |acc, &(_, _, len)| acc.saturating_add(len))
 }
 
 type Chunks = HashMap<usize, ColumnChunkSlice>;
@@ -259,9 +323,10 @@ impl Drop for FetchGuard {
 }
 
 impl MorselPrefetchHubInner {
-    fn byte_permits_for(&self, slot_id: usize) -> usize {
-        let bytes = self.plans[slot_id].total_bytes();
-        bytes.div_ceil(self.byte_unit).clamp(1, self.byte_cap)
+    fn byte_permits_for(&self, cols: &[(usize, u64, usize)]) -> usize {
+        total_bytes(cols)
+            .div_ceil(self.byte_unit)
+            .clamp(1, self.byte_cap)
     }
 
     fn is_armed(&self) -> bool {
@@ -276,11 +341,14 @@ impl MorselPrefetchHubInner {
         }
     }
 
+    /// Starts fetching `cols`, the slot's columns resolved before its byte permits were
+    /// sized, so the permits and the memory charge cover the same bytes.
     fn start_slot(
         self: &Arc<Self>,
         slot_id: usize,
         state: &mut SlotState,
         permits: Option<SlotPermits>,
+        cols: Vec<(usize, u64, usize)>,
     ) {
         if !matches!(state, SlotState::Pending)
             || self.cancelled.load(Ordering::Acquire)
@@ -291,9 +359,8 @@ impl MorselPrefetchHubInner {
 
         let mut charge = None;
         if let Some(budget) = &self.memory {
-            let plan = &self.plans[slot_id];
             let mut memory = crate::memory::IoMemoryCharge::new(Some(budget.clone()));
-            if let Err(error) = memory.grow_to(plan.total_bytes(), "Parquet column prefetch") {
+            if let Err(error) = memory.grow_to(total_bytes(&cols), "Parquet column prefetch") {
                 // Skip speculative work under pressure. Demand can retry once earlier
                 // slots retire and only then report a genuine reservation failure.
                 if permits.is_none() {
@@ -322,7 +389,7 @@ impl MorselPrefetchHubInner {
             let result = crate::object_store::query_read(
                 &safety.inner.scan_budget,
                 safety.inner.deadline,
-                safety.inner.fetch(slot_id, charge),
+                safety.inner.fetch(slot_id, &cols, charge),
             )
             .await;
             let permits = safety.permits.take();
@@ -371,17 +438,17 @@ impl MorselPrefetchHubInner {
     async fn fetch(
         &self,
         slot_id: usize,
+        cols: &[(usize, u64, usize)],
         charge: Option<Arc<crate::memory::IoMemoryCharge>>,
     ) -> exn::Result<Chunks, IoError> {
         let plan = &self.plans[slot_id];
-        if plan.cols.is_empty() {
+        if cols.is_empty() {
             return Ok(HashMap::new());
         }
         // Demand reads use the same per-scan & global I/O caps without waiting for the lookahead
         // window.
         let _scan_permit = self.io_sem.acquire(1).await;
-        let ranges: Vec<_> = plan
-            .cols
+        let ranges: Vec<_> = cols
             .iter()
             .map(|&(_, start, len)| ByteRange::new(start, len))
             .collect();
@@ -395,7 +462,7 @@ impl MorselPrefetchHubInner {
         }
         let buffers = self
             .scheduled_read(
-                plan.total_bytes() as u64,
+                total_bytes(cols) as u64,
                 self.store.get_prefetch_ranges(
                     &plan.file_key,
                     &ranges,
@@ -412,8 +479,7 @@ impl MorselPrefetchHubInner {
                 resident_bytes,
             ))
         });
-        Ok(plan
-            .cols
+        Ok(cols
             .iter()
             .zip(buffers)
             .map(|(&(col, start, _), bytes)| {
@@ -450,7 +516,8 @@ impl MorselPrefetchHubInner {
                 }
                 SlotState::Released => return Ok(None),
                 SlotState::Pending => {
-                    self.start_slot(slot_id, &mut state, None);
+                    let cols = self.plans[slot_id].resolve_columns();
+                    self.start_slot(slot_id, &mut state, None, cols);
                     if matches!(*state, SlotState::Pending) {
                         return Ok(None);
                     }
@@ -578,7 +645,7 @@ impl MorselPrefetchHub {
                 .zip(&inner.slots)
                 .filter(|(_, slot)| slot.remaining_morsels.load(Ordering::Acquire) != 0)
                 .fold(0u64, |sum, (plan, _)| {
-                    sum.saturating_add(plan.total_bytes() as u64)
+                    sum.saturating_add(total_bytes(&plan.cols) as u64)
                 });
             inner.planned_bytes.store(planned_bytes, Ordering::Release);
             let driver_inner = Arc::clone(inner);
@@ -589,7 +656,9 @@ impl MorselPrefetchHub {
                         continue;
                     }
                     let window = Arc::clone(&driver_inner.window_sem).acquire_owned(1).await;
-                    let byte_permits = driver_inner.byte_permits_for(slot_id);
+                    // Resolve once the slot enters the window so it uses the latest feedback.
+                    let cols = driver_inner.plans[slot_id].resolve_columns();
+                    let byte_permits = driver_inner.byte_permits_for(&cols);
                     let bytes = Arc::clone(&driver_inner.byte_sem)
                         .acquire_owned(byte_permits)
                         .await;
@@ -606,6 +675,7 @@ impl MorselPrefetchHub {
                             _window: window,
                             _bytes: bytes,
                         }),
+                        cols,
                     );
                 }
             })
@@ -685,7 +755,7 @@ impl PrefetchMorselTicket {
         let Some(slot) = inner.slots.get(self.slot_id) else {
             return false;
         };
-        if inner.plans[self.slot_id].cols.is_empty() {
+        if !inner.plans[self.slot_id].may_fetch() {
             return false;
         }
         // Only park for admitted work. Demand outside the lookahead window stays
@@ -798,6 +868,7 @@ mod tests {
                 file_len: 3,
                 cols: vec![(0, start, 1)],
                 morsel_count: 1,
+                ..Default::default()
             })
             .collect()
     }
@@ -962,18 +1033,21 @@ mod tests {
                 file_len: 1024 * 1024,
                 cols: vec![(0, 0, 10_000)],
                 morsel_count: 1,
+                ..Default::default()
             },
             RgPrefetchPlan {
                 file_key: "wide.parquet".to_owned(),
                 file_len: 1024 * 1024,
                 cols: vec![(0, 10_000, 10_000)],
                 morsel_count: 1,
+                ..Default::default()
             },
             RgPrefetchPlan {
                 file_key: "wide.parquet".to_owned(),
                 file_len: 1024 * 1024,
                 cols: vec![(0, 20_000, 20_000)],
                 morsel_count: 1,
+                ..Default::default()
             },
         ];
         let hub = MorselPrefetchHub::start(
@@ -1091,6 +1165,7 @@ mod tests {
                 file_len: 1024 * 1024,
                 cols: vec![(0, 0, 4096), (1, 4096, 2048)],
                 morsel_count: 1,
+                ..Default::default()
             }],
         );
         let wait = Duration::from_secs(2);
@@ -1125,6 +1200,7 @@ mod tests {
                 file_len: 1024,
                 cols: vec![(0, start, 1)],
                 morsel_count: 1,
+                ..Default::default()
             })
             .collect();
         let hub = MorselPrefetchHub::new_deferred(

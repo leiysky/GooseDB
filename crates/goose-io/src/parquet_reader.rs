@@ -21,6 +21,7 @@ pub(crate) mod page_index;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -71,6 +72,7 @@ pub(crate) use self::morsel::decode_rg_column_slice;
 pub use self::morsel::read_parquet_morsel;
 pub(crate) use self::morsel::stream_planned_parquet_morsel;
 use self::page_index::PageIndexCache;
+use self::page_index::PageIndexProbeState;
 use self::page_index::PageScanPlan;
 use crate::error::IoError;
 use crate::glob_hive::contains_glob;
@@ -240,18 +242,64 @@ impl CachedParquetFile {
         predicates: &[(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
         store: Option<&Arc<dyn ObjectStore>>,
         coalesce: crate::object_store::CoalesceOptions,
+        probe: Option<&mut PageIndexProbeState>,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
         if self.arrow_cache.is_some() {
             // Top-level column ordinals differ from physical leaf indexes here.
             return Ok(None);
         }
-        self.index_cache.plan(
+        self.index_cache.plan_probed(
             &self.into(),
             rg_idx,
             projection,
             Some(predicates),
             store,
             coalesce,
+            probe,
+        )
+    }
+
+    /// Drops the predicates that row group `rg_idx`'s statistics prove for every row, so
+    /// its page index is read only for a column that can still reject a page.
+    fn page_predicates_for_group<'a>(
+        &self,
+        rg_idx: usize,
+        schema: &Schema,
+        predicates: &'a [(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
+    ) -> Cow<'a, [(usize, Vec<crate::parquet_decoder::EarlyPredicate>)]> {
+        let rg = self.metadata.row_group(rg_idx);
+        let file_meta = self.metadata.file_metadata();
+        let tautology = |col: usize, pred: &crate::parquet_decoder::EarlyPredicate| {
+            let dt = &schema.field(col).data_type;
+            let column = rg.column(col);
+            let non_null = column.column_descr().max_def_level() == 0
+                || column.statistics().and_then(|s| s.null_count_opt()) == Some(0);
+            let stats = metadata::extract_rg_col_stats_with_order(
+                rg,
+                col,
+                dt,
+                Some(file_meta.column_order(col)),
+            );
+            filter::is_rg_tautology(pred, dt, non_null, stats.as_ref())
+        };
+        if !predicates
+            .iter()
+            .any(|(col, preds)| preds.iter().any(|pred| tautology(*col, pred)))
+        {
+            return Cow::Borrowed(predicates);
+        }
+        Cow::Owned(
+            predicates
+                .iter()
+                .filter_map(|(col, preds)| {
+                    let kept = preds
+                        .iter()
+                        .filter(|pred| !tautology(*col, pred))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (!kept.is_empty()).then_some((*col, kept))
+                })
+                .collect(),
         )
     }
 
@@ -2092,6 +2140,7 @@ impl TableSource for ParquetTableSource {
         let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
         let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
         let mut bloom_state = bloom::BloomProbeState::default();
+        let mut page_state = PageIndexProbeState::default();
         for cf in &self.files {
             cf.validate_selected(physical, &requested)?;
             self.plan_cached_file_row_groups(
@@ -2114,6 +2163,7 @@ impl TableSource for ParquetTableSource {
                 },
                 |rg| has_empty_rf || excludes(rg),
                 &mut bloom_state,
+                &mut page_state,
                 &mut stats,
                 &mut rg_plans,
                 &mut pending,
@@ -2502,6 +2552,7 @@ impl ParquetTableSource {
         }
 
         let mut shared_bloom_state = bloom::BloomProbeState::default();
+        let mut shared_page_state = PageIndexProbeState::default();
         for file_idx in surviving_indices {
             let cf = if !self.lazy_files.is_empty() {
                 self.ensure_lazy_file(file_idx)?
@@ -2616,10 +2667,11 @@ impl ParquetTableSource {
                 })
             });
             let mut local_bloom_state = bloom::BloomProbeState::default();
-            let bloom_state = if cf.is_identity(&self.physical_schema) {
-                &mut shared_bloom_state
+            let mut local_page_state = PageIndexProbeState::default();
+            let (bloom_state, page_state) = if cf.is_identity(&self.physical_schema) {
+                (&mut shared_bloom_state, &mut shared_page_state)
             } else {
-                &mut local_bloom_state
+                (&mut local_bloom_state, &mut local_page_state)
             };
             self.plan_cached_file_row_groups(
                 cf,
@@ -2647,6 +2699,7 @@ impl ParquetTableSource {
                         || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
                 },
                 bloom_state,
+                page_state,
                 &mut stats,
                 &mut rg_plans,
                 &mut pending,
@@ -2658,7 +2711,7 @@ impl ParquetTableSource {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Row-group planning threads file metadata, shared Bloom state, stats, and prefetch accumulators"
+        reason = "Row-group planning threads file metadata, shared Bloom and page-index state, stats, and prefetch accumulators"
     )]
     fn plan_cached_file_row_groups(
         &self,
@@ -2666,6 +2719,7 @@ impl ParquetTableSource {
         plan: &FileRowGroupPlan<'_>,
         skip_rg: impl Fn(&[Option<ColumnStats>]) -> bool,
         bloom_state: &mut bloom::BloomProbeState,
+        page_state: &mut PageIndexProbeState,
         stats: &mut ScanPlanStats,
         rg_plans: &mut Vec<RgPrefetchPlan>,
         pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
@@ -2698,12 +2752,16 @@ impl ParquetTableSource {
                 stats.pruned_row_groups += 1;
                 continue;
             }
+            // Page-index reads from object storage are synchronous round trips, so a
+            // column whose index stops rejecting pages is no longer probed. Local reads
+            // cost a `pread` and always probe.
             let pages = cf.plan_pages(
                 rg_idx,
-                plan.projection,
-                plan.page_predicates,
+                plan.planned_columns,
+                &cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates),
                 self.object_store.as_ref(),
                 self.object_store_opts.coalesce,
+                self.object_store.is_some().then_some(&mut *page_state),
             )?;
             if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
                 stats.pruned_row_groups += 1;
@@ -2729,6 +2787,7 @@ impl ParquetTableSource {
                     plan.file_schema,
                     plan.runtime_filters,
                     plan.scan_filters,
+                    plan.filter_feedback,
                     self.object_store_opts.coalesce,
                 )?;
                 let sid = rg_plans.len();
@@ -2866,6 +2925,7 @@ fn build_rg_prefetch_plan(
     physical_schema: &Schema,
     runtime_filters: &[RuntimeFilter],
     scan_filters: &[Expr],
+    filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
     coalesce: crate::object_store::CoalesceOptions,
 ) -> exn::Result<RgPrefetchPlan, IoError> {
     let stages = collect_early_stages(
@@ -2877,22 +2937,50 @@ fn build_rg_prefetch_plan(
         scan_filters,
     );
     let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
-    RgPrefetchPlan::from_column_indices(
+    // A filter column whose dictionary is probed first is read only after that probe.
+    let dict_first = |column: usize| {
+        stages.iter().any(|stage| stage.col_idx == column)
+            && morsel::dictionary_first_range(
+                rg_meta.column(column),
+                &physical_schema.field(column).data_type,
+                cf.file_size,
+                coalesce,
+            )
+            .is_some()
+    };
+    let mut all_cols = Vec::with_capacity(stages.len() + proj_indices.len());
+    for column in stages
+        .iter()
+        .map(|stage| stage.col_idx)
+        .chain(proj_indices.iter().copied())
+    {
+        if !all_cols.contains(&column) {
+            all_cols.push(column);
+        }
+    }
+    let (dict_first_cols, rest): (Vec<_>, Vec<_>) =
+        all_cols.into_iter().partition(|&c| dict_first(c));
+    let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|column| prefetch_col_idxs.contains(column));
+    let mut plan = RgPrefetchPlan::from_column_indices(
         cf.key.clone(),
         cf.file_size,
         rg_meta,
-        prefetch_col_idxs.into_iter().filter(|&column| {
-            !stages.iter().any(|stage| stage.col_idx == column)
-                || morsel::dictionary_first_range(
-                    rg_meta.column(column),
-                    &physical_schema.field(column).data_type,
-                    cf.file_size,
-                    coalesce,
-                )
-                .is_none()
-        }),
+        cols,
         num_morsels_in_rg,
-    )
+    )?;
+    if let Some(feedback) = filter_feedback {
+        plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
+        plan.dict_first_cols = RgPrefetchPlan::column_ranges(rg_meta, dict_first_cols)?;
+        plan.stage_static_sels = stages
+            .iter()
+            .map(|stage| (stage.col_idx, stage.est_selectivity))
+            .collect();
+        plan.rg_rows = rg_rows;
+        plan.filter_feedback = Some(Arc::clone(feedback));
+    }
+    Ok(plan)
 }
 
 fn make_os_morsel_ctx(

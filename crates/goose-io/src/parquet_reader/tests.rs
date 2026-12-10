@@ -2302,3 +2302,534 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
     );
     assert_eq!(requests.len(), 3, "{requests:?}");
 }
+
+/// Object-store scans of files whose page indexes and column chunks lie outside the
+/// footer prefetch. Every request reaches a logged simulated store.
+mod object_store_scan {
+    use std::ops::Range;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use arrow_array::Int32Array;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_schema::DataType as ArrowType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Schema as ArrowSchema;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+
+    use super::super::page_index::ADAPTIVE_BAILOUT_PROBES;
+    use super::super::ParquetTableSource;
+    use crate::object_store::request_log::Request;
+    use crate::object_store::request_log::RequestLogStore;
+    use crate::parquet_decoder::EarlyPredicate;
+    use crate::table_source::AdaptiveFilterFeedback;
+    use crate::table_source::TableSource;
+    use crate::ObjectStore;
+    use crate::ObjectStoreScanOptions;
+
+    fn write_groups(
+        fields: Vec<ArrowField>,
+        groups: Vec<Vec<arrow_array::ArrayRef>>,
+        props: WriterProperties,
+    ) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            schema.clone(),
+            Some(props),
+        )
+        .unwrap();
+        for columns in groups {
+            writer
+                .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        path
+    }
+
+    /// 32-row pages with page statistics, so each row group has a multi-page index.
+    fn paged_props() -> WriterProperties {
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(32)
+            .set_write_batch_size(32)
+            .build()
+    }
+
+    fn remote_table(
+        path: &Path,
+        opts: ObjectStoreScanOptions,
+    ) -> (ParquetTableSource, Arc<RequestLogStore>) {
+        let mut table = ParquetTableSource::open("t", vec![path.to_path_buf()]).unwrap();
+        let sim = crate::SimulatedObjectStore::new(crate::SimulatedObjectStoreConfig {
+            ttfb_ms: 0.0,
+            ttfb_jitter_ms: 0.0,
+            per_stream_mb_s: 0.0,
+            total_bandwidth_mb_s: 0.0,
+            ..Default::default()
+        });
+        let log = Arc::new(RequestLogStore::wrapping(Arc::new(sim)));
+        for file in &mut table.files {
+            // As for an object larger than its footer prefetch.
+            file.tail_bytes = None;
+        }
+        table.object_store = Some(Arc::clone(&log) as Arc<dyn ObjectStore>);
+        table.object_store_opts = opts;
+        (table, log)
+    }
+
+    fn reads(log: &RequestLogStore) -> Vec<Range<u64>> {
+        log.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Range(_, start, len) => Some(start..start + len as u64),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn overlaps(reads: &[Range<u64>], target: &Range<u64>) -> bool {
+        reads
+            .iter()
+            .any(|read| read.start < target.end && target.start < read.end)
+    }
+
+    /// Reads every morsel in order and returns the sorted `id` column (projected first).
+    fn read_ids(table: &ParquetTableSource, morsels: &[crate::IoMorsel]) -> Vec<i64> {
+        let mut ids = morsels
+            .iter()
+            .flat_map(|m| table.read_morsel(m, 4096).unwrap())
+            .flat_map(|batch| {
+                let batch = batch.compact();
+                (0..batch.num_rows)
+                    .map(|row| match batch.get_row(row)[0] {
+                        ScalarValue::Int64(id) => id,
+                        ref other => panic!("unexpected {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn in_list(column: &str, values: &[&str]) -> Expr {
+        Expr::InList {
+            expr: Box::new(col(column)),
+            list: values.iter().map(|v| lit(*v)).collect(),
+            negated: false,
+        }
+    }
+
+    fn between(column: &str, low: i32, high: i32) -> Expr {
+        Expr::Between {
+            expr: Box::new(col(column)),
+            negated: false,
+            low: Box::new(lit(low)),
+            high: Box::new(lit(high)),
+        }
+    }
+
+    #[test]
+    fn page_index_skips_offset_index_when_column_index_prunes_nothing() {
+        const GROUPS: usize = 4;
+        const ROWS: usize = 512;
+        let groups = (0..GROUPS)
+            .map(|rg| -> Vec<arrow_array::ArrayRef> {
+                let ids = (0..ROWS).map(|row| (rg * ROWS + row) as i64);
+                // Every page holds the whole [0, 49] domain.
+                let uniform = (0..ROWS).map(|row| [0, 49, 14, 21, 28, 35, 42, 7][row % 8]);
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids)),
+                    Arc::new(Int32Array::from_iter_values(uniform)),
+                    Arc::new(Int32Array::from_iter_values(0..ROWS as i32)),
+                ]
+            })
+            .collect();
+        let path = write_groups(
+            vec![
+                ArrowField::new("id", ArrowType::Int64, false),
+                ArrowField::new("u", ArrowType::Int32, false),
+                ArrowField::new("k", ArrowType::Int32, false),
+            ],
+            groups,
+            paged_props(),
+        );
+        let (table, log) = remote_table(&path, Default::default());
+        let cf = &table.files[0];
+        let store = table.object_store.clone();
+        let plan = |rg: usize, predicates: &[(usize, Vec<EarlyPredicate>)]| {
+            cf.plan_pages(
+                rg,
+                &[0, 1, 2],
+                predicates,
+                store.as_ref(),
+                Default::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let uniform = [(
+            1,
+            vec![EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Int32(21),
+            }],
+        )];
+        for rg in 0..GROUPS {
+            let column_index = cf
+                .metadata
+                .row_group(rg)
+                .column(1)
+                .column_index_range()
+                .unwrap();
+            log.clear();
+            assert!(plan(rg, &uniform).is_none());
+            // Only the predicate column's index is read; no offset index is.
+            assert_eq!(reads(&log), vec![column_index]);
+            log.clear();
+            assert!(plan(rg, &uniform).is_none());
+            assert!(log.requests().is_empty(), "a repeated plan rereads {rg}");
+        }
+
+        let sorted = [(
+            2,
+            vec![EarlyPredicate::Cmp {
+                op: BinaryOp::Lt,
+                lit: ScalarValue::Int32(40),
+            }],
+        )];
+        log.clear();
+        let pages = plan(0, &sorted).unwrap();
+        assert_eq!(pages.rows, vec![0..64]);
+        let group = cf.metadata.row_group(0);
+        for column in 0..3 {
+            let offsets = group.column(column).offset_index_range().unwrap();
+            assert!(overlaps(&reads(&log), &offsets), "column {column}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn page_index_adaptive_bailout_stops_s3_reads_on_uncorrelated_columns() {
+        const GROUPS: usize = 40;
+        const ROWS: usize = 256;
+        const U: [i32; 8] = [0, 49, 3, 17, 3, 25, 8, 3];
+        const Q: [i32; 8] = [1, 50, 12, 30, 15, 40, 18, 5];
+        const M: [&str; 8] = [
+            "LG BOX", "WRAP JAR", "MED BAG", "SM CASE", "MED BOX", "LG PACK", "MED PKG", "SM BOX",
+        ];
+        let value = |i: usize| {
+            (
+                U[i % 8],
+                M[(i % 8 + i / 8) % 8],
+                Q[(i / 3) % 8],
+                (i % ROWS) as i32,
+            )
+        };
+        let groups = (0..GROUPS)
+            .map(|rg| -> Vec<arrow_array::ArrayRef> {
+                let rows = rg * ROWS..(rg + 1) * ROWS;
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| i as i64))),
+                    Arc::new(Int32Array::from_iter_values(
+                        rows.clone().map(|i| value(i).0),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.clone().map(|i| value(i).1),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        rows.clone().map(|i| value(i).2),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(rows.map(|i| value(i).3))),
+                ]
+            })
+            .collect();
+        let path = write_groups(
+            vec![
+                ArrowField::new("id", ArrowType::Int64, false),
+                ArrowField::new("u", ArrowType::Int32, false),
+                ArrowField::new("m", ArrowType::Utf8, false),
+                ArrowField::new("q", ArrowType::Int32, false),
+                ArrowField::new("k", ArrowType::Int32, false),
+            ],
+            groups,
+            paged_props(),
+        );
+        let (table, log) = remote_table(&path, Default::default());
+        let filters = [
+            col("u").eq(lit(3_i32)),
+            in_list("m", &["MED BAG", "MED BOX"]),
+            between("q", 10, 20),
+            col("k").lt(lit(40_i32)),
+        ];
+        log.clear();
+        let (morsels, stats) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        assert_eq!(stats.pruned_row_groups, 0);
+        let planning = reads(&log);
+        let cf = &table.files[0];
+        let probed = |column: usize| {
+            (0..GROUPS)
+                .filter(|&rg| {
+                    let range = cf
+                        .metadata
+                        .row_group(rg)
+                        .column(column)
+                        .column_index_range();
+                    overlaps(&planning, &range.unwrap())
+                })
+                .count()
+        };
+        for uniform in 1..=3 {
+            assert_eq!(probed(uniform), ADAPTIVE_BAILOUT_PROBES, "column {uniform}");
+        }
+        // The position-correlated column keeps pruning pages in every row group.
+        assert_eq!(probed(4), GROUPS);
+
+        // Distributed scans plan the same inventory again from the cached indexes.
+        log.clear();
+        let (replanned, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
+        assert_eq!(replanned.len(), morsels.len());
+
+        let expected = (0..GROUPS * ROWS)
+            .filter(|&i| {
+                let (u, m, q, k) = value(i);
+                u == 3 && ["MED BAG", "MED BOX"].contains(&m) && (10..=20).contains(&q) && k < 40
+            })
+            .map(|i| i as i64)
+            .collect::<Vec<_>>();
+        assert!(!expected.is_empty());
+        assert_eq!(read_ids(&table, &morsels), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn page_index_skips_rg_tautology_without_io() {
+        const GROUPS: usize = 40;
+        const ROWS: usize = 256;
+        const BOUND: i32 = 39_100;
+        let groups = (0..GROUPS)
+            .map(|rg| -> Vec<arrow_array::ArrayRef> {
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..ROWS).map(|row| (rg * ROWS + row) as i64),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|row| (rg * 1000 + row) as i32),
+                    )),
+                ]
+            })
+            .collect();
+        let path = write_groups(
+            vec![
+                ArrowField::new("id", ArrowType::Int64, false),
+                ArrowField::new("d", ArrowType::Int32, false),
+            ],
+            groups,
+            paged_props(),
+        );
+        let (table, log) = remote_table(&path, Default::default());
+        // Statistics prove both bounds for the first 39 groups; only the last group's
+        // upper bound needs its pages.
+        let filters = [col("d").gte(lit(0_i32)), col("d").lt(lit(BOUND))];
+        log.clear();
+        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let planning = reads(&log);
+        let cf = &table.files[0];
+        for rg in 0..GROUPS {
+            let group = cf.metadata.row_group(rg);
+            let indexes = [
+                group.column(1).column_index_range().unwrap(),
+                group.column(1).offset_index_range().unwrap(),
+            ];
+            let read = indexes.iter().any(|range| overlaps(&planning, range));
+            assert_eq!(read, rg == GROUPS - 1, "row group {rg}: {planning:?}");
+        }
+        let last = GROUPS - 1;
+        let expected =
+            (0..(last * ROWS + (BOUND as usize - last * 1000)) as i64).collect::<Vec<_>>();
+        assert_eq!(read_ids(&table, &morsels), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Reads that fetch exactly `range` on their own rather than inside a coalesced request.
+    fn lone_reads(log: &RequestLogStore, range: &Range<u64>) -> usize {
+        reads(log).iter().filter(|read| *read == range).count()
+    }
+
+    fn chunk(table: &ParquetTableSource, rg: usize, column: usize) -> Range<u64> {
+        let (start, len) = table.files[0]
+            .metadata
+            .row_group(rg)
+            .column(column)
+            .byte_range();
+        start..start + len
+    }
+
+    #[test]
+    fn object_store_prefetch_promotes_deferred_payload_columns_after_feedback_warmup() {
+        const GROUPS: usize = 24;
+        const ROWS: usize = 8192;
+        const MATCHES_PER_GROUP: usize = 10;
+        let matches = |row: usize| row.is_multiple_of(800) && row < 800 * MATCHES_PER_GROUP;
+        let groups = (0..GROUPS)
+            .map(|rg| -> Vec<arrow_array::ArrayRef> {
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..ROWS).map(|row| (rg * ROWS + row) as i64),
+                    )),
+                    Arc::new(StringArray::from_iter_values((0..ROWS).map(|_| "X"))),
+                    Arc::new(StringArray::from_iter_values((0..ROWS).map(|row| {
+                        if matches(row) {
+                            "Y"
+                        } else {
+                            "Z"
+                        }
+                    }))),
+                ]
+            })
+            .collect();
+        let path = write_groups(
+            vec![
+                ArrowField::new("id", ArrowType::Int64, false),
+                ArrowField::new("a", ArrowType::Utf8, false),
+                ArrowField::new("b", ArrowType::Utf8, false),
+            ],
+            groups,
+            WriterProperties::builder().build(),
+        );
+        // A one-slot window admits each row group after the previous one has been read.
+        let (table, log) = remote_table(
+            &path,
+            ObjectStoreScanOptions {
+                prefetch_morsels: 1,
+                ..Default::default()
+            },
+        );
+        // Two equality stages estimate 0.01 each: 8192 * 1e-4 < 1 surviving row per group,
+        // so planning withholds the payload, while 10 rows per group actually survive.
+        let filters = [col("a").eq(lit("X")), col("b").eq(lit("Y"))];
+        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        assert_eq!(morsels.len(), GROUPS);
+        log.clear();
+        let ids = read_ids(&table, &morsels);
+        let expected = (0..GROUPS * ROWS)
+            .filter(|i| matches(i % ROWS))
+            .map(|i| i as i64)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected);
+
+        let on_demand = (0..GROUPS)
+            .filter(|&rg| lone_reads(&log, &chunk(&table, rg, 0)) > 0)
+            .collect::<Vec<_>>();
+        // The lookahead may admit a group while the previous group is still being read.
+        let warmup = (AdaptiveFilterFeedback::REORDER_WARMUP_ROWS as usize).div_ceil(ROWS);
+        assert!(
+            (warmup..=warmup + 1).contains(&on_demand.len()),
+            "{on_demand:?}"
+        );
+        assert_eq!(on_demand, (0..on_demand.len()).collect::<Vec<_>>());
+        for rg in warmup + 1..GROUPS {
+            let payload = chunk(&table, rg, 0);
+            let filter = chunk(&table, rg, 1);
+            assert!(
+                reads(&log)
+                    .iter()
+                    .any(|read| read.start <= payload.start.min(filter.start)
+                        && read.end >= payload.end.max(filter.end)),
+                "row group {rg} payload is not coalesced with its filter columns"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dictionary_first_bails_out_and_coalesces_into_prefetch_after_16_non_pruning_rgs() {
+        const GROUPS: usize = 24;
+        const ROWS: usize = 8192;
+        let value = |i: usize| format!("v{:04}", (i * 7) % 1000);
+        let groups = (0..GROUPS)
+            .map(|rg| -> Vec<arrow_array::ArrayRef> {
+                let rows = rg * ROWS..(rg + 1) * ROWS;
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| i as i64))),
+                    Arc::new(StringArray::from_iter_values(rows.map(value))),
+                ]
+            })
+            .collect();
+        let path = write_groups(
+            vec![
+                ArrowField::new("id", ArrowType::Int64, false),
+                ArrowField::new("s", ArrowType::Utf8, false),
+            ],
+            groups,
+            WriterProperties::builder().build(),
+        );
+        let mut opts = ObjectStoreScanOptions {
+            prefetch_morsels: 1,
+            ..Default::default()
+        };
+        // The dictionary is read first when the chunk's data pages exceed the gap that
+        // coalescing would bridge. Scale that gap down to the test's 10 KiB of indices.
+        opts.coalesce.max_gap_bytes = 4096;
+        let (table, log) = remote_table(&path, opts);
+        let cf = &table.files[0];
+        let dictionary = |rg: usize| {
+            let meta = cf.metadata.row_group(rg).column(1);
+            let start = meta.dictionary_page_offset().unwrap() as u64;
+            start..meta.data_page_offset() as u64
+        };
+        for rg in 0..GROUPS {
+            let range = super::super::morsel::dictionary_first_range(
+                cf.metadata.row_group(rg).column(1),
+                &goose_ir::DataType::Utf8,
+                cf.file_size,
+                table.object_store_opts.coalesce,
+            )
+            .expect("dictionary-first eligible");
+            assert_eq!(range.start..range.start + range.len as u64, dictionary(rg));
+        }
+
+        // The value is in every row group's dictionary, so no probe rejects a morsel.
+        let filters = [col("s").eq(lit("v0007"))];
+        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        assert_eq!(morsels.len(), GROUPS);
+        log.clear();
+        let ids = read_ids(&table, &morsels);
+        let expected = (0..GROUPS * ROWS)
+            .filter(|&i| value(i) == "v0007")
+            .map(|i| i as i64)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected);
+
+        let probes = AdaptiveFilterFeedback::DICT_BAILOUT_PROBES as usize;
+        let probed = (0..GROUPS)
+            .filter(|&rg| lone_reads(&log, &dictionary(rg)) > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(probed, (0..probes).collect::<Vec<_>>());
+        // The lookahead may admit a group while the previous group is still being read.
+        for rg in probes + 1..GROUPS {
+            let (payload, filter) = (chunk(&table, rg, 0), chunk(&table, rg, 1));
+            assert!(
+                reads(&log)
+                    .iter()
+                    .any(|read| read.start <= payload.start && read.end >= filter.end),
+                "row group {rg} filter chunk is not coalesced into its prefetch"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
