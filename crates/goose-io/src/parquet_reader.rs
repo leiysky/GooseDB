@@ -1433,8 +1433,8 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
         .map(|p| &p.inner)
         .or_else(|| split.downcast_custom::<ParquetMorsel>())?;
     if m.projection
-        .as_ref()
-        .map_or_else(|| m.full_schema.is_empty(), Vec::is_empty)
+        .as_deref()
+        .map_or_else(|| m.full_schema.is_empty(), <[usize]>::is_empty)
         || m.object_store.is_some()
         || m.pread_file.is_none()
         || m.struct_leaf_paths.is_some()
@@ -1508,7 +1508,8 @@ impl TableSource for ParquetTableSource {
         }
         let projection = m
             .projection
-            .clone()
+            .as_deref()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..m.full_schema.len()).collect());
         if projection.is_empty() {
             return Ok(None);
@@ -1520,7 +1521,7 @@ impl TableSource for ParquetTableSource {
                     .files
                     .iter()
                     .chain(self.lazy_files.iter().filter_map(|f| f.loaded.get()))
-                    .find(|f| f.key == m.file_key)
+                    .find(|f| f.key == *m.file_key)
                     .ok_or_else(|| IoError::internal("Missing planned Parquet footer"))?;
                 if file.arrow_cache.is_some() {
                     return Ok(None);
@@ -2584,6 +2585,10 @@ impl ParquetTableSource {
         pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
     ) -> exn::Result<(), IoError> {
         let meta = cf.metadata.as_ref();
+        let file_key: Arc<str> = Arc::from(cf.key.as_str());
+        let full_schema = Arc::new(plan.file_schema.clone());
+        let morsel_projection: Option<Arc<[usize]>> =
+            plan.morsel_projection.as_deref().map(Arc::from);
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
         let mut bloom_state = bloom::BloomProbeState::default();
@@ -2659,16 +2664,16 @@ impl ParquetTableSource {
                     continue;
                 }
                 let inner = ParquetMorsel {
-                    file_key: cf.key.clone(),
+                    file_key: Arc::clone(&file_key),
                     row_group_idx: rg_idx,
                     start_row_in_rg: start,
                     num_rows: count,
                     rg_file_row_offset: rg_offset,
                     rg_planned_bytes,
                     rg_rows,
-                    projection: plan.morsel_projection.clone(),
+                    projection: morsel_projection.as_ref().map(Arc::clone),
                     struct_leaf_paths: None,
-                    full_schema: plan.file_schema.clone(),
+                    full_schema: Arc::clone(&full_schema),
                     delete_positions: None,
                     cached_reader: cf.reader.as_ref().map(Arc::clone),
                     pread_file: cf.pread.clone(),

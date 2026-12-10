@@ -206,18 +206,18 @@ pub struct ObjectStoreMorselContext {
 
 #[derive(Clone)]
 pub struct ParquetMorsel {
-    pub file_key: String,
+    pub file_key: Arc<str>,
     pub row_group_idx: usize,
     pub start_row_in_rg: usize,
     pub num_rows: usize,
     pub rg_file_row_offset: u64,
     pub rg_planned_bytes: u64,
     pub rg_rows: usize,
-    pub projection: Option<Vec<usize>>,
+    pub projection: Option<Arc<[usize]>>,
     /// Explicit projection paths by file root ordinal. A path omits the root name.
     /// A projected root with no entry supplies its complete Variant value.
     pub struct_leaf_paths: Option<Arc<std::collections::HashMap<usize, Vec<Vec<String>>>>>,
-    pub full_schema: Schema,
+    pub full_schema: Arc<Schema>,
     pub delete_positions: Option<Arc<RoaringTreemap>>,
     pub cached_reader: Option<Arc<SerializedFileReader<PreadFile>>>,
     pub pread_file: Option<PreadFile>,
@@ -346,8 +346,8 @@ impl CustomMorsel for ParquetMorsel {
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
         let outputs = self
             .projection
-            .as_ref()
-            .map_or(self.full_schema.len(), Vec::len);
+            .as_deref()
+            .map_or(self.full_schema.len(), <[usize]>::len);
         self.set_variant_paths(fields, outputs, Some);
     }
 

@@ -64,15 +64,15 @@ impl PhysicalColumns {
         scan.start_row_in_rg = morsel.start_row_in_rg;
         scan.rg_file_row_offset = morsel.rg_file_row_offset;
         scan.num_rows = morsel.num_rows;
-        scan.projection = Some(
-            columns
-                .iter()
-                .map(|&(root, ty)| {
-                    scan.full_schema.fields[root].data_type = ty.clone();
-                    root
-                })
-                .collect(),
-        );
+        let full_schema = Arc::make_mut(&mut scan.full_schema);
+        let projection: Vec<usize> = columns
+            .iter()
+            .map(|&(root, ty)| {
+                full_schema.fields[root].data_type = ty.clone();
+                root
+            })
+            .collect();
+        scan.projection = Some(Arc::from(projection));
         let cache = morsel.projected.as_deref().unwrap_or(&self.cache);
         let mut batches = Vec::new();
         if let Some(rows) = rows {
