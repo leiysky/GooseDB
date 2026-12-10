@@ -92,22 +92,35 @@ pub(crate) struct WorkerState {
     storage: Option<Arc<dyn WorkerStorageProvider>>,
     config: ExecutionConfig,
     pub(super) inbox: Arc<WorkerInbox>,
-    memory: Arc<MemoryPool>,
+    pub(super) memory: Arc<MemoryPool>,
     active_tasks: AtomicUsize,
     accepting_stages: Mutex<bool>,
 }
 
 impl WorkerState {
-    fn stage_pool(&self, requested: Option<u64>) -> Arc<MemoryPool> {
+    fn stage_limit(&self, requested: Option<u64>) -> usize {
         let requested = requested
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX);
-        self.memory.child(
-            self.config
-                .memory_limit_bytes
-                .unwrap_or(usize::MAX)
-                .min(requested),
-        )
+        self.config
+            .memory_limit_bytes
+            .unwrap_or(usize::MAX)
+            .min(requested)
+    }
+
+    fn stage_pool(&self, requested: Option<u64>) -> Arc<MemoryPool> {
+        self.memory.child(self.stage_limit(requested))
+    }
+
+    /// Every pool below a job's stage, including each execution's and the shuffle
+    /// decoders', arbitrates through the job's arbiter. A decoder refused memory can then
+    /// spill aggregation or join state of any of the job's stages on this worker.
+    fn job_stage_pool(&self, job_id: u64, requested: Option<u64>) -> Arc<MemoryPool> {
+        let limit = self.stage_limit(requested);
+        match self.inbox.job_spill_arbiter(job_id, limit) {
+            Some(arbiter) => self.memory.child_with_arbiter(limit, arbiter),
+            None => self.memory.child(limit),
+        }
     }
 
     fn status_reply(&self, active: usize) -> WireMessage {
@@ -968,7 +981,7 @@ fn prepare_worker_stage_env(
         .with_execution_mode(ExecutionMode::Local);
     local_cfg.scan_byte_budget = goose_vector::ScanByteBudget::current();
     local_cfg.query_deadline = goose_vector::QueryDeadline::current();
-    let pool = state.stage_pool(params.stage_memory_limit_bytes);
+    let pool = state.job_stage_pool(params.job_id, params.stage_memory_limit_bytes);
     // Both incoming exchange decoders and outgoing shuffle encoders need space
     // in the stage pool when a stateful operator fills its budget and spills.
     let mut needs_exchange = false;
@@ -1012,12 +1025,12 @@ fn prepare_worker_stage_env(
             headroom = crate::distributed::shuffle::encode_headroom(limit, local_cfg.num_drivers);
         }
     }
-    // Deduct hot retained frames already pinned by earlier committed stages of this job so
-    // `RetainedFrames + operator_pool + headroom` stays inside the worker's per-stage limit
-    // without starving `ShuffleDecode` headroom or concurrent pipelined stages.
+    // Deduct everything the shuffle pool holds (retained frames, replay leases, inbox
+    // buffers and credit grants of every job) so `shuffle + operator_pool + headroom`
+    // stays inside the worker's limit without starving `ShuffleDecode` headroom.
     let retained_hot = if limit != usize::MAX {
         let avail = limit.saturating_sub(headroom);
-        state.retained.job_hot_bytes(params.job_id).min(avail / 2)
+        state.retained.pool_reserved_bytes().min(avail / 2)
     } else {
         0
     };
@@ -1533,6 +1546,34 @@ mod tests {
         assert!(second.try_reserve(9 * MIB, "second").is_err());
         drop(second);
         assert_eq!(worker.state.memory.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn stages_of_one_job_share_a_spill_arbiter_down_to_each_execution() {
+        let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+        worker.state.inbox.open(1);
+        worker.state.inbox.open(2);
+        let producer = worker.state.job_stage_pool(1, None);
+        let consumer = worker.state.job_stage_pool(1, Some(1 << 20));
+        let other = worker.state.job_stage_pool(2, None);
+        let execution = MemoryPool::for_execution(Some(&consumer.child(1 << 19)), None);
+        assert!(Arc::ptr_eq(
+            &producer.spill_arbiter,
+            &consumer.spill_arbiter
+        ));
+        assert!(Arc::ptr_eq(
+            &execution.spill_arbiter,
+            &producer.spill_arbiter
+        ));
+        assert!(!Arc::ptr_eq(&other.spill_arbiter, &producer.spill_arbiter));
+        assert_eq!(execution.limit_bytes(), 1 << 19);
+        worker.state.inbox.clear(1).unwrap();
+        worker.state.inbox.open(1);
+        let reopened = worker.state.job_stage_pool(1, None);
+        assert!(!Arc::ptr_eq(
+            &reopened.spill_arbiter,
+            &producer.spill_arbiter
+        ));
     }
 
     #[test]

@@ -140,6 +140,19 @@ impl PartialOutput<'_> {
     }
 }
 
+/// Groups a streaming partial keeps per driver before emitting them. A partial only
+/// pre-reduces shuffle volume, so a larger table mainly holds memory that an overlapped
+/// consumer stage on the same worker needs for its decoders and final aggregation.
+const MAX_STREAMING_PARTIAL_DRIVER_BYTES: usize = 64 * 1024 * 1024;
+
+/// True when the query pool has less than a quarter of its limit left. The partial then
+/// emits its groups early instead of holding memory that other operators must spill for.
+fn pool_under_pressure(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.memory_pool
+        .as_ref()
+        .is_some_and(|pool| pool.is_bounded() && pool.available_bytes() < pool.limit_bytes() / 4)
+}
+
 pub(in crate::engine) struct DriverPartialAgg<'a> {
     pub(in crate::engine) exec: Arc<HashAggExec>,
     state: DriverAggState,
@@ -174,7 +187,8 @@ impl<'a> DriverPartialAgg<'a> {
             state,
             reservation: MemoryReservation::new(ctx.memory_pool.clone(), "HashAggStreamingPartial"),
             output,
-            soft_limit: (hard_limit / effective_drivers.max(1) / 2).max(1),
+            soft_limit: (hard_limit / effective_drivers.max(1) / 2)
+                .clamp(1, MAX_STREAMING_PARTIAL_DRIVER_BYTES),
             flush_before_ingest,
             batch_size: ctx.config.batch_size.max(1),
             flushed_any: false,
@@ -232,6 +246,7 @@ impl<'a> DriverPartialAgg<'a> {
         };
         match charge {
             Ok(()) if state_bytes > self.soft_limit => self.flush(ctx),
+            Ok(()) if self.state.has_groups() && pool_under_pressure(ctx) => self.flush(ctx),
             Ok(()) => Ok(()),
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
                 if had_groups {
@@ -1267,5 +1282,84 @@ mod tests {
             "single-threaded probe read {read} raw rows, exceeding cap {}",
             PARTIAL_BYPASS_MAX_PROBE_RAW_ROWS
         );
+    }
+
+    #[test]
+    fn streaming_partial_caps_its_table_and_flushes_under_pool_pressure() {
+        use crate::memory_pool::MemoryPool;
+
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(None)
+            .build();
+        let _host = host.enter();
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let count = goose_ir::count_star();
+        let spec = crate::operators::hash_agg::AggSpec::from_expr(&count, &schema).unwrap();
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(spec.partial_fields(0));
+        let exec = Arc::new(
+            HashAggExec::new(
+                vec![goose_ir::col("k")],
+                &[count],
+                &schema,
+                HashAggMode::Partial,
+                Arc::new(Schema::new(fields)),
+                1,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(schema);
+        let keys = |start: i64| {
+            let values: Vec<_> = (start..start + 1000).map(ScalarValue::Int64).collect();
+            RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let cfg = ExecutionConfig::default();
+        let catalog = std::collections::HashMap::new();
+        let emitted = Arc::new(parking_lot::Mutex::new(0usize));
+        let sink = |pool: &Arc<MemoryPool>| {
+            let emitted = emitted.clone();
+            PhysicalPullSink::for_output(
+                Arc::new(move |batch: RowVector| {
+                    *emitted.lock() += batch.active_rows();
+                    Ok(())
+                }),
+                pool.clone(),
+                Arc::default(),
+            )
+        };
+
+        // A large worker budget no longer lets each driver hold half of it.
+        let large = MemoryPool::new(1 << 40);
+        let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(large.clone());
+        let output = sink(&large);
+        let agg = DriverPartialAgg::new(exec.clone(), PartialSink::Pull(&output), 4, &ctx);
+        assert_eq!(agg.soft_limit, MAX_STREAMING_PARTIAL_DRIVER_BYTES);
+        drop(agg);
+
+        let pool = MemoryPool::new(64 << 20);
+        let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+        let output = sink(&pool);
+        let mut agg = DriverPartialAgg::new(exec.clone(), PartialSink::Pull(&output), 1, &ctx);
+        assert_eq!(agg.soft_limit, 32 << 20);
+        agg.ingest(&keys(0), &ctx).unwrap();
+        assert!(agg.state.has_groups());
+        assert_eq!(*emitted.lock(), 0);
+        // A sibling operator leaves less than a quarter of the pool free.
+        let mut sibling = MemoryReservation::new(Some(pool.clone()), "sibling");
+        sibling
+            .try_grow(pool.available_bytes() - pool.limit_bytes() / 4 + 1)
+            .unwrap();
+        agg.ingest(&keys(1000), &ctx).unwrap();
+        assert!(!agg.state.has_groups());
+        assert_eq!(*emitted.lock(), 2000);
+        drop((agg, sibling));
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }
