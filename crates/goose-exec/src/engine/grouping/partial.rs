@@ -17,7 +17,6 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::hash::TableMap;
 use goose_ir::ErrorCode;
-use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
@@ -411,7 +410,7 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
         | StreamStep::NotIn(_)
         | StreamStep::CandidateJoin(_) => true,
         StreamStep::HashJoinProbe { table, .. } => {
-            !matches!(table.join_type, JoinType::Right | JoinType::Full)
+            !crate::operators::hash_join::emits_build_after_probe(table.join_type)
         }
         StreamStep::UniqueGroup { .. }
         | StreamStep::PartialPassthrough { .. }

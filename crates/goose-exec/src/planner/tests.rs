@@ -3013,3 +3013,110 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
         "expected grouped three-stage distributed distinct plan:\n{grp_tree}"
     );
 }
+
+#[test]
+fn small_preserved_semi_join_builds_the_preserved_rows() {
+    use goose_io::MemoryTableSource;
+    use goose_ir::BinaryOp;
+    use goose_vector::Vector;
+
+    use crate::WorkerNode;
+    let l_schema = fields(&["lk", "lv"]);
+    let r_schema = fields(&["rk", "rv"]);
+    let batch = |schema: &Schema, columns: [Vec<i64>; 2]| {
+        let columns = columns
+            .into_iter()
+            .map(|values| {
+                let values: Vec<_> = values.into_iter().map(ScalarValue::Int64).collect();
+                Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap())
+            })
+            .collect();
+        RowVector::new(Arc::new(schema.clone()), columns).unwrap()
+    };
+    // Each preserved key appears twice. Keys from 300 have no match, and every
+    // matched key repeats on the right with values 0 through 6.
+    let left = batch(
+        &l_schema,
+        [(0..1_000).map(|i| i / 2).collect(), (0..1_000).collect()],
+    );
+    let right = batch(
+        &r_schema,
+        [
+            (0..20_000).map(|i| i % 300).collect(),
+            (0..20_000).map(|i| i % 7).collect(),
+        ],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "small_l".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "small_l",
+                l_schema.clone(),
+                vec![left],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "big_r".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "big_r",
+                r_schema.clone(),
+                vec![right],
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let semi = |filter| L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new(
+            "small_l",
+            l_schema.clone(),
+        ))),
+        right: Box::new(L::TableScan(TableScanSpec::new("big_r", r_schema.clone()))),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("lk"), col("rk"))],
+        filter,
+        schema: l_schema.clone(),
+    };
+    let expected = |rows: std::ops::Range<i64>| {
+        rows.map(|i| vec![ScalarValue::Int64(i / 2), ScalarValue::Int64(i)])
+            .collect::<Vec<_>>()
+    };
+    let sorted = |plan: &PhysicalPlan, cfg: &ExecutionConfig| {
+        let (batches, _) = Coordinator::execute(plan, cfg, &catalog).unwrap();
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.active_indices().map(|i| b.get_row(i)).collect::<Vec<_>>())
+            .collect();
+        rows.sort_by_key(|row| match row[1] {
+            ScalarValue::Int64(value) => value,
+            _ => i64::MIN,
+        });
+        rows
+    };
+    let local = ExecutionConfig::default();
+    let workers = (0..2)
+        .map(|_| WorkerNode::start("127.0.0.1:0", local.clone()).unwrap())
+        .collect::<Vec<_>>();
+    let mut distributed = local
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+        });
+    // Without a broadcast, both inputs are hash partitioned on the join key.
+    distributed.broadcast_threshold_bytes = 0;
+    for cfg in [&local, &distributed] {
+        let logical = semi(None);
+        let plan = PhysicalPlanner::new(cfg, &catalog).plan(&logical).unwrap();
+        let tree = plan.display_tree();
+        assert!(tree.contains("HashJoinExec (RightSemi)"), "{tree}");
+        assert_eq!(plan.schema(), logical.schema());
+        assert_eq!(sorted(&plan, cfg), expected(0..600), "{tree}");
+
+        // A residual keeps the original orientation.
+        let filter = goose_ir::binary(col("lv"), BinaryOp::Lt, col("rv"));
+        let plan = PhysicalPlanner::new(cfg, &catalog)
+            .plan(&semi(Some(filter)))
+            .unwrap();
+        let tree = plan.display_tree();
+        assert!(!tree.contains("RightSemi"), "{tree}");
+        assert_eq!(sorted(&plan, cfg), expected(0..6), "{tree}");
+    }
+}

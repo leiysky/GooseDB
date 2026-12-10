@@ -342,7 +342,7 @@ pub(super) fn join_edge(
     let bounds = join_filter::residual_bounds(left, right, on, filter.as_ref());
     let right_can_filter = matches!(
         join_type,
-        JoinType::Inner | JoinType::LeftSemi | JoinType::Right
+        JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
     );
     let right_build = |right: &P| RightBuild {
         promote: can_broadcast && (preserved || *join_type == JoinType::Inner),
@@ -391,7 +391,8 @@ pub(super) fn join_edge(
                 &eq_slots,
                 &bounds,
                 Producer::Right {
-                    promote: can_broadcast && *join_type != JoinType::Right,
+                    promote: can_broadcast
+                        && !matches!(join_type, JoinType::Right | JoinType::RightSemi),
                 },
                 incoming,
                 env,

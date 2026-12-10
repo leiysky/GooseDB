@@ -515,7 +515,7 @@ impl HashJoinTable {
     ) -> Option<RuntimeFilter> {
         if !matches!(
             self.join_type,
-            JoinType::Inner | JoinType::LeftSemi | JoinType::Right
+            JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
         ) {
             return None;
         }

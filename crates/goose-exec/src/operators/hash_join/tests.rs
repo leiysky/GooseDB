@@ -3556,3 +3556,196 @@ fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
         "expected stepped-down Bloom to prune >80% of absent keys, got {surviving}/10000"
     );
 }
+
+/// A right semi join with swapped inputs returns exactly the rows of the preserved
+/// input that a left semi join returns: once per build row, including duplicate build
+/// keys, across residual filters, null-safe keys, parallel drivers, spill and the wire.
+#[test]
+fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
+    use std::collections::HashMap;
+
+    use goose_vector::MemoryTableSource;
+    use goose_vector::TableSource;
+
+    use crate::planner::PhysicalPlan;
+
+    const PRESERVED: i64 = 40_000;
+    let null = |ty: DataType| ScalarValue::Null(ty);
+    let a_schema = Schema::new(vec![
+        Field::new("a_k", DataType::Int64, true),
+        Field::new("a_pay", DataType::Utf8, false),
+        Field::new("a_v", DataType::Int64, false),
+    ]);
+    let b_schema = Schema::new(vec![
+        Field::new("b_k", DataType::Int64, true),
+        Field::new("b_w", DataType::Int64, false),
+    ]);
+    // Every preserved key appears twice with a distinct payload. Keys at or above
+    // PRESERVED / 3 never reach the probe side.
+    let a_key = |i: i64| (i % 17 != 0).then_some(i / 2);
+    let a_cols: [Vec<ScalarValue>; 3] = [
+        (0..PRESERVED)
+            .map(|i| a_key(i).map_or(null(DataType::Int64), ScalarValue::Int64))
+            .collect(),
+        (0..PRESERVED)
+            .map(|i| ScalarValue::Utf8(format!("payload-{i}")))
+            .collect(),
+        (0..PRESERVED).map(|i| ScalarValue::Int64(i % 7)).collect(),
+    ];
+    // Probe keys repeat, include NULLs, and include keys absent from the build side.
+    let b_key = |j: i64| match j {
+        _ if j % 13 == 0 => None,
+        _ if j % 11 == 0 => Some(PRESERVED + j),
+        _ => Some(j % (PRESERVED / 6)),
+    };
+    let probe_rows = PRESERVED * 3;
+    let b_cols: [Vec<ScalarValue>; 2] = [
+        (0..probe_rows)
+            .map(|j| b_key(j).map_or(null(DataType::Int64), ScalarValue::Int64))
+            .collect(),
+        (0..probe_rows).map(|j| ScalarValue::Int64(j % 5)).collect(),
+    ];
+    let batches = |schema: &Schema, cols: &[Vec<ScalarValue>]| {
+        let rows = cols[0].len();
+        (0..rows)
+            .step_by(8_192)
+            .map(|start| {
+                let end = (start + 8_192).min(rows);
+                let slices: Vec<&[ScalarValue]> = cols.iter().map(|c| &c[start..end]).collect();
+                scalar_batch(Arc::new(schema.clone()), &slices)
+            })
+            .collect::<Vec<_>>()
+    };
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "a".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "a",
+                a_schema.clone(),
+                batches(&a_schema, &a_cols),
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "b".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "b",
+                b_schema.clone(),
+                batches(&b_schema, &b_cols),
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let scan = |name: &str, schema: &Schema| {
+        Box::new(PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new(name, schema.clone()),
+        })
+    };
+    let join = |kind: JoinType, filter: Option<Expr>, null_safe: bool| {
+        let (left, right, on) = if kind == JoinType::LeftSemi {
+            (
+                scan("a", &a_schema),
+                scan("b", &b_schema),
+                (col("a_k"), col("b_k")),
+            )
+        } else {
+            (
+                scan("b", &b_schema),
+                scan("a", &a_schema),
+                (col("b_k"), col("a_k")),
+            )
+        };
+        PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left,
+            right,
+            join_type: kind,
+            on: vec![on],
+            null_equals_null: vec![null_safe],
+            filter,
+            schema: a_schema.clone(),
+            output_projection: (kind == JoinType::RightSemi).then(|| (vec![], vec![0, 1, 2])),
+        }
+    };
+    let rows = |batches: &[RowVector]| {
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.active_indices().map(|i| b.get_row(i)).collect::<Vec<_>>())
+            .map(|row| format!("{row:?}"))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let run = |plan: &PhysicalPlan, drivers: usize, spill: Option<&std::path::Path>| {
+        let config = crate::ExecutionConfig {
+            num_drivers: drivers,
+            ..Default::default()
+        };
+        let mut ctx = crate::ExecutionContext::local(&config, &catalog);
+        if let Some(dir) = spill {
+            ctx.memory_pool = Some(MemoryPool::new(1 << 20));
+            ctx.spill_runtime = Some(Arc::new(goose_io::DiskSpillRuntime::new(dir)));
+        }
+        let (batches, profile) = crate::execute_physical_plan(plan, &ctx).unwrap();
+        (rows(&batches), profile.root.unwrap().metrics.spilled_bytes)
+    };
+    let spill_dir = std::env::temp_dir().join(format!("goose_right_semi_{}", std::process::id()));
+    std::fs::create_dir_all(&spill_dir).unwrap();
+
+    let mut widest: HashMap<Option<i64>, i64> = HashMap::new();
+    for j in 0..probe_rows {
+        let w = widest.entry(b_key(j)).or_insert(0);
+        *w = (*w).max(j % 5);
+    }
+    let residual = goose_ir::binary(col("a_v"), goose_ir::BinaryOp::Lt, col("b_w"));
+    for filter in [None, Some(residual)] {
+        for null_safe in [false, true] {
+            let expected = {
+                let mut rows: Vec<_> = (0..PRESERVED)
+                    .filter(|&i| {
+                        let key = a_key(i);
+                        let w = (key.is_some() || null_safe)
+                            .then(|| widest.get(&key))
+                            .flatten();
+                        w.is_some_and(|&w| filter.is_none() || i % 7 < w)
+                    })
+                    .map(|i| {
+                        let row: Vec<_> = a_cols.iter().map(|c| c[i as usize].clone()).collect();
+                        format!("{row:?}")
+                    })
+                    .collect();
+                rows.sort_unstable();
+                rows
+            };
+            let left = join(JoinType::LeftSemi, filter.clone(), null_safe);
+            let right = join(JoinType::RightSemi, filter.clone(), null_safe);
+            assert_eq!(run(&left, 4, None).0, expected);
+            for drivers in [1, 4] {
+                assert_eq!(run(&right, drivers, None).0, expected, "drivers={drivers}");
+            }
+            let (spilled, bytes) = run(&right, 4, Some(&spill_dir));
+            assert_eq!(spilled, expected, "spilled right semi join");
+            assert!(
+                bytes > 0,
+                "a 1 MiB pool must spill the preserved build side"
+            );
+
+            let mut writer = crate::distributed::protocol::BufWriter::new();
+            crate::distributed::protocol::encode_physical_plan(&mut writer, &right);
+            let decoded = crate::distributed::protocol::decode_physical_plan(
+                &mut crate::distributed::protocol::BufReader::new(&writer.buf),
+            )
+            .unwrap();
+            assert!(matches!(
+                decoded,
+                PhysicalPlan::HashJoin {
+                    join_type: JoinType::RightSemi,
+                    ..
+                }
+            ));
+            let (batches, _) =
+                crate::Coordinator::execute(&decoded, &crate::ExecutionConfig::default(), &catalog)
+                    .unwrap();
+            assert_eq!(rows(&batches), expected);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

@@ -246,8 +246,28 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             JoinType::Full => emit_as!(Full),
             JoinType::LeftSemi => emit_as!(LeftSemi),
             JoinType::LeftAnti => emit_as!(LeftAnti),
+            JoinType::RightSemi => self.mark_build_rows(keys),
             _ => unreachable!("cross and subquery joins have dedicated probes"),
         }
+    }
+
+    /// A right semi join emits matched build rows once, after the last probe.
+    /// Probing only sets their flags and skips the store for a flag already set.
+    fn mark_build_rows(&self, keys: &impl MatchRows) -> exn::Result<bool, ExecError> {
+        let mark = |row| {
+            keys.visit(row, |hit| {
+                let flag = &self.table.matched_build[hit as usize];
+                if !flag.load(Ordering::Relaxed) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                true
+            })
+        };
+        match &self.probe.selection {
+            Some(sel) => sel.iter_selected().for_each(mark),
+            None => (0..self.probe.num_rows).for_each(mark),
+        }
+        Ok(false)
     }
 
     fn emit_rows<const MARK: bool, const UNMATCHED: bool, const SEMI: bool, const ANTI: bool>(
@@ -316,6 +336,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             JoinType::Full => emit_as!(Full),
             JoinType::LeftSemi => emit_as!(LeftSemi),
             JoinType::LeftAnti => emit_as!(LeftAnti),
+            JoinType::RightSemi => self.mark_build_rows(packed),
             _ => unreachable!("cross and subquery joins have dedicated probes"),
         }
     }
@@ -696,7 +717,7 @@ impl HashJoinTable {
             JoinType::LeftMark | JoinType::LeftMarkIn | JoinType::Single => {
                 unreachable!("subquery join uses its own probe")
             }
-            JoinType::Inner | JoinType::Right | JoinType::LeftSemi => {
+            JoinType::Inner | JoinType::Right | JoinType::LeftSemi | JoinType::RightSemi => {
                 self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
                 Ok(())
             }
@@ -1051,6 +1072,12 @@ impl HashJoinTable {
                             out_b.push(NULL_ROW_SENTINEL);
                         }
                     }
+                    JoinType::RightSemi => {
+                        let mb = &self.matched_build[b_row as usize];
+                        if !mb.load(Ordering::Relaxed) {
+                            mb.store(true, Ordering::Relaxed);
+                        }
+                    }
                     JoinType::LeftAnti | JoinType::Cross => {}
                 }
                 if out_p.len() >= chunk_limit {
@@ -1062,9 +1089,14 @@ impl HashJoinTable {
             Ok(())
         };
 
+        // A build row marked by an earlier probe row needs no further residual evaluation.
+        let marks_build = self.join_type == JoinType::RightSemi;
         let mut visit_err: Option<exn::Exn<ExecError>> = None;
         for p_row in 0..probe_rows {
             probe.visit(p_row, |br| {
+                if marks_build && self.matched_build[br as usize].load(Ordering::Relaxed) {
+                    return true;
+                }
                 cand_p.push(p_row as u32);
                 cand_b.push(br);
                 if cand_p.len() >= chunk_limit {

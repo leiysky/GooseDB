@@ -73,6 +73,15 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
 
 pub(super) use goose_ir::hash::hash_u64;
 
+/// Outer joins emit unmatched build rows and right semi joins emit matched build
+/// rows after every probe row has been seen, so each tracks a flag per build row.
+pub(crate) fn emits_build_after_probe(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Right | JoinType::Full | JoinType::RightSemi
+    )
+}
+
 pub(super) fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
     rows.checked_mul(2)
         .and_then(|count| count.max(16).checked_next_power_of_two())

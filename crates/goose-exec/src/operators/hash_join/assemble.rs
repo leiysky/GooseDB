@@ -234,7 +234,8 @@ impl HashJoinTable {
     }
 
     /// Gather bounded waves in build-row order, so a streaming sink can release
-    /// or spill a wave before materializing more unmatched payload.
+    /// or spill a wave before materializing more unmatched payload. A right semi
+    /// join emits its matched build rows instead.
     pub(crate) fn for_each_unmatched_right(
         &self,
         probe_schema: &Schema,
@@ -244,7 +245,7 @@ impl HashJoinTable {
         check: impl Fn() -> exn::Result<(), ExecError> + Sync,
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        if !matches!(self.join_type, JoinType::Right | JoinType::Full) {
+        if !super::emits_build_after_probe(self.join_type) {
             return Ok(());
         }
         let rows = self.matched_build.len();
@@ -285,8 +286,10 @@ impl HashJoinTable {
         output_schema: &Arc<Schema>,
         output_projection: Option<&(Vec<usize>, Vec<usize>)>,
     ) -> exn::Result<Option<RowVector>, ExecError> {
+        // A right semi join outputs only build columns, from the rows that matched.
+        let semi = self.join_type == JoinType::RightSemi;
         let unmatched: Vec<_> = rows
-            .filter(|&r| !self.matched_build[r].load(Ordering::Relaxed))
+            .filter(|&r| self.matched_build[r].load(Ordering::Relaxed) == semi)
             .map(|r| r as u32)
             .collect();
         if unmatched.is_empty() {
@@ -297,7 +300,7 @@ impl HashJoinTable {
             output_schema,
             unmatched.len(),
             output_projection,
-            probe_schema.len(),
+            if semi { 0 } else { probe_schema.len() },
             Some(self.build_batch.columns.len()),
             |i| {
                 Arc::new(Vector::new_null(

@@ -248,6 +248,12 @@ pub(crate) fn filter_rows(
         HashJoin {
             left, join_type, ..
         } if join_type.appends_subquery_value() => filter_rows(left, catalog, ctes)?,
+        // A right semi join keeps a subset of its build rows.
+        HashJoin {
+            right,
+            join_type: JoinType::RightSemi,
+            ..
+        } => filter_rows(right, catalog, ctes)? * 0.25,
         HashJoin {
             left,
             right,
@@ -351,6 +357,11 @@ fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> 
         PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Exchange { input, .. } => base_rows(input, catalog, fact),
+        PhysicalPlan::HashJoin {
+            right,
+            join_type: JoinType::RightSemi,
+            ..
+        } if !fact => base_rows(right, catalog, fact),
         PhysicalPlan::HashJoin {
             left, join_type, ..
         } if !fact || *join_type == JoinType::Inner => base_rows(left, catalog, fact),

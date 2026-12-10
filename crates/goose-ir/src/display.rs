@@ -371,6 +371,7 @@ impl fmt::Display for JoinType {
             JoinType::Cross => "Cross",
             JoinType::LeftSemi => "LeftSemi",
             JoinType::LeftAnti => "LeftAnti",
+            JoinType::RightSemi => "RightSemi",
         };
         write!(f, "{s}")
     }

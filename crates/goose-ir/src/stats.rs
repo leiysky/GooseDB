@@ -245,6 +245,18 @@ pub fn estimate_join_cardinality_with_ndvs(
     filter: Option<&Expr>,
 ) -> CardinalityEstimate {
     use crate::JoinType;
+    if kind == JoinType::RightSemi {
+        // A right semi join keeps the right rows a left semi join with swapped inputs keeps.
+        let swapped: Vec<_> = key_ndvs.iter().map(|&(a, b)| (b, a)).collect();
+        return estimate_join_cardinality_with_ndvs(
+            r,
+            l,
+            JoinType::LeftSemi,
+            keys,
+            &swapped,
+            filter,
+        );
+    }
     // Sort observed key NDV pairs from most selective to least selective. For
     // multi-key equi-joins, combine distinct counts with exponential backoff
     // (`d0 * d1^0.5 * d2^0.25 ...`) capped by each side's base row count so
@@ -362,6 +374,7 @@ pub fn estimate_join_cardinality_with_ndvs(
         };
     }
     let mut est = match kind {
+        JoinType::RightSemi => unreachable!("estimated as a left semi join with swapped inputs"),
         JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn => l.est_rows,
         JoinType::Cross => (l.est_rows * r.est_rows).max(1.0),
         JoinType::LeftSemi | JoinType::LeftAnti => {

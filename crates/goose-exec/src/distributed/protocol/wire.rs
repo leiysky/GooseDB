@@ -1253,8 +1253,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M8 adds an optional trailing structured `ErrorReport` block on `WireMessage::Error`.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M8");
+/// X3M9 adds the `RightSemi` join type to physical plans.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M9");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

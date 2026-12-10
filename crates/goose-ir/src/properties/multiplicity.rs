@@ -54,6 +54,12 @@ pub(super) fn join(
             l.min_rows = 0;
             return l;
         }
+        RightSemi => {
+            let mut r = r;
+            r.ordering.clear();
+            r.min_rows = 0;
+            return r;
+        }
         LeftMark | LeftMarkIn | Single => return l,
         Full => {
             return Facts {

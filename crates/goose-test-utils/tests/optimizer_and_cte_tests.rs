@@ -2095,7 +2095,13 @@ fn larger_integer_candidates_filter_the_witness_scan_within_budget() {
                 {op} (SELECT 1 FROM witnesses w WHERE p.k=w.k)"
             );
             let profile = ctx.fixture_query(&sql).unwrap().explain_analyze().unwrap();
-            assert!(profile.contains("build scan filtered=true"), "{profile}");
+            // EXISTS builds the smaller candidate side and streams the witnesses.
+            let filtered = if op == "EXISTS" {
+                "HashJoinExec (RightSemi"
+            } else {
+                "build scan filtered=true"
+            };
+            assert!(profile.contains(filtered), "{profile}");
             assert_eq!(collect_formatted(&ctx, &sql), vec![vec![expected]]);
         }
     }

@@ -656,7 +656,7 @@ pub(crate) fn distribution_from_children(
                     ..
                 } => (false, on.as_slice()),
                 P::HashJoin {
-                    join_type: JoinType::Right,
+                    join_type: JoinType::Right | JoinType::RightSemi,
                     ..
                 } => (true, &[][..]),
                 _ => (false, &[][..]),
@@ -966,7 +966,7 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
                 let right_owner = matches!(
                     p,
                     HashJoin {
-                        join_type: JoinType::Right,
+                        join_type: JoinType::Right | JoinType::RightSemi,
                         ..
                     }
                 );

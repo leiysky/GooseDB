@@ -19,7 +19,6 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanMorsels;
@@ -255,7 +254,7 @@ pub(super) fn emit_unmatched_right_rows<'a>(
         else {
             continue;
         };
-        if !matches!(table.join_type, JoinType::Right | JoinType::Full) {
+        if !crate::operators::hash_join::emits_build_after_probe(table.join_type) {
             continue;
         }
         let tail = &steps[idx + 1..];

@@ -435,6 +435,9 @@ pub enum JoinType {
     Cross,
     LeftSemi,
     LeftAnti,
+    /// Emit each right row that has at least one matching left row, once.
+    /// The physical planner chooses it so a small preserved side is the hash build.
+    RightSemi,
 }
 
 impl JoinType {
@@ -451,6 +454,7 @@ impl JoinType {
             Self::LeftSemi | Self::LeftAnti | Self::LeftMark | Self::LeftMarkIn | Self::Single => {
                 return left
             }
+            Self::RightSemi => return right.into_iter().collect(),
             Self::Right | Self::Full => left.iter_mut().for_each(&make_nullable),
             Self::Left | Self::Inner | Self::Cross => {}
         }
