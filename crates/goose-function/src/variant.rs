@@ -52,7 +52,8 @@ pub(crate) fn eval_map(
         let (Some(VariantRef::Array(keys)), Some(VariantRef::Array(values))) =
             (keys.variant_at(row), values.variant_at(row))
         else {
-            exn::bail!(FunctionError::type_mismatch(
+            // The type checker admits any VARIANT; a non-array value is a data error.
+            exn::bail!(FunctionError::invalid_sql(
                 "MAP requires key and value arrays"
             ));
         };
