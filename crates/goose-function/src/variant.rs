@@ -363,7 +363,7 @@ pub(crate) fn eval_subscript(
 ) -> exn::Result<Vector, FunctionError> {
     let parsed;
     let src = if args[0].data_type() == DataType::Utf8 {
-        parsed = eval_parse_json(args[0], active, false)?;
+        parsed = eval_parse_json(args[0], active, true)?;
         &parsed
     } else {
         args[0]
@@ -662,9 +662,7 @@ fn variant_input<'a>(
 ) -> exn::Result<std::borrow::Cow<'a, Vector>, FunctionError> {
     match src.data_type() {
         DataType::Variant | DataType::Null => Ok(std::borrow::Cow::Borrowed(src)),
-        DataType::Utf8 => Ok(std::borrow::Cow::Owned(eval_parse_json(
-            src, active, false,
-        )?)),
+        DataType::Utf8 => Ok(std::borrow::Cow::Owned(eval_parse_json(src, active, true)?)),
         dt => exn::bail!(FunctionError::type_mismatch(format!(
             "Variant extraction expects Variant or Utf8, got {dt}"
         ))),

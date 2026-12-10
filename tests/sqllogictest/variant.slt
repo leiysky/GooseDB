@@ -533,3 +533,28 @@ statement error
 SELECT CAST(JSON_EXTRACT_STRING(payload, '$.user.id') AS BIGINT)
 FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
 WHERE JSON_EXTRACT_STRING(payload, '$.user.name') IS NULL
+
+# Malformed JSON strings raise an error consistently across JSON extraction operators;
+# TRY and TRY_PARSE_JSON provide the explicit null-tolerant paths.
+statement error InvalidSql
+SELECT JSON_EXTRACT('{bad', '$.a')
+
+statement error InvalidSql
+SELECT JSON_EXTRACT_STRING('{bad', '$.a')
+
+statement error InvalidSql
+SELECT '{bad' -> 'a'
+
+statement error InvalidSql
+SELECT '{bad' ->> 'a'
+
+statement error InvalidSql
+SELECT '[1, 2'[1]
+
+query TTT nosort
+SELECT TRY(JSON_EXTRACT_STRING('{bad', '$.a')),
+       TRY_PARSE_JSON('{bad') ->> 'a',
+       CASE WHEN ok THEN JSON_EXTRACT_STRING(s, '$.a') ELSE 'skipped' END
+FROM (VALUES (false, '{bad')) t(ok, s)
+----
+NULL NULL skipped

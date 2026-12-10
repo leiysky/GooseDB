@@ -586,7 +586,20 @@ impl Expr {
                         }))
                     || (*func == ScalarFunc::Like
                         && like_pattern_is_total(args)
-                        && args.iter().all(|arg| ty(arg) == DataType::Utf8)))
+                        && args.iter().all(|arg| ty(arg) == DataType::Utf8))
+                    || (matches!(
+                        func,
+                        ScalarFunc::ArrayElement
+                            | ScalarFunc::ArraySlice
+                            | ScalarFunc::VariantGet
+                            | ScalarFunc::VariantGetStr
+                            | ScalarFunc::VariantGetField
+                            | ScalarFunc::VariantGetFieldStr
+                            | ScalarFunc::JsonExtract
+                            | ScalarFunc::JsonExtractString
+                    ) && args
+                        .first()
+                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))))
                     && args.iter().all(safe)
             }
             Self::Aggregate {
