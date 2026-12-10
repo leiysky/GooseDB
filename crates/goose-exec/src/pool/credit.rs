@@ -111,7 +111,9 @@ pub(crate) fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecEr
                 let _sample = reason.sampled_wait();
                 c.suspend(Event::Blocked(reason))
             } else if c.pool.state.contended()
-                && c.start.get().elapsed().as_nanos() >= u128::from(DEFAULT_CPU_QUANTUM_NS)
+                && (c.start.get().elapsed().as_nanos() as u64)
+                    .saturating_sub(NESTED_NS.get().saturating_sub(c.nested_start.get()))
+                    >= DEFAULT_CPU_QUANTUM_NS
             {
                 let _queue = goose_ir::task_path::wait(goose_ir::task_path::Wait::PoolQueue);
                 c.suspend(Event::Ready)

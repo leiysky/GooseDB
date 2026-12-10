@@ -244,6 +244,11 @@ const HOST_BOUNDARIES: &[&str] = &[
     "crates/goose-dataframe/build.rs",
 ];
 
+const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
+    "crates/goose-io/src/parquet_reader/cursor.rs",
+    "crates/goose-io/src/range_source.rs",
+];
+
 const LIBRARIES: &[&str] = &[
     "goose-ir",
     "goose-vector",
@@ -759,6 +764,15 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
             {
                 Some("library crates must not call .block_on(..); submit futures to goose-io via run_io or bounded channels")
             }
+            [ident, ..]
+                if NON_BLOCKING_SCAN_CURSORS.contains(&path)
+                    && matches!(
+                        ident.text,
+                        "run_io" | "run_cleanup_io" | "try_get_chunks" | "get_chunks"
+                    ) =>
+            {
+                Some("cooperative scan batch cursors must yield MorselPoll::PendingIo instead of blocking on run_io or get_chunks")
+            }
             _ => None,
         };
         if let Some(violation) = violation {
@@ -1216,6 +1230,17 @@ mod tests {
             );
             let test_fn = format!("#[test] {source}");
             assert!(check_source(LIB, &test_fn).is_ok(), "{test_fn}");
+        }
+
+        for source in [
+            "fn f() { crate::run_io(async {}); }",
+            "fn f(t: &PrefetchMorselTicket) { let _ = t.try_get_chunks(); }",
+            "fn f(t: &PrefetchMorselTicket) { let _ = t.get_chunks(); }",
+        ] {
+            assert!(
+                check_source("crates/goose-io/src/parquet_reader/cursor.rs", source).is_err(),
+                "{source}"
+            );
         }
     }
 }

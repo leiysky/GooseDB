@@ -22,6 +22,8 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -30,6 +32,110 @@ use std::task::Waker;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::task::AbortHandle;
+
+#[derive(Default)]
+pub(crate) struct AsyncIoSignal {
+    generation: AtomicU64,
+    wakers: Mutex<Vec<Arc<dyn goose_vector::IoSignalWaker>>>,
+}
+
+impl AsyncIoSignal {
+    pub(crate) fn notify(&self) {
+        let drained = {
+            let mut wakers = self.wakers.lock();
+            self.generation.fetch_add(1, Ordering::Release);
+            std::mem::take(&mut *wakers)
+        };
+        for waker in drained {
+            waker.wake();
+        }
+    }
+}
+
+impl goose_vector::IoWakeSignal for AsyncIoSignal {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn subscribe(&self, waker: Arc<dyn goose_vector::IoSignalWaker>, observed: u64) -> bool {
+        let mut wakers = self.wakers.lock();
+        if self.generation() != observed {
+            return false;
+        }
+        if !wakers.iter().any(|existing| Arc::ptr_eq(existing, &waker)) {
+            wakers.push(waker);
+        }
+        true
+    }
+}
+
+pub(crate) enum PollAsyncSlot<T> {
+    Ready(T),
+    Pending {
+        signal: Arc<dyn goose_vector::IoWakeSignal>,
+        observed: u64,
+    },
+}
+
+struct CatchUnwindSlotFuture<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwindSlotFuture<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+pub(crate) struct AsyncIoFutureSlot<T> {
+    result: Arc<Mutex<Option<std::thread::Result<T>>>>,
+    signal: Arc<AsyncIoSignal>,
+    abort: AbortHandle,
+}
+
+impl<T: Send + 'static> AsyncIoFutureSlot<T> {
+    pub(crate) fn spawn(fut: impl Future<Output = T> + Send + 'static) -> Self {
+        let result = Arc::new(Mutex::new(None));
+        let signal = Arc::new(AsyncIoSignal::default());
+        let res_bg = Arc::clone(&result);
+        let sig_bg = Arc::clone(&signal);
+        let handle = crate::object_store::spawn_io(async move {
+            let out = CatchUnwindSlotFuture(Box::pin(fut)).await;
+            *res_bg.lock() = Some(out);
+            sig_bg.notify();
+        });
+        Self {
+            result,
+            signal,
+            abort: handle.abort_handle(),
+        }
+    }
+
+    pub(crate) fn poll(&self) -> PollAsyncSlot<T> {
+        let observed = goose_vector::IoWakeSignal::generation(self.signal.as_ref());
+        if let Some(outcome) = self.result.lock().take() {
+            match outcome {
+                Ok(val) => PollAsyncSlot::Ready(val),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else {
+            PollAsyncSlot::Pending {
+                signal: Arc::clone(&self.signal) as Arc<dyn goose_vector::IoWakeSignal>,
+                observed,
+            }
+        }
+    }
+}
+
+impl<T> Drop for AsyncIoFutureSlot<T> {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IoChannelClosed;

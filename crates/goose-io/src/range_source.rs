@@ -280,6 +280,36 @@ impl TableSource for RangeTableSource {
         Ok(batches)
     }
 
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        let morsel = morsel
+            .downcast_custom::<RangeMorsel>()
+            .ok_or_else(|| IoError::data_corruption("Expected a range morsel"))?;
+        let size = batch_size
+            .max(1)
+            .min((max_window_bytes / std::mem::size_of::<ScalarValue>()).max(1));
+        let schema = Arc::new(if morsel.project_value {
+            self.schema.clone()
+        } else {
+            Schema::empty()
+        });
+        Ok(Some(Box::new(RangeMorselCursor {
+            spec_start: self.spec.start,
+            is_timestamp: self.spec.unit.is_some(),
+            step: self.step,
+            schema,
+            base_offset: morsel.offset,
+            total_len: morsel.len,
+            project_value: morsel.project_value,
+            batch_size: size,
+            emitted: 0,
+        })))
+    }
+
     fn read_morsel_streaming(
         &self,
         morsel: &IoMorsel,
@@ -319,5 +349,58 @@ impl TableSource for RangeTableSource {
             }
         }
         Ok(())
+    }
+}
+
+struct RangeMorselCursor {
+    spec_start: i64,
+    is_timestamp: bool,
+    step: Step,
+    schema: Arc<Schema>,
+    base_offset: u64,
+    total_len: usize,
+    project_value: bool,
+    batch_size: usize,
+    emitted: usize,
+}
+
+impl RangeMorselCursor {
+    fn value(&self, index: u64) -> Result<ScalarValue, IoError> {
+        let raw = match self.step {
+            Step::Fixed(width) => i128::from(self.spec_start) + i128::from(index) * width,
+            Step::Calendar(unit, width) => calendar_at(self.spec_start, unit, width, index)
+                .ok_or_else(|| IoError::overflow("Range timestamp overflow"))?,
+        };
+        let value = i64::try_from(raw).map_err(|_| IoError::overflow("Range value overflow"))?;
+        Ok(if self.is_timestamp {
+            ScalarValue::TimestampMicros(value)
+        } else {
+            ScalarValue::Int64(value)
+        })
+    }
+}
+
+impl goose_vector::MorselBatchCursor for RangeMorselCursor {
+    fn poll_next_batch(&mut self) -> Result<goose_vector::MorselPoll, IoError> {
+        if self.emitted >= self.total_len {
+            return Ok(goose_vector::MorselPoll::Done);
+        }
+        let len = self.batch_size.min(self.total_len - self.emitted);
+        let columns = if self.project_value {
+            let start = self.base_offset + self.emitted as u64;
+            let values = (start..start + len as u64)
+                .map(|row| self.value(row))
+                .collect::<Result<Vec<_>, _>>()?;
+            vec![Arc::new(
+                Vector::from_scalars(&self.schema.field(0).data_type, &values)
+                    .map_err(IoError::from_vector)?,
+            )]
+        } else {
+            Vec::new()
+        };
+        self.emitted += len;
+        let batch = RowVector::new_with_rows(Arc::clone(&self.schema), columns, len)
+            .map_err(IoError::from_vector)?;
+        Ok(goose_vector::MorselPoll::Batch(batch))
     }
 }

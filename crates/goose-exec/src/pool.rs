@@ -148,48 +148,114 @@ impl DriverSignal {
     }
 }
 
+struct PoolIoWaker {
+    pool: std::sync::Weak<PoolState>,
+    wake: Option<std::sync::Weak<std::sync::atomic::AtomicU64>>,
+}
+
+impl goose_vector::IoSignalWaker for PoolIoWaker {
+    fn wake(&self) {
+        if let Some(wake) = self.wake.as_ref().and_then(|w| w.upgrade()) {
+            if let Some(at) = goose_ir::timeline::timestamp() {
+                wake.store(at, Ordering::Release);
+            }
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            let _queue = pool.queue.lock();
+            pool.changed.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalIoWaiter {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl goose_vector::IoSignalWaker for LocalIoWaiter {
+    fn wake(&self) {
+        *self.notified.lock() = true;
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Clone)]
+enum TicketSource {
+    Pool(Arc<DriverSignal>),
+    Io(Arc<dyn goose_vector::IoWakeSignal>),
+}
+
 #[derive(Clone)]
 pub struct DriverTicket {
-    signal: Arc<DriverSignal>,
+    source: TicketSource,
     observed: u64,
 }
 
 impl DriverTicket {
     pub(crate) fn new(signal: &Arc<DriverSignal>, observed: u64) -> Self {
         Self {
-            signal: signal.clone(),
+            source: TicketSource::Pool(signal.clone()),
             observed,
         }
     }
+
+    pub(crate) fn from_io(signal: Arc<dyn goose_vector::IoWakeSignal>, observed: u64) -> Self {
+        Self {
+            source: TicketSource::Io(signal),
+            observed,
+        }
+    }
+
     fn subscribe(
         &self,
         pool: &std::sync::Weak<PoolState>,
         wake: Option<&Arc<std::sync::atomic::AtomicU64>>,
     ) {
-        let mut listeners = self.signal.pools.lock();
-        if self.changed() {
-            if let Some(wake) = wake {
-                // The signal arrived before registration. This driver is ready at park time.
-                wake.store(0, Ordering::Release);
+        match &self.source {
+            TicketSource::Pool(signal) => {
+                let mut listeners = signal.pools.lock();
+                if self.changed() {
+                    if let Some(wake) = wake {
+                        // The signal arrived before registration. This driver is ready at park
+                        // time.
+                        wake.store(0, Ordering::Release);
+                    }
+                    return;
+                }
+                if !listeners.pools.iter().any(|p| p.ptr_eq(pool)) {
+                    listeners.pools.push(pool.clone());
+                }
+                if let Some(wake) = wake {
+                    listeners.profiled_waits.retain(|w| w.strong_count() != 0);
+                    listeners.profiled_waits.push(Arc::downgrade(wake));
+                }
             }
-            return;
-        }
-        if !listeners.pools.iter().any(|p| p.ptr_eq(pool)) {
-            listeners.pools.push(pool.clone());
-        }
-        if let Some(wake) = wake {
-            listeners.profiled_waits.retain(|w| w.strong_count() != 0);
-            listeners.profiled_waits.push(Arc::downgrade(wake));
+            TicketSource::Io(signal) => {
+                let waker = Arc::new(PoolIoWaker {
+                    pool: pool.clone(),
+                    wake: wake.map(Arc::downgrade),
+                });
+                if !signal.subscribe(waker, self.observed) {
+                    if let Some(wake) = wake {
+                        wake.store(0, Ordering::Release);
+                    }
+                }
+            }
         }
     }
+
     fn changed(&self) -> bool {
-        self.signal.generation() != self.observed
+        match &self.source {
+            TicketSource::Pool(signal) => signal.generation() != self.observed,
+            TicketSource::Io(signal) => signal.generation() != self.observed,
+        }
     }
 }
 
 #[derive(Clone)]
 pub enum DriverBlock {
-    ScanIo,
+    ScanIo(Option<DriverTicket>),
     ExchangeInput(Option<DriverTicket>),
     OutputCredit(Option<DriverTicket>),
 }
@@ -197,15 +263,14 @@ pub enum DriverBlock {
 impl DriverBlock {
     fn state(&self) -> &'static str {
         match self {
-            Self::ScanIo => "scan IO",
+            Self::ScanIo(_) => "scan IO",
             Self::ExchangeInput(_) => "exchange input",
             Self::OutputCredit(_) => "output credit",
         }
     }
     fn ticket(&self) -> Option<&DriverTicket> {
         match self {
-            Self::ScanIo => None,
-            Self::ExchangeInput(t) | Self::OutputCredit(t) => t.as_ref(),
+            Self::ScanIo(t) | Self::ExchangeInput(t) | Self::OutputCredit(t) => t.as_ref(),
         }
     }
     fn timeout(&self) -> Duration {
@@ -222,7 +287,7 @@ impl DriverBlock {
     fn task_wait(&self) -> goose_ir::task_path::Wait {
         use goose_ir::task_path::Wait;
         match self {
-            Self::ScanIo => Wait::ScanIo,
+            Self::ScanIo(_) => Wait::ScanIo,
             Self::ExchangeInput(_) => Wait::Input,
             Self::OutputCredit(_) => Wait::Credit,
         }
@@ -232,12 +297,34 @@ impl DriverBlock {
     }
     pub(crate) fn wait_local(&self) {
         if let Some(t) = self.ticket() {
-            let mut guard = t.signal.pools.lock();
-            if !t.changed() {
-                let _wait =
-                    goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
-                let _sample = self.sampled_wait();
-                t.signal.local.wait_for(&mut guard, self.timeout());
+            match &t.source {
+                TicketSource::Pool(signal) => {
+                    let mut guard = signal.pools.lock();
+                    if !t.changed() {
+                        let _wait = goose_ir::timeline::enter(|| {
+                            goose_ir::timeline::Activity::Wait(self.state())
+                        });
+                        let _sample = self.sampled_wait();
+                        signal.local.wait_for(&mut guard, self.timeout());
+                    }
+                }
+                TicketSource::Io(signal) => {
+                    if !t.changed() {
+                        let waiter = Arc::new(LocalIoWaiter::default());
+                        let waiter_dyn: Arc<dyn goose_vector::IoSignalWaker> =
+                            Arc::clone(&waiter) as _;
+                        if signal.subscribe(waiter_dyn, t.observed) {
+                            let mut notified = waiter.notified.lock();
+                            if !*notified && !t.changed() {
+                                let _wait = goose_ir::timeline::enter(|| {
+                                    goose_ir::timeline::Activity::Wait(self.state())
+                                });
+                                let _sample = self.sampled_wait();
+                                waiter.cv.wait_for(&mut notified, self.timeout());
+                            }
+                        }
+                    }
+                }
             }
         } else {
             let _wait =

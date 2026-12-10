@@ -210,6 +210,42 @@ impl VariantLeaf {
     }
 }
 
+/// Waker callback registered by the executor thread pool on an asynchronous I/O signal.
+pub trait IoSignalWaker: Send + Sync {
+    fn wake(&self);
+}
+
+/// Generation-counted asynchronous I/O readiness signal implemented by storage backends
+/// (`goose-io`) and subscribed to by executor pools (`goose-exec`) without coupling
+/// `goose-vector` to `parking_lot` or `tokio`.
+pub trait IoWakeSignal: Send + Sync {
+    fn generation(&self) -> u64;
+    /// Subscribes `waker` if `self.generation() == observed`, returning `true` if parked
+    /// and `false` if the generation already advanced before subscription completed.
+    fn subscribe(&self, waker: Arc<dyn IoSignalWaker>, observed: u64) -> bool;
+}
+
+/// Non-blocking step outcome of a cooperative [`MorselBatchCursor`] state machine.
+pub enum MorselPoll {
+    /// Emitted one decoded batch; call `poll_next_batch` again for subsequent batches.
+    Batch(RowVector),
+    /// Waiting on an in-flight asynchronous I/O operation (e.g. Phase-1 column prefetch
+    /// or Phase-2 late-materialization projection column fetch). Never blocks the caller
+    /// OS thread; `signal` fires as soon as the bytes land in memory.
+    PendingIo {
+        signal: Arc<dyn IoWakeSignal>,
+        observed: u64,
+    },
+    /// Morsel exhausted cleanly.
+    Done,
+}
+
+/// Resumable cooperative state-machine cursor streaming one [`RowVector`] batch per step
+/// from a scan split without blocking physical executor threads on asynchronous I/O.
+pub trait MorselBatchCursor: Send {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError>;
+}
+
 /// Extension seam allowing storage backends (`goose-io` Parquet/Iceberg, or custom third-party
 /// connectors) to pass backend-specific scan splits through `goose-exec` without coupling the
 /// execution engine to any concrete file format crate.
@@ -250,7 +286,14 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
     /// A claimed split may already have an asynchronous read in flight. Returning true
     /// lets a scheduled driver yield its CPU slot until that input can be consumed.
     fn waiting_for_io(&self) -> bool {
-        false
+        self.pending_io_signal().is_some()
+    }
+
+    /// If an asynchronous I/O read for this split is currently in flight, returns the
+    /// readiness signal and generation observed prior to checking completion so the
+    /// executor pool can wake event-driven instead of timer-polling.
+    fn pending_io_signal(&self) -> Option<(Arc<dyn IoWakeSignal>, u64)> {
+        None
     }
 
     fn estimated_rows(&self) -> usize {
@@ -311,6 +354,13 @@ impl IoMorsel {
 
     pub fn waiting_for_io(&self) -> bool {
         matches!(self, Self::Custom(morsel) if morsel.waiting_for_io())
+    }
+
+    pub fn pending_io_signal(&self) -> Option<(Arc<dyn IoWakeSignal>, u64)> {
+        match self {
+            Self::Custom(morsel) => morsel.pending_io_signal(),
+            Self::Memory(_) => None,
+        }
     }
 
     /// Physical storage work for this range, if the source exposes it.
@@ -622,6 +672,18 @@ pub trait TableSource: Send + Sync {
         Ok(())
     }
 
+    /// Opens a resumable batch-by-batch cooperative state-machine cursor for `morsel`,
+    /// enabling mid-morsel elapsed-time quantum yielding and non-blocking multi-phase I/O.
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+        let _ = (morsel, batch_size, max_window_bytes);
+        Ok(None)
+    }
+
     /// Start lookahead for the retained splits after worker ownership is known.
     fn arm_morsels(&self, _morsels: &[IoMorsel]) {}
 
@@ -660,6 +722,20 @@ pub trait LocalScanPrefetcher: Send {
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError>;
+
+    /// Opens a resumable cooperative batch cursor consuming any prefetched `handle`.
+    /// Leaves `handle` untouched when returning `Ok(None)`.
+    fn open_morsel_cursor(
+        &mut self,
+        source: &dyn TableSource,
+        morsel: &IoMorsel,
+        handle: &mut Option<Box<dyn Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+        let _ = (source, morsel, handle, batch_size, max_window_bytes);
+        Ok(None)
+    }
 
     /// Cancels and drains any in-flight reads tied to `handle` when a prefetched morsel will not
     /// be consumed (for example due to `LIMIT`, cancellation, or an error in an earlier morsel).

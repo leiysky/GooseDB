@@ -45,6 +45,15 @@ impl ExecGlobalContext {
         }
     }
 
+    /// Creates an isolated worker-node pool where external caller threads never inline quanta,
+    /// so every driver quantum executes strictly on the `threads` pool workers.
+    pub fn with_worker_threads(threads: usize) -> Self {
+        Self {
+            morsel_pool: OnceLock::from(Arc::new(MorselThreadPool::for_worker(threads))),
+            ..Self::default()
+        }
+    }
+
     /// Uses a separate TCP connection pool for this context.
     pub fn with_isolated_rpc_pool(mut self) -> Self {
         self.rpc_pool = OnceLock::from(Arc::new(ConnectionPool::default()));

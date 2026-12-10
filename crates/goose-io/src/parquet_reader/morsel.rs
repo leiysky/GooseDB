@@ -91,15 +91,15 @@ pub(crate) fn decode_rg_column_slice(
     decode_fallback_payload_column(reader, descr, dt, start_row, num_rows, None)
 }
 
-struct ColSlot {
-    reader: ColumnReader,
-    descr: ColumnDescPtr,
-    dt: DataType,
-    pending_skip: usize,
+pub(super) struct ColSlot {
+    pub(super) reader: ColumnReader,
+    pub(super) descr: ColumnDescPtr,
+    pub(super) dt: DataType,
+    pub(super) pending_skip: usize,
 }
 
 #[derive(Default)]
-struct DecodeScratch {
+pub(super) struct DecodeScratch {
     i32_vals: Vec<i32>,
     i64_vals: Vec<i64>,
     int96_vals: Vec<Int96>,
@@ -111,7 +111,7 @@ struct DecodeScratch {
     def_levels: Vec<i16>,
 }
 
-fn decode_fallback_payload_column(
+pub(super) fn decode_fallback_payload_column(
     mut reader: ColumnReader,
     descr: &ColumnDescriptor,
     dt: &DataType,
@@ -130,6 +130,31 @@ fn decode_fallback_payload_column(
     })
 }
 
+pub(super) fn window_rows_for_budget(
+    max_bytes: usize,
+    rg: &RowGroupMetaData,
+    indices: &[usize],
+    schema: &Schema,
+) -> usize {
+    let rg_rows = rg.num_rows().max(1) as usize;
+    let width = indices
+        .iter()
+        .enumerate()
+        .map(|(pos, &idx)| {
+            let ty = &schema.field(pos).data_type;
+            let nominal = ty.nominal_byte_width();
+            if ty.is_variable_width() {
+                nominal.saturating_add(
+                    (rg.column(idx).uncompressed_size().max(0) as usize).div_ceil(rg_rows),
+                )
+            } else {
+                nominal
+            }
+        })
+        .fold(0usize, usize::saturating_add);
+    (max_bytes / width.max(1)).max(1)
+}
+
 struct BatchOutput<'a> {
     max_bytes: usize,
     emit: &'a mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
@@ -137,27 +162,11 @@ struct BatchOutput<'a> {
 
 impl BatchOutput<'_> {
     fn window_rows(&self, rg: &RowGroupMetaData, indices: &[usize], schema: &Schema) -> usize {
-        let rg_rows = rg.num_rows().max(1) as usize;
-        let width = indices
-            .iter()
-            .enumerate()
-            .map(|(pos, &idx)| {
-                let ty = &schema.field(pos).data_type;
-                let nominal = ty.nominal_byte_width();
-                if ty.is_variable_width() {
-                    nominal.saturating_add(
-                        (rg.column(idx).uncompressed_size().max(0) as usize).div_ceil(rg_rows),
-                    )
-                } else {
-                    nominal
-                }
-            })
-            .fold(0usize, usize::saturating_add);
-        (self.max_bytes / width.max(1)).max(1)
+        window_rows_for_budget(self.max_bytes, rg, indices, schema)
     }
 }
 
-enum PayloadColumn {
+pub(super) enum PayloadColumn {
     Cached(Vector),
     Native {
         chunk: ColumnChunkSlice,
@@ -168,20 +177,25 @@ enum PayloadColumn {
     Sequential(Box<ColumnReader>),
 }
 
-// A short series of native gathers can share one compressed chunk. For larger
-// chunks or much smaller windows keep the existing forward-only page reader.
-fn native_window_column(
-    native: &NativeColumns<'_>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Window decoder eligibility checks share metadata, selection cardinality, and memory budgets"
+)]
+pub(super) fn try_build_native_window_column(
+    group: &RowGroupMetaData,
+    has_pages: bool,
+    morsel_rows: usize,
     col: usize,
     dt: &DataType,
     active: Option<&[u32]>,
     column_budget: usize,
     scratch_budget: usize,
     batch_size: usize,
+    load: impl FnOnce(u64, usize) -> exn::Result<ColumnChunkSlice, IoError>,
 ) -> exn::Result<Option<PayloadColumn>, IoError> {
-    let meta = native.group.column(col);
-    if native.pages.is_some()
-        || !supports_native_col(native.group, col, dt)
+    let meta = group.column(col);
+    if has_pages
+        || !supports_native_col(group, col, dt)
         || (dt.is_variable_width()
             && (*dt != DataType::Utf8 || meta.dictionary_page_offset().is_none()))
     {
@@ -197,13 +211,13 @@ fn native_window_column(
     {
         return Ok(None);
     }
-    let selected = active.map_or(native.morsel.num_rows, <[u32]>::len);
+    let selected = active.map_or(morsel_rows, <[u32]>::len);
     let row_width = dt.nominal_byte_width() + 1;
     let usable = |rows: usize| rows >= batch_size && selected.div_ceil(rows.max(1)) <= 8;
     if !usable(share / row_width) {
         return Ok(None);
     }
-    let chunk = native.load(col, active, start, len as usize)?;
+    let chunk = load(start, len as usize)?;
     let Some((storage, max_value)) =
         crate::parquet_decoder::window_decode_bounds(chunk.data(), dt, scratch_budget)
     else {
@@ -218,6 +232,31 @@ fn native_window_column(
         rows,
         block: None,
     }))
+}
+
+// A short series of native gathers can share one compressed chunk. For larger
+// chunks or much smaller windows keep the existing forward-only page reader.
+fn native_window_column(
+    native: &NativeColumns<'_>,
+    col: usize,
+    dt: &DataType,
+    active: Option<&[u32]>,
+    column_budget: usize,
+    scratch_budget: usize,
+    batch_size: usize,
+) -> exn::Result<Option<PayloadColumn>, IoError> {
+    try_build_native_window_column(
+        native.group,
+        native.pages.is_some(),
+        native.morsel.num_rows,
+        col,
+        dt,
+        active,
+        column_budget,
+        scratch_budget,
+        batch_size,
+        |start, len| native.load(col, active, start, len),
+    )
 }
 
 /// Filter columns have already been evaluated across the morsel. Each remaining
@@ -398,7 +437,7 @@ enum NativeFilterOutcome {
     },
 }
 
-fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
+pub(super) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
     if let Some(del_set) = &morsel.delete_positions {
         if !del_set.is_empty() {
             let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
@@ -482,7 +521,7 @@ fn run_native_filter_stages(
     })
 }
 
-fn can_use_native_morsel(
+pub(super) fn can_use_native_morsel(
     stages: &[FilterStage],
     rg_meta: &RowGroupMetaData,
     proj_indices: &[usize],
@@ -499,7 +538,7 @@ fn can_use_native_morsel(
                 .any(|&ci| supports_native_col(rg_meta, ci, &full_schema.field(ci).data_type)))
 }
 
-fn open_slice_column_reader(
+pub(super) fn open_slice_column_reader(
     rg_meta: &RowGroupMetaData,
     col_idx: usize,
     chunk: ColumnChunkSlice,
@@ -1016,18 +1055,57 @@ fn read_native_columns(
     // Materialize numeric dictionaries at execution-vector granularity. The
     // row group keeps compact codes while consumers receive dense coefficients.
     crate::table_source::emit_window(batch, batch_size, &mut |mut batch| {
-        for column in &mut batch.columns {
-            if matches!(column.as_ref(), Vector::Dictionary(dict)
-                if matches!(dict.values.as_ref(), Vector::Flat(FlatVector::Decimal128 { .. })))
-            {
-                *column = Arc::new(Vector::Flat(
-                    column.try_to_flat().map_err(IoError::from_vector)?,
-                ));
-            }
-        }
+        flatten_decimal_dictionaries(&mut batch)?;
         (output.emit)(batch)
     })?;
     Ok(Some(()))
+}
+
+pub(super) fn flatten_decimal_dictionaries(batch: &mut RowVector) -> exn::Result<(), IoError> {
+    for column in &mut batch.columns {
+        if matches!(column.as_ref(), Vector::Dictionary(dict)
+            if matches!(dict.values.as_ref(), Vector::Flat(FlatVector::Decimal128 { .. })))
+        {
+            *column = Arc::new(Vector::Flat(
+                column.try_to_flat().map_err(IoError::from_vector)?,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_morsel_projection(
+    morsel: &ParquetMorsel,
+    proj_indices: &[usize],
+    meta: &ParquetMetaData,
+) -> exn::Result<(), IoError> {
+    let requested = super::requested_columns(
+        &morsel.full_schema,
+        proj_indices,
+        &morsel.scan_filters,
+        &morsel.runtime_filters,
+    );
+    let schema = meta.file_metadata().schema_descr();
+    let ranges = crate::parquet_variant::has_nested_parquet_fields(meta)
+        .then(|| crate::parquet_variant::root_leaf_ranges(meta));
+    for column in requested {
+        let leaves = if let Some(ranges) = &ranges {
+            ranges
+                .get(column)
+                .ok_or_else(|| IoError::data_corruption("Invalid Parquet root column index"))?
+                .clone()
+        } else {
+            column..column.saturating_add(1)
+        };
+        for leaf in leaves {
+            let descr = schema
+                .columns()
+                .get(leaf)
+                .ok_or_else(|| IoError::data_corruption("Invalid Parquet leaf column index"))?;
+            super::map_parquet_type(descr)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn dictionary_first_range(
@@ -1070,7 +1148,9 @@ fn sparse_column(
     plan.read_column(column, meta, bounds, active, file_len, load)
 }
 
-fn join_page_bytes(mut buffers: Vec<bytes::Bytes>) -> exn::Result<bytes::Bytes, IoError> {
+pub(super) fn join_page_bytes(
+    mut buffers: Vec<bytes::Bytes>,
+) -> exn::Result<bytes::Bytes, IoError> {
     if buffers.len() == 1 {
         return Ok(buffers.pop().unwrap());
     }
@@ -1221,7 +1301,7 @@ pub(crate) fn stream_parquet_morsel(
 
 /// Selects the column byte ranges to prefetch for a local Parquet row group using both
 /// static stage estimates and empirical `AdaptiveFilterFeedback` pass rates.
-fn select_local_prefetch_ranges(
+pub(super) fn select_local_prefetch_ranges(
     rg_meta: &RowGroupMetaData,
     proj_indices: &[usize],
     stages: &[FilterStage],
@@ -1382,36 +1462,6 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         return Ok(());
     }
 
-    let validate_projection = |meta: &ParquetMetaData| -> exn::Result<(), IoError> {
-        let requested = super::requested_columns(
-            &morsel.full_schema,
-            &proj_indices,
-            &morsel.scan_filters,
-            &morsel.runtime_filters,
-        );
-        let schema = meta.file_metadata().schema_descr();
-        let ranges = crate::parquet_variant::has_nested_parquet_fields(meta)
-            .then(|| crate::parquet_variant::root_leaf_ranges(meta));
-        for column in requested {
-            let leaves = if let Some(ranges) = &ranges {
-                ranges
-                    .get(column)
-                    .ok_or_else(|| IoError::data_corruption("Invalid Parquet root column index"))?
-                    .clone()
-            } else {
-                column..column.saturating_add(1)
-            };
-            for leaf in leaves {
-                let descr = schema
-                    .columns()
-                    .get(leaf)
-                    .ok_or_else(|| IoError::data_corruption("Invalid Parquet leaf column index"))?;
-                super::map_parquet_type(descr)?;
-            }
-        }
-        Ok(())
-    };
-
     let try_mixed_layout = |meta: &ParquetMetaData, output: &mut BatchOutput<'_>| {
         if !crate::parquet_variant::has_nested_parquet_fields(meta) {
             return Ok(None);
@@ -1462,7 +1512,7 @@ pub(crate) fn stream_planned_parquet_morsel_with_uring(
         Some(os_ctx) => os_ctx.file_metadata.as_ref(),
         None => local_reader.expect("local morsel reader").metadata(),
     };
-    validate_projection(meta)?;
+    validate_morsel_projection(morsel, &proj_indices, meta)?;
     let layout = if crate::parquet_variant::has_nested_parquet_fields(meta) {
         let Some(layout) = try_mixed_layout(meta, &mut output)? else {
             return Ok(());
@@ -1794,7 +1844,10 @@ pub(crate) fn build_delete_selectivity(
     }
 }
 
-fn skip_column_records(reader: &mut ColumnReader, count: usize) -> exn::Result<(), IoError> {
+pub(super) fn skip_column_records(
+    reader: &mut ColumnReader,
+    count: usize,
+) -> exn::Result<(), IoError> {
     let skipped = match reader {
         ColumnReader::BoolColumnReader(r) => r.skip_records(count),
         ColumnReader::Int32ColumnReader(r) => r.skip_records(count),
@@ -1814,7 +1867,7 @@ fn skip_column_records(reader: &mut ColumnReader, count: usize) -> exn::Result<(
     Ok(())
 }
 
-fn decode_column_chunk(
+pub(super) fn decode_column_chunk(
     reader: &mut ColumnReader,
     descr: &ColumnDescriptor,
     dt: &DataType,

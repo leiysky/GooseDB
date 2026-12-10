@@ -318,6 +318,7 @@ struct MorselPrefetchHubInner {
     byte_cap: usize,
     io_sem: Arc<Semaphore>,
     global_io_sem: Arc<Semaphore>,
+    wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
     driver_handle: OnceLock<JoinHandle<()>>,
 }
 
@@ -395,6 +396,7 @@ impl MorselPrefetchHubInner {
                         _permits: None,
                     };
                     self.slots[slot_id].cvar.notify_all();
+                    self.wake_signal.notify();
                 }
                 return;
             }
@@ -434,13 +436,21 @@ impl MorselPrefetchHubInner {
         permits: Option<SlotPermits>,
     ) {
         let slot = &self.slots[slot_id];
-        let mut state = slot.state.lock();
-        if matches!(*state, SlotState::InFlight { .. }) {
-            *state = SlotState::Complete {
-                result: result.map(Arc::new).map_err(|e| (*e).clone()),
-                _permits: permits,
-            };
-            slot.cvar.notify_all();
+        let notified = {
+            let mut state = slot.state.lock();
+            if matches!(*state, SlotState::InFlight { .. }) {
+                *state = SlotState::Complete {
+                    result: result.map(Arc::new).map_err(|e| (*e).clone()),
+                    _permits: permits,
+                };
+                slot.cvar.notify_all();
+                true
+            } else {
+                false
+            }
+        };
+        if notified {
+            self.wake_signal.notify();
         }
     }
 
@@ -658,6 +668,7 @@ impl MorselPrefetchHub {
             byte_cap,
             io_sem: Arc::new(Semaphore::new(io_cap)),
             global_io_sem,
+            wake_signal: Arc::new(crate::io_channel::AsyncIoSignal::default()),
             driver_handle: OnceLock::new(),
         });
         Arc::new(Self { inner })
@@ -748,6 +759,7 @@ impl Drop for MorselPrefetchHub {
         for slot in &self.inner.slots {
             slot.retire();
         }
+        self.inner.wake_signal.notify();
     }
 }
 
@@ -783,18 +795,77 @@ impl PrefetchMorselTicket {
         self.hub.arm();
     }
 
-    pub(crate) fn waiting_for_io(&self) -> bool {
+    pub(crate) fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
         let inner = &self.hub.inner;
-        let Some(slot) = inner.slots.get(self.slot_id) else {
-            return false;
-        };
+        let slot = inner.slots.get(self.slot_id)?;
         if !inner.plans[self.slot_id].may_fetch() {
-            return false;
+            return None;
         }
+        let observed = goose_vector::IoWakeSignal::generation(inner.wake_signal.as_ref());
         // Only park for admitted work. Demand outside the lookahead window stays
         // on the reading driver so parked drivers cannot accumulate uncharged permits.
         let state = slot.state.lock();
-        matches!(*state, SlotState::InFlight { .. })
+        matches!(*state, SlotState::InFlight { .. }).then(|| {
+            (
+                Arc::clone(&inner.wake_signal) as Arc<dyn goose_vector::IoWakeSignal>,
+                observed,
+            )
+        })
+    }
+
+    pub(crate) fn waiting_for_io(&self) -> bool {
+        self.pending_io_signal().is_some()
+    }
+
+    pub(crate) fn poll_chunks(
+        &self,
+    ) -> exn::Result<crate::io_channel::PollAsyncSlot<Option<Arc<Chunks>>>, IoError> {
+        self.touched.store(true, Ordering::Release);
+        self.arm();
+        let inner = &self.hub.inner;
+        let slot = inner
+            .slots
+            .get(self.slot_id)
+            .ok_or_else(|| IoError::transport(format!("Unknown prefetch slot {}", self.slot_id)))?;
+        let observed = goose_vector::IoWakeSignal::generation(inner.wake_signal.as_ref());
+        let mut state = slot.state.lock();
+        match &*state {
+            SlotState::Complete { result, .. } => result
+                .clone()
+                .map(|chunks| crate::io_channel::PollAsyncSlot::Ready(Some(chunks)))
+                .map_err(exn::Exn::new),
+            SlotState::Released => Ok(crate::io_channel::PollAsyncSlot::Ready(None)),
+            SlotState::Pending => {
+                let cols = inner.plans[self.slot_id].resolve_columns();
+                inner.start_slot(self.slot_id, &mut state, None, cols);
+                match &*state {
+                    SlotState::Pending | SlotState::Released => {
+                        Ok(crate::io_channel::PollAsyncSlot::Ready(None))
+                    }
+                    SlotState::Complete { result, .. } => result
+                        .clone()
+                        .map(|chunks| crate::io_channel::PollAsyncSlot::Ready(Some(chunks)))
+                        .map_err(exn::Exn::new),
+                    SlotState::InFlight { .. } => Ok(crate::io_channel::PollAsyncSlot::Pending {
+                        signal: Arc::clone(&inner.wake_signal)
+                            as Arc<dyn goose_vector::IoWakeSignal>,
+                        observed,
+                    }),
+                }
+            }
+            SlotState::InFlight { .. } => {
+                if inner.deadline.remaining_ms() == Some(0) {
+                    exn::bail!(IoError::new(
+                        goose_ir::ErrorCode::Cancelled,
+                        "Prefetch deadline expired"
+                    ));
+                }
+                Ok(crate::io_channel::PollAsyncSlot::Pending {
+                    signal: Arc::clone(&inner.wake_signal) as Arc<dyn goose_vector::IoWakeSignal>,
+                    observed,
+                })
+            }
+        }
     }
 
     pub fn get_chunks(&self) -> exn::Result<Arc<HashMap<usize, ColumnChunkSlice>>, IoError> {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod bloom;
+pub(crate) mod cursor;
 mod filter;
 mod local_snapshot;
 mod metadata;
@@ -382,6 +383,10 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
                     .get(alignment.full_projection.get(output)?)
                     .copied()
             });
+    }
+
+    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
+        self.inner.pending_io_signal()
     }
 
     fn waiting_for_io(&self) -> bool {
@@ -2181,6 +2186,15 @@ impl TableSource for ParquetTableSource {
         crate::table_source::collect_morsel(self, morsel, batch_size)
     }
 
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        cursor::open_parquet_or_hive_cursor(morsel, None, None, batch_size, max_window_bytes)
+    }
+
     fn read_morsel_streaming(
         &self,
         morsel: &IoMorsel,
@@ -2231,14 +2245,41 @@ impl TableSource for ParquetTableSource {
             else {
                 break;
             };
-            out.push(Box::new(ParquetLocalPrefetcher { ring }));
+            out.push(Box::new(ParquetLocalPrefetcher {
+                ring: Arc::new(parking_lot::Mutex::new(ring)),
+            }));
         }
         out
     }
 }
 
 struct ParquetLocalPrefetcher {
-    ring: crate::uring::PooledUring,
+    ring: Arc<parking_lot::Mutex<crate::uring::PooledUring>>,
+}
+
+impl ParquetLocalPrefetcher {
+    fn reap_prefetched_handle(
+        &self,
+        handle: Option<Box<dyn std::any::Any + Send>>,
+    ) -> exn::Result<Option<HashMap<usize, ColumnChunkSlice>>, IoError> {
+        let Some(boxed) = handle else {
+            return Ok(None);
+        };
+        let Ok(batch_handle) = boxed.downcast::<crate::uring::UringBatchHandle>() else {
+            return Ok(None);
+        };
+        let mut ring = self.ring.lock();
+        match ring.reap_batch(*batch_handle, false) {
+            Ok(map) => Ok(Some(map)),
+            Err(err) if err.code == goose_ir::ErrorCode::Cancelled => Err(err),
+            Err(err) => {
+                log::debug!(
+                    "Speculative local io_uring prefetch failed ({err}); falling back to on-demand read"
+                );
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
@@ -2256,14 +2297,30 @@ impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
         };
         let (pread, reqs) = morsel::plan_local_morsel_prefetch(inner, pages)?;
         let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
-        if !self.ring.should_use_uring(pread, first_offset) {
+        let mut ring = self.ring.lock();
+        if !ring.should_use_uring(pread, first_offset) {
             return None;
         }
-        let handle = self
-            .ring
-            .submit_batch(pread, reqs, true, budget_bytes)
-            .ok()?;
+        let handle = ring.submit_batch(pread, reqs, true, budget_bytes).ok()?;
         Some(Box::new(handle))
+    }
+
+    fn open_morsel_cursor(
+        &mut self,
+        _source: &dyn TableSource,
+        morsel: &IoMorsel,
+        handle: &mut Option<Box<dyn std::any::Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        let prefetched = self.reap_prefetched_handle(handle.take())?;
+        cursor::open_parquet_or_hive_cursor(
+            morsel,
+            prefetched,
+            Some(Arc::clone(&self.ring)),
+            batch_size,
+            max_window_bytes,
+        )
     }
 
     fn read_morsel_streaming(
@@ -2275,29 +2332,12 @@ impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        let prefetched = match handle {
-            Some(boxed) => {
-                if let Ok(batch_handle) = boxed.downcast::<crate::uring::UringBatchHandle>() {
-                    match self.ring.reap_batch(*batch_handle, false) {
-                        Ok(map) => Some(map),
-                        Err(err) if err.code == goose_ir::ErrorCode::Cancelled => return Err(err),
-                        Err(err) => {
-                            log::debug!(
-                                "Speculative local io_uring prefetch failed ({err}); falling back to on-demand read"
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+        let prefetched = self.reap_prefetched_handle(handle)?;
+        let mut ring = self.ring.lock();
         stream_parquet_or_hive_with_uring(
             morsel,
             prefetched.as_ref(),
-            Some(&mut self.ring),
+            Some(&mut *ring),
             batch_size,
             max_window_bytes,
             on_batch,
@@ -2306,7 +2346,7 @@ impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
 
     fn discard(&mut self, handle: Box<dyn std::any::Any + Send>) {
         if let Ok(batch_handle) = handle.downcast::<crate::uring::UringBatchHandle>() {
-            self.ring.discard_batch(*batch_handle);
+            self.ring.lock().discard_batch(*batch_handle);
         }
     }
 }
@@ -2332,6 +2372,69 @@ pub(crate) fn stream_parquet_or_hive(
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
     stream_parquet_or_hive_with_uring(morsel, None, None, batch_size, max_window_bytes, on_batch)
+}
+
+fn align_parquet_batch(
+    batch: RowVector,
+    hm: &ParquetAlignment,
+    out_schema: &Arc<Schema>,
+) -> exn::Result<Option<RowVector>, IoError> {
+    let mut compact = batch.compact();
+    for (&physical, &pos) in &hm.phys_col_to_inner_pos {
+        let target = &hm.full_schema.field(physical).data_type;
+        if compact.schema.field(pos).data_type != *target {
+            compact.columns[pos] = Arc::new(
+                goose_vector::cast_vector(&compact.columns[pos], target)
+                    .map_err(IoError::from_vector)?,
+            );
+        }
+    }
+    let mut selected = None;
+    for (physical, predicates) in &hm.promoted_filters {
+        let pos = hm.phys_col_to_inner_pos[physical];
+        let sel = crate::parquet_decoder::eval_early_predicates(
+            predicates,
+            &compact.columns[pos],
+            selected.as_ref(),
+        )?;
+        if sel.active_count() == 0 {
+            return Ok(None);
+        }
+        selected = Some(sel);
+    }
+    if let Some(sel) = selected {
+        compact = compact.with_selection(sel).compact();
+    }
+
+    let n = compact.num_rows;
+    let mut cols: Vec<Arc<Vector>> = Vec::with_capacity(hm.full_projection.len());
+    for (out_idx, &col_idx) in hm.full_projection.iter().enumerate() {
+        if col_idx < hm.physical_col_count {
+            let vector = match hm.phys_col_to_inner_pos.get(&col_idx) {
+                Some(&pos) => Arc::clone(&compact.columns[pos]),
+                None => Arc::new(Vector::new_null(
+                    out_schema.field(out_idx).data_type.clone(),
+                    n,
+                )),
+            };
+            cols.push(vector);
+        } else {
+            let h_idx = col_idx - hm.physical_col_count;
+            let dt = &out_schema.fields[out_idx].data_type;
+            let sv = hm
+                .hive_values
+                .get(h_idx)
+                .cloned()
+                .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
+            cols.push(Arc::new(Vector::Constant(ConstantVector {
+                value: sv,
+                len: n,
+            })));
+        }
+    }
+    Ok(Some(
+        RowVector::new_with_rows(Arc::clone(out_schema), cols, n).map_err(IoError::from_vector)?,
+    ))
 }
 
 fn stream_parquet_or_hive_with_uring(
@@ -2369,63 +2472,11 @@ fn stream_parquet_or_hive_with_uring(
             batch_size,
             max_window_bytes,
             &mut |batch| {
-                let mut compact = batch.compact();
-                for (&physical, &pos) in &hm.phys_col_to_inner_pos {
-                    let target = &hm.full_schema.field(physical).data_type;
-                    if compact.schema.field(pos).data_type != *target {
-                        compact.columns[pos] = Arc::new(
-                            goose_vector::cast_vector(&compact.columns[pos], target)
-                                .map_err(IoError::from_vector)?,
-                        );
-                    }
+                if let Some(aligned) = align_parquet_batch(batch, hm, &out_schema)? {
+                    on_batch(aligned)
+                } else {
+                    Ok(true)
                 }
-                let mut selected = None;
-                for (physical, predicates) in &hm.promoted_filters {
-                    let pos = hm.phys_col_to_inner_pos[physical];
-                    let sel = crate::parquet_decoder::eval_early_predicates(
-                        predicates,
-                        &compact.columns[pos],
-                        selected.as_ref(),
-                    )?;
-                    if sel.active_count() == 0 {
-                        return Ok(true);
-                    }
-                    selected = Some(sel);
-                }
-                if let Some(sel) = selected {
-                    compact = compact.with_selection(sel).compact();
-                }
-
-                let n = compact.num_rows;
-                let mut cols: Vec<Arc<Vector>> = Vec::with_capacity(hm.full_projection.len());
-                for (out_idx, &col_idx) in hm.full_projection.iter().enumerate() {
-                    if col_idx < hm.physical_col_count {
-                        let vector = match hm.phys_col_to_inner_pos.get(&col_idx) {
-                            Some(&pos) => Arc::clone(&compact.columns[pos]),
-                            None => Arc::new(Vector::new_null(
-                                out_schema.field(out_idx).data_type.clone(),
-                                n,
-                            )),
-                        };
-                        cols.push(vector);
-                    } else {
-                        let h_idx = col_idx - hm.physical_col_count;
-                        let dt = &out_schema.fields[out_idx].data_type;
-                        let sv = hm
-                            .hive_values
-                            .get(h_idx)
-                            .cloned()
-                            .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-                        cols.push(Arc::new(Vector::Constant(ConstantVector {
-                            value: sv,
-                            len: n,
-                        })));
-                    }
-                }
-                on_batch(
-                    RowVector::new_with_rows(Arc::clone(&out_schema), cols, n)
-                        .map_err(IoError::from_vector)?,
-                )
             },
         );
     }
