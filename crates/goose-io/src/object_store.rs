@@ -27,7 +27,7 @@ use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
-use bytes::Bytes;
+pub use bytes::Bytes;
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 use parquet::errors::ParquetError;

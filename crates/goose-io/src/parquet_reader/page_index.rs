@@ -93,28 +93,23 @@ impl PageScanPlan {
             .get(first)
             .is_some_and(|rows| rows.start < morsel.end)
     }
-    pub(super) fn read_column(
+    pub(super) fn plan_sparse_column(
         &self,
         col: usize,
         meta: &ColumnChunkMetaData,
         morsel: Range<usize>,
         active: Option<&[u32]>,
         file_len: u64,
-        load: impl FnOnce(&[ByteRange]) -> exn::Result<Bytes, IoError>,
-    ) -> exn::Result<Option<ColumnChunkSlice>, IoError> {
+    ) -> Option<(Vec<ByteRange>, Vec<Range<usize>>)> {
         if morsel.len() > u32::MAX as usize {
-            return Ok(None);
+            return None;
         }
-        let Some(pages) = self.columns.get(&col) else {
-            return Ok(None);
-        };
+        let pages = self.columns.get(&col)?;
         let mut rows = Vec::new();
         let mut ranges = Vec::new();
         let start = morsel.start;
         if meta.dictionary_page_offset().is_some() {
-            let Some(dict) = dictionary_bytes(meta, file_len) else {
-                return Ok(None);
-            };
+            let dict = dictionary_bytes(meta, file_len)?;
             ranges.push(dict);
         }
         let first = pages.partition_point(|page| page.rows.end <= morsel.start);
@@ -136,8 +131,24 @@ impl PageScanPlan {
             rows.push(page.rows.clone());
         }
         if rows.is_empty() || rows.len() == pages.len() {
-            return Ok(None);
+            return None;
         }
+        Some((ranges, rows))
+    }
+
+    pub(super) fn read_column(
+        &self,
+        col: usize,
+        meta: &ColumnChunkMetaData,
+        morsel: Range<usize>,
+        active: Option<&[u32]>,
+        file_len: u64,
+        load: impl FnOnce(&[ByteRange]) -> exn::Result<Bytes, IoError>,
+    ) -> exn::Result<Option<ColumnChunkSlice>, IoError> {
+        let Some((ranges, rows)) = self.plan_sparse_column(col, meta, morsel, active, file_len)
+        else {
+            return Ok(None);
+        };
         let data = load(&ranges)?;
         Ok(Some(
             ColumnChunkSlice::from_bytes(data, 0, file_len).with_indexed_rows(rows),

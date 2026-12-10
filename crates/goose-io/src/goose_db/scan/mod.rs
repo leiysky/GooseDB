@@ -340,6 +340,12 @@ impl CustomMorsel for GooseMorsel {
     fn estimated_storage_bytes(&self) -> Option<u64> {
         Some(self.estimated_bytes)
     }
+    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
+        self.prefetch
+            .as_deref()
+            .and_then(PrefetchMorselTicket::pending_io_signal)
+    }
+
     fn waiting_for_io(&self) -> bool {
         self.prefetch
             .as_deref()

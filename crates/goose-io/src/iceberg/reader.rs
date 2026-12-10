@@ -2467,6 +2467,24 @@ impl TableSource for IcebergTableSource {
         crate::table_source::collect_morsel(self, morsel, batch_size)
     }
 
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
+            return Ok(None);
+        }
+        crate::parquet_reader::cursor::open_parquet_or_hive_cursor(
+            morsel,
+            None,
+            None,
+            batch_size,
+            max_window_bytes,
+        )
+    }
+
     fn read_morsel_streaming(
         &self,
         morsel: &IoMorsel,
