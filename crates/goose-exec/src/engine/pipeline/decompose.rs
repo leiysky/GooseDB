@@ -185,8 +185,7 @@ pub(super) fn decompose_for_sink<'plan>(
         }
     }
     let keep_keys_for_preceding = |rev_idx: usize| {
-        ctx.spill_runtime.is_none()
-            && rev_idx > 0
+        rev_idx > 0
             && filter_lineage::preceding_build_key(rev_nodes[rev_idx - 1], rev_nodes[rev_idx], ctx)
                 .is_some()
     };
@@ -243,18 +242,17 @@ pub(super) fn decompose_for_sink<'plan>(
             ctx,
         )
     };
+    let mut preceding_rf_used = vec![false; rev_nodes.len()];
     let mut pending = large_joins.into_iter().peekable();
     while let Some(spec) = pending.next() {
         let mut incoming = None;
-        // Grace can drop an upper table and rebuild it after replay. Only reuse
-        // its membership when the original table will also check the final join.
+        // Under Grace spill, only reuse an upper build's membership when that
+        // exact BuiltJoin will be retained (not dropped and rebuilt) if this
+        // join spills, preserving soundness even for volatile or one-shot inputs.
         let next_idx = spec.rev_idx + 1;
-        let target = rev_nodes
-            .get(next_idx)
-            .filter(|_| ctx.spill_runtime.is_none())
-            .and_then(|next| {
-                filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
-            });
+        let target = rev_nodes.get(next_idx).and_then(|next| {
+            filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+        });
         if let Some((field, source)) = target {
             // The early build still receives compatible filters from completed
             // siblings. A filter from the current unbuilt join is advisory.
@@ -262,7 +260,13 @@ pub(super) fn decompose_for_sink<'plan>(
                 built_joins[next_idx] = Some(build(next, &built_joins, None)?);
             }
             match &built_joins[next_idx] {
-                Some(BuiltJoin::Full { table, .. }) => {
+                Some(BuiltJoin::Full { table, .. })
+                    if ctx.spill_runtime.is_none()
+                        || ctx
+                            .memory_pool
+                            .as_ref()
+                            .is_none_or(|p| table.pool_charge() <= p.limit_bytes() / 8) =>
+                {
                     let selectivity = plan_base_rows(source, ctx.catalog)
                         .map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
                     if selectivity < RF_MAX_SELECTIVITY {
@@ -272,10 +276,11 @@ pub(super) fn decompose_for_sink<'plan>(
                     }
                 }
                 Some(BuiltJoin::ElidedExactRf { rf, .. })
-                    if scan_proj_schema
-                        .as_ref()
-                        .and_then(|schema| schema.field_by_name(&rf.column_name))
-                        .is_some_and(|source| source.data_type == field.data_type) =>
+                    if ctx.spill_runtime.is_none()
+                        && scan_proj_schema
+                            .as_ref()
+                            .and_then(|schema| schema.field_by_name(&rf.column_name))
+                            .is_some_and(|source| source.data_type == field.data_type) =>
                 {
                     // A widened probe can have a narrower exact bitset at its source scan.
                     let mut filter = rf.clone().advisory();
@@ -285,6 +290,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 _ => {}
             }
         }
+        preceding_rf_used[spec.rev_idx] = incoming.is_some();
         built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }
     for (rev_idx, built) in built_joins.iter_mut().enumerate() {
@@ -331,9 +337,17 @@ pub(super) fn decompose_for_sink<'plan>(
             .memory_pool
             .as_ref()
             .map_or(0, |p| p.available_bytes() / 8);
-        for join in &mut tail_joins {
+        for (tail_offset, join) in tail_joins.iter_mut().enumerate() {
             if let Some(BuiltJoin::Full { table, filters, .. }) = join {
                 let bytes = table.pool_charge();
+                // Always retain the immediate upper build whose membership filter
+                // pruned this spilled join, so the exact same build checks the
+                // final join even if its source is volatile or one-shot.
+                if tail_offset == 0 && preceding_rf_used[spill_idx] {
+                    budget = budget.saturating_sub(bytes);
+                    runtime_filters.append(filters);
+                    continue;
+                }
                 if !filters.is_empty() && bytes <= budget {
                     budget -= bytes;
                     runtime_filters.append(filters);

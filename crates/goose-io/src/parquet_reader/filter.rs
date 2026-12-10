@@ -603,12 +603,26 @@ pub(super) fn collect_early_stages(
 
     let mut stages: Vec<FilterStage> = grouped
         .into_iter()
-        .map(|(col_idx, preds)| {
+        .map(|(col_idx, mut preds)| {
             let (non_null, col_stats) = cached_stats
                 .get(&col_idx)
                 .map(|(nn, st)| (*nn, st.as_ref()))
                 .unwrap_or((false, None));
             let dt = &full_schema.field(col_idx).data_type;
+            if preds.len() > 1 {
+                preds.sort_by_key(|p| {
+                    let sel =
+                        stage_rg_selectivity(std::slice::from_ref(p), dt, non_null, col_stats);
+                    let work = pred_probe_words(p).max(1) as f64;
+                    let reject = (1.0 - sel).max(0.0);
+                    let cost = if reject > 0.0 {
+                        work / reject
+                    } else {
+                        f64::INFINITY
+                    };
+                    (sel > 0.0, cost.to_bits())
+                });
+            }
             FilterStage {
                 col_idx,
                 output_pos: col_idx_to_out_pos.get(&col_idx).copied(),
@@ -1031,5 +1045,57 @@ mod tests {
             true,
             Some(&cents)
         ));
+    }
+
+    #[test]
+    fn intra_column_stage_sorts_more_selective_runtime_filter_first() {
+        use parquet::data_type::Int64Type;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let pq_schema = Arc::new(parse_message_type("message m { REQUIRED INT64 k; }").unwrap());
+        let mut buf = Vec::new();
+        {
+            let mut w = SerializedFileWriter::new(
+                &mut buf,
+                pq_schema,
+                Arc::new(WriterProperties::default()),
+            )
+            .unwrap();
+            let mut rg = w.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            let vals: Vec<i64> = (0..1000).collect();
+            col.typed::<Int64Type>()
+                .write_batch(&vals, None, None)
+                .unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            w.close().unwrap();
+        }
+        let meta = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(buf))
+            .unwrap();
+        let schema = Schema::new(vec![goose_ir::Field::new("k", DataType::Int64, false)]);
+        let keys_wide: Vec<i64> = (0..600).collect();
+        let keys_tight: Vec<i64> = (0..40).collect();
+        let rf_wide = RuntimeFilter::from_i64_keys("k", &keys_wide).with_selectivity(0.60);
+        let rf_tight = RuntimeFilter::from_i64_keys("k", &keys_tight).with_selectivity(0.04);
+
+        let stages = collect_early_stages(
+            &[0],
+            &schema,
+            meta.row_group(0),
+            Some(meta.file_metadata()),
+            &[rf_wide, rf_tight],
+            &[],
+        );
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].preds.len(), 2);
+        let EarlyPredicate::Runtime(first) = &stages[0].preds[0] else {
+            panic!("expected runtime filter first");
+        };
+        assert!((first.estimated_selectivity - 0.04).abs() < 1e-6);
     }
 }

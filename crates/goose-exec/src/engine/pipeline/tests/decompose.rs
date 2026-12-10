@@ -302,3 +302,306 @@ fn nested_grouped_membership_allows_unfiltered_enclosing_lookup_and_guards_selec
         "enclosing join with filter must keep nested_grouped guard: {prof_jf_text}"
     );
 }
+
+#[test]
+fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on_grace_spill() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::spill::DiskSpillRuntime;
+    use goose_io::MemoryTableSource;
+    use goose_ir::col;
+    use goose_ir::BinaryOp;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::RuntimeFilter;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::SpillRuntime;
+    use goose_vector::TableSource;
+
+    use crate::engine::HashMap;
+    use crate::memory_pool::MemoryPool;
+
+    struct CountingOneShotSource {
+        inner: MemoryTableSource,
+        scans: Arc<AtomicUsize>,
+        max_scans: usize,
+    }
+
+    impl TableSource for CountingOneShotSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            self.inner.estimated_row_count()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(
+                n <= self.max_scans,
+                "one-shot producer scanned {n} times (limit {})",
+                self.max_scans
+            );
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn plan_morsels_with_runtime_filters(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            runtime_filters: &[RuntimeFilter],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(
+                n <= self.max_scans,
+                "one-shot producer scanned {n} times (limit {})",
+                self.max_scans
+            );
+            self.inner.plan_morsels_with_runtime_filters(
+                projection,
+                filters,
+                runtime_filters,
+                morsel_size,
+            )
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    // Fact (lineitem) -> big_dim (orders, 20K rows with wide pad) -> small_dim (customer, 1K rows
+    // filtered to 100).
+    let fact_schema = Arc::new(Schema::new(vec![Field::new(
+        "f_ok",
+        DataType::Int64,
+        false,
+    )]));
+    let orders_schema = Arc::new(Schema::new(vec![
+        Field::new("o_ok", DataType::Int64, false),
+        Field::new("o_ck", DataType::Int64, false),
+        Field::new("o_pad", DataType::Utf8, false),
+    ]));
+    let cust_schema = Arc::new(Schema::new(vec![
+        Field::new("c_ck", DataType::Int64, false),
+        Field::new("c_tag", DataType::Int64, false),
+    ]));
+
+    let fact_rows = 2_000i64;
+    let orders_rows = 20_000i64;
+    let cust_rows = 1_000i64;
+    let pad = "p".repeat(160);
+
+    let fact_batch = RowVector::new(
+        fact_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..fact_rows).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    let orders_batches: Vec<RowVector> = (0..orders_rows)
+        .step_by(500)
+        .map(|start| {
+            let end = (start + 500).min(orders_rows);
+            RowVector::new(
+                orders_schema.clone(),
+                vec![
+                    Arc::new(
+                        Vector::from_scalars(
+                            &DataType::Int64,
+                            &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    ),
+                    Arc::new(
+                        Vector::from_scalars(
+                            &DataType::Int64,
+                            &(start..end)
+                                .map(|i| ScalarValue::Int64(i % cust_rows))
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    ),
+                    Arc::new(
+                        Vector::from_scalars(
+                            &DataType::Utf8,
+                            &(start..end)
+                                .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let cust_batch = RowVector::new(
+        cust_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..cust_rows).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..cust_rows)
+                        .map(|i| ScalarValue::Int64(i % 10))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let join1_schema = Schema::new(vec![
+        Field::new("f_ok", DataType::Int64, false),
+        Field::new("o_ok", DataType::Int64, false),
+        Field::new("o_ck", DataType::Int64, false),
+        Field::new("o_pad", DataType::Utf8, false),
+    ]);
+    let join2_schema = Schema::new(vec![
+        Field::new("f_ok", DataType::Int64, false),
+        Field::new("o_ok", DataType::Int64, false),
+        Field::new("o_ck", DataType::Int64, false),
+        Field::new("o_pad", DataType::Utf8, false),
+        Field::new("c_ck", DataType::Int64, false),
+        Field::new("c_tag", DataType::Int64, false),
+    ]);
+
+    let cust_filter = Expr::BinaryExpr {
+        left: Box::new(col("c_tag")),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+        data_type: DataType::Boolean,
+    };
+    let mut cust_spec = TableScanSpec::new("cust", (*cust_schema).clone());
+    cust_spec.filters.push(cust_filter.clone());
+
+    let plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("fact", (*fact_schema).clone()),
+            }),
+            right: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("orders", (*orders_schema).clone()),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(col("f_ok"), col("o_ok"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: join1_schema,
+            output_projection: None,
+        }),
+        right: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan { spec: cust_spec }),
+            predicate: cust_filter,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("o_ck"), col("c_ck"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: join2_schema,
+        output_projection: None,
+    };
+
+    // Case A: Spill runtime configured with roomy pool (32 MiB) -> preceding_build_key MUST fire
+    // and prune orders from 20,000 down to ~2,000 rows while scanning cust once.
+    // Case B: Tight memory pool (512 KiB) forcing orders into Grace spill while cust fits in
+    // limit_bytes / 8 -> cust MUST be retained (scanned exactly once, never rebuilt) and match.
+    for (label, limit_bytes) in [
+        ("roomy", 32 * 1024 * 1024usize),
+        ("tight_grace", 512 * 1024),
+    ] {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "fact".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "fact",
+                (*fact_schema).clone(),
+                vec![fact_batch.clone()],
+            )),
+        );
+        catalog.insert(
+            "orders".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "orders",
+                (*orders_schema).clone(),
+                orders_batches.clone(),
+            )),
+        );
+        catalog.insert(
+            "cust".to_string(),
+            Arc::new(CountingOneShotSource {
+                inner: MemoryTableSource::new(
+                    "cust",
+                    (*cust_schema).clone(),
+                    vec![cust_batch.clone()],
+                ),
+                scans: Arc::clone(&scans),
+                max_scans: 1,
+            }),
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("goose-preceding-rf-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.clone()));
+        let pool = Arc::new(MemoryPool::new(limit_bytes));
+        let config = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_batch_size(256)
+            .with_morsel_size(500)
+            .with_memory_limit_bytes(Some(limit_bytes));
+        let ctx = ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(Arc::clone(&pool))
+            .with_spill_runtime(spill);
+
+        let (out, profile) = execute_node(&plan, &ctx, &mut None).unwrap();
+        let rows: usize = out.iter().map(RowVector::active_rows).sum();
+        assert_eq!(rows, 200, "{label}: expected 200 matching rows");
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            1,
+            "{label}: one-shot producer must be scanned exactly once"
+        );
+        let tree = format!("{profile:?}");
+        assert!(
+            tree.contains("runtime filters: o_ck"),
+            "{label}: expected preceding_build_key RF on orders scan:\n{tree}"
+        );
+        drop(out);
+        assert_eq!(pool.reserved_bytes(), 0, "{label}: pool must drain to zero");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

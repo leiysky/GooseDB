@@ -368,7 +368,7 @@ impl PhysicalPlanner<'_> {
             let compact_groups =
                 join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, on);
             if smaller_scan_build
-                || should_flip_local_join(join_type, compact_groups, l_est, r_est)
+                || should_flip_local_join(join_type, filter.is_none(), compact_groups, l_est, r_est)
                 || should_flip_semi_join(join_type, filter, l_est, r_est)
             {
                 if let Some(flipped) = flip_join(
@@ -554,6 +554,7 @@ fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
 
 fn should_flip_local_join(
     join_type: JoinType,
+    filter_is_none: bool,
     compact_groups: bool,
     left: size::PlanSizeEstimate,
     right: size::PlanSizeEstimate,
@@ -567,6 +568,17 @@ fn should_flip_local_join(
     let current = base_cost(right, left);
     if compact_groups {
         return flipped < current;
+    }
+    // Flip a general inner join when the left subtree has both no more estimated
+    // rows and materially lower build-side byte cost (e.g. a narrow dimension-filtered
+    // subtree against a wider fact-filtered subtree).
+    if join_type == JoinType::Inner
+        && filter_is_none
+        && left.est_rows <= right.est_rows
+        && left.est_bytes < right.est_bytes
+        && flipped * 1.25 < current
+    {
+        return true;
     }
     // A right outer join tracks matches and scans unmatched build rows.
     join_type == JoinType::Left
