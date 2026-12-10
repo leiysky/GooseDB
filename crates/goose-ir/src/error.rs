@@ -57,6 +57,7 @@ impl fmt::Display for ErrorCategory {
 /// (keeps every error payload safely inside the 16 KiB wire split-frame fast path).
 pub const MAX_ERROR_CAUSE_FRAMES: usize = 16;
 pub const MAX_ERROR_FRAME_MESSAGE_BYTES: usize = 512;
+pub const MAX_ERROR_CONTEXT_FIELD_BYTES: usize = 256;
 pub const MAX_ERROR_REPORT_BYTES: usize = 8 * 1024;
 
 /// One frame in a structured error cause chain, carrying repo-relative source location.
@@ -162,6 +163,18 @@ impl ErrorReport {
 
     /// Enforce hard byte and frame caps before wire/HTTP emission.
     pub fn enforce_bounds(&mut self) {
+        let cap_opt = |field: &mut Option<String>, truncated: &mut bool| {
+            if let Some(value) = field {
+                if value.len() > MAX_ERROR_CONTEXT_FIELD_BYTES {
+                    *value = truncate_utf8(value, MAX_ERROR_CONTEXT_FIELD_BYTES);
+                    *truncated = true;
+                }
+            }
+        };
+        cap_opt(&mut self.context.query_id, &mut self.truncated);
+        cap_opt(&mut self.context.worker_id, &mut self.truncated);
+        cap_opt(&mut self.context.operator, &mut self.truncated);
+
         if self.causes.len() > MAX_ERROR_CAUSE_FRAMES {
             self.causes.truncate(MAX_ERROR_CAUSE_FRAMES);
             self.truncated = true;
@@ -172,7 +185,13 @@ impl ErrorReport {
                 self.truncated = true;
             }
             if let Some(loc) = &mut frame.location {
-                *loc = sanitize_source_location(loc);
+                let sanitized = sanitize_source_location(loc);
+                if sanitized.len() > MAX_ERROR_CONTEXT_FIELD_BYTES {
+                    *loc = truncate_utf8(&sanitized, MAX_ERROR_CONTEXT_FIELD_BYTES);
+                    self.truncated = true;
+                } else {
+                    *loc = sanitized;
+                }
             }
         }
         while self.estimated_bytes() > MAX_ERROR_REPORT_BYTES && !self.causes.is_empty() {
@@ -612,5 +631,32 @@ mod tests {
         assert!(trace.contains("stage=3"));
         assert!(trace.contains("worker=10.0.0.2:9001"));
         assert!(trace.contains("truncated"));
+
+        // Oversized context and location fields must also be bounded so estimated_bytes stays
+        // capped.
+        let mut huge_ctx =
+            ErrorReport::new(ErrorCode::Internal, "msg").with_context(ErrorContext {
+                query_id: Some("q".repeat(10_000)),
+                stage_id: Some(1),
+                attempt: Some(0),
+                worker_id: Some("w".repeat(10_000)),
+                operator: Some("o".repeat(10_000)),
+            });
+        huge_ctx.causes.push(ErrorFrame {
+            code: ErrorCode::Internal,
+            message: "cause".into(),
+            location: Some(format!("crates/{}.rs:1", "p".repeat(10_000))),
+        });
+        huge_ctx.enforce_bounds();
+        assert!(huge_ctx.truncated);
+        assert!(huge_ctx.estimated_bytes() <= super::MAX_ERROR_REPORT_BYTES);
+        assert!(
+            huge_ctx.context.query_id.as_deref().unwrap().len()
+                <= super::MAX_ERROR_CONTEXT_FIELD_BYTES
+        );
+        assert!(
+            huge_ctx.causes[0].location.as_deref().unwrap().len()
+                <= super::MAX_ERROR_CONTEXT_FIELD_BYTES
+        );
     }
 }

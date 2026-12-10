@@ -32,17 +32,19 @@ pub fn report_from_exn_frame(
 }
 
 fn collect_exn_frames(frame: &exn::Frame, default_code: ErrorCode, report: &mut ErrorReport) {
+    if report.causes.len() >= goose_ir::error::MAX_ERROR_CAUSE_FRAMES {
+        report.truncated = true;
+        return;
+    }
     let loc = frame.location();
     let location = Some(format!("{}:{}", loc.file(), loc.line()));
     report.push_cause(default_code, frame.error().to_string(), location);
-    if report.truncated {
-        return;
-    }
     for child in frame.children() {
-        collect_exn_frames(child, default_code, report);
-        if report.truncated {
+        if report.causes.len() >= goose_ir::error::MAX_ERROR_CAUSE_FRAMES {
+            report.truncated = true;
             break;
         }
+        collect_exn_frames(child, default_code, report);
     }
 }
 
@@ -95,3 +97,26 @@ impl fmt::Display for VectorError {
 }
 
 impl std::error::Error for VectorError {}
+
+#[cfg(test)]
+mod tests {
+    use exn::Exn;
+
+    use super::report_from_exn_frame;
+    use super::VectorError;
+
+    #[test]
+    fn long_outer_frame_still_preserves_inner_root_cause() {
+        let root = Exn::new(VectorError::data_corruption("inner root cause: bad page"));
+        let long_outer = format!("outer wrapper: {}", "x".repeat(800));
+        let wrapped = root.raise(VectorError::data_corruption(long_outer));
+
+        let report = report_from_exn_frame(wrapped.code, wrapped.message.clone(), wrapped.frame());
+        assert!(report.truncated);
+        assert_eq!(report.causes.len(), 2);
+        assert!(report.causes[0].message.starts_with("outer wrapper:"));
+        assert!(report.causes[1]
+            .message
+            .contains("inner root cause: bad page"));
+    }
+}
