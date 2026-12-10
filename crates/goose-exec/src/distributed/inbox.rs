@@ -49,6 +49,8 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::shuffle::PeerCounters;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
+use crate::spill_arbiter::SpillArbiter;
+use crate::spill_buffer::CheckCancelled;
 
 const MAX_SOFT_HOT_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) mod credit;
@@ -207,7 +209,10 @@ impl Entry {
         !matches!(self, Self::Cold(slot) if slot.get().is_none())
     }
 
-    fn read(self, charge: Option<&mut MemoryReservation>) -> Result<LoadedChunk, DistributedError> {
+    fn read(
+        self,
+        charge: Option<(&mut MemoryReservation, CheckCancelled<'_>)>,
+    ) -> Result<LoadedChunk, DistributedError> {
         match self {
             Self::Hot(hot) => Ok(LoadedChunk::Hot(hot)),
             Self::Cold(slot) => slot
@@ -218,13 +223,33 @@ impl Entry {
         }
     }
 
-    fn decode(self, pool: &Arc<MemoryPool>) -> exn::Result<VecDeque<ReadyBatch>, ExecError> {
+    /// Every reservation that can grow the pool goes through the stage's spill arbiter,
+    /// which may spill a stateful operator of this job instead of failing the query.
+    /// The caller must not hold a stream or inbox lock.
+    fn decode(
+        self,
+        pool: &Arc<MemoryPool>,
+        cancelled: &AtomicBool,
+    ) -> exn::Result<VecDeque<ReadyBatch>, ExecError> {
+        let check_cancelled = || {
+            if cancelled.load(Ordering::Acquire)
+                || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+            {
+                exn::bail!(ExecError::cancelled(
+                    "Worker job cancelled while reserving shuffle decode memory"
+                ));
+            }
+            Ok(())
+        };
+        let arbiter = &pool.spill_arbiter;
         let mut workspace = MemoryReservation::new(Some(pool.clone()), "ShuffleDecode");
         let peer = match &self {
             Self::Hot(hot) => hot.profile.clone(),
             Self::Cold(slot) => slot.get().and_then(|record| record.profile.clone()),
         };
-        let input = self.read(Some(&mut workspace)).map_err(ExecError::from)?;
+        let input = self
+            .read(Some((&mut workspace, &check_cancelled)))
+            .map_err(ExecError::from)?;
         let mut ready = VecDeque::new();
         match input.chunk() {
             HotChunk::LocalBatch(batch) => {
@@ -232,7 +257,8 @@ impl Entry {
                     ready.push_back(match input {
                         LoadedChunk::Hot(hot) => ReadyBatch::HotLocal(hot),
                         LoadedChunk::Owned(HotChunk::LocalBatch(batch)) => {
-                            workspace.try_resize(batch.approx_memory_bytes())?;
+                            let bytes = batch.approx_memory_bytes();
+                            arbiter.retry(|| workspace.try_resize(bytes), check_cancelled)?;
                             ReadyBatch::Stage {
                                 batch,
                                 _charge: workspace,
@@ -252,7 +278,8 @@ impl Entry {
                 } else {
                     0
                 };
-                workspace.try_resize(decode.saturating_add(wire))?;
+                let reserve = decode.saturating_add(wire);
+                arbiter.retry(|| workspace.try_resize(reserve), check_cancelled)?;
                 let start = peer.as_ref().and_then(|_| shuffle::cpu_now());
                 let batches = bytes.mount()?;
                 if let Some(peer) = &peer {
@@ -261,7 +288,9 @@ impl Entry {
                 drop(input);
                 for batch in batches.into_iter().filter(|b| b.num_rows != 0) {
                     let mut held = MemoryReservation::new(Some(pool.clone()), "ShuffleReady");
-                    held.take_charge(&mut workspace, batch.approx_memory_bytes())?;
+                    // The transfer grows the pool when the batch outsizes the remaining workspace.
+                    let charge = batch.approx_memory_bytes();
+                    arbiter.retry(|| held.take_charge(&mut workspace, charge), check_cancelled)?;
                     ready.push_back(ReadyBatch::Stage {
                         batch,
                         _charge: held,
@@ -371,6 +400,8 @@ struct Job {
     active_stages: usize,
     cancelled: Arc<AtomicBool>,
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
+    // Shared by every stage of this job on the worker, including overlapped ones.
+    spill_arbiter: Option<Arc<SpillArbiter>>,
     stage_pools: Vec<std::sync::Weak<crate::memory_pool::MemoryPool>>,
     stage_spills: Vec<std::sync::Weak<dyn SpillRuntime>>,
     exchanges: HashMap<u64, ExchangeQueue>,
@@ -391,6 +422,7 @@ impl Job {
             scan_charge: None,
             cancelled,
             spill_runtime,
+            spill_arbiter: None,
             stage_pools: Vec::new(),
             stage_spills: Vec::new(),
             exchanges: HashMap::new(),
@@ -971,6 +1003,23 @@ impl WorkerInbox {
         self.inner.lock().flag(job_id)
     }
 
+    /// Returns the arbiter shared by all stages of an open job, so a shuffle decoder
+    /// can spill aggregation or join state held by a sibling or overlapped stage. The
+    /// first caller sets the forced-spill budget; a job opened after clearing starts afresh.
+    pub(super) fn job_spill_arbiter(
+        &self,
+        job_id: u64,
+        budget: usize,
+    ) -> Option<Arc<SpillArbiter>> {
+        let mut inner = self.inner.lock();
+        let job = inner.jobs.get_mut(&job_id)?;
+        Some(
+            job.spill_arbiter
+                .get_or_insert_with(|| Arc::new(SpillArbiter::new(budget)))
+                .clone(),
+        )
+    }
+
     pub fn pipeline_flag(&self, job_id: u64) -> Result<Arc<AtomicBool>, DistributedError> {
         self.inner.lock().pipeline_flag(job_id)
     }
@@ -1415,7 +1464,13 @@ impl WorkerInbox {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(DistributedError::cancelled("Worker job cancelled"));
                 }
-                let input = entry.read(Some(&mut charge))?;
+                let check = || {
+                    if cancelled.load(Ordering::Acquire) {
+                        exn::bail!(ExecError::cancelled("Worker job cancelled"));
+                    }
+                    Ok(())
+                };
+                let input = entry.read(Some((&mut charge, &check)))?;
                 match input.chunk() {
                     HotChunk::LocalBatch(batch) => {
                         let before = encoder.capacity_bytes();
@@ -1551,7 +1606,11 @@ impl WorkerInbox {
             state: Mutex::new(SharedCursor {
                 entries,
                 ready: VecDeque::new(),
+                claimed: 0,
+                published: 0,
+                decoded: BTreeMap::new(),
             }),
+            advanced: Condvar::new(),
             spilled_bytes: AtomicU64::new(bytes),
             spill_files: AtomicU64::new(files),
         }))
@@ -1761,7 +1820,7 @@ impl ExchangeBatchStream for ConsumingInboxStream {
                 }
                 NextAction::Chunk(entry) => {
                     let decode_guard = InFlightDecodeGuard(self);
-                    let mut decoded = entry.decode(&self.pool)?;
+                    let mut decoded = entry.decode(&self.pool, &self.cancelled)?;
                     if self.cancelled.load(Ordering::Acquire) {
                         exn::bail!(ExecError::cancelled("Worker job cancelled"));
                     }
@@ -1788,30 +1847,72 @@ impl ExchangeBatchStream for ConsumingInboxStream {
 struct SharedCursor {
     entries: VecDeque<Entry>,
     ready: VecDeque<ReadyBatch>,
+    // Entries are decoded outside the cursor lock, possibly by several callers at once.
+    // Their batches join `ready` in entry order, so concurrent decoding never reorders input.
+    claimed: u64,
+    published: u64,
+    decoded: BTreeMap<u64, VecDeque<ReadyBatch>>,
 }
 
 struct SharedInboxStream {
     pool: Arc<MemoryPool>,
     cancelled: Arc<AtomicBool>,
     state: Mutex<SharedCursor>,
+    advanced: Condvar,
     spilled_bytes: AtomicU64,
     spill_files: AtomicU64,
 }
 
 impl ExchangeBatchStream for SharedInboxStream {
     fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+        let mut cur = self.state.lock();
         loop {
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
             }
-            let mut cur = self.state.lock();
             if let Some(batch) = cur.ready.pop_front() {
                 return Ok(Some(batch.into_batch()));
             }
             let Some(entry) = cur.entries.pop_front() else {
-                return Ok(None);
+                if cur.published == cur.claimed {
+                    return Ok(None);
+                }
+                // An earlier entry is still decoding on another caller; its rows precede EOF.
+                if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+                    exn::bail!(ExecError::cancelled(
+                        "Query deadline expired while waiting for shuffle"
+                    ));
+                }
+                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                self.advanced
+                    .wait_for(&mut cur, std::time::Duration::from_millis(2));
+                continue;
             };
-            cur.ready.extend(entry.decode(&self.pool)?);
+            let seq = cur.claimed;
+            cur.claimed += 1;
+            // Memory arbitration may spill another driver's state, so never hold the cursor.
+            let decoded = parking_lot::MutexGuard::unlocked(&mut cur, || {
+                entry.decode(&self.pool, &self.cancelled)
+            });
+            // A failed entry publishes nothing so later entries and waiters still advance;
+            // the error fails the query.
+            let (batches, result) = match decoded {
+                Ok(batches) => (batches, Ok(())),
+                Err(error) => (VecDeque::new(), Err(error)),
+            };
+            let SharedCursor {
+                ready,
+                published,
+                decoded,
+                ..
+            } = &mut *cur;
+            decoded.insert(seq, batches);
+            while let Some(batches) = decoded.remove(published) {
+                ready.extend(batches);
+                *published += 1;
+            }
+            self.advanced.notify_all();
+            result?;
         }
     }
 

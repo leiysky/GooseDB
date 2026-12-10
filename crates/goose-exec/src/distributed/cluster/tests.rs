@@ -1269,3 +1269,210 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
         assert!(!same_execution);
     }
 }
+
+/// Gives each worker stage a disk spill directory and nothing else.
+struct ScratchStorage(std::path::PathBuf);
+
+impl goose_vector::SinkRuntime for ScratchStorage {
+    fn new_run_id(&self) -> String {
+        String::new()
+    }
+    fn staging_dir_for(&self, _target_path: &str, _run_id: &str) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+    fn validate_run_id(&self, _run_id: &str) -> exn::Result<(), goose_vector::IoError> {
+        Ok(())
+    }
+    fn cleanup_staging_dir(&self, _staging_dir: &std::path::Path) {}
+    fn open_driver_writer(
+        &self,
+        _spec: &goose_ir::SinkSpec,
+        _input_schema: &goose_ir::Schema,
+        _staging_dir: &std::path::Path,
+        _worker_id: usize,
+        _driver_id: usize,
+    ) -> exn::Result<Box<dyn goose_vector::SinkDriverWriter>, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+    fn commit_sink_local(
+        &self,
+        _spec: &goose_ir::SinkSpec,
+        _input_schema: &goose_ir::Schema,
+        _staged_outcomes: &[Vec<u8>],
+    ) -> exn::Result<goose_vector::SinkCommitInfo, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+    fn commit_sink_distributed(
+        &self,
+        _spec: &goose_ir::SinkSpec,
+        _input_schema: &goose_ir::Schema,
+        _staging_dir: &std::path::Path,
+        _worker_outcomes: &[(usize, Vec<u8>)],
+    ) -> exn::Result<goose_vector::SinkCommitInfo, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+    fn encode_worker_outcomes(
+        &self,
+        _staged_outcomes: &[Vec<u8>],
+    ) -> exn::Result<Vec<u8>, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+    fn open_spill_runtime(
+        &self,
+    ) -> exn::Result<Option<Arc<dyn goose_vector::SpillRuntime>>, goose_vector::IoError> {
+        Ok(Some(Arc::new(goose_io::DiskSpillRuntime::new(&self.0))))
+    }
+}
+
+impl goose_vector::WorkerStorageProvider for ScratchStorage {
+    fn decode_stage_source(
+        &self,
+        _name: &str,
+        _schema: &goose_ir::Schema,
+        _payload: &[u8],
+        _credentials: Vec<goose_vector::WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn goose_vector::TableSource>, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+    fn execute_compaction_task_json(
+        &self,
+        _task_json: &[u8],
+    ) -> exn::Result<Vec<u8>, goose_vector::IoError> {
+        exn::bail!(goose_vector::IoError::internal("unsupported"))
+    }
+}
+
+/// A high-cardinality `Partial -> hash exchange -> Final -> Filter` aggregation on workers
+/// with an 8 MiB budget. Shuffle decoding shares that budget with the final aggregation,
+/// so it must spill instead of failing, with and without overlapped stages.
+#[test]
+fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::col_ref;
+    use goose_ir::lit;
+    use goose_ir::AggFunc;
+    use goose_ir::BinaryOp;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+
+    use crate::operators::hash_agg::AggSpec;
+    use crate::operators::hash_agg::HashAggMode;
+
+    const KEYS: i64 = 60_000;
+
+    let k = Field::new("k", DataType::Int64, false);
+    let q = Field::new("q", DataType::Int64, false);
+    let input = Schema::new(vec![k.clone(), q.clone()]);
+    let total = Expr::Aggregate {
+        func: AggFunc::Sum,
+        args: vec![col_ref(&q)],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let spec = AggSpec::from_expr(&total, &input).unwrap();
+    let mut partial_fields = vec![k.clone()];
+    partial_fields.extend(spec.partial_fields(0));
+    let s = Field::new("s", spec.output_type.clone(), true);
+    // Each key appears twice; its sum exceeds 40 only for 13 of every 50 keys.
+    let rows = (0..KEYS)
+        .flat_map(|key| {
+            [
+                vec![ScalarValue::Int64(key), ScalarValue::Int64(key % 50 + 1)],
+                vec![ScalarValue::Int64(key), ScalarValue::Int64(3)],
+            ]
+        })
+        .collect();
+    let plan = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Exchange {
+                input: Box::new(PhysicalPlan::HashAgg {
+                    input: Box::new(PhysicalPlan::Values {
+                        schema: input.clone(),
+                        rows,
+                    }),
+                    group_exprs: vec![col_ref(&k)],
+                    aggr_exprs: vec![total.clone()],
+                    default_groups: vec![],
+                    default_key_positions: vec![],
+                    mode: HashAggMode::Partial,
+                    schema: Schema::new(partial_fields),
+                }),
+                partitioning: Partitioning::Hash(vec![col("k")], 2),
+            }),
+            group_exprs: vec![col_ref(&k)],
+            aggr_exprs: vec![total],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Final,
+            schema: Schema::new(vec![k, s.clone()]),
+        }),
+        predicate: binary(col_ref(&s), BinaryOp::Gt, lit(40i64)),
+    };
+    let sorted = |batches: Vec<RowVector>| {
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.active_rows()).map(|i| b.get_row(i)))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let expected: Vec<_> = (0..KEYS)
+        .filter(|key| key % 50 + 4 > 40)
+        .map(|key| vec![ScalarValue::Int64(key), ScalarValue::Int64(key % 50 + 4)])
+        .collect();
+    let base = ExecutionConfig::default().with_num_drivers(2);
+    let (local, _) = Coordinator::execute(&plan, &base, &HashMap::new()).unwrap();
+    assert_eq!(sorted(local), expected);
+
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    // Each worker models its own 16 MiB container: half of it is the worker budget, and
+    // the container accounting that spill and receive buffers share is not shared with
+    // the other worker in this process.
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let host = goose_ir::GlobalContext::isolated()
+                .parallelism(4)
+                .cgroup_memory_limit_bytes(Some(16 << 20))
+                .build();
+            let _host = host.enter();
+            WorkerNode::start_with_storage(
+                "127.0.0.1:0",
+                base.clone(),
+                Arc::new(ScratchStorage(dir.clone())),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(workers[0].memory_limits().0, 8 << 20);
+    for overlap in [true, false] {
+        let mut cfg = base
+            .clone()
+            .with_execution_mode(ExecutionMode::DistributedTcp {
+                worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+            });
+        cfg.pipeline_overlap_enabled = overlap;
+        let (batches, _) = Coordinator::execute(&plan, &cfg, &HashMap::new())
+            .unwrap_or_else(|e| panic!("overlap={overlap}: {e}"));
+        assert_eq!(sorted(batches), expected, "overlap={overlap}");
+        // Workers release a job's frames when its clear request arrives.
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        for worker in &workers {
+            while worker.state.memory.reserved_bytes() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "overlap={overlap}: leaked reservation"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    drop(workers);
+    let _ = std::fs::remove_dir_all(dir);
+}

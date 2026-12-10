@@ -123,6 +123,9 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
 #[derive(Debug)]
 pub struct MemoryPool {
     pub(crate) spill_arbiter: Arc<SpillArbiter>,
+    /// Executions below this pool arbitrate with its consumers instead of a fresh arbiter,
+    /// so a worker job's stages and shuffle decoders can spill each other's state.
+    inherit_arbiter: bool,
     limit_bytes: usize,
     container: Option<goose_vector::ContainerMemory>,
     parent: Option<Arc<MemoryPool>>,
@@ -141,6 +144,7 @@ impl MemoryPool {
             limit_bytes,
             container,
             spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
+            inherit_arbiter: false,
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -153,7 +157,12 @@ impl MemoryPool {
         match parent {
             Some(parent) => {
                 let limit = limit.min(parent.limit_bytes);
-                parent.subpool(limit, Arc::new(SpillArbiter::new(limit)))
+                let arbiter = if parent.inherit_arbiter {
+                    parent.spill_arbiter.clone()
+                } else {
+                    Arc::new(SpillArbiter::new(limit))
+                };
+                parent.subpool(limit, arbiter, parent.inherit_arbiter)
             }
             None => Self::new(limit),
         }
@@ -162,18 +171,34 @@ impl MemoryPool {
     /// Limits a group's retained state while charging every reservation to the
     /// enclosing query. The parent remains available for transient source work.
     pub(crate) fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
-        self.subpool(limit_bytes, self.spill_arbiter.clone())
+        self.subpool(
+            limit_bytes,
+            self.spill_arbiter.clone(),
+            self.inherit_arbiter,
+        )
+    }
+
+    /// Like [`Self::child`], but every descendant, including each execution's pool,
+    /// registers its spillable consumers with `arbiter`.
+    pub(crate) fn child_with_arbiter(
+        self: &Arc<Self>,
+        limit_bytes: usize,
+        arbiter: Arc<SpillArbiter>,
+    ) -> Arc<Self> {
+        self.subpool(limit_bytes, arbiter, true)
     }
 
     fn subpool(
         self: &Arc<Self>,
         limit_bytes: usize,
         spill_arbiter: Arc<SpillArbiter>,
+        inherit_arbiter: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
             container: None,
             spill_arbiter,
+            inherit_arbiter,
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -1153,5 +1178,30 @@ mod tests {
         assert_eq!(donor.bytes(), 20);
         drop(donor);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn executions_below_an_arbitrated_pool_share_its_arbiter() {
+        let root = MemoryPool::new(1 << 20);
+        let standalone = MemoryPool::for_execution(Some(&root), None);
+        assert!(!Arc::ptr_eq(&standalone.spill_arbiter, &root.spill_arbiter));
+        assert!(!Arc::ptr_eq(
+            &MemoryPool::for_execution(Some(&standalone.child(1024)), None).spill_arbiter,
+            &standalone.spill_arbiter
+        ));
+
+        let job = Arc::new(SpillArbiter::new(1 << 20));
+        let stage = root.child_with_arbiter(512 << 10, job.clone());
+        let operators = stage.child(256 << 10);
+        let execution = MemoryPool::for_execution(Some(&operators), Some(128 << 10));
+        for pool in [&stage, &operators, &execution] {
+            assert!(Arc::ptr_eq(&pool.spill_arbiter, &job));
+        }
+        assert_eq!(execution.limit_bytes(), 128 << 10);
+        let nested = MemoryPool::for_execution(Some(&execution), None);
+        assert!(Arc::ptr_eq(&nested.spill_arbiter, &job));
+        assert_eq!(nested.limit_bytes(), 128 << 10);
+        // The root keeps its own arbiter and per-execution behavior.
+        assert!(!Arc::ptr_eq(&root.spill_arbiter, &job));
     }
 }

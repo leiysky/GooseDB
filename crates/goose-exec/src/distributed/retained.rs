@@ -250,7 +250,13 @@ impl RetainedFrames {
         self.pool.limit_bytes()
     }
 
+    /// Bytes reserved in the shuffle pool, which the worker inbox shares with these frames.
+    pub(super) fn pool_reserved_bytes(&self) -> usize {
+        self.pool.reserved_bytes()
+    }
+
     /// Returns the total in-memory bytes currently pinned by hot retained frames for `job`.
+    #[cfg(test)]
     pub(super) fn job_hot_bytes(&self, job: u64) -> usize {
         let jobs = self.jobs.lock();
         let Some(map) = jobs.get(&job) else {

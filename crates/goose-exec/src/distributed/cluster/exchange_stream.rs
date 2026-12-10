@@ -1254,8 +1254,8 @@ struct CommittedInner {
     job: u64,
     source: ChunkSource,
     cancelled: Arc<AtomicBool>,
-    cursor: Mutex<CommittedCursor>,
-    cv: parking_lot::Condvar,
+    cursor: Arc<Mutex<CommittedCursor>>,
+    cv: Arc<parking_lot::Condvar>,
     enable_prefetch: bool,
     prefetch_stopped: AtomicBool,
 }
@@ -1371,7 +1371,13 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                         || cur.encoded.len() >= STORE_PREFETCH_MAX_CHUNKS
                         || low_headroom
                 } else {
+                    // Like store prefetch, stop speculating while decoders and stateful
+                    // operators need the remaining pool; on-demand reads still progress.
+                    let low_headroom = (!cur.encoded.is_empty() || cur.prefetch_in_flight > 0)
+                        && inner.pool.is_bounded()
+                        && inner.pool.available_bytes() < inner.pool.limit_bytes() / 4;
                     cur.encoded.len() + cur.prefetch_in_flight >= PREFETCH_MAX_CHUNKS
+                        || low_headroom
                 };
                 if saturated {
                     inner
@@ -1811,11 +1817,14 @@ impl CommittedStream {
         }
         if let ChunkSource::Store { segments } = &self.inner.source {
             if let Some(first_seg) = segments.values().next() {
-                let weak = Arc::downgrade(&self.inner);
+                // Hold Weak refs only to cursor/cv so a late notify callback on goose-io
+                // never extends CommittedInner (or its Segment pool reservations) past Drop.
+                let weak_cursor = Arc::downgrade(&self.inner.cursor);
+                let weak_cv = Arc::downgrade(&self.inner.cv);
                 let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        let _guard = inner.cursor.lock();
-                        inner.cv.notify_all();
+                    if let (Some(cursor), Some(cv)) = (weak_cursor.upgrade(), weak_cv.upgrade()) {
+                        let _guard = cursor.lock();
+                        cv.notify_all();
                     }
                 });
                 if let Some(prefetcher) = first_seg
@@ -2051,11 +2060,23 @@ fn execute_claimed_request(
             first
         }
     };
+    // No cursor lock is held here, so a refused reservation can spill stateful
+    // operators of this job through the stage pool's arbiter instead of failing.
+    let check_cancelled = || {
+        if inner.cancelled.load(Ordering::Acquire)
+            || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+        {
+            exn::bail!(ExecError::cancelled(
+                "Worker job cancelled while reserving shuffle decode memory"
+            ));
+        }
+        Ok(())
+    };
+    let arbiter = &inner.pool.spill_arbiter;
     let mut charge = MemoryReservation::new(Some(inner.pool.clone()), "ShuffleDecode");
-    charge.try_grow(
-        goose_vector::row_vector_chunk_decode_reservation(&chunk)
-            .map_err(ExecError::from_vector)?,
-    )?;
+    let decode_bytes = goose_vector::row_vector_chunk_decode_reservation(&chunk)
+        .map_err(ExecError::from_vector)?;
+    arbiter.retry(|| charge.try_grow(decode_bytes), check_cancelled)?;
     let clock = peer.and_then(|_| shuffle::cpu_now());
     let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
     if let Some(peer) = peer {
@@ -2069,7 +2090,9 @@ fn execute_claimed_request(
             let mut pending = Vec::with_capacity(iter.len());
             for batch in iter {
                 let mut retained = MemoryReservation::new(Some(inner.pool.clone()), "ShuffleReady");
-                retained.take_charge(&mut charge, batch.approx_memory_bytes())?;
+                // The transfer grows the pool when the batch outsizes the remaining workspace.
+                let bytes = batch.approx_memory_bytes();
+                arbiter.retry(|| retained.take_charge(&mut charge, bytes), check_cancelled)?;
                 pending.push((batch, retained));
             }
             let mut cur = inner.cursor.lock();
@@ -2324,7 +2347,7 @@ pub(super) fn build_stage_exchange_stream_override(
                     job: job_id,
                     source,
                     cancelled: cancelled_arc.clone(),
-                    cursor: Mutex::new(CommittedCursor::new(chunks)),
+                    cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
                     cv: Default::default(),
                     enable_prefetch,
                     prefetch_stopped: AtomicBool::new(false),
@@ -2790,7 +2813,7 @@ mod replay_tests {
                 source: ChunkSource::Store {
                     segments: HashMap::from([((10, 0), segment)]),
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
                     encoded_bytes: 0,
@@ -2801,7 +2824,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -2921,7 +2944,7 @@ mod replay_tests {
                 enable_prefetch: true,
                 prefetch_stopped: AtomicBool::new(false),
                 source: ChunkSource::Store { segments },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: chunks.peekable(),
                     encoded: Default::default(),
                     encoded_bytes: 0,
@@ -2932,7 +2955,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -3025,7 +3048,7 @@ mod replay_tests {
             enable_prefetch: true,
             prefetch_stopped: AtomicBool::new(false),
             source: ChunkSource::Store { segments },
-            cursor: Mutex::new(CommittedCursor {
+            cursor: Arc::new(Mutex::new(CommittedCursor {
                 chunks: chunks.peekable(),
                 encoded: Default::default(),
                 encoded_bytes: 0,
@@ -3036,7 +3059,7 @@ mod replay_tests {
                 delivered: 0,
                 prefetch_started: true,
                 prefetch_error: None,
-            }),
+            })),
         });
 
         // Running the prefetch worker under full memory pressure must back off quietly without
@@ -3217,7 +3240,7 @@ mod replay_tests {
                 enable_prefetch: true,
                 prefetch_stopped: AtomicBool::new(false),
                 source: ChunkSource::Store { segments },
-                cursor: Mutex::new(CommittedCursor::new(chunks)),
+                cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -3295,7 +3318,7 @@ mod replay_tests {
                     retained: Arc::new(RetainedFrames::new(MemoryPool::unbounded())),
                     auth: None,
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new((0u64..2).map(move |seq| {
                         (
                             ChunkRun {
@@ -3317,7 +3340,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -3371,7 +3394,7 @@ mod replay_tests {
                     retained: retained.clone(),
                     auth: None,
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(std::iter::once((
                         ChunkRun {
                             attempt: 1,
@@ -3391,7 +3414,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -3551,7 +3574,7 @@ mod replay_tests {
                     retained: retained.clone(),
                     auth: None,
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
                     encoded_bytes: 0,
@@ -3562,7 +3585,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -3657,7 +3680,7 @@ mod replay_tests {
                     retained,
                     auth: None,
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
                     encoded_bytes: 0,
@@ -3668,7 +3691,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -4184,7 +4207,7 @@ mod replay_tests {
                     retained,
                     auth: None,
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: VecDeque::from([(
                         0u32,
@@ -4198,7 +4221,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: false,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::default(),
         };
@@ -4285,7 +4308,7 @@ mod replay_tests {
                 source: ChunkSource::Store {
                     segments: HashMap::from([((1, 0), seg)]),
                 },
-                cursor: Mutex::new(CommittedCursor {
+                cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
                     encoded: Default::default(),
                     encoded_bytes: 0,
@@ -4296,7 +4319,7 @@ mod replay_tests {
                     delivered: 0,
                     prefetch_started: true,
                     prefetch_error: None,
-                }),
+                })),
             }),
             prefetch_handles: Mutex::new(PrefetchRuntime::AsyncStore(Arc::new(
                 AsyncStorePrefetch {
@@ -4314,5 +4337,213 @@ mod replay_tests {
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stateful operator of the same job holds almost all of the worker budget. Decoding
+    /// retained committed frames must spill it through the stage arbiter instead of
+    /// failing or latching a `prefetch_error`.
+    #[test]
+    fn committed_worker_decode_spills_a_job_operator_instead_of_failing() {
+        use goose_vector::SpillRuntime;
+
+        use crate::metrics::OperatorMetrics;
+        use crate::operators::hash_join::spill::GraceBuildCollector;
+        use crate::spill_arbiter::SpillArbiter;
+        use crate::spill_arbiter::SpillConsumer;
+
+        const LIMIT: usize = 256 << 10;
+        const ROWS: i64 = 1000;
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let ints = |start: i64, rows: i64| {
+            let values: Vec<_> = (start..start + rows).map(ScalarValue::Int64).collect();
+            RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let retained = Arc::new(RetainedFrames::new(MemoryPool::unbounded()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut decode = 0;
+        for seq in 0..4u64 {
+            let start = seq as i64 * 2 * ROWS;
+            // Two batches per frame, so the second one is handed over as a queued batch.
+            let payload = goose_vector::encode_row_vector_chunk(&[
+                ints(start, ROWS),
+                ints(start + ROWS, ROWS),
+            ]);
+            decode =
+                decode.max(goose_vector::row_vector_chunk_decode_reservation(&payload).unwrap());
+            retained
+                .write(1, (1, 0, seq), Arc::new(payload), None, &cancelled)
+                .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let scratch = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let root = MemoryPool::new(LIMIT);
+        let stage = root.child_with_arbiter(LIMIT, Arc::new(SpillArbiter::new(LIMIT)));
+        let execution = MemoryPool::for_execution(Some(&stage.child(LIMIT)), None);
+        let collector = Arc::new(GraceBuildCollector::new(
+            vec![goose_ir::col("x")],
+            scratch.clone(),
+            OperatorMetrics::new_arc(),
+            Some(execution.clone()),
+            1,
+            1,
+        ));
+        let registration = execution.spill_arbiter.register(&collector);
+        let mut next = 1 << 40;
+        while root.available_bytes() >= decode {
+            assert_eq!(scratch.bytes_spilled(), 0, "the victim must stay resident");
+            collector.ingest_batch(ints(next, 128)).unwrap();
+            next += 128;
+        }
+        assert!(collector.reclaimable_bytes() > LIMIT / 2);
+
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (0, 0),
+                pool: stage.clone(),
+                job: 1,
+                cancelled: cancelled.clone(),
+                cv: Default::default(),
+                enable_prefetch: false,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Worker {
+                    reads: Default::default(),
+                    addrs: vec![],
+                    retained: retained.clone(),
+                    auth: None,
+                },
+                cursor: Arc::new(Mutex::new(CommittedCursor::new(Box::new((0u64..4).map(
+                    |seq| {
+                        (
+                            ChunkRun {
+                                attempt: 1,
+                                fragment: 0,
+                                bucket: 0,
+                                count: 4,
+                            },
+                            seq,
+                        )
+                    },
+                ))))),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+        let mut values = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in 0..batch.active_rows() {
+                let ScalarValue::Int64(value) = batch.column(0).get_scalar(row) else {
+                    panic!("expected an integer")
+                };
+                values.push(value);
+            }
+        }
+        assert_eq!(values, (0..8 * ROWS).collect::<Vec<_>>());
+        assert!(stream.inner.cursor.lock().prefetch_error.is_none());
+        assert!(scratch.bytes_spilled() > 0);
+        assert_eq!(collector.reclaimable_bytes(), 0);
+        drop((stream, registration, collector));
+        assert_eq!(root.reserved_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Worker prefetch stops queueing frames while the pool is nearly full, but the
+    /// consumer still reads on demand.
+    #[test]
+    fn worker_prefetch_pauses_under_low_pool_headroom() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let retained = Arc::new(RetainedFrames::new(MemoryPool::unbounded()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for seq in 0..8u64 {
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(
+                    ScalarValue::Int64(seq as i64),
+                    2,
+                ))],
+            )
+            .unwrap();
+            retained
+                .write(
+                    1,
+                    (1, 0, seq),
+                    Arc::new(goose_vector::encode_row_vector_chunk(&[batch])),
+                    None,
+                    &cancelled,
+                )
+                .unwrap();
+        }
+        let pool = MemoryPool::new(1 << 20);
+        let inner = Arc::new(CommittedInner {
+            peers: HashMap::new(),
+            route: (0, 0),
+            pool: pool.clone(),
+            job: 1,
+            cancelled: cancelled.clone(),
+            cv: Default::default(),
+            enable_prefetch: true,
+            prefetch_stopped: AtomicBool::new(false),
+            source: ChunkSource::Worker {
+                reads: Default::default(),
+                addrs: vec![],
+                retained,
+                auth: None,
+            },
+            cursor: Arc::new(Mutex::new(CommittedCursor::new(Box::new((0u64..8).map(
+                |seq| {
+                    (
+                        ChunkRun {
+                            attempt: 1,
+                            fragment: 0,
+                            bucket: 0,
+                            count: 8,
+                        },
+                        seq,
+                    )
+                },
+            ))))),
+        });
+        let mut downstream = crate::MemoryReservation::new(Some(pool.clone()), "downstream");
+        downstream.try_grow((1 << 20) - (1 << 17)).unwrap();
+        // One frame is queued while nothing is buffered; then low headroom pauses the worker.
+        let worker = std::thread::spawn({
+            let inner = inner.clone();
+            move || run_prefetch_worker(inner)
+        });
+        let deadline = fastant::Instant::now() + std::time::Duration::from_secs(5);
+        while inner.cursor.lock().encoded.is_empty() {
+            assert!(fastant::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(inner.cursor.lock().encoded.len(), 1);
+        assert_eq!(
+            inner.cursor.lock().chunks.peek().map(|(_, seq)| *seq),
+            Some(1)
+        );
+        drop(downstream);
+        let stream = CommittedStream {
+            inner: inner.clone(),
+            prefetch_handles: Mutex::default(),
+        };
+        let mut seen = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            let ScalarValue::Int64(value) = batch.column(0).get_scalar(0) else {
+                panic!("expected an integer")
+            };
+            seen.push(value);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..8).collect::<Vec<_>>());
+        inner.prefetch_stopped.store(true, Ordering::Release);
+        worker.join().unwrap();
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

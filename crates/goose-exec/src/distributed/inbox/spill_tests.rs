@@ -323,7 +323,7 @@ fn local_ready_batch_keeps_the_shared_hot_charge_until_handoff() {
         let guard = inbox.inner.lock();
         guard.jobs[&1].exchanges[&3].buckets[&0].entries[0].clone()
     };
-    let mut ready = snapshot.decode(&stage).unwrap();
+    let mut ready = snapshot.decode(&stage, &AtomicBool::new(false)).unwrap();
     inbox.clear(1).unwrap();
     assert!(charged > 0);
     assert_eq!(worker.reserved_bytes(), charged);
@@ -423,4 +423,143 @@ fn draining_a_spilled_exchange_charges_the_worker_pool() {
     inbox.clear(1).unwrap();
     drop(disk);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn ints(start: i64, rows: usize) -> RowVector {
+    let values: Vec<_> = (start..start + rows as i64)
+        .map(ScalarValue::Int64)
+        .collect();
+    RowVector::new(
+        Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)])),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+        )],
+    )
+    .unwrap()
+}
+
+/// A stage's stateful operator holds almost the whole worker budget. Decoding hot and
+/// spilled shuffle input must spill that operator through the job's arbiter rather than
+/// fail with a `ShuffleDecode` memory error.
+#[test]
+fn shuffle_decode_spills_a_job_operator_instead_of_failing() {
+    use crate::metrics::OperatorMetrics;
+    use crate::operators::hash_join::spill::GraceBuildCollector;
+    use crate::spill_arbiter::SpillConsumer;
+
+    const LIMIT: usize = 512 << 10;
+    const ROWS: usize = 2048;
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    let disk = Arc::new(DiskSpillRuntime::new(&dir));
+    for shared in [false, true] {
+        let inbox = Arc::new(WorkerInbox::with_pool(MemoryPool::new(1 << 20)));
+        inbox.open_with_spill(1, Some(disk.clone()));
+        let spilled_before = disk.bytes_spilled();
+        let mut decode = 0;
+        for chunk in 0..6 {
+            let wire = encode_row_vector_chunk(&[ints(chunk * ROWS as i64, ROWS)]);
+            decode = decode.max(goose_vector::row_vector_chunk_decode_reservation(&wire).unwrap());
+            // Alternate resident chunks with chunks spilled on arrival.
+            let hot_limit = if chunk % 2 == 0 { 1 << 20 } else { 1 };
+            assert!(inbox.push_wire(1, 7, 0, wire, hot_limit).unwrap());
+        }
+        assert!(disk.bytes_spilled() > spilled_before);
+
+        let root = MemoryPool::new(LIMIT);
+        let arbiter = inbox.job_spill_arbiter(1, LIMIT).unwrap();
+        assert!(Arc::ptr_eq(
+            &arbiter,
+            &inbox.job_spill_arbiter(1, 1).unwrap()
+        ));
+        let stage = root.child_with_arbiter(LIMIT, arbiter.clone());
+        let operators = stage.child(LIMIT);
+        let execution = MemoryPool::for_execution(Some(&operators), None);
+        assert!(Arc::ptr_eq(&execution.spill_arbiter, &arbiter));
+
+        let scratch = Arc::new(DiskSpillRuntime::new(&dir));
+        let collector = Arc::new(GraceBuildCollector::new(
+            vec![goose_ir::col("x")],
+            scratch.clone(),
+            OperatorMetrics::new_arc(),
+            Some(execution.clone()),
+            1,
+            1,
+        ));
+        let registration = execution.spill_arbiter.register(&collector);
+        let mut next = 1 << 40;
+        while root.available_bytes() >= decode {
+            assert_eq!(scratch.bytes_spilled(), 0, "the victim must stay resident");
+            collector.ingest_batch(ints(next, 256)).unwrap();
+            next += 256;
+        }
+        assert!(collector.reclaimable_bytes() > LIMIT / 2);
+        assert_eq!(scratch.bytes_spilled(), 0);
+
+        let stream = inbox
+            .open_stream(1, 7, None, shared, stage.clone())
+            .unwrap();
+        let mut values = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in 0..batch.active_rows() {
+                let ScalarValue::Int64(value) = batch.column(0).get_scalar(row) else {
+                    panic!("expected an integer")
+                };
+                values.push(value);
+            }
+        }
+        assert_eq!(values, (0..6 * ROWS as i64).collect::<Vec<_>>());
+        assert!(scratch.bytes_spilled() > 0);
+        assert_eq!(collector.reclaimable_bytes(), 0);
+        drop((stream, registration, collector));
+        assert_eq!(root.reserved_bytes(), 0);
+        inbox.clear(1).unwrap();
+        assert!(inbox.job_spill_arbiter(1, LIMIT).is_none());
+    }
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Concurrent readers decode distinct entries outside the cursor lock. Every row is
+/// delivered once, and a reader sees EOF only after the others have published theirs.
+#[test]
+fn concurrent_shared_readers_deliver_every_batch_once() {
+    let inbox = Arc::new(WorkerInbox::with_pool(MemoryPool::new(64 << 20)));
+    inbox.open(1);
+    for chunk in 0..64 {
+        let wire = encode_row_vector_chunk(&[ints(chunk * 100, 50), ints(chunk * 100 + 50, 50)]);
+        assert!(inbox.push_wire(1, 7, 0, wire, 64 << 20).unwrap());
+    }
+    let stage = MemoryPool::new(64 << 20);
+    let stream = inbox.open_stream(1, 7, None, true, stage.clone()).unwrap();
+    let rows = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                while let Some(batch) = stream.next_batch().unwrap() {
+                    let ScalarValue::Int64(first) = batch.column(0).get_scalar(0) else {
+                        panic!("expected an integer")
+                    };
+                    local.push(first);
+                }
+                rows.lock().extend(local);
+            });
+        }
+    });
+    let mut rows = rows.into_inner();
+    rows.sort_unstable();
+    assert_eq!(rows, (0..128).map(|i| i * 50).collect::<Vec<_>>());
+    // A single reader observes the exact entry order.
+    let ordered = inbox.open_stream(1, 7, None, true, stage.clone()).unwrap();
+    let mut firsts = Vec::new();
+    while let Some(batch) = ordered.next_batch().unwrap() {
+        let ScalarValue::Int64(first) = batch.column(0).get_scalar(0) else {
+            panic!("expected an integer")
+        };
+        firsts.push(first);
+    }
+    assert_eq!(firsts, (0..128).map(|i| i * 50).collect::<Vec<_>>());
+    drop((stream, ordered));
+    assert_eq!(stage.reserved_bytes(), 0);
+    inbox.clear(1).unwrap();
 }

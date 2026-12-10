@@ -119,9 +119,14 @@ impl BucketSpill {
     }
 }
 impl Record {
+    /// Charges the read to `workspace` before loading it. A refused charge lets the
+    /// workspace pool's arbiter spill other state before failing.
     pub(super) fn read(
         &self,
-        workspace: Option<&mut crate::memory_pool::MemoryReservation>,
+        workspace: Option<(
+            &mut crate::memory_pool::MemoryReservation,
+            crate::spill_buffer::CheckCancelled<'_>,
+        )>,
     ) -> Result<HotChunk, DistributedError> {
         if self.sealed.get().is_none() {
             let mut active = self.bucket.active.lock();
@@ -135,7 +140,7 @@ impl Record {
             .expect("sealed")
             .as_ref()
             .map_err(Clone::clone)?;
-        if let Some(workspace) = workspace {
+        if let Some((workspace, check_cancelled)) = workspace {
             let bytes =
                 reader
                     .read_working_bytes(self.index)
@@ -144,9 +149,13 @@ impl Record {
                         0,
                         |(len, frame)| if frame { len.saturating_mul(2) } else { len },
                     ));
-            workspace
-                .try_grow(bytes)
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            match workspace.pool().cloned() {
+                Some(pool) => pool
+                    .spill_arbiter
+                    .retry(|| workspace.try_grow(bytes), check_cancelled),
+                None => workspace.try_grow(bytes),
+            }
+            .map_err(|e| DistributedError::from_exec_value(&e))?;
         }
         if let Some((len, frame)) = self.wire_len {
             let bytes = reader

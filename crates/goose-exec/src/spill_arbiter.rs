@@ -129,9 +129,10 @@ impl SpillArbiter {
 
     /// Call only at a source boundary, before publishing rows and outside consumer locks.
     /// Recheck admission under the gate before spending I/O on behalf of another driver.
+    /// `read` must leave its state unchanged when it fails, because it can run again.
     pub(crate) fn retry<T>(
         &self,
-        read: impl Fn() -> exn::Result<T, ExecError>,
+        mut read: impl FnMut() -> exn::Result<T, ExecError>,
         check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
     ) -> exn::Result<T, ExecError> {
         match read() {
