@@ -455,6 +455,7 @@ fn is_rg_tautology(
         EarlyPredicate::Cmp { op, lit } => {
             scalar_compatible_with_col(lit, dt) && covers_int_range(*op, lit, dt, col_stats)
         }
+        EarlyPredicate::Runtime(rf) => covers_int_runtime_range(rf, dt, col_stats),
         _ => false,
     }
 }
@@ -700,6 +701,35 @@ fn rg_int_bounds(col_stats: Option<&ColumnStats>, dt: Option<&DataType>) -> Opti
     (hi >= lo).then_some((lo, hi))
 }
 
+/// A range-only integer runtime filter passes every value within its bounds. Exact
+/// bitsets and Bloom filters can still reject such a value, and `Empty` rejects all.
+fn covers_int_runtime_range(
+    rf: &RuntimeFilter,
+    dt: &DataType,
+    stats: Option<&ColumnStats>,
+) -> bool {
+    let (min, max) = match &rf.kind {
+        RuntimeFilterKind::Int32 {
+            min,
+            max,
+            exact_bitset: None,
+            bloom: None,
+        } => (i128::from(*min), i128::from(*max)),
+        RuntimeFilterKind::Int64 {
+            min,
+            max,
+            exact_bitset: None,
+            bloom: None,
+        } => (i128::from(*min), i128::from(*max)),
+        _ => return false,
+    };
+    // Decimal statistics are unscaled, so the bounds must carry the column's scale.
+    if matches!(dt, DataType::Decimal(..)) && rf.logical_type() != Some(dt) {
+        return false;
+    }
+    rg_int_bounds(stats, Some(dt)).is_some_and(|(lo, hi)| min <= lo && hi <= max)
+}
+
 /// The estimated pass rate can round to one even when an endpoint fails the predicate.
 fn covers_int_range(
     op: BinaryOp,
@@ -862,4 +892,144 @@ pub(super) fn select_prefetch_columns_with_feedback(
         }
     }
     cols
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goose_vector::BloomFilter;
+
+    use super::*;
+
+    #[test]
+    fn covered_range_only_runtime_filters_are_row_group_tautologies() {
+        let int32 = DataType::Int32;
+        let stats = |lo: i32, hi: i32| ColumnStats {
+            min: Some(ScalarValue::Int32(lo)),
+            max: Some(ScalarValue::Int32(hi)),
+            null_count: Some(0),
+        };
+        let runtime = |rf: &RuntimeFilter| EarlyPredicate::Runtime(rf.clone());
+        let range = RuntimeFilter::from_i32_range("k", 0, 100, 0.5);
+        let inside = stats(10, 90);
+        assert!(is_rg_tautology(
+            &runtime(&range),
+            &int32,
+            true,
+            Some(&inside)
+        ));
+        let whole = stats(0, 100);
+        assert!(is_rg_tautology(
+            &runtime(&range),
+            &int32,
+            true,
+            Some(&whole)
+        ));
+        // A NULL never passes the filter.
+        assert!(!is_rg_tautology(
+            &runtime(&range),
+            &int32,
+            false,
+            Some(&inside)
+        ));
+        for (lo, hi) in [(-1, 90), (10, 101), (-5, 105)] {
+            assert!(!is_rg_tautology(
+                &runtime(&range),
+                &int32,
+                true,
+                Some(&stats(lo, hi))
+            ));
+        }
+        assert!(!is_rg_tautology(&runtime(&range), &int32, true, None));
+
+        let mut bloom = range.clone();
+        bloom.kind = RuntimeFilterKind::Int32 {
+            min: 0,
+            max: 100,
+            exact_bitset: None,
+            bloom: Some(Arc::new(BloomFilter::from_blocks(Arc::new(vec![
+                u64::MAX;
+                8
+            ])))),
+        };
+        assert!(!is_rg_tautology(
+            &runtime(&bloom),
+            &int32,
+            true,
+            Some(&inside)
+        ));
+        let keys: Vec<i32> = (0..=100).collect();
+        let exact = RuntimeFilter::from_i32_keys("k", &keys);
+        assert!(matches!(
+            exact.kind,
+            RuntimeFilterKind::Int32 {
+                exact_bitset: Some(_),
+                ..
+            }
+        ));
+        assert!(!is_rg_tautology(
+            &runtime(&exact),
+            &int32,
+            true,
+            Some(&inside)
+        ));
+        let mut empty = range.clone();
+        empty.kind = RuntimeFilterKind::Empty;
+        assert!(!is_rg_tautology(
+            &runtime(&empty),
+            &int32,
+            true,
+            Some(&inside)
+        ));
+
+        // A wider filter covers a narrower column.
+        let wide = RuntimeFilter::from_i64_range("k", -(1 << 40), 1 << 40, 0.5);
+        assert!(is_rg_tautology(
+            &runtime(&wide),
+            &int32,
+            true,
+            Some(&inside)
+        ));
+        let int64 = ColumnStats {
+            min: Some(ScalarValue::Int64(-(1 << 40))),
+            max: Some(ScalarValue::Int64(1 << 40)),
+            null_count: Some(0),
+        };
+        assert!(is_rg_tautology(
+            &runtime(&wide),
+            &DataType::Int64,
+            true,
+            Some(&int64)
+        ));
+        let narrow = RuntimeFilter::from_i64_range("k", 0, 1 << 40, 0.5);
+        assert!(!is_rg_tautology(
+            &runtime(&narrow),
+            &DataType::Int64,
+            true,
+            Some(&int64)
+        ));
+
+        // Unscaled decimal bounds need the column's scale.
+        let decimal = DataType::Decimal(10, 2);
+        let cents = ColumnStats {
+            min: Some(ScalarValue::Decimal128(1_000, 10, 2)),
+            max: Some(ScalarValue::Decimal128(9_000, 10, 2)),
+            null_count: Some(0),
+        };
+        let scaled = RuntimeFilter::from_int_domain("k", &decimal, 0, 10_000, None, 0.5).unwrap();
+        assert!(is_rg_tautology(
+            &runtime(&scaled),
+            &decimal,
+            true,
+            Some(&cents)
+        ));
+        let untagged = RuntimeFilter::from_i64_range("k", 0, 10_000, 0.5);
+        assert!(!is_rg_tautology(
+            &runtime(&untagged),
+            &decimal,
+            true,
+            Some(&cents)
+        ));
+    }
 }

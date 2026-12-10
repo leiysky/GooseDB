@@ -19,7 +19,8 @@ use crossbeam_deque::Worker;
 use parking_lot::Mutex;
 
 /// Work-stealing morsel dispatcher backed by `crossbeam_deque`.
-/// Distributes initial morsels evenly across per-driver local queues for cache locality
+/// Splits the initial morsels into balanced, contiguous runs, one per driver-local queue,
+/// so each driver reads neighboring morsels (such as consecutive row groups of one file),
 /// and enables steal-on-empty load balancing across all driver threads.
 pub struct MorselDispatcher<T: Send> {
     injector: Injector<T>,
@@ -38,9 +39,14 @@ impl<T: Send> MorselDispatcher<T> {
             stealers.push(w.stealer());
             raw_workers.push(w);
         }
-        // Distribute initial morsels round-robin into local queues to avoid global contention
-        for (idx, item) in items.into_iter().enumerate() {
-            raw_workers[idx % n].push(item);
+        // The first `rem` drivers take one extra morsel. Local queues avoid global contention.
+        let items: Vec<T> = items.into_iter().collect();
+        let (base, rem) = (items.len() / n, items.len() % n);
+        let mut items = items.into_iter();
+        for (idx, worker) in raw_workers.iter().enumerate() {
+            for item in items.by_ref().take(base + usize::from(idx < rem)) {
+                worker.push(item);
+            }
         }
         let workers = raw_workers
             .into_iter()
@@ -83,5 +89,38 @@ impl<T: Send> MorselDispatcher<T> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_local(dispatcher: &MorselDispatcher<u32>, drivers: usize) -> Vec<Vec<u32>> {
+        (0..drivers)
+            .map(|d| {
+                let local = dispatcher.take_worker(d);
+                std::iter::from_fn(|| local.pop()).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drivers_start_with_balanced_contiguous_runs_and_every_morsel_is_delivered_once() {
+        let runs = drain_local(&MorselDispatcher::new(0..10, 4), 4);
+        assert_eq!(runs, [vec![0, 1, 2], vec![3, 4, 5], vec![6, 7], vec![8, 9]]);
+        let runs = drain_local(&MorselDispatcher::new(0..3, 5), 5);
+        assert_eq!(runs, [vec![0], vec![1], vec![2], vec![], vec![]]);
+        let runs = drain_local(&MorselDispatcher::new(0..4, 0), 1);
+        assert_eq!(runs, [vec![0, 1, 2, 3]]);
+
+        // One driver drains its own run in order, then steals every other run.
+        let dispatcher = MorselDispatcher::new(0..103_u32, 8);
+        let local = dispatcher.take_worker(0);
+        let delivered: Vec<_> = std::iter::from_fn(|| dispatcher.pop(&local, 0)).collect();
+        assert_eq!(delivered[..13], (0..13).collect::<Vec<u32>>());
+        let mut sorted = delivered;
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..103).collect::<Vec<u32>>());
     }
 }
