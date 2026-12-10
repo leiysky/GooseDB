@@ -91,6 +91,13 @@ pub trait StatisticsProvider: Send + Sync {
     fn column_distinct_count(&self, _table: &str, _column: &str) -> Option<u64> {
         None
     }
+    /// Fraction of source rows satisfying every predicate in `filters`, measured
+    /// by evaluating them on a bounded sample of stored rows. Unlike the other
+    /// lookups this may read data, so a provider answers only when sampling is
+    /// enabled and caches the result for the query's later lookups.
+    fn sampled_selectivity(&self, _table: &str, _filters: &[Expr]) -> Option<f64> {
+        None
+    }
 }
 
 /// Effective cost of hash-repartitioning one or both join inputs.

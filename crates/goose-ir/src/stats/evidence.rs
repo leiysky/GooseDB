@@ -46,7 +46,11 @@ pub enum Provenance {
     DefaultFloor,
     NativeCatalog,
     LiteralDomain,
-    IcebergTheta { snapshot: i64 },
+    /// Filtered rows measured by evaluating the predicate on a bounded sample.
+    SampledFilter,
+    IcebergTheta {
+        snapshot: i64,
+    },
 }
 
 impl Provenance {
@@ -94,6 +98,7 @@ impl fmt::Display for Provenance {
             Self::StageFallback => f.write_str("default:stage-rows-per-file"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
             Self::LiteralDomain => f.write_str("literal-domain"),
+            Self::SampledFilter => f.write_str("sample:filtered-rows"),
             Self::IcebergTheta { snapshot } => write!(f, "iceberg-theta,snapshot={snapshot}"),
         }
     }

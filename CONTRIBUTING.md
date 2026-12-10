@@ -101,6 +101,21 @@ is checked whenever present. To execute a binding as well, supply
 `"profile_limits": {"iceberg": {"max_q_error": 10, "min_match_fraction": 0.5}}`.
 The executed plan must also have zero observed bound violations.
 
+### Sampled filter selectivity
+
+Setting `GOOSE_MICRO_SAMPLE=1` lets the optimizer evaluate a scan's predicates on
+at most 65,536 rows of a local source with at least 100,000 rows. It does this only
+when the predicates constrain several columns or the estimate fell back to a default.
+`GOOSE_MICRO_SAMPLE=all` also samples object storage. Sampling is off by default.
+To compare plans, estimates, timings and results with and without sampling, run:
+
+```sh
+cargo build --release -p goose-bench --example micro-sample
+target/release/examples/micro-sample gen data 4000000 1
+target/release/examples/micro-sample run data synthetic 5
+target/release/examples/micro-sample run data tpch 3 5 7 8 9
+```
+
 ### Cold reference comparison
 
 An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
