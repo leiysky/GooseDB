@@ -235,7 +235,8 @@ pub(super) fn fill_exact_bitset_chunks(
             }
         }
     }
-    let atomics: Vec<_> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let mut bits = vec![0u64; words];
+    let atomics = AtomicU64::from_mut_slice(&mut bits);
     let failed = AtomicBool::new(false);
     MorselThreadPool::global().scope(chunks.len(), &|ci| {
         if failed.load(Ordering::Relaxed) {
@@ -258,8 +259,7 @@ pub(super) fn fill_exact_bitset_chunks(
             failed.store(true, Ordering::Relaxed);
         }
     });
-    (!failed.load(Ordering::Relaxed))
-        .then(|| atomics.into_iter().map(AtomicU64::into_inner).collect())
+    (!failed.load(Ordering::Relaxed)).then_some(bits)
 }
 
 fn fill_bloom_words(
@@ -285,7 +285,8 @@ fn fill_bloom_words(
         }
         return Some(words);
     }
-    let atomics: Vec<_> = (0..num_blocks).map(|_| AtomicU64::new(0)).collect();
+    let mut words = vec![0u64; num_blocks];
+    let atomics = AtomicU64::from_mut_slice(&mut words);
     let failed = AtomicBool::new(false);
     MorselThreadPool::global().scope(chunks.len(), &|ci| {
         if failed.load(Ordering::Relaxed) {
@@ -305,8 +306,7 @@ fn fill_bloom_words(
             failed.store(true, Ordering::Relaxed);
         }
     });
-    (!failed.load(Ordering::Relaxed))
-        .then(|| atomics.into_iter().map(AtomicU64::into_inner).collect())
+    (!failed.load(Ordering::Relaxed)).then_some(words)
 }
 
 pub(super) fn fill_int_bloom_chunks(
@@ -682,11 +682,23 @@ impl HashJoinTable {
             reservation.shrink(reserved - bits.allocated_bytes());
             return RuntimeFilter::from_int_domain(name, target, lo, hi, Some(bits), sel);
         }
-        // A selective build can still reject most probe rows at twice the usual
-        // load (about eight bits per distinct key). Insert every build key and
-        // keep the range fallback if even this smaller filter is too expensive.
+        // A selective build can still reject ~90%+ of probe rows down to ~6 bits per
+        // distinct key. When the default Bloom exceeds `remaining`, step down to the largest
+        // power-of-two block count within budget as long as >= 6 bits/key remain.
         let bloom_capacity = if bloom_bytes > remaining && sel < super::RF_MAX_SELECTIVITY {
-            distinct.div_ceil(2)
+            let max_pow2_bytes = if remaining >= 8 {
+                1usize << remaining.ilog2()
+            } else {
+                0
+            };
+            let max_blocks = max_pow2_bytes / 8;
+            // BloomFilter::estimated_bytes(cap) allocates `(cap / 4).max(64).next_power_of_two() *
+            // 8`. Keep at least 6 bits per distinct key so the false-positive rate stays <= ~10%.
+            if max_blocks >= 64 && max_blocks.saturating_mul(64) >= distinct.saturating_mul(6) {
+                max_blocks.saturating_mul(4).min(distinct)
+            } else {
+                distinct.div_ceil(2)
+            }
         } else {
             distinct
         };
