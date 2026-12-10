@@ -361,6 +361,10 @@ impl ShuffleRangePrefetcher for OpenDalRangePrefetcher {
     fn try_recv(&self) -> Option<ShuffleRangeResult> {
         self.res_rx.try_recv().ok()
     }
+
+    fn is_disconnected(&self) -> bool {
+        self.res_rx.is_disconnected()
+    }
 }
 
 impl OpenDalShuffleStore {
@@ -781,10 +785,16 @@ impl ShuffleStore for OpenDalShuffleStore {
         let deadline = crate::object_store::io_deadline();
         let driver = crate::object_store::spawn_io(async move {
             let mut in_flight = tokio::task::JoinSet::new();
+            let mut task_aborted = false;
             loop {
                 tokio::select! {
                     biased;
-                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                    Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        if join_res.is_err() {
+                            task_aborted = true;
+                            break;
+                        }
+                    }
                     maybe_req = req_rx.recv(), if in_flight.len() < concurrency => {
                         let Ok(req) = maybe_req else {
                             break;
@@ -825,7 +835,18 @@ impl ShuffleStore for OpenDalShuffleStore {
                     else => break,
                 }
             }
-            while in_flight.join_next().await.is_some() {}
+            if task_aborted {
+                in_flight.abort_all();
+            } else {
+                while let Some(join_res) = in_flight.join_next().await {
+                    if join_res.is_err() {
+                        in_flight.abort_all();
+                        break;
+                    }
+                }
+            }
+            drop(res_tx);
+            notify();
         });
         res_rx.attach_abort(driver.abort_handle());
         Some(Box::new(OpenDalRangePrefetcher { req_tx, res_rx }))

@@ -45,13 +45,13 @@ struct OneshotState<T> {
     closed: bool,
 }
 
-pub(crate) struct IoOneshotSender<T> {
+pub struct IoOneshotSender<T> {
     shared: Arc<(Mutex<OneshotState<T>>, Condvar)>,
     sent: bool,
 }
 
 impl<T> IoOneshotSender<T> {
-    pub(crate) fn send(mut self, value: T) {
+    pub fn send(mut self, value: T) {
         self.sent = true;
         let mut state = self.shared.0.lock();
         if !state.closed {
@@ -74,12 +74,12 @@ impl<T> Drop for IoOneshotSender<T> {
     }
 }
 
-pub(crate) struct IoOneshotReceiver<T> {
+pub struct IoOneshotReceiver<T> {
     shared: Arc<(Mutex<OneshotState<T>>, Condvar)>,
 }
 
 impl<T> IoOneshotReceiver<T> {
-    pub(crate) fn recv_blocking(self) -> Option<T> {
+    pub fn recv_blocking(self) -> Option<T> {
         let mut state = self.shared.0.lock();
         loop {
             if let Some(value) = state.value.take() {
@@ -99,7 +99,7 @@ impl<T> Drop for IoOneshotReceiver<T> {
     }
 }
 
-pub(crate) fn io_oneshot<T>() -> (IoOneshotSender<T>, IoOneshotReceiver<T>) {
+pub fn io_oneshot<T>() -> (IoOneshotSender<T>, IoOneshotReceiver<T>) {
     let shared = Arc::new((
         Mutex::new(OneshotState {
             value: None,
@@ -265,12 +265,8 @@ impl<T> Drop for IoSendFuture<'_, T> {
         if let Some(id) = self.waiter_id.take() {
             let next_waker = {
                 let mut state = self.shared.state.lock();
-                let before = state.producer_waiters.len();
                 state.producer_waiters.retain(|w| w.id != id);
-                if state.producer_waiters.len() < before
-                    && !state.closed
-                    && state.items.len() < state.capacity
-                {
+                if !state.closed && state.items.len() < state.capacity {
                     state.producer_waiters.pop_front().map(|w| w.waker)
                 } else {
                     None
@@ -335,6 +331,11 @@ impl<T> IoReceiver<T> {
             .then(|| state.producer_waiters.pop_front().map(|w| w.waker))
             .flatten();
         Some((item, wake))
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        let state = self.shared.state.lock();
+        state.items.is_empty() && (state.closed || state.senders == 0)
     }
 
     pub(crate) fn try_recv(&self) -> Result<T, IoTryRecvError> {
@@ -462,5 +463,53 @@ mod tests {
             item_dropped.load(Ordering::Acquire),
             "buffered items must be dropped immediately when IoReceiver drops"
         );
+    }
+
+    struct FlagWake(AtomicBool);
+    impl std::task::Wake for FlagWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn cancelled_woken_producer_relays_wakeup_to_next_waiter() {
+        let (tx, rx) = bounded_io_channel::<usize>(1);
+        let wake_init = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker_init = Waker::from(Arc::clone(&wake_init));
+        let mut cx_init = Context::from_waker(&waker_init);
+
+        let mut f0 = tx.send(10);
+        assert_eq!(Pin::new(&mut f0).poll(&mut cx_init), Poll::Ready(Ok(())));
+        drop(f0);
+
+        let wake_a = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker_a = Waker::from(Arc::clone(&wake_a));
+        let mut cx_a = Context::from_waker(&waker_a);
+        let mut fut_a = tx.send(20);
+        assert_eq!(Pin::new(&mut fut_a).poll(&mut cx_a), Poll::Pending);
+
+        let wake_b = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker_b = Waker::from(Arc::clone(&wake_b));
+        let mut cx_b = Context::from_waker(&waker_b);
+        let mut fut_b = tx.send(30);
+        assert_eq!(Pin::new(&mut fut_b).poll(&mut cx_b), Poll::Pending);
+
+        // Consuming item 10 pops producer A from producer_waiters and wakes A (leaving [B]).
+        assert_eq!(rx.try_recv(), Ok(10));
+        assert!(wake_a.0.load(Ordering::Acquire));
+        assert!(!wake_b.0.load(Ordering::Acquire));
+
+        // Cancel/drop A before it is polled again: A must relay the freed-slot wakeup to B.
+        drop(fut_a);
+        assert!(
+            wake_b.0.load(Ordering::Acquire),
+            "dropping woken-but-unpolled producer A must relay wakeup to queued producer B"
+        );
+        assert_eq!(Pin::new(&mut fut_b).poll(&mut cx_b), Poll::Ready(Ok(())));
+        assert_eq!(rx.try_recv(), Ok(30));
     }
 }

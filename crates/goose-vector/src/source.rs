@@ -1024,6 +1024,10 @@ pub trait ShuffleRangePrefetcher: Send + Sync {
     fn submit(&self, req: ShuffleRangeRequest) -> bool;
     /// Non-blocking poll for completed range fetches.
     fn try_recv(&self) -> Option<ShuffleRangeResult>;
+    /// Returns `true` when the async prefetcher has closed and no further results can arrive.
+    fn is_disconnected(&self) -> bool {
+        false
+    }
 }
 
 pub trait ShuffleStore: Send + Sync {

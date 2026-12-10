@@ -51,24 +51,17 @@ pub(crate) fn blocking_send_packet(
         Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
         Err(TrySendError::Full(packet)) => packet,
     };
-    let done = Arc::new((Mutex::new(None), Condvar::new()));
-    let done_task = Arc::clone(&done);
+    let (tx, rx) = goose_io::io_oneshot();
     let send = send.clone();
     runtime.spawn(async move {
         let res = send
             .send(packet)
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-        *done_task.0.lock() = Some(res);
-        done_task.1.notify_one();
+        tx.send(res);
     });
-    let mut guard = done.0.lock();
-    loop {
-        if let Some(res) = guard.take() {
-            return res;
-        }
-        done.1.wait(&mut guard);
-    }
+    rx.recv_blocking()
+        .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::BrokenPipe)))
 }
 
 struct Writer {
@@ -106,8 +99,7 @@ impl Write for Writer {
         let weak = self.send.clone();
         drop(send);
         let cancel = self.cancel.clone();
-        let done = Arc::new((Mutex::new(None), Condvar::new()));
-        let done_task = Arc::clone(&done);
+        let (tx, rx) = goose_io::io_oneshot();
         self.runtime.spawn(async move {
             let res = loop {
                 if cancel.load(Ordering::Acquire) {
@@ -127,16 +119,10 @@ impl Write for Writer {
                     Err(_) => {}
                 };
             };
-            *done_task.0.lock() = Some(res);
-            done_task.1.notify_one();
+            tx.send(res);
         });
-        let mut guard = done.0.lock();
-        loop {
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            done.1.wait(&mut guard);
-        }
+        rx.recv_blocking()
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::BrokenPipe)))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -360,5 +346,22 @@ mod tests {
         stream.publish(false);
         assert!(!guard.complete());
         assert!(matches!(stream.attach(Format::Arrow), Attachment::Closed));
+    }
+
+    #[test]
+    fn blocking_send_packet_returns_broken_pipe_when_runtime_shuts_down() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (send, _recv) = asyncband::mpsc::bounded(1);
+        // Fill capacity=1 so the next send must park on the runtime.
+        send.try_send(Ok(ResultChunk::Data(vec![1]))).unwrap();
+        drop(rt);
+        let err = blocking_send_packet(&handle, &send, Ok(ResultChunk::Data(vec![2])))
+            .expect_err("shut-down runtime must immediately drop oneshot sender and fail");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
