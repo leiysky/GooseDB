@@ -281,58 +281,128 @@ fn integer_filter(
     if charge.try_grow(bytes).is_err() {
         return Ok(None);
     }
-    let mut parallel_scratch =
-        MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilterScratch");
-    let use_parallel_exact =
-        exact && parallel && resident.is_some() && parallel_scratch.try_grow(bytes).is_ok();
-    let words: Vec<u64> = if let (true, Some(batches)) = (use_parallel_exact, resident.as_ref()) {
-        let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..bytes / 8)
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
-        let results = crate::pool::MorselThreadPool::global().map(
-            batches.len(),
-            workers.min(batches.len()),
-            |bi| -> exn::Result<(), ExecError> {
+    let word_count = bytes / 8;
+    let fill_exact = |words: &mut [u64]| -> exn::Result<(), ExecError> {
+        if let (true, Some(batches)) = (parallel, resident.as_ref()) {
+            let atomics = std::sync::atomic::AtomicU64::from_mut_slice(words);
+            let results = crate::pool::MorselThreadPool::global().map(
+                batches.len(),
+                workers.min(batches.len()),
+                |bi| -> exn::Result<(), ExecError> {
+                    ctx.check_cancelled()?;
+                    visit_batch_integers(&batches[bi], slot, |v| {
+                        let offset = v.abs_diff(min) as usize;
+                        let mask = 1u64 << (offset % 64);
+                        let word = &atomics[offset / 64];
+                        if word.load(std::sync::atomic::Ordering::Relaxed) & mask == 0 {
+                            word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    Ok(())
+                },
+            );
+            for res in results {
+                res?;
+            }
+        } else {
+            probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
                 ctx.check_cancelled()?;
-                visit_batch_integers(&batches[bi], slot, |v| {
+                visit_batch_integers(&batch, slot, |v| {
                     let offset = v.abs_diff(min) as usize;
-                    let mask = 1u64 << (offset % 64);
-                    let word = &atomic_words[offset / 64];
-                    if word.load(std::sync::atomic::Ordering::Relaxed) & mask == 0 {
-                        word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+                    words[offset / 64] |= 1u64 << (offset % 64);
+                });
+                Ok(())
+            })?;
+        }
+        Ok(())
+    };
+    if exact {
+        let mut words = vec![0u64; word_count];
+        fill_exact(&mut words)?;
+        return Ok(Some(RuntimeFilter::from_exchange_keys(
+            &goose_ir::Field::new(name, dt.clone(), true),
+            &goose_ir::ScanKeySet {
+                slot,
+                base: min,
+                max,
+                words: Arc::new(words),
+            },
+        )));
+    }
+
+    let fill_bloom = |words: &mut [u64],
+                      rb: Option<goose_vector::runtime_filter::RangeBlock>|
+     -> exn::Result<(), ExecError> {
+        let mask_len = words.len() - 1;
+        if let (true, Some(batches)) = (parallel, resident.as_ref()) {
+            let atomics = std::sync::atomic::AtomicU64::from_mut_slice(words);
+            let results = crate::pool::MorselThreadPool::global().map(
+                batches.len(),
+                workers.min(batches.len()),
+                |bi| -> exn::Result<(), ExecError> {
+                    ctx.check_cancelled()?;
+                    visit_batch_integers(&batches[bi], slot, |v| {
+                        let h = goose_ir::hash::hash_u64(v as u64);
+                        let (idx, mask) = if let Some(rb) = rb {
+                            let Some(idx) = rb.block_index(v) else {
+                                return;
+                            };
+                            (idx, goose_vector::runtime_filter::probe_mask_for_hash(h))
+                        } else {
+                            (
+                                (h as usize) & mask_len,
+                                goose_vector::runtime_filter::probe_mask_for_hash(h),
+                            )
+                        };
+                        let word = &atomics[idx];
+                        if word.load(std::sync::atomic::Ordering::Relaxed) & mask != mask {
+                            word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    Ok(())
+                },
+            );
+            for res in results {
+                res?;
+            }
+        } else {
+            probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
+                ctx.check_cancelled()?;
+                visit_batch_integers(&batch, slot, |v| {
+                    if let Some(rb) = rb {
+                        if let Some(idx) = rb.block_index(v) {
+                            let h = goose_ir::hash::hash_u64(v as u64);
+                            words[idx] |= goose_vector::runtime_filter::probe_mask_for_hash(h);
+                        }
+                    } else {
+                        goose_vector::BloomFilter::insert_block_hash(
+                            words,
+                            goose_ir::hash::hash_u64(v as u64),
+                        );
                     }
                 });
                 Ok(())
-            },
-        );
-        for res in results {
-            res?;
+            })?;
         }
-        let words = atomic_words
-            .into_iter()
-            .map(std::sync::atomic::AtomicU64::into_inner)
-            .collect();
-        drop(parallel_scratch);
-        words
-    } else {
-        let mut words = vec![0u64; bytes / 8];
-        probe.visit_batches(ctx.memory_pool.as_ref(), |batch| {
-            ctx.check_cancelled()?;
-            visit_batch_integers(&batch, slot, |v| {
-                if exact {
-                    let offset = v.abs_diff(min) as usize;
-                    words[offset / 64] |= 1 << (offset % 64);
-                } else {
-                    goose_vector::BloomFilter::insert_block_hash(
-                        &mut words,
-                        goose_ir::hash::hash_u64(v as u64),
-                    );
-                }
-            });
-            Ok(())
-        })?;
-        words
+        Ok(())
     };
+
+    let mut words = vec![0u64; word_count];
+    if let Some(rb) = goose_vector::runtime_filter::RangeBlock::try_new(min, max, word_count) {
+        fill_bloom(&mut words, Some(rb))?;
+        if goose_vector::BloomFilter::range_blocks_healthy(&words) {
+            let capacity = (word_count as u64).saturating_mul(64).max(1);
+            let occupied: u64 = words.iter().map(|w| u64::from(w.count_ones())).sum();
+            let sel = (occupied as f64 / capacity as f64).powi(3);
+            let bloom = goose_vector::BloomFilter::from_built_blocks(words, Some(rb));
+            if let Some(rf) = RuntimeFilter::from_int_domain(name, dt, min, max, None, sel) {
+                return Ok(rf.with_bloom(bloom));
+            }
+            return Ok(None);
+        }
+        words.fill(0);
+    }
+    fill_bloom(&mut words, None)?;
     Ok(Some(RuntimeFilter::from_exchange_keys(
         &goose_ir::Field::new(name, dt.clone(), true),
         &goose_ir::ScanKeySet {
@@ -477,5 +547,103 @@ mod tests {
                 assert_eq!(sel_s.is_selected(idx), sel_p.is_selected(idx));
             }
         }
+    }
+
+    #[test]
+    fn parallel_bloom_integer_filter_matches_serial_and_uses_range_block() {
+        let cfg_serial = ExecutionConfig {
+            num_drivers: 1,
+            ..ExecutionConfig::default()
+        };
+        let cfg_parallel = ExecutionConfig {
+            num_drivers: 4,
+            ..ExecutionConfig::default()
+        };
+        let catalog = HashMap::new();
+        let ctx_serial = ExecutionContext::local(&cfg_serial, &catalog);
+        let ctx_parallel = ExecutionContext::local(&cfg_parallel, &catalog);
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "k",
+            DataType::Int64,
+            false,
+        )]));
+
+        // Wide uniform span (200M) with 24,000 keys exceeds 256 KiB exact budget -> Bloom with
+        // RangeBlock, built in parallel on 4 drivers.
+        let mut batches = Vec::new();
+        let mut present = Vec::new();
+        for bi in 0..4usize {
+            let mut vals = Vec::with_capacity(6_000);
+            for i in 0..6_000usize {
+                let k = ((bi * 6_000 + i) as i64) * 8_000 + 1;
+                vals.push(k);
+                present.push(k);
+            }
+            let col = Arc::new(goose_vector::Vector::Flat(
+                goose_vector::FlatVector::Int64 {
+                    values: goose_vector::AlignedBuffer::from_slice(&vals),
+                    nulls: None,
+                },
+            ));
+            batches.push(RowVector::new(schema.clone(), vec![col]).unwrap());
+        }
+        let stream = BatchStream::from_references(batches);
+        let budget = 256 * 1024;
+        let mut charge_s = MemoryReservation::new(None, "serial_bloom");
+        let mut charge_p = MemoryReservation::new(None, "parallel_bloom");
+        let rf_s = integer_filter(
+            &stream,
+            0,
+            "k",
+            &DataType::Int64,
+            budget,
+            &mut charge_s,
+            &ctx_serial,
+        )
+        .unwrap()
+        .unwrap();
+        let rf_p = integer_filter(
+            &stream,
+            0,
+            "k",
+            &DataType::Int64,
+            budget,
+            &mut charge_p,
+            &ctx_parallel,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!rf_s.is_exact());
+        assert!(!rf_p.is_exact());
+        assert_eq!(charge_s.bytes(), charge_p.bytes());
+        assert!(charge_p.bytes() <= budget);
+
+        // Zero false negatives on all 24,000 inserted keys.
+        let present_vec = goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from_slice(&present),
+            nulls: None,
+        });
+        assert_eq!(
+            rf_s.eval_on_vector(&present_vec, None).active_count(),
+            present.len()
+        );
+        assert_eq!(
+            rf_p.eval_on_vector(&present_vec, None).active_count(),
+            present.len()
+        );
+
+        // Absent keys between present entries should be heavily pruned (<5% false-positive rate).
+        let absent: Vec<i64> = (0..20_000i64).map(|i| i * 8_000 + 4_000).collect();
+        let absent_vec = goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from_slice(&absent),
+            nulls: None,
+        });
+        let fp_s = rf_s.eval_on_vector(&absent_vec, None).active_count();
+        let fp_p = rf_p.eval_on_vector(&absent_vec, None).active_count();
+        assert_eq!(fp_s, fp_p);
+        assert!(
+            fp_p < 1_000,
+            "expected <5% false-positive rate on 20,000 absent keys, got {fp_p}"
+        );
     }
 }

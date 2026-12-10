@@ -3486,3 +3486,73 @@ fn hot_key_grace_semi_and_anti_joins_record_only_matching_probe_rows() {
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
+
+#[test]
+fn rf_memory_budget_scales_with_large_pools_and_bloom_steps_down_gracefully() {
+    let pool_8m = MemoryPool::new(8 * 1024 * 1024);
+    let pool_32m = MemoryPool::new(32 * 1024 * 1024);
+    let pool_4g = MemoryPool::new(4usize * 1024 * 1024 * 1024);
+    let pool_96g = MemoryPool::new(96usize * 1024 * 1024 * 1024);
+
+    assert_eq!(
+        super::rf_memory_budget_from_pool(Some(&pool_8m)),
+        256 * 1024
+    );
+    assert_eq!(
+        super::rf_memory_budget_from_pool(Some(&pool_32m)),
+        1024 * 1024
+    );
+    assert_eq!(
+        super::rf_memory_budget_from_pool(Some(&pool_4g)),
+        128 * 1024 * 1024
+    );
+    assert_eq!(
+        super::rf_memory_budget_from_pool(Some(&pool_96g)),
+        512 * 1024 * 1024
+    );
+    assert_eq!(super::rf_memory_budget_from_pool(None), 128 * 1024 * 1024);
+
+    // 150,000 wide-span keys: default Bloom needs 512 KiB, half-Bloom needs 256 KiB;
+    // under a 128 KiB budget (16,384 blocks = ~6.99 bits/key >= 6 bits/key), graceful step-down
+    // must still build a selective Bloom instead of dropping to a no-op min-max range.
+    let n = 150_000usize;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let vals: Vec<i64> = (0..n as i64).map(|i| i * 10_000 + 1).collect();
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from_slice(&vals),
+            nulls: None,
+        }))],
+    )
+    .unwrap();
+    let metrics = OperatorMetrics::new_arc();
+    let mut table = HashJoinTable::build(
+        vec![batch],
+        schema,
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        metrics,
+    )
+    .unwrap();
+    table.rf_memory_budget = 128 * 1024;
+    let rf = table
+        .build_runtime_filter_at(0, "k", &DataType::Int64, 0.1)
+        .expect("runtime filter");
+    assert!(
+        rf.allocated_bytes() > 0 && rf.allocated_bytes() <= 128 * 1024,
+        "expected stepped-down Bloom within 128 KiB budget, got {} bytes",
+        rf.allocated_bytes()
+    );
+    let absent: Vec<i64> = (0..10_000i64).map(|i| i * 10_000 + 5_000).collect();
+    let absent_vec = Vector::Flat(FlatVector::Int64 {
+        values: goose_vector::AlignedBuffer::from_slice(&absent),
+        nulls: None,
+    });
+    let surviving = rf.eval_on_vector(&absent_vec, None).active_count();
+    assert!(
+        surviving < 2_000,
+        "expected stepped-down Bloom to prune >80% of absent keys, got {surviving}/10000"
+    );
+}

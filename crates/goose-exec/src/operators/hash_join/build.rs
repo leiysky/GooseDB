@@ -864,7 +864,10 @@ fn try_build_existence_int_bitset(
     }
 
     let span = min_k.abs_diff(max_k);
-    let max_bitset_bytes = max_direct_bytes.min(super::lookup::DEFAULT_MAX_DIRECT_BYTES);
+    // An existence bitset is 1 bit/key (32x denser than Direct u32 slots and ~200x denser than
+    // a chained DomainU64 hash table), so allow up to 1 GiB when the memory pool permits.
+    const MAX_EXISTENCE_BITSET_BYTES: usize = 1024 * 1024 * 1024;
+    let max_bitset_bytes = max_direct_bytes.min(MAX_EXISTENCE_BITSET_BYTES);
     let max_words = max_bitset_bytes / 8;
     if max_words == 0 || span / 64 >= max_words as u64 {
         return Ok(None);
@@ -877,16 +880,8 @@ fn try_build_existence_int_bitset(
         return Ok(None);
     }
 
-    // Reserve memory for the bitset (plus temporary AtomicU64 buffer if filling in parallel).
-    let parallel_fill = use_parallel_scan
-        && eval_keys.len() >= 2
-        && valid_cnt >= 16_384
-        && reservation
-            .resize(input_bytes.saturating_add(bitset_bytes.saturating_mul(2)))
-            .is_ok();
-    if !parallel_fill {
-        reservation.resize(input_bytes.saturating_add(bitset_bytes))?;
-    }
+    reservation.resize(input_bytes.saturating_add(bitset_bytes))?;
+    let parallel_fill = use_parallel_scan && eval_keys.len() >= 2 && valid_cnt >= 16_384;
 
     let chunks: Vec<_> = eval_keys
         .iter()

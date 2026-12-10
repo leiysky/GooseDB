@@ -45,13 +45,13 @@ use crate::pool::MorselThreadPool;
 pub(super) const EMPTY_BUCKET: u32 = u32::MAX;
 pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
 pub(super) const PARALLEL_INIT_MIN_ELEMS: usize = 65_536;
-pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
 pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 
 pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
-        Some(limit) => (limit / 32).clamp(256 * 1024, 16 * 1024 * 1024),
+        Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
         None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
     }
 }

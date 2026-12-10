@@ -1192,22 +1192,53 @@ impl Lookup {
             else {
                 return false;
             };
-            let mut remaining = self.rows;
-            for (row, &link) in self.next.iter().enumerate() {
-                let mut other = link;
-                while other != EMPTY_BUCKET {
-                    let Some(left) = remaining.checked_sub(1) else {
-                        return false;
-                    };
-                    remaining = left;
-                    let i = other as usize;
-                    if values[row] == values[i] {
-                        return false;
+            if self.rows < super::PARALLEL_INIT_MIN_ELEMS {
+                let mut remaining = self.rows;
+                for (row, &link) in self.next.iter().enumerate() {
+                    let mut other = link;
+                    while other != EMPTY_BUCKET {
+                        let Some(left) = remaining.checked_sub(1) else {
+                            return false;
+                        };
+                        remaining = left;
+                        let i = other as usize;
+                        if values[row] == values[i] {
+                            return false;
+                        }
+                        other = self.next[i];
                     }
-                    other = self.next[i];
                 }
+                return true;
             }
-            true
+            let workers = MorselThreadPool::global().num_workers().max(1);
+            let chunk = self.rows.div_ceil(workers).max(1);
+            let num_chunks = self.rows.div_ceil(chunk);
+            let non_unique = std::sync::atomic::AtomicBool::new(false);
+            MorselThreadPool::global().scope(num_chunks, &|ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(self.rows);
+                let mut remaining = (end - start).max(1024);
+                for row in start..end {
+                    if row & 1023 == 0 && non_unique.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut other = self.next[row];
+                    while other != EMPTY_BUCKET {
+                        let Some(left) = remaining.checked_sub(1) else {
+                            non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        remaining = left;
+                        let i = other as usize;
+                        if values[row] == values[i] {
+                            non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        other = self.next[i];
+                    }
+                }
+            });
+            !non_unique.load(std::sync::atomic::Ordering::Relaxed)
         });
         unique.then_some(dt)
     }
@@ -1976,6 +2007,30 @@ mod tests {
         assert!(!dup_lookup.unique_single_int_checked());
         assert_eq!(dup_lookup.unique_integer_type(), None);
         assert!(dup_lookup.unique_single_int_checked());
+        assert_eq!(dup_lookup.unique_integer_type(), None);
+    }
+
+    #[test]
+    fn parallel_unique_integer_type_handles_large_unique_and_duplicate_tables() {
+        // Above PARALLEL_INIT_MIN_ELEMS (65_536) with sparse Int64 keys so DomainU64 runs the
+        // parallel uniqueness verifier.
+        let n = super::super::PARALLEL_INIT_MIN_ELEMS + 4_096;
+        let unique_vals: Vec<i64> = (0..n as i64).map(|i| i * 1_000_000_i64).collect();
+        let unique_key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&unique_vals),
+            nulls: None,
+        };
+        let unique_lookup = Lookup::build_with_budget(vec![unique_key], n, 4, 0).unwrap();
+        assert!(!unique_lookup.is_direct_int());
+        assert_eq!(unique_lookup.unique_integer_type(), Some(DataType::Int64));
+
+        let mut dup_vals = unique_vals;
+        dup_vals[n - 17] = dup_vals[13];
+        let dup_key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&dup_vals),
+            nulls: None,
+        };
+        let dup_lookup = Lookup::build_with_budget(vec![dup_key], n, 4, 0).unwrap();
         assert_eq!(dup_lookup.unique_integer_type(), None);
     }
 }
