@@ -64,7 +64,7 @@ fn fold_elided_join_projections(
                 table,
                 residual_filter: None,
                 ..
-            } => !matches!(table.join_type, JoinType::Right | JoinType::Full),
+            } => !crate::operators::hash_join::emits_build_after_probe(table.join_type),
             _ => false,
         })
         .count();

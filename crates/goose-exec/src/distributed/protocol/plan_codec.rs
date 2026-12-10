@@ -256,6 +256,7 @@ tagged_codec!(encode_join_type, decode_join_type, JoinType, "JoinType", {
     7 => JoinType::LeftMark,
     8 => JoinType::LeftMarkIn,
     9 => JoinType::Single,
+    10 => JoinType::RightSemi,
 });
 
 tagged_codec!(encode_sink_write_mode, decode_sink_write_mode, SinkWriteMode, "SinkWriteMode", {

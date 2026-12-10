@@ -308,7 +308,9 @@ fn resolve_column_origin<'a>(
         } => {
             let pos = schema.resolve_column(id, qualifier, name)?;
             let left_len = left.schema_ref().len();
-            let (input, pos, padded) = if pos < left_len {
+            let (input, pos, padded) = if *join_type == JoinType::RightSemi {
+                (right, pos, false)
+            } else if pos < left_len {
                 (
                     left,
                     pos,

@@ -1286,7 +1286,7 @@ impl HashJoinTable {
             (build_batch, extra)
         };
 
-        let matched_bytes = if matches!(join_type, JoinType::Right | JoinType::Full) {
+        let matched_bytes = if super::emits_build_after_probe(join_type) {
             n
         } else {
             0
@@ -1296,7 +1296,7 @@ impl HashJoinTable {
             .saturating_add(matched_bytes);
         reservation.resize(payload_bytes.max(reservation.bytes()))?;
 
-        let matched_build = if matches!(join_type, JoinType::Right | JoinType::Full) {
+        let matched_build = if super::emits_build_after_probe(join_type) {
             (0..n).map(|_| AtomicBool::new(false)).collect()
         } else {
             Vec::new()
@@ -1656,7 +1656,7 @@ impl HashJoinTable {
     ) -> Option<RuntimeFilter> {
         if !matches!(
             self.join_type,
-            JoinType::Inner | JoinType::LeftSemi | JoinType::Right
+            JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
         ) || !matches!(
             op,
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq

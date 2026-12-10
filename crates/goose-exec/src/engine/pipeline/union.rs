@@ -457,6 +457,8 @@ fn estimate_branch(
                 }
             } else if *join_type == JoinType::Cross {
                 probe_rows * build_rows.max(1.0)
+            } else if *join_type == JoinType::RightSemi {
+                build_rows
             } else {
                 // Left / Right / Full outer join preserves at least the outer side.
                 probe_rows.max(build_rows)

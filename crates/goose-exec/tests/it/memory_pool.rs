@@ -1816,7 +1816,7 @@ fn reversed_semi_join_falls_back_to_grace_spill_when_wide_keys_overflow() {
         .with_num_drivers(2)
         .with_batch_size(512)
         .with_memory_limit_bytes(Some(1_500 * 1024));
-    let join = LogicalPlan::Join {
+    let join = |join_type| LogicalPlan::Join {
         left: Box::new(LogicalPlan::Filter {
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "small",
@@ -1828,24 +1828,37 @@ fn reversed_semi_join_falls_back_to_grace_spill_when_wide_keys_overflow() {
             "big",
             schema.clone(),
         ))),
-        join_type: JoinType::LeftSemi,
+        join_type,
         on: vec![(col("txt"), col("txt"))],
         filter: None,
         schema: schema.clone(),
     };
-    let plan = PhysicalPlanner::new(&config, &catalog).plan(&join).unwrap();
-    let pool = MemoryPool::new(1_500 * 1024);
-    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
-    let ctx = ExecutionContext::local(&config, &catalog)
-        .with_memory_pool(Arc::clone(&pool))
-        .with_spill_runtime(runtime.clone());
-    let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
-    assert_eq!(
-        batches.iter().map(RowVector::active_rows).sum::<usize>(),
-        10
-    );
-    assert_eq!(pool.reserved_bytes(), 0);
-    assert!(runtime.bytes_spilled() > 0);
+    // A semi join builds the ten preserved rows instead. An anti join keeps the
+    // reversed membership build, which spills the wide keys of the larger input.
+    for (join_type, rows) in [(JoinType::LeftSemi, 10), (JoinType::LeftAnti, 0)] {
+        let plan = PhysicalPlanner::new(&config, &catalog)
+            .plan(&join(join_type))
+            .unwrap();
+        let semi = join_type == JoinType::LeftSemi;
+        assert_eq!(
+            plan.display_tree().contains("RightSemi"),
+            semi,
+            "{}",
+            plan.display_tree()
+        );
+        let pool = MemoryPool::new(1_500 * 1024);
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let ctx = ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(Arc::clone(&pool))
+            .with_spill_runtime(runtime.clone());
+        let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(
+            batches.iter().map(RowVector::active_rows).sum::<usize>(),
+            rows
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(runtime.bytes_spilled() > 0, !semi);
+    }
 }
 
 #[test]

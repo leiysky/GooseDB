@@ -328,10 +328,29 @@ impl PhysicalPlanner<'_> {
                     .enforce(p_right);
             } else if let Some(alignment) = alignment {
                 (p_left, p_right) = alignment.apply(p_left, p_right);
+                // Hash alignment gives each build row one owner that sees every probe
+                // row with its key, as a right semi join requires.
+                if should_flip_semi_join(join_type, filter, l_est, r_est) {
+                    if let Some(flipped) = flip_join(
+                        &p_left,
+                        &p_right,
+                        join_type,
+                        on,
+                        null_equals_null,
+                        filter,
+                        schema,
+                        num_workers,
+                    ) {
+                        return Ok(flipped);
+                    }
+                }
             }
         } else if !on.is_empty()
             && !has_int64_float_key
-            && matches!(join_type, JoinType::Left | JoinType::Inner)
+            && matches!(
+                join_type,
+                JoinType::Left | JoinType::Inner | JoinType::LeftSemi
+            )
         {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
@@ -348,7 +367,9 @@ impl PhysicalPlanner<'_> {
                     .is_some_and(|(left, right)| left * 2.0 < right);
             let compact_groups =
                 join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, on);
-            if smaller_scan_build || should_flip_local_join(join_type, compact_groups, l_est, r_est)
+            if smaller_scan_build
+                || should_flip_local_join(join_type, compact_groups, l_est, r_est)
+                || should_flip_semi_join(join_type, filter, l_est, r_est)
             {
                 if let Some(flipped) = flip_join(
                     &p_left,
@@ -552,6 +573,26 @@ fn should_flip_local_join(
         && (flipped + left.est_rows * 8.0 + right.est_rows * 2.0) * 1.35 < current
 }
 
+/// A left semi join builds on its right input and probes with the preserved rows. A right
+/// semi join builds the preserved rows, marks matches while streaming the right input,
+/// and emits marked rows once. Reverse only when the right input has materially more
+/// rows and bytes, so the retained table is smaller despite carrying the left payload.
+const SEMI_BUILD_ROW_RATIO: f64 = 4.0;
+
+/// A residual predicate keeps the left orientation, where a probe row stops at its first
+/// qualifying pair and the build-side witness summary remains available.
+fn should_flip_semi_join(
+    join_type: JoinType,
+    filter: &Option<Expr>,
+    left: size::PlanSizeEstimate,
+    right: size::PlanSizeEstimate,
+) -> bool {
+    join_type == JoinType::LeftSemi
+        && filter.is_none()
+        && left.est_rows * SEMI_BUILD_ROW_RATIO < right.est_rows
+        && left.est_bytes < right.est_bytes
+}
+
 // A flipped join evaluates residuals against probe followed by build. Give colliding
 // names distinct internal slots, then restore the caller's exact positional schema.
 #[expect(
@@ -578,7 +619,9 @@ fn flip_join(
             .len()
             == s.len()
     };
-    if !unique(&ls) || !unique(&rs) || schema.len() != ls.len() + rs.len() {
+    let semi = kind == JoinType::LeftSemi;
+    let width = if semi { ls.len() } else { ls.len() + rs.len() };
+    if !unique(&ls) || !unique(&rs) || schema.len() != width {
         return None;
     }
     let mut probe_schema = rs.clone();
@@ -588,8 +631,10 @@ fn flip_join(
         .chain(&rs.fields)
         .map(|f| f.name.clone())
         .collect();
+    // Only a residual sees both inputs of a semi join, which outputs build columns.
+    let disjoint_names = !semi || filter.is_some();
     for (i, f) in probe_schema.fields.iter_mut().enumerate() {
-        if ls.index_of(&f.name).is_some() {
+        if disjoint_names && ls.index_of(&f.name).is_some() {
             let mut name = format!("__probe_{i}");
             while !taken.insert(name.clone()) {
                 name.push('_')
@@ -625,6 +670,21 @@ fn flip_join(
         Some(f) => Some(rename(f, &ls.merge(&rs), &restored)?),
         None => None,
     };
+    if semi {
+        // Each build row is emitted by the one table that owns it, so the caller keeps
+        // the build partitioned. The output is exactly the build columns.
+        return Some(PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(probe),
+            right: Box::new(left.clone()),
+            join_type: JoinType::RightSemi,
+            on,
+            null_equals_null: null_equals_null.to_vec(),
+            filter: residual,
+            schema: schema.clone(),
+            output_projection: Some((Vec::new(), (0..ls.len()).collect())),
+        });
+    }
     let join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: Box::new(probe),

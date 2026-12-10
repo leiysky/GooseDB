@@ -464,7 +464,7 @@ pub(super) fn keys(
                 let rs = right.schema();
                 if matches!(
                     join_type,
-                    JoinType::Inner | JoinType::LeftSemi | JoinType::Right
+                    JoinType::Inner | JoinType::LeftSemi | JoinType::Right | JoinType::RightSemi
                 ) {
                     for (i, (probe, _)) in on.iter().enumerate() {
                         if null_equals_null.get(i) == Some(&true) {
@@ -508,8 +508,10 @@ pub(super) fn keys(
                         columns.get(probe)?.clone()
                     })
                     .collect();
-                if matches!(join_type, JoinType::Full | JoinType::Right)
-                    || !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs)
+                if matches!(
+                    join_type,
+                    JoinType::Full | JoinType::Right | JoinType::RightSemi
+                ) || !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs)
                 {
                     columns.fill(None);
                 }

@@ -339,6 +339,16 @@ fn prune_join_node_outputs(
 
     let ls = left.schema();
     let rs = right.schema();
+    if join_type == JoinType::RightSemi {
+        // Output slots always name build columns, so lineage never resolves them to the probe.
+        let mut r_idxs = rs.required_indices(required);
+        if r_idxs.is_empty() && !rs.fields.is_empty() {
+            r_idxs.push(0);
+        }
+        *schema = Schema::new(r_idxs.iter().map(|&i| rs.field(i).clone()).collect());
+        *output_projection = Some((Vec::new(), r_idxs));
+        return;
+    }
     let mut l_idxs = ls.required_indices(required);
     let r_idxs = if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
         Vec::new()

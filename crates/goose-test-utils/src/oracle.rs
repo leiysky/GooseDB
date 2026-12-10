@@ -463,6 +463,7 @@ pub fn eval_oracle(
                             break;
                         }
                         JoinType::LeftAnti => break,
+                        JoinType::RightSemi => {}
                         JoinType::Single | JoinType::LeftMarkIn | JoinType::LeftMark => {
                             unreachable!()
                         }
@@ -495,6 +496,15 @@ pub fn eval_oracle(
                         out.push(row);
                     }
                 }
+            }
+            if *join_type == JoinType::RightSemi {
+                out.extend(
+                    r_rows
+                        .iter()
+                        .zip(&r_matched)
+                        .filter(|(_, &matched)| matched)
+                        .map(|(rr, _)| rr.clone()),
+                );
             }
             Ok(out)
         }

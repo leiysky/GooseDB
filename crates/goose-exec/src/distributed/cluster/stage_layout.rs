@@ -27,6 +27,7 @@ use super::TcpExecEnv;
 use super::SHARED_EXCHANGE;
 use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_join::emits_build_after_probe;
 use crate::planner::properties::distribution_from_children;
 use crate::planner::properties::Distribution;
 use crate::planner::properties::JoinAlignment;
@@ -350,10 +351,13 @@ impl Layouts {
                             left,
                             right,
                             on,
-                            !matches!(join_type, JoinType::Full | JoinType::Right),
+                            !emits_build_after_probe(*join_type),
                             matches!(
                                 join_type,
-                                JoinType::Inner | JoinType::Right | JoinType::Cross
+                                JoinType::Inner
+                                    | JoinType::Right
+                                    | JoinType::Cross
+                                    | JoinType::RightSemi
                             ),
                         ),
                         P::AsofJoin {

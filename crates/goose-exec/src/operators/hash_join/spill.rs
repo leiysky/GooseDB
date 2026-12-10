@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! 16-way radix-partitioned Grace Hash Join spill (`Inner`, `Left`, `Right`, `Full`,
-//! `LeftSemi`, `LeftAnti`) with recursive re-partitioning on skew up to `MAX_SPILL_DEPTH`.
+//! `LeftSemi`, `LeftAnti`, `RightSemi`) with recursive re-partitioning on skew up to
+//! `MAX_SPILL_DEPTH`.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
@@ -89,6 +90,7 @@ pub(crate) fn can_grace_spill(
                 | JoinType::Full
                 | JoinType::LeftSemi
                 | JoinType::LeftAnti
+                | JoinType::RightSemi
         )
     {
         return false;
@@ -982,10 +984,13 @@ fn chunked_join(
     use goose_vector::FlatVector;
     let left_only = matches!(params.join_type, JoinType::LeftSemi | JoinType::LeftAnti);
     let track = left_only || matches!(params.join_type, JoinType::Left | JoinType::Full);
+    // A right semi join marks build rows of the current chunk and emits them before the next.
     let kind = if left_only {
         JoinType::LeftSemi
     } else if matches!(params.join_type, JoinType::Right | JoinType::Full) {
         JoinType::Right
+    } else if params.join_type == JoinType::RightSemi {
+        JoinType::RightSemi
     } else {
         JoinType::Inner
     };
