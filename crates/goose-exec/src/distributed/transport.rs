@@ -437,8 +437,19 @@ impl TimeoutCache {
         stream: &mut TcpStream,
         header: FrameHeader,
     ) -> exn::Result<WireMessage, DistributedError> {
+        self.read_body_in(stream, header, None)
+    }
+
+    pub(super) fn read_body_in(
+        &mut self,
+        stream: &mut TcpStream,
+        header: FrameHeader,
+        receive_pool: Option<&Arc<crate::MemoryPool>>,
+    ) -> exn::Result<WireMessage, DistributedError> {
         let FrameHeader { len, tag, deadline } = header;
-        let pool = crate::ExecGlobalContext::current().receive_pool();
+        let pool = receive_pool
+            .cloned()
+            .unwrap_or_else(|| crate::ExecGlobalContext::current().receive_pool());
         let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
         if let Err(error) = charge.try_resize(len) {
             // Small control messages must still run when data has filled the pool.
@@ -483,8 +494,18 @@ impl TimeoutCache {
         max_bytes: usize,
         timeout: Duration,
     ) -> exn::Result<WireMessage, DistributedError> {
+        self.read_frame_bounded_in(stream, max_bytes, timeout, None)
+    }
+
+    pub(super) fn read_frame_bounded_in(
+        &mut self,
+        stream: &mut TcpStream,
+        max_bytes: usize,
+        timeout: Duration,
+        receive_pool: Option<&Arc<crate::MemoryPool>>,
+    ) -> exn::Result<WireMessage, DistributedError> {
         let frame = self.read_header(stream, max_bytes, timeout)?;
-        self.read_body(stream, frame)
+        self.read_body_in(stream, frame, receive_pool)
     }
 
     fn write_committed_chunks_vectored(
@@ -1133,8 +1154,10 @@ fn exchange_payload_typed(
     timeout: Duration,
     credit_scope: Option<u64>,
     output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    exchange_payload_typed_timed(addr, payload, timeout, credit_scope, output).map(|(msg, _)| msg)
+    exchange_payload_typed_timed(addr, payload, timeout, credit_scope, output, receive_pool)
+        .map(|(msg, _)| msg)
 }
 
 fn exchange_payload_typed_timed(
@@ -1143,11 +1166,13 @@ fn exchange_payload_typed_timed(
     timeout: Duration,
     credit_scope: Option<u64>,
     output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
     let (mut pooled, reused) = pool.checkout_with_status(addr, &scope)?;
+    let reply_pool = receive_pool.or_else(|| output.as_ref().map(|(_, pool)| pool));
     let since = Instant::now();
     let result = (|| {
         pooled
@@ -1157,10 +1182,11 @@ fn exchange_payload_typed_timed(
         loop {
             let reply = pooled
                 .timeouts
-                .read_frame_bounded(
+                .read_frame_bounded_in(
                     &mut pooled.stream,
                     MAX_FRAME_BYTES,
                     goose_vector::QueryDeadline::current().cap(timeout),
+                    reply_pool,
                 )
                 .map_err(|e| prefix_worker_error(addr, e))?;
             let WireMessage::StageResultBatch { bytes } = reply else {
@@ -1393,9 +1419,25 @@ pub fn send_rpc_typed(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage,
     send_rpc_typed_timed(addr, msg).map(|(reply, _)| reply)
 }
 
+pub(super) fn send_rpc_typed_in_pool(
+    addr: &str,
+    msg: &WireMessage,
+    receive_pool: &Arc<crate::MemoryPool>,
+) -> exn::Result<WireMessage, DistributedError> {
+    send_rpc_typed_timed_in_pool(addr, msg, Some(receive_pool)).map(|(reply, _)| reply)
+}
+
 pub(super) fn send_rpc_typed_timed(
     addr: &str,
     msg: &WireMessage,
+) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
+    send_rpc_typed_timed_in_pool(addr, msg, None)
+}
+
+fn send_rpc_typed_timed_in_pool(
+    addr: &str,
+    msg: &WireMessage,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     let cleanup = matches!(
         msg,
@@ -1419,7 +1461,7 @@ pub(super) fn send_rpc_typed_timed(
         WireMessage::ChargeScanBytes { job_id, .. } => Some(*job_id),
         _ => None,
     };
-    let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope);
+    let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, receive_pool);
     if result.is_err() && goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
         exn::bail!(DistributedError::new(
             goose_ir::ErrorCode::Cancelled,
@@ -1465,6 +1507,7 @@ pub(super) fn send_result_stage(
         STAGE_TIMEOUT,
         None,
         Some((output, pool)),
+        None,
     )?;
     unwrap_rpc_response(addr, reply)
 }
@@ -1475,7 +1518,7 @@ fn send_scoped_rpc_typed(
     timeout: Duration,
     credit_scope: Option<u64>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope).map(|(resp, _)| resp)
+    send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, None).map(|(resp, _)| resp)
 }
 
 fn send_scoped_rpc_typed_timed(
@@ -1483,6 +1526,7 @@ fn send_scoped_rpc_typed_timed(
     msg: &WireMessage,
     timeout: Duration,
     credit_scope: Option<u64>,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     let timeout = goose_vector::QueryDeadline::current().cap(timeout);
     if timeout.is_zero() {
@@ -1491,8 +1535,14 @@ fn send_scoped_rpc_typed_timed(
             "Query deadline expired"
         ));
     }
-    let (resp, timing) =
-        exchange_payload_typed_timed(addr, &msg.encode(), timeout, credit_scope, None)?;
+    let (resp, timing) = exchange_payload_typed_timed(
+        addr,
+        &msg.encode(),
+        timeout,
+        credit_scope,
+        None,
+        receive_pool,
+    )?;
     Ok((unwrap_rpc_response(addr, resp)?, timing))
 }
 
@@ -2342,8 +2392,9 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         let pool = crate::ExecGlobalContext::current().receive_pool();
+        let limit = pool.limit_bytes();
         let mut charge = crate::MemoryReservation::new(Some(pool), "test restore admission");
-        charge.try_resize(MAX_FRAME_BYTES - 128).unwrap();
+        charge.try_resize(limit - 128).unwrap();
         write_frame(
             &mut client,
             &WireMessage::RestoreExchangeChunks {
@@ -3023,5 +3074,62 @@ mod tests {
         ));
         assert_eq!(idle.len(), 1);
         assert_eq!(idle[0].3, 101);
+    }
+
+    #[test]
+    fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(1 << 30))
+            .build();
+        let _host = host.enter();
+        let process_pool = crate::ExecGlobalContext::current().receive_pool();
+        assert_eq!(process_pool.limit_bytes(), MAX_FRAME_BYTES);
+        let mut pinned = crate::MemoryReservation::new(Some(process_pool.clone()), "fill process");
+        pinned.try_resize(process_pool.limit_bytes()).unwrap();
+
+        let payload = vec![7u8; MAX_SPLIT_FRAME_BYTES + 1024];
+        let reply_msg = WireMessage::CommittedChunk {
+            bytes: super::super::protocol::ChunkPayload::from(payload.clone()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut tc = TimeoutCache::default();
+                let req = tc
+                    .read_frame_bounded(&mut stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
+                    .unwrap();
+                assert!(matches!(req, WireMessage::Ping { .. }));
+                tc.write_frame(&mut stream, &reply_msg).unwrap();
+            }
+        });
+
+        let query_pool = crate::MemoryPool::new(4 * MAX_FRAME_BYTES);
+        let got = send_rpc_typed_in_pool(&addr, &WireMessage::ping(), &query_pool).unwrap();
+        assert!(
+            matches!(got, WireMessage::CommittedChunk { bytes } if bytes.len() == payload.len())
+        );
+        assert_eq!(query_pool.reserved_bytes(), 0);
+
+        // Without the query pool, the same bulk reply is refused because process_pool is full.
+        let err = send_rpc_typed(&addr, &WireMessage::ping()).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        drop(pinned);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn process_receive_pool_scales_with_host_memory_up_to_four_frames() {
+        let host = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(16 << 30))
+            .build();
+        let _host = host.enter();
+        assert_eq!(
+            crate::ExecGlobalContext::current()
+                .receive_pool()
+                .limit_bytes(),
+            4 * MAX_FRAME_BYTES
+        );
     }
 }
