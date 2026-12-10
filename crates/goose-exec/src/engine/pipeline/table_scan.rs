@@ -484,14 +484,10 @@ pub(super) fn run_table_source<'a>(
                             budget.plan_splits(1);
                             (morsel, input)
                         };
-                        if let Some((sig, obs)) = morsel.pending_io_signal() {
-                            state.blocked =
-                                Some(DriverBlock::ScanIo(Some(DriverTicket::from_io(sig, obs))));
-                            *pending = Some((morsel, input));
-                            return Ok(true);
-                        }
-                        if morsel.waiting_for_io() {
-                            state.blocked = Some(DriverBlock::ScanIo(None));
+                        if let goose_vector::MorselIoState::Pending(sig) = morsel.io_state() {
+                            state.blocked = Some(DriverBlock::ScanIo(
+                                sig.map(|(s, o)| DriverTicket::from_io(s, o)),
+                            ));
                             *pending = Some((morsel, input));
                             return Ok(true);
                         }
@@ -552,13 +548,10 @@ pub(super) fn run_table_source<'a>(
                         return Ok(false);
                     };
                     ctx.check_cancelled()?;
-                    if let Some((sig, obs)) = front.pending_io_signal() {
-                        state.blocked =
-                            Some(DriverBlock::ScanIo(Some(DriverTicket::from_io(sig, obs))));
-                        return Ok(true);
-                    }
-                    if front.waiting_for_io() {
-                        state.blocked = Some(DriverBlock::ScanIo(None));
+                    if let goose_vector::MorselIoState::Pending(sig) = front.io_state() {
+                        state.blocked = Some(DriverBlock::ScanIo(
+                            sig.map(|(s, o)| DriverTicket::from_io(s, o)),
+                        ));
                         return Ok(true);
                     }
                     let morsel = queue.pop_front().expect("checked front");
@@ -608,7 +601,7 @@ pub(super) fn run_table_source<'a>(
          -> exn::Result<ClaimedSplit, ExecError> {
             use std::sync::atomic::Ordering;
             let started = Instant::now();
-            let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.pending_io_signal());
+            let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.io_state());
             source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
             let (mut morsel, mut prepaid) = match next {
                 ReadyPop::Ready(pair) => pair,
@@ -729,20 +722,13 @@ pub(super) fn run_table_source<'a>(
                             }
                         };
 
-                    if let Some((sig, obs)) = morsel.pending_io_signal() {
+                    if let goose_vector::MorselIoState::Pending(sig) = morsel.io_state() {
                         if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
                             p.discard(h);
                         }
-                        state.blocked =
-                            Some(DriverBlock::ScanIo(Some(DriverTicket::from_io(sig, obs))));
-                        *pending = Some((morsel, prepaid));
-                        return Ok(true);
-                    }
-                    if morsel.waiting_for_io() {
-                        if let (Some(p), Some(h)) = (&mut guard.prefetcher, prefetched_handle) {
-                            p.discard(h);
-                        }
-                        state.blocked = Some(DriverBlock::ScanIo(None));
+                        state.blocked = Some(DriverBlock::ScanIo(
+                            sig.map(|(s, o)| DriverTicket::from_io(s, o)),
+                        ));
                         *pending = Some((morsel, prepaid));
                         return Ok(true);
                     }

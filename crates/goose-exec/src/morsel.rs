@@ -22,6 +22,7 @@ use crossbeam_deque::Steal;
 use crossbeam_deque::Stealer;
 use crossbeam_deque::Worker;
 use goose_vector::IoWakeSignal;
+use goose_vector::MorselIoState;
 use parking_lot::Mutex;
 
 use crate::pool::DriverTicket;
@@ -149,21 +150,22 @@ impl<T: Send> MorselDispatcher<T> {
         None
     }
 
-    /// Pops the next ready morsel (`pending_signal(&item).is_none()`), bypassing any head-of-line
-    /// in-flight morsels to steal already-resident morsels from `deferred`, `local`, `injector`,
-    /// or peer queues. When every remaining morsel is still in flight, parks them unpinned in
-    /// `deferred` and returns [`ReadyPop::Blocked`] with an event-driven [`DriverTicket`].
+    /// Pops the next ready morsel (`matches!(io_state(&item), MorselIoState::Ready)`), bypassing
+    /// any head-of-line in-flight morsels to steal already-resident morsels from `deferred`,
+    /// `local`, `injector`, or peer queues. When every remaining morsel is still in flight, parks
+    /// them unpinned in `deferred` and returns [`ReadyPop::Blocked`] with an event-driven
+    /// [`DriverTicket`] (or `None` when a custom source uses unnotified readiness polling).
     pub fn pop_ready(
         &self,
         local: &Worker<T>,
         driver_id: usize,
-        mut pending_signal: impl FnMut(&T) -> Option<(Arc<dyn IoWakeSignal>, u64)>,
+        mut io_state: impl FnMut(&T) -> MorselIoState,
     ) -> ReadyPop<T> {
         if self.has_deferred.load(Ordering::Acquire) {
             let mut deferred = self.deferred.lock();
             if let Some(idx) = deferred
                 .iter()
-                .position(|item| pending_signal(item).is_none())
+                .position(|item| matches!(io_state(item), MorselIoState::Ready))
             {
                 let ready = deferred.remove(idx).expect("checked index");
                 if deferred.is_empty() {
@@ -177,7 +179,7 @@ impl<T: Send> MorselDispatcher<T> {
         let mut saw_inflight = false;
 
         while let Some(item) = local.pop() {
-            if pending_signal(&item).is_none() {
+            if matches!(io_state(&item), MorselIoState::Ready) {
                 self.stash_deferred(still_inflight);
                 return ReadyPop::Ready(item);
             }
@@ -192,7 +194,7 @@ impl<T: Send> MorselDispatcher<T> {
             loop {
                 match self.injector.steal_batch_and_pop(local) {
                     Steal::Success(item) => {
-                        if pending_signal(&item).is_none() {
+                        if matches!(io_state(&item), MorselIoState::Ready) {
                             return ReadyPop::Ready(item);
                         }
                         still_inflight.push(item);
@@ -218,7 +220,7 @@ impl<T: Send> MorselDispatcher<T> {
                         }
                     }
                     if let Some(item) = stole {
-                        if pending_signal(&item).is_none() {
+                        if matches!(io_state(&item), MorselIoState::Ready) {
                             return ReadyPop::Ready(item);
                         }
                         still_inflight.push(item);
@@ -227,7 +229,7 @@ impl<T: Send> MorselDispatcher<T> {
                 }
             }
             while let Some(item) = local.pop() {
-                if pending_signal(&item).is_none() {
+                if matches!(io_state(&item), MorselIoState::Ready) {
                     self.stash_deferred(still_inflight);
                     return ReadyPop::Ready(item);
                 }
@@ -240,7 +242,7 @@ impl<T: Send> MorselDispatcher<T> {
         loop {
             match self.injector.steal() {
                 Steal::Success(item) => {
-                    if pending_signal(&item).is_none() {
+                    if matches!(io_state(&item), MorselIoState::Ready) {
                         self.stash_deferred(still_inflight);
                         return ReadyPop::Ready(item);
                     }
@@ -256,7 +258,7 @@ impl<T: Send> MorselDispatcher<T> {
             loop {
                 match self.stealers[peer].steal() {
                     Steal::Success(item) => {
-                        if pending_signal(&item).is_none() {
+                        if matches!(io_state(&item), MorselIoState::Ready) {
                             self.stash_deferred(still_inflight);
                             return ReadyPop::Ready(item);
                         }
@@ -279,26 +281,41 @@ impl<T: Send> MorselDispatcher<T> {
             return ReadyPop::Empty;
         }
         self.has_deferred.store(true, Ordering::Release);
-        // Re-check under the lock in case an in-flight slot completed during peer probing.
-        if let Some(idx) = deferred
-            .iter()
-            .position(|item| pending_signal(item).is_none())
-        {
+        // Re-check under the lock in case an in-flight slot completed during peer probing,
+        // while collecting distinct wake signals across every remaining pending item.
+        let mut unique_signals: Vec<(Arc<dyn IoWakeSignal>, u64)> = Vec::new();
+        let mut saw_unnotified = false;
+        let mut ready_idx = None;
+        for (idx, item) in deferred.iter().enumerate() {
+            match io_state(item) {
+                MorselIoState::Ready => {
+                    ready_idx = Some(idx);
+                    break;
+                }
+                MorselIoState::Pending(Some((sig, obs))) => {
+                    let addr = Arc::as_ptr(&sig) as *const () as usize;
+                    if !unique_signals
+                        .iter()
+                        .any(|(existing, _)| Arc::as_ptr(existing) as *const () as usize == addr)
+                    {
+                        unique_signals.push((sig, obs));
+                    }
+                }
+                MorselIoState::Pending(None) => {
+                    saw_unnotified = true;
+                }
+            }
+        }
+        if let Some(idx) = ready_idx {
             let ready = deferred.remove(idx).expect("checked index");
             if deferred.is_empty() {
                 self.has_deferred.store(false, Ordering::Release);
             }
             return ReadyPop::Ready(ready);
         }
-        let mut unique_signals: Vec<(Arc<dyn IoWakeSignal>, u64)> = Vec::new();
-        for (sig, obs) in deferred.iter().filter_map(pending_signal) {
-            let addr = Arc::as_ptr(&sig) as *const () as usize;
-            if !unique_signals
-                .iter()
-                .any(|(existing, _)| Arc::as_ptr(existing) as *const () as usize == addr)
-            {
-                unique_signals.push((sig, obs));
-            }
+        if saw_unnotified {
+            // An unnotified pending split requires the shorter 2ms fallback poll interval.
+            return ReadyPop::Blocked(None);
         }
         let ticket = match unique_signals.len() {
             0 => None,
@@ -402,12 +419,14 @@ mod tests {
         let w1 = dispatcher.take_worker(1);
 
         let check = |item: &u32| {
-            inflight.lock().contains(item).then(|| {
-                (
+            if inflight.lock().contains(item) {
+                MorselIoState::Pending(Some((
                     Arc::clone(&signal) as Arc<dyn IoWakeSignal>,
                     signal.generation(),
-                )
-            })
+                )))
+            } else {
+                MorselIoState::Ready
+            }
         };
 
         // Driver 0 owns [0, 1, 2]; Driver 1 owns [3, 4, 5].
@@ -472,35 +491,44 @@ mod tests {
         let dispatcher = MorselDispatcher::new(0..2_u32, 1);
 
         let check = |item: &u32| match *item {
-            0 => Some((
+            0 => MorselIoState::Pending(Some((
                 Arc::clone(&sig_slow) as Arc<dyn IoWakeSignal>,
                 sig_slow.generation(),
-            )),
-            1 if !fast_ready.load(Ordering::Acquire) => Some((
+            ))),
+            1 if !fast_ready.load(Ordering::Acquire) => MorselIoState::Pending(Some((
                 Arc::clone(&sig_fast) as Arc<dyn IoWakeSignal>,
                 sig_fast.generation(),
-            )),
-            _ => None,
+            ))),
+            _ => MorselIoState::Ready,
         };
 
         let pool = MorselThreadPool::for_worker(1);
         let claimed = Mutex::new(Vec::new());
-        let parked_once = AtomicBool::new(false);
 
         std::thread::scope(|s| {
+            let sig_slow_bg = Arc::clone(&sig_slow);
             let sig_fast_bg = Arc::clone(&sig_fast);
             let fast_ready_ref = &fast_ready;
-            let parked_ref = &parked_once;
             s.spawn(move || {
-                while !parked_ref.load(Ordering::Acquire) {
+                // Deterministically wait until MorselThreadPool has actually parked the driver
+                // and subscribed PoolIoWaker onto BOTH distinct deferred signals.
+                let deadline = fastant::Instant::now() + Duration::from_secs(5);
+                while sig_slow_bg.wakers.lock().is_empty() || sig_fast_bg.wakers.lock().is_empty() {
+                    assert!(
+                        fastant::Instant::now() < deadline,
+                        "pool did not subscribe to both distinct deferred signals"
+                    );
                     std::thread::yield_now();
                 }
-                std::thread::sleep(Duration::from_millis(3));
+                assert_eq!(sig_slow_bg.wakers.lock().len(), 1);
+                assert_eq!(sig_fast_bg.wakers.lock().len(), 1);
+
+                // Fire ONLY the second deferred signal (`sig_fast`) while `sig_slow` stays
+                // untouched.
                 fast_ready_ref.store(true, Ordering::Release);
                 sig_fast_bg.bump();
             });
 
-            let t0 = fastant::Instant::now();
             pool.scope_quanta(
                 1,
                 &|d| dispatcher.take_worker(d),
@@ -510,20 +538,14 @@ mod tests {
                         QuantumStep::Done
                     }
                     ReadyPop::Blocked(ticket) => {
-                        parked_once.store(true, Ordering::Release);
                         QuantumStep::Blocked(local, DriverBlock::ScanIo(ticket))
                     }
                     ReadyPop::Empty => QuantumStep::Done,
                 },
             );
-            let elapsed = t0.elapsed();
             assert_eq!(*claimed.lock(), vec![1]);
-            // Must wake immediately on sig_fast (~3ms) rather than waiting for the 50ms
-            // CANCELLATION_RECHECK fallback timer because item 0's sig_slow never fired.
-            assert!(
-                elapsed < Duration::from_millis(35),
-                "expected event-driven wakeup from second deferred signal, took {elapsed:?}"
-            );
+            assert_eq!(sig_slow.generation(), 0);
+            assert_eq!(sig_fast.generation(), 1);
         });
     }
 }

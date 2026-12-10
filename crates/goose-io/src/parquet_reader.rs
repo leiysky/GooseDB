@@ -393,6 +393,10 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
         self.inner.waiting_for_io()
     }
 
+    fn io_state(&self) -> goose_vector::MorselIoState {
+        self.inner.io_state()
+    }
+
     fn estimated_rows(&self) -> usize {
         self.inner.num_rows
     }

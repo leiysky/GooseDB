@@ -155,6 +155,7 @@ pub use source::MemoryMorsel;
 pub use source::MemoryTableSource;
 pub use source::MorselBatchCursor;
 pub use source::MorselCursor;
+pub use source::MorselIoState;
 pub use source::MorselPoll;
 pub use source::ScanMorsels;
 pub use source::ScanPlanStats;
