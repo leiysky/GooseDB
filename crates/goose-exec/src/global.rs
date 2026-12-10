@@ -77,7 +77,14 @@ impl ExecGlobalContext {
 
     pub(crate) fn receive_pool(&self) -> Arc<crate::MemoryPool> {
         self.receive_pool
-            .get_or_init(|| crate::MemoryPool::new(crate::distributed::transport::MAX_FRAME_BYTES))
+            .get_or_init(|| {
+                let min_cap = crate::distributed::transport::MAX_FRAME_BYTES;
+                let max_cap = min_cap.saturating_mul(4);
+                let cap = GlobalContext::current()
+                    .memory_capacity_bytes()
+                    .map_or(min_cap, |bytes| (bytes / 8).clamp(min_cap, max_cap));
+                crate::MemoryPool::new(cap)
+            })
             .clone()
     }
 

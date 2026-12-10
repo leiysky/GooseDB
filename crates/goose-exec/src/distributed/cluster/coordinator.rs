@@ -58,6 +58,7 @@ use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::shuffle::DIRECT_BLOOM_MIN_WORDS;
 use crate::distributed::transport::send_rpc_typed;
+use crate::distributed::transport::send_rpc_typed_in_pool;
 use crate::distributed::transport::spawn_rpc;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
@@ -654,7 +655,7 @@ fn send_stage_rpc(
             output,
             env.stages.coordinator_pool.clone(),
         ),
-        _ => send_rpc_typed(addr, msg),
+        _ => send_rpc_typed_in_pool(addr, msg, &env.stages.coordinator_pool),
     };
     let resp = match response {
         Ok(reply) => reply,
@@ -685,7 +686,7 @@ fn send_stage_rpc(
                     Err(e) => return Err(DistributedError::from_io_value(&e)),
                 }
             } else {
-                match send_rpc_typed(
+                match send_rpc_typed_in_pool(
                     addr,
                     &WireMessage::ReadCommittedChunk {
                         route: None,
@@ -695,6 +696,7 @@ fn send_stage_rpc(
                         seq: 0,
                         feedback: None,
                     },
+                    &env.stages.coordinator_pool,
                 ) {
                     Ok(WireMessage::CommittedChunk { bytes }) => Some(bytes),
                     _ => None,
