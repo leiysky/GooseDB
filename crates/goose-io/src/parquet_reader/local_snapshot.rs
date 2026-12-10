@@ -59,9 +59,9 @@ struct Snapshot {
     source: Arc<ParquetTableSource>,
 }
 
-pub(super) const MAX_FILES: usize = 64;
+pub(super) const MAX_FILES: usize = 1024;
 const MAX_ENTRIES: usize = 16;
-const MAX_METADATA_BYTES: usize = 8 << 20;
+const MAX_METADATA_BYTES: usize = 64 << 20;
 
 impl ParquetListing {
     fn local_versions(&self) -> Option<Vec<(u64, u64)>> {

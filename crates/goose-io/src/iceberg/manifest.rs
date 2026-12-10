@@ -805,6 +805,41 @@ pub(crate) fn read_manifest_file_at(
     }
 }
 
+pub(crate) async fn fetch_snapshot_manifest_bytes_async(
+    store: &std::sync::Arc<dyn crate::ObjectStore>,
+    key: &str,
+    expected_bytes: Option<usize>,
+) -> exn::Result<bytes::Bytes, IoError> {
+    match expected_bytes {
+        Some(size) => {
+            let bytes =
+                crate::object_store::admitted_range_async(store.as_ref(), key, 0, size).await?;
+            if bytes.len() != size {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg manifest {key} is {} bytes, but the manifest list records {size}",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes)
+        }
+        None => crate::object_store::admitted_hot_bytes_async(store.as_ref(), key).await,
+    }
+}
+
+pub(crate) fn parse_snapshot_manifest_bytes(
+    bytes: &[u8],
+    key: &str,
+    manifest: &ManifestListEntry,
+    check_entry_count: bool,
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    let mut entries = parse_manifest_file_reader(bytes, key)?;
+    if check_entry_count {
+        check_manifest_entry_count(key, manifest, &entries)?;
+    }
+    resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
+    Ok(entries)
+}
+
 pub(crate) fn read_snapshot_manifest_at(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,

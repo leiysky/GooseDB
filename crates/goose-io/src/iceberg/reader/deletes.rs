@@ -27,6 +27,8 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use parquet::file::reader::FileReader;
+use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
 
 use super::eq_delete_applies;
@@ -39,14 +41,20 @@ use super::pos_delete_applies;
 use super::IcebergTableSource;
 use super::TrackedFile;
 use crate::error::IoError;
+use crate::iceberg::deletion_vector::decode_puffin_dv_blob;
+use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
+use crate::object_store::admitted_hot_bytes_async;
+use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::parquet_reader::decode_rg_column_slice;
 use crate::parquet_reader::map_parquet_type;
+use crate::prefetch::ObjectStoreScanMode;
 
 pub(super) type PosDeleteMap = HashMap<String, Arc<RoaringTreemap>>;
 pub(super) type EqDeleteMap = HashMap<String, Arc<Vec<Arc<EqualityDeleteSet>>>>;
@@ -133,6 +141,165 @@ impl EqKeyValue {
             ScalarValue::UInt64(n) => Self::Integer(i128::from(*n)),
             ScalarValue::Variant(v) => Self::Variant(v.clone()),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalPartitionValue {
+    None,
+    Int64(i64),
+    Float64(u64),
+    Other(EqKeyValue),
+}
+
+impl CanonicalPartitionValue {
+    fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {
+        match value {
+            None => Self::None,
+            Some(ScalarValue::Int32(n)) => Self::Int64(i64::from(*n)),
+            Some(ScalarValue::Int64(n)) => Self::Int64(*n),
+            Some(ScalarValue::Float32(f)) => Self::Float64(canonical_f64_bits(f64::from(*f))),
+            Some(ScalarValue::Float64(f)) => Self::Float64(canonical_f64_bits(*f)),
+            Some(other) => Self::Other(EqKeyValue::from_scalar(other)),
+        }
+    }
+}
+
+type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
+
+fn partition_bucket_key(
+    spec_id: i32,
+    partition: &HashMap<String, Option<ScalarValue>>,
+) -> PartitionBucketKey {
+    let mut fields: Vec<(String, CanonicalPartitionValue)> = partition
+        .iter()
+        .map(|(k, v)| (k.clone(), CanonicalPartitionValue::from_opt_scalar(v)))
+        .collect();
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    (spec_id, fields)
+}
+
+/// Partition- and sequence-number-indexed lookup over surviving data files so
+/// matching `D` delete files against `F` surviving data files runs in `O(D + F)`
+/// instead of `O(D * F)`.
+pub(super) struct SurvivingDataIndex<'a> {
+    files: &'a [(String, &'a TrackedFile)],
+    by_spec_partition: HashMap<PartitionBucketKey, Vec<usize>>,
+    by_spec: HashMap<i32, Vec<usize>>,
+    all_by_seq: Vec<usize>,
+}
+
+impl<'a> SurvivingDataIndex<'a> {
+    pub(super) fn new(files: &'a [(String, &'a TrackedFile)]) -> Self {
+        let mut by_spec_partition: HashMap<PartitionBucketKey, Vec<usize>> = HashMap::new();
+        let mut by_spec: HashMap<i32, Vec<usize>> = HashMap::new();
+        let mut all_by_seq: Vec<usize> = (0..files.len()).collect();
+
+        for (idx, (_, tracked)) in files.iter().enumerate() {
+            by_spec_partition
+                .entry(partition_bucket_key(
+                    tracked.spec_id,
+                    &tracked.file.partition,
+                ))
+                .or_default()
+                .push(idx);
+            by_spec.entry(tracked.spec_id).or_default().push(idx);
+        }
+
+        let sort_by_seq = |indices: &mut [usize]| {
+            indices.sort_unstable_by_key(|&idx| files[idx].1.sequence_number);
+        };
+        sort_by_seq(&mut all_by_seq);
+        for indices in by_spec_partition.values_mut() {
+            sort_by_seq(indices);
+        }
+        for indices in by_spec.values_mut() {
+            sort_by_seq(indices);
+        }
+
+        Self {
+            files,
+            by_spec_partition,
+            by_spec,
+            all_by_seq,
+        }
+    }
+
+    pub(super) fn any_pos_delete_applies(
+        &self,
+        delete: &TrackedFile,
+        excluded_keys: Option<&HashSet<String>>,
+    ) -> bool {
+        let candidates = if delete.legacy_mixed_manifest {
+            self.by_spec.get(&delete.spec_id).map(Vec::as_slice)
+        } else {
+            self.by_spec_partition
+                .get(&partition_bucket_key(
+                    delete.spec_id,
+                    &delete.file.partition,
+                ))
+                .map(Vec::as_slice)
+        };
+        let Some(candidates) = candidates else {
+            return false;
+        };
+        let end = candidates
+            .partition_point(|&idx| self.files[idx].1.sequence_number <= delete.sequence_number);
+        candidates[..end].iter().any(|&idx| {
+            let (ref key, data) = self.files[idx];
+            excluded_keys.is_none_or(|excluded| !excluded.contains(key))
+                && pos_delete_applies(delete, data)
+        })
+    }
+
+    fn eq_delete_candidates(
+        &self,
+        delete: &TrackedFile,
+        partition_specs: &HashMap<i32, PartitionSpec>,
+    ) -> &[usize] {
+        let delete_unpartitioned = partition_specs.get(&delete.spec_id).is_none_or(|spec| {
+            spec.fields
+                .iter()
+                .all(|field| field.transform.eq_ignore_ascii_case("void"))
+        });
+        let bucket = if delete_unpartitioned {
+            Some(self.all_by_seq.as_slice())
+        } else {
+            self.by_spec_partition
+                .get(&partition_bucket_key(
+                    delete.spec_id,
+                    &delete.file.partition,
+                ))
+                .map(Vec::as_slice)
+        };
+        let Some(bucket) = bucket else {
+            return &[];
+        };
+        let end = bucket
+            .partition_point(|&idx| self.files[idx].1.sequence_number < delete.sequence_number);
+        &bucket[..end]
+    }
+
+    pub(super) fn any_eq_delete_applies(
+        &self,
+        delete: &TrackedFile,
+        partition_specs: &HashMap<i32, PartitionSpec>,
+    ) -> bool {
+        self.eq_delete_candidates(delete, partition_specs)
+            .iter()
+            .any(|&idx| eq_delete_applies(delete, self.files[idx].1, partition_specs))
+    }
+
+    pub(super) fn matching_eq_delete_keys(
+        &self,
+        delete: &TrackedFile,
+        partition_specs: &HashMap<i32, PartitionSpec>,
+    ) -> Vec<String> {
+        self.eq_delete_candidates(delete, partition_specs)
+            .iter()
+            .filter(|&&idx| eq_delete_applies(delete, self.files[idx].1, partition_specs))
+            .map(|&idx| self.files[idx].0.clone())
+            .collect()
     }
 }
 
@@ -250,6 +417,7 @@ impl IcebergTableSource {
             .iter()
             .map(|(k, tf)| (k.as_str(), *tf))
             .collect();
+        let data_index = SurvivingDataIndex::new(surviving_data);
 
         // 1. Resolve Puffin DVs and positional delete Parquet files lazily.
         let mut pos_map: HashMap<String, RoaringTreemap> = HashMap::new();
@@ -259,6 +427,9 @@ impl IcebergTableSource {
                 || entry.file.content_offset.is_some()
         };
 
+        // Pre-validate and batch-prefetch Puffin DVs concurrently when backed by an ObjectStore.
+        let mut applicable_dvs: Vec<(&TrackedFile, &TrackedFile, String, String, i64, i64)> =
+            Vec::new();
         for delete in candidate_pos.iter().filter(|entry| is_vector(entry)) {
             let df = &delete.file;
             let target = df.referenced_data_file.as_deref().ok_or_else(|| {
@@ -283,6 +454,12 @@ impl IcebergTableSource {
                 Some(&self.table_location),
                 &df.file_path,
             );
+            applicable_dvs.push((delete, data, target_key, dv_key, offset, size));
+        }
+        self.prefetch_puffin_dvs(&applicable_dvs)?;
+
+        for (delete, data, target_key, dv_key, offset, size) in applicable_dvs {
+            let df = &delete.file;
             let positions = self.load_puffin_dv_cached(&dv_key, offset, size)?;
             if positions.len() as i64 != df.record_count
                 || positions
@@ -301,6 +478,7 @@ impl IcebergTableSource {
             pos_map.insert(target_key, (*positions).clone());
         }
 
+        let mut applicable_pos_files: Vec<(&TrackedFile, Option<String>, String)> = Vec::new();
         for delete in candidate_pos.iter().filter(|entry| !is_vector(entry)) {
             let df = &delete.file;
             let referenced = df
@@ -315,10 +493,7 @@ impl IcebergTableSource {
                 {
                     continue;
                 }
-            } else if !surviving_data
-                .iter()
-                .any(|(k, data)| !vector_files.contains(k) && pos_delete_applies(delete, data))
-            {
+            } else if !data_index.any_pos_delete_applies(delete, Some(&vector_files)) {
                 continue;
             }
 
@@ -327,6 +502,11 @@ impl IcebergTableSource {
                 Some(&self.table_location),
                 &df.file_path,
             );
+            applicable_pos_files.push((delete, referenced, del_key));
+        }
+        self.prefetch_pos_delete_parquets(&applicable_pos_files)?;
+
+        for (delete, referenced, del_key) in applicable_pos_files {
             let per_file = self.load_pos_delete_parquet_cached(&del_key)?;
             for (target_key, bitmap) in per_file.iter() {
                 if vector_files.contains(target_key)
@@ -352,7 +532,7 @@ impl IcebergTableSource {
         }
 
         // 2. Resolve equality delete Parquet files lazily.
-        let mut eq_per_file: HashMap<String, Vec<Arc<EqualityDeleteSet>>> = HashMap::new();
+        let mut applicable_eq_files: Vec<(&TrackedFile, Vec<String>, String)> = Vec::new();
         for delete in &candidate_eq {
             let df = &delete.file;
             if df.equality_ids.is_empty() {
@@ -361,11 +541,7 @@ impl IcebergTableSource {
                     df.file_path
                 ))));
             }
-            let matching_keys: Vec<String> = surviving_data
-                .iter()
-                .filter(|(_, data)| eq_delete_applies(delete, data, &self.partition_specs))
-                .map(|(k, _)| k.clone())
-                .collect();
+            let matching_keys = data_index.matching_eq_delete_keys(delete, &self.partition_specs);
             if matching_keys.is_empty() {
                 continue;
             }
@@ -374,7 +550,13 @@ impl IcebergTableSource {
                 Some(&self.table_location),
                 &df.file_path,
             );
-            let eq_set = self.load_eq_delete_parquet_cached(&del_key, &df.equality_ids)?;
+            applicable_eq_files.push((delete, matching_keys, del_key));
+        }
+        self.prefetch_eq_delete_parquets(&applicable_eq_files)?;
+
+        let mut eq_per_file: HashMap<String, Vec<Arc<EqualityDeleteSet>>> = HashMap::new();
+        for (delete, matching_keys, del_key) in applicable_eq_files {
+            let eq_set = self.load_eq_delete_parquet_cached(&del_key, &delete.file.equality_ids)?;
             if !eq_set.is_empty() {
                 for key in matching_keys {
                     eq_per_file
@@ -391,6 +573,277 @@ impl IcebergTableSource {
                 .into_iter()
                 .map(|(k, v)| (k, Arc::new(v)))
                 .collect(),
+        })
+    }
+
+    fn delete_io_concurrency(&self) -> usize {
+        match self.object_store_opts.mode {
+            ObjectStoreScanMode::NaiveSerial => 1,
+            _ => self.object_store_opts.io_concurrency.max(1),
+        }
+    }
+
+    fn prefetch_puffin_dvs(
+        &self,
+        dvs: &[(&TrackedFile, &TrackedFile, String, String, i64, i64)],
+    ) -> exn::Result<(), IoError> {
+        let Some(ref store) = self.store else {
+            return Ok(());
+        };
+        let width = self.delete_io_concurrency();
+        if width <= 1 || dvs.len() <= 1 {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let uncached: Vec<(String, i64, i64)> = {
+            let guard = self.delete_cache.read();
+            dvs.iter()
+                .filter_map(|(_, _, _, dv_key, offset, size)| {
+                    let key = (dv_key.clone(), *offset, *size);
+                    (!guard.dv_bitmaps.contains_key(&key) && seen.insert(key.clone()))
+                        .then_some(key)
+                })
+                .collect()
+        };
+        if uncached.len() <= 1 {
+            return Ok(());
+        }
+        let decoded = run_interleaved_fetch_decode(
+            store,
+            uncached,
+            width,
+            |store, (dv_key, offset, size)| {
+                Box::pin(fetch_puffin_dv_blob_async(store, dv_key, *offset, *size))
+            },
+            |key, blob| Ok((key.clone(), Arc::new(decode_puffin_dv_blob(&blob)?))),
+        )?;
+        let mut guard = self.delete_cache.write();
+        for (key, bm) in decoded {
+            if let std::collections::hash_map::Entry::Vacant(slot) = guard.dv_bitmaps.entry(key) {
+                slot.insert(bm);
+                self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn prefetch_pos_delete_parquets(
+        &self,
+        files: &[(&TrackedFile, Option<String>, String)],
+    ) -> exn::Result<(), IoError> {
+        let Some(ref store) = self.store else {
+            return Ok(());
+        };
+        let width = self.delete_io_concurrency();
+        if width <= 1 || files.len() <= 1 {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let uncached: Vec<String> = {
+            let guard = self.delete_cache.read();
+            files
+                .iter()
+                .filter(|(_, _, del_key)| {
+                    !guard.pos_delete_files.contains_key(del_key) && seen.insert(del_key.clone())
+                })
+                .map(|(_, _, del_key)| del_key.clone())
+                .collect()
+        };
+        if uncached.len() <= 1 {
+            return Ok(());
+        }
+        let decoded = run_interleaved_fetch_decode(
+            store,
+            uncached,
+            width,
+            |store, del_key| Box::pin(admitted_hot_bytes_async(store.as_ref(), del_key)),
+            |del_key, bytes| {
+                let reader = SerializedFileReader::new(bytes)
+                    .map_err(crate::object_store::parquet_error_to_io)?;
+                let per_file = self.decode_pos_delete_reader(&reader)?;
+                Ok((del_key.clone(), Arc::new(per_file)))
+            },
+        )?;
+        let mut guard = self.delete_cache.write();
+        for (key, map) in decoded {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                guard.pos_delete_files.entry(key)
+            {
+                slot.insert(map);
+                self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn prefetch_eq_delete_parquets(
+        &self,
+        files: &[(&TrackedFile, Vec<String>, String)],
+    ) -> exn::Result<(), IoError> {
+        let Some(ref store) = self.store else {
+            return Ok(());
+        };
+        let width = self.delete_io_concurrency();
+        if width <= 1 || files.len() <= 1 {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let uncached: Vec<(String, Vec<i32>)> = {
+            let guard = self.delete_cache.read();
+            files
+                .iter()
+                .filter_map(|(delete, _, del_key)| {
+                    let key = (del_key.clone(), delete.file.equality_ids.clone());
+                    (!guard.eq_delete_files.contains_key(&key) && seen.insert(key.clone()))
+                        .then_some(key)
+                })
+                .collect()
+        };
+        if uncached.len() <= 1 {
+            return Ok(());
+        }
+        let decoded = run_interleaved_fetch_decode(
+            store,
+            uncached,
+            width,
+            |store, (del_key, _)| Box::pin(admitted_hot_bytes_async(store.as_ref(), del_key)),
+            |(del_key, equality_ids), bytes| {
+                let reader = SerializedFileReader::new(bytes)
+                    .map_err(crate::object_store::parquet_error_to_io)?;
+                let eq_set = self.decode_eq_delete_reader(&reader, del_key, equality_ids)?;
+                Ok(((del_key.clone(), equality_ids.clone()), Arc::new(eq_set)))
+            },
+        )?;
+        let mut guard = self.delete_cache.write();
+        for (key, eq_set) in decoded {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                guard.eq_delete_files.entry(key)
+            {
+                slot.insert(eq_set);
+                self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_pos_delete_reader<R: FileReader>(
+        &self,
+        reader: &R,
+    ) -> exn::Result<HashMap<String, RoaringTreemap>, IoError> {
+        let meta = reader.metadata();
+        let pq_cols = meta.file_metadata().schema_descr().columns();
+        let fp_idx = find_parquet_col(pq_cols, POS_DELETE_FILE_PATH_FIELD_ID, "file_path")
+            .ok_or_else(|| {
+                IoError::internal("Positional delete file missing 'file_path' column")
+            })?;
+        let pos_idx = find_parquet_col(pq_cols, POS_DELETE_POS_FIELD_ID, "pos")
+            .ok_or_else(|| IoError::internal("Positional delete file missing 'pos' column"))?;
+
+        // Hoist file_path normalization out of the per-row loop by caching the last raw string
+        // run (Iceberg v2 positional delete files are sorted by `(file_path, pos)`).
+        let mut per_file: HashMap<String, RoaringTreemap> = HashMap::new();
+        let mut last_raw_fp: Option<(String, String)> = None;
+
+        for rg_idx in 0..meta.num_row_groups() {
+            let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
+            if rg_rows == 0 {
+                continue;
+            }
+            let rg_reader = reader
+                .get_row_group(rg_idx)
+                .map_err(crate::object_store::parquet_error_to_io)?;
+            let fp_vec =
+                decode_rg_column_slice(rg_reader.as_ref(), fp_idx, &DataType::Utf8, 0, rg_rows)?;
+            let pos_vec =
+                decode_rg_column_slice(rg_reader.as_ref(), pos_idx, &DataType::Int64, 0, rg_rows)?;
+            for r in 0..rg_rows {
+                if let (ScalarValue::Utf8(target_fp), ScalarValue::Int64(pos)) =
+                    (fp_vec.get_scalar(r), pos_vec.get_scalar(r))
+                {
+                    if pos < 0 {
+                        return Err(exn::Exn::new(IoError::internal(
+                            "Positional delete lies outside its data file",
+                        )));
+                    }
+                    let norm_key = match &last_raw_fp {
+                        Some((prev_raw, prev_key)) if *prev_raw == target_fp => prev_key.clone(),
+                        _ => {
+                            let k = normalize_data_file_key(
+                                &self.table_dir,
+                                Some(&self.table_location),
+                                &target_fp,
+                            );
+                            last_raw_fp = Some((target_fp, k.clone()));
+                            k
+                        }
+                    };
+                    per_file.entry(norm_key).or_default().insert(pos as u64);
+                }
+            }
+        }
+        Ok(per_file)
+    }
+
+    fn decode_eq_delete_reader<R: FileReader>(
+        &self,
+        reader: &R,
+        del_key: &str,
+        equality_ids: &[i32],
+    ) -> exn::Result<EqualityDeleteSet, IoError> {
+        let meta = reader.metadata();
+        let pq_cols = meta.file_metadata().schema_descr().columns();
+        let any_has_id = pq_cols
+            .iter()
+            .any(|c| c.self_type().get_basic_info().has_id());
+
+        let mut col_bindings: Vec<(usize, DataType, DataType)> =
+            Vec::with_capacity(equality_ids.len());
+        for &eq_id in equality_ids {
+            let (ice_field, target_dt) = self.resolve_iceberg_field_by_id(eq_id)?;
+            let file_col_idx =
+                match_parquet_column(pq_cols, any_has_id, &ice_field, &self.name_mapping)
+                    .ok_or_else(|| {
+                        IoError::internal(format!(
+                    "Equality delete file '{del_key}' missing column '{}' (field_id={eq_id})",
+                    ice_field.name
+                ))
+                    })?;
+            let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
+            validate_iceberg_type_compat(&file_dt, &target_dt, &ice_field.name)?;
+            col_bindings.push((file_col_idx, file_dt, target_dt));
+        }
+
+        let mut deleted_keys = TableSet::default();
+        for rg_idx in 0..meta.num_row_groups() {
+            let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
+            if rg_rows == 0 {
+                continue;
+            }
+            let rg_reader = reader
+                .get_row_group(rg_idx)
+                .map_err(crate::object_store::parquet_error_to_io)?;
+            let mut vecs = Vec::with_capacity(col_bindings.len());
+            for (file_col_idx, file_dt, target_dt) in &col_bindings {
+                let raw =
+                    decode_rg_column_slice(rg_reader.as_ref(), *file_col_idx, file_dt, 0, rg_rows)?;
+                let adapted = if file_dt == target_dt {
+                    raw
+                } else {
+                    promote_vector(&raw, target_dt)?
+                };
+                vecs.push(adapted);
+            }
+            for r in 0..rg_rows {
+                let key: Vec<EqKeyValue> = vecs
+                    .iter()
+                    .map(|v| EqKeyValue::from_scalar(&v.get_scalar(r)))
+                    .collect();
+                deleted_keys.insert(key);
+            }
+        }
+        Ok(EqualityDeleteSet {
+            equality_ids: equality_ids.to_vec(),
+            deleted_keys,
         })
     }
 

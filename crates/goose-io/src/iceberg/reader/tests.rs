@@ -671,3 +671,192 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tail_page_indexes() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use asyncband::event::ManualResetEvent;
+    use bytes::Bytes;
+    use parking_lot::Mutex;
+
+    use crate::error::IoError;
+    use crate::iceberg::metadata::resolve_iceberg_location;
+    use crate::object_store::BoxFuture;
+    use crate::object_store::ObjectStore;
+
+    let dir = std::env::temp_dir().join(format!("goose_ice_interleave_{}", crate::new_run_id()));
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]);
+    let partition = PartitionConfig {
+        source_col: "region".into(),
+        partition_field_name: "region".into(),
+        transform: PartitionTransform::Identity,
+    };
+
+    let make_batch = |commit: usize| {
+        let base = (commit as i64) * 1000;
+        let ids: Vec<_> = (0..120).map(|i| ScalarValue::Int64(base + i)).collect();
+        let regions: Vec<_> = (0..120)
+            .map(|i| ScalarValue::Utf8(["us", "eu", "ap", "sa"][i % 4].to_owned()))
+            .collect();
+        RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &regions).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+
+    IcebergTableWriter::write_table(&dir, &schema, &[make_batch(0)], Some(partition), 64, &[])
+        .unwrap();
+    for commit in 1..6 {
+        let mut sink_cfg = SinkConfig::new(dir.clone());
+        sink_cfg.format = SinkFormat::Iceberg;
+        sink_cfg.write_mode = SinkWriteMode::Append;
+        sink_cfg.partition_by = vec!["region".into()];
+        let stage = staging_dir_for(&dir, &crate::new_run_id());
+        let mut writer =
+            DriverSinkWriter::new(sink_cfg.clone(), schema.clone(), stage, 0, 0).unwrap();
+        writer.write_batch(&make_batch(commit)).unwrap();
+        let outcome = writer.finish().unwrap();
+        commit_sink(&sink_cfg, &schema, vec![outcome]).unwrap();
+    }
+
+    let local = IcebergTableSource::open("interleave", &dir, None).unwrap();
+    assert_eq!(local.data_manifest_indices.len(), 6);
+
+    struct InterleavingProbeStore {
+        inner: Arc<dyn ObjectStore>,
+        arm_gate: AtomicBool,
+        slow_manifest_key: String,
+        footer_seen: ManualResetEvent,
+        inflight: AtomicUsize,
+        max_inflight: AtomicUsize,
+        parquet_gets: Mutex<HashMap<String, usize>>,
+    }
+
+    impl InterleavingProbeStore {
+        fn enter(&self) {
+            let cur = self.inflight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_inflight.fetch_max(cur, Ordering::AcqRel);
+        }
+
+        fn leave(&self) {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+        }
+
+        fn record_key(&self, key: &str) {
+            if key.ends_with(".parquet") {
+                *self.parquet_gets.lock().entry(key.to_owned()).or_default() += 1;
+                if self.arm_gate.load(Ordering::Acquire) {
+                    self.footer_seen.set();
+                }
+            }
+        }
+    }
+
+    impl ObjectStore for InterleavingProbeStore {
+        fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+            self.inner.file_len(key)
+        }
+
+        fn get_range<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            len: usize,
+        ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+            Box::pin(async move {
+                self.enter();
+                self.record_key(key);
+                if self.arm_gate.load(Ordering::Acquire) && key == self.slow_manifest_key {
+                    // Hold this manifest until a Stage 2 Parquet footer request arrives from
+                    // another manifest; any Stage 1 -> Stage 2 barrier would time out here.
+                    let waited = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.footer_seen.wait(),
+                    )
+                    .await;
+                    if waited.is_err() {
+                        self.leave();
+                        exn::bail!(IoError::transport(
+                            "Iceberg Stage 2 footer fetch did not overlap Stage 1 manifest fetch"
+                        ));
+                    }
+                }
+                let res = self.inner.get_range(key, start, len).await;
+                self.leave();
+                res
+            })
+        }
+    }
+
+    // Hold the very first manifest in the list so faster sibling manifests MUST decode and
+    // trigger Stage 2 Parquet footer fetches before manifest 0 completes.
+    let slow_manifest_key = resolve_iceberg_location(
+        &local.table_dir,
+        Some(&local.table_location),
+        &local.manifest_list[local.data_manifest_indices[0]].manifest_path,
+    );
+    let probe = Arc::new(InterleavingProbeStore {
+        inner: Arc::new(crate::LocalFileStore::default()),
+        arm_gate: AtomicBool::new(false),
+        slow_manifest_key,
+        footer_seen: ManualResetEvent::new(),
+        inflight: AtomicUsize::new(0),
+        max_inflight: AtomicUsize::new(0),
+        parquet_gets: Mutex::new(HashMap::new()),
+    });
+
+    let remote = IcebergTableSource::open_with_store(
+        "interleave",
+        local.metadata_location.as_deref().unwrap(),
+        None,
+        probe.clone(),
+        Default::default(),
+    )
+    .unwrap();
+
+    probe.arm_gate.store(true, Ordering::Release);
+    // Filter matches every file's zone map range (`id >= 0`), exercising page-index planning
+    // on every surviving Parquet file while proving tail_bytes avoids extra page-index GETs.
+    let filters = vec![col("id").gte(lit(0i64))];
+    let (morsels, stats) = remote.plan_morsels(None, &filters, 1024).unwrap();
+    assert_eq!(stats.total_files, 24);
+    assert_eq!(remote.loaded_manifest_count(), 6);
+    assert_eq!(remote.parquet_footer_reads(), 24);
+    assert!(
+        probe.max_inflight.load(Ordering::Acquire) >= 2,
+        "expected concurrent metadata fetches, saw max_inflight={}",
+        probe.max_inflight.load(Ordering::Acquire)
+    );
+    // Every small Parquet file's footer + page index fits inside the 64 KiB tail fetch, so
+    // `plan_morsels` must issue strictly 1 GET per Parquet file (0 extra page-index RTTs).
+    {
+        let gets = probe.parquet_gets.lock();
+        assert_eq!(gets.len(), 24);
+        for (file, &count) in gets.iter() {
+            assert_eq!(
+                count, 1,
+                "expected 1 tail GET (zero extra page-index RTT) for {file}, got {count}"
+            );
+        }
+    }
+
+    let mut total_rows = 0usize;
+    for m in &morsels {
+        for batch in remote.read_morsel(m, 1024).unwrap() {
+            total_rows += batch.num_rows;
+        }
+    }
+    assert_eq!(total_rows, 6 * 120);
+    std::fs::remove_dir_all(dir).unwrap();
+}

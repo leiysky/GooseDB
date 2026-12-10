@@ -846,3 +846,148 @@ fn malformed_footers_and_lengths_fail_with_typed_errors() {
         }
     }
 }
+
+#[tokio::test]
+async fn join_all_results_polls_linearly_across_staggered_wakeups() {
+    use std::sync::atomic::AtomicUsize;
+
+    use asyncband::event::ManualResetEvent;
+
+    const N: usize = 512;
+    let gates: Vec<Arc<ManualResetEvent>> =
+        (0..N).map(|_| Arc::new(ManualResetEvent::new())).collect();
+    let polls = Arc::new(AtomicUsize::new(0));
+
+    struct CountingFuture {
+        gate: Arc<ManualResetEvent>,
+        polls: Arc<AtomicUsize>,
+        value: usize,
+        waiter: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    }
+
+    impl Future for CountingFuture {
+        type Output = exn::Result<usize, IoError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            if self.waiter.is_none() {
+                let gate = Arc::clone(&self.gate);
+                self.waiter = Some(Box::pin(async move { gate.wait().await }));
+            }
+            match self.waiter.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Ok(self.value)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let futures: Vec<BoxFuture<'_, exn::Result<usize, IoError>>> = gates
+        .iter()
+        .enumerate()
+        .map(|(idx, gate)| {
+            Box::pin(CountingFuture {
+                gate: Arc::clone(gate),
+                polls: Arc::clone(&polls),
+                value: idx,
+                waiter: None,
+            }) as BoxFuture<'_, _>
+        })
+        .collect();
+
+    let releaser = tokio::spawn({
+        let gates = gates.clone();
+        async move {
+            // Wake futures in reverse order, yielding between each so every wakeup triggers a
+            // separate parent poll turn. An O(N^2) poll loop would perform ~131,000 polls here.
+            for gate in gates.into_iter().rev() {
+                tokio::task::yield_now().await;
+                gate.set();
+            }
+        }
+    });
+
+    let results = JoinAllResults::new(futures).await.unwrap();
+    releaser.await.unwrap();
+    assert_eq!(results, (0..N).collect::<Vec<_>>());
+    let total_polls = polls.load(Ordering::Relaxed);
+    assert!(
+        total_polls <= N * 3,
+        "expected O(N) polls (<= {}), observed {total_polls}",
+        N * 3
+    );
+}
+
+#[test]
+fn staged_interleaved_pipeline_starts_stage2_before_slow_stage1_finishes() {
+    use std::sync::atomic::AtomicUsize;
+
+    use asyncband::event::ManualResetEvent;
+
+    #[derive(Clone, Copy)]
+    enum Job {
+        FastManifest,
+        SlowManifest,
+        Footer(usize),
+    }
+
+    let release_slow = Arc::new(ManualResetEvent::new());
+    let stage2_started = Arc::new(AtomicUsize::new(0));
+    let decoded_footers = Arc::new(AtomicUsize::new(0));
+
+    let ctx = (Arc::clone(&release_slow), Arc::clone(&stage2_started));
+    meta_pipeline::run_staged_interleaved_pipeline(
+        &ctx,
+        vec![Job::FastManifest, Job::SlowManifest],
+        Vec::new(),
+        16,
+        |(release_slow, stage2_started), job| {
+            let job = *job;
+            Box::pin(async move {
+                match job {
+                    Job::FastManifest => Ok(0usize),
+                    Job::SlowManifest => {
+                        // This only unblocks AFTER Stage 2 footers from FastManifest start
+                        // fetching. Any Stage 1 -> Stage 2 barrier would
+                        // deadlock and trip this timeout.
+                        tokio::time::timeout(Duration::from_secs(5), release_slow.wait())
+                            .await
+                            .map_err(|_| {
+                                IoError::transport(
+                                    "Stage 2 did not overlap with in-flight Stage 1 manifest",
+                                )
+                            })?;
+                        Ok(1usize)
+                    }
+                    Job::Footer(id) => {
+                        if stage2_started.fetch_add(1, Ordering::AcqRel) + 1 >= 4 {
+                            release_slow.set();
+                        }
+                        Ok(id)
+                    }
+                }
+            })
+        },
+        |job, _raw, enqueue_low| {
+            match job {
+                Job::FastManifest => {
+                    for id in 0..8 {
+                        enqueue_low(Job::Footer(id));
+                    }
+                }
+                Job::SlowManifest => {
+                    for id in 8..12 {
+                        enqueue_low(Job::Footer(id));
+                    }
+                }
+                Job::Footer(_) => {
+                    decoded_footers.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(decoded_footers.load(Ordering::Relaxed), 12);
+    assert!(stage2_started.load(Ordering::Relaxed) >= 4);
+}
