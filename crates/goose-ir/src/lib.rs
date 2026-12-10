@@ -79,7 +79,11 @@ pub mod untyped_expr;
 pub mod variant;
 
 mod window;
+pub use error::ErrorCategory;
 pub use error::ErrorCode;
+pub use error::ErrorContext;
+pub use error::ErrorFrame;
+pub use error::ErrorReport;
 pub use error::IrError;
 pub use expr::alias;
 pub use expr::avg;

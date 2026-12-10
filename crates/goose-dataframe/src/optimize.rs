@@ -761,7 +761,17 @@ fn run_worker_task(
             }
             Ok(result)
         }
-        WireMessage::Error { code, message } => exn::bail!(DistributedError::new(code, message)),
+        WireMessage::Error {
+            code,
+            message,
+            report,
+        } => {
+            let mut err = DistributedError::new(code, message);
+            if let Some(report) = report {
+                err = err.with_report(*report);
+            }
+            exn::bail!(err);
+        }
         _ => exn::bail!(DistributedError::transport(
             "Unexpected compaction response from worker"
         )),

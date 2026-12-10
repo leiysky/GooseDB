@@ -725,6 +725,7 @@ mod tests {
                         WireMessage::Error {
                             code: goose_ir::ErrorCode::Transport,
                             message: "producer lost".into(),
+                            report: None,
                         }
                     }
                     _ => WireMessage::Ack,

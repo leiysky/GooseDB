@@ -139,6 +139,11 @@ impl<'a> BufReader<'a> {
         }
     }
 
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     pub fn u8(&mut self) -> exn::Result<u8, DistributedError> {
         if self.pos >= self.data.len() {
             return Err(exn::Exn::new(DistributedError::data_corruption(
@@ -206,10 +211,6 @@ impl<'a> BufReader<'a> {
             .ok_or_else(|| DistributedError::data_corruption("Unexpected EOF"))?;
         self.pos = end;
         Ok(bytes)
-    }
-
-    pub(crate) fn remaining(&self) -> usize {
-        self.data.len() - self.pos
     }
 
     pub(super) fn collection_len(&mut self) -> exn::Result<usize, DistributedError> {

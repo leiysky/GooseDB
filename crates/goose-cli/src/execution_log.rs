@@ -214,7 +214,7 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
                             json!(profile.sum_metric(|node| node.metrics.bytes_scanned));
                         fields["peak_memory_bytes"] = json!(peak_memory_bytes);
                     }
-                    WireMessage::Error { code, message } => {
+                    WireMessage::Error { code, message, .. } => {
                         fields["outcome"] = json!("failed");
                         fields["error_code"] = json!(code.as_str());
                         fields["errno"] = json!(goose_io::execution_log::os_errno(message));

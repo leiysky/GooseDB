@@ -17,17 +17,22 @@ use std::fmt;
 use exn::Exn;
 use goose_function::FunctionError;
 use goose_ir::ErrorCode;
+use goose_ir::ErrorContext;
+use goose_ir::ErrorReport;
 use goose_ir::IrError;
+use goose_vector::report_from_exn_frame;
 use goose_vector::IoError;
 use goose_vector::VectorError;
 
 use crate::distributed::DistributedError;
 
-/// Structured query execution and physical-planning error carrying a typed `ErrorCode`.
+/// Structured query execution and physical-planning error carrying a typed `ErrorCode`
+/// and optional structured `ErrorReport` (origin context + bounded cause chain).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecError {
     pub code: ErrorCode,
     pub message: String,
+    pub report: Option<Box<ErrorReport>>,
 }
 
 impl ExecError {
@@ -35,7 +40,29 @@ impl ExecError {
         Self {
             code,
             message: message.into(),
+            report: None,
         }
+    }
+
+    pub fn with_report(mut self, mut report: ErrorReport) -> Self {
+        report.enforce_bounds();
+        self.report = Some(Box::new(report));
+        self
+    }
+
+    pub fn with_context(mut self, context: ErrorContext) -> Self {
+        let report = self
+            .report
+            .get_or_insert_with(|| Box::new(ErrorReport::new(self.code, self.message.clone())));
+        report.context.merge_missing(&context);
+        self
+    }
+
+    pub fn error_report(&self) -> ErrorReport {
+        self.report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()))
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {
@@ -81,25 +108,33 @@ impl ExecError {
     pub fn from_vector(err: Exn<VectorError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_io(err: Exn<IoError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
     }
 }
 
@@ -111,7 +146,9 @@ impl From<IrError> for ExecError {
 
 impl From<DistributedError> for ExecError {
     fn from(err: DistributedError) -> Self {
-        Self::new(err.code, err.message)
+        let mut out = Self::new(err.code, err.message);
+        out.report = err.report;
+        out
     }
 }
 
