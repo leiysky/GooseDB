@@ -314,3 +314,26 @@ SELECT d>n, d=n, d IN (n, n+1), GREATEST(d,n), LEAST(d,n),
 FROM (VALUES (CAST(8.50 AS DECIMAL(9,2)),CAST(8 AS INT))) t(d,n)
 ----
 true false false 8.50 8.00 true true
+
+# Bitwise left shift raises Overflow when significant bits would be lost or sign flipped.
+statement error Overflow
+SELECT CAST(1 AS BIGINT) << 63
+
+statement error Overflow
+SELECT CAST(1 AS INT) << CAST(31 AS INT)
+
+statement error Overflow
+SELECT CAST(255 AS UINT8) << CAST(1 AS UINT8)
+
+statement error Overflow
+SELECT CAST(-2 AS BIGINT) << 63
+
+query IIU nosort
+SELECT CAST(1 AS BIGINT) << 62, CAST(-1 AS BIGINT) << 63, CAST(1 AS UINT64) << CAST(63 AS UINT64)
+----
+4611686018427387904 -9223372036854775808 9223372036854775808
+
+query I nosort
+SELECT TRY(CAST(1 AS BIGINT) << 63)
+----
+NULL

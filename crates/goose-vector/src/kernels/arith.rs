@@ -453,7 +453,9 @@ macro_rules! checked_integer_op {
             BinaryOp::BitAnd => Some(a & b),
             BinaryOp::BitOr => Some(a | b),
             BinaryOp::BitXor => Some(a ^ b),
-            BinaryOp::ShiftLeft => u32::try_from(b).ok().and_then(|n| a.checked_shl(n)),
+            BinaryOp::ShiftLeft => u32::try_from(b)
+                .ok()
+                .and_then(|n| a.checked_shl(n).filter(|&res| (res >> n) == a)),
             BinaryOp::ShiftRight => u32::try_from(b).ok().and_then(|n| a.checked_shr(n)),
             _ => unreachable!(),
         };

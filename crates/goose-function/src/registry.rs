@@ -662,21 +662,21 @@ impl FuncRegistry {
                 ArrayElement,
                 Subscript,
                 (2, Some(2)),
-                false,
+                true,
                 variant::eval_subscript
             ),
             scalar_entry!(
                 ArraySlice,
                 Subscript,
                 (3, Some(3)),
-                false,
+                true,
                 variant::eval_subscript
             ),
             scalar_entry!(
                 VariantGet,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| {
                     variant::eval_variant_get(args, active, false, false, len)
                 }
@@ -685,7 +685,7 @@ impl FuncRegistry {
                 VariantGetStr,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| {
                     variant::eval_variant_get(args, active, true, false, len)
                 }
@@ -694,7 +694,7 @@ impl FuncRegistry {
                 VariantGetField,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| {
                     variant::eval_variant_get(args, active, false, true, len)
                 }
@@ -703,14 +703,14 @@ impl FuncRegistry {
                 VariantGetFieldStr,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| { variant::eval_variant_get(args, active, true, true, len) }
             ),
             scalar_entry!(
                 JsonExtract,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| {
                     variant::eval_variant_get(args, active, false, false, len)
                 }
@@ -719,7 +719,7 @@ impl FuncRegistry {
                 JsonExtractString,
                 JSON_KEYS,
                 (2, Some(2)),
-                false,
+                true,
                 |args, active, _, len| {
                     variant::eval_variant_get(args, active, true, false, len)
                 }
