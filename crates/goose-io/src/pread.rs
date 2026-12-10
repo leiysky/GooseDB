@@ -19,15 +19,12 @@ use std::io::Cursor;
 use std::io::Read;
 use std::io::{self};
 use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+use std::sync::Weak;
 
 use bytes::Bytes;
 use parquet::errors::ParquetError;
@@ -118,46 +115,437 @@ impl Drop for PooledChunkBuf {
     }
 }
 
+#[derive(Debug)]
+struct CachedFd {
+    file: Arc<File>,
+    referenced: AtomicBool,
+}
+
+#[derive(Debug)]
+struct FdPool {
+    entries: Vec<Arc<CachedFd>>,
+    clock_hand: usize,
+    capacity: usize,
+}
+
+impl FdPool {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            clock_hand: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn is_idle(entry: &Arc<CachedFd>) -> bool {
+        Arc::strong_count(entry) == 1 && Arc::strong_count(&entry.file) == 1
+    }
+
+    fn pop_evict_candidate(&mut self) -> Option<Arc<CachedFd>> {
+        let len = self.entries.len();
+        if len == 0 {
+            return None;
+        }
+        // Pass 1: Clock sweep preferring idle entries with `referenced == false`.
+        for _ in 0..(len * 2) {
+            let idx = self.clock_hand % self.entries.len();
+            self.clock_hand = (idx + 1) % self.entries.len();
+            if Self::is_idle(&self.entries[idx])
+                && (Arc::weak_count(&self.entries[idx]) == 0
+                    || !self.entries[idx].referenced.swap(false, Ordering::Relaxed))
+            {
+                let evicted = self.entries.swap_remove(idx);
+                if !self.entries.is_empty() {
+                    self.clock_hand %= self.entries.len();
+                } else {
+                    self.clock_hand = 0;
+                }
+                return Some(evicted);
+            }
+        }
+        // Pass 2: Any idle entry (even if recently referenced).
+        for offset in 0..self.entries.len() {
+            let idx = (self.clock_hand + offset) % self.entries.len();
+            if Self::is_idle(&self.entries[idx]) {
+                let evicted = self.entries.swap_remove(idx);
+                if !self.entries.is_empty() {
+                    self.clock_hand = idx % self.entries.len();
+                } else {
+                    self.clock_hand = 0;
+                }
+                return Some(evicted);
+            }
+        }
+        // Pass 3: All cached entries are actively in-flight; evict one from the pool so the pool
+        // stays bounded while in-flight readers retain their own `Arc<File>` until completion.
+        let idx = self.clock_hand % self.entries.len();
+        let evicted = self.entries.swap_remove(idx);
+        if !self.entries.is_empty() {
+            self.clock_hand = idx % self.entries.len();
+        } else {
+            self.clock_hand = 0;
+        }
+        Some(evicted)
+    }
+
+    fn make_room_if_full(&mut self) -> Vec<Arc<CachedFd>> {
+        let mut evicted = Vec::new();
+        while self.entries.len() >= self.capacity {
+            let Some(entry) = self.pop_evict_candidate() else {
+                break;
+            };
+            evicted.push(entry);
+        }
+        evicted
+    }
+
+    fn purge_idle(&mut self) -> Vec<Arc<CachedFd>> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if Self::is_idle(&self.entries[i]) {
+                evicted.push(self.entries.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        self.clock_hand = 0;
+        evicted
+    }
+
+    fn insert(&mut self, entry: Arc<CachedFd>) -> Vec<Arc<CachedFd>> {
+        let evicted = self.make_room_if_full();
+        self.entries.push(entry);
+        evicted
+    }
+
+    fn remove(&mut self, target: &Arc<CachedFd>) -> Option<Arc<CachedFd>> {
+        let pos = self.entries.iter().position(|e| Arc::ptr_eq(e, target))?;
+        let removed = self.entries.swap_remove(pos);
+        if !self.entries.is_empty() {
+            self.clock_hand %= self.entries.len();
+        } else {
+            self.clock_hand = 0;
+        }
+        Some(removed)
+    }
+}
+
+fn default_fd_pool_capacity() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) =
+            goose_ir::GlobalContext::current().read_host_to_string("/proc/self/limits")
+        {
+            for line in contents.lines() {
+                if let Some(rest) = line.strip_prefix("Max open files") {
+                    if let Some(soft) = rest.split_whitespace().next() {
+                        if soft.eq_ignore_ascii_case("unlimited") {
+                            return 512;
+                        }
+                        if let Ok(limit) = soft.parse::<usize>() {
+                            // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill
+                            // files, shuffle sockets, and stdio.
+                            return (limit / 4).clamp(32, 512);
+                        }
+                    }
+                }
+            }
+        }
+        256
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS default soft RLIMIT_NOFILE is 256.
+        64
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        128
+    }
+}
+
+fn global_fd_pool() -> &'static Arc<parking_lot::Mutex<FdPool>> {
+    static POOL: OnceLock<Arc<parking_lot::Mutex<FdPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(
+            default_fd_pool_capacity(),
+        )))
+    })
+}
+
+pub(crate) fn is_fd_exhausted(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectOpenError {
+    Rejected,
+    TransientFdExhausted,
+}
+
+fn open_with_pool_retry<F>(pool: &parking_lot::Mutex<FdPool>, mut open_fn: F) -> io::Result<File>
+where
+    F: FnMut() -> io::Result<File>,
+{
+    let evicted = pool.lock().make_room_if_full();
+    drop(evicted);
+    match open_fn() {
+        Ok(file) => Ok(file),
+        Err(err) if is_fd_exhausted(&err) => {
+            let evicted = pool.lock().purge_idle();
+            drop(evicted);
+            open_fn()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            #[cfg(unix)]
+            dev_ino,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        let other = Self::from_metadata(meta);
+        *self == other
+    }
+}
+
+#[derive(Debug, Default)]
+struct SlotCache {
+    cached: Weak<CachedFd>,
+    live_file: Weak<File>,
+}
+
+impl SlotCache {
+    fn fast_upgrade(&self) -> Option<Arc<File>> {
+        if let Some(cached) = self.cached.upgrade() {
+            if !cached.referenced.load(Ordering::Relaxed) {
+                cached.referenced.store(true, Ordering::Relaxed);
+            }
+            return Some(Arc::clone(&cached.file));
+        }
+        // If Pass 3 evicted the pool entry while an in-flight I/O still held `Arc<File>`,
+        // reuse that live descriptor instead of opening a duplicate FD for the same file.
+        self.live_file.upgrade()
+    }
+}
+
+#[derive(Debug)]
+struct PooledFileSlot {
+    path: PathBuf,
+    identity: FileIdentity,
+    slot: parking_lot::RwLock<SlotCache>,
+    pool: Arc<parking_lot::Mutex<FdPool>>,
+}
+
+impl PooledFileSlot {
+    fn new(
+        path: PathBuf,
+        identity: FileIdentity,
+        initial: File,
+        pool: Arc<parking_lot::Mutex<FdPool>>,
+    ) -> Self {
+        let file_arc = Arc::new(initial);
+        let live_file = Arc::downgrade(&file_arc);
+        let cached = Arc::new(CachedFd {
+            file: file_arc,
+            referenced: AtomicBool::new(true),
+        });
+        let weak = Arc::downgrade(&cached);
+        let evicted = pool.lock().insert(cached);
+        drop(evicted);
+        Self {
+            path,
+            identity,
+            slot: parking_lot::RwLock::new(SlotCache {
+                cached: weak,
+                live_file,
+            }),
+            pool,
+        }
+    }
+
+    fn acquire(&self) -> io::Result<Arc<File>> {
+        if let Some(file) = self.slot.read().fast_upgrade() {
+            return Ok(file);
+        }
+        // Serialize reopen for this single file under `slot.write()` (lock order: slot -> pool)
+        // so concurrent misses never thundering-herd duplicate FDs into the pool.
+        let mut guard = self.slot.write();
+        if let Some(file) = guard.fast_upgrade() {
+            return Ok(file);
+        }
+        let file = open_with_pool_retry(&self.pool, || File::open(&self.path))?;
+        let meta = file.metadata()?;
+        if !self.identity.matches(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "File {} changed identity while open (expected {:?}, got {:?})",
+                    self.path.display(),
+                    self.identity,
+                    FileIdentity::from_metadata(&meta),
+                ),
+            ));
+        }
+        let file_arc = Arc::new(file);
+        let live_file = Arc::downgrade(&file_arc);
+        let cached = Arc::new(CachedFd {
+            file: Arc::clone(&file_arc),
+            referenced: AtomicBool::new(true),
+        });
+        let weak = Arc::downgrade(&cached);
+        let evicted = self.pool.lock().insert(cached);
+        drop(evicted);
+        guard.cached = weak;
+        guard.live_file = live_file;
+        Ok(file_arc)
+    }
+
+    fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        if let Some(file) = self.slot.read().fast_upgrade() {
+            return file.metadata();
+        }
+        let meta = std::fs::metadata(&self.path)?;
+        if !self.identity.matches(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "File {} changed identity while open (expected {:?}, got {:?})",
+                    self.path.display(),
+                    self.identity,
+                    FileIdentity::from_metadata(&meta),
+                ),
+            ));
+        }
+        Ok(meta)
+    }
+}
+
+impl Drop for PooledFileSlot {
+    fn drop(&mut self) {
+        if let Some(cached) = self.slot.get_mut().cached.upgrade() {
+            let removed = self.pool.lock().remove(&cached);
+            drop(removed);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FdBacking {
+    Pinned(Arc<File>),
+    Pooled(PooledFileSlot),
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct DirectFileState {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
-    file: OnceLock<Option<Arc<File>>>,
+    identity: FileIdentity,
+    slot: parking_lot::RwLock<SlotCache>,
+    pool: Arc<parking_lot::Mutex<FdPool>>,
     rejected: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
 impl DirectFileState {
-    fn open_direct(&self) -> Option<Arc<File>> {
+    fn open_direct(&self) -> Result<Arc<File>, DirectOpenError> {
         if self.rejected.load(Ordering::Relaxed) {
-            return None;
+            return Err(DirectOpenError::Rejected);
         }
-        self.file
-            .get_or_init(|| {
-                use std::os::unix::fs::MetadataExt;
-                use std::os::unix::fs::OpenOptionsExt;
+        if let Some(file) = self.slot.read().fast_upgrade() {
+            return Ok(file);
+        }
+        let mut guard = self.slot.write();
+        if self.rejected.load(Ordering::Relaxed) {
+            return Err(DirectOpenError::Rejected);
+        }
+        if let Some(file) = guard.fast_upgrade() {
+            return Ok(file);
+        }
+        use std::os::unix::fs::OpenOptionsExt;
 
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(&self.path)
-                    .ok()?;
-                let meta = file.metadata().ok()?;
-                if meta.dev() != self.dev || meta.ino() != self.ino {
-                    return None;
+        let file = match open_with_pool_retry(&self.pool, || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&self.path)
+        }) {
+            Ok(file) => file,
+            Err(err) => {
+                if is_fd_exhausted(&err) {
+                    return Err(DirectOpenError::TransientFdExhausted);
                 }
-                Some(Arc::new(file))
-            })
-            .clone()
+                self.rejected.store(true, Ordering::Relaxed);
+                return Err(DirectOpenError::Rejected);
+            }
+        };
+        let Ok(meta) = file.metadata() else {
+            self.rejected.store(true, Ordering::Relaxed);
+            return Err(DirectOpenError::Rejected);
+        };
+        if !self.identity.matches(&meta) {
+            self.rejected.store(true, Ordering::Relaxed);
+            return Err(DirectOpenError::Rejected);
+        }
+        let file_arc = Arc::new(file);
+        let live_file = Arc::downgrade(&file_arc);
+        let cached = Arc::new(CachedFd {
+            file: Arc::clone(&file_arc),
+            referenced: AtomicBool::new(true),
+        });
+        let weak = Arc::downgrade(&cached);
+        let evicted = self.pool.lock().insert(cached);
+        drop(evicted);
+        guard.cached = weak;
+        guard.live_file = live_file;
+        Ok(file_arc)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectFileState {
+    fn drop(&mut self) {
+        if let Some(cached) = self.slot.get_mut().cached.upgrade() {
+            let removed = self.pool.lock().remove(&cached);
+            drop(removed);
+        }
     }
 }
 
 #[derive(Debug)]
 struct PreadFileInner {
     device: crate::local_io::Device,
-    file: Arc<File>,
+    backing: FdBacking,
     len: u64,
     #[cfg(target_os = "linux")]
     file_id: (u64, u64),
@@ -169,7 +557,8 @@ struct PreadFileInner {
 
 /// Thread-safe file reader using pooled positional reads.
 /// Multiple worker threads can share an `Arc<SerializedFileReader<PreadFile>>` without
-/// calling `dup()`, `File::open()`, or re-parsing Parquet footers per morsel.
+/// calling `dup()`, `File::open()`, or re-parsing Parquet footers per morsel, while keeping
+/// total open OS file descriptors bounded across multi-thousand-file tables.
 #[derive(Clone, Debug)]
 pub struct PreadFile {
     inner: Arc<PreadFileInner>,
@@ -177,69 +566,91 @@ pub struct PreadFile {
 
 impl PreadFile {
     pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        self.inner.file.metadata()
+        match &self.inner.backing {
+            FdBacking::Pinned(file) => file.metadata(),
+            FdBacking::Pooled(slot) => slot.metadata(),
+        }
     }
 
     pub fn open(path: &Path) -> exn::Result<Self, IoError> {
-        let file = File::open(path).map_err(|e| {
+        Self::open_with_pool(path, Arc::clone(global_fd_pool()))
+    }
+
+    fn open_with_pool(
+        path: &Path,
+        pool: Arc<parking_lot::Mutex<FdPool>>,
+    ) -> exn::Result<Self, IoError> {
+        let file = open_with_pool_retry(&pool, || File::open(path)).map_err(|e| {
             crate::execution_log::resource_error("data_file", "open", &e);
             crate::local_access_error(path, e)
         })?;
         let metadata = file
             .metadata()
             .map_err(|e| crate::local_access_error(path, e))?;
-        Ok(Self::with_path_and_length(
-            Some(path),
-            Arc::new(file),
-            &metadata,
-        ))
+        let identity = FileIdentity::from_metadata(&metadata);
+        #[cfg(target_os = "linux")]
+        let direct = Some(DirectFileState {
+            path: path.to_path_buf(),
+            identity,
+            slot: parking_lot::RwLock::new(SlotCache::default()),
+            pool: Arc::clone(&pool),
+            rejected: AtomicBool::new(false),
+        });
+        let backing = FdBacking::Pooled(PooledFileSlot::new(
+            path.to_path_buf(),
+            identity,
+            file,
+            pool,
+        ));
+        Ok(Self {
+            inner: Arc::new(PreadFileInner {
+                device: crate::local_io::Device::for_file(&metadata),
+                backing,
+                len: metadata.len(),
+                #[cfg(target_os = "linux")]
+                file_id: identity.dev_ino,
+                #[cfg(target_os = "linux")]
+                direct,
+                #[cfg(not(unix))]
+                seek_lock: Arc::new(parking_lot::Mutex::new(())),
+            }),
+        })
     }
 
     pub fn from_file(file: Arc<File>) -> exn::Result<Self, IoError> {
         let metadata = file
             .metadata()
             .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
-        Ok(Self::with_path_and_length(None, file, &metadata))
-    }
-
-    fn with_path_and_length(
-        path: Option<&Path>,
-        file: Arc<File>,
-        metadata: &std::fs::Metadata,
-    ) -> Self {
         #[cfg(target_os = "linux")]
         let file_id = {
             use std::os::unix::fs::MetadataExt;
             (metadata.dev(), metadata.ino())
         };
-        #[cfg(target_os = "linux")]
-        let direct = path.map(|p| DirectFileState {
-            path: p.to_path_buf(),
-            dev: file_id.0,
-            ino: file_id.1,
-            file: OnceLock::new(),
-            rejected: AtomicBool::new(false),
-        });
-        #[cfg(not(target_os = "linux"))]
-        let _ = path;
-        Self {
+        Ok(Self {
             inner: Arc::new(PreadFileInner {
-                device: crate::local_io::Device::for_file(metadata),
-                file,
+                device: crate::local_io::Device::for_file(&metadata),
+                backing: FdBacking::Pinned(file),
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]
                 file_id,
                 #[cfg(target_os = "linux")]
-                direct,
+                direct: None,
                 #[cfg(not(unix))]
                 seek_lock: Arc::new(parking_lot::Mutex::new(())),
             }),
+        })
+    }
+
+    fn buffered_handle(&self) -> io::Result<Arc<File>> {
+        match &self.inner.backing {
+            FdBacking::Pinned(file) => Ok(Arc::clone(file)),
+            FdBacking::Pooled(slot) => slot.acquire(),
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn buffered_file(&self) -> &Arc<File> {
-        &self.inner.file
+    pub(crate) fn buffered_file(&self) -> io::Result<Arc<File>> {
+        self.buffered_handle()
     }
 
     #[cfg(target_os = "linux")]
@@ -253,8 +664,12 @@ impl PreadFile {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn direct_file(&self) -> Option<Arc<File>> {
-        self.inner.direct.as_ref()?.open_direct()
+    pub(crate) fn direct_file(&self) -> Result<Arc<File>, DirectOpenError> {
+        self.inner
+            .direct
+            .as_ref()
+            .ok_or(DirectOpenError::Rejected)?
+            .open_direct()
     }
 
     #[cfg(target_os = "linux")]
@@ -305,10 +720,15 @@ impl PreadFile {
         }
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
         let _permit = self.inner.device.acquire(dst.len())?;
+        let file = self.buffered_handle().map_err(|e| {
+            exn::Exn::new(IoError::transport(format!(
+                "Failed to acquire file handle for positional read at [{start}..{end}): {e}"
+            )))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.inner.file.read_exact_at(dst, start).map_err(|e| {
+            file.read_exact_at(dst, start).map_err(|e| {
                 exn::Exn::new(classify_pread_io_error(
                     &format!("Failed positional read at [{start}..{end})"),
                     e,
@@ -319,7 +739,7 @@ impl PreadFile {
         {
             use std::io::Seek;
             let _g = self.inner.seek_lock.lock();
-            let mut f = self.inner.file.as_ref();
+            let mut f = file.as_ref();
             f.seek(io::SeekFrom::Start(start)).map_err(|e| {
                 exn::Exn::new(classify_pread_io_error(
                     &format!("Failed seek to {start}"),
@@ -409,11 +829,12 @@ impl ChunkReader for PreadFile {
                 self.inner.len
             )));
         }
+        let file = self.buffered_handle()?;
         Ok(BufReader::with_capacity(
             512,
             PreadStream {
                 device: self.inner.device.clone(),
-                file: Arc::clone(&self.inner.file),
+                file,
                 pos: start,
                 end: self.inner.len,
                 #[cfg(not(unix))]
@@ -441,18 +862,15 @@ impl ChunkReader for PreadFile {
             .device
             .acquire(length)
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
+        let file = self.buffered_handle()?;
         let mut pooled = PooledChunkBuf::acquire(length);
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(
-            self.inner.file.as_ref(),
-            pooled.as_mut_slice(),
-            start,
-        )?;
+        std::os::unix::fs::FileExt::read_exact_at(file.as_ref(), pooled.as_mut_slice(), start)?;
         #[cfg(not(unix))]
         {
             use std::io::Seek;
             let _g = self.inner.seek_lock.lock();
-            let mut f = self.inner.file.as_ref();
+            let mut f = file.as_ref();
             f.seek(io::SeekFrom::Start(start))?;
             f.read_exact(pooled.as_mut_slice())?;
         }
@@ -543,11 +961,17 @@ impl ChunkReader for ColumnChunkSlice {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::fs::File;
+    use std::io::Write;
+    use std::io::{self};
+    use std::sync::Arc;
 
     use goose_ir::ErrorCode;
+    use parquet::file::reader::ChunkReader;
 
     use super::classify_pread_io_error;
+    use super::FdPool;
+    use super::PreadFile;
 
     #[test]
     fn classify_pread_io_error_separates_truncation_from_os_io() {
@@ -565,5 +989,183 @@ mod tests {
             io::Error::new(io::ErrorKind::TimedOut, "nfs timeout"),
         );
         assert_eq!(interrupted.code, ErrorCode::Transport);
+    }
+
+    #[test]
+    fn bounded_fd_pool_caps_open_handles_and_reopens_transparently() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(4)));
+        let mut files = Vec::new();
+        for i in 0..40u32 {
+            let path = dir.path().join(format!("shard_{i:03}.bin"));
+            let payload = format!("payload-shard-{i:03}-{}", "x".repeat(64));
+            std::fs::write(&path, payload.as_bytes()).unwrap();
+            let pf = PreadFile::open_with_pool(&path, Arc::clone(&pool)).unwrap();
+            assert!(pool.lock().entries.len() <= 4);
+            files.push((pf, payload));
+        }
+        assert!(pool.lock().entries.len() <= 4);
+
+        let files = Arc::new(files);
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let files = Arc::clone(&files);
+                let pool = Arc::clone(&pool);
+                s.spawn(move || {
+                    for round in 0..3 {
+                        for idx in 0..files.len() {
+                            let i = (idx + t * 7 + round * 11) % files.len();
+                            let (pf, expected) = &files[i];
+                            let mut buf = vec![0u8; expected.len()];
+                            pf.read_exact_at(0, &mut buf).unwrap();
+                            assert_eq!(buf.as_slice(), expected.as_bytes());
+                            let bytes = pf.get_bytes(0, expected.len()).unwrap();
+                            assert_eq!(bytes.as_ref(), expected.as_bytes());
+                            assert!(pool.lock().entries.len() <= 4);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(pool.lock().entries.len() <= 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_fd_pool_detects_replaced_file_after_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(2)));
+        let target_path = dir.path().join("target.bin");
+        std::fs::write(&target_path, b"original-contents").unwrap();
+        let target = PreadFile::open_with_pool(&target_path, Arc::clone(&pool)).unwrap();
+
+        // Open enough sibling files to evict `target` from the 2-slot pool.
+        let mut siblings = Vec::new();
+        for i in 0..6 {
+            let p = dir.path().join(format!("other_{i}.bin"));
+            std::fs::write(&p, b"other").unwrap();
+            siblings.push(PreadFile::open_with_pool(&p, Arc::clone(&pool)).unwrap());
+        }
+        drop(siblings);
+
+        // Replace `target.bin` with a brand-new inode at the same path.
+        let replacement = dir.path().join("replacement.bin");
+        std::fs::write(&replacement, b"replaced-contents").unwrap();
+        std::fs::rename(&replacement, &target_path).unwrap();
+
+        let mut buf = [0u8; 8];
+        let err = target
+            .read_exact_at(0, &mut buf)
+            .expect_err("reopening a replaced inode must fail");
+        assert!(
+            err.message.contains("changed identity"),
+            "unexpected error: {}",
+            err.message
+        );
+        let meta_err = target
+            .metadata()
+            .expect_err("metadata() after eviction must also reject replaced file");
+        assert_eq!(meta_err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn dropping_pread_file_immediately_releases_pooled_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(16)));
+        for i in 0..32u32 {
+            let path = dir.path().join(format!("ephemeral_{i:02}.gsf"));
+            std::fs::write(&path, b"spill-chunk").unwrap();
+            let pf = PreadFile::open_with_pool(&path, Arc::clone(&pool)).unwrap();
+            assert_eq!(pool.lock().entries.len(), 1);
+            drop(pf);
+            assert_eq!(
+                pool.lock().entries.len(),
+                0,
+                "dropping PreadFile must immediately remove its FD from the pool"
+            );
+        }
+    }
+
+    #[test]
+    fn pass3_eviction_reuses_inflight_live_file_without_duplicate_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(1)));
+        let p1 = dir.path().join("a.bin");
+        let p2 = dir.path().join("b.bin");
+        std::fs::write(&p1, b"alpha").unwrap();
+        std::fs::write(&p2, b"beta!").unwrap();
+
+        let pf1 = PreadFile::open_with_pool(&p1, Arc::clone(&pool)).unwrap();
+        let inflight = pf1.buffered_handle().unwrap();
+        // Opening p2 forces Pass-3 eviction of pf1's pool entry while `inflight` is still held.
+        let _pf2 = PreadFile::open_with_pool(&p2, Arc::clone(&pool)).unwrap();
+        assert_eq!(pool.lock().entries.len(), 1);
+        // Acquiring pf1 again while `inflight` is live must reuse the exact same Arc<File>.
+        let reused = pf1.buffered_handle().unwrap();
+        assert!(Arc::ptr_eq(&inflight, &reused));
+        assert_eq!(pool.lock().entries.len(), 1);
+    }
+
+    #[test]
+    fn opening_1200_pread_files_stays_within_fd_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handles = Vec::with_capacity(1200);
+        for i in 0..1200u32 {
+            let path = dir.path().join(format!("part_{i:04}.dat"));
+            let mut f = File::create(&path).unwrap();
+            write!(f, "shard-{i:04}-ok").unwrap();
+            drop(f);
+            handles.push((PreadFile::open(&path).unwrap(), format!("shard-{i:04}-ok")));
+        }
+        // Verify we can read back from every single one of the 1200 live handles without EMFILE.
+        for (pf, expected) in &handles {
+            let mut buf = vec![0u8; expected.len()];
+            pf.read_exact_at(0, &mut buf).unwrap();
+            assert_eq!(buf.as_slice(), expected.as_bytes());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let open_fds = std::fs::read_dir("/proc/self/fd").unwrap().count();
+            assert!(
+                open_fds < 800,
+                "expected open fd count to remain well below 1024 default limit, got {open_fds}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_and_buffered_handles_share_bounded_fd_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(parking_lot::Mutex::new(FdPool::with_capacity(4)));
+        let mut files = Vec::new();
+        for i in 0..20u32 {
+            let path = dir.path().join(format!("direct_{i:02}.bin"));
+            std::fs::write(&path, vec![i as u8; 8192]).unwrap();
+            let pf = PreadFile::open_with_pool(&path, Arc::clone(&pool)).unwrap();
+            let _ = pf.direct_file();
+            assert!(pool.lock().entries.len() <= 4);
+            files.push(pf);
+        }
+        // Re-acquiring both buffered and direct handles across all 20 files keeps pool <= 4.
+        for pf in &files {
+            let _ = pf.buffered_file().unwrap();
+            let _ = pf.direct_file();
+            assert!(pool.lock().entries.len() <= 4);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_from_file_survives_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anon.bin");
+        std::fs::write(&path, b"pinned-data").unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let pread = PreadFile::from_file(file).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut buf = [0u8; 11];
+        pread.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"pinned-data");
     }
 }

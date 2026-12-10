@@ -431,34 +431,69 @@ mod imp {
             file: &PreadFile,
             hint_offset: u64,
         ) -> FileIoStrategy {
-            self.probe_and_record_with(file, hint_offset, probe_page_cold)
+            self.probe_and_record_cacheable(file, hint_offset).0
         }
 
+        pub(crate) fn probe_and_record_cacheable(
+            &self,
+            file: &PreadFile,
+            hint_offset: u64,
+        ) -> (FileIoStrategy, bool) {
+            self.probe_and_record_with_cacheable(file, hint_offset, probe_page_cold)
+        }
+
+        #[cfg(test)]
         pub(crate) fn probe_and_record_with(
             &self,
             file: &PreadFile,
             hint_offset: u64,
             probe_fn: impl FnOnce(&File, u64) -> bool,
         ) -> FileIoStrategy {
+            self.probe_and_record_with_cacheable(file, hint_offset, probe_fn)
+                .0
+        }
+
+        fn probe_and_record_with_cacheable(
+            &self,
+            file: &PreadFile,
+            hint_offset: u64,
+            probe_fn: impl FnOnce(&File, u64) -> bool,
+        ) -> (FileIoStrategy, bool) {
             let len = parquet::file::reader::Length::len(file);
             if len < DIRECT_MIN_FILE_BYTES {
-                return FileIoStrategy::BypassToPread;
+                return (FileIoStrategy::BypassToPread, true);
             }
             let fid = file.file_id();
             let mut entries = self.entries.lock();
             if let Some(&cached) = entries.get(&fid) {
-                return cached;
+                return (cached, true);
             }
             let probe_offset = select_probe_offset(len, hint_offset);
-            let strategy = if !probe_fn(file.buffered_file(), probe_offset) {
-                FileIoStrategy::BypassToPread
-            } else if file.direct_file().is_some() {
-                FileIoStrategy::DirectUring
-            } else {
-                FileIoStrategy::BufferedUring
+            let (strategy, cacheable) = match file.buffered_file() {
+                Ok(buffered) => {
+                    if !probe_fn(&buffered, probe_offset) {
+                        (FileIoStrategy::BypassToPread, true)
+                    } else {
+                        match file.direct_file() {
+                            Ok(_) => (FileIoStrategy::DirectUring, true),
+                            Err(crate::pread::DirectOpenError::Rejected) => {
+                                (FileIoStrategy::BufferedUring, true)
+                            }
+                            Err(crate::pread::DirectOpenError::TransientFdExhausted) => {
+                                (FileIoStrategy::BufferedUring, false)
+                            }
+                        }
+                    }
+                }
+                Err(err) => (
+                    FileIoStrategy::BypassToPread,
+                    !crate::pread::is_fd_exhausted(&err),
+                ),
             };
-            entries.insert(fid, strategy);
-            strategy
+            if cacheable {
+                entries.insert(fid, strategy);
+            }
+            (strategy, cacheable)
         }
 
         pub(crate) fn downgrade_direct(&self, fid: (u64, u64)) {
@@ -642,7 +677,7 @@ mod imp {
                 LocalIoMode::Pread => return FileIoStrategy::BypassToPread,
                 LocalIoMode::UringBuffered => return FileIoStrategy::BufferedUring,
                 LocalIoMode::UringDirect => {
-                    return if file.direct_file().is_some() {
+                    return if file.direct_file().is_ok() {
                         FileIoStrategy::DirectUring
                     } else {
                         FileIoStrategy::BufferedUring
@@ -657,20 +692,36 @@ mod imp {
             if let Some(&cached) = self.strategy_cache.get(&fid) {
                 return cached;
             }
-            let strategy = if let Some(shared) = &self.shared_strategy_cache {
-                shared.probe_and_record(file, first_offset)
+            let (strategy, cacheable) = if let Some(shared) = &self.shared_strategy_cache {
+                shared.probe_and_record_cacheable(file, first_offset)
             } else {
                 let probe_offset =
                     select_probe_offset(parquet::file::reader::Length::len(file), first_offset);
-                if !probe_page_cold(file.buffered_file(), probe_offset) {
-                    FileIoStrategy::BypassToPread
-                } else if file.direct_file().is_some() {
-                    FileIoStrategy::DirectUring
-                } else {
-                    FileIoStrategy::BufferedUring
+                match file.buffered_file() {
+                    Ok(buffered) => {
+                        if !probe_page_cold(&buffered, probe_offset) {
+                            (FileIoStrategy::BypassToPread, true)
+                        } else {
+                            match file.direct_file() {
+                                Ok(_) => (FileIoStrategy::DirectUring, true),
+                                Err(crate::pread::DirectOpenError::Rejected) => {
+                                    (FileIoStrategy::BufferedUring, true)
+                                }
+                                Err(crate::pread::DirectOpenError::TransientFdExhausted) => {
+                                    (FileIoStrategy::BufferedUring, false)
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => (
+                        FileIoStrategy::BypassToPread,
+                        !crate::pread::is_fd_exhausted(&err),
+                    ),
                 }
             };
-            self.strategy_cache.insert(fid, strategy);
+            if cacheable {
+                self.strategy_cache.insert(fid, strategy);
+            }
             strategy
         }
 
@@ -681,17 +732,21 @@ mod imp {
         ) -> Option<(Arc<File>, bool)> {
             match self.strategy_for(file, first_offset) {
                 FileIoStrategy::BypassToPread => None,
-                FileIoStrategy::BufferedUring => Some((Arc::clone(file.buffered_file()), false)),
+                FileIoStrategy::BufferedUring => file.buffered_file().ok().map(|f| (f, false)),
                 FileIoStrategy::DirectUring => match file.direct_file() {
-                    Some(direct) => Some((direct, true)),
-                    None => {
+                    Ok(direct) => Some((direct, true)),
+                    Err(crate::pread::DirectOpenError::Rejected) => {
                         let fid = file.file_id();
                         self.strategy_cache
                             .insert(fid, FileIoStrategy::BufferedUring);
                         if let Some(shared) = &self.shared_strategy_cache {
                             shared.downgrade_direct(fid);
                         }
-                        Some((Arc::clone(file.buffered_file()), false))
+                        file.buffered_file().ok().map(|f| (f, false))
+                    }
+                    Err(crate::pread::DirectOpenError::TransientFdExhausted) => {
+                        // Transient FD pressure must not permanently poison O_DIRECT strategy.
+                        file.buffered_file().ok().map(|f| (f, false))
                     }
                 },
             }
