@@ -157,6 +157,25 @@ impl RgPrefetchPlan {
         !(self.cols.is_empty() && self.deferred_cols.is_empty() && self.dict_first_cols.is_empty())
     }
 
+    fn full_bytes(&self) -> usize {
+        let mut seen = Vec::with_capacity(
+            self.cols.len() + self.deferred_cols.len() + self.dict_first_cols.len(),
+        );
+        let mut sum = 0usize;
+        for &(col, _, len) in self
+            .cols
+            .iter()
+            .chain(&self.deferred_cols)
+            .chain(&self.dict_first_cols)
+        {
+            if !seen.contains(&col) {
+                seen.push(col);
+                sum = sum.saturating_add(len);
+            }
+        }
+        sum
+    }
+
     /// Column chunks to fetch when the slot starts, given the feedback observed so far.
     fn resolve_columns(&self) -> Vec<(usize, u64, usize)> {
         let mut cols = self.cols.clone();
@@ -289,6 +308,7 @@ struct MorselPrefetchHubInner {
     opts: ObjectStoreScanOptions,
     plans: Vec<RgPrefetchPlan>,
     planned_bytes: AtomicU64,
+    full_planned_bytes: AtomicU64,
     slots: Vec<RgSlot>,
     cancelled: AtomicBool,
     speculative_stopped: AtomicBool,
@@ -355,6 +375,12 @@ impl MorselPrefetchHubInner {
             || (permits.is_some() && self.speculative_stopped.load(Ordering::Acquire))
         {
             return;
+        }
+        if cols.len() > self.plans[slot_id].cols.len() {
+            let full = self.full_planned_bytes.load(Ordering::Acquire);
+            if full > 0 {
+                self.planned_bytes.fetch_max(full, Ordering::AcqRel);
+            }
         }
 
         let mut charge = None;
@@ -621,6 +647,7 @@ impl MorselPrefetchHub {
             store,
             opts,
             planned_bytes: AtomicU64::new(0),
+            full_planned_bytes: AtomicU64::new(0),
             plans,
             slots,
             cancelled: AtomicBool::new(false),
@@ -639,15 +666,21 @@ impl MorselPrefetchHub {
     fn arm(&self) {
         self.inner.driver_handle.get_or_init(|| {
             let inner = &self.inner;
-            let planned_bytes = inner
+            let (planned_bytes, full_planned_bytes) = inner
                 .plans
                 .iter()
                 .zip(&inner.slots)
                 .filter(|(_, slot)| slot.remaining_morsels.load(Ordering::Acquire) != 0)
-                .fold(0u64, |sum, (plan, _)| {
-                    sum.saturating_add(total_bytes(&plan.cols) as u64)
+                .fold((0u64, 0u64), |(base, full), (plan, _)| {
+                    (
+                        base.saturating_add(total_bytes(&plan.cols) as u64),
+                        full.saturating_add(plan.full_bytes() as u64),
+                    )
                 });
             inner.planned_bytes.store(planned_bytes, Ordering::Release);
+            inner
+                .full_planned_bytes
+                .store(full_planned_bytes, Ordering::Release);
             let driver_inner = Arc::clone(inner);
             spawn_io(async move {
                 for slot_id in 0..driver_inner.slots.len() {
@@ -1237,5 +1270,74 @@ mod tests {
         );
         drop(iter);
         assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn planned_bytes_expands_to_full_scan_when_deferred_columns_promote() {
+        let (started_tx, started) = channel();
+        let (finished_tx, finished) = channel();
+        let store = Arc::new(ObservedStore {
+            started: started_tx,
+            finished: finished_tx,
+            first_gate: Semaphore::new(1),
+            panic_first: false,
+        });
+        let fb = AdaptiveFilterFeedback::new(2);
+        let plan = |start: u64| RgPrefetchPlan {
+            file_key: "promote.parquet".to_owned(),
+            file_len: 1024 * 1024,
+            cols: vec![(0, start, 100)],
+            deferred_cols: vec![(1, start + 100, 10_000)],
+            stage_static_sels: vec![(0, 1e-6)],
+            rg_rows: 100_000,
+            filter_feedback: Some(Arc::clone(&fb)),
+            morsel_count: 1,
+            ..Default::default()
+        };
+        let hub = MorselPrefetchHub::start(
+            store,
+            ObjectStoreScanOptions {
+                io_concurrency: 1,
+                prefetch_morsels: 1,
+                ..Default::default()
+            },
+            vec![plan(10), plan(20_000)],
+        );
+        let t0 = hub.new_ticket(0);
+        let t1 = hub.new_ticket(1);
+        drop(hub);
+
+        // Slot 0 holds the single window permit before warmup: planned_bytes stays at
+        // initial cols sum (2 * 100 = 200) while slot 1 waits for the window permit.
+        let wait = Duration::from_secs(2);
+        assert_eq!(started.recv_timeout(wait).unwrap(), 10);
+        assert_eq!(finished.recv_timeout(wait).unwrap(), 10);
+        let chunks0 = t0.get_chunks().unwrap();
+        assert!(chunks0.contains_key(&0));
+        assert!(!chunks0.contains_key(&1));
+        assert_eq!(t1.hub.inner.planned_bytes.load(Ordering::Acquire), 200);
+        assert_eq!(
+            t1.hub.inner.full_planned_bytes.load(Ordering::Acquire),
+            20_200
+        );
+
+        // Record warmup feedback predicting > 1 surviving row, then release slot 0 so slot 1
+        // acquires the window permit, resolves with deferred_cols promoted, and lifts
+        // planned_bytes to full_planned_bytes.
+        fb.record(
+            0,
+            AdaptiveFilterFeedback::REORDER_WARMUP_ROWS,
+            100,
+            0,
+            false,
+        );
+        t0.release();
+        let chunks1 = t1.get_chunks().unwrap();
+        assert_eq!(started.recv_timeout(wait).unwrap(), 20_000);
+        assert_eq!(finished.recv_timeout(wait).unwrap(), 20_000);
+        assert!(chunks1.contains_key(&0));
+        assert!(chunks1.contains_key(&1));
+        assert_eq!(t1.hub.inner.planned_bytes.load(Ordering::Acquire), 20_200);
+        t1.release();
     }
 }

@@ -2553,6 +2553,8 @@ impl ParquetTableSource {
 
         let mut shared_bloom_state = bloom::BloomProbeState::default();
         let mut shared_page_state = PageIndexProbeState::default();
+        let shared_feedback = (!phys_filters.is_empty() || !phys_rfs.is_empty())
+            .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
         for file_idx in surviving_indices {
             let cf = if !self.lazy_files.is_empty() {
                 self.ensure_lazy_file(file_idx)?
@@ -2648,9 +2650,19 @@ impl ParquetTableSource {
             let page_predicates =
                 collect_table_early_predicates(&cf.file_schema, &runtime_filters, &scan_filters);
             let planned_columns = scan_chunk_columns(&file_projection, &page_predicates);
-            let feedback = (!scan_filters.is_empty() || !runtime_filters.is_empty())
-                .then(|| AdaptiveFilterFeedback::new(cf.file_schema.len()));
-            let aligned = full_proj != file_projection || !cf.is_identity(&self.physical_schema);
+            let is_identity = cf.is_identity(&self.physical_schema);
+            let feedback = if !scan_filters.is_empty() || !runtime_filters.is_empty() {
+                if is_identity {
+                    shared_feedback
+                        .clone()
+                        .or_else(|| Some(AdaptiveFilterFeedback::new(cf.file_schema.len())))
+                } else {
+                    Some(AdaptiveFilterFeedback::new(cf.file_schema.len()))
+                }
+            } else {
+                None
+            };
+            let aligned = full_proj != file_projection || !is_identity;
             let alignment = aligned.then(|| {
                 Arc::new(ParquetAlignment {
                     full_schema: self.schema.clone(),
@@ -2668,7 +2680,7 @@ impl ParquetTableSource {
             });
             let mut local_bloom_state = bloom::BloomProbeState::default();
             let mut local_page_state = PageIndexProbeState::default();
-            let (bloom_state, page_state) = if cf.is_identity(&self.physical_schema) {
+            let (bloom_state, page_state) = if is_identity {
                 (&mut shared_bloom_state, &mut shared_page_state)
             } else {
                 (&mut local_bloom_state, &mut local_page_state)
