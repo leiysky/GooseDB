@@ -36,9 +36,11 @@ use parquet::schema::types::ColumnDescriptor;
 
 use super::CachedParquetFile;
 use crate::error::IoError;
+use crate::object_store::decode_parquet_footer_metadata;
+use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
-use crate::object_store::BoxFuture;
-use crate::object_store::JoinAllResults;
+use crate::object_store::meta_pipeline::metadata_decode_threads;
+use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::object_store::ObjectStore;
 use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
 use crate::object_store::PARQUET_TRAILER_BYTES;
@@ -52,42 +54,25 @@ pub(super) fn load_remote_files<'a>(
     options: &crate::ObjectStoreScanOptions,
     footer_only: bool,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    let entries: Vec<(&'a str, Option<u64>)> = keys
+        .map(|key| (key, listed_sizes.get(key).copied()))
+        .collect();
+    load_remote_files_with_known_sizes(store, entries, options, footer_only, None)
+}
+
+pub(super) fn load_remote_files_with_known_sizes(
+    store: &Arc<dyn ObjectStore>,
+    entries: Vec<(&str, Option<u64>)>,
+    options: &crate::ObjectStoreScanOptions,
+    footer_only: bool,
+    table_schema: Option<&Schema>,
+) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let capacity = options.max_prefetch_bytes.max(1);
     let budget = asyncband::semaphore::Semaphore::new(capacity);
     let io = crate::IoGlobalContext::current();
-    let read = |key: &'a str| {
-        let listed_len = listed_sizes.get(key).copied();
-        let budget = &budget;
-        let io = &io;
-        async move {
-            let estimated_bytes = listed_len
-                .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
-                .min(PARQUET_FOOTER_PREFETCH_BYTES);
-            let (size, meta, footer, tail) = io
-                .read(
-                    store.as_ref(),
-                    estimated_bytes,
-                    crate::object_store::read_parquet_footer(
-                        store,
-                        key,
-                        footer_only,
-                        listed_len,
-                        Some((budget, capacity)),
-                    ),
-                )
-                .await?;
-            build_cached_parquet_file(
-                PathBuf::from(key),
-                key.to_owned(),
-                None,
-                None,
-                meta,
-                Some((footer, tail)),
-                None,
-                size,
-            )
-        }
-    };
     let initial_read = if footer_only {
         PARQUET_TRAILER_BYTES
     } else {
@@ -97,41 +82,113 @@ pub(super) fn load_remote_files<'a>(
         crate::ObjectStoreScanMode::NaiveSerial => 1,
         _ => options.io_concurrency.min(capacity / initial_read).max(1),
     };
-    crate::block_on_io(crate::object_store::query_read(
-        &goose_vector::ScanByteBudget::current(),
-        crate::object_store::io_deadline(),
-        async {
-            if width == 1 || keys.len() <= 1 {
-                let mut files = Vec::with_capacity(keys.len());
-                for key in keys {
-                    files.push(read(key).await?);
-                }
-                return Ok(files);
-            }
-            // Refill a finished slot immediately: one throttled object need
-            // not stall the other reads. Store results in listing order.
-            let files: Vec<_> = keys.map(|key| (key, std::sync::OnceLock::new())).collect();
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let worker = || async {
-                while let Some((key, slot)) =
-                    files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let file = read(key).await?;
-                    slot.set(file)
-                        .unwrap_or_else(|_| unreachable!("file slot assigned twice"));
-                }
-                Ok(())
-            };
-            let workers = (0..width.min(files.len()))
-                .map(|_| Box::pin(worker()) as BoxFuture<'_, _>)
-                .collect();
-            JoinAllResults::new(workers).await?;
-            Ok(files
-                .into_iter()
-                .map(|(_, slot)| slot.into_inner().expect("completed footer read"))
-                .collect())
+    let fetch_ctx = (store, &budget, &io, capacity, footer_only);
+    run_interleaved_fetch_decode(
+        &fetch_ctx,
+        entries,
+        width,
+        |&(store, budget, io, capacity, footer_only), &(key, listed_len)| {
+            Box::pin(async move {
+                let estimated_bytes = listed_len
+                    .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
+                    .min(PARQUET_FOOTER_PREFETCH_BYTES);
+                io.read(
+                    store.as_ref(),
+                    estimated_bytes,
+                    fetch_parquet_footer_bytes(
+                        store,
+                        key,
+                        footer_only,
+                        listed_len,
+                        Some((budget, capacity)),
+                    ),
+                )
+                .await
+            })
         },
-    ))
+        |&(key, listed_len), raw| {
+            let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, listed_len, raw)?;
+            build_cached_parquet_file(
+                PathBuf::from(key),
+                key.to_owned(),
+                None,
+                None,
+                meta,
+                Some((footer, tail)),
+                table_schema,
+                size,
+            )
+        },
+    )
+}
+
+pub(super) fn load_local_files_parallel(
+    keys: &[String],
+    table_schema: Option<&Schema>,
+) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    if keys.len() < 16 {
+        return keys
+            .iter()
+            .map(|key| load_single_parquet_file(key, None, None, table_schema, false))
+            .collect();
+    }
+    let workers = metadata_decode_threads(keys.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_error: parking_lot::Mutex<Option<exn::Exn<IoError>>> = parking_lot::Mutex::new(None);
+    let slots: Vec<std::sync::OnceLock<CachedParquetFile>> = (0..keys.len())
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    let host = goose_ir::GlobalContext::current();
+    let tenant = goose_ir::TenantTag::current();
+    let deadline = crate::object_store::io_deadline();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let failed = &failed;
+            let first_error = &first_error;
+            let slots = &slots;
+            let host = host.clone();
+            let tenant = tenant.clone();
+            scope.spawn(move || {
+                let _host = host.enter();
+                let _tenant = tenant.enter();
+                let _deadline = deadline.replace();
+                loop {
+                    if failed.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= keys.len() {
+                        break;
+                    }
+                    match load_single_parquet_file(&keys[idx], None, None, table_schema, false) {
+                        Ok(cf) => {
+                            let _ = slots[idx].set(cf);
+                        }
+                        Err(err) => {
+                            let mut guard = first_error.lock();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            drop(guard);
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner() {
+        return Err(err);
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("parallel local parquet file"))
+        .collect())
 }
 
 /// Resident BYTE_ARRAY size statistics count the decoded bytes, excluding length

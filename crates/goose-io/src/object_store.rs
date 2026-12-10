@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::BufReader;
 use std::io::Read;
@@ -23,6 +24,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 
 use bytes::Bytes;
 use goose_ir::ErrorCode;
@@ -38,6 +41,7 @@ use parquet::file::reader::SerializedFileReader;
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
 
+pub(crate) mod meta_pipeline;
 #[cfg(test)]
 pub(crate) mod request_log;
 #[cfg(any(test, feature = "test-utils"))]
@@ -639,20 +643,74 @@ pub(crate) fn reassemble_span_into_outputs(
     Ok(())
 }
 
+struct ReadyState {
+    queue: VecDeque<usize>,
+    queued: Vec<bool>,
+    parent: Option<Waker>,
+}
+
+struct ReadyQueue {
+    state: Mutex<ReadyState>,
+}
+
+struct SlotWaker {
+    index: usize,
+    ready: Arc<ReadyQueue>,
+}
+
+impl Wake for SlotWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let parent = {
+            let mut state = self.ready.state.lock();
+            if !state.queued[self.index] {
+                state.queued[self.index] = true;
+                state.queue.push_back(self.index);
+            }
+            state.parent.clone()
+        };
+        if let Some(waker) = parent {
+            waker.wake();
+        }
+    }
+}
+
 /// Zero-dependency concurrent future join combinator for borrowed futures (`Pin<Box<dyn Future +
-/// Send + '_>>`).
+/// Send + '_>>`) with O(1)-per-wakeup readiness tracking.
 pub(crate) struct JoinAllResults<'a, T> {
     futures: Vec<Option<BoxFuture<'a, exn::Result<T, IoError>>>>,
     results: Vec<Option<T>>,
+    wakers: Vec<Waker>,
+    ready: Arc<ReadyQueue>,
     remaining: usize,
 }
 
 impl<'a, T: Unpin> JoinAllResults<'a, T> {
     pub(crate) fn new(futures: Vec<BoxFuture<'a, exn::Result<T, IoError>>>) -> Self {
         let len = futures.len();
+        let ready = Arc::new(ReadyQueue {
+            state: Mutex::new(ReadyState {
+                queue: (0..len).collect(),
+                queued: vec![true; len],
+                parent: None,
+            }),
+        });
+        let wakers = (0..len)
+            .map(|index| {
+                Waker::from(Arc::new(SlotWaker {
+                    index,
+                    ready: Arc::clone(&ready),
+                }))
+            })
+            .collect();
         Self {
             futures: futures.into_iter().map(Some).collect(),
             results: (0..len).map(|_| None).collect(),
+            wakers,
+            ready,
             remaining: len,
         }
     }
@@ -672,15 +730,58 @@ impl<T: Unpin> Future for JoinAllResults<'_, T> {
             return Poll::Ready(Ok(out));
         }
 
-        for idx in 0..this.futures.len() {
+        {
+            let mut state = this.ready.state.lock();
+            if !state
+                .parent
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                state.parent = Some(cx.waker().clone());
+            }
+        }
+
+        // Bound polls per turn so self-waking futures (e.g. `yield_now`) cannot starve the runtime.
+        let poll_limit = this.futures.len().max(32);
+        let mut polls = 0usize;
+        loop {
+            if polls >= poll_limit {
+                let has_more = !this.ready.state.lock().queue.is_empty();
+                if has_more {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                break;
+            }
+            let next_idx = {
+                let mut state = this.ready.state.lock();
+                let idx = state.queue.pop_front();
+                if let Some(i) = idx {
+                    state.queued[i] = false;
+                }
+                idx
+            };
+            let Some(idx) = next_idx else {
+                break;
+            };
             let Some(fut) = this.futures[idx].as_mut() else {
                 continue;
             };
-            match fut.as_mut().poll(cx) {
+            polls += 1;
+            let mut slot_cx = Context::from_waker(&this.wakers[idx]);
+            match fut.as_mut().poll(&mut slot_cx) {
                 Poll::Ready(Ok(val)) => {
                     this.futures[idx] = None;
                     this.results[idx] = Some(val);
                     this.remaining -= 1;
+                    if this.remaining == 0 {
+                        let out = this
+                            .results
+                            .iter_mut()
+                            .map(|r| r.take().expect("missing join result"))
+                            .collect();
+                        return Poll::Ready(Ok(out));
+                    }
                 }
                 Poll::Ready(Err(err)) => {
                     // Drop remaining futures immediately to cancel in-flight work.
@@ -693,16 +794,7 @@ impl<T: Unpin> Future for JoinAllResults<'_, T> {
             }
         }
 
-        if this.remaining == 0 {
-            let out = this
-                .results
-                .iter_mut()
-                .map(|r| r.take().expect("missing join result"))
-                .collect();
-            Poll::Ready(Ok(out))
-        } else {
-            Poll::Pending
-        }
+        Poll::Pending
     }
 }
 
@@ -1039,6 +1131,41 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     }))
 }
 
+pub(crate) struct RawParquetFooter {
+    pub(crate) file_len: u64,
+    pub(crate) footer_start: u64,
+    pub(crate) raw_footer: Bytes,
+    pub(crate) tail: Bytes,
+}
+
+fn wrap_listed_len_footer_error(
+    key: &str,
+    listed_len: Option<u64>,
+    error: exn::Exn<IoError>,
+) -> exn::Exn<IoError> {
+    // A length taken from a manifest or a listing is another system's hint.
+    // When the object does not match it, point at the hint instead of at the
+    // file, but only for outcomes that are about the bytes: a corrupted
+    // footer is re-framed, a short or out-of-bounds read stays `Transport`
+    // so callers keep retrying with the recorded length named, and anything
+    // else (cancelled, expired) is passed through so it is not misreported.
+    match (listed_len, error.code) {
+        (Some(len), goose_ir::ErrorCode::DataCorruption) => {
+            error.raise(IoError::data_corruption(format!(
+                "Parquet footer of {} does not match the recorded length {len} bytes (from the \
+                 Iceberg manifest or listing)",
+                crate::redact_uri(key)
+            )))
+        }
+        (Some(len), goose_ir::ErrorCode::Transport) => error.raise(IoError::transport(format!(
+            "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
+                 or listing) failed",
+            crate::redact_uri(key)
+        ))),
+        _ => error,
+    }
+}
+
 pub(crate) async fn read_parquet_footer(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -1046,41 +1173,57 @@ pub(crate) async fn read_parquet_footer(
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    match read_parquet_footer_inner(store, key, footer_only, listed_len, budget).await {
-        Ok(value) => Ok(value),
-        // A length taken from a manifest or a listing is another system's hint.
-        // When the object does not match it, point at the hint instead of at the
-        // file, but only for outcomes that are about the bytes: a corrupted
-        // footer is re-framed, a short or out-of-bounds read stays `Transport`
-        // so callers keep retrying with the recorded length named, and anything
-        // else (cancelled, expired) is passed through so it is not misreported.
-        Err(error) => Err(match (listed_len, error.code) {
-            (Some(len), goose_ir::ErrorCode::DataCorruption) => {
-                error.raise(IoError::data_corruption(format!(
-                    "Parquet footer of {} does not match the recorded length {len} bytes (from the \
-                     Iceberg manifest or listing)",
-                    crate::redact_uri(key)
-                )))
-            }
-            (Some(len), goose_ir::ErrorCode::Transport) => {
-                error.raise(IoError::transport(format!(
-                    "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
-                     or listing) failed",
-                    crate::redact_uri(key)
-                )))
-            }
-            _ => error,
-        }),
-    }
+    let raw = fetch_parquet_footer_bytes(store, key, footer_only, listed_len, budget).await?;
+    decode_parquet_footer_metadata(key, listed_len, raw)
 }
 
-async fn read_parquet_footer_inner(
+/// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
+pub(crate) async fn fetch_parquet_footer_bytes(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     footer_only: bool,
     listed_len: Option<u64>,
     budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<RawParquetFooter, IoError> {
+    fetch_parquet_footer_bytes_inner(store, key, footer_only, listed_len, budget)
+        .await
+        .map_err(|error| wrap_listed_len_footer_error(key, listed_len, error))
+}
+
+/// Parses previously fetched Parquet footer bytes on a CPU worker thread.
+pub(crate) fn decode_parquet_footer_metadata(
+    key: &str,
+    listed_len: Option<u64>,
+    raw: RawParquetFooter,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let RawParquetFooter {
+        file_len,
+        footer_start,
+        raw_footer,
+        tail,
+    } = raw;
+    let footer_slice = ColumnChunkSlice::from_bytes(raw_footer.clone(), footer_start, file_len);
+    let reader = SerializedFileReader::new(footer_slice).map_err(|e| {
+        wrap_listed_len_footer_error(
+            key,
+            listed_len,
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Failed to parse Parquet metadata {}: {e}",
+                crate::redact_uri(key)
+            ))),
+        )
+    })?;
+    let meta = Arc::new(reader.metadata().clone());
+    Ok((file_len, meta, raw_footer, tail))
+}
+
+async fn fetch_parquet_footer_bytes_inner(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<RawParquetFooter, IoError> {
     let limit = if footer_only {
         PARQUET_TRAILER_BYTES
     } else {
@@ -1187,15 +1330,12 @@ async fn read_parquet_footer_inner(
         Bytes::from(combined)
     };
 
-    let footer_slice = ColumnChunkSlice::from_bytes(raw_footer.clone(), footer_start, file_len);
-    let reader = SerializedFileReader::new(footer_slice).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to parse Parquet metadata {}: {e}",
-            crate::redact_uri(key)
-        ))
-    })?;
-    let meta = Arc::new(reader.metadata().clone());
-    Ok((file_len, meta, raw_footer, tail))
+    Ok(RawParquetFooter {
+        file_len,
+        footer_start,
+        raw_footer,
+        tail,
+    })
 }
 
 /// Fallback synchronous `parquet::file::reader::ChunkReader` backed by `ObjectStore`
@@ -1316,6 +1456,44 @@ impl ObjectStoreChunkReader {
         }
         Ok(bytes)
     }
+}
+
+pub(crate) async fn admitted_range_async(
+    store: &dyn ObjectStore,
+    key: &str,
+    start: u64,
+    length: usize,
+) -> exn::Result<Bytes, IoError> {
+    let io = crate::IoGlobalContext::current();
+    let mut lease = io.admit_read(store, length as u64).await?;
+    let bytes = crate::io_scheduler::scope_read(
+        lease.as_mut(),
+        &io.weighted_io,
+        store.get_range(key, start, length),
+    )
+    .await?;
+    if let Some(lease) = &mut lease {
+        lease.transferred(bytes.len() as u64);
+    }
+    Ok(bytes)
+}
+
+pub(crate) async fn admitted_hot_bytes_async(
+    store: &dyn ObjectStore,
+    key: &str,
+) -> exn::Result<Bytes, IoError> {
+    let io = crate::IoGlobalContext::current();
+    let mut lease = io.admit_read(store, 0).await?;
+    let bytes = crate::io_scheduler::scope_read(
+        lease.as_mut(),
+        &io.weighted_io,
+        store.read_all_with_hint(key, crate::CacheHint::HotMetadata),
+    )
+    .await?;
+    if let Some(lease) = &mut lease {
+        lease.transferred(bytes.len() as u64);
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn admitted_range(

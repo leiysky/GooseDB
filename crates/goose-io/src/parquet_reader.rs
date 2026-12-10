@@ -527,19 +527,13 @@ impl ParquetTableSource {
                 "ParquetTableSource requires at least one file",
             )));
         }
-        let mut files: Vec<CachedParquetFile> = Vec::with_capacity(paths.len());
-        let mut keys: Vec<String> = Vec::with_capacity(paths.len());
-        let mut total_rows = 0u64;
-        let mut total_bytes = 0u64;
-
-        for path in &paths {
-            let key = path.to_string_lossy().into_owned();
-            let cf = load_single_parquet_file(&key, None, None, None, false)?;
-            total_rows += cf.total_rows;
-            total_bytes += cf.file_size;
-            keys.push(key);
-            files.push(cf);
-        }
+        let keys: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut files = metadata::load_local_files_parallel(&keys, None)?;
+        let total_rows: u64 = files.iter().map(|cf| cf.total_rows).sum();
+        let total_bytes: u64 = files.iter().map(|cf| cf.file_size).sum();
         let schema = unify_file_schemas(&mut files)?;
 
         Ok(Self {
@@ -652,10 +646,8 @@ impl ParquetTableSource {
                 footer_only,
             )?
         } else {
-            expanded
-                .iter()
-                .map(|file| load_single_parquet_file(&file.uri, None, None, None, false))
-                .collect::<exn::Result<Vec<_>, IoError>>()?
+            let local_keys: Vec<String> = expanded.iter().map(|file| file.uri.clone()).collect();
+            metadata::load_local_files_parallel(&local_keys, None)?
         };
         let physical_schema = unify_file_schemas(&mut files)?;
         let hive = discover_hive_partitions(expanded, &physical_schema);
@@ -837,6 +829,43 @@ impl ParquetTableSource {
                     bytes,
                 )
             })
+    }
+
+    fn prefetch_lazy_files(&self, indices: &[usize]) -> exn::Result<(), IoError> {
+        let uncached: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&idx| self.lazy_files[idx].loaded.get().is_none())
+            .collect();
+        if uncached.len() <= 1 {
+            return Ok(());
+        }
+        let loaded = if let Some(store) = self.object_store.as_ref() {
+            let entries: Vec<(&str, Option<u64>)> = uncached
+                .iter()
+                .map(|&idx| {
+                    let lf = &self.lazy_files[idx];
+                    (lf.key.as_str(), lf.known_size)
+                })
+                .collect();
+            metadata::load_remote_files_with_known_sizes(
+                store,
+                entries,
+                &self.object_store_opts,
+                false,
+                Some(&self.physical_schema),
+            )?
+        } else {
+            let keys: Vec<String> = uncached
+                .iter()
+                .map(|&idx| self.lazy_files[idx].key.clone())
+                .collect();
+            metadata::load_local_files_parallel(&keys, Some(&self.physical_schema))?
+        };
+        for (idx, cf) in uncached.into_iter().zip(loaded) {
+            let _ = self.lazy_files[idx].loaded.set(cf);
+        }
+        Ok(())
     }
 
     fn ensure_lazy_file(&self, idx: usize) -> exn::Result<&CachedParquetFile, IoError> {
@@ -1049,6 +1078,8 @@ impl ParquetTableSource {
         if !self.files.is_empty() {
             return Ok(self.files.clone());
         }
+        let all_indices: Vec<usize> = (0..self.lazy_files.len()).collect();
+        self.prefetch_lazy_files(&all_indices)?;
         let mut out = Vec::with_capacity(self.lazy_files.len());
         for idx in 0..self.lazy_files.len() {
             out.push(self.ensure_lazy_file(idx)?.clone());
@@ -2028,6 +2059,7 @@ impl TableSource for ParquetTableSource {
         let requested = requested_columns(physical, &proj_indices, filters, runtime_filters);
         let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
         let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
+        let mut bloom_state = bloom::BloomProbeState::default();
         for cf in &self.files {
             cf.validate_selected(physical, &requested)?;
             self.plan_cached_file_row_groups(
@@ -2049,6 +2081,7 @@ impl TableSource for ParquetTableSource {
                         && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
                 },
                 |rg| has_empty_rf || excludes(rg),
+                &mut bloom_state,
                 &mut stats,
                 &mut rg_plans,
                 &mut pending,
@@ -2418,6 +2451,7 @@ impl ParquetTableSource {
 
         let mut rg_plans = Vec::new();
         let mut pending = Vec::new();
+        let mut surviving_indices = Vec::with_capacity(num_files);
 
         for file_idx in 0..num_files {
             if has_empty_rf
@@ -2428,7 +2462,15 @@ impl ParquetTableSource {
                 stats.pruned_files += 1;
                 continue;
             }
+            surviving_indices.push(file_idx);
+        }
 
+        if !self.lazy_files.is_empty() {
+            self.prefetch_lazy_files(&surviving_indices)?;
+        }
+
+        let mut shared_bloom_state = bloom::BloomProbeState::default();
+        for file_idx in surviving_indices {
             let cf = if !self.lazy_files.is_empty() {
                 self.ensure_lazy_file(file_idx)?
             } else {
@@ -2541,6 +2583,12 @@ impl ParquetTableSource {
                         .unwrap_or_default(),
                 })
             });
+            let mut local_bloom_state = bloom::BloomProbeState::default();
+            let bloom_state = if cf.is_identity(&self.physical_schema) {
+                &mut shared_bloom_state
+            } else {
+                &mut local_bloom_state
+            };
             self.plan_cached_file_row_groups(
                 cf,
                 &FileRowGroupPlan {
@@ -2566,6 +2614,7 @@ impl ParquetTableSource {
                     sparse.excludes(rg)
                         || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
                 },
+                bloom_state,
                 &mut stats,
                 &mut rg_plans,
                 &mut pending,
@@ -2575,11 +2624,16 @@ impl ParquetTableSource {
         Ok((self.finish_morsels(pending, rg_plans), stats))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Row-group planning threads file metadata, shared Bloom state, stats, and prefetch accumulators"
+    )]
     fn plan_cached_file_row_groups(
         &self,
         cf: &CachedParquetFile,
         plan: &FileRowGroupPlan<'_>,
         skip_rg: impl Fn(&[Option<ColumnStats>]) -> bool,
+        bloom_state: &mut bloom::BloomProbeState,
         stats: &mut ScanPlanStats,
         rg_plans: &mut Vec<RgPrefetchPlan>,
         pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
@@ -2591,7 +2645,6 @@ impl ParquetTableSource {
             plan.morsel_projection.as_deref().map(Arc::from);
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
-        let mut bloom_state = bloom::BloomProbeState::default();
 
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
@@ -2607,7 +2660,7 @@ impl ParquetTableSource {
                     plan.page_predicates,
                     self.object_store.as_ref(),
                     self.object_store_opts.coalesce,
-                    &mut bloom_state,
+                    bloom_state,
                 )?
             {
                 stats.pruned_row_groups += 1;

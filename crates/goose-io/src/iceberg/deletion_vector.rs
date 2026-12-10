@@ -227,6 +227,78 @@ pub fn read_puffin_deletion_vector(
     decode_deletion_vector_v1(&blob)
 }
 
+/// Fetches raw Iceberg v3 `deletion-vector-v1` blob bytes asynchronously from an [`ObjectStore`]
+/// without performing Roaring decoding on the async I/O runtime.
+pub(crate) async fn fetch_puffin_dv_blob_async(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    content_offset: i64,
+    content_size_in_bytes: i64,
+) -> exn::Result<bytes::Bytes, IoError> {
+    let (start, size, end) = validate_puffin_dv_bounds(content_offset, content_size_in_bytes)?;
+    let file_len = store.file_len(key).await?;
+    if file_len < 20 {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Truncated Puffin file",
+        )));
+    }
+    if file_len <= 512 * 1024 {
+        let all = crate::object_store::admitted_hot_bytes_async(store.as_ref(), key).await?;
+        if all.len() as u64 != file_len {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Truncated Puffin file read",
+            )));
+        }
+        if &all[..4] != PUFFIN_MAGIC {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Invalid Puffin file magic",
+            )));
+        }
+        let footer_start = validate_puffin_tail(&all[all.len() - 12..], file_len, end)? as usize;
+        if &all[footer_start..footer_start + 4] != PUFFIN_MAGIC {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Invalid Puffin footer prefix",
+            )));
+        }
+        let start_u = start as usize;
+        return Ok(all.slice(start_u..start_u + size));
+    }
+
+    let head = store
+        .get_with_hint(key, 0, 4, CacheHint::HotMetadata)
+        .await?;
+    if head.as_ref() != PUFFIN_MAGIC {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Invalid Puffin file magic",
+        )));
+    }
+    let tail = store
+        .get_with_hint(key, file_len - 12, 12, CacheHint::HotMetadata)
+        .await?;
+    let footer_start = validate_puffin_tail(tail.as_ref(), file_len, end)?;
+    let footer_magic = store
+        .get_with_hint(key, footer_start, 4, CacheHint::HotMetadata)
+        .await?;
+    if footer_magic.as_ref() != PUFFIN_MAGIC {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Invalid Puffin footer prefix",
+        )));
+    }
+    let blob = store
+        .get_with_hint(key, start, size, CacheHint::HotMetadata)
+        .await?;
+    if blob.len() != size {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Truncated Puffin DV blob",
+        )));
+    }
+    Ok(blob)
+}
+
+pub(crate) fn decode_puffin_dv_blob(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
+    decode_deletion_vector_v1(blob)
+}
+
 /// Reads an Iceberg v3 `deletion-vector-v1` blob from an [`ObjectStore`] (routing through
 /// `CacheHint::HotMetadata` for `cache2` L1 caching) into a compact [`RoaringTreemap`].
 pub fn read_puffin_deletion_vector_from_store(

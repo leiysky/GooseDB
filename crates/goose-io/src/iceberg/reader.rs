@@ -51,9 +51,12 @@ use partition::Transform;
 
 use crate::error::IoError;
 use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
+use crate::iceberg::manifest::parse_snapshot_manifest_bytes;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
@@ -66,9 +69,15 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
-use crate::object_store::load_parquet_metadata_from_store_with_len;
+use crate::object_store::decode_parquet_footer_metadata;
+use crate::object_store::fetch_parquet_footer_bytes;
+use crate::object_store::load_parquet_metadata_and_tail_with_len;
+use crate::object_store::meta_pipeline::metadata_decode_threads;
+use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreChunkReader;
+use crate::object_store::RawParquetFooter;
+use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
 use crate::parquet_reader::extract_rg_stats_with_metadata;
 use crate::parquet_reader::page_index::IndexFile;
 use crate::parquet_reader::page_index::PageIndexCache;
@@ -143,6 +152,7 @@ struct CachedIcebergFooter {
     indexes: PageIndexCache,
     file_len: u64,
     metadata: Arc<ParquetMetaData>,
+    tail_bytes: Option<bytes::Bytes>,
     local: Option<(PreadFile, Arc<SerializedFileReader<PreadFile>>)>,
 }
 
@@ -842,6 +852,7 @@ impl IcebergTableSource {
                 return Ok(files.clone());
             }
         }
+        self.prefetch_staged_manifests_and_footers(&[], false, false, false)?;
         let mut out = Vec::new();
         for &idx in &self.data_manifest_indices {
             let parsed = self.load_manifest_cached(idx)?;
@@ -928,40 +939,28 @@ impl IcebergTableSource {
         Ok((footer.file_len, Arc::clone(&footer.metadata)))
     }
 
+    fn manifest_expected_bytes(&self, manifest_idx: usize) -> Option<usize> {
+        self.manifest_list
+            .get(manifest_idx)
+            .and_then(|entry| (entry.manifest_length > 0).then_some(entry.manifest_length as usize))
+    }
+
     fn load_manifest_cached(
         &self,
         manifest_idx: usize,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
         // The manifest list states every manifest's length, so the read needs no
         // size probe. A zero means the writer did not record it.
-        let expected = self.manifest_list.get(manifest_idx).and_then(|entry| {
-            (entry.manifest_length > 0).then_some(entry.manifest_length as usize)
-        });
+        let expected = self.manifest_expected_bytes(manifest_idx);
         self.load_manifest(manifest_idx, expected)
     }
 
-    fn load_manifest(
+    fn build_parsed_manifest(
         &self,
         manifest_idx: usize,
-        expected_bytes: Option<usize>,
+        entries: Vec<ManifestEntry>,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
-        {
-            let guard = self.manifest_cache.read();
-            if let Some(parsed) = guard.get(&manifest_idx) {
-                return Ok(Arc::clone(parsed));
-            }
-        }
         let manifest = &self.manifest_list[manifest_idx];
-        let m_key = resolve_iceberg_location(
-            &self.table_dir,
-            Some(&self.table_location),
-            &manifest.manifest_path,
-        );
-        self.storage_credentials
-            .location_policy()
-            .check_read_path(&m_key)?;
-        let entries =
-            read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest, expected_bytes)?;
         let mut data = Vec::new();
         let mut pos_deletes = Vec::new();
         let mut eq_deletes = Vec::new();
@@ -1004,17 +1003,60 @@ impl IcebergTableSource {
                 }
             }
         }
-        self.manifests_loaded.fetch_add(1, Ordering::Relaxed);
         let parsed = Arc::new(ParsedManifest {
             data,
             pos_deletes,
             eq_deletes,
         });
         let mut guard = self.manifest_cache.write();
-        let cached = guard
-            .entry(manifest_idx)
-            .or_insert_with(|| Arc::clone(&parsed));
-        Ok(Arc::clone(cached))
+        let cached = match guard.entry(manifest_idx) {
+            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                self.manifests_loaded.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(slot.insert(parsed))
+            }
+        };
+        Ok(cached)
+    }
+
+    fn load_manifest(
+        &self,
+        manifest_idx: usize,
+        expected_bytes: Option<usize>,
+    ) -> exn::Result<Arc<ParsedManifest>, IoError> {
+        {
+            let guard = self.manifest_cache.read();
+            if let Some(parsed) = guard.get(&manifest_idx) {
+                return Ok(Arc::clone(parsed));
+            }
+        }
+        let manifest = &self.manifest_list[manifest_idx];
+        let m_key = resolve_iceberg_location(
+            &self.table_dir,
+            Some(&self.table_location),
+            &manifest.manifest_path,
+        );
+        self.storage_credentials
+            .location_policy()
+            .check_read_path(&m_key)?;
+        let entries =
+            read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest, expected_bytes)?;
+        self.build_parsed_manifest(manifest_idx, entries)
+    }
+
+    fn store_cached_footer(
+        &self,
+        resolved_key: String,
+        footer: Arc<CachedIcebergFooter>,
+    ) -> Arc<CachedIcebergFooter> {
+        let mut guard = self.footer_cache.write();
+        match guard.entry(resolved_key) {
+            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                self.footer_reads.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(slot.insert(footer))
+            }
+        }
     }
 
     fn load_footer_cached(
@@ -1029,12 +1071,13 @@ impl IcebergTableSource {
             }
         }
         let footer = if let Some(ref store) = self.store {
-            let (file_len, metadata) =
-                load_parquet_metadata_from_store_with_len(store, resolved_key, known_len)?;
+            let (file_len, metadata, _raw_footer, tail) =
+                load_parquet_metadata_and_tail_with_len(store, resolved_key, false, known_len)?;
             Arc::new(CachedIcebergFooter {
                 indexes: PageIndexCache::default(),
                 file_len,
                 metadata,
+                tail_bytes: Some(tail),
                 local: None,
             })
         } else {
@@ -1051,15 +1094,447 @@ impl IcebergTableSource {
                 indexes: PageIndexCache::default(),
                 file_len,
                 metadata,
+                tail_bytes: None,
                 local: Some((pread, reader)),
             })
         };
-        self.footer_reads.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.footer_cache.write();
-        let cached = guard
-            .entry(resolved_key.to_owned())
-            .or_insert_with(|| Arc::clone(&footer));
-        Ok(Arc::clone(cached))
+        Ok(self.store_cached_footer(resolved_key.to_owned(), footer))
+    }
+
+    fn is_data_file_pruned(&self, tracked: &TrackedFile, zone_filters: &[Expr]) -> bool {
+        let part_spec = self.partition_specs.get(&tracked.spec_id);
+        let file_stats = self.build_data_file_stats(&tracked.file);
+        can_prune_with_filters(zone_filters, &self.schema, &file_stats)
+            || part_spec.is_some_and(|spec| {
+                self.can_prune_data_partition(&tracked.file, spec, zone_filters)
+            })
+    }
+
+    /// Runs zero-barrier staged async fetch + parallel CPU decoding across
+    /// Stage 1 (Iceberg data & lazily triggered delete manifests) and Stage 2
+    /// (surviving data file Parquet footers), populating `manifest_cache` and
+    /// `footer_cache` while keeping downstream deterministic planning exact.
+    fn prefetch_staged_manifests_and_footers(
+        &self,
+        zone_filters: &[Expr],
+        has_empty_rf: bool,
+        include_delete_manifests: bool,
+        include_footers: bool,
+    ) -> exn::Result<(), IoError> {
+        if has_empty_rf {
+            return Ok(());
+        }
+
+        let snapshot_may_have_deletes = self
+            .active_snapshot_summary
+            .get("total-delete-files")
+            .is_none_or(|s| s != "0");
+
+        let mut surviving_data_manifests: Vec<usize> = Vec::new();
+        for &m_idx in &self.data_manifest_indices {
+            let manifest = &self.manifest_list[m_idx];
+            let may_carry_legacy_deletes = snapshot_may_have_deletes
+                && manifest
+                    .partitions
+                    .as_ref()
+                    .is_none_or(|ps| ps.is_empty() || ps.iter().any(|p| p.contains_null));
+            if !may_carry_legacy_deletes && self.can_prune_manifest(manifest, zone_filters) {
+                continue;
+            }
+            surviving_data_manifests.push(m_idx);
+        }
+
+        let mut uncached_data_manifests: Vec<(usize, String, Option<usize>)> = Vec::new();
+        let mut cached_data_manifests: Vec<Arc<ParsedManifest>> = Vec::new();
+        {
+            let guard = self.manifest_cache.read();
+            for m_idx in surviving_data_manifests {
+                if let Some(parsed) = guard.get(&m_idx) {
+                    cached_data_manifests.push(Arc::clone(parsed));
+                } else {
+                    let manifest = &self.manifest_list[m_idx];
+                    let m_key = resolve_iceberg_location(
+                        &self.table_dir,
+                        Some(&self.table_location),
+                        &manifest.manifest_path,
+                    );
+                    self.storage_credentials
+                        .location_policy()
+                        .check_read_path(&m_key)?;
+                    uncached_data_manifests.push((
+                        m_idx,
+                        m_key,
+                        self.manifest_expected_bytes(m_idx),
+                    ));
+                }
+            }
+        }
+
+        let mut uncached_delete_manifests: Vec<(usize, String, Option<usize>)> = Vec::new();
+        if include_delete_manifests && !self.delete_manifest_indices.is_empty() {
+            let guard = self.manifest_cache.read();
+            for &m_idx in &self.delete_manifest_indices {
+                let manifest = &self.manifest_list[m_idx];
+                if self.can_prune_manifest(manifest, zone_filters) {
+                    continue;
+                }
+                if !guard.contains_key(&m_idx) {
+                    let m_key = resolve_iceberg_location(
+                        &self.table_dir,
+                        Some(&self.table_location),
+                        &manifest.manifest_path,
+                    );
+                    self.storage_credentials
+                        .location_policy()
+                        .check_read_path(&m_key)?;
+                    uncached_delete_manifests.push((
+                        m_idx,
+                        m_key,
+                        self.manifest_expected_bytes(m_idx),
+                    ));
+                }
+            }
+        }
+
+        let queued_footers: parking_lot::Mutex<HashSet<String>> =
+            parking_lot::Mutex::new(self.footer_cache.read().keys().cloned().collect());
+        let mut initial_footers: Vec<(String, Option<u64>)> = Vec::new();
+        let mut any_surviving_data = false;
+
+        for parsed in &cached_data_manifests {
+            for (tracked, _) in &parsed.data {
+                if self.is_data_file_pruned(tracked, zone_filters) {
+                    continue;
+                }
+                any_surviving_data = true;
+                if include_footers {
+                    let resolved_key = resolve_iceberg_location(
+                        &self.table_dir,
+                        Some(&self.table_location),
+                        &tracked.file.file_path,
+                    );
+                    let known_len = (tracked.file.file_size_in_bytes > 0)
+                        .then_some(tracked.file.file_size_in_bytes as u64);
+                    if queued_footers.lock().insert(resolved_key.clone()) {
+                        initial_footers.push((resolved_key, known_len));
+                    }
+                }
+            }
+        }
+
+        if let Some(ref store) = self.store {
+            let width = match self.object_store_opts.mode {
+                ObjectStoreScanMode::NaiveSerial => 1,
+                _ => self.object_store_opts.io_concurrency.max(1),
+            };
+            if width <= 1 {
+                return Ok(());
+            }
+
+            enum StageJob {
+                Manifest {
+                    idx: usize,
+                    key: String,
+                    expected_bytes: Option<usize>,
+                    is_data: bool,
+                },
+                Footer {
+                    resolved_key: String,
+                    known_len: Option<u64>,
+                },
+            }
+
+            enum StageRaw {
+                Manifest(bytes::Bytes),
+                Footer(RawParquetFooter),
+            }
+
+            let pending_delete_manifests: parking_lot::Mutex<Vec<(usize, String, Option<usize>)>> =
+                parking_lot::Mutex::new(if any_surviving_data {
+                    Vec::new()
+                } else {
+                    uncached_delete_manifests.clone()
+                });
+
+            let mut initial_high: Vec<StageJob> = uncached_data_manifests
+                .into_iter()
+                .map(|(idx, key, expected_bytes)| StageJob::Manifest {
+                    idx,
+                    key,
+                    expected_bytes,
+                    is_data: true,
+                })
+                .collect();
+            if any_surviving_data {
+                initial_high.extend(uncached_delete_manifests.into_iter().map(
+                    |(idx, key, expected_bytes)| StageJob::Manifest {
+                        idx,
+                        key,
+                        expected_bytes,
+                        is_data: false,
+                    },
+                ));
+            }
+            let initial_low: Vec<StageJob> = initial_footers
+                .into_iter()
+                .map(|(resolved_key, known_len)| StageJob::Footer {
+                    resolved_key,
+                    known_len,
+                })
+                .collect();
+
+            if initial_high.len() + initial_low.len() <= 1 && initial_high.is_empty() {
+                return Ok(());
+            }
+
+            let capacity = self.object_store_opts.max_prefetch_bytes.max(1);
+            let budget = asyncband::semaphore::Semaphore::new(capacity);
+            let io = crate::IoGlobalContext::current();
+
+            let fetch_ctx = (store, &budget, &io, capacity);
+            return run_staged_interleaved_pipeline(
+                &fetch_ctx,
+                initial_high,
+                initial_low,
+                width,
+                |&(store, budget, io, capacity), job| {
+                    Box::pin(async move {
+                        match job {
+                            StageJob::Manifest {
+                                key,
+                                expected_bytes,
+                                ..
+                            } => {
+                                let bytes = fetch_snapshot_manifest_bytes_async(
+                                    store,
+                                    key,
+                                    *expected_bytes,
+                                )
+                                .await?;
+                                Ok(StageRaw::Manifest(bytes))
+                            }
+                            StageJob::Footer {
+                                resolved_key,
+                                known_len,
+                            } => {
+                                let estimated_bytes = known_len
+                                    .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
+                                    .min(PARQUET_FOOTER_PREFETCH_BYTES);
+                                let raw = io
+                                    .read(
+                                        store.as_ref(),
+                                        estimated_bytes,
+                                        fetch_parquet_footer_bytes(
+                                            store,
+                                            resolved_key,
+                                            false,
+                                            *known_len,
+                                            Some((budget, capacity)),
+                                        ),
+                                    )
+                                    .await?;
+                                Ok(StageRaw::Footer(raw))
+                            }
+                        }
+                    })
+                },
+                |job, raw, enqueue_low| match (job, raw) {
+                    (
+                        StageJob::Manifest {
+                            idx,
+                            key,
+                            expected_bytes,
+                            is_data,
+                        },
+                        StageRaw::Manifest(bytes),
+                    ) => {
+                        let manifest = &self.manifest_list[idx];
+                        let entries = parse_snapshot_manifest_bytes(
+                            bytes.as_ref(),
+                            &key,
+                            manifest,
+                            expected_bytes.is_some(),
+                        )?;
+                        let parsed = self.build_parsed_manifest(idx, entries)?;
+                        if is_data {
+                            let mut manifest_had_surviving = false;
+                            for (tracked, _) in &parsed.data {
+                                if self.is_data_file_pruned(tracked, zone_filters) {
+                                    continue;
+                                }
+                                manifest_had_surviving = true;
+                                if include_footers {
+                                    let resolved_key = resolve_iceberg_location(
+                                        &self.table_dir,
+                                        Some(&self.table_location),
+                                        &tracked.file.file_path,
+                                    );
+                                    let known_len = (tracked.file.file_size_in_bytes > 0)
+                                        .then_some(tracked.file.file_size_in_bytes as u64);
+                                    if queued_footers.lock().insert(resolved_key.clone()) {
+                                        enqueue_low(StageJob::Footer {
+                                            resolved_key,
+                                            known_len,
+                                        });
+                                    }
+                                }
+                            }
+                            if manifest_had_surviving {
+                                let delete_jobs =
+                                    std::mem::take(&mut *pending_delete_manifests.lock());
+                                for (d_idx, d_key, d_expected) in delete_jobs {
+                                    enqueue_low(StageJob::Manifest {
+                                        idx: d_idx,
+                                        key: d_key,
+                                        expected_bytes: d_expected,
+                                        is_data: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    (
+                        StageJob::Footer {
+                            resolved_key,
+                            known_len,
+                        },
+                        StageRaw::Footer(raw),
+                    ) => {
+                        let (file_len, metadata, _raw_footer, tail) =
+                            decode_parquet_footer_metadata(&resolved_key, known_len, raw)?;
+                        let footer = Arc::new(CachedIcebergFooter {
+                            indexes: PageIndexCache::default(),
+                            file_len,
+                            metadata,
+                            tail_bytes: Some(tail),
+                            local: None,
+                        });
+                        let _ = self.store_cached_footer(resolved_key, footer);
+                        Ok(())
+                    }
+                    _ => unreachable!("mismatched staged job and raw payload"),
+                },
+            );
+        }
+
+        // Local filesystem path: parallelize manifest parsing and footer opens across CPU threads.
+        let host = goose_ir::GlobalContext::current();
+        let tenant = goose_ir::TenantTag::current();
+        let deadline = crate::object_store::io_deadline();
+
+        if uncached_data_manifests.len() >= 4 {
+            let next = AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let first_err: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
+                parking_lot::Mutex::new(None);
+            let workers = metadata_decode_threads(uncached_data_manifests.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let failed = &failed;
+                    let first_err = &first_err;
+                    let items = &uncached_data_manifests;
+                    let host = host.clone();
+                    let tenant = tenant.clone();
+                    scope.spawn(move || {
+                        let _host = host.enter();
+                        let _tenant = tenant.enter();
+                        let _deadline = deadline.replace();
+                        loop {
+                            if failed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let pos = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(m_idx, _, expected)) = items.get(pos) else {
+                                break;
+                            };
+                            if let Err(err) = self.load_manifest(m_idx, expected) {
+                                let mut slot = first_err.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                drop(slot);
+                                failed.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
+            }
+        }
+
+        if include_footers {
+            let mut local_footers = initial_footers;
+            let guard = self.manifest_cache.read();
+            for &(m_idx, _, _) in &uncached_data_manifests {
+                if let Some(parsed) = guard.get(&m_idx) {
+                    for (tracked, _) in &parsed.data {
+                        if self.is_data_file_pruned(tracked, zone_filters) {
+                            continue;
+                        }
+                        let resolved_key = resolve_iceberg_location(
+                            &self.table_dir,
+                            Some(&self.table_location),
+                            &tracked.file.file_path,
+                        );
+                        if queued_footers.lock().insert(resolved_key.clone()) {
+                            local_footers.push((resolved_key, None));
+                        }
+                    }
+                }
+            }
+            drop(guard);
+
+            if local_footers.len() >= 8 {
+                let next = AtomicUsize::new(0);
+                let failed = std::sync::atomic::AtomicBool::new(false);
+                let first_err: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
+                    parking_lot::Mutex::new(None);
+                let workers = metadata_decode_threads(local_footers.len());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next = &next;
+                        let failed = &failed;
+                        let first_err = &first_err;
+                        let items = &local_footers;
+                        let host = host.clone();
+                        let tenant = tenant.clone();
+                        scope.spawn(move || {
+                            let _host = host.enter();
+                            let _tenant = tenant.enter();
+                            let _deadline = deadline.replace();
+                            loop {
+                                if failed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let pos = next.fetch_add(1, Ordering::Relaxed);
+                                let Some((resolved_key, _)) = items.get(pos) else {
+                                    break;
+                                };
+                                if let Err(err) = self.load_footer_cached(resolved_key, None) {
+                                    let mut slot = first_err.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    drop(slot);
+                                    failed.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner() {
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(super) fn open_parquet_reader(
@@ -1356,6 +1831,7 @@ impl TableSource for IcebergTableSource {
 
         let mut pre_pruned_files = self.pre_pruned_files;
         let mut _ignored_total = self.pre_pruned_files;
+        self.prefetch_staged_manifests_and_footers(filters, false, true, false)?;
         let surviving_manifests =
             self.prune_data_manifests(filters, false, &mut pre_pruned_files, &mut _ignored_total)?;
         let PrunedManifestScan {
@@ -1377,6 +1853,11 @@ impl TableSource for IcebergTableSource {
             let (candidate_pos, candidate_eq) =
                 self.collect_candidate_deletes(&legacy_pos_deletes, &legacy_eq_deletes, filters)?;
 
+            let surviving_refs: Vec<(String, &TrackedFile)> = surviving_data
+                .iter()
+                .map(|entry| (entry.file_key.clone(), entry.tracked))
+                .collect();
+            let data_index = deletes::SurvivingDataIndex::new(&surviving_refs);
             let live_by_key: HashMap<&str, &TrackedFile> = surviving_data
                 .iter()
                 .map(|entry| (entry.file_key.as_str(), entry.tracked))
@@ -1393,9 +1874,7 @@ impl TableSource for IcebergTableSource {
                         .get(target_key.as_str())
                         .is_some_and(|data| pos_delete_applies(delete, data))
                 } else {
-                    surviving_data
-                        .iter()
-                        .any(|entry| pos_delete_applies(delete, entry.tracked))
+                    data_index.any_pos_delete_applies(delete, None)
                 };
                 if applies {
                     applicable_pos_deletes.push(WireTrackedFile::from(delete));
@@ -1403,10 +1882,7 @@ impl TableSource for IcebergTableSource {
             }
 
             for delete in &candidate_eq {
-                if surviving_data
-                    .iter()
-                    .any(|entry| eq_delete_applies(delete, entry.tracked, &self.partition_specs))
-                {
+                if data_index.any_eq_delete_applies(delete, &self.partition_specs) {
                     applicable_eq_deletes.push(WireTrackedFile::from(delete));
                 }
             }
@@ -1623,7 +2099,9 @@ impl TableSource for IcebergTableSource {
         let rf_arc = Arc::new(runtime_filters.to_vec());
         let sf_arc = Arc::new(filters.to_vec());
 
-        // Phase 1 & 2: Manifest-list & data-file pruning.
+        // Phase 1 & 2: Interleaved async prefetch of manifests + surviving Parquet footers,
+        // then deterministic manifest-list & data-file pruning over cached entries.
+        self.prefetch_staged_manifests_and_footers(&zone_filters, has_empty_rf, true, true)?;
         let surviving_manifests = self.prune_data_manifests(
             &zone_filters,
             has_empty_rf,
@@ -1799,7 +2277,7 @@ impl TableSource for IcebergTableSource {
                     .as_ref()
                     .map_or(&self.schema, |f| &f.template.full_schema),
                 pread: footer.local.as_ref().map(|(file, _)| file),
-                tail_bytes: None,
+                tail_bytes: footer.tail_bytes.as_ref(),
             };
             let mut rg_offset = 0u64;
             let mut surviving_groups = Vec::new();
