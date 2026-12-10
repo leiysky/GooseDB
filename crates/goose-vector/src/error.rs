@@ -15,7 +15,36 @@
 use std::fmt;
 
 use goose_ir::ErrorCode;
+use goose_ir::ErrorReport;
 use goose_ir::IrError;
+
+/// Walk an `exn::Frame` tree deterministically (pre-order DFS) and build a bounded,
+/// repo-relative `ErrorReport` for cross-boundary propagation (RPC / HTTP / FFI / CLI).
+pub fn report_from_exn_frame(
+    code: ErrorCode,
+    message: impl Into<String>,
+    root: &exn::Frame,
+) -> ErrorReport {
+    let mut report = ErrorReport::new(code, message);
+    collect_exn_frames(root, code, &mut report);
+    report.enforce_bounds();
+    report
+}
+
+fn collect_exn_frames(frame: &exn::Frame, default_code: ErrorCode, report: &mut ErrorReport) {
+    let loc = frame.location();
+    let location = Some(format!("{}:{}", loc.file(), loc.line()));
+    report.push_cause(default_code, frame.error().to_string(), location);
+    if report.truncated {
+        return;
+    }
+    for child in frame.children() {
+        collect_exn_frames(child, default_code, report);
+        if report.truncated {
+            break;
+        }
+    }
+}
 
 /// Structured vector/kernel/codec error carrying a typed `ErrorCode`.
 #[derive(Debug, Clone, PartialEq, Eq)]

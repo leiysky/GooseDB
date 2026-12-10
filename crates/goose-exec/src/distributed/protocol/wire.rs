@@ -15,7 +15,11 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
 use goose_ir::ErrorCode;
+use goose_ir::ErrorContext;
+use goose_ir::ErrorFrame;
+use goose_ir::ErrorReport;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
 
@@ -571,6 +575,7 @@ pub enum WireMessage {
     Error {
         code: ErrorCode,
         message: String,
+        report: Option<Box<ErrorReport>>,
     },
     Shutdown,
     Ping {
@@ -1248,9 +1253,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M7 adds per-worker live memory, live disk spill, S3 read, and prefetch resident bytes to
-/// `WorkerScanSnapshot`.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M7");
+/// X3M8 adds an optional trailing structured `ErrorReport` block on `WireMessage::Error`.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M8");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1378,6 +1382,15 @@ impl WireMessage {
         Self::Error {
             code,
             message: message.into(),
+            report: None,
+        }
+    }
+
+    pub fn from_distributed(err: DistributedError) -> Self {
+        Self::Error {
+            code: err.code,
+            message: err.message,
+            report: err.report,
         }
     }
 
@@ -1745,10 +1758,17 @@ impl WireMessage {
                 w.u64(*job_id);
             }
             WireMessage::Ack => w.u8(Self::ACK_TAG),
-            WireMessage::Error { code, message } => {
+            WireMessage::Error {
+                code,
+                message,
+                report,
+            } => {
                 w.u8(Self::ERROR_TAG);
                 w.u8(code.as_u8());
                 w.str(message);
+                if let Some(report) = report {
+                    encode_error_report(&mut w, report);
+                }
             }
             WireMessage::Shutdown => w.u8(Self::SHUTDOWN_TAG),
             WireMessage::ReadCommittedChunk {
@@ -2158,9 +2178,16 @@ impl WireMessage {
                 let code = ErrorCode::from_u8(r.u8()?).ok_or_else(|| {
                     DistributedError::data_corruption("Unknown wire ErrorCode tag")
                 })?;
+                let message = r.str()?;
+                let report = if r.remaining() > 0 {
+                    Some(Box::new(decode_error_report(&mut r, code, &message)?))
+                } else {
+                    None
+                };
                 Ok(WireMessage::Error {
                     code,
-                    message: r.str()?,
+                    message,
+                    report,
                 })
             }
             Self::SHUTDOWN_TAG => Ok(WireMessage::Shutdown),
@@ -2424,6 +2451,76 @@ impl WireMessage {
         }
         Ok(message)
     }
+}
+
+const ERROR_REPORT_WIRE_VERSION: u8 = 1;
+
+fn encode_error_report(w: &mut BufWriter, report: &ErrorReport) {
+    let mut bounded = report.clone();
+    bounded.enforce_bounds();
+    w.u8(ERROR_REPORT_WIRE_VERSION);
+    w.bool(bounded.truncated);
+    w.write_opt(bounded.context.query_id.as_deref(), BufWriter::str);
+    w.opt_u64(bounded.context.stage_id);
+    w.opt_u64(bounded.context.attempt);
+    w.write_opt(bounded.context.worker_id.as_deref(), BufWriter::str);
+    w.write_opt(bounded.context.operator.as_deref(), BufWriter::str);
+    w.u8(bounded.causes.len() as u8);
+    for frame in &bounded.causes {
+        w.u8(frame.code.as_u8());
+        w.str(&frame.message);
+        w.write_opt(frame.location.as_deref(), BufWriter::str);
+    }
+}
+
+fn decode_error_report(
+    r: &mut BufReader<'_>,
+    code: ErrorCode,
+    message: &str,
+) -> exn::Result<ErrorReport, DistributedError> {
+    let version = r.u8()?;
+    if version != ERROR_REPORT_WIRE_VERSION {
+        exn::bail!(DistributedError::data_corruption(format!(
+            "Unsupported wire ErrorReport version {version}"
+        )));
+    }
+    let truncated = r.bool()?;
+    let context = ErrorContext {
+        query_id: r.read_opt(BufReader::str)?,
+        stage_id: r.opt_u64()?,
+        attempt: r.opt_u64()?,
+        worker_id: r.read_opt(BufReader::str)?,
+        operator: r.read_opt(BufReader::str)?,
+    };
+    let count = usize::from(r.u8()?);
+    if count > MAX_ERROR_CAUSE_FRAMES {
+        exn::bail!(DistributedError::data_corruption(format!(
+            "Wire ErrorReport cause count {count} exceeds limit {MAX_ERROR_CAUSE_FRAMES}"
+        )));
+    }
+    let mut causes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let frame_code = ErrorCode::from_u8(r.u8()?)
+            .ok_or_else(|| DistributedError::data_corruption("Unknown wire ErrorFrame code"))?;
+        let frame_msg = r.str()?;
+        let location = r.read_opt(BufReader::str)?;
+        causes.push(ErrorFrame {
+            code: frame_code,
+            message: frame_msg,
+            location,
+        });
+    }
+    let mut report = ErrorReport {
+        code,
+        category: code.category(),
+        retryable: code.is_retryable(),
+        message: message.to_owned(),
+        context,
+        causes,
+        truncated,
+    };
+    report.enforce_bounds();
+    Ok(report)
 }
 
 #[cfg(test)]

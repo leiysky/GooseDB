@@ -103,6 +103,7 @@ pub use concrete::Utf8Type;
 pub use concrete::VariantBuilderAdapter;
 pub use concrete::VariantFlatVector;
 pub use concrete::VariantType;
+pub use error::report_from_exn_frame;
 pub use error::VectorError;
 pub use frame::GooseFrame;
 pub use frame::GOOSE_FRAME_HEADER_LEN;

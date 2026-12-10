@@ -470,8 +470,8 @@ fn dispatch_worker_request(
     if deadline.remaining_ms() == Some(0) {
         return WireMessage::error(ErrorCode::Cancelled, "Query deadline expired");
     }
-    let wire_err = |e: DistributedError| WireMessage::error(e.code, e.message);
-    let io_err = |e: Exn<IoError>| WireMessage::error(e.code, e.message.clone());
+    let wire_err = |e: DistributedError| WireMessage::from_distributed(e);
+    let io_err = |e: Exn<IoError>| WireMessage::from_distributed(DistributedError::from_io_exn(&e));
     let require_storage = || -> exn::Result<&Arc<dyn WorkerStorageProvider>, IoError> {
         state.storage.as_ref().ok_or_else(|| {
             Exn::new(IoError::internal(
@@ -574,7 +574,7 @@ fn dispatch_worker_request(
                 let _auth = RpcAuthScope::enter(auth.as_ref());
                 match send_scan_charge(&endpoint, &msg) {
                     Ok(WireMessage::Ack) => Ok(()),
-                    Ok(WireMessage::Error { code, message }) => {
+                    Ok(WireMessage::Error { code, message, .. }) => {
                         Err(goose_vector::IoError::new(code, message))
                     }
                     Ok(_) => Err(goose_vector::IoError::transport(
@@ -761,8 +761,36 @@ fn dispatch_worker_request(
             Err(e) => wire_err(e),
         },
         stage @ (WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. }) => {
+            let origin = match &stage {
+                WireMessage::RunStage {
+                    job_id,
+                    stage_id,
+                    worker_id,
+                    outgoing,
+                    ..
+                } => goose_ir::ErrorContext {
+                    query_id: Some(job_id.to_string()),
+                    stage_id: Some(*stage_id),
+                    attempt: outgoing.as_ref().and_then(|o| o.attempt),
+                    worker_id: Some(format!("worker-{worker_id}")),
+                    operator: None,
+                },
+                WireMessage::RunSinkStage {
+                    job_id,
+                    stage_id,
+                    worker_id,
+                    ..
+                } => goose_ir::ErrorContext {
+                    query_id: Some(job_id.to_string()),
+                    stage_id: Some(*stage_id),
+                    attempt: None,
+                    worker_id: Some(format!("worker-{worker_id}")),
+                    operator: None,
+                },
+                _ => Default::default(),
+            };
             execute_worker_stage(state, stage, socket)
-                .unwrap_or_else(|e| WireMessage::error(e.code, e.message))
+                .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)))
         }
         WireMessage::RunCompactionTask {
             job_id: _,
@@ -861,7 +889,7 @@ fn decode_stage_scans_for_worker(
                     scan.schema.clone(),
                     &scan.payload,
                 )
-                .map_err(|e| DistributedError::from_io_value(&e))?,
+                .map_err(|e| DistributedError::from_io_exn(&e))?,
             ),
             STAGE_SOURCE_KIND_IO => {
                 let provider = storage.ok_or_else(|| {
@@ -875,7 +903,7 @@ fn decode_stage_scans_for_worker(
                         &scan.payload,
                         scan.credentials.clone(),
                     )
-                    .map_err(|e| DistributedError::from_io_value(&e))?
+                    .map_err(|e| DistributedError::from_io_exn(&e))?
             }
             tag => {
                 return Err(DistributedError::data_corruption(format!(
@@ -1091,7 +1119,7 @@ fn execute_worker_stage(
         })?;
         storage
             .validate_run_id(run_id)
-            .map_err(|e| DistributedError::from_io_value(&e))?;
+            .map_err(|e| DistributedError::from_io_exn(&e))?;
         Some((
             storage,
             std::mem::take(run_id),
@@ -1168,7 +1196,7 @@ fn execute_worker_stage(
     let cleanup = if let Some((storage, run_id, creds)) = sink {
         let runtime = storage
             .sink_runtime_with_credentials(creds)
-            .map_err(|e| DistributedError::from_io_value(&e))?
+            .map_err(|e| DistributedError::from_io_exn(&e))?
             .unwrap_or_else(|| storage.clone() as Arc<dyn SinkRuntime>);
         let PhysicalPlan::Sink { spec, .. } = &plan else {
             unreachable!("validated staged sink root")
@@ -1215,7 +1243,7 @@ fn execute_worker_stage(
         } else {
             execute_physical_plan(&plan, &ctx)
         }
-        .map_err(|e| DistributedError::from_exec_value(&e))?;
+        .map_err(|e| DistributedError::from_exec_exn(&e))?;
         let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
         let root = profile
             .root
@@ -1246,7 +1274,7 @@ fn execute_worker_stage(
         let outcomes_json = cleanup
             .runtime
             .encode_worker_outcomes(&outcomes)
-            .map_err(|e| DistributedError::from_io_value(&e))?;
+            .map_err(|e| DistributedError::from_io_exn(&e))?;
         return Ok(WireMessage::SinkStageResult {
             task_path: finish_task_path(task_clock),
             progress,
@@ -1260,7 +1288,7 @@ fn execute_worker_stage(
         Vec::new()
     } else {
         try_encode_row_vector_chunk_compressed(&batches)
-            .map_err(|e| DistributedError::from_vector_value(&e))?
+            .map_err(|e| DistributedError::from_vector_exn(&e))?
     };
     let response = WireMessage::StageResult {
         task_path: finish_task_path(task_clock),

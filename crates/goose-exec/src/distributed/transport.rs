@@ -964,10 +964,28 @@ pub(super) fn unwrap_rpc_response(
     resp: WireMessage,
 ) -> exn::Result<WireMessage, DistributedError> {
     match resp {
-        WireMessage::Error { code, message } => exn::bail!(DistributedError::new(
+        WireMessage::Error {
             code,
-            format!("Remote worker {addr} error: {message}")
-        )),
+            message,
+            report,
+        } => {
+            let mut err =
+                DistributedError::new(code, format!("Remote worker {addr} error: {message}"));
+            if let Some(mut rep) = report {
+                rep.context.merge_missing(&goose_ir::ErrorContext {
+                    worker_id: Some(addr.to_owned()),
+                    ..Default::default()
+                });
+                rep.enforce_bounds();
+                err = err.with_report(*rep);
+            } else {
+                err = err.with_context(goose_ir::ErrorContext {
+                    worker_id: Some(addr.to_owned()),
+                    ..Default::default()
+                });
+            }
+            exn::bail!(err);
+        }
         resp => Ok(resp),
     }
 }
@@ -982,8 +1000,16 @@ pub(super) fn decode_push_outcome(
         WireMessage::PushShuffleBackpressure { retry_micros } => {
             Ok(PushOutcome::Backpressure(retry_micros))
         }
-        WireMessage::Error { code, message } => {
-            exn::bail!(DistributedError::new(code, on_error(message)))
+        WireMessage::Error {
+            code,
+            message,
+            report,
+        } => {
+            let mut err = DistributedError::new(code, on_error(message));
+            if let Some(rep) = report {
+                err = err.with_report(*rep);
+            }
+            exn::bail!(err)
         }
         other => exn::bail!(DistributedError::transport(on_unexpected(other))),
     }
@@ -1327,7 +1353,17 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     timeouts.write_frame(&mut stream, &WireMessage::ping())?;
     match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
         WireMessage::Pong { .. } => Ok(()),
-        WireMessage::Error { code, message } => Err(DistributedError::new(code, message).into()),
+        WireMessage::Error {
+            code,
+            message,
+            report,
+        } => {
+            let mut err = DistributedError::new(code, message);
+            if let Some(rep) = report {
+                err = err.with_report(*rep);
+            }
+            Err(err.into())
+        }
         _ => exn::bail!(DistributedError::transport(
             "Unexpected health check response"
         )),

@@ -1673,16 +1673,23 @@ impl ExchangeBatchStream for CommittedStream {
                     let windows =
                         crate::distributed::shuffle::decode_windows(inner.pool.limit_bytes());
                     if cur.in_flight < windows {
-                        if let Some(uri) =
-                            inner
-                                .source
-                                .claim(&mut cur, &inner.pool, inner.job, inner.route.1)?
+                        match inner
+                            .source
+                            .claim(&mut cur, &inner.pool, inner.job, inner.route.1)
                         {
-                            cur.in_flight += 1;
-                            if matches!(uri, ReadRequest::Buffered(..)) {
-                                inner.cv.notify_all();
+                            Ok(Some(uri)) => {
+                                cur.in_flight += 1;
+                                if matches!(uri, ReadRequest::Buffered(..)) {
+                                    inner.cv.notify_all();
+                                }
+                                break uri;
                             }
-                            break uri;
+                            Ok(None) => {}
+                            Err(err) => {
+                                cur.prefetch_error.get_or_insert_with(|| (*err).clone());
+                                inner.cv.notify_all();
+                                return Err(err);
+                            }
                         }
                     }
                     if cur.in_flight > 0 || cur.prefetch_in_flight > 0 {
@@ -1699,141 +1706,162 @@ impl ExchangeBatchStream for CommittedStream {
                 }
             };
             let decode_guard = DecodeGuard(inner);
-            let fragment = match &request {
-                ReadRequest::Buffered(fragment, _)
-                | ReadRequest::LocalBatch(fragment, _)
-                | ReadRequest::RemoteBatch(fragment, _) => *fragment,
-                ReadRequest::Single(run, _) | ReadRequest::Packed(run, ..) => run.fragment,
-            };
-            let peer = inner.peers.get(&fragment);
-            let chunk = match request {
-                ReadRequest::Buffered(_, chunk) => chunk,
-                ReadRequest::LocalBatch(fragment, keys) => {
-                    let ChunkSource::Worker { retained, .. } = &inner.source else {
-                        unreachable!()
-                    };
-                    let mut items = retained
-                        .read_batch(inner.job, &keys)
-                        .map_err(ExecError::from)?
-                        .into_iter();
-                    let first = items.next().flatten().ok_or_else(|| {
-                        ExecError::new(
-                            goose_ir::ErrorCode::Transport,
-                            "Committed local producer output is unavailable",
-                        )
-                    })?;
+            match execute_claimed_request(inner, request) {
+                Ok(Some(first)) => {
+                    drop(decode_guard);
+                    return Ok(Some(first));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    // Latch fatal consumer read/decode failure so sibling drivers sharing this
+                    // committed stream cannot observe a silent Ok(None) EOF.
                     let mut cur = inner.cursor.lock();
-                    for item in items {
-                        let chunk = item.ok_or_else(|| {
-                            ExecError::new(
-                                goose_ir::ErrorCode::Transport,
-                                "Committed local producer output is unavailable",
-                            )
-                        })?;
-                        cur.push_encoded(fragment, chunk);
-                    }
-                    first
+                    cur.prefetch_error.get_or_insert_with(|| (*err).clone());
+                    inner.cv.notify_all();
+                    drop(cur);
+                    drop(decode_guard);
+                    return Err(err);
                 }
-                ReadRequest::RemoteBatch(fragment, keys) => {
-                    let mut items = inner
-                        .source
-                        .read_remote_batch(
-                            inner.job,
-                            Some((inner.route.0, fragment, inner.route.1)),
-                            peer,
-                            fragment,
-                            &keys,
-                        )?
-                        .into_iter();
-                    let first = items.next().ok_or_else(|| {
-                        ExecError::new(
-                            goose_ir::ErrorCode::Transport,
-                            "Committed remote producer output is unavailable",
-                        )
-                    })?;
-                    let mut cur = inner.cursor.lock();
-                    for chunk in items {
-                        cur.push_encoded(fragment, chunk);
-                    }
-                    first
-                }
-                ReadRequest::Single(run, seq) => {
-                    if let ChunkSource::Worker { retained, .. } = &inner.source {
-                        if let Some(batch) =
-                            retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
-                        {
-                            inner.cursor.lock().delivered += 1;
-                            return Ok(Some(batch));
-                        }
-                    }
-                    inner.source.read(
-                        inner.job,
-                        Some((inner.route.0, fragment, inner.route.1)),
-                        peer,
-                        run,
-                        seq,
-                        &inner.pool,
-                    )?
-                }
-                ReadRequest::Packed(run, ranges, charge) => {
-                    let ChunkSource::Store { segments, .. } = &inner.source else {
-                        unreachable!()
-                    };
-                    let start = peer.map(|_| fastant::Instant::now());
-                    let chunks = {
-                        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
-                        segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
-                    };
-                    if let (Some(peer), Some(start)) = (peer, start) {
-                        shuffle::record(
-                            peer,
-                            &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
-                        );
-                    }
-                    let mut chunks = chunks?.into_iter();
-                    let first = chunks.next().expect("nonempty extent window");
-                    let mut cur = inner.cursor.lock();
-                    for chunk in chunks {
-                        cur.push_encoded(fragment, chunk);
-                    }
-                    first
-                }
-            };
-            let mut charge = MemoryReservation::new(Some(inner.pool.clone()), "ShuffleDecode");
-            charge.try_grow(
-                goose_vector::row_vector_chunk_decode_reservation(&chunk)
-                    .map_err(ExecError::from_vector)?,
-            )?;
-            let clock = peer.and_then(|_| shuffle::cpu_now());
-            let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
-            if let Some(peer) = peer {
-                shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, clock)]);
-            }
-            drop(chunk);
-            decoded.retain(|b| b.num_rows > 0);
-            let mut iter = decoded.into_iter();
-            if let Some(first) = iter.next() {
-                if iter.len() > 0 {
-                    let mut pending = Vec::with_capacity(iter.len());
-                    for batch in iter {
-                        let mut retained =
-                            MemoryReservation::new(Some(inner.pool.clone()), "ShuffleReady");
-                        retained.take_charge(&mut charge, batch.approx_memory_bytes())?;
-                        pending.push((batch, retained));
-                    }
-                    let mut cur = inner.cursor.lock();
-                    cur.ready.extend(pending);
-                    cur.delivered += 1;
-                } else {
-                    inner.cursor.lock().delivered += 1;
-                }
-                // Release workspace before waking the next decoder on this cursor.
-                drop(charge);
-                drop(decode_guard);
-                return Ok(Some(first));
             }
         }
     }
+}
+
+fn execute_claimed_request(
+    inner: &CommittedInner,
+    request: ReadRequest,
+) -> exn::Result<Option<RowVector>, ExecError> {
+    let fragment = match &request {
+        ReadRequest::Buffered(fragment, _)
+        | ReadRequest::LocalBatch(fragment, _)
+        | ReadRequest::RemoteBatch(fragment, _) => *fragment,
+        ReadRequest::Single(run, _) | ReadRequest::Packed(run, ..) => run.fragment,
+    };
+    let peer = inner.peers.get(&fragment);
+    let chunk = match request {
+        ReadRequest::Buffered(_, chunk) => chunk,
+        ReadRequest::LocalBatch(fragment, keys) => {
+            let ChunkSource::Worker { retained, .. } = &inner.source else {
+                unreachable!()
+            };
+            let mut items = retained
+                .read_batch(inner.job, &keys)
+                .map_err(ExecError::from)?
+                .into_iter();
+            let first = items.next().flatten().ok_or_else(|| {
+                ExecError::new(
+                    goose_ir::ErrorCode::Transport,
+                    "Committed local producer output is unavailable",
+                )
+            })?;
+            let mut cur = inner.cursor.lock();
+            for item in items {
+                let chunk = item.ok_or_else(|| {
+                    ExecError::new(
+                        goose_ir::ErrorCode::Transport,
+                        "Committed local producer output is unavailable",
+                    )
+                })?;
+                cur.push_encoded(fragment, chunk);
+            }
+            first
+        }
+        ReadRequest::RemoteBatch(fragment, keys) => {
+            let mut items = inner
+                .source
+                .read_remote_batch(
+                    inner.job,
+                    Some((inner.route.0, fragment, inner.route.1)),
+                    peer,
+                    fragment,
+                    &keys,
+                )?
+                .into_iter();
+            let first = items.next().ok_or_else(|| {
+                ExecError::new(
+                    goose_ir::ErrorCode::Transport,
+                    "Committed remote producer output is unavailable",
+                )
+            })?;
+            let mut cur = inner.cursor.lock();
+            for chunk in items {
+                cur.push_encoded(fragment, chunk);
+            }
+            first
+        }
+        ReadRequest::Single(run, seq) => {
+            if let ChunkSource::Worker { retained, .. } = &inner.source {
+                if let Some(batch) = retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
+                {
+                    inner.cursor.lock().delivered += 1;
+                    return Ok(Some(batch));
+                }
+            }
+            inner.source.read(
+                inner.job,
+                Some((inner.route.0, fragment, inner.route.1)),
+                peer,
+                run,
+                seq,
+                &inner.pool,
+            )?
+        }
+        ReadRequest::Packed(run, ranges, charge) => {
+            let ChunkSource::Store { segments, .. } = &inner.source else {
+                unreachable!()
+            };
+            let start = peer.map(|_| fastant::Instant::now());
+            let chunks = {
+                let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
+            };
+            if let (Some(peer), Some(start)) = (peer, start) {
+                shuffle::record(
+                    peer,
+                    &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
+                );
+            }
+            let mut chunks = chunks?.into_iter();
+            let first = chunks.next().expect("nonempty extent window");
+            let mut cur = inner.cursor.lock();
+            for chunk in chunks {
+                cur.push_encoded(fragment, chunk);
+            }
+            first
+        }
+    };
+    let mut charge = MemoryReservation::new(Some(inner.pool.clone()), "ShuffleDecode");
+    charge.try_grow(
+        goose_vector::row_vector_chunk_decode_reservation(&chunk)
+            .map_err(ExecError::from_vector)?,
+    )?;
+    let clock = peer.and_then(|_| shuffle::cpu_now());
+    let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
+    if let Some(peer) = peer {
+        shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, clock)]);
+    }
+    drop(chunk);
+    decoded.retain(|b| b.num_rows > 0);
+    let mut iter = decoded.into_iter();
+    if let Some(first) = iter.next() {
+        if iter.len() > 0 {
+            let mut pending = Vec::with_capacity(iter.len());
+            for batch in iter {
+                let mut retained = MemoryReservation::new(Some(inner.pool.clone()), "ShuffleReady");
+                retained.take_charge(&mut charge, batch.approx_memory_bytes())?;
+                pending.push((batch, retained));
+            }
+            let mut cur = inner.cursor.lock();
+            cur.ready.extend(pending);
+            cur.delivered += 1;
+        } else {
+            inner.cursor.lock().delivered += 1;
+        }
+        // Release workspace before waking the next decoder on this cursor.
+        drop(charge);
+        return Ok(Some(first));
+    }
+    Ok(None)
 }
 
 struct TtffExchangeStream {
@@ -3058,6 +3086,7 @@ mod replay_tests {
                     _ => WireMessage::Error {
                         code: goose_ir::ErrorCode::Internal,
                         message: "frame requested before cursor resumed".into(),
+                        report: None,
                     },
                 }
             })
@@ -3936,5 +3965,65 @@ mod replay_tests {
             std::task::Poll::Ready(None)
         ));
         assert!(push_slot.load(Ordering::Relaxed) > 1);
+    }
+
+    #[test]
+    fn committed_stream_latches_consumer_decode_error_for_sibling_drivers() {
+        let pool = MemoryPool::new(16 << 20);
+        let retained = Arc::new(crate::distributed::retained::RetainedFrames::new(
+            pool.clone(),
+        ));
+        let run = ChunkRun {
+            attempt: 1,
+            fragment: 0,
+            bucket: 0,
+            count: 1,
+        };
+        let chunks = vec![(run, 0u64)].into_iter();
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (0, 0),
+                pool: pool.clone(),
+                job: 99,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: false,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Worker {
+                    reads: Arc::new(RemoteReads::default()),
+                    addrs: vec!["127.0.0.1:1".to_string()],
+                    retained,
+                    auth: None,
+                },
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    encoded: VecDeque::from([(
+                        0u32,
+                        ChunkPayload::from_owner(vec![0xFF, 0x00, 0xAB, 0xCD]),
+                    )]),
+                    encoded_bytes: 4,
+                    ready: Default::default(),
+                    in_flight: 0,
+                    prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
+                    delivered: 0,
+                    prefetch_started: false,
+                    prefetch_error: None,
+                }),
+            }),
+            prefetch_handles: Mutex::default(),
+        };
+
+        // First driver decodes the corrupted buffered frame and fails.
+        let first_err = stream
+            .next_batch()
+            .expect_err("corrupted buffered frame must fail first driver");
+        // Second driver calling next_batch must observe the latched sticky error, NOT Ok(None) EOF.
+        let second_err = stream
+            .next_batch()
+            .expect_err("sibling driver must observe latched error instead of silent EOF");
+        assert_eq!(second_err.code, first_err.code);
+        assert_eq!(second_err.message, first_err.message);
     }
 }

@@ -14,6 +14,266 @@
 
 use std::fmt;
 
+/// High-level semantic category for machine classification, retry routing, and observability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCategory {
+    User,
+    Resource,
+    Transient,
+    Storage,
+    Internal,
+}
+
+impl ErrorCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Resource => "resource",
+            Self::Transient => "transient",
+            Self::Storage => "storage",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name {
+            "user" => Some(Self::User),
+            "resource" => Some(Self::Resource),
+            "transient" => Some(Self::Transient),
+            "storage" => Some(Self::Storage),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ErrorCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Hard caps for diagnostic error reports serialized across RPC / HTTP / FFI boundaries
+/// (keeps every error payload safely inside the 16 KiB wire split-frame fast path).
+pub const MAX_ERROR_CAUSE_FRAMES: usize = 16;
+pub const MAX_ERROR_FRAME_MESSAGE_BYTES: usize = 512;
+pub const MAX_ERROR_REPORT_BYTES: usize = 8 * 1024;
+
+/// One frame in a structured error cause chain, carrying repo-relative source location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorFrame {
+    pub code: ErrorCode,
+    pub message: String,
+    pub location: Option<String>,
+}
+
+/// Execution origin metadata attached deterministically at stage/worker/job boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorContext {
+    pub query_id: Option<String>,
+    pub stage_id: Option<u64>,
+    pub attempt: Option<u64>,
+    pub worker_id: Option<String>,
+    pub operator: Option<String>,
+}
+
+impl ErrorContext {
+    pub fn is_empty(&self) -> bool {
+        self.query_id.is_none()
+            && self.stage_id.is_none()
+            && self.attempt.is_none()
+            && self.worker_id.is_none()
+            && self.operator.is_none()
+    }
+
+    /// Fill only unset fields from `other` so inner (more specific) origin metadata wins.
+    pub fn merge_missing(&mut self, other: &Self) {
+        if self.query_id.is_none() {
+            self.query_id = other.query_id.clone();
+        }
+        if self.stage_id.is_none() {
+            self.stage_id = other.stage_id;
+        }
+        if self.attempt.is_none() {
+            self.attempt = other.attempt;
+        }
+        if self.worker_id.is_none() {
+            self.worker_id = other.worker_id.clone();
+        }
+        if self.operator.is_none() {
+            self.operator = other.operator.clone();
+        }
+    }
+}
+
+/// Unified structured diagnostic report propagated losslessly across crate, RPC, HTTP, and FFI
+/// boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorReport {
+    pub code: ErrorCode,
+    pub category: ErrorCategory,
+    pub retryable: bool,
+    pub message: String,
+    pub context: ErrorContext,
+    pub causes: Vec<ErrorFrame>,
+    pub truncated: bool,
+}
+
+impl ErrorReport {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            category: code.category(),
+            retryable: code.is_retryable(),
+            message: truncate_utf8(&message.into(), MAX_ERROR_FRAME_MESSAGE_BYTES * 4),
+            context: ErrorContext::default(),
+            causes: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    pub fn with_context(mut self, context: ErrorContext) -> Self {
+        self.context.merge_missing(&context);
+        self
+    }
+
+    pub fn push_cause(
+        &mut self,
+        code: ErrorCode,
+        message: impl Into<String>,
+        location: Option<String>,
+    ) {
+        if self.causes.len() >= MAX_ERROR_CAUSE_FRAMES {
+            self.truncated = true;
+            return;
+        }
+        let raw_msg = message.into();
+        let trimmed = truncate_utf8(&raw_msg, MAX_ERROR_FRAME_MESSAGE_BYTES);
+        if trimmed.len() < raw_msg.len() {
+            self.truncated = true;
+        }
+        let loc = location.map(|l| sanitize_source_location(&l));
+        self.causes.push(ErrorFrame {
+            code,
+            message: trimmed,
+            location: loc,
+        });
+    }
+
+    /// Enforce hard byte and frame caps before wire/HTTP emission.
+    pub fn enforce_bounds(&mut self) {
+        if self.causes.len() > MAX_ERROR_CAUSE_FRAMES {
+            self.causes.truncate(MAX_ERROR_CAUSE_FRAMES);
+            self.truncated = true;
+        }
+        for frame in &mut self.causes {
+            if frame.message.len() > MAX_ERROR_FRAME_MESSAGE_BYTES {
+                frame.message = truncate_utf8(&frame.message, MAX_ERROR_FRAME_MESSAGE_BYTES);
+                self.truncated = true;
+            }
+            if let Some(loc) = &mut frame.location {
+                *loc = sanitize_source_location(loc);
+            }
+        }
+        while self.estimated_bytes() > MAX_ERROR_REPORT_BYTES && !self.causes.is_empty() {
+            self.causes.pop();
+            self.truncated = true;
+        }
+        if self.estimated_bytes() > MAX_ERROR_REPORT_BYTES {
+            self.message = truncate_utf8(&self.message, MAX_ERROR_FRAME_MESSAGE_BYTES * 2);
+            self.truncated = true;
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let ctx_bytes = self.context.query_id.as_ref().map_or(0, String::len)
+            + self.context.worker_id.as_ref().map_or(0, String::len)
+            + self.context.operator.as_ref().map_or(0, String::len)
+            + 32;
+        let causes_bytes: usize = self
+            .causes
+            .iter()
+            .map(|c| c.message.len() + c.location.as_ref().map_or(0, String::len) + 16)
+            .sum();
+        self.message.len() + ctx_bytes + causes_bytes + 32
+    }
+
+    /// Compact single-line origin tag for CLI/log headers, e.g. `stage=2, attempt=1, worker=w0`.
+    pub fn origin_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(q) = &self.context.query_id {
+            parts.push(format!("query={q}"));
+        }
+        if let Some(s) = self.context.stage_id {
+            parts.push(format!("stage={s}"));
+        }
+        if let Some(a) = self.context.attempt {
+            parts.push(format!("attempt={a}"));
+        }
+        if let Some(w) = &self.context.worker_id {
+            parts.push(format!("worker={w}"));
+        }
+        if let Some(op) = &self.context.operator {
+            parts.push(format!("op={op}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
+
+    /// Multi-line diagnostic trace for `--verbose` / `GOOSE_ERROR_TRACE=1`.
+    pub fn format_trace(&self) -> String {
+        let mut out = format!(
+            "error[{}] (category={}, retryable={}): {}",
+            self.code, self.category, self.retryable, self.message
+        );
+        if let Some(origin) = self.origin_summary() {
+            out.push_str(&format!("\n  origin: {origin}"));
+        }
+        for (idx, frame) in self.causes.iter().enumerate() {
+            match &frame.location {
+                Some(loc) => out.push_str(&format!(
+                    "\n  #{idx} [{}] {} ({loc})",
+                    frame.code, frame.message
+                )),
+                None => out.push_str(&format!("\n  #{idx} [{}] {}", frame.code, frame.message)),
+            }
+        }
+        if self.truncated {
+            out.push_str("\n  ... (error trace truncated)");
+        }
+        out
+    }
+}
+
+/// Strip absolute host prefixes so error locations only retain repo-relative `crates/...:line`.
+pub fn sanitize_source_location(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    for marker in ["crates/", "tests/", "xtask/"] {
+        if let Some(idx) = normalized.find(marker) {
+            return normalized[idx..].to_owned();
+        }
+    }
+    normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 /// Compact 1-byte machine-readable error classification shared across wire RPCs,
 /// HTTP status mapping and cluster retry/eviction policies.
 #[repr(u8)]
@@ -64,6 +324,33 @@ impl ErrorCode {
             16 => Some(Self::QuotaExceeded),
             _ => None,
         }
+    }
+
+    /// High-level semantic error category shared across RPC, HTTP, and SDK clients.
+    pub const fn category(self) -> ErrorCategory {
+        match self {
+            Self::InvalidSql
+            | Self::TableNotFound
+            | Self::AmbiguousColumn
+            | Self::TypeMismatch
+            | Self::Overflow
+            | Self::DivisionByZero
+            | Self::AuthRequired
+            | Self::AccessDenied
+            | Self::Expired => ErrorCategory::User,
+            Self::MemoryLimitExceeded | Self::QuotaExceeded => ErrorCategory::Resource,
+            Self::Transport | Self::CasConflict | Self::Cancelled => ErrorCategory::Transient,
+            Self::DataCorruption => ErrorCategory::Storage,
+            Self::Internal => ErrorCategory::Internal,
+        }
+    }
+
+    /// Whether retrying the same operation on a fresh connection/attempt is generally safe.
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Transport | Self::CasConflict | Self::QuotaExceeded
+        )
     }
 
     /// Whether a value-level evaluation failure can become NULL inside TRY.
@@ -246,5 +533,84 @@ mod tests {
             ErrorCode::DivisionByZero
         );
         assert_eq!(IrError::overflow("x").code(), ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn error_category_and_retryability_cover_all_codes() {
+        use super::sanitize_source_location;
+        use super::ErrorCategory;
+        use super::ErrorContext;
+        use super::ErrorFrame;
+        use super::ErrorReport;
+
+        assert_eq!(ErrorCode::InvalidSql.category(), ErrorCategory::User);
+        assert!(!ErrorCode::InvalidSql.is_retryable());
+        assert_eq!(ErrorCode::AuthRequired.category(), ErrorCategory::User);
+        assert_eq!(ErrorCode::AccessDenied.category(), ErrorCategory::User);
+        assert_eq!(ErrorCode::QuotaExceeded.category(), ErrorCategory::Resource);
+        assert!(ErrorCode::QuotaExceeded.is_retryable());
+        assert_eq!(
+            ErrorCode::MemoryLimitExceeded.category(),
+            ErrorCategory::Resource
+        );
+        assert!(!ErrorCode::MemoryLimitExceeded.is_retryable());
+        assert_eq!(ErrorCode::CasConflict.category(), ErrorCategory::Transient);
+        assert!(ErrorCode::CasConflict.is_retryable());
+        assert_eq!(ErrorCode::Transport.category(), ErrorCategory::Transient);
+        assert!(ErrorCode::Transport.is_retryable());
+        assert_eq!(ErrorCode::Cancelled.category(), ErrorCategory::Transient);
+        assert!(!ErrorCode::Cancelled.is_retryable());
+        assert_eq!(ErrorCode::Expired.category(), ErrorCategory::User);
+        assert_eq!(ErrorCode::DataCorruption.category(), ErrorCategory::Storage);
+        assert!(!ErrorCode::DataCorruption.is_retryable());
+        assert_eq!(ErrorCode::Internal.category(), ErrorCategory::Internal);
+        assert!(!ErrorCode::Internal.is_retryable());
+
+        assert_eq!(
+            sanitize_source_location("/home/dev/GooseDB/crates/goose-exec/src/engine.rs:42:7"),
+            "crates/goose-exec/src/engine.rs:42:7"
+        );
+        assert_eq!(
+            sanitize_source_location("C:\\work\\repo\\crates\\goose-io\\src\\pread.rs:10"),
+            "crates/goose-io/src/pread.rs:10"
+        );
+        assert_eq!(
+            sanitize_source_location("/opt/random/path/file.rs:99"),
+            "file.rs:99"
+        );
+
+        let long_msg = "é".repeat(400);
+        let mut report =
+            ErrorReport::new(ErrorCode::Transport, &long_msg).with_context(ErrorContext {
+                query_id: Some("q-42".into()),
+                stage_id: Some(3),
+                attempt: Some(1),
+                worker_id: Some("10.0.0.2:9001".into()),
+                operator: Some("HashJoin".into()),
+            });
+        for i in 0..24 {
+            report.causes.push(ErrorFrame {
+                code: ErrorCode::Transport,
+                message: format!("frame {i}: {}", "x".repeat(600)),
+                location: Some(format!(
+                    "/Users/secret/GooseDB/crates/goose-io/src/f{i}.rs:{i}"
+                )),
+            });
+        }
+        report.enforce_bounds();
+        assert!(report.truncated);
+        assert!(report.causes.len() <= super::MAX_ERROR_CAUSE_FRAMES);
+        assert!(report.message.len() <= super::MAX_ERROR_FRAME_MESSAGE_BYTES * 4);
+        assert!(report.estimated_bytes() <= super::MAX_ERROR_REPORT_BYTES);
+        assert!(report.causes.iter().all(|f| f
+            .location
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("crates/")));
+        let trace = report.format_trace();
+        assert!(trace.contains("query=q-42"));
+        assert!(trace.contains("stage=3"));
+        assert!(trace.contains("worker=10.0.0.2:9001"));
+        assert!(trace.contains("truncated"));
     }
 }

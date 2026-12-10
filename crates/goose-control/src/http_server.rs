@@ -615,7 +615,7 @@ async fn route_authorized_request(
                         Ok(json!({"worker_id":worker.worker_id, "instance_id": instance_id, "capacity": snapshot.capacity, "occupied": snapshot.occupied, "pending": snapshot.pending,
                                   "drivers":drivers, "thread_cpu_clock":snapshot.thread_cpu_clock, "remote_payload_bytes":snapshot.remote_payload_bytes, "remote_read_ns":snapshot.remote_read_ns, "elapsed_ns":snapshot.elapsed_ns, "peak": snapshot.peak, "weight_conflicts": snapshot.conflicts, "events": events}))
                     }
-                    WireMessage::Error { code, message } => Err(ControlError::new(code, message).into()),
+                    WireMessage::Error { code, message, .. } => Err(ControlError::new(code, message).into()),
                     _ => Err(ControlError::transport("Worker changed during slot sampling").into())
                 }
             }).await;

@@ -198,7 +198,7 @@ impl PreadFile {
     pub fn from_file(file: Arc<File>) -> exn::Result<Self, IoError> {
         let metadata = file
             .metadata()
-            .map_err(|e| IoError::data_corruption(format!("Failed to stat parquet file: {e}")))?;
+            .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
         Ok(Self::with_path_and_length(None, file, &metadata))
     }
 
@@ -309,9 +309,10 @@ impl PreadFile {
         {
             use std::os::unix::fs::FileExt;
             self.inner.file.read_exact_at(dst, start).map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "Failed positional read at [{start}..{end}): {e}"
-                )))
+                exn::Exn::new(classify_pread_io_error(
+                    &format!("Failed positional read at [{start}..{end})"),
+                    e,
+                ))
             })
         }
         #[cfg(not(unix))]
@@ -320,16 +321,28 @@ impl PreadFile {
             let _g = self.inner.seek_lock.lock();
             let mut f = self.inner.file.as_ref();
             f.seek(io::SeekFrom::Start(start)).map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "Failed seek to {start}: {e}"
-                )))
+                exn::Exn::new(classify_pread_io_error(
+                    &format!("Failed seek to {start}"),
+                    e,
+                ))
             })?;
             f.read_exact(dst).map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
-                    "Failed read_exact at [{start}..{end}): {e}"
-                )))
+                exn::Exn::new(classify_pread_io_error(
+                    &format!("Failed read_exact at [{start}..{end})"),
+                    e,
+                ))
             })
         }
+    }
+}
+
+/// Classify OS/media errors (`EIO`, `ESTALE`, `EAGAIN`, etc.) as retryable `Transport`,
+/// while preserving `DataCorruption` strictly for truncation (`UnexpectedEof`).
+fn classify_pread_io_error(context: &str, err: io::Error) -> IoError {
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        IoError::data_corruption(format!("{context}: {err}"))
+    } else {
+        IoError::transport(format!("{context}: {err}"))
     }
 }
 
@@ -525,5 +538,32 @@ impl ChunkReader for ColumnChunkSlice {
             )));
         }
         Ok(self.data.slice(rel..end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use goose_ir::ErrorCode;
+
+    use super::classify_pread_io_error;
+
+    #[test]
+    fn classify_pread_io_error_separates_truncation_from_os_io() {
+        let eof = classify_pread_io_error(
+            "read page",
+            io::Error::new(io::ErrorKind::UnexpectedEof, "short read"),
+        );
+        assert_eq!(eof.code, ErrorCode::DataCorruption);
+
+        let eio = classify_pread_io_error("read page", io::Error::from_raw_os_error(5));
+        assert_eq!(eio.code, ErrorCode::Transport);
+
+        let interrupted = classify_pread_io_error(
+            "read page",
+            io::Error::new(io::ErrorKind::TimedOut, "nfs timeout"),
+        );
+        assert_eq!(interrupted.code, ErrorCode::Transport);
     }
 }
