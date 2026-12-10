@@ -155,6 +155,16 @@ fn filter_domains(
     )
 }
 
+/// Marginal statistics cannot price a predicate the estimate defaulted on, and
+/// multiplying per-column fractions assumes the constrained columns are independent.
+fn marginals_misprice(filters: &[Expr], origin: Provenance) -> bool {
+    let mut columns = HashSet::new();
+    for filter in filters {
+        filter.referenced_columns(&mut columns);
+    }
+    origin.uses_default() || columns.len() > 1
+}
+
 /// Base rows and rows after filtering, with independent evidence.
 #[derive(Debug, Clone, Copy)]
 pub struct RowEstimate {
@@ -219,8 +229,16 @@ pub fn scan_cardinality(
         }
     } else {
         let (fraction, origin) = filter_domains(filters, Some((spec, base_rows)), stats);
+        let sampled = stats
+            .filter(|_| origin != Provenance::Unfiltered && marginals_misprice(filters, origin))
+            .and_then(|s| s.sampled_selectivity(&spec.table_name, filters));
         if origin == Provenance::Unfiltered {
             base
+        } else if let Some(fraction) = sampled {
+            Estimate::Point {
+                value: base_rows * fraction.clamp(0.0, 1.0),
+                source: Provenance::SampledFilter,
+            }
         } else {
             Estimate::Point {
                 value: base_rows * fraction,
@@ -260,4 +278,79 @@ pub fn scan_cardinality(
         }
     }
     Some(RowEstimate { base, output })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::binary;
+    use crate::col_typed;
+    use crate::lit;
+    use crate::BinaryOp;
+    use crate::ColumnStatistics;
+    use crate::DataType;
+    use crate::Field;
+    use crate::ScalarValue;
+    use crate::Schema;
+    use crate::TableStatistics;
+
+    /// Integer columns over `0..=99` whose joint predicates sample to 1%.
+    struct Sampled(AtomicUsize);
+
+    impl StatisticsProvider for Sampled {
+        fn table_stats(&self, _: &str) -> Option<TableStatistics> {
+            Some(TableStatistics {
+                num_rows: Some(Estimate::Exact {
+                    value: 1_000_000,
+                    source: Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+
+        fn column_stats(&self, _: &str, _: &str) -> Option<ColumnStatistics> {
+            Some(ColumnStatistics {
+                min_value: Some(ScalarValue::Int64(0)),
+                max_value: Some(ScalarValue::Int64(99)),
+                null_count: Some(0),
+                distinct_count: None,
+            })
+        }
+
+        fn sampled_selectivity(&self, _: &str, _: &[Expr]) -> Option<f64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(0.01)
+        }
+    }
+
+    #[test]
+    fn samples_only_predicates_that_marginals_cannot_price() {
+        let field = |name| Field::new(name, DataType::Int64, false);
+        let spec = TableScanSpec::new("t", Schema::new(vec![field("a"), field("b")]));
+        let equals = |name| {
+            binary(
+                col_typed(None, name, DataType::Int64),
+                BinaryOp::Eq,
+                lit(3_i64),
+            )
+        };
+        let stats = Sampled(AtomicUsize::new(0));
+        let rows = |filters: &[Expr]| {
+            scan_cardinality(&spec, filters, Some(&stats), None, None)
+                .unwrap()
+                .output
+                .costing_value()
+        };
+        assert_eq!(rows(&[]), 1_000_000.0);
+        assert_eq!(rows(&[equals("a")]), 10_000.0);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 0);
+        // Independence would price the pair at 1e-4; the sample measures them together.
+        assert_eq!(rows(&[equals("a"), equals("b")]), 10_000.0);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 1);
+        assert_eq!(rows(&[equals("a"), equals("b")]), 10_000.0);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 2);
+    }
 }

@@ -48,6 +48,8 @@ mod ddl;
 mod information_schema;
 #[path = "metadata.rs"]
 mod metadata;
+#[path = "micro_sample.rs"]
+pub mod micro_sample;
 pub use metadata::format_ir_data_type;
 #[path = "optimize.rs"]
 pub mod optimize;
@@ -138,6 +140,7 @@ pub struct SessionContext {
     workspace_baseline: Option<Arc<RuntimeContext>>,
     spill_dir: Option<PathBuf>,
     optimizer: Optimizer,
+    micro_samples: Arc<micro_sample::MicroSampleCache>,
 }
 
 impl Default for SessionContext {
@@ -548,6 +551,15 @@ impl StatisticsProvider for SessionContext {
             .estimated_distinct_count(column)
     }
 
+    fn sampled_selectivity(&self, table: &str, filters: &[goose_ir::Expr]) -> Option<f64> {
+        if !self.micro_samples.enabled() {
+            return None;
+        }
+        let source = self.resident_source(table)?;
+        self.micro_samples
+            .selectivity(&self.global, table, &source, filters)
+    }
+
     fn ignored_statistics(&self, name: &str) -> Vec<&'static str> {
         self.resident_source(name)
             .map(|source| source.ignored_statistics().to_vec())
@@ -574,11 +586,13 @@ impl SessionContext {
 
     pub fn with_config(config: ExecutionConfig) -> Self {
         let optimizer = Self::optimizer_for(&config);
+        let global = goose_ir::GlobalContext::current();
         Self {
             catalog_suggestions: true,
             caller: None,
             tenant: Default::default(),
-            global: goose_ir::GlobalContext::current(),
+            micro_samples: Arc::new(micro_sample::MicroSampleCache::for_host(&global)),
+            global,
             base_stage_mode: config.stage_execution_mode,
             config,
             query_pool: None,
@@ -638,6 +652,7 @@ impl SessionContext {
 
     /// Uses explicit host inputs for subsequent operations on this session.
     pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
+        self.micro_samples = Arc::new(micro_sample::MicroSampleCache::for_host(&global));
         self.global = global;
         self.clear_adhoc_sources();
         self
@@ -645,6 +660,12 @@ impl SessionContext {
 
     pub fn global_context(&self) -> &Arc<goose_ir::GlobalContext> {
         &self.global
+    }
+
+    /// Predicates sampled for cardinality estimation by this session and its forks.
+    #[doc(hidden)]
+    pub fn micro_samples(&self) -> Vec<micro_sample::MicroSample> {
+        self.micro_samples.log()
     }
 
     pub(crate) fn is_restricted_runtime(&self) -> bool {
@@ -706,6 +727,7 @@ impl SessionContext {
             workspace_baseline: self.workspace_baseline.clone(),
             spill_dir: self.spill_dir.clone(),
             optimizer: Self::optimizer_for(&self.config),
+            micro_samples: Arc::clone(&self.micro_samples),
         }
     }
 

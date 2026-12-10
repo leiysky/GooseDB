@@ -74,6 +74,10 @@ impl StatisticsProvider for CatalogStatsOverlay<'_> {
         // Source split frequencies only apply to single-equality scans via `split_equality_rows`.
         self.stats?.equality_rows(table, col, value)
     }
+
+    fn sampled_selectivity(&self, table: &str, filters: &[Expr]) -> Option<f64> {
+        self.stats?.sampled_selectivity(table, filters)
+    }
 }
 
 /// Split domains may overlap even when each split has an exact local NDV.
