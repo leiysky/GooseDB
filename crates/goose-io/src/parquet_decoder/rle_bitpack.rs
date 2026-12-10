@@ -365,10 +365,14 @@ fn visit_hybrid_runs(
             let mut word = [0; 4];
             word[..byte_width].copy_from_slice(bytes);
             pos += byte_width;
-            (
-                HybridRun::Repeated(u32::from_le_bytes(word) & mask),
-                remaining.min(length),
-            )
+            // Masking a wider value would silently decode a different level or ID.
+            let value = u32::from_le_bytes(word);
+            if value > mask {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Parquet RLE value {value} exceeds bit width {bit_width}"
+                )));
+            }
+            (HybridRun::Repeated(value), remaining.min(length))
         } else {
             let (rows, end) = bitpacked_run_bounds(length, bw, pos)?;
             let take = remaining.min(rows);
@@ -1684,6 +1688,25 @@ mod tests {
                 .is_err());
             }
         }
+    }
+
+    #[test]
+    fn repeated_runs_reject_values_wider_than_the_bit_width() {
+        let mut decoded = Vec::new();
+        // Whole-byte widths have no spare bits to carry an oversized value.
+        for width in (1..32u8).filter(|w| w % 8 != 0) {
+            let mask = u32::MAX >> (32 - width);
+            let mut run = Vec::new();
+            encode_rle_run(mask, 5, width, &mut run);
+            decode_rle_hybrid_u32(&run, width, 5, &mut decoded).unwrap();
+            assert_eq!(decoded, [mask; 5]);
+            run.clear();
+            encode_rle_run(mask + 1, 5, width, &mut run);
+            assert!(decode_rle_hybrid_u32(&run, width, 5, &mut decoded).is_err());
+        }
+        // A definition level of 2 is neither NULL nor valid at max level 1.
+        assert!(decode_def_levels_1(&[0x0A, 0x02], 5, &mut decoded).is_err());
+        assert!(decode_dict_ids(&[0x0A, 0x09], 3, 5, 8, &mut decoded).is_err());
     }
 
     #[test]

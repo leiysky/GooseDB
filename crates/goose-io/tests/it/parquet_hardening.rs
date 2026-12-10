@@ -1453,3 +1453,530 @@ fn compressed_long_text_views_survive_decoder_scratch_reuse() {
         );
     }
 }
+
+type Rows = Vec<Vec<ScalarValue>>;
+
+/// Plans and reads every surviving morsel, returning the selected rows and the
+/// number of row groups pruned during planning.
+fn scan_rows(
+    source: &ParquetTableSource,
+    filters: &[Expr],
+) -> exn::Result<(Rows, usize), goose_io::IoError> {
+    let (morsels, stats) = source.plan_morsels(None, filters, 64)?;
+    let mut rows = Vec::new();
+    for morsel in &morsels {
+        for batch in source.read_morsel(morsel, 64)? {
+            let batch = batch.compact();
+            rows.extend((0..batch.num_rows).map(|row| batch.get_row(row)));
+        }
+    }
+    Ok((rows, stats.pruned_row_groups))
+}
+
+/// Normalized row form shared by the engine and the reference decoder.
+fn row_keys(rows: &[Vec<ScalarValue>]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    ScalarValue::Null(_) => "null".to_string(),
+                    value => format!("{value:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Rows as the bytes encode them, decoded by the `parquet` crate's record reader.
+fn reference_rows(bytes: &bytes::Bytes) -> Option<Vec<Vec<String>>> {
+    use parquet::record::Field;
+    let decode = || -> parquet::errors::Result<Vec<Vec<String>>> {
+        let reader = SerializedFileReader::new(bytes.clone())?;
+        let mut rows = Vec::new();
+        for row in reader.get_row_iter(None)? {
+            let row = row?;
+            let keys = row.get_column_iter().map(|(_, field)| match field {
+                Field::Null => "null".to_string(),
+                Field::Int(v) => format!("{:?}", ScalarValue::Int32(*v)),
+                Field::Long(v) => format!("{:?}", ScalarValue::Int64(*v)),
+                Field::Double(v) => format!("{:?}", ScalarValue::Float64(*v)),
+                Field::Str(v) => format!("{:?}", ScalarValue::Utf8(v.clone())),
+                Field::Bytes(v) => format!("{:?}", ScalarValue::Binary(v.data().to_vec())),
+                other => format!("unmapped {other:?}"),
+            });
+            rows.push(keys.collect());
+        }
+        Ok(rows)
+    };
+    std::panic::catch_unwind(decode).ok()?.ok()
+}
+
+const SWEEP_ROW_GROUPS: usize = 4;
+const SWEEP_GROUP_ROWS: usize = 64;
+
+fn sweep_row(r: usize) -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Int32(2 * r as i32),
+        ScalarValue::Int64(1_000_000 + 7 * r as i64),
+        if r % 11 == 5 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("k{}", r % 8))
+        },
+        ScalarValue::Float64(r as f64 * 0.5),
+    ]
+}
+
+/// Four row groups of INT32, INT64, dictionary UTF8 and DOUBLE with Bloom
+/// filters, page statistics, column indexes and offset indexes.
+fn write_sweep_file(path: &Path) -> Vec<u8> {
+    use parquet::data_type::ByteArray;
+    use parquet::schema::types::ColumnPath;
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_column_dictionary_enabled(ColumnPath::from("s"), true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(SWEEP_GROUP_ROWS as u64)
+        .set_data_page_row_count_limit(16)
+        .set_write_batch_size(16)
+        .build();
+    let mut file = writer(
+        path,
+        "message r { REQUIRED INT32 i; REQUIRED INT64 l; OPTIONAL BYTE_ARRAY s (UTF8); REQUIRED DOUBLE d; }",
+        props,
+    );
+    for group_id in 0..SWEEP_ROW_GROUPS {
+        let rows: Vec<_> = (group_id * SWEEP_GROUP_ROWS..(group_id + 1) * SWEEP_GROUP_ROWS)
+            .map(sweep_row)
+            .collect();
+        let mut group = file.next_row_group().unwrap();
+        for col_idx in 0..4 {
+            let mut column = group.next_column().unwrap().unwrap();
+            let values = rows.iter().map(|row| &row[col_idx]);
+            match column.untyped() {
+                ColumnWriter::Int32ColumnWriter(w) => {
+                    let data: Vec<_> = values
+                        .map(|v| match v {
+                            ScalarValue::Int32(v) => *v,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    w.write_batch(&data, None, None).unwrap();
+                }
+                ColumnWriter::Int64ColumnWriter(w) => {
+                    let data: Vec<_> = values
+                        .map(|v| match v {
+                            ScalarValue::Int64(v) => *v,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    w.write_batch(&data, None, None).unwrap();
+                }
+                ColumnWriter::ByteArrayColumnWriter(w) => {
+                    let defs: Vec<i16> = values.clone().map(|v| i16::from(!v.is_null())).collect();
+                    let data: Vec<_> = values
+                        .filter_map(|v| match v {
+                            ScalarValue::Utf8(s) => Some(ByteArray::from(s.as_str())),
+                            _ => None,
+                        })
+                        .collect();
+                    w.write_batch(&data, Some(&defs), None).unwrap();
+                }
+                ColumnWriter::DoubleColumnWriter(w) => {
+                    let data: Vec<_> = values
+                        .map(|v| match v {
+                            ScalarValue::Float64(v) => *v,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    w.write_batch(&data, None, None).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+    }
+    file.close().unwrap();
+    fs::read(path).unwrap()
+}
+
+#[test]
+fn corrupt_bloom_degrades_gracefully_and_native_parquet_mutation_sweep() {
+    use std::panic::catch_unwind;
+    use std::panic::AssertUnwindSafe;
+
+    let fixture = Fixture::new("sweep.parquet");
+    let clean = write_sweep_file(&fixture.0);
+    assert!(
+        (4 << 10..16 << 10).contains(&clean.len()),
+        "{}",
+        clean.len()
+    );
+    let all_rows: Rows = (0..SWEEP_ROW_GROUPS * SWEEP_GROUP_ROWS)
+        .map(sweep_row)
+        .collect();
+
+    let in_list = |name: &str, list: Vec<Expr>| Expr::InList {
+        expr: Box::new(col(name)),
+        list,
+        negated: false,
+    };
+    let utf8 = |s: &str| lit(ScalarValue::Utf8(s.into()));
+    type Check = fn(&[ScalarValue]) -> bool;
+    // Each probe sits inside the zone-map bounds of at least one group, so only
+    // the on-disk Bloom filter can prove the absent values out.
+    let predicates: Vec<(Expr, Check)> = vec![
+        (col("i").eq(lit(140i32)), |r| {
+            r[0] == ScalarValue::Int32(140)
+        }),
+        (col("i").eq(lit(141i32)), |_| false),
+        (col("l").eq(lit(1_000_000i64 + 7 * 200)), |r| {
+            r[1] == ScalarValue::Int64(1_000_000 + 7 * 200)
+        }),
+        (col("l").eq(lit(1_000_003i64)), |_| false),
+        (col("d").eq(lit(ScalarValue::Float64(10.5))), |r| {
+            r[3] == ScalarValue::Float64(10.5)
+        }),
+        (col("d").eq(lit(ScalarValue::Float64(10.25))), |_| false),
+        (in_list("s", vec![utf8("k3"), utf8("k35")]), |r| {
+            r[2] == ScalarValue::Utf8("k3".into())
+        }),
+        (in_list("s", vec![utf8("k35"), utf8("k55")]), |_| false),
+        (
+            in_list("i", vec![lit(3i32), lit(301i32), lit(302i32)]),
+            |r| r[0] == ScalarValue::Int32(302),
+        ),
+        (
+            col("i").gt(lit(480i32)),
+            |r| matches!(r[0], ScalarValue::Int32(v) if v > 480),
+        ),
+    ];
+    let expected: Vec<Rows> = predicates
+        .iter()
+        .map(|(_, check)| all_rows.iter().filter(|r| check(r)).cloned().collect())
+        .collect();
+    let absent = |index: usize| expected[index].is_empty();
+
+    let reader = SerializedFileReader::new(bytes::Bytes::from(clean.clone())).unwrap();
+    let columns: Vec<_> = reader
+        .metadata()
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns().iter().cloned())
+        .collect();
+    let region = |offset: Option<i64>, len: Option<i32>| {
+        let start = usize::try_from(offset.unwrap()).unwrap();
+        start..start + usize::try_from(len.unwrap()).unwrap()
+    };
+    let blooms: Vec<_> = columns
+        .iter()
+        .map(|c| region(c.bloom_filter_offset(), c.bloom_filter_length()))
+        .collect();
+    let page_indexes: Vec<_> = columns
+        .iter()
+        .flat_map(|c| {
+            [
+                region(c.column_index_offset(), c.column_index_length()),
+                region(c.offset_index_offset(), c.offset_index_length()),
+            ]
+        })
+        .collect();
+    assert_eq!(blooms.len(), SWEEP_ROW_GROUPS * 4);
+
+    // Opens the bytes through both the local file reader and the in-memory
+    // object store, and checks every predicate against the clean rows.
+    let check_exact = |label: &str, bytes: &[u8]| -> Vec<Vec<usize>> {
+        let path = fixture.0.with_extension(format!("{label}.parquet"));
+        fs::write(&path, bytes).unwrap();
+        let sources = [
+            ParquetTableSource::open("local", vec![path]).unwrap(),
+            ParquetTableSource::from_bytes("memory", bytes.to_vec().into()).unwrap(),
+        ];
+        sources
+            .iter()
+            .map(|source| {
+                let (rows, _) = scan_rows(source, &[]).unwrap();
+                assert_eq!(rows, all_rows, "{label}: full scan");
+                predicates
+                    .iter()
+                    .zip(&expected)
+                    .map(|((filter, _), want)| {
+                        let (rows, pruned) = scan_rows(source, std::slice::from_ref(filter))
+                            .unwrap_or_else(|e| panic!("{label}: {filter:?} failed: {e:?}"));
+                        assert_eq!(&rows, want, "{label}: {filter:?}");
+                        pruned
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let clean_pruned = check_exact("clean", &clean);
+    // Every absent equality and IN probe is pruned from the clean file, which
+    // proves the Bloom filters are read in this layout.
+    for pruned in &clean_pruned {
+        for (index, &count) in pruned.iter().enumerate() {
+            if absent(index) {
+                assert_eq!(count, SWEEP_ROW_GROUPS, "clean predicate {index}");
+            }
+        }
+    }
+
+    // Part A: an unreadable filter header, or a bitset that admits every hash,
+    // keeps the group instead of failing the query or dropping rows.
+    let mut header = clean.clone();
+    let mut saturated = clean.clone();
+    for range in &blooms {
+        // The bitset is a power of two of at least 32 bytes and the Thrift header
+        // is shorter, so the largest power of two in the region is the bitset.
+        let bitset = 1usize << (usize::BITS - 1 - range.len().leading_zeros());
+        header[range.start..range.end - bitset].fill(0xFF);
+        saturated[range.end - bitset..range.end].fill(0xFF);
+    }
+    for (label, bytes) in [("bloom-header", &header), ("bloom-bitset", &saturated)] {
+        let corrupt_pruned = check_exact(label, bytes);
+        for (clean, corrupt) in clean_pruned.iter().zip(&corrupt_pruned) {
+            for index in (0..predicates.len()).filter(|&i| absent(i)) {
+                assert!(
+                    corrupt[index] < clean[index],
+                    "{label}: predicate {index} still pruned by a damaged filter"
+                );
+            }
+        }
+    }
+
+    // Part B: undecodable column and offset indexes fall back to whole chunks.
+    let mut indexes = clean.clone();
+    for range in &page_indexes {
+        indexes[range.clone()].fill(0xFF);
+    }
+    check_exact("page-index", &indexes);
+
+    // Part C: byte flips and truncations never panic. A result that differs
+    // from the clean rows must be exactly what the reference decoder reads
+    // from the same bytes, and a predicate scan may only return such rows
+    // when they satisfy the predicate.
+    let full = goose_ir::GlobalContext::global()
+        .env_var("GOOSE_MUTATION_FULL")
+        .is_some_and(|v| v == "1");
+    let stride = if full { 1 } else { 128 };
+    let footer_len =
+        u32::from_le_bytes(clean[clean.len() - 8..clean.len() - 4].try_into().unwrap());
+    let footer = clean.len() - 8 - footer_len as usize;
+    let text_pages = usize::try_from(columns[2].data_page_offset()).unwrap();
+    // Beyond the stride, flip every byte of the first dictionary-encoded data
+    // pages (level and ID run headers) and of the first column-chunk entries
+    // in the footer (offsets and sizes).
+    let positions: std::collections::BTreeSet<_> = (0..clean.len())
+        .step_by(stride)
+        .chain(text_pages..text_pages + 64)
+        .chain(footer..footer + 256)
+        .chain([clean.len() - 8, clean.len() - 5, clean.len() - 1])
+        .collect();
+    let clean_keys = row_keys(&all_rows);
+    let mut mutations: Vec<(String, Vec<u8>)> = positions
+        .into_iter()
+        .map(|pos| {
+            let mut bytes = clean.clone();
+            bytes[pos] ^= 0x5A ^ (pos as u8 & 0x0F);
+            (format!("flip@{pos}"), bytes)
+        })
+        .collect();
+    let first = &columns[0];
+    let dict = columns[2].dictionary_page_offset().unwrap() as usize;
+    for cut in [
+        0,
+        3,
+        4,
+        first.data_page_offset() as usize + 2,
+        dict,
+        dict + 5,
+        blooms[0].start,
+        blooms[0].start + 7,
+        page_indexes[0].start,
+        footer,
+        footer + footer_len as usize / 2,
+        clean.len() - 8,
+        clean.len() - 4,
+        clean.len() - 1,
+    ] {
+        mutations.push((format!("truncate@{cut}"), clean[..cut].to_vec()));
+    }
+
+    let mut failures = Vec::new();
+    for (label, bytes) in &mutations {
+        let bytes = bytes::Bytes::from(bytes.clone());
+        let truncated = bytes.len() < clean.len();
+        let reference = reference_rows(&bytes);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let source = ParquetTableSource::from_bytes("mutant", bytes.clone())?;
+            let full = scan_rows(&source, &[]).map(|(rows, _)| rows);
+            let filtered: Vec<_> = predicates
+                .iter()
+                .map(|(filter, check)| -> exn::Result<Rows, goose_io::IoError> {
+                    let (mut rows, _) = scan_rows(&source, std::slice::from_ref(filter))?;
+                    // A filter the source does not claim to evaluate exactly
+                    // is applied again above the scan.
+                    if !source.supports_exact_filter(filter) {
+                        rows.retain(|row| check(row));
+                    }
+                    Ok(rows)
+                })
+                .collect();
+            Ok::<_, exn::Exn<goose_io::IoError>>((full, filtered))
+        }));
+        let Ok(outcome) = outcome else {
+            failures.push(format!("{label}: panicked"));
+            continue;
+        };
+        let Ok((full_scan, filtered)) = outcome else {
+            continue;
+        };
+        if truncated && (full_scan.is_ok() || filtered.iter().any(Result::is_ok)) {
+            failures.push(format!("{label}: truncated file was read"));
+            continue;
+        }
+        if let Ok(rows) = full_scan {
+            let keys = row_keys(&rows);
+            if keys != clean_keys && reference.as_ref() != Some(&keys) {
+                failures.push(format!(
+                    "{label}: full scan returned rows the bytes do not encode"
+                ));
+            }
+        }
+        for (((filter, check), want), result) in predicates.iter().zip(&expected).zip(filtered) {
+            let Ok(rows) = result else { continue };
+            if &rows == want {
+                continue;
+            }
+            let encoded = reference.as_ref().is_some_and(|reference| {
+                let mut remaining = reference.iter();
+                row_keys(&rows)
+                    .iter()
+                    .all(|row| remaining.any(|candidate| candidate == row))
+            });
+            if !encoded || !rows.iter().all(|row| check(row)) {
+                failures.push(format!(
+                    "{label}: {filter:?} returned {} wrong rows",
+                    rows.len()
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mutations misbehaved:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn parquet_footer_and_suffix_size_boundaries() {
+    use parquet::file::metadata::KeyValue;
+
+    const ROWS: i64 = 300;
+    const TAIL: usize = 64 * 1024;
+    let write = |path: &Path, padding: usize| -> Vec<u8> {
+        let metadata =
+            (padding > 0).then(|| vec![KeyValue::new("pad".into(), "x".repeat(padding))]);
+        let mut file = writer(
+            path,
+            "message r { REQUIRED INT64 k; }",
+            WriterProperties::builder()
+                .set_key_value_metadata(metadata)
+                .build(),
+        );
+        let mut group = file.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let ColumnWriter::Int64ColumnWriter(w) = column.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&(0..ROWS).collect::<Vec<_>>(), None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        file.close().unwrap();
+        fs::read(path).unwrap()
+    };
+    let footer_len = |bytes: &[u8]| {
+        let end = bytes.len() - 8;
+        u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize
+    };
+    let expected: Vec<_> = (0..ROWS).map(|k| vec![ScalarValue::Int64(k)]).collect();
+    let selective = col("k").gt(lit(ROWS - 4));
+
+    let fixture = Fixture::new("footer.parquet");
+    let probe = footer_len(&write(&fixture.0, 60_000));
+    // The padding length is a three-byte varint across this range, so the
+    // footer grows one byte per padding byte. Each trailer-inclusive tail
+    // either fits the first suffix read, fills it exactly, or overflows it.
+    let mut cases = vec![(0, None)];
+    for tail in [TAIL - 1, TAIL, TAIL + 1, 2 * TAIL] {
+        cases.push((60_000 + tail - 8 - probe, Some(tail - 8)));
+    }
+    for (padding, footer) in cases {
+        let bytes = write(&fixture.0, padding);
+        match footer {
+            Some(footer) => assert_eq!(footer_len(&bytes), footer),
+            None => assert!(bytes.len() < TAIL),
+        }
+        let label = format!("footer={}", footer_len(&bytes));
+        let path = fixture
+            .0
+            .with_extension(format!("{}.parquet", footer_len(&bytes)));
+        let read = |bytes: &[u8], filters: &[Expr]| {
+            fs::write(&path, bytes).unwrap();
+            let local = ParquetTableSource::open("local", vec![path.clone()])
+                .and_then(|source| scan_rows(&source, filters));
+            let memory = ParquetTableSource::from_bytes("memory", bytes.to_vec().into())
+                .and_then(|source| scan_rows(&source, filters));
+            [local.map(|(rows, _)| rows), memory.map(|(rows, _)| rows)]
+        };
+        for result in read(&bytes, &[]) {
+            assert_eq!(result.unwrap(), expected, "{label}");
+        }
+        for result in read(&bytes, std::slice::from_ref(&selective)) {
+            assert_eq!(result.unwrap(), expected[ROWS as usize - 3..], "{label}");
+        }
+
+        let len = bytes.len();
+        let footer_start = len - 8 - footer_len(&bytes);
+        let with_len = |value: u32| {
+            let mut copy = bytes.clone();
+            copy[len - 8..len - 4].copy_from_slice(&value.to_le_bytes());
+            copy
+        };
+        let mut bad_magic = bytes.clone();
+        bad_magic[len - 1] = b'0';
+        // Each damaged trailer must fail rather than return a partial table.
+        for (case, damaged) in [
+            ("magic", bad_magic),
+            ("missing byte", bytes[..len - 1].to_vec()),
+            ("missing trailer", bytes[..len - 8].to_vec()),
+            (
+                "half footer",
+                bytes[..footer_start + footer_len(&bytes) / 2].to_vec(),
+            ),
+            ("length past start", with_len(len as u32)),
+            ("length past end", with_len(u32::MAX)),
+            ("too small", bytes[..11].to_vec()),
+        ] {
+            for result in read(&damaged, &[]) {
+                assert!(result.is_err(), "{label}: {case} was read");
+            }
+        }
+        // A footer length off by one starts the Thrift struct on a different
+        // byte. Decoding it must fail or still describe the same table.
+        for value in [footer_len(&bytes) as u32 - 1, footer_len(&bytes) as u32 + 1] {
+            for result in read(&with_len(value), &[]) {
+                assert!(
+                    result.is_err() || result.unwrap() == expected,
+                    "{label}: length {value}"
+                );
+            }
+        }
+    }
+}
