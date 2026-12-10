@@ -371,7 +371,7 @@ fn aqe_study() {
             .map(|(name, sql)| ((*name).to_owned(), (*sql).to_owned()))
             .collect();
         study(
-            "Synthetic mis-estimated joins",
+            "Synthetic misestimated joins",
             &synthetic,
             &synthetic_base,
             &warehouse,
