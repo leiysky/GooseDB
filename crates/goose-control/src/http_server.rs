@@ -615,7 +615,17 @@ async fn route_authorized_request(
                         Ok(json!({"worker_id":worker.worker_id, "instance_id": instance_id, "capacity": snapshot.capacity, "occupied": snapshot.occupied, "pending": snapshot.pending,
                                   "drivers":drivers, "thread_cpu_clock":snapshot.thread_cpu_clock, "remote_payload_bytes":snapshot.remote_payload_bytes, "remote_read_ns":snapshot.remote_read_ns, "elapsed_ns":snapshot.elapsed_ns, "peak": snapshot.peak, "weight_conflicts": snapshot.conflicts, "events": events}))
                     }
-                    WireMessage::Error { code, message, .. } => Err(ControlError::new(code, message).into()),
+                    WireMessage::Error {
+                        code,
+                        message,
+                        report,
+                    } => {
+                        let mut err = ControlError::new(code, message);
+                        if let Some(rep) = report {
+                            err = err.with_report(*rep);
+                        }
+                        Err(err.into())
+                    }
                     _ => Err(ControlError::transport("Worker changed during slot sampling").into())
                 }
             }).await;
@@ -866,6 +876,76 @@ mod deadline_tests {
         assert_eq!(reply.status, 400);
         let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(error["error_code"], "invalid_sql");
+        assert_eq!(error["error_detail"]["category"], "user");
+        assert_eq!(error["error_detail"]["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn http_error_and_failed_job_emit_redacted_error_detail() {
+        let secret_err = ControlError::transport(
+            "failed reading s3://user:supersecret@bucket/path?X-Amz-Signature=deadbeef",
+        )
+        .with_report(
+            goose_ir::ErrorReport::new(
+                goose_ir::ErrorCode::Transport,
+                "failed reading s3://user:supersecret@bucket/path?X-Amz-Signature=deadbeef",
+            )
+            .with_context(goose_ir::ErrorContext {
+                query_id: Some("q-7".into()),
+                stage_id: Some(2),
+                attempt: Some(1),
+                worker_id: Some("worker-1".into()),
+                operator: Some("ParquetScan".into()),
+            }),
+        );
+        let out = HttpOut::error(&secret_err);
+        assert_eq!(out.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(body["error_code"], "transport");
+        assert_eq!(body["error_detail"]["category"], "transient");
+        assert_eq!(body["error_detail"]["retryable"], true);
+        assert_eq!(body["error_detail"]["context"]["worker_id"], "worker-1");
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("supersecret") && !serialized.contains("deadbeef"),
+            "credentials must be redacted from HTTP error payload: {serialized}"
+        );
+
+        let control = ControlPlane::new(Default::default());
+        // Async /api/v1/jobs persists error_detail with query_id on the failed JobRecord.
+        let submit = ParsedHttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/jobs".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({ "sql": "SELECT 1 / 0" })).unwrap(),
+            keep_alive: false,
+            http_11: true,
+        };
+        let reply = test_request(submit, &control).await;
+        assert_eq!(reply.status, 200);
+        let submitted: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        let job_id = submitted["job_id"].as_u64().expect("job_id");
+        let poll = ParsedHttpRequest {
+            method: "GET".into(),
+            path: format!("/api/v1/jobs/{job_id}"),
+            query: HashMap::from([("wait_ms".into(), "2000".into())]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            keep_alive: false,
+            http_11: true,
+        };
+        let polled = test_request(poll, &control).await;
+        assert_eq!(polled.status, 200);
+        let record: serde_json::Value = serde_json::from_slice(&polled.body).unwrap();
+        assert_eq!(record["state"], "FAILED");
+        assert_eq!(record["error_code"], "division_by_zero");
+        assert_eq!(record["error_detail"]["category"], "user");
+        assert_eq!(record["error_detail"]["retryable"], false);
+        assert_eq!(
+            record["error_detail"]["context"]["query_id"],
+            job_id.to_string()
+        );
     }
 
     use super::*;

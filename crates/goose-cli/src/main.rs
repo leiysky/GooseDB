@@ -190,7 +190,14 @@ fn main() {
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => 1,
             Err(e) => {
-                eprintln!("error: {e}");
+                let show_trace = goose_ir::GlobalContext::current()
+                    .env_var("GOOSE_ERROR_TRACE")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if show_trace {
+                    eprintln!("{}", e.format_trace());
+                } else {
+                    eprintln!("error: {e}");
+                }
                 1
             }
         }

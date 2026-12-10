@@ -20,7 +20,7 @@ use std::path::PathBuf;
 pub mod global;
 
 fn main() {
-    const SYMBOLS: [&str; 11] = [
+    const SYMBOLS: [&str; 12] = [
         "goose_version",
         "goose_db_open",
         "goose_db_close",
@@ -32,6 +32,7 @@ fn main() {
         "goose_session_cancel",
         "goose_session_progress",
         "goose_session_last_error",
+        "goose_session_last_error_json",
     ];
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../goose-ir/src/global.rs");

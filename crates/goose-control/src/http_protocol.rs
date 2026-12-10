@@ -426,7 +426,11 @@ impl HttpOut {
     }
 
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
-        let mut body = json!({ "error": goose_io::redact_uri_in_text(&err.message), "error_code": err.code.as_str() });
+        let mut body = json!({
+            "error": goose_io::redact_uri_in_text(&err.message),
+            "error_code": err.code.as_str(),
+            "error_detail": err.error_detail(),
+        });
         if let Some(site) = &err.sql_location {
             body["sql_location"] = json!(site);
         }

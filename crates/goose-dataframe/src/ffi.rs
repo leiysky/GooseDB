@@ -37,6 +37,7 @@ pub struct GooseDatabase(Arc<Database>);
 pub struct GooseSession {
     session: Session,
     error: Mutex<Option<CString>>,
+    error_json: Mutex<Option<CString>>,
 }
 
 #[repr(C)]
@@ -71,12 +72,24 @@ pub struct GooseProgress {
     pub remaining_table_bytes: u64,
 }
 
-thread_local! {static ERROR: RefCell<Option<CString>> = const {RefCell::new(None)};}
+thread_local! {
+    static ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+    static ERROR_JSON: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
 fn diagnostic(s: &str) -> CString {
     CString::new(s.replace('\0', " ")).expect("NUL bytes replaced")
 }
 fn thread_error(value: Option<CString>) -> *const c_char {
     ERROR
+        .try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            *slot = value;
+            slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
+        })
+        .unwrap_or(ptr::null())
+}
+fn thread_error_json(value: Option<CString>) -> *const c_char {
+    ERROR_JSON
         .try_with(|cell| {
             let mut slot = cell.borrow_mut();
             *slot = value;
@@ -153,14 +166,27 @@ fn run(
     };
     let error = catch_ffi_panic(
         || {
-            op(&handle.session)
-                .err()
-                .map(|e| diagnostic(&e.to_string()))
+            op(&handle.session).err().map(|e| {
+                let text = diagnostic(&e.to_string());
+                let report = e.error_report();
+                let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
+                (text, json)
+            })
         },
-        |e| Some(diagnostic(e)),
+        |e| {
+            let text = diagnostic(e);
+            let report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Internal, e);
+            let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
+            Some((text, json))
+        },
     );
     let status = if error.is_some() { -1 } else { 0 };
-    *handle.error.lock() = error;
+    let (text, json) = match error {
+        Some((t, j)) => (Some(t), Some(j)),
+        None => (None, None),
+    };
+    *handle.error.lock() = text;
+    *handle.error_json.lock() = json;
     status
 }
 
@@ -235,6 +261,7 @@ pub unsafe extern "C" fn goose_session_open(
             Ok(GooseSession {
                 session: db.session(config)?,
                 error: Mutex::default(),
+                error_json: Mutex::default(),
             })
         })
     }
@@ -428,6 +455,24 @@ pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) 
                 return ptr::null();
             };
             thread_error(s.error.lock().clone())
+        },
+        |_| ptr::null(),
+    )
+}
+
+/// # Safety
+/// session must be null or a live handle. The returned JSON string is thread-local.
+#[no_mangle]
+pub unsafe extern "C" fn goose_session_last_error_json(
+    session: *const GooseSession,
+) -> *const c_char {
+    catch_ffi_panic(
+        || {
+            // SAFETY: The caller retains the session while obtaining the error snapshot.
+            let Some(s) = (unsafe { session.as_ref() }) else {
+                return ptr::null();
+            };
+            thread_error_json(s.error_json.lock().clone())
         },
         |_| ptr::null(),
     )
@@ -1132,7 +1177,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(exported.len(), 11, "{exported:?}");
+        assert_eq!(exported.len(), 12, "{exported:?}");
         for definition in [
             "#define GOOSE_VERSION_MAJOR 0",
             "#define GOOSE_VERSION_MINOR 1",
@@ -1146,6 +1191,66 @@ mod tests {
                 header.lines().any(|line| line.starts_with("GOOSE_API ") && line.contains(&format!("{sym}("))),
                 "crates/goose-dataframe/include/goose.h is missing C declaration for '{sym}'"
             );
+        }
+    }
+
+    #[test]
+    fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success() {
+        unsafe {
+            assert!(goose_session_last_error_json(ptr::null()).is_null());
+            let mut open_err: *const c_char = ptr::null();
+            let session = goose_session_open(ptr::null_mut(), ptr::null(), &mut open_err);
+            assert!(!session.is_null());
+            assert!(goose_session_last_error_json(session).is_null());
+
+            let mut stream = std::mem::MaybeUninit::<ArrowArrayStream>::uninit();
+            let rc = goose_session_query_arrow_stream(
+                session,
+                c"SELECT 1 / 0".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                stream.as_mut_ptr(),
+            );
+            assert_ne!(rc, 0);
+
+            let plain_ptr = goose_session_last_error(session);
+            let json_ptr = goose_session_last_error_json(session);
+            assert!(!plain_ptr.is_null());
+            assert!(!json_ptr.is_null());
+            let plain = CStr::from_ptr(plain_ptr).to_str().unwrap();
+            let json_text = CStr::from_ptr(json_ptr).to_str().unwrap();
+            assert!(plain.contains("Division by zero"), "plain={plain}");
+            assert!(
+                json_text.contains("\"error_code\":\"division_by_zero\""),
+                "json={json_text}"
+            );
+            assert!(
+                json_text.contains("\"category\":\"user\""),
+                "json={json_text}"
+            );
+            assert!(
+                json_text.contains("\"retryable\":false"),
+                "json={json_text}"
+            );
+            assert!(json_text.contains("\"causes\":["), "json={json_text}");
+
+            // Next successful query clears both last_error and last_error_json.
+            let mut ok_stream = std::mem::MaybeUninit::<ArrowArrayStream>::uninit();
+            let ok_rc = goose_session_query_arrow_stream(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ok_stream.as_mut_ptr(),
+            );
+            assert_eq!(ok_rc, 0);
+            let ok_stream = ok_stream.assume_init();
+            if let Some(release) = ok_stream.release {
+                release(&ok_stream as *const ArrowArrayStream as *mut ArrowArrayStream);
+            }
+            assert!(goose_session_last_error(session).is_null());
+            assert!(goose_session_last_error_json(session).is_null());
+            goose_session_close(session);
         }
     }
 }

@@ -15,16 +15,20 @@
 use std::fmt;
 
 use exn::Exn;
+use goose_control::error::ErrorDetailDto;
 use goose_control::ControlError;
 use goose_exec::DistributedError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;
+use goose_ir::ErrorReport;
+use goose_vector::report_from_exn_frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
     pub code: ErrorCode,
     pub message: String,
     sql: Option<Box<crate::diagnostic::SqlDiagnostic>>,
+    pub detail: Option<Box<ErrorDetailDto>>,
     pub reported: bool,
     interrupted: bool,
     output_kind: Option<std::io::ErrorKind>,
@@ -36,10 +40,25 @@ impl CliError {
             code,
             message: message.into(),
             sql: None,
+            detail: None,
             reported: false,
             interrupted: false,
             output_kind: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetailDto) -> Self {
+        self.detail = Some(Box::new(detail));
+        self
+    }
+
+    pub fn format_trace(&self) -> String {
+        let report = self
+            .detail
+            .as_deref()
+            .map(|d| d.to_report(self.code, self.message.clone()))
+            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()));
+        report.format_trace()
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -85,7 +104,12 @@ impl CliError {
     }
 
     pub fn from_dataframe(err: Exn<goose_dataframe::DataFrameError>) -> Exn<Self> {
-        let mut result = Self::new(err.code, err.message.clone());
+        let report =
+            err.report.as_deref().cloned().unwrap_or_else(|| {
+                report_from_exn_frame(err.code, err.message.clone(), err.frame())
+            });
+        let mut result = Self::new(err.code, err.message.clone())
+            .with_detail(ErrorDetailDto::from_report(&report));
         if let Some(reason) = &err.sql_error {
             if let Some(location) = goose_control::error::SqlLocation::from_sql(reason) {
                 let message = reason.diagnostic.map_or_else(
@@ -113,6 +137,15 @@ impl CliError {
         self
     }
 
+    pub fn with_remote_detail(mut self, body: &serde_json::Value) -> Self {
+        if let Some(raw) = body.get("error_detail") {
+            if let Ok(detail) = serde::Deserialize::deserialize(raw) {
+                self.detail = Some(Box::new(detail));
+            }
+        }
+        self
+    }
+
     pub fn at_source(
         err: Exn<Self>,
         source: &str,
@@ -135,19 +168,26 @@ impl CliError {
     pub fn from_control(err: Exn<ControlError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let detail = err.error_detail();
+        err.raise(Self::new(code, message).with_detail(detail))
     }
 
     pub fn from_io(err: Exn<IoError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_detail(ErrorDetailDto::from_report(&report)))
     }
 
     pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_detail(ErrorDetailDto::from_report(&report)))
     }
 
     pub fn from_code_or_status(
