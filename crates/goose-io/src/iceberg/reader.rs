@@ -1288,16 +1288,17 @@ impl IcebergTableSource {
             }
 
             let capacity = self.object_store_opts.max_prefetch_bytes.max(1);
-            let budget = asyncband::semaphore::Semaphore::new(capacity);
+            let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
             let io = crate::IoGlobalContext::current();
 
-            let fetch_ctx = (store, &budget, &io, capacity);
+            let fetch_ctx = (Arc::clone(store), budget, io, capacity);
             return run_staged_interleaved_pipeline(
-                &fetch_ctx,
+                fetch_ctx,
                 initial_high,
                 initial_low,
                 width,
-                |&(store, budget, io, capacity), job| {
+                |(store, budget, io, capacity), job| {
+                    let capacity = *capacity;
                     Box::pin(async move {
                         match job {
                             StageJob::Manifest {
@@ -1329,7 +1330,7 @@ impl IcebergTableSource {
                                             resolved_key,
                                             false,
                                             *known_len,
-                                            Some((budget, capacity)),
+                                            Some((budget.as_ref(), capacity)),
                                         ),
                                     )
                                     .await?;
@@ -1542,7 +1543,11 @@ impl IcebergTableSource {
         key: &str,
     ) -> exn::Result<(Arc<ParquetMetaData>, IcebergParquetReader), IoError> {
         if let Some(ref store) = self.store {
-            let file_len = crate::block_on_io(store.file_len(key))?;
+            let file_len = {
+                let store = Arc::clone(store);
+                let key = key.to_owned();
+                crate::run_io(async move { store.file_len(&key).await })?
+            };
             let chunk_reader =
                 ObjectStoreChunkReader::new(Arc::clone(store), key.to_owned(), file_len);
             let reader = Arc::new(

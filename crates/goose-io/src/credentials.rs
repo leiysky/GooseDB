@@ -293,8 +293,11 @@ impl StorageCredentials {
         };
         let lease = match provider.0.try_get_cached() {
             Some(lease) => lease,
-            None => crate::object_store::block_on_io(provider.0.get())
-                .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?,
+            None => {
+                let resolver = Arc::clone(&provider.0);
+                crate::object_store::run_io(async move { resolver.get().await })
+                    .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?
+            }
         };
         Ok(Cow::Owned(Self::apply_lease(entry, lease)))
     }

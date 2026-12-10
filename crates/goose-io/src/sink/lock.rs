@@ -329,7 +329,9 @@ pub(super) fn delete_remote_if_present(
     store: &OpenDalObjectStore,
     key: &str,
 ) -> exn::Result<(), IoError> {
-    match crate::block_on_io(store.delete_object(key)) {
+    let st = store.clone();
+    let k = key.to_owned();
+    match crate::run_io(async move { st.delete_object(&k).await }) {
         Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
         result => result,
     }
@@ -353,14 +355,22 @@ pub(super) fn publish_remote_single_file(
             "Invalid remote single-file staging object"
         ));
     }
-    let bytes = crate::block_on_io(store.read_all(uri))?;
+    let st = store.clone();
+    let uri_c = uri.to_owned();
+    let bytes = crate::run_io(async move { st.read_all(&uri_c).await })?;
     let len = bytes.len() as u64;
+    let st = store.clone();
+    let target_c = target.to_owned();
     if mode == SinkWriteMode::ErrorIfExists {
-        crate::block_on_io(store.write_if_not_exists(target, bytes))?;
+        crate::run_io(async move { st.write_if_not_exists(&target_c, bytes).await })?;
     } else {
-        crate::block_on_io(store.write_all(target, bytes))?;
+        crate::run_io(async move { st.write_all(&target_c, bytes).await })?;
     }
-    if let Err(error) = crate::object_store::block_on_cleanup_io(store.delete_object(uri)) {
+    let st = store.clone();
+    let uri_c = uri.to_owned();
+    if let Err(error) =
+        crate::object_store::run_cleanup_io(async move { st.delete_object(&uri_c).await })
+    {
         log::warn!("Failed to remove published sink staging object: {error}");
     }
     Ok(len)
@@ -915,10 +925,12 @@ pub(super) fn commit_remote_single_file(
     }
     let (bytes, encode_reports) = write_empty()?;
     let bytes_written = bytes.len() as u64;
+    let st = ctx.store.clone();
+    let trimmed = ctx.trimmed.to_owned();
     if config.write_mode == SinkWriteMode::ErrorIfExists {
-        crate::block_on_io(ctx.store.write_if_not_exists(ctx.trimmed, bytes))?;
+        crate::run_io(async move { st.write_if_not_exists(&trimmed, bytes).await })?;
     } else {
-        crate::block_on_io(ctx.store.write_all(ctx.trimmed, bytes))?;
+        crate::run_io(async move { st.write_all(&trimmed, bytes).await })?;
     }
     ctx.remote_artifacts.disarm();
     Ok(SinkCommitSummary {
@@ -1094,7 +1106,9 @@ pub(super) fn commit_remote_dataset_files(
             ),
         );
         bytes_written = data.len() as u64;
-        crate::block_on_io(ctx.store.write_all(&key, data))?;
+        let st = ctx.store.clone();
+        let key_c = key.clone();
+        crate::run_io(async move { st.write_all(&key_c, data).await })?;
         ctx.remote_artifacts.push(key.clone());
         output_files.push(PathBuf::from(key));
         if ctx.keep_encode_reports {

@@ -16,11 +16,15 @@
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
+use goose_vector::ShuffleRangePrefetcher;
+use goose_vector::ShuffleRangeRequest;
+use goose_vector::ShuffleRangeResult;
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
@@ -28,8 +32,16 @@ use parking_lot::Mutex;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::io_channel::bounded_io_channel;
+use crate::io_channel::io_oneshot;
+use crate::io_channel::IoOneshotSender;
+use crate::io_channel::IoReceiver;
+use crate::object_store::BoxFuture;
+use crate::object_store::JoinAllResults;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::ObjectStore;
+
+const MAX_PREFETCH_WINDOW_BYTES: usize = 8 << 20;
 
 /// Immutable attempt segments and their committed index and response.
 #[derive(Clone)]
@@ -75,6 +87,15 @@ impl OpenDalShuffleStore {
         &self,
         future: impl Future<Output = exn::Result<T, IoError>>,
     ) -> exn::Result<T, IoError> {
+        self.while_active_with_observer(self.observer.as_ref(), future)
+            .await
+    }
+
+    async fn while_active_with_observer<T>(
+        &self,
+        observer: Option<&goose_vector::source::ShuffleRequestObserver>,
+        future: impl Future<Output = exn::Result<T, IoError>>,
+    ) -> exn::Result<T, IoError> {
         let run = async {
             let Some(cancelled) = &self.cancelled else {
                 return future.await;
@@ -89,7 +110,7 @@ impl OpenDalShuffleStore {
                 () = crate::object_store::wait_for_cancellation(cancelled) => Err(error().into()),
             }
         };
-        if let Some(observer) = &self.observer {
+        if let Some(observer) = observer {
             SHUFFLE_OBSERVER.scope(observer.clone(), run).await
         } else {
             run.await
@@ -131,38 +152,162 @@ impl RangeLatency {
 
 const PART_BYTES: usize = 5 << 20;
 
-struct SegmentUpload<'a> {
-    store: &'a OpenDalShuffleStore,
-    data: String,
-    writer: Option<opendal::Writer>,
+enum UploadCmd {
+    Write {
+        data: Option<Vec<u8>>,
+        deadline: goose_vector::QueryDeadline,
+        scan_budget: goose_vector::ScanByteBudget,
+        tenant: goose_ir::TenantTag,
+        reply: IoOneshotSender<exn::Result<(), IoError>>,
+    },
+    Abort {
+        reply: Option<IoOneshotSender<bool>>,
+    },
 }
 
-impl SegmentUpload<'_> {
-    fn write(&mut self, data: Option<Vec<u8>>) -> exn::Result<(), IoError> {
-        let writer = self.writer.as_mut().expect("open segment");
-        crate::block_on_io(async {
-            let _permit = self
-                .store
-                .while_active(
-                    self.store
-                        .store
-                        .admit_segment_part(&self.data, data.as_ref().map_or(0, Vec::len)),
-                )
-                .await?;
-            // OpenDAL's retry layer takes ownership of its inner writer until
-            // this call returns. Cancel its HTTP transfer, preserving the upload for abort.
-            match data {
-                Some(data) => writer.write(data).await,
-                None => writer.close().await.map(|_| ()),
+struct SegmentUpload {
+    io: Arc<crate::IoGlobalContext>,
+    cmd_tx: Option<asyncband::mpsc::UnboundedSender<UploadCmd>>,
+}
+
+impl SegmentUpload {
+    fn spawn(store: OpenDalShuffleStore, data_uri: String, mut writer: opendal::Writer) -> Self {
+        let (cmd_tx, mut cmd_rx) = asyncband::mpsc::unbounded::<UploadCmd>();
+        let io = Arc::clone(&store.io);
+        let upload_cancel = store.cancelled.clone().unwrap_or_default();
+        drop(crate::object_store::spawn_io(async move {
+            let mut open = true;
+            while let Ok(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    UploadCmd::Write {
+                        data,
+                        deadline,
+                        scan_budget,
+                        tenant,
+                        reply,
+                    } => {
+                        let is_close = data.is_none();
+                        let part_len = data.as_ref().map_or(0, Vec::len);
+                        let res = tenant
+                            .scope(crate::object_store::query_read(
+                                &scan_budget,
+                                deadline,
+                                UPLOAD_CANCEL.scope(Arc::clone(&upload_cancel), async {
+                                    let _permit = store
+                                        .while_active(
+                                            store.store.admit_segment_part(&data_uri, part_len),
+                                        )
+                                        .await?;
+                                    // OpenDAL's retry layer takes ownership of its inner
+                                    // writer until this call returns. Cancel its HTTP
+                                    // transfer, preserving the upload for abort.
+                                    let outcome = if let Some(observer) = &store.observer {
+                                        SHUFFLE_OBSERVER
+                                            .scope(observer.clone(), async {
+                                                match data {
+                                                    Some(data) => writer.write(data).await,
+                                                    None => writer.close().await.map(|_| ()),
+                                                }
+                                            })
+                                            .await
+                                    } else {
+                                        match data {
+                                            Some(data) => writer.write(data).await,
+                                            None => writer.close().await.map(|_| ()),
+                                        }
+                                    };
+                                    outcome.map_err(|error| {
+                                        crate::opendal_store::map_opendal_error(
+                                            error,
+                                            "write shuffle segment",
+                                            &data_uri,
+                                        )
+                                    })
+                                }),
+                            ))
+                            .await;
+                        if is_close && res.is_ok() {
+                            open = false;
+                        }
+                        reply.send(res);
+                        if !open {
+                            return;
+                        }
+                    }
+                    UploadCmd::Abort { reply } => {
+                        let aborted = if open {
+                            let fut = ABORT_DEADLINE.scope(
+                                goose_vector::QueryDeadline::after_ms(Some(5000)),
+                                async {
+                                    tokio::time::timeout(Duration::from_secs(5), writer.abort())
+                                        .await
+                                },
+                            );
+                            let res = if let Some(observer) = &store.observer {
+                                SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
+                            } else {
+                                fut.await
+                            };
+                            res.is_ok_and(|r| r.is_ok())
+                        } else {
+                            false
+                        };
+                        if let Some(reply) = reply {
+                            reply.send(aborted);
+                        } else if aborted {
+                            store
+                                .io
+                                .shuffle_metrics
+                                .aborted_uploads
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                }
             }
-            .map_err(|error| {
-                crate::opendal_store::map_opendal_error(error, "write shuffle segment", &self.data)
-            })
+            if open {
+                let fut = ABORT_DEADLINE
+                    .scope(goose_vector::QueryDeadline::after_ms(Some(5000)), async {
+                        tokio::time::timeout(Duration::from_secs(5), writer.abort()).await
+                    });
+                let res = if let Some(observer) = &store.observer {
+                    SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
+                } else {
+                    fut.await
+                };
+                if res.is_ok_and(|r| r.is_ok()) {
+                    store
+                        .io
+                        .shuffle_metrics
+                        .aborted_uploads
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+        Self {
+            io,
+            cmd_tx: Some(cmd_tx),
+        }
+    }
+
+    fn write(&mut self, data: Option<Vec<u8>>) -> exn::Result<(), IoError> {
+        let tx = self.cmd_tx.as_ref().expect("open segment");
+        let (reply_tx, reply_rx) = io_oneshot();
+        tx.send(UploadCmd::Write {
+            data,
+            deadline: crate::object_store::io_deadline(),
+            scan_budget: crate::object_store::query_scan(),
+            tenant: goose_ir::TenantTag::current(),
+            reply: reply_tx,
         })
+        .map_err(|_| IoError::internal("Shuffle upload actor terminated unexpectedly"))?;
+        reply_rx
+            .recv_blocking()
+            .ok_or_else(|| IoError::internal("Shuffle upload actor dropped response channel"))?
     }
 }
 
-impl ShuffleSegmentWriter for SegmentUpload<'_> {
+impl ShuffleSegmentWriter for SegmentUpload {
     fn append(&mut self, data: Vec<u8>) -> exn::Result<(), IoError> {
         self.write(Some(data))
     }
@@ -170,28 +315,51 @@ impl ShuffleSegmentWriter for SegmentUpload<'_> {
         // A trailing byte also sends exactly one full data part through multipart.
         self.append(vec![0])?;
         self.write(None)?;
-        self.writer.take();
+        self.cmd_tx.take();
         Ok(())
     }
 }
 
-impl Drop for SegmentUpload<'_> {
+impl Drop for SegmentUpload {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            if crate::object_store::block_on_cleanup_io(
-                ABORT_DEADLINE.scope(goose_vector::QueryDeadline::after_ms(Some(5000)), async {
-                    tokio::time::timeout(Duration::from_secs(5), writer.abort()).await
-                }),
-            )
-            .is_ok_and(|r| r.is_ok())
+        let Some(tx) = self.cmd_tx.take() else {
+            return;
+        };
+        let can_wait = tokio::runtime::Handle::try_current().is_err()
+            || (!crate::global::is_io_runtime_thread()
+                && !crate::object_store::in_async_io_scope());
+        if can_wait {
+            let (reply_tx, reply_rx) = io_oneshot();
+            if tx
+                .send(UploadCmd::Abort {
+                    reply: Some(reply_tx),
+                })
+                .is_ok()
+                && reply_rx.recv_blocking().unwrap_or(false)
             {
-                self.store
-                    .io
+                self.io
                     .shuffle_metrics
                     .aborted_uploads
                     .fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            let _ = tx.send(UploadCmd::Abort { reply: None });
         }
+    }
+}
+
+struct OpenDalRangePrefetcher {
+    req_tx: asyncband::mpsc::UnboundedSender<ShuffleRangeRequest>,
+    res_rx: IoReceiver<ShuffleRangeResult>,
+}
+
+impl ShuffleRangePrefetcher for OpenDalRangePrefetcher {
+    fn submit(&self, req: ShuffleRangeRequest) -> bool {
+        self.req_tx.send(req).is_ok()
+    }
+
+    fn try_recv(&self) -> Option<ShuffleRangeResult> {
+        self.res_rx.try_recv().ok()
     }
 }
 
@@ -290,6 +458,66 @@ impl OpenDalShuffleStore {
             .await
     }
 
+    async fn fetch_index_prefix_async(
+        &self,
+        id: ShuffleSegmentId,
+        prefix_bytes: usize,
+        observer: Option<&goose_vector::source::ShuffleRequestObserver>,
+    ) -> exn::Result<(u64, Vec<u8>), IoError> {
+        let uri = self.segment_uri(id, true);
+        let max_len = 8usize.saturating_add(prefix_bytes);
+        let bytes = self
+            .while_active_with_observer(observer, self.read_segment_prefix(&uri, max_len))
+            .await?;
+        let index_len = parse_index_len(&bytes)?;
+        let available = bytes.len() - 8;
+        let expected_prefix = usize::try_from(index_len)
+            .unwrap_or(usize::MAX)
+            .min(prefix_bytes);
+        if available < expected_prefix {
+            exn::bail!(IoError::data_corruption("Truncated shuffle manifest"));
+        }
+        Ok((index_len, bytes[8..8 + expected_prefix].to_vec()))
+    }
+
+    async fn fetch_data_range_async(
+        &self,
+        id: ShuffleSegmentId,
+        start: u64,
+        len: usize,
+        observer: Option<&goose_vector::source::ShuffleRequestObserver>,
+    ) -> exn::Result<Vec<u8>, IoError> {
+        let uri = self.segment_uri(id, false);
+        if len <= MAX_PREFETCH_WINDOW_BYTES {
+            let bytes = self
+                .while_active_with_observer(observer, self.read_segment_range(&uri, start, len))
+                .await?;
+            if bytes.len() != len {
+                exn::bail!(IoError::data_corruption("Truncated shuffle segment range"));
+            }
+            Ok(bytes.into())
+        } else {
+            let mut out = Vec::with_capacity(len);
+            for offset in (0..len).step_by(MAX_PREFETCH_WINDOW_BYTES) {
+                let chunk_len = (len - offset).min(MAX_PREFETCH_WINDOW_BYTES);
+                let chunk_start = start
+                    .checked_add(offset as u64)
+                    .ok_or_else(|| IoError::data_corruption("Invalid shuffle offset"))?;
+                let bytes = self
+                    .while_active_with_observer(
+                        observer,
+                        self.read_segment_range(&uri, chunk_start, chunk_len),
+                    )
+                    .await?;
+                if bytes.len() != chunk_len {
+                    exn::bail!(IoError::data_corruption("Truncated shuffle segment range"));
+                }
+                out.extend_from_slice(&bytes);
+            }
+            Ok(out)
+        }
+    }
+
     fn segment_uri(&self, id: ShuffleSegmentId, index: bool) -> String {
         let ext = if index { "idx" } else { "seg" };
         if is_s3_express_uri(&self.root_uri) {
@@ -341,6 +569,10 @@ impl ShuffleStore for OpenDalShuffleStore {
         }))
     }
 
+    fn request_observer(&self) -> Option<goose_vector::source::ShuffleRequestObserver> {
+        self.observer.clone()
+    }
+
     fn segment_block_bytes(&self) -> usize {
         if crate::opendal_store::is_local_location(&self.root_uri) {
             64 << 10
@@ -378,19 +610,23 @@ impl ShuffleStore for OpenDalShuffleStore {
         concurrency: usize,
     ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError> {
         let data = self.segment_uri(id, false);
-        let writer = crate::block_on_io(UPLOAD_CANCEL.scope(
-            self.cancelled.clone().unwrap_or_default(),
-            self.while_active(self.store.segment_writer(
-                &data,
-                self.segment_block_bytes(),
-                concurrency.max(1),
-            )),
-        ))?;
-        Ok(Box::new(SegmentUpload {
-            store: self,
-            data,
-            writer: Some(writer),
-        }))
+        let this = self.clone();
+        let data_for_open = data.clone();
+        let block_bytes = self.segment_block_bytes();
+        let cancel_flag = self.cancelled.clone().unwrap_or_default();
+        let writer = crate::run_io(async move {
+            UPLOAD_CANCEL
+                .scope(
+                    cancel_flag,
+                    this.while_active(this.store.segment_writer(
+                        &data_for_open,
+                        block_bytes,
+                        concurrency.max(1),
+                    )),
+                )
+                .await
+        })?;
+        Ok(Box::new(SegmentUpload::spawn(self.clone(), data, writer)))
     }
 
     fn publish(
@@ -401,12 +637,12 @@ impl ShuffleStore for OpenDalShuffleStore {
     ) -> exn::Result<(), IoError> {
         let len = bytes::Bytes::copy_from_slice(&(index.len() as u64).to_le_bytes());
         let manifest = opendal::Buffer::from(vec![len, index.into(), completion.into()]);
-        crate::block_on_io(
-            self.while_active(
-                self.store
-                    .publish_shuffle_manifest(&self.segment_uri(id, true), manifest),
-            ),
-        )?;
+        let uri = self.segment_uri(id, true);
+        let this = self.clone();
+        crate::run_io(async move {
+            this.while_active(this.store.publish_shuffle_manifest(&uri, manifest))
+                .await
+        })?;
         self.io
             .shuffle_metrics
             .sealed_segments
@@ -417,26 +653,35 @@ impl ShuffleStore for OpenDalShuffleStore {
     fn completion(&self, id: ShuffleSegmentId, max_bytes: usize) -> exn::Result<Vec<u8>, IoError> {
         let index_len = self.segment_index_len(id)?;
         let uri = self.segment_uri(id, true);
-        crate::block_on_io(self.while_active(async {
-            let file_len = self.store.file_len(&uri).await?;
-            let start = index_len
-                .checked_add(8)
-                .ok_or_else(|| IoError::data_corruption("Invalid shuffle completion offset"))?;
-            let len = file_len
-                .checked_sub(start)
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n > 0 && n <= max_bytes)
-                .ok_or_else(|| IoError::data_corruption("Invalid shuffle completion length"))?;
-            let bytes = self.read_segment_range(&uri, start, len).await?;
-            if bytes.len() != len {
-                exn::bail!(IoError::data_corruption("Truncated shuffle completion"));
-            }
-            Ok(bytes.into())
-        }))
+        let this = self.clone();
+        crate::run_io(async move {
+            this.while_active(async {
+                let file_len = this.store.file_len(&uri).await?;
+                let start = index_len
+                    .checked_add(8)
+                    .ok_or_else(|| IoError::data_corruption("Invalid shuffle completion offset"))?;
+                let len = file_len
+                    .checked_sub(start)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= max_bytes)
+                    .ok_or_else(|| IoError::data_corruption("Invalid shuffle completion length"))?;
+                let bytes = this.read_segment_range(&uri, start, len).await?;
+                if bytes.len() != len {
+                    exn::bail!(IoError::data_corruption("Truncated shuffle completion"));
+                }
+                Ok(bytes.into())
+            })
+            .await
+        })
     }
+
     fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, IoError> {
         let uri = self.segment_uri(id, true);
-        let header = crate::block_on_io(self.while_active(self.read_segment_range(&uri, 0, 8)))?;
+        let this = self.clone();
+        let header =
+            crate::run_io(
+                async move { this.while_active(this.read_segment_range(&uri, 0, 8)).await },
+            )?;
         parse_index_len(&header)
     }
 
@@ -445,18 +690,145 @@ impl ShuffleStore for OpenDalShuffleStore {
         id: ShuffleSegmentId,
         prefix_bytes: usize,
     ) -> exn::Result<(u64, Vec<u8>), IoError> {
-        let uri = self.segment_uri(id, true);
-        let max_len = 8usize.saturating_add(prefix_bytes);
-        let bytes = crate::block_on_io(self.while_active(self.read_segment_prefix(&uri, max_len)))?;
-        let index_len = parse_index_len(&bytes)?;
-        let available = bytes.len() - 8;
-        let expected_prefix = usize::try_from(index_len)
-            .unwrap_or(usize::MAX)
-            .min(prefix_bytes);
-        if available < expected_prefix {
-            exn::bail!(IoError::data_corruption("Truncated shuffle manifest"));
+        let this = self.clone();
+        crate::run_io(async move {
+            this.fetch_index_prefix_async(id, prefix_bytes, this.observer.as_ref())
+                .await
+        })
+    }
+
+    fn segment_index_prefixes(
+        &self,
+        requests: &[(
+            ShuffleSegmentId,
+            usize,
+            Option<goose_vector::source::ShuffleRequestObserver>,
+        )],
+        concurrency: usize,
+    ) -> exn::Result<Vec<(u64, Vec<u8>)>, IoError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok((index_len, bytes[8..8 + expected_prefix].to_vec()))
+        if requests.len() == 1 || concurrency <= 1 {
+            return requests
+                .iter()
+                .map(|(id, prefix_bytes, observer)| {
+                    let this = self.clone();
+                    let id = *id;
+                    let prefix_bytes = *prefix_bytes;
+                    let obs = observer.clone().or_else(|| this.observer.clone());
+                    crate::run_io(async move {
+                        this.fetch_index_prefix_async(id, prefix_bytes, obs.as_ref())
+                            .await
+                    })
+                })
+                .collect();
+        }
+
+        let this = self.clone();
+        let reqs = Arc::new(requests.to_vec());
+        let workers = concurrency.min(reqs.len()).max(1);
+        type PrefixSlot = Option<(u64, Vec<u8>)>;
+        crate::run_io(async move {
+            let next_idx = Arc::new(AtomicUsize::new(0));
+            let results: Arc<Mutex<Vec<PrefixSlot>>> =
+                Arc::new(Mutex::new((0..reqs.len()).map(|_| None).collect()));
+            let tasks: Vec<BoxFuture<'static, exn::Result<(), IoError>>> = (0..workers)
+                .map(|_| {
+                    let this = this.clone();
+                    let reqs = Arc::clone(&reqs);
+                    let next_idx = Arc::clone(&next_idx);
+                    let results = Arc::clone(&results);
+                    Box::pin(async move {
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= reqs.len() {
+                                return Ok(());
+                            }
+                            let (id, prefix_bytes, ref obs_override) = reqs[idx];
+                            let obs = obs_override.as_ref().or(this.observer.as_ref());
+                            let val = this.fetch_index_prefix_async(id, prefix_bytes, obs).await?;
+                            results.lock()[idx] = Some(val);
+                        }
+                    }) as BoxFuture<'static, _>
+                })
+                .collect();
+            JoinAllResults::new(tasks).await?;
+            let mut guard = results.lock();
+            let mut out = Vec::with_capacity(guard.len());
+            for slot in guard.iter_mut() {
+                let Some(val) = slot.take() else {
+                    exn::bail!(IoError::internal(
+                        "Batch shuffle index prefix fetch terminated incomplete"
+                    ));
+                };
+                out.push(val);
+            }
+            Ok(out)
+        })
+    }
+
+    fn open_range_prefetcher(
+        &self,
+        concurrency: usize,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn ShuffleRangePrefetcher>> {
+        let concurrency = concurrency.max(1);
+        let (req_tx, mut req_rx) = asyncband::mpsc::unbounded::<ShuffleRangeRequest>();
+        let (res_tx, res_rx) = bounded_io_channel::<ShuffleRangeResult>(concurrency * 2);
+        let this = self.clone();
+        let scan_budget = crate::object_store::query_scan();
+        let deadline = crate::object_store::io_deadline();
+        let driver = crate::object_store::spawn_io(async move {
+            let mut in_flight = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                    maybe_req = req_rx.recv(), if in_flight.len() < concurrency => {
+                        let Ok(req) = maybe_req else {
+                            break;
+                        };
+                        if res_tx.is_closed() {
+                            break;
+                        }
+                        let store = this.clone();
+                        let res_tx = res_tx.clone();
+                        let notify = Arc::clone(&notify);
+                        let scan_budget = scan_budget.clone();
+                        in_flight.spawn(crate::object_store::scope_io(deadline, async move {
+                            let started = fastant::Instant::now();
+                            let obs = req.observer.as_ref().or(store.observer.as_ref());
+                            let bytes = crate::object_store::query_read(
+                                &scan_budget,
+                                deadline,
+                                store.fetch_data_range_async(req.id, req.start, req.len, obs),
+                            )
+                            .await;
+                            if bytes.is_ok() {
+                                store.record_coalesced_ranges(req.coalesced_extra);
+                            }
+                            let elapsed_ns = started.elapsed().as_nanos() as u64;
+                            if res_tx
+                                .send(ShuffleRangeResult {
+                                    tag: req.tag,
+                                    elapsed_ns,
+                                    bytes,
+                                })
+                                .await
+                                .is_ok()
+                            {
+                                notify();
+                            }
+                        }));
+                    }
+                    else => break,
+                }
+            }
+            while in_flight.join_next().await.is_some() {}
+        });
+        res_rx.attach_abort(driver.abort_handle());
+        Some(Box::new(OpenDalRangePrefetcher { req_tx, res_rx }))
     }
 
     fn segment_coalesce_gap_bytes(&self) -> usize {
@@ -474,6 +846,7 @@ impl ShuffleStore for OpenDalShuffleStore {
             150
         }
     }
+
     fn segment_range(
         &self,
         id: ShuffleSegmentId,
@@ -485,8 +858,11 @@ impl ShuffleStore for OpenDalShuffleStore {
         let start = start
             .checked_add(if index { 8 } else { 0 })
             .ok_or_else(|| IoError::data_corruption("Invalid shuffle offset"))?;
-        let bytes =
-            crate::block_on_io(self.while_active(self.read_segment_range(&uri, start, len)))?;
+        let this = self.clone();
+        let bytes = crate::run_io(async move {
+            this.while_active(this.read_segment_range(&uri, start, len))
+                .await
+        })?;
         if bytes.len() != len {
             exn::bail!(IoError::data_corruption("Truncated shuffle segment range"));
         }
@@ -509,17 +885,18 @@ impl ShuffleStore for OpenDalShuffleStore {
     fn cleanup_job(&self, job: u64) -> exn::Result<(), IoError> {
         let prefix = self.job_prefix(job);
         let known = self.attempts.lock().remove(&job).unwrap_or_default();
-        crate::object_store::block_on_cleanup_io(async {
+        let this = self.clone();
+        crate::object_store::run_cleanup_io(async move {
             // The complete, private job directory is unlinked in one filesystem traversal.
             if crate::opendal_store::is_local_location(&prefix) {
-                return self.store.cleanup_local_shuffle_dir(&prefix).await;
+                return this.store.cleanup_local_shuffle_dir(&prefix).await;
             }
             for batch in known.chunks(128) {
                 let keys = batch
                     .iter()
-                    .flat_map(|&id| [self.segment_uri(id, false), self.segment_uri(id, true)])
+                    .flat_map(|&id| [this.segment_uri(id, false), this.segment_uri(id, true)])
                     .collect::<Vec<_>>();
-                self.store.delete_shuffle_objects(&prefix, &keys).await?;
+                this.store.delete_shuffle_objects(&prefix, &keys).await?;
             }
             Ok(())
         })

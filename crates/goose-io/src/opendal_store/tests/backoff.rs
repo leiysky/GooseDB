@@ -25,7 +25,7 @@ use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;
 use tokio::time::Instant;
 
-use crate::block_on_io;
+use crate::run_io;
 use crate::IoGlobalContext;
 use crate::ObjectStore;
 use crate::OpenDalObjectStore;
@@ -155,9 +155,13 @@ fn check(path: Path, cancel: bool) {
             if path == Path::Catalog {
                 catalog_get(&a).map(|_| ())
             } else if path == Path::ConditionalPut {
-                block_on_io(store.write_if_match(&a, "\"version-a\"", b"xy".to_vec()))
+                let st = store.clone();
+                let a = a.clone();
+                run_io(async move { st.write_if_match(&a, "\"version-a\"", b"xy".to_vec()).await })
             } else {
-                block_on_io(store.get_range(&a, 0, 1)).map(|_| ())
+                let st = store.clone();
+                let a = a.clone();
+                run_io(async move { st.get_range(&a, 0, 1).await }).map(|_| ())
             }
         });
         first.recv_timeout(Duration::from_secs(4)).unwrap();
@@ -165,8 +169,12 @@ fn check(path: Path, cancel: bool) {
         if path == Path::Catalog {
             assert_eq!(catalog_get(&b).unwrap().body, b"x");
         } else {
+            let st = store.clone();
+            let b = b.clone();
             assert_eq!(
-                block_on_io(store.get_range(&b, 0, 1)).unwrap().as_ref(),
+                run_io(async move { st.get_range(&b, 0, 1).await })
+                    .unwrap()
+                    .as_ref(),
                 b"x"
             );
         }
@@ -198,15 +206,11 @@ fn check(path: Path, cancel: bool) {
 }
 
 fn catalog_get(url: &str) -> exn::Result<crate::http_client::HttpResponse, crate::IoError> {
-    block_on_io(crate::http_client::catalog_request(
-        "GET",
-        url,
-        None,
-        &[],
-        None,
-        Default::default(),
-        true,
-    ))
+    let url = url.to_owned();
+    run_io(async move {
+        crate::http_client::catalog_request("GET", &url, None, &[], None, Default::default(), true)
+            .await
+    })
 }
 
 #[test]
@@ -281,8 +285,11 @@ fn conditional_write_with_a_lost_ack_is_sent_once() {
             calls
         });
         let store = super::fixture_s3(endpoint);
-        let result =
-            block_on_io(store.write_if_match("s3://fixture-bucket/a", "\"v1\"", b"xy".to_vec()));
+        let result = run_io(async move {
+            store
+                .write_if_match("s3://fixture-bucket/a", "\"v1\"", b"xy".to_vec())
+                .await
+        });
         done.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(peer.join().unwrap(), 1);
         assert!(result.is_err());

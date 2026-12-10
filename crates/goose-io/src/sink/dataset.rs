@@ -54,10 +54,12 @@ fn existing_keys(
     store: &OpenDalObjectStore,
     target: &str,
 ) -> exn::Result<Vec<String>, IoError> {
+    let st = store.clone();
+    let target_c = target.to_owned();
     let entries = if config.format == SinkFormat::Parquet {
-        crate::block_on_io(store.list_parquet_keys(target))
+        crate::run_io(async move { st.list_parquet_keys(&target_c).await })
     } else {
-        crate::block_on_io(store.list_entries(target, true)).map(|entries| {
+        crate::run_io(async move { st.list_entries(&target_c, true).await }).map(|entries| {
             entries
                 .into_iter()
                 .filter(|e| !e.is_dir && text_sink_matches_extension(&e.uri, config.format))
@@ -118,9 +120,11 @@ pub(super) fn prepare_remote(
                 "Cannot APPEND to a single .{ext} file; use a directory target{hint}"
             )));
         }
-        if config.write_mode == SinkWriteMode::ErrorIfExists
-            && crate::block_on_io(store.file_len(target)).is_ok()
-        {
+        if config.write_mode == SinkWriteMode::ErrorIfExists && {
+            let st = store.clone();
+            let t = target.to_owned();
+            crate::run_io(async move { st.file_len(&t).await }).is_ok()
+        } {
             let label = if parquet { "Parquet file" } else { "file" };
             exn::bail!(IoError::cas_conflict(format!(
                 "Target remote {label} already exists: '{}'",

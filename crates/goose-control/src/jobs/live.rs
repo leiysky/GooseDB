@@ -23,6 +23,7 @@ use std::time::Duration;
 use asyncband::event::ManualResetEvent;
 use asyncband::mpsc::BoundedReceiver;
 use asyncband::mpsc::BoundedSender;
+use asyncband::mpsc::TrySendError;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Condvar;
@@ -40,6 +41,36 @@ pub(crate) enum ResultChunk {
 pub(crate) type Packet = io::Result<ResultChunk>;
 pub(crate) type Body = BoundedReceiver<Packet>;
 
+pub(crate) fn blocking_send_packet(
+    runtime: &tokio::runtime::Handle,
+    send: &BoundedSender<Packet>,
+    packet: Packet,
+) -> io::Result<()> {
+    let packet = match send.try_send(packet) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+        Err(TrySendError::Full(packet)) => packet,
+    };
+    let done = Arc::new((Mutex::new(None), Condvar::new()));
+    let done_task = Arc::clone(&done);
+    let send = send.clone();
+    runtime.spawn(async move {
+        let res = send
+            .send(packet)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
+        *done_task.0.lock() = Some(res);
+        done_task.1.notify_one();
+    });
+    let mut guard = done.0.lock();
+    loop {
+        if let Some(res) = guard.take() {
+            return res;
+        }
+        done.1.wait(&mut guard);
+    }
+}
+
 struct Writer {
     send: std::sync::Weak<BoundedSender<Packet>>,
     cancel: Arc<AtomicBool>,
@@ -52,6 +83,9 @@ impl Write for Writer {
         if len == 0 {
             return Ok(0);
         }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let send = self.send.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let bytes = data[..len].to_vec();
         let chunk = if self.finalizing.load(Ordering::Acquire) {
@@ -59,22 +93,50 @@ impl Write for Writer {
         } else {
             ResultChunk::Data(bytes)
         };
-        let pending = send.send(Ok(chunk));
-        self.runtime.block_on(async {
-            tokio::pin!(pending);
-            loop {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                if let Ok(sent) =
-                    tokio::time::timeout(Duration::from_millis(50), &mut pending).await
-                {
-                    return sent
-                        .map(|()| len)
-                        .map_err(|_| io::ErrorKind::BrokenPipe.into());
-                }
+        match send.try_reserve() {
+            Ok(permit) => {
+                let _ = permit.send(Ok(chunk));
+                return Ok(len);
             }
-        })
+            Err(TrySendError::Disconnected(())) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Err(TrySendError::Full(())) => {}
+        }
+        let weak = self.send.clone();
+        drop(send);
+        let cancel = self.cancel.clone();
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let done_task = Arc::clone(&done);
+        self.runtime.spawn(async move {
+            let res = loop {
+                if cancel.load(Ordering::Acquire) {
+                    break Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                let Some(send) = weak.upgrade() else {
+                    break Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                };
+                match tokio::time::timeout(Duration::from_millis(50), send.reserve()).await {
+                    Ok(Ok(permit)) => {
+                        break permit
+                            .send(Ok(chunk))
+                            .map(|()| len)
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
+                    }
+                    Ok(Err(_)) => break Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                    Err(_) => {}
+                };
+            };
+            *done_task.0.lock() = Some(res);
+            done_task.1.notify_one();
+        });
+        let mut guard = done.0.lock();
+        loop {
+            if let Some(res) = guard.take() {
+                return res;
+            }
+            done.1.wait(&mut guard);
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

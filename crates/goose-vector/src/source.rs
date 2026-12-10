@@ -1000,6 +1000,32 @@ pub trait ShuffleSegmentWriter: Send {
 /// GET bytes are consumed response bytes. PUT bytes are submitted request-body bytes.
 pub type ShuffleRequestObserver = Arc<dyn Fn(bool, u64, std::time::Duration, bool) + Send + Sync>;
 
+/// One coalesced segment byte-range fetch submitted to an async [`ShuffleRangePrefetcher`].
+pub struct ShuffleRangeRequest {
+    pub tag: u64,
+    pub id: ShuffleSegmentId,
+    pub start: u64,
+    pub len: usize,
+    pub coalesced_extra: usize,
+    pub observer: Option<ShuffleRequestObserver>,
+}
+
+/// Completed segment byte-range fetch delivered from an async [`ShuffleRangePrefetcher`].
+pub struct ShuffleRangeResult {
+    pub tag: u64,
+    pub elapsed_ns: u64,
+    pub bytes: exn::Result<Vec<u8>, IoError>,
+}
+
+/// Async-producer -> bounded-channel -> sync-consumer range prefetcher for object-store shuffle.
+/// Dropping this handle immediately aborts all in-flight async range fetches without blocking.
+pub trait ShuffleRangePrefetcher: Send + Sync {
+    /// Submits a range fetch to the async runtime (`false` if the channel is closed).
+    fn submit(&self, req: ShuffleRangeRequest) -> bool;
+    /// Non-blocking poll for completed range fetches.
+    fn try_recv(&self) -> Option<ShuffleRangeResult>;
+}
+
 pub trait ShuffleStore: Send + Sync {
     /// Bind an observer to a view of this store while sharing the original cache,
     /// credentials, admission budgets, and cancellation state.
@@ -1007,6 +1033,10 @@ pub trait ShuffleStore: Send + Sync {
         &self,
         _observer: ShuffleRequestObserver,
     ) -> Option<Arc<dyn ShuffleStore>> {
+        None
+    }
+    /// Returns the currently bound request observer, if any.
+    fn request_observer(&self) -> Option<ShuffleRequestObserver> {
         None
     }
     /// Maximum size of each upload block. At most `concurrency + 1` blocks coexist during a write.
@@ -1058,6 +1088,34 @@ pub trait ShuffleStore: Send + Sync {
             Vec::new()
         };
         Ok((index_len, bytes))
+    }
+    /// Fetches `(index_len, prefix_bytes)` for a batch of segments concurrently
+    /// (up to `concurrency` in flight) on an async backend without spawning OS threads.
+    fn segment_index_prefixes(
+        &self,
+        requests: &[(ShuffleSegmentId, usize, Option<ShuffleRequestObserver>)],
+        _concurrency: usize,
+    ) -> exn::Result<Vec<(u64, Vec<u8>)>, IoError> {
+        requests
+            .iter()
+            .map(|(id, prefix_bytes, observer)| {
+                if let Some(obs) = observer.clone() {
+                    if let Some(observed) = self.with_request_observer(obs) {
+                        return observed.segment_index_prefix(*id, *prefix_bytes);
+                    }
+                }
+                self.segment_index_prefix(*id, *prefix_bytes)
+            })
+            .collect()
+    }
+    /// Opens an async-producer -> bounded-channel range prefetcher backed by the I/O runtime.
+    /// Calls `notify` whenever a range fetch completes so waiting consumers wake immediately.
+    fn open_range_prefetcher(
+        &self,
+        _concurrency: usize,
+        _notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn ShuffleRangePrefetcher>> {
+        None
     }
     fn segment_range(
         &self,

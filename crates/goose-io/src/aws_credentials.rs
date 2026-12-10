@@ -113,14 +113,18 @@ pub fn resolve_aws_credentials(profile: Option<&str>) -> exn::Result<AwsCredenti
     if let Some(name) = profile {
         loader = loader.with_profile(name);
     }
-    let ctx = crate::object_store::block_on_io(profile_inputs(
-        &ctx,
-        ProfileLookup::Legacy {
-            include_credentials: env.is_none(),
-        },
-    ))
+    let include_credentials = env.is_none();
+    let selected = crate::object_store::run_io(async move {
+        let ctx = profile_inputs(
+            &ctx,
+            ProfileLookup::Legacy {
+                include_credentials,
+            },
+        )
+        .await?;
+        loader.load(&ctx).await
+    })
     .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
-    let selected = load_profile(&loader, &ctx)?;
     if let Some(mut identity) = env {
         identity.region = selected.region().map(str::to_owned);
         return Ok(identity);
@@ -160,14 +164,6 @@ pub fn resolve_aws_environment() -> exn::Result<AwsCredentials, IoError> {
         .ok_or_else(|| IoError::auth_required("Missing AWS environment credentials").into())
 }
 
-fn load_profile(
-    loader: &SharedConfig,
-    ctx: &Context,
-) -> exn::Result<reqsign_aws_v4::Profile, IoError> {
-    crate::object_store::block_on_io(loader.load(ctx))
-        .map_err(|_| IoError::auth_required("Cannot read AWS profile").into())
-}
-
 fn profile_identity(p: &reqsign_aws_v4::Profile) -> exn::Result<AwsCredentials, IoError> {
     let required = |key| {
         p.get(key)
@@ -194,5 +190,7 @@ pub fn aws_credentials_from_file(
         .with_profile(profile.unwrap_or("default"))
         .with_credentials_file(path);
     let ctx = Context::new().with_file_read(host::HostFiles(goose_ir::GlobalContext::current()));
-    profile_identity(&load_profile(&loader, &ctx)?)
+    let selected = crate::object_store::run_io(async move { loader.load(&ctx).await })
+        .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
+    profile_identity(&selected)
 }

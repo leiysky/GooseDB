@@ -32,9 +32,9 @@ use parquet::file::reader::ChunkReader;
 
 use super::CachedParquetFile;
 use crate::error::IoError;
-use crate::object_store::block_on_io;
 use crate::object_store::plan_coalesced_spans;
 use crate::object_store::reassemble_span_into_outputs;
+use crate::object_store::run_io;
 use crate::object_store::validate_range_batch;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
@@ -312,12 +312,12 @@ pub(super) fn read_metadata_ranges(
     }
     let indexed_ranges = missing.iter().map(|(_, range)| *range).collect::<Vec<_>>();
     let buffers = if let Some(store) = store {
-        block_on_io(read_ranges_hot(
-            store.as_ref(),
-            file.key,
-            &indexed_ranges,
-            coalesce,
-        ))?
+        let store = Arc::clone(store);
+        let key = file.key.to_owned();
+        let ranges_for_io = indexed_ranges.clone();
+        run_io(
+            async move { read_ranges_hot(store.as_ref(), &key, &ranges_for_io, coalesce).await },
+        )?
     } else {
         let pread = file
             .pread

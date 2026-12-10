@@ -202,7 +202,7 @@ impl SessionContext {
                     MountKind::IcebergRest => {
                         let client =
                             mount.rest_client_for(self.runtime.secrets(), self.caller.as_ref())?;
-                        goose_io::block_on_io(client.list_namespaces())?
+                        goose_io::run_io(async move { client.list_namespaces().await })?
                             .into_iter()
                             .map(|parts| parts.join("."))
                             .collect()

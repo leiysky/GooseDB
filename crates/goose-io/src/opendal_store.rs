@@ -354,13 +354,14 @@ pub struct ListedEntry {
 }
 
 /// Real cloud and filesystem object store backed by Apache OpenDAL.
+#[derive(Clone)]
 pub struct OpenDalObjectStore {
     queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) slots: Arc<asyncband::semaphore::Semaphore>,
     root_uri: Option<String>,
     credentials: StorageCredentials,
     client: Client,
-    operators: Mutex<HashMap<OperatorCacheKey, Operator>>,
+    operators: Arc<Mutex<HashMap<OperatorCacheKey, Operator>>>,
     metrics: Arc<ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
 }
@@ -439,7 +440,7 @@ impl OpenDalObjectStore {
             root_uri: None,
             credentials,
             client: io.http_client(crate::HttpUrlPolicy::default(), true),
-            operators: Mutex::new(HashMap::new()),
+            operators: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(ObjectStoreMetrics::new()),
             wire_reads: io.wire_reads.clone(),
         }
@@ -1868,7 +1869,10 @@ impl RemoteCommitArtifacts {
 impl Drop for RemoteCommitArtifacts {
     fn drop(&mut self) {
         for key in self.keys.iter().rev() {
-            let _ = crate::object_store::block_on_cleanup_io(self.store.delete_object(key));
+            let store = Arc::clone(&self.store);
+            let key = key.clone();
+            let _ =
+                crate::object_store::run_cleanup_io(async move { store.delete_object(&key).await });
         }
     }
 }

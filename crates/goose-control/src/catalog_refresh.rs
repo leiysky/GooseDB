@@ -118,7 +118,11 @@ pub(crate) fn metadata_stamp_location(
             None => goose_io::open_store_for_location(&meta_key, credentials.clone())
                 .map_err(ControlError::from_io)?,
         };
-        let ver = goose_io::block_on_io(st.version(&meta_key)).map_err(ControlError::from_io)?;
+        let ver = {
+            let meta_key_ref = meta_key.clone();
+            goose_io::run_io(async move { st.version(&meta_key_ref).await })
+                .map_err(ControlError::from_io)?
+        };
         return Ok(ver.map(|(len, v)| (meta_key, len, v)));
     }
     let path = goose_io::local_path_from_location(location).map_err(ControlError::from_io)?;
@@ -163,9 +167,11 @@ pub(crate) fn parquet_location_stamps(
                     s
                 }
             };
-            let Some((len, ver)) =
-                goose_io::block_on_io(st.version(loc)).map_err(ControlError::from_io)?
-            else {
+            let Some((len, ver)) = ({
+                let loc_owned = loc.clone();
+                goose_io::run_io(async move { st.version(&loc_owned).await })
+                    .map_err(ControlError::from_io)?
+            }) else {
                 // Reopen unversioned objects on the next refresh.
                 return Ok(None);
             };

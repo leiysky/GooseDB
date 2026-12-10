@@ -14,11 +14,10 @@
 
 //! Staged async I/O + parallel CPU metadata decoding pipelines.
 //!
-//! Decouples non-blocking object-store fetches (on Tokio's I/O runtime) from
-//! CPU-bound Avro/Thrift/statistics decoding (on scoped OS worker threads) so
-//! heavy metadata parsing never stalls in-flight HTTP/S3 reads, and allows
-//! multi-stage pipelines (e.g. Iceberg manifests -> Parquet footers) to start
-//! Stage 2 fetches as soon as the first Stage 1 item finishes decoding.
+//! Decouples non-blocking object-store fetches (spawned onto the resident `goose-io`
+//! Tokio runtime) from CPU-bound Avro/Thrift/statistics decoding (on the caller
+//! and scoped worker threads) through bounded `io_channel` queues with automatic
+//! backpressure and `Drop` auto-cancellation.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -32,18 +31,17 @@ use std::task::Poll;
 use std::task::Waker;
 
 use asyncband::event::ManualResetEvent;
-use asyncband::semaphore::OwnedSemaphorePermit;
-use asyncband::semaphore::Semaphore;
-use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::block_on_io;
 use super::io_deadline;
 use super::query_read;
 use super::query_scan;
+use super::spawn_io;
 use super::BoxFuture;
 use super::JoinAllResults;
 use crate::error::IoError;
+use crate::io_channel::bounded_io_channel;
+use crate::io_channel::IoReceiver;
 
 const MAX_DECODE_WORKERS: usize = 8;
 
@@ -52,66 +50,6 @@ pub(crate) fn metadata_decode_threads(work_hint: usize) -> usize {
         .available_parallelism()
         .clamp(1, MAX_DECODE_WORKERS)
         .min(work_hint.max(1))
-}
-
-struct DecodeQueueState<T> {
-    items: VecDeque<T>,
-    closed: bool,
-}
-
-struct DecodeQueue<T> {
-    state: Mutex<DecodeQueueState<T>>,
-    ready: Condvar,
-}
-
-impl<T> DecodeQueue<T> {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(DecodeQueueState {
-                items: VecDeque::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: T) {
-        let mut state = self.state.lock();
-        if state.closed {
-            return;
-        }
-        state.items.push_back(item);
-        drop(state);
-        self.ready.notify_one();
-    }
-
-    fn pop(&self) -> Option<T> {
-        let mut state = self.state.lock();
-        loop {
-            if let Some(item) = state.items.pop_front() {
-                return Some(item);
-            }
-            if state.closed {
-                return None;
-            }
-            self.ready.wait(&mut state);
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        drop(state);
-        self.ready.notify_all();
-    }
-
-    fn abort(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        state.items.clear();
-        drop(state);
-        self.ready.notify_all();
-    }
 }
 
 struct SharedError {
@@ -148,155 +86,176 @@ impl SharedError {
     }
 }
 
-/// Runs `fetch` concurrently on the async I/O runtime (up to `io_concurrency`
-/// in flight) and interleaves CPU-bound `decode` on scoped worker threads.
+/// Spawns `fetch` concurrently onto the resident `goose-io` runtime (up to
+/// `io_concurrency` in flight), streams raw payloads through a bounded channel
+/// with backpressure and `Drop` auto-cancellation, and interleaves CPU-bound
+/// `decode` across the calling thread and scoped worker threads.
+///
 /// Results are returned in the exact input order of `items`.
 pub(crate) fn run_interleaved_fetch_decode<Ctx, Item, Raw, Out, FetchFn, DecodeFn>(
-    ctx: &Ctx,
+    ctx: Ctx,
     items: Vec<Item>,
     io_concurrency: usize,
     fetch: FetchFn,
     decode: DecodeFn,
 ) -> exn::Result<Vec<Out>, IoError>
 where
-    Ctx: Sync,
-    Item: Send + Sync,
-    Raw: Send,
+    Ctx: Send + Sync + 'static,
+    Item: Send + Sync + 'static,
+    Raw: Send + 'static,
     Out: Send,
-    FetchFn: for<'a> Fn(&'a Ctx, &'a Item) -> BoxFuture<'a, exn::Result<Raw, IoError>> + Sync,
+    FetchFn: for<'a> Fn(&'a Ctx, &'a Item) -> BoxFuture<'a, exn::Result<Raw, IoError>>
+        + Send
+        + Sync
+        + 'static,
     DecodeFn: Fn(&Item, Raw) -> exn::Result<Out, IoError> + Sync,
 {
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    let total = items.len();
+    let io_workers = io_concurrency.max(1).min(total);
+    let cpu_workers = if total == 1 || io_workers == 1 {
+        1
+    } else {
+        metadata_decode_threads(total)
+    };
+    let max_buffered = io_workers.clamp(8, 128);
+
+    let items = Arc::new(items);
+    let ctx = Arc::new(ctx);
+    let fetch = Arc::new(fetch);
+    let shared_err = Arc::new(SharedError::new());
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = bounded_io_channel::<exn::Result<(usize, Raw), IoError>>(max_buffered);
+
     let scan_budget = query_scan();
     let deadline = io_deadline();
-    if items.len() == 1 || io_concurrency <= 1 {
-        return block_on_io(query_read(&scan_budget, deadline, async {
-            let mut out = Vec::with_capacity(items.len());
-            for item in &items {
-                let raw = fetch(ctx, item).await?;
-                out.push(decode(item, raw)?);
+    let producer = {
+        let items = Arc::clone(&items);
+        let ctx = Arc::clone(&ctx);
+        let fetch = Arc::clone(&fetch);
+        let shared_err = Arc::clone(&shared_err);
+        let next_idx = Arc::clone(&next_idx);
+        spawn_io(async move {
+            let run = query_read(&scan_budget, deadline, async {
+                let worker = || {
+                    let items = Arc::clone(&items);
+                    let ctx = Arc::clone(&ctx);
+                    let fetch = Arc::clone(&fetch);
+                    let shared_err = Arc::clone(&shared_err);
+                    let next_idx = Arc::clone(&next_idx);
+                    let tx = tx.clone();
+                    async move {
+                        loop {
+                            if shared_err.is_failed() || tx.is_closed() {
+                                return Ok(());
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= items.len() {
+                                return Ok(());
+                            }
+                            let fetched = tokio::select! {
+                                biased;
+                                () = shared_err.cancel.wait() => return Ok(()),
+                                res = fetch(&ctx, &items[idx]) => res,
+                            };
+                            match fetched {
+                                Ok(raw) => {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        () = shared_err.cancel.wait() => false,
+                                        ok = tx.send(Ok((idx, raw))) => ok.is_ok(),
+                                    };
+                                    if !sent {
+                                        return Ok(());
+                                    }
+                                }
+                                Err(err) => {
+                                    shared_err.record(err);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                };
+                let workers: Vec<BoxFuture<'static, exn::Result<(), IoError>>> = (0..io_workers)
+                    .map(|_| Box::pin(worker()) as BoxFuture<'static, _>)
+                    .collect();
+                drop(tx);
+                JoinAllResults::new(workers).await?;
+                Ok(())
+            })
+            .await;
+            if let Err(err) = run {
+                shared_err.record(err);
             }
-            Ok(out)
-        }));
-    }
+        })
+    };
+    rx.attach_abort(producer.abort_handle());
 
-    let io_workers = io_concurrency.min(items.len());
-    let cpu_workers = metadata_decode_threads(items.len());
-    let max_buffered = (io_workers.saturating_mul(2)).clamp(16, 128);
-    let inflight = Arc::new(Semaphore::new(max_buffered));
-    let decode_queue: DecodeQueue<(usize, Raw, OwnedSemaphorePermit)> = DecodeQueue::new();
-    let shared_err = SharedError::new();
-    let results: Mutex<Vec<Option<Out>>> = Mutex::new((0..items.len()).map(|_| None).collect());
-    let next_idx = AtomicUsize::new(0);
-
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-
-    let io_result = std::thread::scope(|scope| {
-        for _ in 0..cpu_workers {
-            let items = &items;
-            let decode = &decode;
-            let decode_queue = &decode_queue;
-            let shared_err = &shared_err;
-            let results = &results;
-            let host = host.clone();
-            let tenant = tenant.clone();
-            scope.spawn(move || {
-                let _host = host.enter();
-                let _tenant = tenant.enter();
-                let _deadline = deadline.replace();
-                while let Some((idx, raw, permit)) = decode_queue.pop() {
-                    if shared_err.is_failed() {
-                        drop(permit);
+    let results: Mutex<Vec<Option<Out>>> = Mutex::new((0..total).map(|_| None).collect());
+    let run_consumer = |rx: IoReceiver<exn::Result<(usize, Raw), IoError>>| {
+        while let Some(msg) = rx.recv_blocking() {
+            if shared_err.is_failed() {
+                rx.close_and_abort();
+                break;
+            }
+            match msg {
+                Ok((idx, raw)) => match decode(&items[idx], raw) {
+                    Ok(decoded) => {
+                        results.lock()[idx] = Some(decoded);
+                    }
+                    Err(err) => {
+                        shared_err.record(err);
+                        rx.close_and_abort();
                         break;
                     }
-                    match decode(&items[idx], raw) {
-                        Ok(decoded) => {
-                            drop(permit);
-                            results.lock()[idx] = Some(decoded);
-                        }
-                        Err(err) => {
-                            drop(permit);
-                            shared_err.record(err);
-                            decode_queue.abort();
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-
-        struct CloseDecodeOnDrop<'a, T>(&'a DecodeQueue<T>, &'a SharedError);
-        impl<T> Drop for CloseDecodeOnDrop<'_, T> {
-            fn drop(&mut self) {
-                if self.1.is_failed() {
-                    self.0.abort();
-                } else {
-                    self.0.close();
+                },
+                Err(err) => {
+                    shared_err.record(err);
+                    rx.close_and_abort();
+                    break;
                 }
             }
         }
-        let close_guard = CloseDecodeOnDrop(&decode_queue, &shared_err);
+    };
 
-        let res = block_on_io(query_read(&scan_budget, deadline, async {
-            let worker = || async {
-                loop {
-                    if shared_err.is_failed() {
-                        return Ok(());
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
-                        return Ok(());
-                    }
-                    let permit = tokio::select! {
-                        biased;
-                        () = shared_err.cancel.wait() => return Ok(()),
-                        permit = Arc::clone(&inflight).acquire_owned(1) => permit,
-                    };
-                    let fetched = tokio::select! {
-                        biased;
-                        () = shared_err.cancel.wait() => {
-                            drop(permit);
-                            return Ok(());
-                        }
-                        res = fetch(ctx, &items[idx]) => res,
-                    };
-                    match fetched {
-                        Ok(raw) => decode_queue.push((idx, raw, permit)),
-                        Err(err) => {
-                            drop(permit);
-                            shared_err.record(err);
-                            decode_queue.abort();
-                            return Ok(());
-                        }
-                    }
-                }
-            };
-            let workers: Vec<BoxFuture<'_, exn::Result<(), IoError>>> = (0..io_workers)
-                .map(|_| Box::pin(worker()) as BoxFuture<'_, _>)
-                .collect();
-            JoinAllResults::new(workers).await?;
-            Ok(())
-        }));
+    if cpu_workers <= 1 {
+        run_consumer(rx);
+    } else {
+        let host = goose_ir::GlobalContext::current();
+        let tenant = goose_ir::TenantTag::current();
+        std::thread::scope(|scope| {
+            for _ in 0..cpu_workers.saturating_sub(1) {
+                let rx_worker = rx.clone();
+                let host = host.clone();
+                let tenant = tenant.clone();
+                let run_ref = &run_consumer;
+                scope.spawn(move || {
+                    let _host = host.enter();
+                    let _tenant = tenant.enter();
+                    let _deadline = deadline.replace();
+                    run_ref(rx_worker);
+                });
+            }
+            run_consumer(rx);
+        });
+    }
 
-        if let Err(err) = res {
-            shared_err.record(err);
-        }
-        drop(close_guard);
-        Ok::<(), exn::Exn<IoError>>(())
-    });
-
-    io_result?;
     if let Some(err) = shared_err.take() {
         return Err(err);
     }
-    Ok(results
-        .into_inner()
-        .into_iter()
-        .map(|slot| slot.expect("interleaved metadata decode slot"))
-        .collect())
+    let mut out = Vec::with_capacity(total);
+    for slot in results.into_inner() {
+        let Some(val) = slot else {
+            return Err(exn::Exn::new(IoError::internal(
+                "Async metadata fetch pipeline terminated before producing all items",
+            )));
+        };
+        out.push(val);
+    }
+    Ok(out)
 }
 
 struct StagedQueueState<Job> {
@@ -392,13 +351,12 @@ impl<Job> Future for StagedPopFuture<'_, Job> {
 
 /// Runs a zero-barrier two-stage async-fetch + parallel-CPU-decode pipeline.
 ///
-/// High-priority jobs (e.g. Stage 1 Iceberg manifests) are dispatched before
-/// low-priority jobs (e.g. Stage 2 Parquet footers). As soon as any CPU worker
-/// finishes decoding a job, any newly discovered child jobs passed to
-/// `enqueue_low` are immediately woken and fetched by async I/O workers while
-/// remaining Stage 1 jobs are still in flight.
+/// High-priority jobs (e.g. Stage 1 Iceberg manifests) are dispatched on `goose-io`
+/// before low-priority jobs (e.g. Stage 2 Parquet footers), streaming raw results
+/// over a bounded channel to CPU decode workers. Newly discovered child jobs passed
+/// to `enqueue_low` immediately wake async I/O workers while Stage 1 continues.
 pub(crate) fn run_staged_interleaved_pipeline<Ctx, Job, Raw, FetchFn, DecodeFn>(
-    ctx: &Ctx,
+    ctx: Ctx,
     initial_high: Vec<Job>,
     initial_low: Vec<Job>,
     io_concurrency: usize,
@@ -406,148 +364,178 @@ pub(crate) fn run_staged_interleaved_pipeline<Ctx, Job, Raw, FetchFn, DecodeFn>(
     decode: DecodeFn,
 ) -> exn::Result<(), IoError>
 where
-    Ctx: Sync,
-    Job: Send,
-    Raw: Send,
-    FetchFn: for<'a> Fn(&'a Ctx, &'a Job) -> BoxFuture<'a, exn::Result<Raw, IoError>> + Sync,
+    Ctx: Send + Sync + 'static,
+    Job: Send + 'static,
+    Raw: Send + 'static,
+    FetchFn: for<'a> Fn(&'a Ctx, &'a Job) -> BoxFuture<'a, exn::Result<Raw, IoError>>
+        + Send
+        + Sync
+        + 'static,
     DecodeFn: Fn(Job, Raw, &mut dyn FnMut(Job)) -> exn::Result<(), IoError> + Sync,
 {
     let total_initial = initial_high.len() + initial_low.len();
     if total_initial == 0 {
         return Ok(());
     }
+    let io_workers = io_concurrency.max(1);
+    let cpu_workers = if io_workers == 1 {
+        1
+    } else {
+        metadata_decode_threads(total_initial.max(4))
+    };
+    let max_buffered = io_workers.clamp(8, 128);
+
+    let ctx = Arc::new(ctx);
+    let fetch = Arc::new(fetch);
+    let staged_queue = Arc::new(StagedIoQueue::new(initial_high, initial_low));
+    let shared_err = Arc::new(SharedError::new());
+    let (tx, rx) = bounded_io_channel::<exn::Result<(Job, Raw), IoError>>(max_buffered);
+
     let scan_budget = query_scan();
     let deadline = io_deadline();
-    if io_concurrency <= 1 {
-        let mut high: VecDeque<Job> = initial_high.into();
-        let mut low: VecDeque<Job> = initial_low.into();
-        return block_on_io(query_read(&scan_budget, deadline, async {
-            while let Some(job) = high.pop_front().or_else(|| low.pop_front()) {
-                let raw = fetch(ctx, &job).await?;
-                decode(job, raw, &mut |child| low.push_back(child))?;
-            }
-            Ok(())
-        }));
-    }
-
-    let io_workers = io_concurrency.max(1);
-    let cpu_workers = metadata_decode_threads(total_initial.max(4));
-    let max_buffered = (io_workers.saturating_mul(2)).clamp(16, 128);
-    let inflight = Arc::new(Semaphore::new(max_buffered));
-    let staged_queue = StagedIoQueue::new(initial_high, initial_low);
-    let decode_queue: DecodeQueue<(Job, Raw, OwnedSemaphorePermit)> = DecodeQueue::new();
-    let shared_err = SharedError::new();
-
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-
-    std::thread::scope(|scope| {
-        for _ in 0..cpu_workers {
-            let decode = &decode;
-            let staged_queue = &staged_queue;
-            let decode_queue = &decode_queue;
-            let shared_err = &shared_err;
-            let host = host.clone();
-            let tenant = tenant.clone();
-            scope.spawn(move || {
-                let _host = host.enter();
-                let _tenant = tenant.enter();
-                let _deadline = deadline.replace();
-                while let Some((job, raw, permit)) = decode_queue.pop() {
-                    if shared_err.is_failed() {
-                        drop(permit);
-                        break;
+    let producer = {
+        let ctx = Arc::clone(&ctx);
+        let fetch = Arc::clone(&fetch);
+        let staged_queue = Arc::clone(&staged_queue);
+        let shared_err = Arc::clone(&shared_err);
+        spawn_io(async move {
+            let run = query_read(&scan_budget, deadline, async {
+                let worker = || {
+                    let ctx = Arc::clone(&ctx);
+                    let fetch = Arc::clone(&fetch);
+                    let staged_queue = Arc::clone(&staged_queue);
+                    let shared_err = Arc::clone(&shared_err);
+                    let tx = tx.clone();
+                    async move {
+                        loop {
+                            if shared_err.is_failed() || tx.is_closed() {
+                                return Ok(());
+                            }
+                            let job = tokio::select! {
+                                biased;
+                                () = shared_err.cancel.wait() => return Ok(()),
+                                job = staged_queue.pop_async() => match job {
+                                    Some(job) => job,
+                                    None => return Ok(()),
+                                },
+                            };
+                            let fetched = tokio::select! {
+                                biased;
+                                () = shared_err.cancel.wait() => return Ok(()),
+                                res = fetch(&ctx, &job) => res,
+                            };
+                            match fetched {
+                                Ok(raw) => {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        () = shared_err.cancel.wait() => false,
+                                        ok = tx.send(Ok((job, raw))) => ok.is_ok(),
+                                    };
+                                    if !sent {
+                                        return Ok(());
+                                    }
+                                }
+                                Err(err) => {
+                                    shared_err.record(err);
+                                    staged_queue.close();
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
+                };
+                let workers: Vec<BoxFuture<'static, exn::Result<(), IoError>>> = (0..io_workers)
+                    .map(|_| Box::pin(worker()) as BoxFuture<'static, _>)
+                    .collect();
+                drop(tx);
+                JoinAllResults::new(workers).await?;
+                Ok(())
+            })
+            .await;
+            if let Err(err) = run {
+                shared_err.record(err);
+                staged_queue.close();
+            }
+        })
+    };
+    rx.attach_abort(producer.abort_handle());
+
+    struct CloseQueueOnDrop<J>(Arc<StagedIoQueue<J>>);
+    impl<J> Drop for CloseQueueOnDrop<J> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _queue_guard = CloseQueueOnDrop(Arc::clone(&staged_queue));
+
+    let run_consumer = |rx: IoReceiver<exn::Result<(Job, Raw), IoError>>| {
+        while let Some(msg) = rx.recv_blocking() {
+            if shared_err.is_failed() {
+                staged_queue.close();
+                rx.close_and_abort();
+                break;
+            }
+            match msg {
+                Ok((job, raw)) => {
                     let res = decode(job, raw, &mut |child| {
                         if !shared_err.is_failed() {
                             staged_queue.push_low(child);
                         }
                     });
-                    drop(permit);
                     match res {
                         Ok(()) => {
                             if staged_queue.finish_one() {
-                                decode_queue.close();
+                                rx.close_and_abort();
+                                break;
                             }
                         }
                         Err(err) => {
                             shared_err.record(err);
                             staged_queue.close();
-                            decode_queue.abort();
+                            rx.close_and_abort();
                             break;
                         }
                     }
                 }
-            });
-        }
-
-        struct ShutdownGuard<'a, J, R>(&'a StagedIoQueue<J>, &'a DecodeQueue<R>, &'a SharedError);
-        impl<J, R> Drop for ShutdownGuard<'_, J, R> {
-            fn drop(&mut self) {
-                self.0.close();
-                if self.2.is_failed() {
-                    self.1.abort();
-                } else {
-                    self.1.close();
+                Err(err) => {
+                    shared_err.record(err);
+                    staged_queue.close();
+                    rx.close_and_abort();
+                    break;
                 }
             }
         }
-        let guard = ShutdownGuard(&staged_queue, &decode_queue, &shared_err);
+    };
 
-        let res = block_on_io(query_read(&scan_budget, deadline, async {
-            let worker = || async {
-                loop {
-                    if shared_err.is_failed() {
-                        return Ok(());
-                    }
-                    let job = tokio::select! {
-                        biased;
-                        () = shared_err.cancel.wait() => return Ok(()),
-                        job = staged_queue.pop_async() => match job {
-                            Some(job) => job,
-                            None => return Ok(()),
-                        },
-                    };
-                    let permit = tokio::select! {
-                        biased;
-                        () = shared_err.cancel.wait() => return Ok(()),
-                        permit = Arc::clone(&inflight).acquire_owned(1) => permit,
-                    };
-                    let fetched = tokio::select! {
-                        biased;
-                        () = shared_err.cancel.wait() => {
-                            drop(permit);
-                            return Ok(());
-                        }
-                        res = fetch(ctx, &job) => res,
-                    };
-                    match fetched {
-                        Ok(raw) => decode_queue.push((job, raw, permit)),
-                        Err(err) => {
-                            drop(permit);
-                            shared_err.record(err);
-                            staged_queue.close();
-                            decode_queue.abort();
-                            return Ok(());
-                        }
-                    }
-                }
-            };
-            let workers: Vec<BoxFuture<'_, exn::Result<(), IoError>>> = (0..io_workers)
-                .map(|_| Box::pin(worker()) as BoxFuture<'_, _>)
-                .collect();
-            JoinAllResults::new(workers).await?;
-            Ok(())
-        }));
-
-        if let Err(err) = res {
-            shared_err.record(err);
-        }
-        drop(guard);
-    });
+    if cpu_workers <= 1 {
+        run_consumer(rx);
+    } else {
+        let host = goose_ir::GlobalContext::current();
+        let tenant = goose_ir::TenantTag::current();
+        std::thread::scope(|scope| {
+            for _ in 0..cpu_workers.saturating_sub(1) {
+                let rx_worker = rx.clone();
+                let host = host.clone();
+                let tenant = tenant.clone();
+                let run_ref = &run_consumer;
+                scope.spawn(move || {
+                    let _host = host.enter();
+                    let _tenant = tenant.enter();
+                    let _deadline = deadline.replace();
+                    run_ref(rx_worker);
+                });
+            }
+            run_consumer(rx);
+        });
+    }
 
     if let Some(err) = shared_err.take() {
         return Err(err);
+    }
+    if staged_queue.pending.load(Ordering::Acquire) != 0 {
+        return Err(exn::Exn::new(IoError::internal(
+            "Async staged metadata fetch pipeline terminated with pending jobs",
+        )));
     }
     Ok(())
 }

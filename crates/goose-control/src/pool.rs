@@ -619,6 +619,7 @@ impl Pool {
             .collect()
     }
     fn reconciler(&self, cluster: Weak<ClusterState>, provisioner: Box<dyn WorkerProvisioner>) {
+        let provisioner: Arc<dyn WorkerProvisioner> = Arc::from(provisioner);
         let mut excess_since = BTreeMap::new();
         let mut sent = None;
         let mut retry = Instant::now();
@@ -685,7 +686,9 @@ impl Pool {
                 let now = Instant::now();
                 let poll_due = next_poll.is_some_and(|at| now >= at);
                 if (sent.as_ref() != Some(&desired) || poll_due) && retry <= now {
-                    match goose_io::block_on_io(provisioner.reconcile(&desired)) {
+                    let prov = Arc::clone(&provisioner);
+                    let desired_clone = desired.clone();
+                    match goose_io::run_io(async move { prov.reconcile(&desired_clone).await }) {
                         Ok(()) => {
                             sent = Some(desired);
                             next_poll = poll_interval.map(|interval| Instant::now() + interval);

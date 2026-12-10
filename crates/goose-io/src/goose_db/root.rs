@@ -45,7 +45,7 @@ use crate::local_path_from_location;
 use crate::object_store::admitted_file_len;
 use crate::object_store::admitted_metadata_range;
 use crate::object_store::admitted_try_read_suffix;
-use crate::object_store::block_on_io;
+use crate::object_store::run_io;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
@@ -266,7 +266,7 @@ fn read_local_catalog(file: &PreadFile, len: u64, slots: &[u8]) -> Result<Catalo
 
 /// Opens a remote root with one suffix GET that returns both the object length and its tail.
 /// Stores without suffix reads take a length request and a tail range GET instead.
-fn read_remote_root(store: &dyn ObjectStore, key: &str) -> Result<CatalogRead, IoError> {
+fn read_remote_root(store: &Arc<dyn ObjectStore>, key: &str) -> Result<CatalogRead, IoError> {
     let (len, tail) = match admitted_try_read_suffix(store, key, REMOTE_TAIL_BYTES as usize)? {
         Some(suffix) => suffix,
         None => {
@@ -488,7 +488,7 @@ impl LocationReader {
                 file,
                 len.ok_or_else(|| IoError::internal("Missing Goose file size"))?,
             ),
-            Self::Remote(store) => read_remote_root(store.as_ref(), key),
+            Self::Remote(store) => read_remote_root(store, key),
         }
     }
 
@@ -499,12 +499,15 @@ impl LocationReader {
         match self {
             Self::Local(file) => Ok(file.read_column_chunk(offset, len)?.data().clone()),
             Self::Remote(store) => {
+                let store = Arc::clone(store);
+                let key = key.to_owned();
                 let ranges = [ByteRange::new(offset, len)];
                 let opts = CoalesceOptions {
                     max_gap_bytes: 0,
                     ..Default::default()
                 };
-                let mut res = block_on_io(store.get_ranges_coalesced(key, &ranges, opts))?;
+                let mut res =
+                    run_io(async move { store.get_ranges_coalesced(&key, &ranges, opts).await })?;
                 res.pop()
                     .ok_or_else(|| IoError::data_corruption("Missing Goose range read").into())
             }
@@ -567,6 +570,8 @@ impl LocationReader {
                 Ok((out, total_bytes))
             }
             Self::Remote(store) => {
+                let store = Arc::clone(store);
+                let key = key.to_owned();
                 let byte_ranges: Vec<_> = ranges
                     .iter()
                     .map(|&(off, len)| ByteRange::new(off, len))
@@ -575,7 +580,10 @@ impl LocationReader {
                     max_gap_bytes: max_gap_bytes as usize,
                     ..Default::default()
                 };
-                let res = block_on_io(store.get_ranges_coalesced(key, &byte_ranges, opts))?;
+                let res =
+                    run_io(
+                        async move { store.get_ranges_coalesced(&key, &byte_ranges, opts).await },
+                    )?;
                 let total_bytes: u64 = res.iter().map(|b| b.len() as u64).sum();
                 Ok((res, total_bytes))
             }

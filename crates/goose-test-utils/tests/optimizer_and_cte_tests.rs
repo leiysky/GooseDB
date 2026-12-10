@@ -2144,14 +2144,18 @@ fn range_grouping_joins_cross_file_endpoints_and_declines_null_statistics() {
         paths.push(path);
     }
     paths.reverse();
-    let cache = Arc::new(
-        goose_io::block_on_io(goose_io::CachingObjectStore::open(
-            &dir.join("cache"),
-            &goose_io::CacheSettings::default(),
-            Arc::new(goose_io::LocalFileStore::default()),
-        ))
-        .unwrap(),
-    );
+    let cache = Arc::new({
+        let cache_dir = dir.join("cache");
+        goose_io::run_io(async move {
+            goose_io::CachingObjectStore::open(
+                &cache_dir,
+                &goose_io::CacheSettings::default(),
+                Arc::new(goose_io::LocalFileStore::default()),
+            )
+            .await
+        })
+        .unwrap()
+    });
     let open_stored = |name: &str, files, store| {
         Arc::new(
             goose_io::ParquetTableSource::open_with_object_store(

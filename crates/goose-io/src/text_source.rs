@@ -1962,7 +1962,7 @@ fn resolve_file_len(
         return Ok(len);
     }
     let len = if let Some(store) = store.filter(|_| is_remote_uri(&entry.key)) {
-        crate::object_store::admitted_file_len(store.as_ref(), &entry.key)?
+        crate::object_store::admitted_file_len(store, &entry.key)?
     } else {
         std::fs::metadata(&entry.key)
             .map_err(|e| crate::local_access_error(Path::new(&entry.key), e))?
@@ -2027,7 +2027,7 @@ fn read_byte_range(
         return Ok(Vec::new());
     }
     if let Some(st) = store.filter(|_| is_remote_uri(key)) {
-        let bytes = crate::object_store::admitted_range(st.as_ref(), key, start, len)?;
+        let bytes = crate::object_store::admitted_range(st, key, start, len)?;
         return Ok(bytes.to_vec());
     }
     let mut f =

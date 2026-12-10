@@ -352,9 +352,11 @@ impl SessionContext {
             }
             MountKind::IcebergRest => {
                 let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
-                let found = goose_io::block_on_io(
-                    client.load_registration(namespace.unwrap_or("default"), table),
-                );
+                let ns_owned = namespace.unwrap_or("default").to_owned();
+                let table_owned = table.to_owned();
+                let found = goose_io::run_io(async move {
+                    client.load_registration(&ns_owned, &table_owned).await
+                });
                 let (location, grants) = match found {
                     Ok(value) => value,
                     Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
@@ -425,7 +427,8 @@ impl SessionContext {
                     &candidate,
                     self.mount_credentials(mount, &candidate)?,
                 )?;
-                match goose_io::block_on_io(store.file_len(&candidate)) {
+                let candidate_check = candidate.clone();
+                match goose_io::run_io(async move { store.file_len(&candidate_check).await }) {
                     Ok(_) => return Ok(Some(candidate)),
                     Err(err) if err.code == ErrorCode::TableNotFound => {}
                     Err(err) => return Err(err),
@@ -575,7 +578,12 @@ impl SessionContext {
                         root,
                         self.mount_credentials(mount, root)?,
                     )?;
-                    for entry in goose_io::block_on_io(store.list_entries(root, false))? {
+                    let root_owned = root.to_owned();
+                    for entry in
+                        goose_io::run_io(
+                            async move { store.list_entries(&root_owned, false).await },
+                        )?
+                    {
                         if let Some(name) = entry.uri.trim_end_matches('/').rsplit('/').next() {
                             add(name, entry.is_dir);
                         }
@@ -613,13 +621,16 @@ impl SessionContext {
                 let namespaces = if let Some(namespace) = namespace {
                     vec![namespace.to_owned()]
                 } else {
-                    goose_io::block_on_io(client.list_namespaces())?
+                    let client_ns = client.clone();
+                    goose_io::run_io(async move { client_ns.list_namespaces().await })?
                         .into_iter()
                         .map(|parts| parts.join("\x1f"))
                         .collect()
                 };
                 for ns in namespaces {
-                    for ident in goose_io::block_on_io(client.list_tables(&ns))? {
+                    let client_tbl = client.clone();
+                    for ident in goose_io::run_io(async move { client_tbl.list_tables(&ns).await })?
+                    {
                         names.insert((ident.name, ident.namespace.join("\x1f")));
                     }
                 }

@@ -571,7 +571,9 @@ pub fn find_latest_metadata_location_in_store(
 ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
     let trimmed = table_location.trim_end_matches('/');
     let read = |uri: &str| -> exn::Result<Option<_>, IoError> {
-        match crate::block_on_io(store.read_all(uri)) {
+        let store = store.clone();
+        let uri = uri.to_owned();
+        match crate::run_io(async move { store.read_all(&uri).await }) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(None),
             Err(e) => Err(e),
@@ -594,10 +596,14 @@ pub fn find_latest_metadata_location_in_store(
         return Ok(Some((ver, trimmed.to_owned(), parse(&bytes, trimmed)?)));
     }
     let prefix = format!("{trimmed}/metadata/");
-    let entries = match crate::block_on_io(store.list_entries(&prefix, false)) {
-        Ok(entries) => entries,
-        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
-        Err(e) => return Err(e),
+    let entries = {
+        let store = store.clone();
+        let prefix = prefix.clone();
+        match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
+            Ok(entries) => entries,
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+            Err(e) => return Err(e),
+        }
     };
     let names: Vec<String> = entries
         .into_iter()
@@ -627,7 +633,12 @@ pub fn find_latest_metadata_location_in_store(
         .map(std::str::from_utf8)
         .transpose()
         .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg version hint: {e}")))?;
-    let load = |uri: &str| parse(&crate::block_on_io(store.read_all(uri))?, uri);
+    let load = |uri: &str| {
+        let store = store.clone();
+        let uri_owned = uri.to_owned();
+        let bytes = crate::run_io(async move { store.read_all(&uri_owned).await })?;
+        parse(&bytes, uri)
+    };
     let selected = select_metadata_file(
         names.into_iter(),
         hint,

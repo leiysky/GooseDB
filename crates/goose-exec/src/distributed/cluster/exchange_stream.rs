@@ -1260,26 +1260,60 @@ struct CommittedInner {
     prefetch_stopped: AtomicBool,
 }
 
+struct PendingStoreRange {
+    run: ChunkRun,
+    ranges: Vec<std::ops::Range<u64>>,
+    charge: MemoryReservation,
+    count: usize,
+    bytes: usize,
+}
+
+struct AsyncStorePrefetch {
+    prefetcher: Box<dyn goose_vector::ShuffleRangePrefetcher>,
+    pending: Mutex<(u64, HashMap<u64, PendingStoreRange>)>,
+}
+
+#[derive(Default)]
+enum PrefetchRuntime {
+    #[default]
+    None,
+    Threads(Vec<std::thread::JoinHandle<()>>),
+    AsyncStore(Arc<AsyncStorePrefetch>),
+}
+
 struct CommittedStream {
     inner: Arc<CommittedInner>,
-    prefetch_handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    prefetch_handles: Mutex<PrefetchRuntime>,
 }
 
 impl Drop for CommittedStream {
     fn drop(&mut self) {
         self.inner.prefetch_stopped.store(true, Ordering::Release);
+        let runtime = std::mem::take(&mut *self.prefetch_handles.lock());
+        let async_pending = match &runtime {
+            PrefetchRuntime::AsyncStore(s) => std::mem::take(&mut s.pending.lock().1),
+            _ => HashMap::new(),
+        };
         let (encoded, ready) = {
             let mut cur = self.inner.cursor.lock();
+            if matches!(runtime, PrefetchRuntime::AsyncStore(_)) {
+                cur.prefetch_in_flight = 0;
+                cur.prefetch_in_flight_bytes = 0;
+            }
             (cur.take_encoded(), std::mem::take(&mut cur.ready))
         };
-        // Release buffered ReplayLease / ShuffleReady reservations before joining prefetch
-        // threads so an early-stopped stream (e.g. LIMIT) cannot deadlock against a worker
-        // waiting on the shuffle pool in `reserve_replay`.
-        drop((encoded, ready));
+        // Release buffered ReplayLease / ShuffleReady reservations before tearing down prefetch
+        // workers so an early-stopped stream (e.g. LIMIT) immediately returns pool memory.
+        drop((encoded, ready, async_pending));
         self.inner.cv.notify_all();
-        let handles = std::mem::take(&mut *self.prefetch_handles.lock());
-        for handle in handles {
-            let _ = handle.join();
+        match runtime {
+            PrefetchRuntime::None => {}
+            PrefetchRuntime::AsyncStore(s) => drop(s),
+            PrefetchRuntime::Threads(handles) => {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }
         }
     }
 }
@@ -1597,6 +1631,141 @@ fn run_prefetch_worker(inner: Arc<CommittedInner>) {
 }
 
 impl CommittedStream {
+    fn async_store_prefetch(&self) -> Option<Arc<AsyncStorePrefetch>> {
+        match &*self.prefetch_handles.lock() {
+            PrefetchRuntime::AsyncStore(s) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+
+    fn drive_async_store_prefetch(
+        inner: &CommittedInner,
+        cur: &mut CommittedCursor,
+        async_store: &AsyncStorePrefetch,
+    ) {
+        let ChunkSource::Store { segments } = &inner.source else {
+            return;
+        };
+        while let Some(res) = async_store.prefetcher.try_recv() {
+            let Some(pending) = async_store.pending.lock().1.remove(&res.tag) else {
+                continue;
+            };
+            cur.prefetch_in_flight = cur.prefetch_in_flight.saturating_sub(pending.count);
+            cur.prefetch_in_flight_bytes =
+                cur.prefetch_in_flight_bytes.saturating_sub(pending.bytes);
+            if let Some(peer) = inner.peers.get(&pending.run.fragment) {
+                shuffle::record(peer, &[(M::ObjectReadWaitNs, res.elapsed_ns)]);
+            }
+            if inner.prefetch_stopped.load(Ordering::Acquire) {
+                continue;
+            }
+            match res.bytes.map_err(ExecError::from_io).and_then(|bytes| {
+                segments[&(pending.run.attempt, pending.run.fragment)].finish_prefetched_read(
+                    &pending.ranges,
+                    bytes,
+                    pending.charge,
+                )
+            }) {
+                Ok(chunks) => {
+                    for chunk in chunks {
+                        cur.push_encoded(pending.run.fragment, chunk);
+                    }
+                }
+                Err(err) => {
+                    cur.prefetch_error.get_or_insert_with(|| (*err).clone());
+                }
+            }
+        }
+
+        if inner.cancelled.load(Ordering::Acquire)
+            || inner.prefetch_stopped.load(Ordering::Acquire)
+            || cur.prefetch_error.is_some()
+        {
+            return;
+        }
+
+        let store_max_bytes = if inner.pool.is_bounded() {
+            STORE_PREFETCH_MAX_BYTES.min(inner.pool.limit_bytes() / 8)
+        } else {
+            STORE_PREFETCH_MAX_BYTES
+        };
+
+        loop {
+            if async_store.pending.lock().1.len() >= STORE_PREFETCH_WORKERS {
+                break;
+            }
+            let queued_bytes = cur
+                .encoded_bytes
+                .saturating_add(cur.prefetch_in_flight_bytes);
+            let low_headroom = queued_bytes > 0
+                && inner.pool.is_bounded()
+                && inner.pool.available_bytes() < inner.pool.limit_bytes() / 4;
+            if queued_bytes >= store_max_bytes
+                || cur.encoded.len() >= STORE_PREFETCH_MAX_CHUNKS
+                || low_headroom
+            {
+                break;
+            }
+            let Some(&(peek_run, _)) = cur.chunks.peek() else {
+                break;
+            };
+            let peek_seg = &segments[&(peek_run.attempt, peek_run.fragment)];
+            if !peek_seg.inline() {
+                break;
+            }
+            match inner.source.claim_packed(cur, &inner.pool) {
+                Ok(Some(ReadRequest::Packed(run, ranges, charge))) => {
+                    let seg = &segments[&(run.attempt, run.fragment)];
+                    let start = ranges[0].start;
+                    let end = ranges.last().unwrap().end;
+                    let len = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
+                    let count = ranges.len();
+                    let tag = {
+                        let mut guard = async_store.pending.lock();
+                        let t = guard.0;
+                        guard.0 = guard.0.wrapping_add(1);
+                        guard.1.insert(
+                            t,
+                            PendingStoreRange {
+                                run,
+                                ranges,
+                                charge,
+                                count,
+                                bytes: len,
+                            },
+                        );
+                        t
+                    };
+                    if async_store
+                        .prefetcher
+                        .submit(goose_vector::ShuffleRangeRequest {
+                            tag,
+                            id: seg.id(),
+                            start,
+                            len,
+                            coalesced_extra: count.saturating_sub(1),
+                            observer: seg.request_observer(),
+                        })
+                    {
+                        cur.prefetch_in_flight += count;
+                        cur.prefetch_in_flight_bytes =
+                            cur.prefetch_in_flight_bytes.saturating_add(len);
+                    } else {
+                        async_store.pending.lock().1.remove(&tag);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => unreachable!(),
+                Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => break,
+                Err(err) => {
+                    cur.prefetch_error.get_or_insert_with(|| (*err).clone());
+                    break;
+                }
+            }
+        }
+    }
+
     fn maybe_start_prefetch(&self) {
         if !self.inner.enable_prefetch {
             return;
@@ -1617,9 +1786,31 @@ impl CommittedStream {
         if !should_start {
             return;
         }
-        let mut handles = self.prefetch_handles.lock();
-        if !handles.is_empty() || self.inner.prefetch_stopped.load(Ordering::Acquire) {
+        let mut runtime = self.prefetch_handles.lock();
+        if !matches!(*runtime, PrefetchRuntime::None)
+            || self.inner.prefetch_stopped.load(Ordering::Acquire)
+        {
             return;
+        }
+        if let ChunkSource::Store { segments } = &self.inner.source {
+            if let Some(first_seg) = segments.values().next() {
+                let weak = Arc::downgrade(&self.inner);
+                let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.cv.notify_all();
+                    }
+                });
+                if let Some(prefetcher) = first_seg
+                    .store()
+                    .open_range_prefetcher(STORE_PREFETCH_WORKERS, notify)
+                {
+                    *runtime = PrefetchRuntime::AsyncStore(Arc::new(AsyncStorePrefetch {
+                        prefetcher,
+                        pending: Mutex::new((0, HashMap::new())),
+                    }));
+                    return;
+                }
+            }
         }
         let num_workers = if is_store {
             STORE_PREFETCH_WORKERS
@@ -1628,6 +1819,7 @@ impl CommittedStream {
         };
         let host = goose_ir::GlobalContext::current();
         let deadline = goose_vector::QueryDeadline::current();
+        let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             let inner = Arc::clone(&self.inner);
             let host = host.clone();
@@ -1642,6 +1834,7 @@ impl CommittedStream {
                 handles.push(handle);
             }
         }
+        *runtime = PrefetchRuntime::Threads(handles);
     }
 }
 
@@ -1653,11 +1846,15 @@ impl ExchangeBatchStream for CommittedStream {
                 return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
             }
             self.maybe_start_prefetch();
+            let async_store = self.async_store_prefetch();
             let request = {
                 let mut cur = inner.cursor.lock();
                 loop {
                     if inner.cancelled.load(Ordering::Acquire) {
                         return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
+                    }
+                    if let Some(ref async_store) = async_store {
+                        Self::drive_async_store_prefetch(inner, &mut cur, async_store);
                     }
                     if let Some((b, _queued)) = cur.ready.pop_front() {
                         cur.delivered += 1;
@@ -1670,9 +1867,15 @@ impl ExchangeBatchStream for CommittedStream {
                     }
                     // A driver must drain ready frames before starting another decode.
                     // Small query pools share one decode window across consumer drivers.
+                    // When async store range fetches are already in flight and `encoded` is
+                    // temporarily empty, wait for the in-flight async fetch to notify `cv`
+                    // rather than issuing an extra synchronous demand read.
                     let windows =
                         crate::distributed::shuffle::decode_windows(inner.pool.limit_bytes());
-                    if cur.in_flight < windows {
+                    let wait_for_async_store = async_store.is_some()
+                        && cur.encoded.is_empty()
+                        && cur.prefetch_in_flight > 0;
+                    if cur.in_flight < windows && !wait_for_async_store {
                         match inner
                             .source
                             .claim(&mut cur, &inner.pool, inner.job, inner.route.1)
@@ -2001,91 +2204,56 @@ pub(super) fn build_stage_exchange_stream_override(
                         .filter(|run| seen.insert((run.attempt, run.fragment)))
                         .collect();
                     let mut segments = HashMap::with_capacity(unique_runs.len());
-                    if unique_runs.len() <= 1 {
-                        for run in unique_runs {
-                            let peer = inbox.shuffle_profile(job_id).map(|p| {
-                                p.peer(crate::metrics::shuffle::ShuffleEdge {
-                                    exchange: *exchange_id,
-                                    sender: Some(run.fragment),
-                                    receiver: Some(worker_id),
-                                })
-                            });
-                            let observed = crate::metrics::shuffle::observe_store(store, peer);
-                            segments.insert(
-                                (run.attempt, run.fragment),
-                                crate::distributed::packed::Segment::open(
-                                    &observed,
-                                    job_id,
-                                    run,
-                                    &directories,
-                                )?,
-                            );
-                        }
-                    } else {
-                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                        let results: Mutex<Vec<((u64, u32), crate::distributed::packed::Segment)>> =
-                            Mutex::new(Vec::with_capacity(unique_runs.len()));
-                        let first_err: Mutex<Option<exn::Exn<ExecError>>> = Mutex::new(None);
-                        let workers = unique_runs.len().min(SEGMENT_OPEN_CONCURRENCY);
-                        let host = goose_ir::GlobalContext::current();
-                        let deadline = goose_vector::QueryDeadline::current();
-                        let open_loop = || loop {
-                            if cancelled_arc.load(Ordering::Acquire) || first_err.lock().is_some() {
-                                return;
-                            }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(&run) = unique_runs.get(idx) else {
-                                return;
-                            };
-                            let peer = inbox.shuffle_profile(job_id).map(|p| {
-                                p.peer(crate::metrics::shuffle::ShuffleEdge {
-                                    exchange: *exchange_id,
-                                    sender: Some(run.fragment),
-                                    receiver: Some(worker_id),
-                                })
-                            });
-                            let observed = crate::metrics::shuffle::observe_store(store, peer);
-                            match crate::distributed::packed::Segment::open(
-                                &observed,
-                                job_id,
-                                run,
-                                &directories,
-                            ) {
-                                Ok(seg) => {
-                                    results.lock().push(((run.attempt, run.fragment), seg));
-                                }
-                                Err(err) => {
-                                    first_err.lock().get_or_insert(err);
-                                    return;
-                                }
-                            }
-                        };
-                        std::thread::scope(|scope| {
-                            for _ in 1..workers {
-                                let host = host.clone();
-                                let open_loop = &open_loop;
-                                // Fall back gracefully to the current thread if OS thread
-                                // creation fails under tight process limits.
-                                let _ = std::thread::Builder::new()
-                                    .name("goose-seg-open".into())
-                                    .spawn_scoped(scope, move || {
-                                        let _host = host.enter();
-                                        let _deadline = deadline.enter();
-                                        open_loop();
-                                    });
-                            }
-                            open_loop();
-                        });
-                        if let Some(err) = first_err.into_inner() {
-                            return Err(err);
-                        }
+                    if !unique_runs.is_empty() {
                         if cancelled_arc.load(Ordering::Acquire) {
                             return Err(exn::Exn::new(ExecError::cancelled(
                                 "Worker job cancelled",
                             )));
                         }
-                        for (k, seg) in results.into_inner() {
-                            segments.insert(k, seg);
+                        let prefix_bytes =
+                            crate::distributed::packed::index_prefix_budget(&directories);
+                        let mut observed_stores = Vec::with_capacity(unique_runs.len());
+                        let mut prefix_reqs = Vec::with_capacity(unique_runs.len());
+                        for &run in &unique_runs {
+                            let peer = inbox.shuffle_profile(job_id).map(|p| {
+                                p.peer(crate::metrics::shuffle::ShuffleEdge {
+                                    exchange: *exchange_id,
+                                    sender: Some(run.fragment),
+                                    receiver: Some(worker_id),
+                                })
+                            });
+                            let observed = crate::metrics::shuffle::observe_store(store, peer);
+                            prefix_reqs.push((
+                                crate::distributed::packed::segment_id(job_id, run),
+                                prefix_bytes,
+                                observed.request_observer(),
+                            ));
+                            observed_stores.push(observed);
+                        }
+                        let prefixes = store
+                            .segment_index_prefixes(
+                                &prefix_reqs,
+                                unique_runs.len().clamp(1, SEGMENT_OPEN_CONCURRENCY),
+                            )
+                            .map_err(ExecError::from_io)?;
+                        for ((run, observed), prefetched) in
+                            unique_runs.into_iter().zip(observed_stores).zip(prefixes)
+                        {
+                            if cancelled_arc.load(Ordering::Acquire) {
+                                return Err(exn::Exn::new(ExecError::cancelled(
+                                    "Worker job cancelled",
+                                )));
+                            }
+                            segments.insert(
+                                (run.attempt, run.fragment),
+                                crate::distributed::packed::Segment::open_with_prefix(
+                                    &observed,
+                                    job_id,
+                                    run,
+                                    &directories,
+                                    prefetched,
+                                )?,
+                            );
                         }
                     }
                     ChunkSource::Store { segments }

@@ -233,7 +233,9 @@ impl MountSpec {
         if self.delegated_auth != Some(AuthMode::OidcSts) || !self.source.starts_with("s3://") {
             exn::bail!(IoError::auth_required("OIDC STS requires an S3 mount"));
         }
-        let (expiry, aws) = crate::block_on_io(self.sts_grant(caller))?;
+        let mount = self.clone();
+        let caller_owned = caller.clone();
+        let (expiry, aws) = crate::run_io(async move { mount.sts_grant(&caller_owned).await })?;
         let mut config = HashMap::from([
             ("s3.access-key-id".into(), aws.access_key_id),
             ("s3.secret-access-key".into(), aws.secret_access_key),

@@ -1094,17 +1094,22 @@ fn fetch_object_ranges(
     ranges: &[ByteRange],
     options: CoalesceOptions,
 ) -> exn::Result<Vec<bytes::Bytes>, IoError> {
-    let read =
-        match &context.prefetch_ticket {
-            Some(ticket) if context.store.supports_local_replay() => context
-                .store
-                .get_prefetch_ranges(key, ranges, options, ticket.planned_bytes()),
-            _ => context.store.get_ranges_coalesced(key, ranges, options),
-        };
     let bytes = ranges
         .iter()
         .fold(0u64, |sum, r| sum.saturating_add(r.len as u64));
-    let buffers = run_object_store_io(context, bytes, read)?;
+    let store = Arc::clone(&context.store);
+    let ticket = context.prefetch_ticket.clone();
+    let key = key.to_owned();
+    let ranges_owned = ranges.to_vec();
+    let buffers = run_object_store_io(store, ticket, bytes, move |st, planned_bytes| async move {
+        match planned_bytes {
+            Some(planned) if st.supports_local_replay() => {
+                st.get_prefetch_ranges(&key, &ranges_owned, options, planned)
+                    .await
+            }
+            _ => st.get_ranges_coalesced(&key, &ranges_owned, options).await,
+        }
+    })?;
     validate_range_batch(ranges, &buffers)?;
     Ok(buffers)
 }
@@ -1127,30 +1132,43 @@ fn fetch_object_chunk(
             .pop()
             .ok_or_else(|| IoError::transport("Missing Parquet column chunk"))?
     } else {
-        let bytes = run_object_store_io(
-            context,
-            len as u64,
-            context.store.get_range(key, start, len),
-        )?;
+        let store = Arc::clone(&context.store);
+        let ticket = context.prefetch_ticket.clone();
+        let key = key.to_owned();
+        let bytes = run_object_store_io(store, ticket, len as u64, move |st, _| async move {
+            st.get_range(&key, start, len).await
+        })?;
         validate_range_len(range, bytes.len())?;
         bytes
     };
     Ok(ColumnChunkSlice::from_bytes(bytes, start, context.file_len))
 }
 
-fn run_object_store_io<T: Send>(
-    context: &ObjectStoreMorselContext,
+fn run_object_store_io<T, F, Fut>(
+    store: Arc<dyn crate::ObjectStore>,
+    ticket: Option<Arc<crate::prefetch::PrefetchMorselTicket>>,
     bytes: u64,
-    read: impl std::future::Future<Output = exn::Result<T, IoError>> + Send,
-) -> exn::Result<T, IoError> {
-    crate::block_on_io(async {
-        match &context.prefetch_ticket {
-            Some(ticket) => ticket.with_io_permit(bytes, read).await,
+    read: F,
+) -> exn::Result<T, IoError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<dyn crate::ObjectStore>, Option<u64>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = exn::Result<T, IoError>> + Send + 'static,
+{
+    let planned_bytes = ticket.as_ref().map(|t| t.planned_bytes());
+    crate::run_io(async move {
+        match ticket {
+            Some(ticket) => {
+                ticket
+                    .with_io_permit(bytes, read(store, planned_bytes))
+                    .await
+            }
             None => {
                 let io = crate::IoGlobalContext::current();
+                let store_for_read = Arc::clone(&store);
                 crate::object_store::before_deadline(
                     crate::object_store::io_deadline(),
-                    io.read(context.store.as_ref(), bytes, read),
+                    io.read(store.as_ref(), bytes, read(store_for_read, None)),
                 )
                 .await
             }

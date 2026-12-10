@@ -81,9 +81,10 @@ pub fn cleanup_aborted_remote_compaction(
     let Ok(store) = OpenDalObjectStore::from_uri(trimmed, credentials.clone()) else {
         return;
     };
-    let table_loc = crate::object_store::block_on_cleanup_io(async {
-        tokio::task::block_in_place(|| find_latest_metadata_location_in_store(&store, trimmed))
-    })
+    let table_loc = {
+        let _cleanup_deadline = goose_vector::QueryDeadline::after_ms(Some(15_000)).replace();
+        find_latest_metadata_location_in_store(&store, trimmed)
+    }
     .ok()
     .flatten()
     .map(|(_, _, meta)| meta.location)
@@ -95,11 +96,18 @@ pub fn cleanup_aborted_remote_compaction(
     if crate::IoGlobalContext::current().take_uncertain_uploads(&prefix) {
         return;
     }
-    if let Ok(entries) = crate::object_store::block_on_cleanup_io(store.list_entries(&prefix, true))
+    let st = store.clone();
+    let prefix_c = prefix.clone();
+    if let Ok(entries) =
+        crate::object_store::run_cleanup_io(async move { st.list_entries(&prefix_c, true).await })
     {
         for entry in entries {
             if !entry.is_dir {
-                let _ = crate::object_store::block_on_cleanup_io(store.delete_object(&entry.uri));
+                let st = store.clone();
+                let uri = entry.uri;
+                let _ = crate::object_store::run_cleanup_io(
+                    async move { st.delete_object(&uri).await },
+                );
             }
         }
     }
@@ -604,7 +612,9 @@ fn ingest_compacted_output(
                     ctx.next_snap, ctx.commit_id, out_file.relative_name
                 );
                 let data_uri = child_uri(ctx.base_uri, &data_rel);
-                crate::block_on_io(store.write_all(&data_uri, bytes))?;
+                let st = Arc::clone(store);
+                let uri = data_uri.clone();
+                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
                 guard.track_remote_uri(data_uri.clone());
                 (data_uri, footer_stats, file_len)
             }
