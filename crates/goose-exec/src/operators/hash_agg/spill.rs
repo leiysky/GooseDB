@@ -22,6 +22,7 @@
 //! `MAX_SPILL_DEPTH` on skew) and emits the finalized aggregate batches.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -141,6 +142,9 @@ pub(crate) struct AggSpillCoordinator {
     writers: Vec<Mutex<Option<Box<dyn SpillFileWriter>>>>,
     drivers: usize,
     spilled: AtomicBool,
+    /// Rotates the first partition each flush visits, so concurrent drivers
+    /// start on different writer locks instead of queueing behind partition 0.
+    next_start: AtomicUsize,
 }
 
 impl AggSpillCoordinator {
@@ -168,6 +172,7 @@ impl AggSpillCoordinator {
             writers,
             drivers,
             spilled: AtomicBool::new(false),
+            next_start: AtomicUsize::new(0),
         }
     }
 
@@ -366,7 +371,10 @@ impl AggSpillCoordinator {
             .check_payloads(&batch.columns, batch, "spill partial")?;
         let buckets =
             partition_batch_by_leading_keys(batch, num_keys, seed, hash_buf, self.writers.len());
-        for (part, rows) in buckets.into_iter().enumerate() {
+        let start = self.next_start.fetch_add(1, Ordering::Relaxed) % buckets.len().max(1);
+        let mut buckets: Vec<_> = buckets.into_iter().enumerate().collect();
+        buckets.rotate_left(start);
+        for (part, rows) in buckets {
             if rows.is_empty() {
                 continue;
             }

@@ -497,18 +497,44 @@ pub(super) fn plan_stage_inputs(
         broadcast_output,
         env,
     )?;
-    let completed = env.stages.completed_exchanges.lock();
-    for spec in plan.per_worker_specs.iter_mut().flatten() {
-        if let Some(exchange) = completed.get(&spec.exchange_id).filter(|e| e.replayable) {
-            spec.producer_addrs = env.worker_addrs.to_vec();
-            spec.committed
-                .extend(exchange.committed.iter().filter(|run| {
-                    spec.assigned_buckets.contains(&run.bucket)
-                        || spec.skew_slices.iter().any(|s| s.bucket_id == run.bucket)
-                }));
-        }
-    }
+    attach_committed_runs(
+        &mut plan.per_worker_specs,
+        &env.stages.completed_exchanges.lock(),
+        env.worker_addrs,
+    );
     Ok(plan)
+}
+
+/// Gives each spec of a replayable exchange the committed runs of its assigned
+/// and skew-split buckets, in commit order. A dense bucket mask makes this
+/// linear in specs times runs, including broadcast specs that own every bucket.
+fn attach_committed_runs(
+    per_worker_specs: &mut [Vec<IncomingExchangeSpec>],
+    completed: &HashMap<u64, CompletedExchange>,
+    producer_addrs: &[String],
+) {
+    let mut wanted = Vec::new();
+    for spec in per_worker_specs.iter_mut().flatten() {
+        let Some(exchange) = completed.get(&spec.exchange_id).filter(|e| e.replayable) else {
+            continue;
+        };
+        spec.producer_addrs = producer_addrs.to_vec();
+        wanted.clear();
+        let buckets = spec.assigned_buckets.iter().copied();
+        for bucket in buckets.chain(spec.skew_slices.iter().map(|s| s.bucket_id)) {
+            let bucket = usize::from(bucket);
+            if bucket >= wanted.len() {
+                wanted.resize(bucket + 1, false);
+            }
+            wanted[bucket] = true;
+        }
+        spec.committed.extend(
+            exchange
+                .committed
+                .iter()
+                .filter(|run| wanted.get(usize::from(run.bucket)) == Some(&true)),
+        );
+    }
 }
 
 /// Upper bound on total estimated resident scan input bytes for collapsing a leaf stage
@@ -1340,5 +1366,130 @@ mod tests {
         hot_workers.sort_unstable();
         hot_workers.dedup();
         assert_eq!(hot_workers.len(), 4);
+    }
+
+    const SCALE_WORKERS: usize = 256;
+    const SCALE_BUCKETS: u16 = 1024;
+    const SCALE_FRAGMENTS: u32 = 4;
+
+    fn completed_scale_exchange(is_broadcast: bool) -> CompletedExchange {
+        let committed = (0..SCALE_FRAGMENTS)
+            .flat_map(|fragment| {
+                (0..SCALE_BUCKETS).map(move |bucket| crate::distributed::protocol::ChunkRun {
+                    attempt: u64::from(fragment) + 1,
+                    fragment,
+                    bucket,
+                    count: u64::from(bucket % 3) + 1,
+                })
+            })
+            .collect();
+        CompletedExchange {
+            retain_next: false,
+            replayable: true,
+            committed,
+            is_single: false,
+            is_broadcast,
+            is_hash: !is_broadcast,
+            num_buckets: SCALE_BUCKETS,
+            total_rows: 0,
+            total_bytes: 0,
+            per_bucket_rows: vec![0; usize::from(SCALE_BUCKETS)],
+            per_bucket_bytes: vec![0; usize::from(SCALE_BUCKETS)],
+            bucket_owners: (0..SCALE_BUCKETS)
+                .map(|b| b % SCALE_WORKERS as u16)
+                .collect(),
+            broadcast_buckets: if is_broadcast {
+                (0..SCALE_BUCKETS).collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn scale_addrs() -> Vec<String> {
+        (0..SCALE_WORKERS).map(|w| format!("w{w}:7000")).collect()
+    }
+
+    #[test]
+    fn hash_replay_routes_each_committed_run_to_its_bucket_owner_at_256_workers() {
+        let exchanges = HashMap::from([(7, completed_scale_exchange(false))]);
+        let mut plan = build_default_stage_inputs(&[7], SCALE_WORKERS, &exchanges);
+        let addrs = scale_addrs();
+        attach_committed_runs(&mut plan.per_worker_specs, &exchanges, &addrs);
+
+        let mut seen = 0;
+        for (w, specs) in plan.per_worker_specs.iter().enumerate() {
+            let [spec] = specs.as_slice() else {
+                panic!("one spec per worker");
+            };
+            assert_eq!(spec.producer_addrs, addrs);
+            assert_eq!(
+                spec.assigned_buckets.len(),
+                usize::from(SCALE_BUCKETS) / SCALE_WORKERS
+            );
+            assert_eq!(
+                spec.committed.len(),
+                spec.assigned_buckets.len() * SCALE_FRAGMENTS as usize
+            );
+            assert!(spec
+                .committed
+                .iter()
+                .all(|run| usize::from(run.bucket) % SCALE_WORKERS == w));
+            // Commit order survives the filter.
+            assert!(spec.committed.windows(2).all(
+                |pair| (pair[0].fragment, pair[0].bucket) < (pair[1].fragment, pair[1].bucket)
+            ));
+            seen += spec.committed.len();
+        }
+        assert_eq!(seen, exchanges[&7].committed.len());
+    }
+
+    #[test]
+    fn broadcast_replay_gives_every_worker_all_runs_at_256_workers() {
+        let exchanges = HashMap::from([(9, completed_scale_exchange(true))]);
+        let mut plan = build_default_stage_inputs(&[9], SCALE_WORKERS, &exchanges);
+        attach_committed_runs(&mut plan.per_worker_specs, &exchanges, &scale_addrs());
+        for specs in &plan.per_worker_specs {
+            let [spec] = specs.as_slice() else {
+                panic!("one spec per worker");
+            };
+            assert!(spec.is_broadcast);
+            assert_eq!(spec.assigned_buckets.len(), usize::from(SCALE_BUCKETS));
+            assert_eq!(spec.committed, exchanges[&9].committed);
+        }
+    }
+
+    #[test]
+    fn skew_slices_and_non_replayable_exchanges_select_runs_exactly() {
+        let mut replay = completed_scale_exchange(false);
+        replay
+            .committed
+            .push(crate::distributed::protocol::ChunkRun {
+                attempt: 9,
+                fragment: 9,
+                bucket: crate::distributed::protocol::COMPLETION_BUCKET,
+                count: 1,
+            });
+        let mut direct = completed_scale_exchange(false);
+        direct.replayable = false;
+        let exchanges = HashMap::from([(1, replay), (2, direct)]);
+        let mut skewed = IncomingExchangeSpec::assigned(1, SCALE_BUCKETS, false, vec![3]);
+        skewed.skew_slices.push(SkewChunkSlice {
+            bucket_id: SCALE_BUCKETS - 1,
+            chunk_offset: 0,
+            chunk_stride: 2,
+        });
+        let mut specs = vec![vec![
+            skewed,
+            IncomingExchangeSpec::assigned(2, SCALE_BUCKETS, false, vec![3]),
+        ]];
+        attach_committed_runs(&mut specs, &exchanges, &scale_addrs());
+        let buckets: Vec<u16> = specs[0][0].committed.iter().map(|r| r.bucket).collect();
+        assert_eq!(
+            buckets,
+            [3, SCALE_BUCKETS - 1].repeat(SCALE_FRAGMENTS as usize)
+        );
+        assert!(specs[0][1].committed.is_empty());
+        assert!(specs[0][1].producer_addrs.is_empty());
     }
 }

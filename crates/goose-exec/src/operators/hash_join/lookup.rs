@@ -617,6 +617,10 @@ fn build_direct<T: Copy + Sync + Into<i64>>(
     (heads, links, distinct)
 }
 
+/// Upper bound on build threads for a sharded bucket table. Each worker keeps
+/// one partition vector per shard, so the workspace grows with its square.
+const MAX_SHARD_WORKERS: usize = 64;
+
 /// Partition build rows by bucket range. Each range has a single writer, including for skewed
 /// duplicate keys. Links are stored by original build row and shared with the normal probe path.
 fn build_sharded(
@@ -951,7 +955,7 @@ impl Lookup {
             8
         };
         let retained = cost(slots, packed_width);
-        let shard_workers = workers.min(16);
+        let shard_workers = workers.min(MAX_SHARD_WORKERS);
         let sharded = if rows > 131_072
             && shard_workers > 1
             && slots >= shard_workers

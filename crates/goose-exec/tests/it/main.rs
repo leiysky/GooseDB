@@ -20,5 +20,6 @@ mod memory_pool;
 mod narrow_types;
 mod operators_and_rf;
 mod parallel_sink;
+mod scale_components;
 mod tests_wire_codec;
 mod window_join_setops_edge_cases;

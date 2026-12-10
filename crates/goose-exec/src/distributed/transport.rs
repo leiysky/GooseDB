@@ -871,7 +871,41 @@ impl std::ops::DerefMut for PooledStream {
     }
 }
 
-type IdleConnection = (String, ConnectionScope, Instant, PooledStream);
+type IdleEntry<T> = (String, ConnectionScope, Instant, T);
+type IdleConnection = IdleEntry<PooledStream>;
+
+/// Idle keep-alive sockets retained for one peer and scope.
+const MAX_IDLE_PER_PEER: usize = 8;
+/// Idle keep-alive sockets retained across all peers. Four sockets for each
+/// peer of a 256-worker cluster fit without evicting another peer's socket.
+const MAX_IDLE_CONNECTIONS: usize = 1024;
+/// An idle socket older than this is closed rather than reused.
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
+
+/// Drops expired entries, then keeps `conn` unless its peer and scope already
+/// hold [`MAX_IDLE_PER_PEER`] sockets. At [`MAX_IDLE_CONNECTIONS`] the oldest
+/// entry is evicted. Returns whether `conn` was retained.
+fn retain_idle<T>(
+    idle: &mut Vec<IdleEntry<T>>,
+    addr: &str,
+    scope: ConnectionScope,
+    now: Instant,
+    conn: T,
+) -> bool {
+    idle.retain(|(_, _, since, _)| now.saturating_duration_since(*since) < IDLE_CONNECTION_TTL);
+    let same_peer = idle
+        .iter()
+        .filter(|(peer, job, _, _)| peer == addr && job.matches(&scope))
+        .count();
+    if same_peer >= MAX_IDLE_PER_PEER {
+        return false;
+    }
+    if idle.len() >= MAX_IDLE_CONNECTIONS {
+        idle.remove(0);
+    }
+    idle.push((addr.to_owned(), scope, now, conn));
+    true
+}
 
 // Bound idle connections across worker and coordinator endpoints.
 #[derive(Default)]
@@ -912,8 +946,7 @@ impl ConnectionPool {
                 }
                 return Ok((PooledStream { stream, timeouts }, false));
             };
-            if since.elapsed() < Duration::from_secs(30)
-                && pooled.stream.set_nonblocking(true).is_ok()
+            if since.elapsed() < IDLE_CONNECTION_TTL && pooled.stream.set_nonblocking(true).is_ok()
             {
                 let healthy = matches!(pooled.stream.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
                 if healthy && pooled.stream.set_nonblocking(false).is_ok() {
@@ -925,21 +958,7 @@ impl ConnectionPool {
 
     fn release(&self, addr: &str, scope: ConnectionScope, stream: PooledStream) {
         let now = Instant::now();
-        let mut idle = self.idle.lock();
-        idle.retain(|(_, _, since, _)| {
-            now.saturating_duration_since(*since) < Duration::from_secs(30)
-        });
-        if idle
-            .iter()
-            .filter(|(peer, job, _, _)| peer == addr && job.matches(&scope))
-            .count()
-            < 8
-        {
-            if idle.len() >= 128 {
-                idle.remove(0);
-            }
-            idle.push((addr.to_owned(), scope, now, stream));
-        }
+        retain_idle(&mut self.idle.lock(), addr, scope, now, stream);
     }
 }
 
@@ -2932,5 +2951,77 @@ mod tests {
         stopped.store(true, Ordering::Release);
         worker.thread().unpark();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn idle_pool_retains_four_sockets_per_peer_across_256_peers() {
+        const PEERS: usize = 256;
+        let now = Instant::now();
+        let scope = ConnectionScope::default;
+        let mut idle: Vec<IdleEntry<usize>> = Vec::new();
+        for round in 0..4 {
+            for peer in 0..PEERS {
+                let id = round * PEERS + peer;
+                assert!(retain_idle(
+                    &mut idle,
+                    &format!("w{peer}:7000"),
+                    scope(),
+                    now,
+                    id
+                ));
+            }
+        }
+        // Rotating through every peer keeps all 1024 sockets without FIFO eviction.
+        assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
+        assert!(idle.iter().enumerate().all(|(i, entry)| entry.3 == i));
+        for peer in 0..PEERS {
+            let addr = format!("w{peer}:7000");
+            assert_eq!(idle.iter().filter(|entry| entry.0 == addr).count(), 4);
+        }
+        // Only the next socket past the global cap evicts the oldest entry.
+        assert!(retain_idle(&mut idle, "w0:7000", scope(), now, usize::MAX));
+        assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
+        assert_eq!(idle[0].3, 1);
+        assert_eq!(idle.last().map(|entry| entry.3), Some(usize::MAX));
+    }
+
+    #[test]
+    fn idle_pool_caps_one_peer_and_expires_stale_sockets() {
+        let start = Instant::now();
+        let mut idle: Vec<IdleEntry<usize>> = Vec::new();
+        for id in 0..MAX_IDLE_PER_PEER {
+            assert!(retain_idle(
+                &mut idle,
+                "hot:1",
+                ConnectionScope::default(),
+                start,
+                id
+            ));
+        }
+        assert!(!retain_idle(
+            &mut idle,
+            "hot:1",
+            ConnectionScope::default(),
+            start,
+            99
+        ));
+        assert!(retain_idle(
+            &mut idle,
+            "hot:1",
+            ConnectionScope::current(Some(7)),
+            start,
+            100
+        ));
+        assert_eq!(idle.len(), MAX_IDLE_PER_PEER + 1);
+        let later = start + IDLE_CONNECTION_TTL;
+        assert!(retain_idle(
+            &mut idle,
+            "cold:1",
+            ConnectionScope::default(),
+            later,
+            101
+        ));
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].3, 101);
     }
 }
