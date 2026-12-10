@@ -449,7 +449,11 @@ impl Remote {
             } else {
                 "Cannot fetch job results"
             };
-            return Err(parse_http_error(status, &err_body, Some(fallback)).into());
+            let mut err = parse_http_error(status, &err_body, Some(fallback));
+            if status == reqwest::StatusCode::GONE && !err.message.contains("Job results expired") {
+                err.message = format!("Job results expired ({})", err.message);
+            }
+            return Err(err.into());
         }
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let (tx, rx) = asyncband::mpsc::bounded(2);
