@@ -403,6 +403,8 @@ pub struct ParquetTableSource {
     object_store_opts: ObjectStoreScanOptions,
     storage_credentials: crate::credentials::StorageCredentials,
     pre_pruned_files: usize,
+    /// First position of each file key across `files` then `lazy_files`, built on first lookup.
+    file_slots: OnceLock<HashMap<String, usize>>,
 }
 
 struct MemoryBytesStore {
@@ -556,6 +558,7 @@ impl ParquetTableSource {
             object_store_opts: ObjectStoreScanOptions::default(),
             storage_credentials: Default::default(),
             pre_pruned_files: 0,
+            file_slots: OnceLock::new(),
         }
         .with_virtual_filename())
     }
@@ -673,6 +676,7 @@ impl ParquetTableSource {
             object_store_opts: opts,
             storage_credentials: credentials,
             pre_pruned_files: 0,
+            file_slots: OnceLock::new(),
         }
         .with_virtual_filename())
     }
@@ -739,6 +743,7 @@ impl ParquetTableSource {
             object_store_opts: opts,
             storage_credentials: Default::default(),
             pre_pruned_files: 0,
+            file_slots: OnceLock::new(),
         }
         .with_virtual_filename())
     }
@@ -794,6 +799,7 @@ impl ParquetTableSource {
             object_store_opts: opts,
             storage_credentials: self.storage_credentials.clone(),
             pre_pruned_files: self.pre_pruned_files,
+            file_slots: OnceLock::new(),
         }
     }
 
@@ -1070,6 +1076,7 @@ impl ParquetTableSource {
             object_store_opts: ObjectStoreScanOptions::default(),
             storage_credentials: credentials,
             pre_pruned_files: scan.pre_pruned_files,
+            file_slots: OnceLock::new(),
         }))
     }
 
@@ -1514,6 +1521,34 @@ pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: boo
     }
 }
 
+impl ParquetTableSource {
+    /// Returns the loaded footer for `key` without scanning every file on each tail split.
+    fn loaded_file(&self, key: &str) -> Option<&CachedParquetFile> {
+        let slots = self.file_slots.get_or_init(|| {
+            let keys = self.files.iter().map(|f| &f.key);
+            let mut slots = HashMap::with_capacity(self.files.len() + self.lazy_files.len());
+            for (slot, key) in keys
+                .chain(self.lazy_files.iter().map(|f| &f.key))
+                .enumerate()
+            {
+                slots.entry(key.clone()).or_insert(slot);
+            }
+            slots
+        });
+        let slot = *slots.get(key)?;
+        match slot.checked_sub(self.files.len()) {
+            None => self.files.get(slot),
+            // A repeated lazy key may have loaded only a later entry.
+            Some(lazy) => self.lazy_files[lazy].loaded.get().or_else(|| {
+                self.lazy_files[lazy + 1..]
+                    .iter()
+                    .filter(|f| f.key == key)
+                    .find_map(|f| f.loaded.get())
+            }),
+        }
+    }
+}
+
 impl TableSource for ParquetTableSource {
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
@@ -1549,10 +1584,7 @@ impl TableSource for ParquetTableSource {
             Some(pages) => pages.clone(),
             None => {
                 let file = self
-                    .files
-                    .iter()
-                    .chain(self.lazy_files.iter().filter_map(|f| f.loaded.get()))
-                    .find(|f| f.key == *m.file_key)
+                    .loaded_file(&m.file_key)
                     .ok_or_else(|| IoError::internal("Missing planned Parquet footer"))?;
                 if file.arrow_cache.is_some() {
                     return Ok(None);

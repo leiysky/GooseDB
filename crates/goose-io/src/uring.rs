@@ -191,7 +191,7 @@ mod imp {
     fn max_pooled_rings() -> usize {
         goose_ir::GlobalContext::current()
             .available_parallelism()
-            .clamp(4, 64)
+            .clamp(4, 256)
     }
 
     fn align_down_u64(v: u64, align: u64) -> u64 {
@@ -464,10 +464,11 @@ mod imp {
                 return (FileIoStrategy::BypassToPread, true);
             }
             let fid = file.file_id();
-            let mut entries = self.entries.lock();
-            if let Some(&cached) = entries.get(&fid) {
+            if let Some(&cached) = self.entries.lock().get(&fid) {
                 return (cached, true);
             }
+            // Perform blocking fd-open and `preadv2(RWF_NOWAIT)` probes outside the lock so
+            // concurrent drivers opening distinct files never serialize on this mutex.
             let probe_offset = select_probe_offset(len, hint_offset);
             let (strategy, cacheable) = match file.buffered_file() {
                 Ok(buffered) => {
@@ -491,9 +492,11 @@ mod imp {
                 ),
             };
             if cacheable {
-                entries.insert(fid, strategy);
+                let mut entries = self.entries.lock();
+                let final_strategy = *entries.entry(fid).or_insert(strategy);
+                return (final_strategy, true);
             }
-            (strategy, cacheable)
+            (strategy, false)
         }
 
         pub(crate) fn downgrade_direct(&self, fid: (u64, u64)) {
@@ -637,9 +640,12 @@ mod imp {
                     })
                 }
                 Err(err) => {
+                    // Only permanent capability/policy denials disable io_uring process-wide.
+                    // Transient `ENOMEM` (e.g. `RLIMIT_MEMLOCK` pressure under high concurrency)
+                    // falls back to `PreadFile` for this acquisition without poisoning later ones.
                     if matches!(
                         err.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOMEM)
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
                     ) {
                         let _ = URING_AVAILABLE.set(false);
                     }
@@ -2260,5 +2266,35 @@ mod tests {
         {
             assert!(!next_ring.should_use_uring(&pread, 4));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_strategy_cache_probes_distinct_files_concurrently_outside_lock() {
+        let f1 = tempfile::NamedTempFile::new().unwrap();
+        let f2 = tempfile::NamedTempFile::new().unwrap();
+        let file_len = DIRECT_MIN_FILE_BYTES + 4096;
+        f1.as_file().set_len(file_len).unwrap();
+        f2.as_file().set_len(file_len).unwrap();
+        let p1 = PreadFile::open(f1.path()).unwrap();
+        let p2 = PreadFile::open(f2.path()).unwrap();
+
+        let cache = ScanStrategyCache::new();
+        // Both threads must enter their `probe_fn` concurrently and meet at the barrier;
+        // holding `self.entries.lock()` across the blocking syscall probe would deadlock here.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            for pread in [&p1, &p2] {
+                let cache = cache.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                s.spawn(move || {
+                    let strategy = cache.probe_and_record_with(pread, file_len / 2, |_f, _off| {
+                        barrier.wait();
+                        false
+                    });
+                    assert_eq!(strategy, imp::FileIoStrategy::BypassToPread);
+                });
+            }
+        });
     }
 }

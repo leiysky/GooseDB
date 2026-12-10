@@ -437,7 +437,7 @@ impl PageSink {
 
     pub(super) fn finish(self, out: &mut (impl Seek + Write)) -> Result<PageSinkSummary, IoError> {
         let page_count = self.pages.len() as u32;
-        let page_index = write_block_span(out, &PageIndex { pages: self.pages }.encode())?;
+        let page_index = write_block_span(out, &PageIndex { pages: self.pages }.encode()?)?;
         Ok(PageSinkSummary {
             data_offset: self.data_offset,
             data_len: u64::from(self.rel_offset),

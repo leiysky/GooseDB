@@ -135,10 +135,11 @@ fn reseal_paged(image: &mut [u8], paged: &mut PagedColumnMeta) {
                     }
                 }
             }
-            let encoded = index.encode();
-            if encoded.len() == raw.len() {
-                let start = index_span.offset as usize;
-                image[start..start + encoded.len()].copy_from_slice(&encoded);
+            if let Ok(encoded) = index.encode() {
+                if encoded.len() == raw.len() {
+                    let start = index_span.offset as usize;
+                    image[start..start + encoded.len()].copy_from_slice(&encoded);
+                }
             }
         }
     }
