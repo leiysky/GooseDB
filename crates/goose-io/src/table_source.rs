@@ -399,6 +399,13 @@ impl CustomMorsel for ParquetMorsel {
         self.pending_io_signal().is_some()
     }
 
+    fn io_state(&self) -> goose_vector::MorselIoState {
+        match self.pending_io_signal() {
+            Some(sig) => goose_vector::MorselIoState::Pending(Some(sig)),
+            None => goose_vector::MorselIoState::Ready,
+        }
+    }
+
     fn estimated_rows(&self) -> usize {
         self.num_rows
     }

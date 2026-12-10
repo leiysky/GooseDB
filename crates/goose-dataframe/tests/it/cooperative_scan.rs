@@ -190,7 +190,7 @@ fn ready_first_work_stealing_decodes_later_row_groups_while_straggler_slot_zero_
     let (data_end, padded_path) =
         write_padded_parquet(tmp.path(), "straggler", &schema, &[batch], 256);
 
-    for num_drivers in [1_usize, 4] {
+    for (num_drivers, prefetch_morsels) in [(1_usize, 8_usize), (1, 4), (4, 8)] {
         let gate = Arc::new(AsyncGate::default());
         let (rg0_tx, rg0_rx) = mpsc::channel();
         let store = Arc::new(GatedObjectStore {
@@ -209,7 +209,7 @@ fn ready_first_work_stealing_decodes_later_row_groups_while_straggler_slot_zero_
             store_dyn,
             ObjectStoreScanOptions {
                 io_concurrency: 8,
-                prefetch_morsels: 8,
+                prefetch_morsels,
                 coalesce: CoalesceOptions::default(),
                 mode: ObjectStoreScanMode::AsyncPrefetchCoalesced,
                 ..Default::default()
@@ -283,23 +283,37 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
         Field::new("k", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
     ]);
-    let keys: Vec<ScalarValue> = (0..1024_i64).map(ScalarValue::Int64).collect();
+    // Sparse domain (`rg_span = 102,301` across `1,024` rows) keeps static expected surviving
+    // rows for `WHERE k = 4200` at `1024 / 102301 ≈ 0.01 < 1.0`, entering true two-phase late
+    // materialization (`MorselPrefetchHub` prefetches only `k` in Phase 1 and defers `payload`
+    // to Phase 2 after row 42 matches).
+    let keys: Vec<ScalarValue> = (0..1024_i64).map(|i| ScalarValue::Int64(i * 100)).collect();
     let payloads: Vec<ScalarValue> = (0..1024_u64)
         .map(|i| ScalarValue::Utf8(high_entropy_tag(i + 10_000, 96)))
         .collect();
     let expected_payload = payloads[42].clone();
     let batch = make_batch(&schema, [keys, payloads]);
-    let (data_end, padded_path) =
+    let (_data_end, padded_path) =
         write_padded_parquet(tmp.path(), "two_phase", &schema, &[batch], 1024);
+    let payload_range = {
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileStore::with_policy(LocalPathPolicy::default()));
+        let (_, meta, _) = goose_io::object_store::load_parquet_metadata_with_footer_from_store(
+            &local,
+            padded_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let (col_start, col_len) = meta.row_group(0).column(1).byte_range();
+        col_start..(col_start + col_len)
+    };
 
     let phase2_gate = Arc::new(AsyncGate::default());
     let (phase2_tx, phase2_rx) = mpsc::channel();
     let store = Arc::new(GatedObjectStore {
         inner: LocalFileStore::with_policy(LocalPathPolicy::default()),
         armed: AtomicBool::new(false),
-        // Phase 1 prefetches filter column `k` starting at offset 4; Phase 2 Late Materialization
-        // fetches `payload` at offset > 4 (and < data_end) only after `k = 42` matches!
-        should_gate: Box::new(move |start, _len| start > 4 && start < data_end),
+        // Gate strictly Phase 2's `payload` column range, fetched only after `k = 4200` matches!
+        should_gate: Box::new(move |start, _len| payload_range.contains(&start)),
         entered_tx: Mutex::new(Some(phase2_tx)),
         gated_hits: AtomicUsize::new(0),
         gate: Arc::clone(&phase2_gate),
@@ -344,7 +358,7 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
             };
             let mut ctx = SessionContext::with_config(cfg);
             ctx.register_table("t", Arc::new(src));
-            let (batches, _) = execute_sql_direct(&ctx, "SELECT payload FROM t WHERE k = 42");
+            let (batches, _) = execute_sql_direct(&ctx, "SELECT payload FROM t WHERE k = 4200");
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].active_rows(), 1);
             assert_eq!(batches[0].compact().get_row(0), vec![expected]);

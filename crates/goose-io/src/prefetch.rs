@@ -318,6 +318,7 @@ struct MorselPrefetchHubInner {
     byte_cap: usize,
     io_sem: Arc<Semaphore>,
     global_io_sem: Arc<Semaphore>,
+    next_speculative_slot: Mutex<usize>,
     wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
     driver_handle: OnceLock<JoinHandle<()>>,
 }
@@ -352,6 +353,45 @@ impl MorselPrefetchHubInner {
 
     fn is_armed(&self) -> bool {
         self.driver_handle.get().is_some()
+    }
+
+    fn pump_ready_window(self: &Arc<Self>) {
+        let Some(mut next_guard) = self.next_speculative_slot.try_lock() else {
+            return;
+        };
+        while *next_guard < self.slots.len() {
+            if self.cancelled.load(Ordering::Acquire)
+                || self.speculative_stopped.load(Ordering::Acquire)
+            {
+                break;
+            }
+            let slot_id = *next_guard;
+            let slot = &self.slots[slot_id];
+            if slot.remaining_morsels.load(Ordering::Acquire) == 0 {
+                *next_guard += 1;
+                continue;
+            }
+            let Some(window) = Arc::clone(&self.window_sem).try_acquire_owned(1) else {
+                break;
+            };
+            let cols = self.plans[slot_id].resolve_columns();
+            let byte_permits = self.byte_permits_for(&cols);
+            let Some(bytes) = Arc::clone(&self.byte_sem).try_acquire_owned(byte_permits) else {
+                drop(window);
+                break;
+            };
+            let mut state = slot.state.lock();
+            self.start_slot(
+                slot_id,
+                &mut state,
+                Some(SlotPermits {
+                    _window: window,
+                    _bytes: bytes,
+                }),
+                cols,
+            );
+            *next_guard += 1;
+        }
     }
 
     fn stop_speculative(&self) {
@@ -668,6 +708,7 @@ impl MorselPrefetchHub {
             byte_cap,
             io_sem: Arc::new(Semaphore::new(io_cap)),
             global_io_sem,
+            next_speculative_slot: Mutex::new(0),
             wake_signal: Arc::new(crate::io_channel::AsyncIoSignal::default()),
             driver_handle: OnceLock::new(),
         });
@@ -692,11 +733,24 @@ impl MorselPrefetchHub {
             inner
                 .full_planned_bytes
                 .store(full_planned_bytes, Ordering::Release);
+            inner.pump_ready_window();
             let driver_inner = Arc::clone(inner);
             spawn_io(async move {
-                for slot_id in 0..driver_inner.slots.len() {
+                loop {
+                    driver_inner.pump_ready_window();
+                    let slot_id = *driver_inner.next_speculative_slot.lock();
+                    if slot_id >= driver_inner.slots.len()
+                        || driver_inner.cancelled.load(Ordering::Acquire)
+                        || driver_inner.speculative_stopped.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
                     let slot = &driver_inner.slots[slot_id];
                     if slot.remaining_morsels.load(Ordering::Acquire) == 0 {
+                        let mut g = driver_inner.next_speculative_slot.lock();
+                        if *g == slot_id {
+                            *g += 1;
+                        }
                         continue;
                     }
                     let window = Arc::clone(&driver_inner.window_sem).acquire_owned(1).await;
@@ -711,6 +765,13 @@ impl MorselPrefetchHub {
                     {
                         break;
                     }
+                    let mut g = driver_inner.next_speculative_slot.lock();
+                    if *g != slot_id {
+                        drop(g);
+                        drop(bytes);
+                        drop(window);
+                        continue;
+                    }
                     let mut state = slot.state.lock();
                     driver_inner.start_slot(
                         slot_id,
@@ -721,6 +782,7 @@ impl MorselPrefetchHub {
                         }),
                         cols,
                     );
+                    *g += 1;
                 }
             })
         });
@@ -796,7 +858,11 @@ impl PrefetchMorselTicket {
     }
 
     pub(crate) fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
+        self.hub.arm();
         let inner = &self.hub.inner;
+        if !inner.speculative_stopped.load(Ordering::Acquire) {
+            inner.pump_ready_window();
+        }
         let slot = inner.slots.get(self.slot_id)?;
         if !inner.plans[self.slot_id].may_fetch() {
             return None;

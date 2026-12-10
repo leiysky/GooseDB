@@ -225,6 +225,12 @@ pub trait IoWakeSignal: Send + Sync {
     fn subscribe(&self, waker: Arc<dyn IoSignalWaker>, observed: u64) -> bool;
 }
 
+/// Single-probe readiness state of a scheduled [`IoMorsel`].
+pub enum MorselIoState {
+    Ready,
+    Pending(Option<(Arc<dyn IoWakeSignal>, u64)>),
+}
+
 /// Non-blocking step outcome of a cooperative [`MorselBatchCursor`] state machine.
 pub enum MorselPoll {
     /// Emitted one decoded batch; call `poll_next_batch` again for subsequent batches.
@@ -296,6 +302,18 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
         None
     }
 
+    /// Combined single-probe readiness state supporting both event-driven [`IoWakeSignal`]
+    /// notifications and custom unnotified [`Self::waiting_for_io`] splits.
+    fn io_state(&self) -> MorselIoState {
+        if let Some(sig) = self.pending_io_signal() {
+            MorselIoState::Pending(Some(sig))
+        } else if self.waiting_for_io() {
+            MorselIoState::Pending(None)
+        } else {
+            MorselIoState::Ready
+        }
+    }
+
     fn estimated_rows(&self) -> usize {
         0
     }
@@ -360,6 +378,13 @@ impl IoMorsel {
         match self {
             Self::Custom(morsel) => morsel.pending_io_signal(),
             Self::Memory(_) => None,
+        }
+    }
+
+    pub fn io_state(&self) -> MorselIoState {
+        match self {
+            Self::Custom(morsel) => morsel.io_state(),
+            Self::Memory(_) => MorselIoState::Ready,
         }
     }
 
