@@ -14,6 +14,8 @@
 
 //! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
 use std::hash::BuildHasher;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use fastant::Instant;
@@ -43,6 +45,8 @@ use crate::spill_buffer::SpillableBatchBuffer;
 const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;
 const MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW: usize = 8;
 const MIN_BUILD_ROWS_PER_LABEL: usize = 4;
+const PARALLEL_ENCODE_MIN_ROWS: usize = 65_536;
+const PARALLEL_ENCODE_MIN_CHUNK_ROWS: usize = 16_384;
 const SMALL_BUILD_LABEL_CAP: usize = 4096;
 const MIN_PROBE_ROWS_PER_LABEL: usize = 64;
 // A unique or high-cardinality dimension string column (e.g. item.i_product_name) still
@@ -954,22 +958,17 @@ struct EncodedColumn {
     reservation: MemoryReservation,
 }
 
-fn finalize_encoded_column(
+fn build_label_vector(
     representatives: Vec<&str>,
-    codes: MutableBuffer<u32>,
-    nulls: Option<Bitmap>,
     bytes: usize,
-    code_bytes: usize,
-    scratch: usize,
-    mut reservation: MemoryReservation,
-) -> Option<EncodedColumn> {
+    reservation: &mut MemoryReservation,
+) -> Option<Vector> {
     if representatives.is_empty() {
         return None;
     }
     // Copy only distinct strings. Recovery need not keep the join's build table alive.
     u32::try_from(bytes).ok()?; // One contiguous payload uses 32-bit view offsets.
     let n = representatives.len();
-    let row_count = codes.len();
     reservation
         .try_grow(bytes.checked_add(n.checked_mul(20)?)?.checked_add(512)?)
         .ok()?;
@@ -988,6 +987,25 @@ fn finalize_encoded_column(
         };
         label_views.push(view);
     }
+    Some(Vector::Flat(FlatVector::Utf8 {
+        views: label_views.freeze(),
+        buffers: Arc::new(vec![StringBuffer::from(payload)]),
+        nulls: None,
+    }))
+}
+
+fn finalize_encoded_column(
+    representatives: Vec<&str>,
+    codes: MutableBuffer<u32>,
+    nulls: Option<Bitmap>,
+    bytes: usize,
+    code_bytes: usize,
+    scratch: usize,
+    mut reservation: MemoryReservation,
+) -> Option<EncodedColumn> {
+    let n = representatives.len();
+    let row_count = codes.len();
+    let labels = build_label_vector(representatives, bytes, &mut reservation)?;
     reservation.shrink(scratch);
     let (codes, code_type) = if n <= u8::MAX as usize + 1 {
         let narrow_bytes = row_count;
@@ -1030,11 +1048,6 @@ fn finalize_encoded_column(
             DataType::UInt32,
         )
     };
-    let labels = Vector::Flat(FlatVector::Utf8 {
-        views: label_views.freeze(),
-        buffers: Arc::new(vec![StringBuffer::from(payload)]),
-        nulls: None,
-    });
     finish_encoded_column(codes, code_type, labels, reservation)
 }
 
@@ -1167,11 +1180,211 @@ impl<'a> LabelBuilder<'a> {
     }
 }
 
+fn encode_flat_utf8_parallel(
+    views: &[StringView],
+    buffers: &Arc<Vec<StringBuffer>>,
+    nulls: &Option<Bitmap>,
+    max_labels: usize,
+    allow_inline: bool,
+    pool: Option<Arc<crate::MemoryPool>>,
+    num_drivers: usize,
+) -> Option<EncodedColumn> {
+    let row_count = views.len();
+    let num_chunks = num_drivers
+        .min(row_count.div_ceil(PARALLEL_ENCODE_MIN_CHUNK_ROWS))
+        .max(1);
+    let chunk_size = row_count.div_ceil(num_chunks);
+    let mut reservation = MemoryReservation::new(pool, "HashAggBuildDictionary");
+    let code_bytes = row_count.checked_mul(size_of::<u32>())?;
+    reservation.try_grow(code_bytes).ok()?;
+
+    struct ChunkDict<'a> {
+        has_out_of_line: bool,
+        has_wide_inline: bool,
+        reps: Vec<(&'a str, bool)>,
+        codes: Vec<u32>,
+    }
+
+    let aborted = AtomicBool::new(false);
+    let chunks: Vec<Option<ChunkDict<'_>>> =
+        crate::pool::MorselThreadPool::global().map(num_chunks, num_chunks, |c| {
+            let start = c * chunk_size;
+            let end = (start + chunk_size).min(row_count);
+            if start >= end {
+                return Some(ChunkDict {
+                    has_out_of_line: false,
+                    has_wide_inline: false,
+                    reps: Vec::new(),
+                    codes: Vec::new(),
+                });
+            }
+            let slice = &views[start..end];
+            let mut has_out_of_line = false;
+            let mut has_wide_inline = false;
+            let mut map: TableMap<&str, u32> =
+                TableMap::with_capacity_and_hasher(max_labels.min(256), Default::default());
+            let mut reps: Vec<(&str, bool)> = Vec::with_capacity(max_labels.min(256));
+            let mut codes = Vec::with_capacity(slice.len());
+            for (offset, view) in slice.iter().enumerate() {
+                if (offset & 1023) == 0 && aborted.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let row = start + offset;
+                if nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                    codes.push(0);
+                    continue;
+                }
+                let is_inline = view.is_inline();
+                if !is_inline {
+                    has_out_of_line = true;
+                } else if view.len > PACKED_INLINE_STR_MAX {
+                    has_wide_inline = true;
+                }
+                let label = view.as_str(buffers);
+                let id = if let Some(&existing) = map.get(label) {
+                    existing
+                } else {
+                    if reps.len() >= max_labels {
+                        aborted.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    let next = reps.len() as u32;
+                    reps.push((label, is_inline));
+                    map.insert(label, next);
+                    next
+                };
+                codes.push(id);
+            }
+            Some(ChunkDict {
+                has_out_of_line,
+                has_wide_inline,
+                reps,
+                codes,
+            })
+        });
+
+    let mut ready_chunks = Vec::with_capacity(chunks.len());
+    let mut has_out_of_line = false;
+    let mut has_wide_inline = false;
+    for chunk in chunks {
+        let chunk = chunk?;
+        has_out_of_line |= chunk.has_out_of_line;
+        has_wide_inline |= chunk.has_wide_inline;
+        ready_chunks.push(chunk);
+    }
+
+    let eff_max = effective_max_labels(has_out_of_line, has_wide_inline, max_labels, allow_inline)?;
+    let mut builder = LabelBuilder::new(eff_max, 0, &mut reservation)?;
+    let mut bytes = 0usize;
+    let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(ready_chunks.len());
+    for chunk in &ready_chunks {
+        let mut remap = Vec::with_capacity(chunk.reps.len());
+        for &(label, is_inline) in &chunk.reps {
+            let gid = builder.intern(label, is_inline, &mut bytes, &mut reservation)?;
+            remap.push(gid);
+        }
+        remaps.push(remap);
+    }
+    let (representatives, scratch) = builder.finish();
+    let n = representatives.len();
+    let labels = build_label_vector(representatives, bytes, &mut reservation)?;
+    reservation.shrink(scratch);
+
+    let active_chunks = ready_chunks.len();
+    let (codes, code_type) = if n <= u8::MAX as usize + 1 {
+        let narrow_bytes = row_count;
+        reservation.try_grow(narrow_bytes).ok()?;
+        let mapped: Vec<Vec<u8>> =
+            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
+                let src = &ready_chunks[c].codes;
+                let remap = &remaps[c];
+                let mut out = Vec::with_capacity(src.len());
+                for &lid in src {
+                    out.push(remap.get(lid as usize).copied().unwrap_or(0) as u8);
+                }
+                out
+            });
+        drop(ready_chunks);
+        reservation.shrink(code_bytes);
+        let mut narrow = MutableBuffer::<u8>::with_capacity(row_count);
+        for part in mapped {
+            narrow.extend_from_slice(&part);
+        }
+        (
+            Vector::Flat(FlatVector::UInt8 {
+                values: narrow.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt8,
+        )
+    } else if n <= u16::MAX as usize + 1 {
+        let narrow_bytes = row_count.checked_mul(size_of::<u16>())?;
+        reservation.try_grow(narrow_bytes).ok()?;
+        let mapped: Vec<Vec<u16>> =
+            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
+                let src = &ready_chunks[c].codes;
+                let remap = &remaps[c];
+                let mut out = Vec::with_capacity(src.len());
+                for &lid in src {
+                    out.push(remap.get(lid as usize).copied().unwrap_or(0) as u16);
+                }
+                out
+            });
+        drop(ready_chunks);
+        reservation.shrink(code_bytes);
+        let mut narrow = MutableBuffer::<u16>::with_capacity(row_count);
+        for part in mapped {
+            narrow.extend_from_slice(&part);
+        }
+        (
+            Vector::Flat(FlatVector::UInt16 {
+                values: narrow.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt16,
+        )
+    } else {
+        let mapped: Vec<Vec<u32>> =
+            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
+                let src = &ready_chunks[c].codes;
+                let remap = &remaps[c];
+                let mut out = Vec::with_capacity(src.len());
+                for &lid in src {
+                    out.push(remap.get(lid as usize).copied().unwrap_or(0));
+                }
+                out
+            });
+        drop(ready_chunks);
+        let mut wide = MutableBuffer::<u32>::with_capacity(row_count);
+        for part in mapped {
+            wide.extend_from_slice(&part);
+        }
+        (
+            Vector::Flat(FlatVector::UInt32 {
+                values: wide.freeze(),
+                nulls: nulls.clone(),
+            }),
+            DataType::UInt32,
+        )
+    };
+    finish_encoded_column(codes, code_type, labels, reservation)
+}
+
 fn encode(
     column: &Vector,
     max_labels: usize,
     allow_inline: bool,
     pool: Option<Arc<crate::MemoryPool>>,
+) -> Option<EncodedColumn> {
+    encode_with_drivers(column, max_labels, allow_inline, pool, 1)
+}
+
+fn encode_with_drivers(
+    column: &Vector,
+    max_labels: usize,
+    allow_inline: bool,
+    pool: Option<Arc<crate::MemoryPool>>,
+    num_drivers: usize,
 ) -> Option<EncodedColumn> {
     match column {
         Vector::Flat(FlatVector::Utf8 {
@@ -1179,6 +1392,17 @@ fn encode(
             buffers,
             nulls,
         }) => {
+            if num_drivers > 1 && views.len() >= PARALLEL_ENCODE_MIN_ROWS {
+                return encode_flat_utf8_parallel(
+                    views.as_slice(),
+                    buffers,
+                    nulls,
+                    max_labels,
+                    allow_inline,
+                    pool,
+                    num_drivers,
+                );
+            }
             let mut has_out_of_line = false;
             let mut has_wide_inline = false;
             for (row, v) in views.as_slice().iter().enumerate() {
@@ -1611,7 +1835,22 @@ pub(super) fn prepare(
             continue;
         }
         let encoded_results: Vec<(Option<EncodedColumn>, u128)> =
-            if candidates.len() >= 2 && build_rows >= 4096 && ctx.config.num_drivers > 1 {
+            if build_rows >= PARALLEL_ENCODE_MIN_ROWS && ctx.config.num_drivers > 1 {
+                candidates
+                    .iter()
+                    .map(|cand| {
+                        let start = Instant::now();
+                        let encoded = encode_with_drivers(
+                            &table.build_batch.columns[cand.packed],
+                            cand.max_labels,
+                            cand.allow_inline,
+                            ctx.memory_pool.clone(),
+                            ctx.config.num_drivers,
+                        );
+                        (encoded, start.elapsed().as_micros())
+                    })
+                    .collect()
+            } else if candidates.len() >= 2 && build_rows >= 4096 && ctx.config.num_drivers > 1 {
                 let workers = ctx.config.num_drivers.min(candidates.len());
                 let columns = &table.build_batch.columns;
                 let pool = &ctx.memory_pool;
@@ -2391,5 +2630,66 @@ mod tests {
             }
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn parallel_utf8_encode_matches_serial_across_widths_nulls_and_overflow() {
+        let rows = PARALLEL_ENCODE_MIN_ROWS + 4_321;
+        let build_col = |distinct: usize, prefix: &str| {
+            let scalars: Vec<ScalarValue> = (0..rows)
+                .map(|i| {
+                    if i % 17 == 0 {
+                        ScalarValue::Null(DataType::Utf8)
+                    } else {
+                        ScalarValue::Utf8(format!("{prefix}{:04}", i % distinct))
+                    }
+                })
+                .collect();
+            Vector::from_scalars(&DataType::Utf8, &scalars).unwrap()
+        };
+
+        // Case 1: <= 256 distinct out-of-line strings -> UInt8, exact parity with serial.
+        let col_u8 = build_col(32, "STANDARD ANODIZED ");
+        let serial_u8 = encode_with_drivers(&col_u8, 256, true, None, 1).unwrap();
+        let par_u8 = encode_with_drivers(&col_u8, 256, true, None, 4).unwrap();
+        assert_eq!(par_u8.code_type, DataType::UInt8);
+        assert_eq!(par_u8.code_type, serial_u8.code_type);
+        assert_eq!(par_u8.labels.len(), serial_u8.labels.len());
+        for i in [0, 1, 17, 16_383, 16_384, 32_768, rows - 1] {
+            let s_val = match serial_u8.codes.get_scalar(i) {
+                ScalarValue::Null(_) => ScalarValue::Null(DataType::Utf8),
+                ScalarValue::UInt8(c) => serial_u8.labels.get_scalar(c as usize),
+                other => panic!("unexpected {other:?}"),
+            };
+            let p_val = match par_u8.codes.get_scalar(i) {
+                ScalarValue::Null(_) => ScalarValue::Null(DataType::Utf8),
+                ScalarValue::UInt8(c) => par_u8.labels.get_scalar(c as usize),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(p_val, s_val, "row {i}");
+        }
+
+        // Case 2: 300 distinct out-of-line strings -> UInt16, exact parity with serial.
+        let col_u16 = build_col(300, "ECONOMY BURNISHED ");
+        let serial_u16 = encode_with_drivers(&col_u16, 1024, true, None, 1).unwrap();
+        let par_u16 = encode_with_drivers(&col_u16, 1024, true, None, 4).unwrap();
+        assert_eq!(par_u16.code_type, DataType::UInt16);
+        assert_eq!(par_u16.labels.len(), serial_u16.labels.len());
+        for i in [0, 1, 17, 299, 16_385, rows - 1] {
+            let s_val = match serial_u16.codes.get_scalar(i) {
+                ScalarValue::Null(_) => ScalarValue::Null(DataType::Utf8),
+                ScalarValue::UInt16(c) => serial_u16.labels.get_scalar(c as usize),
+                other => panic!("unexpected {other:?}"),
+            };
+            let p_val = match par_u16.codes.get_scalar(i) {
+                ScalarValue::Null(_) => ScalarValue::Null(DataType::Utf8),
+                ScalarValue::UInt16(c) => par_u16.labels.get_scalar(c as usize),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(p_val, s_val, "row {i}");
+        }
+
+        // Case 3: Distinct count exceeds max_labels -> aborts cleanly and returns None.
+        assert!(encode_with_drivers(&col_u16, 64, true, None, 4).is_none());
     }
 }

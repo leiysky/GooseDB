@@ -3120,3 +3120,167 @@ fn small_preserved_semi_join_builds_the_preserved_rows() {
         assert_eq!(sorted(&plan, cfg), expected(0..6), "{tree}");
     }
 }
+
+#[test]
+fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
+    use goose_io::MemoryTableSource;
+    use goose_vector::TableSource;
+    use goose_vector::Vector;
+
+    let left_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false),
+        Field::new("ln", DataType::Utf8, false),
+    ]);
+    let right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rp1", DataType::Decimal(19, 2), false),
+        Field::new("rp2", DataType::Decimal(19, 2), false),
+        Field::new("rp3", DataType::Utf8, false),
+        Field::new("rp4", DataType::Utf8, false),
+        Field::new("rp5", DataType::Date32, false),
+    ]);
+    let dim_schema = Schema::new(vec![Field::new("dk", DataType::Int64, false)]);
+
+    let make_int_col = |n: usize| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+    let make_str_col = |n: usize| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..n)
+                    .map(|i| ScalarValue::Utf8(format!("payload_value_{i:06}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+    let make_dec_col = |n: usize| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Decimal(19, 2),
+                &(0..n as i128)
+                    .map(|i| ScalarValue::Decimal128(i * 100, 19, 2))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+    let make_date_col = |n: usize| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Date32,
+                &(0..n as i32)
+                    .map(|i| ScalarValue::Date32(10_000 + i))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let n_left = 1_000usize;
+    let n_right = 1_200usize;
+    let left_batch = RowVector::new(
+        Arc::new(left_schema.clone()),
+        vec![make_int_col(n_left), make_str_col(n_left)],
+    )
+    .unwrap();
+    let right_batch = RowVector::new(
+        Arc::new(right_schema.clone()),
+        vec![
+            make_int_col(n_right),
+            make_dec_col(n_right),
+            make_dec_col(n_right),
+            make_str_col(n_right),
+            make_str_col(n_right),
+            make_date_col(n_right),
+        ],
+    )
+    .unwrap();
+    let dim_batch =
+        RowVector::new(Arc::new(dim_schema.clone()), vec![make_int_col(n_left)]).unwrap();
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "narrow_t".into(),
+        Arc::new(MemoryTableSource::new(
+            "narrow_t",
+            left_schema.clone(),
+            vec![left_batch],
+        )),
+    );
+    catalog.insert(
+        "wide_t".into(),
+        Arc::new(MemoryTableSource::new(
+            "wide_t",
+            right_schema.clone(),
+            vec![right_batch],
+        )),
+    );
+    catalog.insert(
+        "dim_t".into(),
+        Arc::new(MemoryTableSource::new(
+            "dim_t",
+            dim_schema.clone(),
+            vec![dim_batch],
+        )),
+    );
+
+    // Wrap left in a join subtree so scan_build_bytes does not apply; the general
+    // inner-join byte-cost flip should still build the narrower left subtree.
+    let left_sub = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "narrow_t",
+            left_schema.clone(),
+        ))),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "dim_t",
+            dim_schema.clone(),
+        ))),
+        join_type: JoinType::Inner,
+        on: vec![(col("lk"), col("dk"))],
+        filter: None,
+        schema: left_schema.merge(&dim_schema),
+    };
+    let left_proj = LogicalPlan::Project {
+        input: Box::new(left_sub),
+        exprs: vec![col("lk"), col("ln")],
+        schema: left_schema.clone(),
+    };
+    let right_sub = LogicalPlan::TableScan(TableScanSpec::new("wide_t", right_schema.clone()));
+    let top_schema = left_schema.merge(&right_schema);
+    let logical = LogicalPlan::Join {
+        left: Box::new(left_proj),
+        right: Box::new(right_sub),
+        join_type: JoinType::Inner,
+        on: vec![(col("lk"), col("rk"))],
+        filter: None,
+        schema: top_schema.clone(),
+    };
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    assert_eq!(plan.schema(), top_schema);
+    // Flipping wraps the swapped HashJoin in a Project restoring the original column order,
+    // with wide_t on the probe (left) side and narrow_t on the build (right) side.
+    let PhysicalPlan::Project { input, .. } = &plan else {
+        panic!(
+            "expected flipped Project over HashJoin, got:\n{}",
+            plan.display_tree()
+        );
+    };
+    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+        panic!("expected HashJoin, got:\n{}", plan.display_tree());
+    };
+    assert!(
+        left.display_tree().contains("wide_t") && right.display_tree().contains("narrow_t"),
+        "expected wide_t on probe and narrow_t on build:\n{}",
+        plan.display_tree()
+    );
+}
