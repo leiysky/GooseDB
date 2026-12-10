@@ -250,12 +250,22 @@ pub(super) fn publish_remote_metadata_cas(
     meta_bytes: Vec<u8>,
 ) -> RemoteMetadataPublish {
     let meta_bytes = bytes::Bytes::from(meta_bytes);
-    let Err(error) = crate::block_on_io(store.write_if_not_exists(meta_uri, meta_bytes.clone()))
-    else {
+    let write_res = {
+        let store = store.clone();
+        let meta_uri = meta_uri.to_owned();
+        let meta_bytes = meta_bytes.clone();
+        crate::run_io(async move { store.write_if_not_exists(&meta_uri, meta_bytes).await })
+    };
+    let Err(error) = write_res else {
         return RemoteMetadataPublish::Committed;
     };
 
-    match crate::object_store::block_on_cleanup_io(store.read_all(meta_uri)) {
+    let read_res = {
+        let store = store.clone();
+        let meta_uri = meta_uri.to_owned();
+        crate::object_store::run_cleanup_io(async move { store.read_all(&meta_uri).await })
+    };
+    match read_res {
         Ok(current) if current == meta_bytes => RemoteMetadataPublish::Committed,
         Ok(_) => {
             let error = if error.code == goose_ir::ErrorCode::CasConflict {
@@ -305,7 +315,9 @@ pub(super) fn write_remote_version_hint(
     version: u64,
 ) {
     let hint_uri = child_uri(publish_root, "metadata/version-hint.text");
-    let _ = crate::block_on_io(store.write_all(&hint_uri, version.to_string().into_bytes()));
+    let store = store.clone();
+    let payload = version.to_string().into_bytes();
+    let _ = crate::run_io(async move { store.write_all(&hint_uri, payload).await });
 }
 
 pub(crate) fn write_remote_metadata_and_hint(

@@ -302,7 +302,9 @@ impl PartOutputSink<'_> {
                     task.base_snapshot_id, task.run_id
                 );
                 let data_uri = child_uri(table_location, &data_rel);
-                crate::block_on_io(opendal.write_all(&data_uri, bytes))?;
+                let st = opendal.clone();
+                let uri = data_uri.clone();
+                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
                 uploaded_guard.push(data_uri.clone());
 
                 Ok(CompactionStagedOutput {

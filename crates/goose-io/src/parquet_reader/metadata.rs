@@ -71,7 +71,7 @@ pub(super) fn load_remote_files_with_known_sizes(
         return Ok(Vec::new());
     }
     let capacity = options.max_prefetch_bytes.max(1);
-    let budget = asyncband::semaphore::Semaphore::new(capacity);
+    let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
     let io = crate::IoGlobalContext::current();
     let initial_read = if footer_only {
         PARQUET_TRAILER_BYTES
@@ -82,12 +82,19 @@ pub(super) fn load_remote_files_with_known_sizes(
         crate::ObjectStoreScanMode::NaiveSerial => 1,
         _ => options.io_concurrency.min(capacity / initial_read).max(1),
     };
-    let fetch_ctx = (store, &budget, &io, capacity, footer_only);
+    let entries: Vec<(String, Option<u64>)> = entries
+        .into_iter()
+        .map(|(key, listed_len)| (key.to_owned(), listed_len))
+        .collect();
+    let fetch_ctx = (Arc::clone(store), budget, io, capacity, footer_only);
     run_interleaved_fetch_decode(
-        &fetch_ctx,
+        fetch_ctx,
         entries,
         width,
-        |&(store, budget, io, capacity, footer_only), &(key, listed_len)| {
+        |(store, budget, io, capacity, footer_only), (key, listed_len)| {
+            let listed_len = *listed_len;
+            let capacity = *capacity;
+            let footer_only = *footer_only;
             Box::pin(async move {
                 let estimated_bytes = listed_len
                     .unwrap_or(PARQUET_FOOTER_PREFETCH_BYTES)
@@ -100,17 +107,17 @@ pub(super) fn load_remote_files_with_known_sizes(
                         key,
                         footer_only,
                         listed_len,
-                        Some((budget, capacity)),
+                        Some((budget.as_ref(), capacity)),
                     ),
                 )
                 .await
             })
         },
-        |&(key, listed_len), raw| {
-            let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, listed_len, raw)?;
+        |(key, listed_len), raw| {
+            let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, *listed_len, raw)?;
             build_cached_parquet_file(
                 PathBuf::from(key),
-                key.to_owned(),
+                key.clone(),
                 None,
                 None,
                 meta,

@@ -121,14 +121,26 @@ fn get_only_signed_url_recovers_size_from_the_representation() {
     });
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
     for expected in [4096, 0] {
+        let st = store.clone();
+        let u = url.clone();
         assert_eq!(
-            crate::block_on_io(store.http_direct_head(&url)).unwrap().0,
+            crate::run_io(async move { st.http_direct_head(&u).await })
+                .unwrap()
+                .0,
             expected
         );
     }
-    assert!(crate::block_on_io(store.http_direct_head(&url)).is_err());
-    let plain = url.split_once('?').unwrap().0;
-    assert_eq!(crate::block_on_io(store.file_len(plain)).unwrap(), 256);
+    {
+        let st = store.clone();
+        let u = url.clone();
+        assert!(crate::run_io(async move { st.http_direct_head(&u).await }).is_err());
+    }
+    let plain = url.split_once('?').unwrap().0.to_owned();
+    let st = store.clone();
+    assert_eq!(
+        crate::run_io(async move { st.file_len(&plain).await }).unwrap(),
+        256
+    );
     peer.join().unwrap();
 }
 
@@ -159,17 +171,23 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
         .unwrap();
     let _scope = budget.enter();
     for _ in 0..2 {
-        let result = crate::block_on_io(store.get_range(&url, 2, 2)).unwrap();
+        let st = store.clone();
+        let u = url.clone();
+        let result = crate::run_io(async move { st.get_range(&u, 2, 2).await }).unwrap();
         assert_eq!(&result[..], b"cd");
     }
     for _ in 0..3 {
-        let error = crate::block_on_io(store.get_range(&url, 2, 2)).unwrap_err();
+        let st = store.clone();
+        let u = url.clone();
+        let error = crate::run_io(async move { st.get_range(&u, 2, 2).await }).unwrap_err();
         assert_eq!(error.code, ErrorCode::Transport);
         assert!(!error.message.contains("view=fixture"));
     }
     // Correct length with the wrong offset must fail through both transports.
     for key in [&url, &plain] {
-        let error = crate::block_on_io(store.get_range(key, 2, 2)).unwrap_err();
+        let st = store.clone();
+        let k = key.clone();
+        let error = crate::run_io(async move { st.get_range(&k, 2, 2).await }).unwrap_err();
         assert_eq!(error.code, ErrorCode::Transport);
     }
     peer.join().unwrap();
@@ -423,7 +441,7 @@ fn storage_http_user_agent_matches_package_version() {
     });
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
     assert_eq!(
-        crate::block_on_io(store.get_range(&url, 0, 1))
+        crate::run_io(async move { store.get_range(&url, 0, 1).await })
             .unwrap()
             .as_ref(),
         b"x"
@@ -440,7 +458,8 @@ fn query_deadline_caps_storage_read_and_releases_inflight_request() {
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
     let _scope = goose_vector::QueryDeadline::after_ms(Some(40)).enter();
     let start = fastant::Instant::now();
-    let error = crate::block_on_io(store.get_range(&url, 0, 1)).unwrap_err();
+    let st = store.clone();
+    let error = crate::run_io(async move { st.get_range(&url, 0, 1).await }).unwrap_err();
     assert!(matches!(
         error.code,
         ErrorCode::Cancelled | ErrorCode::Transport
@@ -548,11 +567,17 @@ fn scoped_credentials_reject_expired_and_out_of_prefix_without_host_fallback() {
     let store = OpenDalObjectStore::with_credentials(creds);
     // Out-of-prefix bucket AND query-bearing HTTP URL MUST fail with AuthRequired instead of
     // falling back to host IAM / direct HTTP.
-    let out_err =
-        crate::block_on_io(store.file_len("s3://other-private-bucket/data.parquet")).unwrap_err();
+    let out_err = {
+        let st = store.clone();
+        crate::run_io(async move { st.file_len("s3://other-private-bucket/data.parquet").await })
+            .unwrap_err()
+    };
     assert_eq!(out_err.code, ErrorCode::AuthRequired);
-    let http_err =
-        crate::block_on_io(store.file_len("http://127.0.0.1:1/data.parquet?sig=abc")).unwrap_err();
+    let http_err = {
+        let st = store.clone();
+        crate::run_io(async move { st.file_len("http://127.0.0.1:1/data.parquet?sig=abc").await })
+            .unwrap_err()
+    };
     assert_eq!(http_err.code, ErrorCode::AuthRequired);
 
     // Expired grant MUST fail with AuthRequired instead of falling back to host IAM.
@@ -564,9 +589,12 @@ fn scoped_credentials_reject_expired_and_out_of_prefix_without_host_fallback() {
         StorageCredentials::from_properties("s3://allowed-bucket/warehouse", expired_props)
             .unwrap();
     let expired_store = OpenDalObjectStore::with_credentials(expired_creds);
-    let exp_err =
-        crate::block_on_io(expired_store.file_len("s3://allowed-bucket/warehouse/a.parquet"))
-            .unwrap_err();
+    let exp_err = crate::run_io(async move {
+        expired_store
+            .file_len("s3://allowed-bucket/warehouse/a.parquet")
+            .await
+    })
+    .unwrap_err();
     assert_eq!(exp_err.code, ErrorCode::AuthRequired);
 }
 
@@ -628,54 +656,106 @@ fn opendal_fs_round_trip_and_version_hash() {
     let uri = format!("file://{}", file.display());
 
     let store = OpenDalObjectStore::new();
-    let (len, ver) = crate::block_on_io(store.version(&uri)).unwrap().unwrap();
+    let (len, ver) = {
+        let st = store.clone();
+        let u = uri.clone();
+        crate::run_io(async move { st.version(&u).await })
+            .unwrap()
+            .unwrap()
+    };
     assert_eq!(len, 20);
     assert_ne!(ver, 0);
-    let slice = crate::block_on_io(store.get_range(&uri, 6, 7)).unwrap();
+    let slice = {
+        let st = store.clone();
+        let u = uri.clone();
+        crate::run_io(async move { st.get_range(&u, 6, 7).await }).unwrap()
+    };
     assert_eq!(slice.as_ref(), b"opendal");
-    let all = crate::block_on_io(store.read_all(&uri)).unwrap();
+    let all = {
+        let st = store.clone();
+        let u = uri.clone();
+        crate::run_io(async move { st.read_all(&u).await }).unwrap()
+    };
     assert_eq!(all.as_ref(), b"hello opendal world!");
 
     // Write, CAS write_if_not_exists, list_entries, and delete_object round-trip.
     let nested_uri = format!("file://{}/sub/v1.metadata.json", dir.display());
-    crate::block_on_io(store.write_if_not_exists(&nested_uri, b"first".to_vec())).unwrap();
-    let cas_err =
-        crate::block_on_io(store.write_if_not_exists(&nested_uri, b"second".to_vec())).unwrap_err();
+    {
+        let st = store.clone();
+        let u = nested_uri.clone();
+        crate::run_io(async move { st.write_if_not_exists(&u, b"first".to_vec()).await }).unwrap();
+    }
+    let cas_err = {
+        let st = store.clone();
+        let u = nested_uri.clone();
+        crate::run_io(async move { st.write_if_not_exists(&u, b"second".to_vec()).await })
+            .unwrap_err()
+    };
     assert_eq!(cas_err.code, ErrorCode::CasConflict);
     assert_eq!(
-        crate::block_on_io(store.read_all(&nested_uri))
-            .unwrap()
-            .as_ref(),
+        {
+            let st = store.clone();
+            let u = nested_uri.clone();
+            crate::run_io(async move { st.read_all(&u).await }).unwrap()
+        }
+        .as_ref(),
         b"first"
     );
-    crate::block_on_io(store.write_all(&nested_uri, b"overwritten".to_vec())).unwrap();
+    {
+        let st = store.clone();
+        let u = nested_uri.clone();
+        crate::run_io(async move { st.write_all(&u, b"overwritten".to_vec()).await }).unwrap();
+    }
     assert_eq!(
-        crate::block_on_io(store.read_all(&nested_uri))
-            .unwrap()
-            .as_ref(),
+        {
+            let st = store.clone();
+            let u = nested_uri.clone();
+            crate::run_io(async move { st.read_all(&u).await }).unwrap()
+        }
+        .as_ref(),
         b"overwritten"
     );
 
     let dir_uri = format!("file://{}", dir.display());
-    let shallow = crate::block_on_io(store.list_entries(&dir_uri, false)).unwrap();
+    let shallow = {
+        let st = store.clone();
+        let u = dir_uri.clone();
+        crate::run_io(async move { st.list_entries(&u, false).await }).unwrap()
+    };
     assert!(shallow
         .iter()
         .any(|e| !e.is_dir && e.uri.ends_with("sample.bin")));
     assert!(shallow.iter().any(|e| e.is_dir && e.uri.ends_with("/sub")));
-    let deep = crate::block_on_io(store.list_entries(&dir_uri, true)).unwrap();
+    let deep = {
+        let st = store.clone();
+        let u = dir_uri.clone();
+        crate::run_io(async move { st.list_entries(&u, true).await }).unwrap()
+    };
     assert!(deep
         .iter()
         .any(|e| !e.is_dir && e.uri.ends_with("/sub/v1.metadata.json")));
 
-    crate::block_on_io(store.delete_object(&nested_uri)).unwrap();
-    let missing = crate::block_on_io(store.read_all(&nested_uri)).unwrap_err();
+    {
+        let st = store.clone();
+        let u = nested_uri.clone();
+        crate::run_io(async move { st.delete_object(&u).await }).unwrap();
+    }
+    let missing = {
+        let st = store.clone();
+        let u = nested_uri.clone();
+        crate::run_io(async move { st.read_all(&u).await }).unwrap_err()
+    };
     assert_eq!(missing.code, ErrorCode::TableNotFound);
 
     // Query-bearing HttpDirect URLs cannot be written or listed.
-    let http_err = crate::block_on_io(store.write_all(
-        "https://example.com/bucket/k?X-Amz-Signature=abc",
-        b"x".to_vec(),
-    ))
+    let http_err = crate::run_io(async move {
+        store
+            .write_all(
+                "https://example.com/bucket/k?X-Amz-Signature=abc",
+                b"x".to_vec(),
+            )
+            .await
+    })
     .unwrap_err();
     assert_eq!(http_err.code, ErrorCode::InvalidSql);
 

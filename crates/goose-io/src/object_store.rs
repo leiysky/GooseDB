@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::BufReader;
@@ -97,16 +96,25 @@ pub(crate) fn query_scan() -> goose_vector::ScanByteBudget {
         .unwrap_or_else(|_| goose_vector::ScanByteBudget::current())
 }
 
-tokio::task_local! { static IO_DEADLINE: goose_vector::QueryDeadline; }
+tokio::task_local! {
+    static IO_DEADLINE: goose_vector::QueryDeadline;
+    static IN_IO_SCOPE: ();
+}
+
+pub(crate) fn in_async_io_scope() -> bool {
+    IN_IO_SCOPE.try_with(|()| true).unwrap_or(false)
+}
 
 pub(crate) fn scope_io<F: Future>(
     deadline: goose_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current().scope(
-        goose_ir::TenantTag::current()
-            .scope(IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future))),
-    )
+    goose_ir::GlobalContext::current().scope(goose_ir::TenantTag::current().scope(
+        IN_IO_SCOPE.scope(
+            (),
+            IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future)),
+        ),
+    ))
 }
 
 pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {
@@ -156,74 +164,79 @@ pub(crate) async fn before_deadline<T>(
     }
 }
 
-/// Runs an async I/O future on `io_runtime()` (or the active multi-thread Tokio runtime via
-/// `block_in_place`), avoiding per-call OS thread creation on `spawn_blocking` / worker threads
-/// while still remaining safe on single-threaded Tokio test runtimes.
-pub fn block_on_io<F>(fut: F) -> F::Output
-where
-    F: Future + Send,
-    F::Output: Send,
-{
-    block_on_with_deadline(io_deadline(), fut)
+struct CatchUnwindFuture<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwindFuture<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
 }
 
-pub(crate) fn block_on_cleanup_io<F: Future + Send>(fut: F) -> F::Output
-where
-    F::Output: Send,
-{
-    block_on_with_deadline(goose_vector::QueryDeadline::after_ms(Some(15_000)), fut)
-}
+struct AbortTaskOnDrop(Option<tokio::task::AbortHandle>);
 
-thread_local! {
-    static IN_BLOCK_ON_IO: Cell<bool> = const { Cell::new(false) };
-}
-
-struct BlockOnIoGuard(bool);
-
-impl Drop for BlockOnIoGuard {
+impl Drop for AbortTaskOnDrop {
     fn drop(&mut self) {
-        IN_BLOCK_ON_IO.set(self.0);
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
     }
 }
 
-fn block_on_with_deadline<F: Future + Send>(
-    deadline: goose_vector::QueryDeadline,
-    fut: F,
-) -> F::Output
+/// Submits a `'static` async I/O future onto the resident `goose-io` runtime and waits
+/// synchronously via an `io_oneshot` `Condvar` receiver on the calling non-reactor thread.
+///
+/// The future is polled exclusively on `goose-io` worker threads, eliminating same-stack
+/// async-mutex re-entrancy, `tokio::task::block_in_place` thread bursts, and nested
+/// thread-local parker wakeup collisions.
+pub fn run_io<F>(fut: F) -> F::Output
 where
-    F::Output: Send,
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
 {
-    let fut = scope_io(deadline, fut);
-    let run_on_scoped_thread = move |fut| {
-        let runtime = io_runtime();
-        let join = move || {
-            std::thread::scope(|s| match s.spawn(|| runtime.block_on(fut)).join() {
-                Ok(out) => out,
-                Err(payload) => std::panic::resume_unwind(payload),
-            })
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread =>
-            {
-                tokio::task::block_in_place(join)
-            }
-            _ => join(),
-        }
-    };
-    // Avoid re-entering `block_on` on the same OS thread: Tokio's `CachedParkThread`
-    // shares a thread-local parker token, so a nested `block_on` that yields `Pending`
-    // can consume the outer future's `NOTIFIED` wakeup and stall the outer `block_on`.
-    if IN_BLOCK_ON_IO.get() {
-        return run_on_scoped_thread(fut);
-    }
-    let _guard = BlockOnIoGuard(IN_BLOCK_ON_IO.replace(true));
-    match tokio::runtime::Handle::try_current() {
-        Err(_) => io_runtime().block_on(fut),
-        Ok(handle) if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
-            tokio::task::block_in_place(|| handle.block_on(fut))
-        }
-        Ok(_) => run_on_scoped_thread(fut),
+    run_io_with_deadline(io_deadline(), fut)
+}
+
+pub(crate) fn run_cleanup_io<F>(fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    run_io_with_deadline(goose_vector::QueryDeadline::after_ms(Some(15_000)), fut)
+}
+
+fn run_io_with_deadline<F>(deadline: goose_vector::QueryDeadline, fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Fast path (`Handle::try_current().is_err()`) verifies pure synchronous threads (such as
+    // `MorselThreadPool`) in a single TLS read; when called from `tokio::task::spawn_blocking`,
+    // `Handle::try_current()` is `Ok`, so we reject `goose-io` worker threads and any future
+    // running inside an async `goose-io` scope.
+    assert!(
+        tokio::runtime::Handle::try_current().is_err()
+            || (!crate::global::is_io_runtime_thread() && !in_async_io_scope()),
+        "run_io must never be called from an async goose-io runtime thread"
+    );
+    let (tx, rx) = crate::io_channel::io_oneshot();
+    let scoped = scope_io(deadline, fut);
+    let task = io_runtime().spawn(async move {
+        let outcome = CatchUnwindFuture(Box::pin(scoped)).await;
+        tx.send(outcome);
+    });
+    let mut abort_guard = AbortTaskOnDrop(Some(task.abort_handle()));
+    let received = rx.recv_blocking();
+    abort_guard.0 = None;
+    match received {
+        Some(Ok(out)) => out,
+        Some(Err(payload)) => std::panic::resume_unwind(payload),
+        None => panic!("Async I/O task aborted before delivering oneshot result"),
     }
 }
 
@@ -1168,12 +1181,15 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len(
     footer_only: bool,
     listed_len: Option<u64>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    block_on_io(before_deadline(io_deadline(), async {
+    let store = Arc::clone(store);
+    let key = key.to_owned();
+    let deadline = io_deadline();
+    run_io(before_deadline(deadline, async move {
         let io = crate::IoGlobalContext::current();
         io.read(
             store.as_ref(),
             PARQUET_FOOTER_PREFETCH_BYTES,
-            read_parquet_footer(store, key, footer_only, listed_len, None),
+            read_parquet_footer(&store, &key, footer_only, listed_len, None),
         )
         .await
     }))
@@ -1483,9 +1499,11 @@ impl ObjectStoreChunkReader {
             return Ok(hit);
         }
         let bytes = if self.admitted {
-            admitted_range(self.store.as_ref(), &self.key, start, length)?
+            admitted_range(&self.store, &self.key, start, length)?
         } else {
-            block_on_io(self.store.get_range(&self.key, start, length))?
+            let store = Arc::clone(&self.store);
+            let key = self.key.clone();
+            run_io(async move { store.get_range(&key, start, length).await })?
         };
         validate_range_len(range, bytes.len())?;
         if let Some(chunks) = self
@@ -1545,30 +1563,35 @@ pub(crate) async fn admitted_hot_bytes_async(
 }
 
 pub(crate) fn admitted_range(
-    store: &dyn ObjectStore,
+    store: &Arc<dyn ObjectStore>,
     key: &str,
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
+    let key = key.to_owned();
     admitted_transfer(
         store,
         length as u64,
-        || store.get_range(key, start, length),
+        move |st| async move { st.get_range(&key, start, length).await },
         |bytes| bytes.len() as u64,
     )
 }
 
 /// Reads a metadata range under host admission and keeps the hot-metadata cache hint.
 pub(crate) fn admitted_metadata_range(
-    store: &dyn ObjectStore,
+    store: &Arc<dyn ObjectStore>,
     key: &str,
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
+    let key = key.to_owned();
     admitted_transfer(
         store,
         length as u64,
-        || store.get_with_hint(key, start, length, crate::CacheHint::HotMetadata),
+        move |st| async move {
+            st.get_with_hint(&key, start, length, crate::CacheHint::HotMetadata)
+                .await
+        },
         |bytes| bytes.len() as u64,
     )
 }
@@ -1576,29 +1599,37 @@ pub(crate) fn admitted_metadata_range(
 /// Reads the object length and up to `max_bytes` of its tail in one admitted request.
 /// `None` means the store has no suffix read; the caller then reads the length and a range.
 pub(crate) fn admitted_try_read_suffix(
-    store: &dyn ObjectStore,
+    store: &Arc<dyn ObjectStore>,
     key: &str,
     max_bytes: usize,
 ) -> exn::Result<Option<(u64, Bytes)>, IoError> {
+    let key = key.to_owned();
     admitted_transfer(
         store,
         max_bytes as u64,
-        || store.try_read_suffix(key, max_bytes),
+        move |st| async move { st.try_read_suffix(&key, max_bytes).await },
         |suffix| suffix.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64),
     )
 }
 
-fn admitted_transfer<T: Send, F: Future<Output = exn::Result<T, IoError>> + Send>(
-    store: &dyn ObjectStore,
+fn admitted_transfer<T, F, Fut>(
+    store: &Arc<dyn ObjectStore>,
     bytes: u64,
-    read: impl FnOnce() -> F + Send,
-    transferred: impl FnOnce(&T) -> u64 + Send,
-) -> exn::Result<T, IoError> {
-    block_on_io(before_deadline(io_deadline(), async {
+    read: F,
+    transferred: impl FnOnce(&T) -> u64 + Send + 'static,
+) -> exn::Result<T, IoError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<dyn ObjectStore>) -> Fut + Send + 'static,
+    Fut: Future<Output = exn::Result<T, IoError>> + Send + 'static,
+{
+    let store = Arc::clone(store);
+    let deadline = io_deadline();
+    run_io(before_deadline(deadline, async move {
         let io = crate::IoGlobalContext::current();
-        let mut lease = io.admit_read(store, bytes).await?;
+        let mut lease = io.admit_read(store.as_ref(), bytes).await?;
         let value =
-            crate::io_scheduler::scope_read(lease.as_mut(), &io.weighted_io, read()).await?;
+            crate::io_scheduler::scope_read(lease.as_mut(), &io.weighted_io, read(store)).await?;
         if let Some(lease) = &mut lease {
             lease.transferred(transferred(&value));
         }
@@ -1606,10 +1637,16 @@ fn admitted_transfer<T: Send, F: Future<Output = exn::Result<T, IoError>> + Send
     }))
 }
 
-pub(crate) fn admitted_file_len(store: &dyn ObjectStore, key: &str) -> exn::Result<u64, IoError> {
-    block_on_io(before_deadline(io_deadline(), async {
+pub(crate) fn admitted_file_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+) -> exn::Result<u64, IoError> {
+    let store = Arc::clone(store);
+    let key = key.to_owned();
+    let deadline = io_deadline();
+    run_io(before_deadline(deadline, async move {
         let io = crate::IoGlobalContext::current();
-        io.read(store, 0, store.file_len(key)).await
+        io.read(store.as_ref(), 0, store.file_len(&key)).await
     }))
 }
 

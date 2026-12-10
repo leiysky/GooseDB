@@ -326,11 +326,11 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
     let chunk_sz = chunk_bytes.max(1);
     let mut scanner = CsvStripeScanner::new(stripe_bytes, delimiter, options, skip_records);
     if let Some(st) = store.filter(|_| is_remote_uri(key)) {
-        let file_len = crate::object_store::admitted_file_len(st.as_ref(), key)?;
+        let file_len = crate::object_store::admitted_file_len(st, key)?;
         let mut cursor = 0u64;
         while cursor < file_len {
             let to_read = ((file_len - cursor) as usize).min(chunk_sz);
-            let bytes = crate::object_store::admitted_range(st.as_ref(), key, cursor, to_read)?;
+            let bytes = crate::object_store::admitted_range(st, key, cursor, to_read)?;
             if bytes.is_empty() {
                 break;
             }

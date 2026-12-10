@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64;
@@ -31,6 +32,14 @@ use tokio::runtime::Runtime;
 use crate::caching::CachingObjectStore;
 use crate::storage_provider::IoStorageProvider;
 use crate::HttpUrlPolicy;
+
+thread_local! {
+    static IS_IO_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_io_runtime_thread() -> bool {
+    IS_IO_RUNTIME_THREAD.get()
+}
 
 /// Shared I/O executor. A custom executor can be installed on an I/O context.
 pub struct IoRuntime(Option<Runtime>);
@@ -296,6 +305,8 @@ impl IoGlobalContext {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(global.available_parallelism().clamp(2, 8))
                     .thread_name("goose-io")
+                    .on_thread_start(|| IS_IO_RUNTIME_THREAD.set(true))
+                    .on_thread_stop(|| IS_IO_RUNTIME_THREAD.set(false))
                     .enable_all()
                     .build()
                     .expect("Failed to initialize Goose async I/O runtime");
@@ -370,8 +381,8 @@ mod tests {
         assert!(!io.take_uncertain_uploads(unknown));
     }
 
-    #[tokio::test]
-    async fn io_bridge_keeps_the_environment_on_every_poll() {
+    #[test]
+    fn io_bridge_keeps_the_environment_on_every_poll() {
         let ambient = GlobalContext::current();
         let isolated = GlobalContext::isolated()
             .env("IO_FIXTURE", "override")
@@ -379,8 +390,7 @@ mod tests {
         let task = {
             let _context = isolated.enter();
             assert_eq!(
-                crate::block_on_io(async { GlobalContext::current().env_var("IO_FIXTURE") })
-                    .as_deref(),
+                crate::run_io(async { GlobalContext::current().env_var("IO_FIXTURE") }).as_deref(),
                 Some("override")
             );
             crate::object_store::spawn_io(async {
@@ -389,17 +399,20 @@ mod tests {
             })
         };
         assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
-        assert_eq!(task.await.unwrap().as_deref(), Some("override"));
+        assert_eq!(
+            crate::run_io(async move { task.await.unwrap() }).as_deref(),
+            Some("override")
+        );
     }
 
-    #[tokio::test]
-    async fn io_bridge_restores_tenant_after_each_poll() {
+    #[test]
+    fn io_bridge_restores_tenant_after_each_poll() {
         use goose_ir::TenantTag;
         let tag = TenantTag::new("io/scope", 750).unwrap();
         let outer = TenantTag::current();
         let future = {
             let _scope = tag.enter();
-            assert_eq!(crate::block_on_io(async { TenantTag::current() }), tag);
+            assert_eq!(crate::run_io(async { TenantTag::current() }), tag);
             crate::object_store::spawn_io(async {
                 let before = TenantTag::current();
                 tokio::task::yield_now().await;
@@ -407,8 +420,21 @@ mod tests {
             })
         };
         assert_eq!(TenantTag::current(), outer);
-        assert_eq!(future.await.unwrap(), (tag.clone(), tag));
+        assert_eq!(
+            crate::run_io(async move { future.await.unwrap() }),
+            (tag.clone(), tag)
+        );
         assert_eq!(TenantTag::current(), outer);
+    }
+
+    #[test]
+    fn io_bridge_rejects_calls_from_async_runtime_threads() {
+        let join = crate::object_store::spawn_io(async { crate::run_io(async { 42_usize }) });
+        let err = crate::run_io(join);
+        assert!(
+            err.is_err(),
+            "calling run_io from an async goose-io task must panic"
+        );
     }
 
     #[test]

@@ -456,10 +456,18 @@ impl Remote {
             return Err(err.into());
         }
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
-        let (tx, rx) = asyncband::mpsc::bounded(2);
+        let bridge = std::sync::Arc::new(BodyBridge::new(2));
+        let reader_bridge = std::sync::Arc::clone(&bridge);
         let decode = tokio::task::spawn_blocking(move || {
+            struct CloseOnDrop(std::sync::Arc<BodyBridge>);
+            impl Drop for CloseOnDrop {
+                fn drop(&mut self) {
+                    self.0.close();
+                }
+            }
+            let _guard = CloseOnDrop(std::sync::Arc::clone(&reader_bridge));
             goose_io::arrow_ipc::decode_batches_from_arrow_ipc(BodyReader {
-                rx,
+                bridge: reader_bridge,
                 chunk: std::io::Cursor::new(Vec::new()),
             })
         });
@@ -468,11 +476,11 @@ impl Remote {
             .await
             .map_err(|e| CliError::transport(e.without_url().to_string()))?
         {
-            if tx.send(chunk.to_vec()).await.is_err() {
+            if !bridge.push(chunk.to_vec()).await {
                 break;
             }
         }
-        drop(tx);
+        bridge.close();
         let (schema, batches) = decode
             .await
             .map_err(|e| CliError::internal(e.to_string()))?
@@ -515,8 +523,68 @@ impl Remote {
     }
 }
 
+type BodyQueue = (
+    std::collections::VecDeque<(Vec<u8>, asyncband::semaphore::OwnedSemaphorePermit)>,
+    bool,
+);
+
+struct BodyBridge {
+    slots: std::sync::Arc<asyncband::semaphore::Semaphore>,
+    closed: asyncband::event::ManualResetEvent,
+    queue: parking_lot::Mutex<BodyQueue>,
+    ready: parking_lot::Condvar,
+}
+
+impl BodyBridge {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: std::sync::Arc::new(asyncband::semaphore::Semaphore::new(capacity)),
+            closed: asyncband::event::ManualResetEvent::new(),
+            queue: parking_lot::Mutex::new((std::collections::VecDeque::new(), false)),
+            ready: parking_lot::Condvar::new(),
+        }
+    }
+
+    async fn push(&self, chunk: Vec<u8>) -> bool {
+        let permit = tokio::select! {
+            biased;
+            () = self.closed.wait() => return false,
+            p = std::sync::Arc::clone(&self.slots).acquire_owned(1) => p,
+        };
+        let mut guard = self.queue.lock();
+        if guard.1 {
+            return false;
+        }
+        guard.0.push_back((chunk, permit));
+        drop(guard);
+        self.ready.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        self.queue.lock().1 = true;
+        self.closed.set();
+        self.ready.notify_all();
+    }
+
+    fn pop_blocking(&self) -> Option<Vec<u8>> {
+        let mut guard = self.queue.lock();
+        loop {
+            if let Some((chunk, permit)) = guard.0.pop_front() {
+                drop(guard);
+                drop(permit);
+                return Some(chunk);
+            }
+            if guard.1 {
+                return None;
+            }
+            self.ready.wait(&mut guard);
+        }
+    }
+}
+
 struct BodyReader {
-    rx: asyncband::mpsc::BoundedReceiver<Vec<u8>>,
+    bridge: std::sync::Arc<BodyBridge>,
     chunk: std::io::Cursor<Vec<u8>>,
 }
 impl io::Read for BodyReader {
@@ -529,7 +597,7 @@ impl io::Read for BodyReader {
             if n > 0 {
                 return Ok(n);
             }
-            let Ok(chunk) = tokio::runtime::Handle::current().block_on(self.rx.recv()) else {
+            let Some(chunk) = self.bridge.pop_blocking() else {
                 return Ok(0);
             };
             self.chunk = std::io::Cursor::new(chunk);

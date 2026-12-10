@@ -746,6 +746,19 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
             _ if portable_core && is_arch_specific(remaining) => {
                 Some("core crates must stay architecture-agnostic (no target_arch, std::arch, or inline asm)")
             }
+            [ident, ..]
+                if matches!(
+                    ident.text,
+                    "block_in_place" | "block_on_io" | "block_on_cleanup_io"
+                ) =>
+            {
+                Some("use channel/spawn onto goose-io (run_io / bounded channels) instead of block_in_place or block_on_io")
+            }
+            [dot, method, open, ..]
+                if library && dot.text == "." && method.text == "block_on" && open.text == "(" =>
+            {
+                Some("library crates must not call .block_on(..); submit futures to goose-io via run_io or bounded channels")
+            }
             _ => None,
         };
         if let Some(violation) = violation {
@@ -1164,5 +1177,45 @@ mod tests {
         let phrase = ["InSpIrEd", "BY"].join(" ");
         assert!(check_clean_sheet("README.md", &format!("First line\n{phrase} a design")).is_err());
         assert!(check_clean_sheet("README.md", "Goose uses columnar execution.").is_ok());
+    }
+
+    #[test]
+    fn rejects_block_in_place_and_ad_hoc_block_on_in_library_sources() {
+        for source in [
+            "fn f() { tokio::task::block_in_place(|| 1); }",
+            "use tokio::task::block_in_place;",
+            "fn f() { goose_io::block_on_io(async {}); }",
+            "fn f() { block_on_cleanup_io(async {}); }",
+        ] {
+            for path in [
+                LIB,
+                "crates/goose-io/src/object_store.rs",
+                "crates/goose-control/src/http_jobs.rs",
+                "crates/goose-cli/src/main.rs",
+            ] {
+                assert!(check_source(path, source).is_err(), "{path}: {source}");
+            }
+            assert!(check_file(LIB, source, true).is_ok(), "{source}");
+        }
+
+        for source in [
+            "fn f(rt: &tokio::runtime::Runtime) { rt.block_on(async {}); }",
+            "fn f() { tokio::runtime::Handle::current().block_on(async {}); }",
+        ] {
+            for path in [
+                LIB,
+                "crates/goose-io/src/object_store.rs",
+                "crates/goose-dataframe/src/database.rs",
+                "crates/goose-control/src/http_jobs.rs",
+            ] {
+                assert!(check_source(path, source).is_err(), "{path}: {source}");
+            }
+            assert!(
+                check_source("crates/goose-cli/src/main.rs", source).is_ok(),
+                "{source}"
+            );
+            let test_fn = format!("#[test] {source}");
+            assert!(check_source(LIB, &test_fn).is_ok(), "{test_fn}");
+        }
     }
 }

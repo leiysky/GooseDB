@@ -708,8 +708,12 @@ fn sweep_uncommitted_remote_run_objects(
     let Ok(store) = OpenDalObjectStore::from_uri(trimmed, config.credentials.clone()) else {
         return;
     };
+    let st = store.clone();
+    let scope_c = scope.clone();
     let Ok(entries) =
-        crate::object_store::block_on_cleanup_io(store.list_entries(&scope, recursive))
+        crate::object_store::run_cleanup_io(
+            async move { st.list_entries(&scope_c, recursive).await },
+        )
     else {
         return;
     };
@@ -729,7 +733,10 @@ fn sweep_uncommitted_remote_run_objects(
                 .check_write_path(&entry.uri)
                 .is_ok()
         {
-            let _ = crate::object_store::block_on_cleanup_io(store.delete_object(&entry.uri));
+            let st = store.clone();
+            let uri = entry.uri;
+            let _ =
+                crate::object_store::run_cleanup_io(async move { st.delete_object(&uri).await });
         }
     }
 }
@@ -845,7 +852,10 @@ impl Drop for DriverSinkWriter {
     fn drop(&mut self) {
         if let Some(store) = &self.remote_store {
             for uri in self.remote_uploaded_uris.drain(..).rev() {
-                let _ = crate::object_store::block_on_cleanup_io(store.delete_object(&uri));
+                let st = Arc::clone(store);
+                let _ = crate::object_store::run_cleanup_io(
+                    async move { st.delete_object(&uri).await },
+                );
             }
         }
     }
@@ -1262,10 +1272,12 @@ impl DriverSinkWriter {
             || self.single_file_target
             || (self.config.format != SinkFormat::Iceberg
                 && self.config.write_mode == SinkWriteMode::Append);
+        let st = Arc::clone(store);
+        let uri_c = uri.clone();
         if exclusive {
-            crate::block_on_io(store.write_if_not_exists(&uri, data))?;
+            crate::run_io(async move { st.write_if_not_exists(&uri_c, data).await })?;
         } else {
-            crate::block_on_io(store.write_all(&uri, data))?;
+            crate::run_io(async move { st.write_all(&uri_c, data).await })?;
         }
         self.remote_uploaded_uris.push(uri.clone());
         Ok(uri)

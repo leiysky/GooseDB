@@ -308,7 +308,9 @@ pub fn read_puffin_deletion_vector_from_store(
     content_size_in_bytes: i64,
 ) -> exn::Result<RoaringTreemap, IoError> {
     let (start, size, end) = validate_puffin_dv_bounds(content_offset, content_size_in_bytes)?;
-    let file_len = crate::block_on_io(store.file_len(key))?;
+    let st = Arc::clone(store);
+    let k = key.to_owned();
+    let file_len = crate::run_io(async move { st.file_len(&k).await })?;
     if file_len < 20 {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Truncated Puffin file",
@@ -337,23 +339,29 @@ pub fn read_puffin_deletion_vector_from_store(
         return decode_deletion_vector_v1(&all[start_u..start_u + size]);
     }
 
-    let head = crate::block_on_io(store.get_with_hint(key, 0, 4, CacheHint::HotMetadata))?;
+    let get_hot = |offset: u64, len: usize| {
+        let st = Arc::clone(store);
+        let k = key.to_owned();
+        crate::run_io(async move {
+            st.get_with_hint(&k, offset, len, CacheHint::HotMetadata)
+                .await
+        })
+    };
+    let head = get_hot(0, 4)?;
     if head.as_ref() != PUFFIN_MAGIC {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Invalid Puffin file magic",
         )));
     }
-    let tail =
-        crate::block_on_io(store.get_with_hint(key, file_len - 12, 12, CacheHint::HotMetadata))?;
+    let tail = get_hot(file_len - 12, 12)?;
     let footer_start = validate_puffin_tail(tail.as_ref(), file_len, end)?;
-    let footer_magic =
-        crate::block_on_io(store.get_with_hint(key, footer_start, 4, CacheHint::HotMetadata))?;
+    let footer_magic = get_hot(footer_start, 4)?;
     if footer_magic.as_ref() != PUFFIN_MAGIC {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Invalid Puffin footer prefix",
         )));
     }
-    let blob = crate::block_on_io(store.get_with_hint(key, start, size, CacheHint::HotMetadata))?;
+    let blob = get_hot(start, size)?;
     if blob.len() != size {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Truncated Puffin DV blob",

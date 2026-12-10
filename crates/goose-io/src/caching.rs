@@ -1667,7 +1667,7 @@ pub fn hot_reader_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> exn::Result<Box<dyn Read>, IoError> {
-    let length = crate::object_store::admitted_file_len(store.as_ref(), key)?;
+    let length = crate::object_store::admitted_file_len(store, key)?;
     Ok(Box::new(MetadataReader {
         store: Arc::clone(store),
         key: key.to_owned(),
@@ -1682,23 +1682,23 @@ pub fn hot_bytes_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> exn::Result<Bytes, IoError> {
-    crate::block_on_io(crate::object_store::before_deadline(
-        crate::object_store::io_deadline(),
-        async {
-            let io = crate::IoGlobalContext::current();
-            let mut lease = io.admit_read(store.as_ref(), 0).await?;
-            let data = crate::io_scheduler::scope_read(
-                lease.as_mut(),
-                &io.weighted_io,
-                store.read_all_with_hint(key, CacheHint::HotMetadata),
-            )
-            .await?;
-            if let Some(lease) = &mut lease {
-                lease.transferred(data.len() as u64);
-            }
-            Ok(data)
-        },
-    ))
+    let store = Arc::clone(store);
+    let key = key.to_owned();
+    let deadline = crate::object_store::io_deadline();
+    crate::run_io(crate::object_store::before_deadline(deadline, async move {
+        let io = crate::IoGlobalContext::current();
+        let mut lease = io.admit_read(store.as_ref(), 0).await?;
+        let data = crate::io_scheduler::scope_read(
+            lease.as_mut(),
+            &io.weighted_io,
+            store.read_all_with_hint(&key, CacheHint::HotMetadata),
+        )
+        .await?;
+        if let Some(lease) = &mut lease {
+            lease.transferred(data.len() as u64);
+        }
+        Ok(data)
+    }))
 }
 struct MetadataReader {
     store: Arc<dyn ObjectStore>,
@@ -1715,20 +1715,21 @@ impl Read for MetadataReader {
         }
         if self.bytes.is_empty() {
             let n = (self.length - self.pos).min(self.block as u64) as usize;
-            self.bytes = crate::block_on_io(crate::object_store::before_deadline(
-                crate::object_store::io_deadline(),
-                async {
+            let store = Arc::clone(&self.store);
+            let key = self.key.clone();
+            let pos = self.pos;
+            let deadline = crate::object_store::io_deadline();
+            self.bytes =
+                crate::run_io(crate::object_store::before_deadline(deadline, async move {
                     let io = crate::IoGlobalContext::current();
                     io.read(
-                        self.store.as_ref(),
+                        store.as_ref(),
                         n as u64,
-                        self.store
-                            .get_with_hint(&self.key, self.pos, n, CacheHint::HotMetadata),
+                        store.get_with_hint(&key, pos, n, CacheHint::HotMetadata),
                     )
                     .await
-                },
-            ))
-            .map_err(|error| std::io::Error::other((*error).clone()))?;
+                }))
+                .map_err(|error| std::io::Error::other((*error).clone()))?;
         }
         let n = out.len().min(self.bytes.len());
         out[..n].copy_from_slice(&self.bytes.split_to(n));
@@ -1984,7 +1985,7 @@ mod tests {
         let credentials = crate::credentials::StorageCredentials::default()
             .with_location_policy(crate::LocationPolicy::confined(Vec::new()));
         let store = crate::open_store_for_location("values", credentials).unwrap();
-        let error = crate::block_on_io(store.file_len("values")).unwrap_err();
+        let error = crate::run_io(async move { store.file_len("values").await }).unwrap_err();
         assert_eq!(error.code, ErrorCode::AccessDenied);
     }
 

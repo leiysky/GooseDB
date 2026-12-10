@@ -855,7 +855,7 @@ pub(crate) fn read_snapshot_manifest_at(
             // length, which can land on an Avro block boundary and leave a valid
             // prefix; the entry counts in the list are checked below, so a truncated
             // manifest is reported instead of silently losing entries.
-            let bytes = crate::object_store::admitted_range(store.as_ref(), key, 0, size)?;
+            let bytes = crate::object_store::admitted_range(store, key, 0, size)?;
             if bytes.len() != size {
                 exn::bail!(IoError::data_corruption(format!(
                     "Iceberg manifest {key} is {} bytes, but the manifest list records {size}",

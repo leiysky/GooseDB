@@ -222,7 +222,9 @@ impl IcebergTableWriter {
                 |rel, bytes| {
                     let uri = child_uri(&meta_loc, rel);
                     let len = bytes.len() as i64;
-                    crate::block_on_io(store.write_all(&uri, bytes))?;
+                    let store = store.clone();
+                    let uri_for_write = uri.clone();
+                    crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
                     attempt_artifacts.push(uri);
                     Ok(len)
                 },
@@ -332,7 +334,11 @@ fn upload_staged_files<'a>(
         let file_len = bytes.len() as i64;
         let data_rel = format!("data/commit-{upload_id}/{}", sf.relative_name);
         let data_uri = child_uri(base_uri, &data_rel);
-        crate::block_on_io(store.write_all(&data_uri, bytes))?;
+        {
+            let store = store.clone();
+            let uri_for_write = data_uri.clone();
+            crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
+        }
         artifacts.push(data_uri.clone());
         committed_files.push(PathBuf::from(&data_uri));
         uploaded_files.push(UploadedStagedFile {

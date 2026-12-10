@@ -357,7 +357,10 @@ where
                     }
                 };
                 let recursive = rel_pat.contains("**") || rel_pat.contains('/');
-                let entries = crate::block_on_io(store.list_entries(&root, recursive))?;
+                let store_c = store.clone();
+                let root_c = root.clone();
+                let entries =
+                    crate::run_io(async move { store_c.list_entries(&root_c, recursive).await })?;
                 let prefix = format!("{}/", root.trim_end_matches('/'));
                 let mut matched = Vec::new();
                 for entry in entries {
@@ -407,7 +410,10 @@ where
                             opendal_cache.as_ref().unwrap()
                         }
                     };
-                    let entries = crate::block_on_io(store.list_entries(loc, true))?;
+                    let store_c = store.clone();
+                    let loc_c = loc.clone();
+                    let entries =
+                        crate::run_io(async move { store_c.list_entries(&loc_c, true).await })?;
                     let root = crate::canonicalize_remote_uri(loc)?;
                     let prefix = format!("{}/", root.trim_end_matches('/'));
                     let mut listed = Vec::new();

@@ -63,12 +63,11 @@ impl Write for ChunkWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = buf.len().min(64 * 1024);
         if n > 0 {
-            tokio::runtime::Handle::current()
-                .block_on(
-                    self.0
-                        .send(Ok(crate::jobs::live::ResultChunk::Data(buf[..n].to_vec()))),
-                )
-                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            crate::jobs::live::blocking_send_packet(
+                &tokio::runtime::Handle::current(),
+                &self.0,
+                Ok(crate::jobs::live::ResultChunk::Data(buf[..n].to_vec())),
+            )?;
         }
         Ok(n)
     }
@@ -111,7 +110,11 @@ where
             Ok(Err(e)) => std::io::Error::other(e),
             Err(_) => std::io::Error::other("Result encoder panicked"),
         };
-        let _ = tokio::runtime::Handle::current().block_on(send.send(Err(error)));
+        let _ = crate::jobs::live::blocking_send_packet(
+            &tokio::runtime::Handle::current(),
+            &send,
+            Err(error),
+        );
     });
     recv
 }

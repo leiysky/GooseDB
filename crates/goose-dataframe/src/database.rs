@@ -225,13 +225,14 @@ impl Database {
             if dir.as_os_str().is_empty() || (dir.exists() && !dir.is_dir()) {
                 exn::bail!(DataFrameError::invalid_sql("cache_dir must be a directory"));
             }
-            let cache = goose_io::block_on_io(CachingObjectStore::open(
-                dir,
-                &settings,
-                Arc::new(LocalFileStore::with_policy(
-                    ctx.location_policy().local.clone(),
-                )),
-            ))
+            let dir_owned = dir.clone();
+            let settings_owned = settings.clone();
+            let inner_store: Arc<dyn goose_io::ObjectStore> = Arc::new(
+                LocalFileStore::with_policy(ctx.location_policy().local.clone()),
+            );
+            let cache = goose_io::run_io(async move {
+                CachingObjectStore::open(&dir_owned, &settings_owned, inner_store).await
+            })
             .map_err(DataFrameError::from_io)?;
             install_process_cache(Arc::new(cache)).map_err(DataFrameError::from_io)?;
         }
@@ -305,7 +306,7 @@ impl Drop for Database {
     fn drop(&mut self) {
         if self.owns_cache {
             let _scope = self.global.enter();
-            let _ = goose_io::block_on_io(close_process_cache());
+            let _ = goose_io::run_io(close_process_cache());
         }
     }
 }

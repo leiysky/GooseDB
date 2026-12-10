@@ -309,21 +309,29 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(2000)).enter();
     let path = std::env::temp_dir().join(crate::new_run_id());
     std::fs::write(&path, b"abcdefghijklmnop").unwrap();
-    let store = Forward(crate::OpenDalObjectStore::new());
+    let store = Arc::new(Forward(crate::OpenDalObjectStore::new()));
     let ranges = [ByteRange::new(0, 2), ByteRange::new(10, 2)];
-    let data = block_on_io(io.read(
-        &store,
-        4,
-        store.get_ranges_coalesced(
-            path.to_str().unwrap(),
-            &ranges,
-            CoalesceOptions {
-                max_gap_bytes: 0,
-                ..Default::default()
-            },
-        ),
-    ))
-    .unwrap();
+    let data = {
+        let io = Arc::clone(&io);
+        let store = Arc::clone(&store);
+        let key = path.to_str().unwrap().to_owned();
+        run_io(async move {
+            io.read(
+                store.as_ref(),
+                4,
+                store.get_ranges_coalesced(
+                    &key,
+                    &ranges,
+                    CoalesceOptions {
+                        max_gap_bytes: 0,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+        })
+        .unwrap()
+    };
     assert_eq!(data, [Bytes::from_static(b"ab"), Bytes::from_static(b"kl")]);
     assert_eq!(store.0.metrics().unwrap().snapshot().get_requests, 2);
     assert_eq!(
@@ -936,7 +944,7 @@ fn staged_interleaved_pipeline_starts_stage2_before_slow_stage1_finishes() {
 
     let ctx = (Arc::clone(&release_slow), Arc::clone(&stage2_started));
     meta_pipeline::run_staged_interleaved_pipeline(
-        &ctx,
+        ctx,
         vec![Job::FastManifest, Job::SlowManifest],
         Vec::new(),
         16,
@@ -993,61 +1001,38 @@ fn staged_interleaved_pipeline_starts_stage2_before_slow_stage1_finishes() {
 }
 
 #[test]
-fn nested_block_on_io_preserves_outer_parker_wakeup() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::mpsc;
-    use std::task::Context;
-    use std::task::Poll;
-
-    struct NestedBlockOnFuture {
-        polled: bool,
-        completed: Arc<AtomicBool>,
-    }
-
-    impl Future for NestedBlockOnFuture {
-        type Output = usize;
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if self.completed.load(Ordering::Acquire) {
-                return Poll::Ready(42);
-            }
-            if !self.polled {
-                self.polled = true;
-                let waker = cx.waker().clone();
-                let completed = Arc::clone(&self.completed);
-                let (woke_tx, woke_rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    completed.store(true, Ordering::Release);
-                    waker.wake();
-                    let _ = woke_tx.send(());
-                });
-                // Ensure the outer `CURRENT_PARKER` token is set to NOTIFIED BEFORE
-                // the nested `block_on_io` runs on this same OS thread.
-                woke_rx.recv().unwrap();
-                let inner = block_on_io(async {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    7usize
-                });
-                assert_eq!(inner, 7);
-            }
-            Poll::Pending
-        }
-    }
-
-    let (done_tx, done_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let out = block_on_io(NestedBlockOnFuture {
-            polled: false,
-            completed: Arc::new(AtomicBool::new(false)),
-        });
-        let _ = done_tx.send(out);
+fn run_io_polls_exclusively_on_goose_io_threads_and_propagates_panics() {
+    assert!(!crate::global::is_io_runtime_thread());
+    let caller_id = std::thread::current().id();
+    let (polled_on_io, worker_id) = run_io(async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        (
+            crate::global::is_io_runtime_thread(),
+            std::thread::current().id(),
+        )
     });
+    assert!(polled_on_io, "run_io future must poll on a goose-io thread");
+    assert_ne!(caller_id, worker_id);
 
-    assert_eq!(
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("nested block_on_io must not steal outer parker wakeup"),
-        42
+    let panic_err = std::panic::catch_unwind(|| {
+        run_io(async {
+            panic!("boom inside async io future");
+        });
+    })
+    .expect_err("panic inside run_io future must unwind on the sync caller");
+    let msg = panic_err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic_err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(msg.contains("boom inside async io future"), "got {msg:?}");
+}
+
+#[test]
+fn run_io_rejects_nested_calls_from_inside_async_io_futures() {
+    let nested = std::panic::catch_unwind(|| run_io(async { run_io(async { 7usize }) }));
+    assert!(
+        nested.is_err(),
+        "calling run_io from inside a goose-io future must fail fast instead of re-entering"
     );
 }

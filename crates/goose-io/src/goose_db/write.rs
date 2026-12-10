@@ -68,7 +68,7 @@ use super::DATA_START;
 use super::FRAGMENT_TABLE;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::credentials::StorageCredentials;
-use crate::object_store::block_on_io;
+use crate::object_store::run_io;
 use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
 use crate::sink::SinkWriteMode;
@@ -969,10 +969,17 @@ pub(super) fn publish_remote_drop(
     key: &str,
     name: &str,
 ) -> Result<(), IoError> {
-    let etag = block_on_io(store.write_etag(key))?;
+    let st = store.clone();
+    let k = key.to_owned();
+    let etag = run_io(async move { st.write_etag(&k).await })?;
     let old = etag
         .as_ref()
-        .map(|tag| block_on_io(store.read_if_match(key, tag)))
+        .map(|tag| {
+            let st = store.clone();
+            let k = key.to_owned();
+            let tag = tag.clone();
+            run_io(async move { st.read_if_match(&k, &tag).await })
+        })
         .transpose()?;
     let data = edit_remote_bytes(old, |_out, existing| {
         let Some(read) = existing else {
@@ -1001,9 +1008,11 @@ pub(super) fn publish_remote_drop(
             };
         Ok((payload, generation))
     })?;
+    let st = store.clone();
+    let k = key.to_owned();
     match etag {
-        Some(tag) => block_on_io(store.write_if_match(key, &tag, data)),
-        None => block_on_io(store.write_if_not_exists(key, data)),
+        Some(tag) => run_io(async move { st.write_if_match(&k, &tag, data).await }),
+        None => run_io(async move { st.write_if_not_exists(&k, data).await }),
     }
 }
 
@@ -1018,10 +1027,17 @@ pub(crate) fn commit_goose_remote(
 ) -> Result<(), IoError> {
     let store = Arc::new(OpenDalObjectStore::from_uri(key, credentials)?);
     let reader = LocationReader::Remote(store.clone());
-    let etag = block_on_io(store.write_etag(key))?;
+    let st = Arc::clone(&store);
+    let k = key.to_owned();
+    let etag = run_io(async move { st.write_etag(&k).await })?;
     let old = etag
         .as_ref()
-        .map(|tag| block_on_io(store.read_if_match(key, tag)))
+        .map(|tag| {
+            let st = Arc::clone(&store);
+            let k = key.to_owned();
+            let tag = tag.clone();
+            run_io(async move { st.read_if_match(&k, &tag).await })
+        })
         .transpose()?;
     let result = edit_remote_bytes(old, |out, existing| {
         if let Some(read) = existing {
@@ -1124,15 +1140,21 @@ pub(crate) fn commit_goose_remote(
             Ok((encode_snapshot_fb(&catalog)?, 1))
         }
     })
-    .and_then(|data| match etag {
-        Some(tag) => block_on_io(store.write_if_match(key, &tag, data)),
-        None => block_on_io(store.write_if_not_exists(key, data)),
+    .and_then(|data| {
+        let st = Arc::clone(&store);
+        let k = key.to_owned();
+        match etag {
+            Some(tag) => run_io(async move { st.write_if_match(&k, &tag, data).await }),
+            None => run_io(async move { st.write_if_not_exists(&k, data).await }),
+        }
     });
     for uri in fragments
         .iter()
         .filter_map(|part| part.remote_uri.as_deref())
     {
-        let _ = crate::object_store::block_on_cleanup_io(store.delete_object(uri));
+        let st = Arc::clone(&store);
+        let uri = uri.to_owned();
+        let _ = crate::object_store::run_cleanup_io(async move { st.delete_object(&uri).await });
     }
     result
 }

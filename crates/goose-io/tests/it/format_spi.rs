@@ -23,10 +23,10 @@ use bcol::dataset;
 use bcol::encode_file;
 use bcol::BcolDriver;
 use bcol::BcolSource;
-use goose_io::block_on_io;
 use goose_io::credentials::StorageCredentials;
 use goose_io::open_any_location_with_registry;
 use goose_io::open_with_format;
+use goose_io::run_io;
 use goose_io::FormatRegistry;
 use goose_io::HttpUrlPolicy;
 use goose_io::LocationPolicy;
@@ -242,14 +242,13 @@ fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
     };
     let location = path.to_str().unwrap();
     let open = || {
-        let cache = Arc::new(
-            block_on_io(CachingObjectStore::open(
-                &dir.join("cache"),
-                &settings,
-                inner.clone(),
-            ))
-            .unwrap(),
-        );
+        let cache = Arc::new({
+            let cache_dir = dir.join("cache");
+            let settings = settings.clone();
+            let inner = inner.clone();
+            run_io(async move { CachingObjectStore::open(&cache_dir, &settings, inner).await })
+                .unwrap()
+        });
         let reader = CachedObjectReader::new(cache.clone(), location);
         let table = BcolSource::open(
             "table",
@@ -291,7 +290,10 @@ fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
     assert_eq!(inner.metrics().unwrap().snapshot().get_requests, requests);
     // The immediate reread can share a completed flight while its disk write is pending.
     drop((table, reader));
-    block_on_io(cache.close_warm()).unwrap();
+    {
+        let c = cache.clone();
+        run_io(async move { c.close_warm().await }).unwrap();
+    }
     drop(cache);
     let (warm, _, table) = open();
     let hits = warm.stats().unwrap().l2_hits;
@@ -299,7 +301,7 @@ fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
     assert_eq!(inner.metrics().unwrap().snapshot().get_requests, requests);
     assert!(warm.stats().unwrap().l2_hits > hits);
     drop(table);
-    block_on_io(warm.close_warm()).unwrap();
+    run_io(async move { warm.close_warm().await }).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -365,19 +367,24 @@ async fn direct_http_custom_extension_and_magic_do_not_list() {
         }
     });
 
-    let registry = FormatRegistry::default();
-    registry.register(Arc::new(BcolDriver::default())).unwrap();
-    for path in ["/file.bcol", "/opaque?fixture=only"] {
-        let uri = format!("http://{addr}{path}");
-        let source =
-            open_any_location_with_registry("bcol", &uri, Default::default(), &registry).unwrap();
-        assert_eq!(
-            source
-                .estimated_row_count()
-                .map(goose_ir::stats::Estimate::costing_value),
-            Some(10)
-        );
-    }
+    tokio::task::spawn_blocking(move || {
+        let registry = FormatRegistry::default();
+        registry.register(Arc::new(BcolDriver::default())).unwrap();
+        for path in ["/file.bcol", "/opaque?fixture=only"] {
+            let uri = format!("http://{addr}{path}");
+            let source =
+                open_any_location_with_registry("bcol", &uri, Default::default(), &registry)
+                    .unwrap();
+            assert_eq!(
+                source
+                    .estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value),
+                Some(10)
+            );
+        }
+    })
+    .await
+    .unwrap();
     let requests = requests.lock().unwrap();
     assert!(requests
         .iter()
@@ -517,9 +524,13 @@ fn remote_custom_commit_and_opendal_store_enforce_write_and_staging_confinement(
 
     let store = OpenDalObjectStore::from_uri(sibling.to_str().unwrap(), creds).unwrap();
     for path in [&outside_file, &canonical_root] {
+        let p = path.to_str().unwrap().to_owned();
+        let st1 = store.clone();
+        let p1 = p.clone();
+        let st2 = store.clone();
         for result in [
-            block_on_io(store.write_all(path.to_str().unwrap(), b"overwrite".to_vec())),
-            block_on_io(store.delete_object(path.to_str().unwrap())),
+            run_io(async move { st1.write_all(&p1, b"overwrite".to_vec()).await }),
+            run_io(async move { st2.delete_object(&p).await }),
         ] {
             assert_eq!(result.unwrap_err().code, ErrorCode::AccessDenied);
         }

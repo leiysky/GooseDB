@@ -292,8 +292,12 @@ fn expire_snapshots_with_backend(
                 if kept_keys.contains(&key) || !key.starts_with(&prefix) {
                     continue;
                 }
-                let sz = crate::block_on_io(obj_store.file_len(&key)).unwrap_or(0);
-                if crate::block_on_io(store.delete_object(&key)).is_ok() {
+                let obj = Arc::clone(obj_store);
+                let k1 = key.clone();
+                let sz = crate::run_io(async move { obj.file_len(&k1).await }).unwrap_or(0);
+                let st = Arc::clone(store);
+                let k2 = key.clone();
+                if crate::run_io(async move { st.delete_object(&k2).await }).is_ok() {
                     files_deleted += 1;
                     bytes_freed = bytes_freed.saturating_add(sz);
                 }
@@ -481,7 +485,8 @@ pub fn remove_orphan_files_location(
     let mut all_entries = Vec::new();
     for sub in ["data", "metadata"] {
         let sub_uri = child_uri(&metadata.location, sub);
-        match crate::block_on_io(store.list_entries(&sub_uri, true)) {
+        let st = Arc::clone(store);
+        match crate::run_io(async move { st.list_entries(&sub_uri, true).await }) {
             Ok(entries) => all_entries.extend(entries),
             Err(error) if sub == "data" && error.code == goose_ir::ErrorCode::TableNotFound => {}
             Err(error) => return Err(error),
@@ -502,7 +507,11 @@ pub fn remove_orphan_files_location(
         }
         orphan_paths.push(entry.uri.clone());
         bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
-        if !dry_run && crate::block_on_io(store.delete_object(&entry.uri)).is_ok() {
+        if !dry_run && {
+            let st = Arc::clone(store);
+            let uri = entry.uri;
+            crate::run_io(async move { st.delete_object(&uri).await }).is_ok()
+        } {
             orphan_files_deleted += 1;
         }
     }

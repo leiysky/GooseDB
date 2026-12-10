@@ -19,13 +19,13 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::sync::OnceLock;
 
-use asyncband::mutex::Mutex;
 use datasketches::common::NumStdDev;
 use datasketches::theta::CompactThetaSketch;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_ir::ColumnStatistics;
 use goose_ir::ErrorCode;
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use self::ReadError::Ignored;
@@ -92,13 +92,16 @@ impl SnapshotStatistics {
             return Ok(());
         }
         check_cancelled()?;
-        let _guard = match self.preparing.try_lock() {
-            Some(guard) => guard,
-            None => crate::block_on_io(crate::object_store::query_read(
-                &goose_vector::ScanByteBudget::current(),
-                crate::object_store::io_deadline(),
-                async { Ok(self.preparing.lock().await) },
-            ))?,
+        let _guard = loop {
+            check_cancelled()?;
+            let wait = crate::object_store::io_deadline()
+                .remaining_ms()
+                .map_or(std::time::Duration::from_millis(10), |ms| {
+                    std::time::Duration::from_millis(ms.min(10))
+                });
+            if let Some(guard) = self.preparing.try_lock_for(wait) {
+                break guard;
+            }
         };
         if self.get().is_some() {
             return Ok(());
@@ -194,7 +197,7 @@ fn read_range(
     }
     check_cancelled()?;
     if let Some(store) = &table.store {
-        let bytes = crate::object_store::admitted_range(store.as_ref(), key, offset, len)?;
+        let bytes = crate::object_store::admitted_range(store, key, offset, len)?;
         return if bytes.len() == len {
             Ok(bytes)
         } else {

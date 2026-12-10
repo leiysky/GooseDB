@@ -276,8 +276,10 @@ impl MountSpec {
                 IoError::auth_required("Delegated authentication requires a caller identity")
             })?;
             crate::delegation::secure_url(endpoint, self.http_policy)?;
+            let mount = self.clone();
+            let identity_owned = identity.clone();
             client = client.with_delegated_bearer(
-                crate::block_on_io(self.delegated_token(identity))?,
+                crate::run_io(async move { mount.delegated_token(&identity_owned).await })?,
                 identity.expires,
             );
         } else {

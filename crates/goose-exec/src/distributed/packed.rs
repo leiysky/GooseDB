@@ -61,6 +61,14 @@ pub(super) fn read_workspace(len: usize) -> usize {
     }
 }
 
+pub(super) fn segment_id(job: u64, run: ChunkRun) -> ShuffleSegmentId {
+    id(job, run)
+}
+
+pub(super) fn index_prefix_budget(pool: &Arc<MemoryPool>) -> usize {
+    INDEX_PREFIX_BYTES.min(pool.available_bytes().max(HEADER))
+}
+
 fn id(job: u64, run: ChunkRun) -> ShuffleSegmentId {
     ShuffleSegmentId {
         job,
@@ -365,6 +373,7 @@ pub(super) struct Segment {
 }
 
 impl Segment {
+    #[cfg(test)]
     pub(super) fn open(
         store: &Arc<dyn ShuffleStore>,
         job: u64,
@@ -372,10 +381,22 @@ impl Segment {
         pool: &Arc<MemoryPool>,
     ) -> exn::Result<Self, ExecError> {
         let id = id(job, run);
-        let prefix_bytes = INDEX_PREFIX_BYTES.min(pool.available_bytes().max(HEADER));
-        let (index_bytes, mut prefix) = store
+        let prefix_bytes = index_prefix_budget(pool);
+        let prefetched = store
             .segment_index_prefix(id, prefix_bytes)
             .map_err(ExecError::from_io)?;
+        Self::open_with_prefix(store, job, run, pool, prefetched)
+    }
+
+    pub(super) fn open_with_prefix(
+        store: &Arc<dyn ShuffleStore>,
+        job: u64,
+        run: ChunkRun,
+        pool: &Arc<MemoryPool>,
+        prefetched: (u64, Vec<u8>),
+    ) -> exn::Result<Self, ExecError> {
+        let id = id(job, run);
+        let (index_bytes, mut prefix) = prefetched;
         let size = usize::try_from(index_bytes).map_err(|_| corrupt())?;
         if size < HEADER {
             return Err(corrupt());
@@ -427,6 +448,15 @@ impl Segment {
             index_bytes,
             index,
         })
+    }
+    pub(super) fn id(&self) -> ShuffleSegmentId {
+        self.id
+    }
+    pub(super) fn store(&self) -> &Arc<dyn ShuffleStore> {
+        &self.store
+    }
+    pub(super) fn request_observer(&self) -> Option<goose_vector::source::ShuffleRequestObserver> {
+        self.store.request_observer()
     }
     pub(super) fn coalesce_gap_bytes(&self) -> u64 {
         self.store.segment_coalesce_gap_bytes() as u64
@@ -501,7 +531,7 @@ impl Segment {
     pub(super) fn read_charged(
         &self,
         ranges: &[Range<u64>],
-        mut reservation: MemoryReservation,
+        reservation: MemoryReservation,
     ) -> exn::Result<Vec<ChunkPayload>, ExecError> {
         let start = ranges[0].start;
         let len = usize::try_from(ranges.last().unwrap().end - start).map_err(|_| corrupt())?;
@@ -524,6 +554,19 @@ impl Segment {
             return Err(corrupt());
         }
         self.store.record_coalesced_ranges(ranges.len() - 1);
+        self.finish_prefetched_read(ranges, bytes, reservation)
+    }
+    pub(super) fn finish_prefetched_read(
+        &self,
+        ranges: &[Range<u64>],
+        bytes: Vec<u8>,
+        mut reservation: MemoryReservation,
+    ) -> exn::Result<Vec<ChunkPayload>, ExecError> {
+        let start = ranges[0].start;
+        let len = usize::try_from(ranges.last().unwrap().end - start).map_err(|_| corrupt())?;
+        if bytes.len() != len {
+            return Err(corrupt());
+        }
         reservation.shrink(read_workspace(len) - len);
         let data = Arc::new(OwnedBytes {
             bytes,

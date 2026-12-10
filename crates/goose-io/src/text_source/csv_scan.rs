@@ -307,7 +307,7 @@ impl CsvFile {
             } else {
                 let store = store.ok_or_else(|| IoError::internal("Missing CSV object store"))?;
                 let bytes = crate::object_store::admitted_range(
-                    store.as_ref(),
+                    store,
                     &self.template.file_key,
                     offset,
                     request,

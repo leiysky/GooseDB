@@ -63,7 +63,8 @@ pub fn delete_location_directory(
     }
     if crate::is_remote_uri(location) {
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
-        crate::block_on_io(store.delete_prefix(location))?;
+        let loc = location.to_owned();
+        crate::run_io(async move { store.delete_prefix(&loc).await })?;
         return Ok(());
     }
     let path = crate::local_path_from_location(location)?;
@@ -96,7 +97,9 @@ pub fn delete_location_files(
                 )?);
             }
             if let Some(ref st) = remote_store {
-                match crate::block_on_io(st.delete_object(loc)) {
+                let st = st.clone();
+                let loc_owned = loc.clone();
+                match crate::run_io(async move { st.delete_object(&loc_owned).await }) {
                     Ok(()) => {}
                     Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
                     Err(e) => return Err(e),

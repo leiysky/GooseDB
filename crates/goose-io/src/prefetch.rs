@@ -227,6 +227,7 @@ struct MorselPrefetchHubInner {
     planned_bytes: AtomicU64,
     slots: Vec<RgSlot>,
     cancelled: AtomicBool,
+    speculative_stopped: AtomicBool,
     window_sem: Arc<Semaphore>,
     byte_sem: Arc<Semaphore>,
     byte_unit: usize,
@@ -263,13 +264,28 @@ impl MorselPrefetchHubInner {
         bytes.div_ceil(self.byte_unit).clamp(1, self.byte_cap)
     }
 
+    fn is_armed(&self) -> bool {
+        self.driver_handle.get().is_some()
+    }
+
+    fn stop_speculative(&self) {
+        if !self.speculative_stopped.swap(true, Ordering::AcqRel) {
+            if let Some(h) = self.driver_handle.get() {
+                h.abort();
+            }
+        }
+    }
+
     fn start_slot(
         self: &Arc<Self>,
         slot_id: usize,
         state: &mut SlotState,
         permits: Option<SlotPermits>,
     ) {
-        if !matches!(state, SlotState::Pending) || self.cancelled.load(Ordering::Acquire) {
+        if !matches!(state, SlotState::Pending)
+            || self.cancelled.load(Ordering::Acquire)
+            || (permits.is_some() && self.speculative_stopped.load(Ordering::Acquire))
+        {
             return;
         }
 
@@ -541,6 +557,7 @@ impl MorselPrefetchHub {
             plans,
             slots,
             cancelled: AtomicBool::new(false),
+            speculative_stopped: AtomicBool::new(false),
             window_sem: Arc::new(Semaphore::new(window_cap)),
             byte_sem: Arc::new(Semaphore::new(byte_cap)),
             byte_unit,
@@ -576,7 +593,9 @@ impl MorselPrefetchHub {
                     let bytes = Arc::clone(&driver_inner.byte_sem)
                         .acquire_owned(byte_permits)
                         .await;
-                    if driver_inner.cancelled.load(Ordering::Acquire) {
+                    if driver_inner.cancelled.load(Ordering::Acquire)
+                        || driver_inner.speculative_stopped.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     let mut state = slot.state.lock();
@@ -597,6 +616,7 @@ impl MorselPrefetchHub {
         Arc::new(PrefetchMorselTicket {
             hub: Arc::clone(self),
             slot_id,
+            touched: AtomicBool::new(false),
             released: AtomicBool::new(false),
         })
     }
@@ -621,9 +641,7 @@ impl MorselPrefetchHub {
 impl Drop for MorselPrefetchHub {
     fn drop(&mut self) {
         self.inner.cancelled.store(true, Ordering::Release);
-        if let Some(h) = self.inner.driver_handle.get() {
-            h.abort();
-        }
+        self.inner.stop_speculative();
         for slot in &self.inner.slots {
             slot.retire();
         }
@@ -636,6 +654,7 @@ impl Drop for MorselPrefetchHub {
 pub struct PrefetchMorselTicket {
     hub: Arc<MorselPrefetchHub>,
     slot_id: usize,
+    touched: AtomicBool,
     released: AtomicBool,
 }
 
@@ -651,11 +670,13 @@ impl fmt::Debug for PrefetchMorselTicket {
 impl PrefetchMorselTicket {
     /// Late column reads belong to the same scan as the prefetched predicate ranges.
     pub(crate) fn planned_bytes(&self) -> u64 {
+        self.touched.store(true, Ordering::Release);
         self.arm();
         self.hub.inner.planned_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) fn arm(&self) {
+        self.touched.store(true, Ordering::Release);
         self.hub.arm();
     }
 
@@ -674,10 +695,12 @@ impl PrefetchMorselTicket {
     }
 
     pub fn get_chunks(&self) -> exn::Result<Arc<HashMap<usize, ColumnChunkSlice>>, IoError> {
+        self.touched.store(true, Ordering::Release);
         self.hub.get_slot_chunks(self.slot_id)
     }
 
     pub(crate) fn try_get_chunks(&self) -> exn::Result<Option<Arc<Chunks>>, IoError> {
+        self.touched.store(true, Ordering::Release);
         self.arm();
         self.hub.inner.get_slot_blocking(self.slot_id)
     }
@@ -687,6 +710,7 @@ impl PrefetchMorselTicket {
         bytes: u64,
         read: impl Future<Output = exn::Result<T, IoError>>,
     ) -> exn::Result<T, IoError> {
+        self.touched.store(true, Ordering::Release);
         let inner = &self.hub.inner;
         crate::object_store::before_deadline(inner.deadline, async {
             let _scan_permit = inner.io_sem.acquire(1).await;
@@ -696,6 +720,7 @@ impl PrefetchMorselTicket {
     }
 
     pub fn release(&self) {
+        self.touched.store(true, Ordering::Release);
         if !self.released.swap(true, Ordering::AcqRel) {
             self.hub.release_slot(self.slot_id);
         }
@@ -704,7 +729,16 @@ impl PrefetchMorselTicket {
 
 impl Drop for PrefetchMorselTicket {
     fn drop(&mut self) {
-        self.release();
+        if !self.released.swap(true, Ordering::AcqRel) {
+            // If an untouched ticket drops after the scan has already armed lookahead
+            // (e.g. `Vec<IoMorsel>::drop` in forward order on `LIMIT` early exit),
+            // stop speculative lookahead *before* retiring this slot's window permit
+            // so the background driver cannot race to launch later row-group GETs.
+            if !self.touched.load(Ordering::Acquire) && self.hub.inner.is_armed() {
+                self.hub.inner.stop_speculative();
+            }
+            self.hub.release_slot(self.slot_id);
+        }
     }
 }
 
@@ -1073,5 +1107,59 @@ mod tests {
         drop(chunks);
         drop(hub);
         assert_eq!(budget.prefetch_resident_bytes(), 0);
+    }
+
+    #[test]
+    fn forward_drop_of_untouched_tickets_cancels_lookahead_immediately() {
+        let (started_tx, started) = channel();
+        let (finished_tx, _finished) = channel();
+        let store = Arc::new(ObservedStore {
+            started: started_tx,
+            finished: finished_tx,
+            first_gate: Semaphore::new(1),
+            panic_first: false,
+        });
+        let ten_plans: Vec<RgPrefetchPlan> = (0..10)
+            .map(|start| RgPrefetchPlan {
+                file_key: "limit.parquet".to_owned(),
+                file_len: 1024,
+                cols: vec![(0, start, 1)],
+                morsel_count: 1,
+            })
+            .collect();
+        let hub = MorselPrefetchHub::new_deferred(
+            store,
+            ObjectStoreScanOptions {
+                io_concurrency: 2,
+                prefetch_morsels: 2,
+                ..Default::default()
+            },
+            ten_plans,
+        );
+        let tickets: Vec<_> = (0..10).map(|i| hub.new_ticket(i)).collect();
+        drop(hub);
+
+        // Consume and explicitly release ticket 0 (allowing lookahead up to slots 0, 1, 2).
+        let wait = Duration::from_secs(2);
+        assert!(tickets[0].get_chunks().unwrap().contains_key(&0));
+        tickets[0].release();
+        let mut initial: Vec<u64> = (0..3)
+            .map(|_| started.recv_timeout(wait).unwrap())
+            .collect();
+        initial.sort_unstable();
+        assert_eq!(initial, vec![0, 1, 2]);
+
+        // Simulate slow forward `Vec::drop` where the thread pauses between dropping
+        // `tickets[1]` and `tickets[9]`: zero additional slots (>= 3) may start.
+        let mut iter = tickets.into_iter();
+        drop(iter.next()); // ticket 0 (already released)
+        drop(iter.next()); // ticket 1 (untouched -> stops speculative lookahead before retiring!)
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            started.try_recv().is_err(),
+            "dropping untouched ticket 1 must not release window permits to spawn slot >= 3"
+        );
+        drop(iter);
+        assert!(started.try_recv().is_err());
     }
 }

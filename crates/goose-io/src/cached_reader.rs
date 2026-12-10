@@ -33,8 +33,8 @@ use parquet::file::reader::Length;
 
 use crate::credentials::StorageCredentials;
 use crate::object_store::before_deadline;
-use crate::object_store::block_on_io;
 use crate::object_store::io_deadline;
+use crate::object_store::run_io;
 use crate::object_store::scope_io;
 use crate::object_store::validate_range_batch;
 use crate::object_store::validate_range_len;
@@ -203,7 +203,8 @@ impl CachedObjectReader {
     }
 
     pub fn file_len_sync(&self) -> exn::Result<u64, IoError> {
-        block_on_io(self.file_len())
+        let reader = self.clone();
+        run_io(async move { reader.file_len().await })
     }
 
     /// Returns the object length and stable version together when the store exposes them.
@@ -224,7 +225,8 @@ impl CachedObjectReader {
     }
 
     pub fn version_sync(&self) -> exn::Result<Option<(u64, u64)>, IoError> {
-        block_on_io(self.version())
+        let reader = self.clone();
+        run_io(async move { reader.version().await })
     }
 
     pub fn file_metadata(
@@ -235,7 +237,8 @@ impl CachedObjectReader {
     }
 
     pub fn file_metadata_sync(&self) -> exn::Result<ObjectReadMetadata, IoError> {
-        block_on_io(self.file_metadata())
+        let reader = self.clone();
+        run_io(async move { reader.file_metadata().await })
     }
 
     async fn file_metadata_inner(
@@ -286,8 +289,13 @@ impl CachedObjectReader {
     ) -> exn::Result<Bytes, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
+        let reader = self.clone();
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        block_on_io(self.read_range_inner(ByteRange::new(start, len), hint, deadline, budget))
+        run_io(async move {
+            reader
+                .read_range_inner(ByteRange::new(start, len), hint, deadline, budget)
+                .await
+        })
     }
 
     pub fn read_ranges<'a>(
@@ -321,8 +329,14 @@ impl CachedObjectReader {
     ) -> exn::Result<Vec<Bytes>, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
+        let reader = self.clone();
+        let ranges = ranges.to_vec();
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        block_on_io(self.read_ranges_inner(ranges, hint, deadline, budget))
+        run_io(async move {
+            reader
+                .read_ranges_inner(&ranges, hint, deadline, budget)
+                .await
+        })
     }
 
     pub fn read_all(&self) -> impl Future<Output = exn::Result<Bytes, IoError>> + Send + '_ {
@@ -345,7 +359,8 @@ impl CachedObjectReader {
     pub fn read_all_with_hint_sync(&self, hint: CacheHint) -> exn::Result<Bytes, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
-        block_on_io(self.read_all_inner(hint, deadline, budget))
+        let reader = self.clone();
+        run_io(async move { reader.read_all_inner(hint, deadline, budget).await })
     }
 
     /// Opens a buffered stream at the beginning of the object.
@@ -573,12 +588,14 @@ impl BufRead for CachedObjectStream {
                 .min(self.reader.read_options.stream_buffer_bytes.max(1) as u64)
                 .min(cap) as usize;
             let deadline = io_deadline();
-            self.buffer = block_on_io(self.reader.read_range_inner(
-                ByteRange::new(self.position, len),
-                self.reader.default_hint,
-                deadline,
-                budget,
-            ))
+            let reader = self.reader.clone();
+            let pos = self.position;
+            let hint = self.reader.default_hint;
+            self.buffer = run_io(async move {
+                reader
+                    .read_range_inner(ByteRange::new(pos, len), hint, deadline, budget)
+                    .await
+            })
             .map_err(stream_error)?;
         }
         Ok(&self.buffer)

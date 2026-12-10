@@ -858,7 +858,9 @@ impl<'a> ManifestWriteGuard<'a> {
             Self::Remote { store, artifacts } => {
                 let bytes = write_manifest_file_to_bytes(schema, partition_spec, entries, eff_ver)?;
                 let len = bytes.len() as i64;
-                crate::block_on_io(store.write_all(&manifest_uri, bytes))?;
+                let st = Arc::clone(store);
+                let uri = manifest_uri.clone();
+                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
                 artifacts.push(manifest_uri.clone());
                 len
             }
@@ -899,7 +901,9 @@ impl<'a> ManifestWriteGuard<'a> {
                     parent_snapshot_id,
                     ids.next_seq,
                 )?;
-                crate::block_on_io(store.write_all(&ml_uri, ml_bytes))?;
+                let st = Arc::clone(store);
+                let uri = ml_uri.clone();
+                crate::run_io(async move { st.write_all(&uri, ml_bytes).await })?;
                 artifacts.push(ml_uri.clone());
             }
         }

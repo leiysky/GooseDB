@@ -609,7 +609,7 @@ impl IcebergTableSource {
             return Ok(());
         }
         let decoded = run_interleaved_fetch_decode(
-            store,
+            Arc::clone(store),
             uncached,
             width,
             |store, (dv_key, offset, size)| {
@@ -653,7 +653,7 @@ impl IcebergTableSource {
             return Ok(());
         }
         let decoded = run_interleaved_fetch_decode(
-            store,
+            Arc::clone(store),
             uncached,
             width,
             |store, del_key| Box::pin(admitted_hot_bytes_async(store.as_ref(), del_key)),
@@ -703,7 +703,7 @@ impl IcebergTableSource {
             return Ok(());
         }
         let decoded = run_interleaved_fetch_decode(
-            store,
+            Arc::clone(store),
             uncached,
             width,
             |store, (del_key, _)| Box::pin(admitted_hot_bytes_async(store.as_ref(), del_key)),

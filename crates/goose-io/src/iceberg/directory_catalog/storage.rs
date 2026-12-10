@@ -22,8 +22,8 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::block_on_io;
 use crate::credentials::StorageCredentials;
+use crate::run_io;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::OpenDalObjectStore;
@@ -91,7 +91,8 @@ impl CatalogStorage {
         self.credentials.location_policy().check_write_path(root)?;
         let occupied = if crate::is_remote_uri(root) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
-            !block_on_io(store.list_entries(&format!("{root}/"), false))?.is_empty()
+            let dir_key = format!("{root}/");
+            !run_io(async move { store.list_entries(&dir_key, false).await })?.is_empty()
         } else {
             match fs::read_dir(root) {
                 Ok(mut entries) => entries.next().transpose().map_err(io_error)?.is_some(),
@@ -109,7 +110,8 @@ impl CatalogStorage {
         self.credentials.location_policy().check_write_path(key)?;
         if crate::is_remote_uri(key) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
-            return block_on_io(store.write_if_not_exists(key, bytes));
+            let k = key.to_owned();
+            return run_io(async move { store.write_if_not_exists(&k, bytes).await });
         }
         let path = Path::new(key);
         let parent = path
@@ -175,7 +177,7 @@ impl CatalogStorage {
             return read_local(&key);
         }
         let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
-        match block_on_io(store.read_all(&key)) {
+        match run_io(async move { store.read_all(&key).await }) {
             Ok(bytes) => Ok(Some(Object {
                 bytes: bytes.to_vec(),
                 etag: None,
@@ -190,10 +192,13 @@ impl CatalogStorage {
         self.credentials.location_policy().check_read_path(&key)?;
         if crate::is_remote_uri(&key) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
-            let Some(etag) = block_on_io(store.write_etag(&key))? else {
+            let st_etag = store.clone();
+            let k_etag = key.clone();
+            let Some(etag) = run_io(async move { st_etag.write_etag(&k_etag).await })? else {
                 return Ok(None);
             };
-            let bytes = block_on_io(store.read_if_match(&key, &etag))?;
+            let etag_c = etag.clone();
+            let bytes = run_io(async move { store.read_if_match(&key, &etag_c).await })?;
             return Ok(Some(Object {
                 bytes: bytes.to_vec(),
                 etag: Some(etag),
@@ -213,17 +218,15 @@ impl CatalogStorage {
         if crate::is_remote_uri(&key) {
             let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
             return match expected {
-                Some(previous) => block_on_io(
-                    store.write_if_match(
-                        &key,
-                        previous
-                            .etag
-                            .as_deref()
-                            .ok_or_else(|| IoError::internal("Missing catalog object revision"))?,
-                        bytes,
-                    ),
-                ),
-                None => block_on_io(store.write_if_not_exists(&key, bytes)),
+                Some(previous) => {
+                    let etag = previous
+                        .etag
+                        .as_deref()
+                        .ok_or_else(|| IoError::internal("Missing catalog object revision"))?
+                        .to_owned();
+                    run_io(async move { store.write_if_match(&key, &etag, bytes).await })
+                }
+                None => run_io(async move { store.write_if_not_exists(&key, bytes).await }),
             };
         }
         let path = Path::new(&key);
