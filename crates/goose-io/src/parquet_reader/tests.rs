@@ -2832,4 +2832,58 @@ mod object_store_scan {
         }
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn lazy_multi_file_scan_shares_filter_feedback_across_identity_files() {
+        let make_file = |offset: i64| {
+            let rows = (offset..offset + 64).collect::<Vec<_>>();
+            write_groups(
+                vec![
+                    ArrowField::new("id", ArrowType::Int64, false),
+                    ArrowField::new("k", ArrowType::Int64, false),
+                ],
+                vec![vec![
+                    Arc::new(Int64Array::from(rows.clone())),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|&v| v % 4))),
+                ]],
+                WriterProperties::builder().build(),
+            )
+        };
+        let p0 = make_file(0);
+        let p1 = make_file(64);
+        let mut table = ParquetTableSource::open("lazy_fb", vec![p0.clone(), p1.clone()]).unwrap();
+        let files = std::mem::take(&mut table.files);
+        table.lazy_files = files
+            .into_iter()
+            .map(|cf| super::super::LazyParquetFile {
+                path: cf.path,
+                key: cf.key,
+                known_size: Some(cf.file_size),
+                loaded: std::sync::OnceLock::new(),
+            })
+            .collect();
+
+        let filters = [col("k").eq(lit(1i64))];
+        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, 64).unwrap();
+        assert_eq!(morsels.len(), 2);
+        let extract_fb = |m: &goose_vector::IoMorsel| match m {
+            goose_vector::IoMorsel::Custom(custom) => custom
+                .as_any()
+                .downcast_ref::<super::super::ParquetMorsel>()
+                .unwrap()
+                .filter_feedback
+                .as_ref()
+                .expect("morsel feedback")
+                .clone(),
+            _ => panic!("expected Custom ParquetMorsel"),
+        };
+        let fb0 = extract_fb(&morsels[0]);
+        let fb1 = extract_fb(&morsels[1]);
+        assert!(
+            Arc::ptr_eq(&fb0, &fb1),
+            "lazy identity-schema files must share one AdaptiveFilterFeedback across files"
+        );
+        std::fs::remove_file(p0).unwrap();
+        std::fs::remove_file(p1).unwrap();
+    }
 }
