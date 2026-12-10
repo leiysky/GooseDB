@@ -337,23 +337,23 @@ pub(super) fn decompose_for_sink<'plan>(
             .memory_pool
             .as_ref()
             .map_or(0, |p| p.available_bytes() / 8);
+        let mut must_retain = preceding_rf_used[spill_idx];
         for (tail_offset, join) in tail_joins.iter_mut().enumerate() {
+            let rev_idx = spill_idx + 1 + tail_offset;
             if let Some(BuiltJoin::Full { table, filters, .. }) = join {
                 let bytes = table.pool_charge();
-                // Always retain the immediate upper build whose membership filter
-                // pruned this spilled join, so the exact same build checks the
-                // final join even if its source is volatile or one-shot.
-                if tail_offset == 0 && preceding_rf_used[spill_idx] {
+                // Retain any upper build whose membership filter pruned a retained
+                // (or spilled) lower join, propagating through multi-hop chains so
+                // the exact same build checks the final join even for volatile or
+                // one-shot inputs.
+                if must_retain || (!filters.is_empty() && bytes <= budget) {
                     budget = budget.saturating_sub(bytes);
                     runtime_filters.append(filters);
-                    continue;
-                }
-                if !filters.is_empty() && bytes <= budget {
-                    budget -= bytes;
-                    runtime_filters.append(filters);
+                    must_retain = preceding_rf_used[rev_idx];
                     continue;
                 }
             }
+            must_retain = false;
             *join = None;
         }
         let PhysicalPlan::HashJoin { left, .. } = rev_nodes[spill_idx] else {

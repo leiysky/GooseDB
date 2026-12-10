@@ -605,3 +605,317 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::spill::DiskSpillRuntime;
+    use goose_io::MemoryTableSource;
+    use goose_ir::col;
+    use goose_ir::BinaryOp;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::RuntimeFilter;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::SpillRuntime;
+    use goose_vector::TableSource;
+
+    use crate::engine::HashMap;
+    use crate::memory_pool::MemoryPool;
+
+    struct OneShotSource {
+        inner: MemoryTableSource,
+        scans: Arc<AtomicUsize>,
+    }
+
+    impl TableSource for OneShotSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            self.inner.estimated_row_count()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(n, 1, "one-shot J2 producer must never be scanned twice");
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn plan_morsels_with_runtime_filters(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            runtime_filters: &[RuntimeFilter],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(n, 1, "one-shot J2 producer must never be scanned twice");
+            self.inner.plan_morsels_with_runtime_filters(
+                projection,
+                filters,
+                runtime_filters,
+                morsel_size,
+            )
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    // 3-join spine: ((fact ⋈ J0_big_spills) ⋈ J1_retained_small) ⋈ J2_one_shot
+    // - J0 (rev_idx=0): wide 12K-row table -> spills into Grace under 1 MiB pool.
+    // - J1 (rev_idx=1): 2K-row table whose build is pruned by J2's preceding_build_key RF,
+    //   producing a selective RF onto fact so J1 is retained in tail_joins[0].
+    // - J2 (rev_idx=2): 200-row filtered one-shot table (filters.is_empty() on fact because its key
+    //   comes from J1, not fact) -> MUST be retained via multi-hop propagation!
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("f_k0", DataType::Int64, false),
+        Field::new("f_k1", DataType::Int64, false),
+    ]));
+    let j0_schema = Arc::new(Schema::new(vec![
+        Field::new("b0_k", DataType::Int64, false),
+        Field::new("b0_pad", DataType::Utf8, false),
+    ]));
+    let j1_schema = Arc::new(Schema::new(vec![
+        Field::new("b1_k", DataType::Int64, false),
+        Field::new("b1_k2", DataType::Int64, false),
+    ]));
+    let j2_schema = Arc::new(Schema::new(vec![
+        Field::new("b2_k", DataType::Int64, false),
+        Field::new("b2_tag", DataType::Int64, false),
+    ]));
+
+    let fact_batch = RowVector::new(
+        fact_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let pad = "x".repeat(220);
+    let j0_batches: Vec<RowVector> = (0..12_000i64)
+        .step_by(500)
+        .map(|start| {
+            let end = (start + 500).min(12_000);
+            RowVector::new(
+                j0_schema.clone(),
+                vec![
+                    Arc::new(
+                        Vector::from_scalars(
+                            &DataType::Int64,
+                            &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    ),
+                    Arc::new(
+                        Vector::from_scalars(
+                            &DataType::Utf8,
+                            &(start..end)
+                                .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let j1_batch = RowVector::new(
+        j1_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..2_000i64)
+                        .map(|i| ScalarValue::Int64(i % 200))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let j2_batch = RowVector::new(
+        j2_schema.clone(),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..200i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..200i64)
+                        .map(|i| ScalarValue::Int64(i % 10))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let s0 = fact_schema.merge(&j0_schema);
+    let s1 = s0.merge(&j1_schema);
+    let s2 = s1.merge(&j2_schema);
+    let j1_filter = Expr::BinaryExpr {
+        left: Box::new(col("b1_k")),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(1_000))),
+        data_type: DataType::Boolean,
+    };
+    let mut j1_spec = TableScanSpec::new("j1", (*j1_schema).clone());
+    j1_spec.filters.push(j1_filter.clone());
+    let j2_filter = Expr::BinaryExpr {
+        left: Box::new(col("b2_tag")),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+        data_type: DataType::Boolean,
+    };
+    let mut j2_spec = TableScanSpec::new("j2", (*j2_schema).clone());
+    j2_spec.filters.push(j2_filter.clone());
+
+    let plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("fact", (*fact_schema).clone()),
+                }),
+                right: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("j0", (*j0_schema).clone()),
+                }),
+                join_type: JoinType::Inner,
+                on: vec![(col("f_k0"), col("b0_k"))],
+                null_equals_null: vec![false],
+                filter: None,
+                schema: s0,
+                output_projection: None,
+            }),
+            right: Box::new(PhysicalPlan::Scan { spec: j1_spec }),
+            join_type: JoinType::Inner,
+            on: vec![(col("f_k1"), col("b1_k"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: s1,
+            output_projection: None,
+        }),
+        right: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan { spec: j2_spec }),
+            predicate: j2_filter,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("b1_k2"), col("b2_k"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: s2,
+        output_projection: None,
+    };
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "fact".into(),
+        Arc::new(MemoryTableSource::new(
+            "fact",
+            (*fact_schema).clone(),
+            vec![fact_batch],
+        )),
+    );
+    catalog.insert(
+        "j0".into(),
+        Arc::new(MemoryTableSource::new(
+            "j0",
+            (*j0_schema).clone(),
+            j0_batches,
+        )),
+    );
+    catalog.insert(
+        "j1".into(),
+        Arc::new(MemoryTableSource::new(
+            "j1",
+            (*j1_schema).clone(),
+            vec![j1_batch],
+        )),
+    );
+    catalog.insert(
+        "j2".into(),
+        Arc::new(OneShotSource {
+            inner: MemoryTableSource::new("j2", (*j2_schema).clone(), vec![j2_batch]),
+            scans: Arc::clone(&scans),
+        }),
+    );
+
+    let limit_bytes = 1024 * 1024usize;
+    let dir = std::env::temp_dir().join(format!("goose-multihop-rf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.clone()));
+    let pool = Arc::new(MemoryPool::new(limit_bytes));
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_batch_size(256)
+        .with_morsel_size(500)
+        .with_memory_limit_bytes(Some(limit_bytes));
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(spill);
+
+    let (out, profile) = execute_node(&plan, &ctx, &mut None).unwrap();
+    let rows: usize = out.iter().map(RowVector::active_rows).sum();
+    assert_eq!(rows, 200);
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    let tree = format!("{profile:?}");
+    assert!(
+        tree.contains("runtime filters: b1_k2"),
+        "expected J2 preceding RF on J1 scan:\n{tree}"
+    );
+    drop(out);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

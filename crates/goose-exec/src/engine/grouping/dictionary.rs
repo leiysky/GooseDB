@@ -1194,13 +1194,45 @@ fn encode_flat_utf8_parallel(
         .min(row_count.div_ceil(PARALLEL_ENCODE_MIN_CHUNK_ROWS))
         .max(1);
     let chunk_size = row_count.div_ceil(num_chunks);
+
+    // Pre-scan string view widths in parallel before reserving code buffers or hashing so
+    // all-short-inline columns bail out immediately with zero allocation.
+    let found_out_of_line = AtomicBool::new(false);
+    let width_flags: Vec<(bool, bool)> =
+        crate::pool::MorselThreadPool::global().map(num_chunks, num_chunks, |c| {
+            let start = c * chunk_size;
+            let end = (start + chunk_size).min(row_count);
+            if start >= end {
+                return (false, false);
+            }
+            let mut has_wide_inline = false;
+            for (offset, v) in views[start..end].iter().enumerate() {
+                if (offset & 1023) == 0 && found_out_of_line.load(Ordering::Relaxed) {
+                    return (true, has_wide_inline);
+                }
+                let row = start + offset;
+                if nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+                    continue;
+                }
+                if !v.is_inline() {
+                    found_out_of_line.store(true, Ordering::Relaxed);
+                    return (true, has_wide_inline);
+                }
+                if v.len > PACKED_INLINE_STR_MAX {
+                    has_wide_inline = true;
+                }
+            }
+            (false, has_wide_inline)
+        });
+    let has_out_of_line = width_flags.iter().any(|&(ool, _)| ool);
+    let has_wide_inline = width_flags.iter().any(|&(_, wide)| wide);
+    let eff_max = effective_max_labels(has_out_of_line, has_wide_inline, max_labels, allow_inline)?;
+
     let mut reservation = MemoryReservation::new(pool, "HashAggBuildDictionary");
     let code_bytes = row_count.checked_mul(size_of::<u32>())?;
     reservation.try_grow(code_bytes).ok()?;
 
     struct ChunkDict<'a> {
-        has_out_of_line: bool,
-        has_wide_inline: bool,
         reps: Vec<(&'a str, bool)>,
         codes: Vec<u32>,
     }
@@ -1212,18 +1244,14 @@ fn encode_flat_utf8_parallel(
             let end = (start + chunk_size).min(row_count);
             if start >= end {
                 return Some(ChunkDict {
-                    has_out_of_line: false,
-                    has_wide_inline: false,
                     reps: Vec::new(),
                     codes: Vec::new(),
                 });
             }
             let slice = &views[start..end];
-            let mut has_out_of_line = false;
-            let mut has_wide_inline = false;
             let mut map: TableMap<&str, u32> =
-                TableMap::with_capacity_and_hasher(max_labels.min(256), Default::default());
-            let mut reps: Vec<(&str, bool)> = Vec::with_capacity(max_labels.min(256));
+                TableMap::with_capacity_and_hasher(eff_max.min(256), Default::default());
+            let mut reps: Vec<(&str, bool)> = Vec::with_capacity(eff_max.min(256));
             let mut codes = Vec::with_capacity(slice.len());
             for (offset, view) in slice.iter().enumerate() {
                 if (offset & 1023) == 0 && aborted.load(Ordering::Relaxed) {
@@ -1235,16 +1263,11 @@ fn encode_flat_utf8_parallel(
                     continue;
                 }
                 let is_inline = view.is_inline();
-                if !is_inline {
-                    has_out_of_line = true;
-                } else if view.len > PACKED_INLINE_STR_MAX {
-                    has_wide_inline = true;
-                }
                 let label = view.as_str(buffers);
                 let id = if let Some(&existing) = map.get(label) {
                     existing
                 } else {
-                    if reps.len() >= max_labels {
+                    if reps.len() >= eff_max {
                         aborted.store(true, Ordering::Relaxed);
                         return None;
                     }
@@ -1255,25 +1278,14 @@ fn encode_flat_utf8_parallel(
                 };
                 codes.push(id);
             }
-            Some(ChunkDict {
-                has_out_of_line,
-                has_wide_inline,
-                reps,
-                codes,
-            })
+            Some(ChunkDict { reps, codes })
         });
 
     let mut ready_chunks = Vec::with_capacity(chunks.len());
-    let mut has_out_of_line = false;
-    let mut has_wide_inline = false;
     for chunk in chunks {
-        let chunk = chunk?;
-        has_out_of_line |= chunk.has_out_of_line;
-        has_wide_inline |= chunk.has_wide_inline;
-        ready_chunks.push(chunk);
+        ready_chunks.push(chunk?);
     }
 
-    let eff_max = effective_max_labels(has_out_of_line, has_wide_inline, max_labels, allow_inline)?;
     let mut builder = LabelBuilder::new(eff_max, 0, &mut reservation)?;
     let mut bytes = 0usize;
     let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(ready_chunks.len());
@@ -1306,10 +1318,12 @@ fn encode_flat_utf8_parallel(
             });
         drop(ready_chunks);
         reservation.shrink(code_bytes);
+        reservation.try_grow(narrow_bytes).ok()?;
         let mut narrow = MutableBuffer::<u8>::with_capacity(row_count);
         for part in mapped {
             narrow.extend_from_slice(&part);
         }
+        reservation.shrink(narrow_bytes);
         (
             Vector::Flat(FlatVector::UInt8 {
                 values: narrow.freeze(),
@@ -1332,10 +1346,12 @@ fn encode_flat_utf8_parallel(
             });
         drop(ready_chunks);
         reservation.shrink(code_bytes);
+        reservation.try_grow(narrow_bytes).ok()?;
         let mut narrow = MutableBuffer::<u16>::with_capacity(row_count);
         for part in mapped {
             narrow.extend_from_slice(&part);
         }
+        reservation.shrink(narrow_bytes);
         (
             Vector::Flat(FlatVector::UInt16 {
                 values: narrow.freeze(),
@@ -1344,6 +1360,7 @@ fn encode_flat_utf8_parallel(
             DataType::UInt16,
         )
     } else {
+        reservation.try_grow(code_bytes).ok()?;
         let mapped: Vec<Vec<u32>> =
             crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
                 let src = &ready_chunks[c].codes;
@@ -1359,6 +1376,7 @@ fn encode_flat_utf8_parallel(
         for part in mapped {
             wide.extend_from_slice(&part);
         }
+        reservation.shrink(code_bytes);
         (
             Vector::Flat(FlatVector::UInt32 {
                 values: wide.freeze(),
@@ -2691,5 +2709,13 @@ mod tests {
 
         // Case 3: Distinct count exceeds max_labels -> aborts cleanly and returns None.
         assert!(encode_with_drivers(&col_u16, 64, true, None, 4).is_none());
+
+        // Case 4: All short-inline strings (<= PACKED_INLINE_STR_MAX bytes) -> bails out in width
+        // pre-scan with zero code allocation.
+        let short_scalars: Vec<ScalarValue> = (0..rows)
+            .map(|i| ScalarValue::Utf8(format!("a{:02}", i % 16)))
+            .collect();
+        let col_short = Vector::from_scalars(&DataType::Utf8, &short_scalars).unwrap();
+        assert!(encode_with_drivers(&col_short, 256, true, None, 4).is_none());
     }
 }
