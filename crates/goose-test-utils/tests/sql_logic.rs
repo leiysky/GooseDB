@@ -175,6 +175,7 @@ fn run_suites(config: ExecutionConfig, spill_dir: Option<&std::path::Path>) {
         "ddl_and_try.slt",
         "column_write_options.slt",
         "describe_views_and_ctes.slt",
+        "scope_and_contracts.slt",
     ] {
         run_suite(&mut ctx, dir.path(), name);
     }

@@ -353,7 +353,7 @@ impl SqlBinder<'_> {
             wrap(self.lower_expr(pattern, scope, aliases)?),
         ];
         if let Some(esc) = escape_char {
-            args.push(self.lower_expr(esc, scope, aliases)?);
+            args.push(wrap(self.lower_expr(esc, scope, aliases)?));
         }
         Ok(maybe_negate(
             UntypedExpr::ScalarFunction {

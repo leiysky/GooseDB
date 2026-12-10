@@ -1,0 +1,108 @@
+# Name scopes in ORDER BY, ILIKE escapes, nested scalar subqueries, shared CTEs and
+# grouping sets over an empty input.
+
+# An ORDER BY name missing from the SELECT list resolves to a FROM column before a
+# column of the same name in an enclosing query.
+
+query T
+WITH p(k,w) AS (VALUES (1,999)), ch(k,v,w) AS (VALUES (1,'small',1),(1,'big',100),(1,'mid',50))
+SELECT (SELECT v FROM ch WHERE ch.k=p.k ORDER BY w DESC LIMIT 1) FROM p
+----
+big
+
+query T
+WITH p(k,w) AS (VALUES (1,999)), ch(k,v,w) AS (VALUES (1,'small',1),(1,'big',100),(1,'mid',50))
+SELECT (SELECT v FROM ch WHERE ch.k=p.k ORDER BY w LIMIT 1 OFFSET 1) FROM p
+----
+mid
+
+# A qualified name still reaches the enclosing query.
+
+query T
+WITH p(k,w) AS (VALUES (1,999)), ch(k,v,w) AS (VALUES (1,'small',1),(1,'big',100),(1,'mid',50))
+SELECT (SELECT v FROM ch WHERE ch.k=p.k ORDER BY p.w - w LIMIT 1) FROM p
+----
+big
+
+# SELECT DISTINCT cannot sort by a FROM column it does not return.
+
+statement error InvalidSql Could not resolve ORDER BY expression
+WITH p(k,w) AS (VALUES (1,999)), ch(k,v,w) AS (VALUES (1,'small',1),(1,'big',100),(1,'mid',50))
+SELECT (SELECT DISTINCT v FROM ch WHERE ch.k=p.k ORDER BY w DESC LIMIT 1) FROM p
+
+# A qualified ORDER BY name refers to the input column, not an output that renamed
+# another column of the same relation.
+
+query I nosort
+WITH t(id, customer_id) AS (VALUES (1,20),(2,10))
+SELECT o.customer_id AS id FROM t o ORDER BY o.id
+----
+20
+10
+
+query I nosort
+WITH t(id, customer_id) AS (VALUES (1,20),(2,10))
+SELECT o.customer_id AS id FROM t o ORDER BY id
+----
+10
+20
+
+# Without such an input column, the qualified name still finds the renamed output.
+
+query I nosort
+WITH t(id, customer_id) AS (VALUES (1,20),(2,10))
+SELECT o.customer_id AS cid FROM t o ORDER BY o.cid DESC
+----
+20
+10
+
+# ILIKE folds the escape character together with the value and the pattern.
+
+query TTTT
+SELECT 'A%' ILIKE 'aX%' ESCAPE 'X', 'Axx' ILIKE 'aX%' ESCAPE 'X',
+  'Axx' NOT ILIKE 'aX%' ESCAPE 'X', 'A%' NOT ILIKE 'Ax%' ESCAPE 'x'
+----
+true false true false
+
+# A nested scalar subquery checks its cardinality only for rows its enclosing
+# correlation selects.
+
+query T
+WITH t1(k) AS (VALUES (1)), t2(k,a) AS (VALUES (1,10),(2,20)), u(a,v) AS (VALUES (10,'x'),(20,'y'),(20,'z'))
+SELECT (SELECT (SELECT u.v FROM u WHERE u.a=t2.a) FROM t2 WHERE t2.k=t1.k) FROM t1
+----
+x
+
+statement error more than one row
+WITH t1(k) AS (VALUES (1),(2)), t2(k,a) AS (VALUES (1,10),(2,20)), u(a,v) AS (VALUES (10,'x'),(20,'y'),(20,'z'))
+SELECT (SELECT (SELECT u.v FROM u WHERE u.a=t2.a) FROM t2 WHERE t2.k=t1.k) FROM t1
+
+# A CTE read by both the outer query and a correlated subquery.
+
+query II rowsort
+WITH c(k,v) AS (VALUES (1,10),(1,20),(2,30),(3,NULL))
+SELECT o.v, (SELECT SUM(i.v) FROM c i WHERE i.k=o.k) FROM c o
+----
+10 30
+20 30
+30 30
+NULL NULL
+
+query II rowsort
+WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1,10),(1,20),(2,30),(3,NULL)) t(k,v))
+SELECT o.k, (SELECT COUNT(*) FROM c i WHERE i.k=o.k AND i.v>o.v) FROM c o
+WHERE EXISTS (SELECT 1 FROM c e WHERE e.k=o.k AND e.v IS NOT NULL)
+----
+1 0
+1 1
+2 0
+
+# ROLLUP over an empty input still returns its grand total.
+
+statement ok
+CREATE TABLE scope_empty AS SELECT * FROM (VALUES (1,2)) t(k,x) WHERE k > 1
+
+query II rowsort
+SELECT COUNT(*), SUM(x) FROM scope_empty GROUP BY ROLLUP(k)
+----
+0 NULL
