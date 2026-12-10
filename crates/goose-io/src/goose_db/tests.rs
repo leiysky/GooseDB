@@ -2115,9 +2115,62 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
             sub_blocks: Vec::new(),
         }],
     };
-    let enc = idx.encode();
+    let enc = idx.encode().unwrap();
     let dec = PageIndex::decode(&enc, 1, 10).unwrap();
     assert_eq!(dec.pages[0].min_max, idx.pages[0].min_max);
+}
+
+#[test]
+fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
+    use super::paged::PageCodec;
+    use super::paged::PageEncoding;
+    use super::paged::PageEntry;
+    use super::paged::PageMinMax;
+    use super::paged::SubBlockEntry;
+
+    let page = |sub_blocks: usize, bound_len: usize| PageEntry {
+        rel_offset: 0,
+        compressed_len: 0,
+        uncompressed_len: 0,
+        crc32: 0,
+        num_rows: 0,
+        null_count: 0,
+        encoding: PageEncoding::SubBlocks,
+        codec: PageCodec::None,
+        min_max: PageMinMax::Bytes {
+            lo: vec![b'a'; bound_len],
+            hi: vec![b'z'; bound_len],
+            truncated_flags: 0,
+        },
+        sub_blocks: (0..sub_blocks)
+            .map(|i| SubBlockEntry {
+                rel_offset: i as u32,
+                compressed_len: 1,
+                uncompressed_len: 1,
+                crc32: 0,
+                num_rows: 1,
+                codec: PageCodec::None,
+            })
+            .collect(),
+    };
+    // The min/max record (4,009 bytes) and the sub-block directory (63,005 bytes) each fit a
+    // `u16` length, but their 67,014-byte stats block does not.
+    let fits = PageIndex {
+        pages: vec![page(3_000, 0)],
+    };
+    assert!(fits.encode().is_ok());
+    let oversized = PageIndex {
+        pages: vec![page(3_000, 2_000)],
+    };
+    let err = oversized.encode().unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Internal);
+    assert!(err.message.contains("stats block"), "{}", err.message);
+    // A directory whose own record exceeds the limit is rejected rather than dropped.
+    let too_many = PageIndex {
+        pages: vec![page(4_000, 0)],
+    };
+    let err = too_many.encode().unwrap_err();
+    assert!(err.message.contains("4000 sub-blocks"), "{}", err.message);
 }
 
 #[test]
@@ -2878,7 +2931,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
             ],
         }],
     };
-    let err = PageIndex::decode(&aliased.encode(), 1, 32).unwrap_err();
+    let err = PageIndex::decode(&aliased.encode().unwrap(), 1, 32).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
 
     // 2. SubBlocks exceeding total uncompressed cap (> 128 MiB) must be rejected.
@@ -2921,7 +2974,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
             ],
         }],
     };
-    let err = PageIndex::decode(&oom_bomb.encode(), 1, 96).unwrap_err();
+    let err = PageIndex::decode(&oom_bomb.encode().unwrap(), 1, 96).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
 
     // 3. Duplicate STAT_KIND_SUB_BLOCKS TLV record must be rejected.
@@ -2946,7 +2999,8 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_strip
             }],
         }],
     }
-    .encode();
+    .encode()
+    .unwrap();
     let stats_len_off = 16 + 26;
     let orig_tlv = &valid_sb[stats_len_off + 2..];
     let mut dup_sb = valid_sb[..stats_len_off].to_vec();

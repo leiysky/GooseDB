@@ -1309,6 +1309,7 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
             object_store_opts: Default::default(),
             storage_credentials: Default::default(),
             pre_pruned_files: 0,
+            file_slots: Default::default(),
         }
     };
 
@@ -1899,6 +1900,7 @@ fn weighted_interval_column_ndv_bounds_sliding_windows_and_fallbacks() {
             object_store_opts: Default::default(),
             storage_credentials: Default::default(),
             pre_pruned_files: 0,
+            file_slots: Default::default(),
         }
     };
 

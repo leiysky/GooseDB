@@ -210,7 +210,9 @@ pub(in crate::goose_db) struct PageIndex {
 }
 
 impl PageIndex {
-    pub(in crate::goose_db) fn encode(&self) -> Vec<u8> {
+    /// Serializes the index. Fails instead of writing a page whose stats block, and therefore its
+    /// required sub-block directory, does not fit the format's `u16` length field.
+    pub(in crate::goose_db) fn encode(&self) -> Result<Vec<u8>, IoError> {
         let has_sub_blocks = self.pages.iter().any(|p| !p.sub_blocks.is_empty());
         let incompat_flags = if has_sub_blocks {
             PAGE_INDEX_INCOMPAT_SUB_BLOCKS
@@ -249,30 +251,39 @@ impl PageIndex {
             }
             if !p.sub_blocks.is_empty() {
                 let payload_len = 2 + p.sub_blocks.len() * SUB_BLOCK_ENTRY_BYTES;
-                if let (Ok(sub_cnt), Ok(stat_len)) = (
+                let (Ok(sub_cnt), Ok(stat_len)) = (
                     u16::try_from(p.sub_blocks.len()),
                     u16::try_from(payload_len),
-                ) {
-                    stats_block.push(STAT_KIND_SUB_BLOCKS);
-                    stats_block.extend_from_slice(&stat_len.to_le_bytes());
-                    stats_block.extend_from_slice(&sub_cnt.to_le_bytes());
-                    for sb in &p.sub_blocks {
-                        stats_block.extend_from_slice(&sb.rel_offset.to_le_bytes());
-                        stats_block.extend_from_slice(&sb.compressed_len.to_le_bytes());
-                        stats_block.extend_from_slice(&sb.uncompressed_len.to_le_bytes());
-                        stats_block.extend_from_slice(&sb.crc32.to_le_bytes());
-                        stats_block.extend_from_slice(&sb.num_rows.to_le_bytes());
-                        stats_block.push(sb.codec as u8);
-                    }
+                ) else {
+                    exn::bail!(IoError::internal(format!(
+                        "Goose page has {} sub-blocks; the page index directory holds at most {}",
+                        p.sub_blocks.len(),
+                        (usize::from(u16::MAX) - 2) / SUB_BLOCK_ENTRY_BYTES
+                    )));
+                };
+                stats_block.push(STAT_KIND_SUB_BLOCKS);
+                stats_block.extend_from_slice(&stat_len.to_le_bytes());
+                stats_block.extend_from_slice(&sub_cnt.to_le_bytes());
+                for sb in &p.sub_blocks {
+                    stats_block.extend_from_slice(&sb.rel_offset.to_le_bytes());
+                    stats_block.extend_from_slice(&sb.compressed_len.to_le_bytes());
+                    stats_block.extend_from_slice(&sb.uncompressed_len.to_le_bytes());
+                    stats_block.extend_from_slice(&sb.crc32.to_le_bytes());
+                    stats_block.extend_from_slice(&sb.num_rows.to_le_bytes());
+                    stats_block.push(sb.codec as u8);
                 }
             }
-            let stats_block_len = u16::try_from(stats_block.len()).unwrap_or(0);
+            let Ok(stats_block_len) = u16::try_from(stats_block.len()) else {
+                exn::bail!(IoError::internal(format!(
+                    "Goose page stats block is {} bytes; the page index limit is {} bytes",
+                    stats_block.len(),
+                    u16::MAX
+                )));
+            };
             out.extend_from_slice(&stats_block_len.to_le_bytes());
-            if stats_block_len > 0 {
-                out.extend_from_slice(&stats_block);
-            }
+            out.extend_from_slice(&stats_block);
         }
-        out
+        Ok(out)
     }
 
     pub(in crate::goose_db) fn decode(

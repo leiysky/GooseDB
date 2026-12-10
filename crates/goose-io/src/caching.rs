@@ -501,7 +501,9 @@ impl Drop for Leader {
         self.table.lock().remove(&self.key);
     }
 }
-const MAX_VERSION_LEASES: usize = 4096;
+/// Upper bound on cached version leases. Each lease costs roughly a path plus 64 bytes, so the
+/// cap keeps the map near a few MiB while covering tables with tens of thousands of files.
+const MAX_VERSION_LEASES: usize = 32_768;
 const MAX_LEASE_PATH_BYTES: usize = 4096;
 
 #[derive(Hash, PartialEq, Eq)]
@@ -522,6 +524,30 @@ struct LeaseProbe {
     ttl: Duration,
     sampled: Instant,
     generation: u64,
+}
+
+/// Drops the older half of live leases so a working set larger than the cap keeps reusing its
+/// newer half instead of losing every lease at once.
+fn evict_oldest_half(entries: &mut HashMap<LeaseKey, VersionLease>) {
+    let mut published: Vec<Instant> = entries.values().map(|lease| lease.published).collect();
+    let evict = published.len() / 2;
+    if evict == 0 {
+        return;
+    }
+    let cutoff = *published.select_nth_unstable(evict - 1).1;
+    let older = published.iter().filter(|at| **at < cutoff).count();
+    // Leases published at the cutoff fill the remainder so exactly `evict` entries go.
+    let mut ties = evict - older;
+    entries.retain(|_, lease| {
+        if lease.published < cutoff {
+            return false;
+        }
+        if lease.published == cutoff && ties > 0 {
+            ties -= 1;
+            return false;
+        }
+        true
+    });
 }
 
 #[derive(Default)]
@@ -917,7 +943,7 @@ impl CachingObjectStore {
                     .entries
                     .retain(|_, lease| lease.published.elapsed() < lease.ttl);
                 if leases.entries.len() >= MAX_VERSION_LEASES {
-                    leases.entries.clear();
+                    evict_oldest_half(&mut leases.entries);
                 }
             }
             leases.entries.insert(
@@ -2499,6 +2525,33 @@ mod tests {
         assert_eq!(inner.gets.load(Ordering::Relaxed), gets + 1);
         cache.close_warm().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_lease_overflow_evicts_exactly_the_oldest_half() {
+        let base = Instant::now();
+        let key = |i: u64| LeaseKey {
+            location: format!("s3://fixture/{i}"),
+            identity: [0; 32],
+        };
+        // Six leases share the oldest timestamp, so ties decide most of the evicted half.
+        let mut entries: HashMap<_, _> = (0..10u64)
+            .map(|i| {
+                let lease = VersionLease {
+                    published: base + Duration::from_nanos(i.saturating_sub(5)),
+                    ttl: Duration::from_secs(60),
+                    metadata: ObjectReadMetadata {
+                        length: 1,
+                        version: Some(1),
+                    },
+                };
+                (key(i), lease)
+            })
+            .collect();
+        evict_oldest_half(&mut entries);
+        assert_eq!(entries.len(), 5);
+        assert!((6..10).all(|i| entries.contains_key(&key(i))));
+        assert_eq!((0..6).filter(|&i| entries.contains_key(&key(i))).count(), 1);
     }
 
     #[tokio::test]

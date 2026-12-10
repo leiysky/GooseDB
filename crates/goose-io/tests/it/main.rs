@@ -26,4 +26,5 @@ mod object_store_io;
 mod parquet_and_encoder_scan;
 mod parquet_hardening;
 mod remote_storage;
+mod scale_components;
 mod unversioned_http_cache;
