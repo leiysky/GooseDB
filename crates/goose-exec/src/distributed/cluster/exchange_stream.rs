@@ -2291,6 +2291,7 @@ pub(super) struct StageExchanges<'a> {
     pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
     pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
     pub(super) completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
+    pub(super) aqe: Mutex<crate::metrics::AqeCounters>,
 }
 
 impl<'a> StageExchanges<'a> {
@@ -2346,6 +2347,7 @@ impl<'a> StageExchanges<'a> {
             stage_telemetry: Mutex::default(),
             exchange_profiles: Mutex::default(),
             completed_exchanges: Mutex::default(),
+            aqe: Mutex::default(),
         }
     }
 

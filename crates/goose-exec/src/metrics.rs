@@ -397,6 +397,28 @@ pub struct QueryTiming {
     pub post_exec_ns: u64,
 }
 
+/// Decisions taken by distributed adaptive stage planning for one query. Each counter is
+/// incremented by the coordinator when the decision changes a dispatched stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AqeCounters {
+    /// Committed hash exchanges replicated so their probe stage runs inline without a shuffle.
+    pub broadcast_promotions: u64,
+    /// Runtime broadcast candidates that stayed hash partitioned after observing their size.
+    pub broadcast_declines: u64,
+    /// Join stages whose hot probe buckets were split across workers.
+    pub skew_splits: u64,
+    /// Probe buckets split across those stages.
+    pub skew_hot_buckets: u64,
+    /// Stages that ran on fewer workers after coalescing small hash buckets.
+    pub bucket_coalesces: u64,
+    /// Worker fragments those coalesced stages did not dispatch.
+    pub coalesced_workers_released: u64,
+    /// Small replicated leaf stages that ran as one fragment.
+    pub small_leaf_collapses: u64,
+    /// Hash joins over committed inputs whose build and probe inputs were swapped.
+    pub build_swaps: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionProfile {
     /// None if the query did not request a distributed shuffle profile.
@@ -412,6 +434,7 @@ pub struct ExecutionProfile {
     pub spill_files: u64,
     pub stage_telemetry: Vec<StageExecutionSummary>,
     pub exchange_profiles: HashMap<u64, ExecutionProfileNode>,
+    pub aqe: AqeCounters,
 }
 
 impl ExecutionProfile {

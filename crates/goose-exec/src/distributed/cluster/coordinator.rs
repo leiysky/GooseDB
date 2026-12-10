@@ -395,6 +395,7 @@ fn finalize_execution_profile(
         spill_files: 0,
         stage_telemetry: stages.stage_telemetry.into_inner(),
         exchange_profiles: stages.exchange_profiles.into_inner(),
+        aqe: stages.aqe.into_inner(),
     };
     finalize_execution_profile_fields(&mut profile);
     profile
@@ -1419,6 +1420,9 @@ impl Coordinator {
             partition: part,
             exchange: eid,
         } = producer;
+        // The live edge starts at this producer; its own inputs are already committed.
+        let resolved_prod =
+            super::aqe::swap_committed_build_sides(&resolved_prod, env).unwrap_or(resolved_prod);
         let consumer_workers = if matches!(part, Partitioning::Single) || single_file_consumer {
             1
         } else {
@@ -1675,6 +1679,9 @@ impl Coordinator {
                 .lock()
                 .contains(&out.exchange_id)
         });
+        // Every input of this stage is committed here, so observed sizes may reverse a join.
+        let swapped = super::aqe::swap_committed_build_sides(plan, &env);
+        let plan = swapped.as_ref().unwrap_or(plan);
         let inputs = plan_stage_inputs(
             plan,
             keep_ring,
