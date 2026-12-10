@@ -20,9 +20,108 @@ use goose_exec::DistributedError;
 use goose_exec::ExecError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;
+use goose_ir::ErrorContext;
+use goose_ir::ErrorFrame;
+use goose_ir::ErrorReport;
 use goose_ir::IrError;
 use goose_sql::SqlError;
+use goose_vector::report_from_exn_frame;
 use goose_vector::VectorError;
+
+/// Structured execution origin metadata serialized in HTTP / job `error_detail`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ErrorContextDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+}
+
+/// One redacted cause frame serialized in HTTP / job `error_detail`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ErrorFrameDto {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+/// Additive structured error detail emitted on HTTP error bodies and failed `JobRecord`s.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ErrorDetailDto {
+    pub category: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ErrorContextDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<ErrorFrameDto>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl ErrorDetailDto {
+    pub fn from_report(report: &ErrorReport) -> Self {
+        let mut bounded = report.clone();
+        bounded.message = goose_io::redact_uri_in_text(&bounded.message);
+        for frame in &mut bounded.causes {
+            frame.message = goose_io::redact_uri_in_text(&frame.message);
+        }
+        bounded.enforce_bounds();
+        let context = (!bounded.context.is_empty()).then(|| ErrorContextDto {
+            query_id: bounded.context.query_id.clone(),
+            stage_id: bounded.context.stage_id,
+            attempt: bounded.context.attempt,
+            worker_id: bounded.context.worker_id.clone(),
+            operator: bounded.context.operator.clone(),
+        });
+        let causes = bounded
+            .causes
+            .iter()
+            .map(|f| ErrorFrameDto {
+                code: f.code.as_str().to_owned(),
+                message: f.message.clone(),
+                location: f.location.clone(),
+            })
+            .collect();
+        Self {
+            category: bounded.category.as_str().to_owned(),
+            retryable: bounded.retryable,
+            context,
+            causes,
+            truncated: bounded.truncated,
+        }
+    }
+
+    pub fn to_report(&self, code: ErrorCode, message: impl Into<String>) -> ErrorReport {
+        let mut report = ErrorReport::new(code, message);
+        if let Some(ctx) = &self.context {
+            report = report.with_context(ErrorContext {
+                query_id: ctx.query_id.clone(),
+                stage_id: ctx.stage_id,
+                attempt: ctx.attempt,
+                worker_id: ctx.worker_id.clone(),
+                operator: ctx.operator.clone(),
+            });
+        }
+        for frame in &self.causes {
+            let frame_code = ErrorCode::from_str_name(&frame.code).unwrap_or(code);
+            report.causes.push(ErrorFrame {
+                code: frame_code,
+                message: frame.message.clone(),
+                location: frame.location.clone(),
+            });
+        }
+        report.truncated = self.truncated;
+        report.enforce_bounds();
+        report
+    }
+}
 
 /// Byte ranges in the submitted SQL. Send positions so the terminal can draw
 /// its own source excerpt without retaining that excerpt in job history.
@@ -69,6 +168,7 @@ pub struct ControlError {
     pub(crate) sql_location: Option<Box<SqlLocation>>,
     pub code: ErrorCode,
     pub message: String,
+    pub report: Option<Box<ErrorReport>>,
 }
 
 impl ControlError {
@@ -77,7 +177,25 @@ impl ControlError {
             sql_location: None,
             code,
             message: message.into(),
+            report: None,
         }
+    }
+
+    pub fn with_report(mut self, mut report: ErrorReport) -> Self {
+        report.enforce_bounds();
+        self.report = Some(Box::new(report));
+        self
+    }
+
+    pub fn error_report(&self) -> ErrorReport {
+        self.report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()))
+    }
+
+    pub fn error_detail(&self) -> ErrorDetailDto {
+        ErrorDetailDto::from_report(&self.error_report())
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {
@@ -147,11 +265,15 @@ impl ControlError {
     pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let code = err.code;
         let message = err.to_string();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub(crate) fn from_statement(err: Exn<SqlError>) -> Exn<Self> {
-        let mut error = Self::new(err.code, err.to_string());
+        let code = err.code;
+        let message = err.to_string();
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        let mut error = Self::new(code, message).with_report(report);
         error.sql_location = SqlLocation::from_sql(&err).map(Box::new);
         err.raise(error)
     }
@@ -174,31 +296,48 @@ impl ControlError {
     pub fn from_io(err: Exn<IoError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_vector(err: Exn<VectorError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        err.raise(Self::new(code, message).with_report(report))
     }
 
     pub fn from_dataframe(err: Exn<DataFrameError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
     }
 }
 

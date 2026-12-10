@@ -265,6 +265,99 @@ impl ErrorReport {
         }
         out
     }
+
+    /// Serialize this report to a canonical RFC 8259 JSON object without requiring `serde_json`
+    /// in core crates, applying `redact` to every user-visible message string.
+    pub fn to_json_with_redactor(&self, redact: impl Fn(&str) -> String) -> String {
+        let mut bounded = self.clone();
+        bounded.message = redact(&bounded.message);
+        for frame in &mut bounded.causes {
+            frame.message = redact(&frame.message);
+        }
+        bounded.enforce_bounds();
+
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"error\":");
+        push_json_str(&mut out, &bounded.message);
+        out.push_str(",\"error_code\":");
+        push_json_str(&mut out, bounded.code.as_str());
+        out.push_str(",\"category\":");
+        push_json_str(&mut out, bounded.category.as_str());
+        out.push_str(",\"retryable\":");
+        out.push_str(if bounded.retryable { "true" } else { "false" });
+        if !bounded.context.is_empty() {
+            out.push_str(",\"context\":{");
+            let mut first = true;
+            let mut sep = |buf: &mut String| {
+                if !first {
+                    buf.push(',');
+                }
+                first = false;
+            };
+            if let Some(q) = &bounded.context.query_id {
+                sep(&mut out);
+                out.push_str("\"query_id\":");
+                push_json_str(&mut out, q);
+            }
+            if let Some(s) = bounded.context.stage_id {
+                sep(&mut out);
+                out.push_str(&format!("\"stage_id\":{s}"));
+            }
+            if let Some(a) = bounded.context.attempt {
+                sep(&mut out);
+                out.push_str(&format!("\"attempt\":{a}"));
+            }
+            if let Some(w) = &bounded.context.worker_id {
+                sep(&mut out);
+                out.push_str("\"worker_id\":");
+                push_json_str(&mut out, w);
+            }
+            if let Some(op) = &bounded.context.operator {
+                sep(&mut out);
+                out.push_str("\"operator\":");
+                push_json_str(&mut out, op);
+            }
+            out.push('}');
+        }
+        out.push_str(",\"causes\":[");
+        for (idx, frame) in bounded.causes.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"code\":");
+            push_json_str(&mut out, frame.code.as_str());
+            out.push_str(",\"message\":");
+            push_json_str(&mut out, &frame.message);
+            if let Some(loc) = &frame.location {
+                out.push_str(",\"location\":");
+                push_json_str(&mut out, loc);
+            }
+            out.push('}');
+        }
+        out.push_str("],\"truncated\":");
+        out.push_str(if bounded.truncated { "true" } else { "false" });
+        out.push('}');
+        out
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Strip absolute host prefixes so error locations only retain repo-relative `crates/...:line`.

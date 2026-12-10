@@ -207,29 +207,7 @@ impl Remote {
         }
         let json = serde_json::from_slice::<Value>(&body);
         if !status.is_success() {
-            let parsed = json.ok();
-            let code = parsed
-                .as_ref()
-                .and_then(|value| value["error_code"].as_str());
-            let detail = parsed.as_ref().and_then(|value| value["error"].as_str());
-            let raw = String::from_utf8_lossy(&body);
-            let detail = detail.unwrap_or(raw.trim());
-            let detail = goose_io::redact_uri_in_text(detail);
-            let snippet: String = detail
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(256)
-                .collect();
-            let message = if snippet.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                format!("HTTP {status}: {snippet}")
-            };
-            let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
-            if let Some(body) = parsed.as_ref() {
-                err = err.with_remote_location(body);
-            }
-            return Err(err.into());
+            return Err(parse_http_error(status, &body, None).into());
         }
         if body.is_empty() && status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -287,6 +265,7 @@ impl Remote {
                     return Err(
                         CliError::new(code, j["error"].as_str().unwrap_or("Job failed"))
                             .with_remote_location(&j)
+                            .with_remote_detail(&j)
                             .into(),
                     );
                 }
@@ -456,12 +435,25 @@ impl Remote {
             .await
             .map_err(|e| CliError::transport(e.without_url().to_string()))?;
         if !response.status().is_success() {
-            let message = if response.status() == reqwest::StatusCode::GONE {
+            let status = response.status();
+            let mut err_body = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let remaining = (64 * 1024usize).saturating_sub(err_body.len());
+                if remaining == 0 {
+                    break;
+                }
+                err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            let fallback = if status == reqwest::StatusCode::GONE {
                 "Job results expired"
             } else {
                 "Cannot fetch job results"
             };
-            return Err(CliError::from_http_status(response.status().as_u16(), message).into());
+            let mut err = parse_http_error(status, &err_body, Some(fallback));
+            if status == reqwest::StatusCode::GONE && !err.message.contains("Job results expired") {
+                err.message = format!("Job results expired ({})", err.message);
+            }
+            return Err(err.into());
         }
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let (tx, rx) = asyncband::mpsc::bounded(2);
@@ -543,6 +535,35 @@ impl io::Read for BodyReader {
             self.chunk = std::io::Cursor::new(chunk);
         }
     }
+}
+
+fn parse_http_error(status: reqwest::StatusCode, body: &[u8], fallback: Option<&str>) -> CliError {
+    const MAX_HTTP_ERROR_SNIPPET_CHARS: usize = 2048;
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|value| value["error_code"].as_str());
+    let detail = parsed.as_ref().and_then(|value| value["error"].as_str());
+    let raw = String::from_utf8_lossy(body);
+    let detail = detail.unwrap_or(raw.trim());
+    let detail = goose_io::redact_uri_in_text(detail);
+    let snippet: String = detail
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_HTTP_ERROR_SNIPPET_CHARS)
+        .collect();
+    let message = if !snippet.is_empty() {
+        format!("HTTP {status}: {snippet}")
+    } else if let Some(fallback) = fallback {
+        fallback.to_owned()
+    } else {
+        format!("HTTP {status}")
+    };
+    let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
+    if let Some(body) = parsed.as_ref() {
+        err = err.with_remote_location(body).with_remote_detail(body);
+    }
+    err
 }
 
 #[cfg(test)]
@@ -747,5 +768,61 @@ mod workspace_edits {
             server.await.unwrap(),
             vec![json!("interactive"), json!("batch"), json!("interactive")]
         );
+    }
+
+    #[test]
+    fn parse_http_error_preserves_long_messages_and_error_detail() {
+        let long_msg = format!("Division by zero in expression: {}", "x".repeat(600));
+        let payload = serde_json::to_vec(&json!({
+            "error": long_msg,
+            "error_code": "division_by_zero",
+            "error_detail": {
+                "category": "user",
+                "retryable": false,
+                "context": {
+                    "query_id": "42",
+                    "stage_id": 1,
+                    "worker_id": "worker-0"
+                },
+                "causes": [
+                    {
+                        "code": "division_by_zero",
+                        "message": "Division by zero",
+                        "location": "crates/goose-vector/src/kernels/arith.rs:445"
+                    }
+                ],
+                "truncated": false
+            }
+        }))
+        .unwrap();
+
+        let err = parse_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &payload,
+            Some("Cannot fetch job results"),
+        );
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        assert!(
+            err.message.len() > 600,
+            "error message should not be truncated at 256 chars: len={}",
+            err.message.len()
+        );
+        let detail = err.detail.as_deref().expect("error_detail parsed");
+        assert_eq!(detail.category, "user");
+        assert!(!detail.retryable);
+        assert_eq!(
+            detail.context.as_ref().and_then(|c| c.worker_id.as_deref()),
+            Some("worker-0")
+        );
+        let trace = err.format_trace();
+        assert!(trace.contains("query=42"));
+        assert!(trace.contains("worker=worker-0"));
+        assert!(trace.contains("crates/goose-vector/src/kernels/arith.rs:445"));
+
+        // Empty body falls back to the caller-supplied fallback message.
+        let empty_err =
+            parse_http_error(reqwest::StatusCode::GONE, b"", Some("Job results expired"));
+        assert_eq!(empty_err.code, goose_ir::ErrorCode::Expired);
+        assert_eq!(empty_err.message, "Job results expired");
     }
 }

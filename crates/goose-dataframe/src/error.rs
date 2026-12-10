@@ -20,8 +20,10 @@ use goose_exec::ExecError;
 use goose_function::FunctionError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;
+use goose_ir::ErrorReport;
 use goose_ir::IrError;
 use goose_sql::SqlError;
+use goose_vector::report_from_exn_frame;
 use goose_vector::VectorError;
 
 /// Structured DataFrame / SessionContext error carrying a typed `ErrorCode`.
@@ -30,6 +32,7 @@ pub struct DataFrameError {
     pub code: ErrorCode,
     pub message: String,
     pub sql_error: Option<Box<SqlError>>,
+    pub report: Option<Box<ErrorReport>>,
 }
 
 macro_rules! from_crate_error {
@@ -37,7 +40,8 @@ macro_rules! from_crate_error {
         pub fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
             let code = err.code;
             let message = err.message.clone();
-            err.raise(Self::new(code, message))
+            let report = report_from_exn_frame(code, message.clone(), err.frame());
+            err.raise(Self::new(code, message).with_report(report))
         }
     };
 }
@@ -48,7 +52,21 @@ impl DataFrameError {
             code,
             message: message.into(),
             sql_error: None,
+            report: None,
         }
+    }
+
+    pub fn with_report(mut self, mut report: ErrorReport) -> Self {
+        report.enforce_bounds();
+        self.report = Some(Box::new(report));
+        self
+    }
+
+    pub fn error_report(&self) -> ErrorReport {
+        self.report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()))
     }
 
     pub fn access_denied(message: impl Into<String>) -> Self {
@@ -73,10 +91,13 @@ impl DataFrameError {
 
     pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let sql = (*err).clone();
+        let message = sql.to_string();
+        let report = report_from_exn_frame(sql.code, message.clone(), err.frame());
         err.raise(Self {
             code: sql.code,
-            message: sql.to_string(),
+            message,
             sql_error: Some(Box::new(sql)),
+            report: Some(Box::new(report)),
         })
     }
 
@@ -89,15 +110,38 @@ impl DataFrameError {
             return err;
         };
         let sql = sql.clone().remap(source, map);
+        let report = err.report.clone();
         err.raise(Self {
             code: sql.code,
             message: sql.to_string(),
             sql_error: Some(Box::new(sql)),
+            report,
         })
     }
+
+    pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
+        let code = err.code;
+        let message = err.message.clone();
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
+    }
+
+    pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
+        let code = err.code;
+        let message = err.message.clone();
+        let report = err
+            .report
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
+        err.raise(Self::new(code, message).with_report(report))
+    }
+
     from_crate_error!(from_io, IoError);
-    from_crate_error!(from_exec, ExecError);
-    from_crate_error!(from_distributed, DistributedError);
     from_crate_error!(from_vector, VectorError);
     from_crate_error!(from_function, FunctionError);
 }

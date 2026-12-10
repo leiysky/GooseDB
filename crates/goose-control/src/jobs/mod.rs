@@ -347,6 +347,8 @@ pub struct JobRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Box<crate::error::ErrorDetailDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_location: Option<Box<crate::error::SqlLocation>>,
     pub explain_text: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -457,6 +459,7 @@ impl JobRecord {
             result_uri: None,
             error: None,
             error_code: None,
+            error_detail: None,
             sql_location: None,
             explain_text: None,
             source_versions: Vec::new(),
@@ -467,6 +470,13 @@ impl JobRecord {
         self.progress.phase = format!("{state:?}").to_ascii_lowercase();
         self.progress.active_workers = 0;
         self.error_code = error.as_ref().map(|(code, _)| code.as_str().to_owned());
+        if self.error_detail.is_none() {
+            if let Some((code, message)) = &error {
+                let report = goose_ir::ErrorReport::new(*code, message.clone());
+                self.error_detail =
+                    Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
+            }
+        }
         self.error = error.map(|(_, message)| goose_io::redact_uri_in_text(&message));
         let now = now_epoch_ms();
         self.finished_at_ms = Some(now);
@@ -1672,6 +1682,12 @@ impl JobManager {
                     exn::Exn::new(ControlError::cancelled(CANCELLED))
                 };
                 r.sql_location = err.sql_location.clone();
+                let mut report = err.error_report();
+                report.context.merge_missing(&goose_ir::ErrorContext {
+                    query_id: Some(id.to_string()),
+                    ..Default::default()
+                });
+                r.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
                 r.finish(
                     if a.reason == Some(CANCELLED) {
                         JobState::Cancelled

@@ -142,6 +142,8 @@ GOOSE_API int goose_session_cancel(GooseSession* session);
 GOOSE_API int goose_session_progress(const GooseSession* session, GooseProgress* out_progress);
 /* The returned diagnostic is valid until the next open or error lookup on this thread. */
 GOOSE_API const char* goose_session_last_error(const GooseSession* session);
+/* Returns structured JSON for the last session error (error, error_code, category, retryable, context, causes, truncated), or NULL if none. */
+GOOSE_API const char* goose_session_last_error_json(const GooseSession* session);
 
 #ifdef __cplusplus
 }

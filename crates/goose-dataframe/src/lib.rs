@@ -48,6 +48,7 @@ pub use ffi::goose_session_cancel;
 pub use ffi::goose_session_close;
 pub use ffi::goose_session_import_arrow_stream;
 pub use ffi::goose_session_last_error;
+pub use ffi::goose_session_last_error_json;
 pub use ffi::goose_session_open;
 pub use ffi::goose_session_progress;
 pub use ffi::goose_session_query_arrow_stream;
