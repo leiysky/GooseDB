@@ -25,6 +25,7 @@ use parquet::basic::LogicalType;
 use parquet::basic::SortOrder;
 use parquet::basic::TimeUnit;
 use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
@@ -250,6 +251,9 @@ pub(super) fn build_cached_parquet_file(
         total_rows = total_rows
             .checked_add(row_group_rows(rg)? as u64)
             .ok_or_else(|| IoError::data_corruption("Parquet file row count overflow"))?;
+        for column in rg.columns() {
+            validate_chunk_range(column, file_size)?;
+        }
     }
     let (footer_bytes, tail_bytes) = footer_and_tail
         .map(|(footer, tail)| (Some(footer), Some(tail)))
@@ -275,6 +279,31 @@ pub(super) fn build_cached_parquet_file(
     };
     align_file_schema(&mut file, table_schema);
     Ok(file)
+}
+
+/// Column chunk offsets and sizes come from the untrusted footer, and readers
+/// slice the file with them, so every chunk must lie inside the file.
+fn validate_chunk_range(column: &ColumnChunkMetaData, file_size: u64) -> exn::Result<(), IoError> {
+    let data_offset = u64::try_from(column.data_page_offset()).ok();
+    let dict_offset = column
+        .dictionary_page_offset()
+        .map(|offset| u64::try_from(offset).ok());
+    let start = match (data_offset, dict_offset) {
+        (Some(data), None) => Some(data),
+        (Some(data), Some(Some(dict))) if dict > 0 && dict < data => Some(dict),
+        (Some(data), Some(Some(_))) => Some(data),
+        _ => None,
+    };
+    let end = start
+        .zip(u64::try_from(column.compressed_size()).ok())
+        .and_then(|(start, len)| start.checked_add(len));
+    if end.is_none_or(|end| end > file_size) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet column chunk '{}' lies outside the {file_size}-byte file",
+            column.column_path()
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn align_file_schema(file: &mut CachedParquetFile, table_schema: Option<&Schema>) {
