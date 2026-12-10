@@ -1074,7 +1074,7 @@ impl CachingObjectStore {
         } else {
             refill
         };
-        let namespace = self.inner.authorized_cache_namespace(obj_key)?;
+        let namespace = self.inner.authorized_cache_namespace_async(obj_key).await?;
         let namespace = namespace.as_deref();
         let read_origin = |opts| {
             let bytes = ranges
@@ -1385,8 +1385,19 @@ impl ObjectStore for CachingObjectStore {
         self.inner.authorize_read(key)
     }
 
+    fn authorize_read_async<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<(), IoError>> {
+        self.inner.authorize_read_async(key)
+    }
+
     fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
         self.inner.authorized_cache_namespace(key)
+    }
+
+    fn authorized_cache_namespace_async<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<String>, IoError>> {
+        self.inner.authorized_cache_namespace_async(key)
     }
 
     fn version_lease_ttl(&self, key: &str) -> Option<Duration> {
@@ -1406,7 +1417,7 @@ impl ObjectStore for CachingObjectStore {
         k: &'a str,
     ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
         Box::pin(async move {
-            let namespace = self.inner.authorized_cache_namespace(k)?;
+            let namespace = self.inner.authorized_cache_namespace_async(k).await?;
             self.version_after_authorization(k, namespace.as_deref(), true)
                 .await
                 .map(|(metadata, _)| {
@@ -1448,7 +1459,7 @@ impl ObjectStore for CachingObjectStore {
         key: &'a str,
     ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
         Box::pin(async move {
-            let namespace = self.inner.authorized_cache_namespace(key)?;
+            let namespace = self.inner.authorized_cache_namespace_async(key).await?;
             let origin = async { self.inner.file_metadata(key).await.map(Some) };
             let (metadata, _) = self
                 .metadata_after_authorization(key, namespace.as_deref(), true, origin)

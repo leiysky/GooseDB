@@ -385,3 +385,154 @@ async fn s3_replays_once_only_on_explicit_expiration() {
         assert_eq!(identity_calls.load(Ordering::SeqCst), attempts);
     }
 }
+
+#[tokio::test]
+async fn resolver_cached_fast_path_and_invalidation() {
+    use std::sync::atomic::AtomicI64;
+
+    let now = Arc::new(AtomicI64::new(1_000));
+    let (resolver, calls) = fixture(&[Source::Imds]);
+    let clock = now.clone();
+    let resolver = resolver.with_clock(move || clock.load(Ordering::SeqCst));
+
+    assert!(resolver.try_get_cached().is_none());
+
+    let first = resolver.get().await.unwrap();
+    assert_eq!(first.generation, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Steady-state cached reads bypass the async refresh mutex completely.
+    let held = resolver.state.lock().await;
+    let cached = resolver.try_get_cached().expect("fresh cached lease");
+    assert_eq!(cached.generation, first.generation);
+    assert_eq!(cached.value.access_key_id, first.value.access_key_id);
+    // `get()` also hits the read-lock fast path without contending on `state`.
+    let via_get = tokio::time::timeout(std::time::Duration::from_millis(200), resolver.get())
+        .await
+        .expect("fresh get() should not block on async mutex")
+        .unwrap();
+    assert_eq!(via_get.generation, first.generation);
+    drop(held);
+
+    // Past the refresh window, `try_get_cached()` returns None so refresh runs.
+    let exp = expiry(&first.value);
+    now.store(exp - 1, Ordering::SeqCst);
+    assert!(resolver.try_get_cached().is_none());
+    let second = resolver.get().await.unwrap();
+    assert_eq!(second.generation, 2);
+
+    // Stale generation invalidation must not clear the newer cached lease.
+    now.store(1_000, Ordering::SeqCst);
+    resolver.invalidate(first.generation).await;
+    assert_eq!(
+        resolver.try_get_cached().map(|l| l.generation),
+        Some(second.generation)
+    );
+
+    // Current generation invalidation clears the cached lease.
+    resolver.invalidate(second.generation).await;
+    assert!(resolver.try_get_cached().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_all_concurrent_lookup_and_signing_does_not_self_deadlock() {
+    use std::time::Duration;
+
+    use crate::credentials::StorageCredentials;
+    use crate::object_store::BoxFuture;
+    use crate::object_store::JoinAllResults;
+    use crate::object_store::ObjectStore;
+    use crate::OpenDalObjectStore;
+
+    let (resolver, _) = fixture(&[Source::Imds]);
+    let resolver = Arc::new(resolver);
+    let mut props = std::collections::HashMap::new();
+    props.insert("s3.region".into(), "us-east-1".into());
+    let base = StorageCredentials::from_properties("s3://fixture-bucket/", props).unwrap();
+    let creds = base.with_aws_workload(resolver.clone()).unwrap();
+    let store = OpenDalObjectStore::with_credentials(creds.clone());
+
+    // Force the refresh path by invalidating the current lease while holding `resolver.state`
+    // in another task. Previously, polling `resolver.get().await` (Slot 0) followed by
+    // synchronous `block_on_io(provider.0.get())` (Slot 1) inside one `JoinAllResults::poll`
+    // permanently self-deadlocked on `resolver.state`'s FIFO semaphore.
+    let generation = resolver.get().await.unwrap().generation;
+    resolver.invalidate(generation).await;
+
+    let locked = Arc::new(asyncband::event::ManualResetEvent::new());
+    let holder = {
+        let resolver = resolver.clone();
+        let locked = locked.clone();
+        tokio::spawn(async move {
+            let _held = resolver.state.lock().await;
+            locked.set();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        })
+    };
+    locked.wait().await;
+
+    let f0: BoxFuture<'_, exn::Result<u64, crate::IoError>> = Box::pin(async {
+        let lease = resolver
+            .get()
+            .await
+            .map_err(|_| crate::IoError::auth_required("resolver failed"))?;
+        Ok(lease.generation)
+    });
+    let f1: BoxFuture<'_, exn::Result<u64, crate::IoError>> = Box::pin(async {
+        let ns = store
+            .authorized_cache_namespace_async("s3://fixture-bucket/data/part_000.parquet")
+            .await?;
+        assert!(ns.is_some());
+        store
+            .authorize_read_async("s3://fixture-bucket/data/part_000.parquet")
+            .await?;
+        let entry = creds
+            .lookup_enclosing_async("s3://fixture-bucket/data/part_000.parquet")
+            .await?;
+        assert!(entry.is_some());
+        Ok(2)
+    });
+
+    let out = tokio::time::timeout(Duration::from_secs(5), JoinAllResults::new(vec![f0, f1]))
+        .await
+        .expect("JoinAllResults must not self-deadlock on workload credential lookup")
+        .unwrap();
+    holder.await.unwrap();
+    assert_eq!(out[1], 2);
+
+    // Verify 128 concurrent async tasks on `goose-io` do not explode blocking threads via
+    // `block_in_place` when checking credentials in steady state.
+    let count_goose_io_threads = || -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        std::fs::read_to_string(e.path().join("comm"))
+                            .is_ok_and(|c| c.trim() == "goose-io")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    // Warm the global `goose-io` runtime before sampling baseline worker threads.
+    crate::object_store::spawn_io(async {}).await.unwrap();
+    let before = count_goose_io_threads();
+    let mut handles = Vec::with_capacity(128);
+    for i in 0..128 {
+        let creds = creds.clone();
+        let key = format!("s3://fixture-bucket/data/part_{i:03}.parquet");
+        handles.push(crate::object_store::spawn_io(async move {
+            assert!(creds.lookup_enclosing_async(&key).await.unwrap().is_some());
+            assert!(creds.lookup_enclosing(&key).unwrap().is_some());
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let after = count_goose_io_threads();
+    assert!(
+        after <= before.saturating_add(4),
+        "unexpected goose-io thread growth: before={before}, after={after}"
+    );
+}

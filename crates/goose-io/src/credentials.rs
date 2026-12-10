@@ -265,15 +265,7 @@ impl StorageCredentials {
         Ok(self)
     }
 
-    fn active_entry<'a>(
-        &self,
-        entry: &'a (ScopedGrant, Option<i64>),
-    ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
-        let Some(provider) = &self.2 else {
-            return Ok(Cow::Borrowed(entry));
-        };
-        let lease = crate::object_store::block_on_io(provider.0.get())
-            .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?;
+    fn apply_lease(entry: &GrantEntry, lease: crate::aws_credentials::chain::Lease) -> GrantEntry {
         let mut grant = entry.0.clone();
         let props = &mut grant.config.0;
         let expires = lease.value.expires_in.map(|_| expiry(&lease.value));
@@ -289,7 +281,37 @@ impl StorageCredentials {
         } else {
             props.remove("s3.session-token");
         }
-        Ok(Cow::Owned((grant, expires)))
+        (grant, expires)
+    }
+
+    fn active_entry<'a>(
+        &self,
+        entry: &'a (ScopedGrant, Option<i64>),
+    ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
+        let Some(provider) = &self.2 else {
+            return Ok(Cow::Borrowed(entry));
+        };
+        let lease = match provider.0.try_get_cached() {
+            Some(lease) => lease,
+            None => crate::object_store::block_on_io(provider.0.get())
+                .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?,
+        };
+        Ok(Cow::Owned(Self::apply_lease(entry, lease)))
+    }
+
+    async fn active_entry_async<'a>(
+        &self,
+        entry: &'a (ScopedGrant, Option<i64>),
+    ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
+        let Some(provider) = &self.2 else {
+            return Ok(Cow::Borrowed(entry));
+        };
+        let lease = provider
+            .0
+            .get()
+            .await
+            .map_err(|_| IoError::auth_required("AWS workload credentials unavailable"))?;
+        Ok(Cow::Owned(Self::apply_lease(entry, lease)))
     }
 
     pub fn from_catalog(
@@ -488,28 +510,38 @@ impl StorageCredentials {
     /// - When `!self.is_empty()` (scoped/vended credentials configured), returns
     ///   `Err(IoError::auth_required)` if `location` is outside every grant prefix or if the
     ///   matching grant has expired, preventing confused-deputy fallback to host credentials.
+    fn grant_with_fingerprint(entry: Cow<'_, GrantEntry>) -> (Cow<'_, ScopedGrant>, u64) {
+        let fp = grant_fingerprint(&entry.0);
+        let grant = match entry {
+            Cow::Borrowed((g, _)) => Cow::Borrowed(g),
+            Cow::Owned((g, _)) => Cow::Owned(g),
+        };
+        (grant, fp)
+    }
+
     pub fn lookup_location_now(
         &self,
         location: &str,
     ) -> exn::Result<Option<(Cow<'_, ScopedGrant>, u64)>, IoError> {
-        Ok(self.lookup_enclosing(location)?.map(|entry| {
-            let fp = grant_fingerprint(&entry.0);
-            let grant = match entry {
-                Cow::Borrowed((g, _)) => Cow::Borrowed(g),
-                Cow::Owned((g, _)) => Cow::Owned(g),
-            };
-            (grant, fp)
-        }))
+        Ok(self
+            .lookup_enclosing(location)?
+            .map(Self::grant_with_fingerprint))
     }
 
-    pub(crate) fn lookup_enclosing(
-        &self,
+    pub(crate) async fn lookup_location_now_async<'a>(
+        &'a self,
         location: &str,
-    ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
+    ) -> exn::Result<Option<(Cow<'a, ScopedGrant>, u64)>, IoError> {
+        Ok(self
+            .lookup_enclosing_async(location)
+            .await?
+            .map(Self::grant_with_fingerprint))
+    }
+
+    fn find_enclosing_entry(&self, location: &str) -> exn::Result<Option<&GrantEntry>, IoError> {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let now_ms = current_epoch_ms();
         let Some(norm_loc) = canonicalize_location_for_prefix(location) else {
             return Err(exn::Exn::new(IoError::auth_required(format!(
                 "Invalid or disallowed object location for scoped credentials: '{}'",
@@ -530,14 +562,45 @@ impl StorageCredentials {
                 crate::redact_uri(location)
             ))));
         };
-        let entry = self.active_entry(entry)?;
+        Ok(Some(entry))
+    }
+
+    fn validate_entry_expiry<'a>(
+        entry: Cow<'a, GrantEntry>,
+        location: &str,
+        now_ms: i64,
+    ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
         if entry.1.is_some_and(|t| t <= now_ms) {
             return Err(exn::Exn::new(IoError::auth_required(format!(
                 "Scoped storage credential grant for '{}' has expired",
                 crate::redact_uri(location)
             ))));
         }
-        Ok(Some(entry))
+        Ok(entry)
+    }
+
+    pub(crate) fn lookup_enclosing(
+        &self,
+        location: &str,
+    ) -> exn::Result<Option<Cow<'_, GrantEntry>>, IoError> {
+        let Some(entry) = self.find_enclosing_entry(location)? else {
+            return Ok(None);
+        };
+        let now_ms = current_epoch_ms();
+        let entry = self.active_entry(entry)?;
+        Ok(Some(Self::validate_entry_expiry(entry, location, now_ms)?))
+    }
+
+    pub(crate) async fn lookup_enclosing_async<'a>(
+        &'a self,
+        location: &str,
+    ) -> exn::Result<Option<Cow<'a, GrantEntry>>, IoError> {
+        let Some(entry) = self.find_enclosing_entry(location)? else {
+            return Ok(None);
+        };
+        let now_ms = current_epoch_ms();
+        let entry = self.active_entry_async(entry).await?;
+        Ok(Some(Self::validate_entry_expiry(entry, location, now_ms)?))
     }
 
     /// Choose the most specific enclosing grant and check its expiry at use time.

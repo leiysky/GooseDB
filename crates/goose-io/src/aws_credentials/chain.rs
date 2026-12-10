@@ -284,6 +284,7 @@ pub(crate) struct Resolver {
     pub config: Chain,
     ctx: Contexts,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
+    cached: parking_lot::RwLock<Option<(Lease, i64)>>,
     state: asyncband::mutex::Mutex<State>,
 }
 
@@ -293,6 +294,7 @@ impl Resolver {
             config,
             ctx,
             now: Box::new(move || host.now_unix_millis()),
+            cached: parking_lot::RwLock::new(None),
             state: Default::default(),
         }
     }
@@ -302,6 +304,19 @@ impl Resolver {
         self.now = Box::new(now);
         self
     }
+
+    /// Returns the active lease without awaiting or acquiring the async refresh mutex
+    /// whenever the cached credential has not yet reached its refresh window.
+    pub fn try_get_cached(&self) -> Option<Lease> {
+        self.try_get_cached_with_clock(&self.now)
+    }
+
+    pub(super) fn try_get_cached_with_clock(&self, now_ms: impl Fn() -> i64) -> Option<Lease> {
+        let guard = self.cached.read();
+        let (lease, next_refresh) = guard.as_ref()?;
+        (now_ms() < *next_refresh).then(|| lease.clone())
+    }
+
     pub async fn get(&self) -> reqsign_core::Result<Lease> {
         self.get_with_clock(&self.now).await
     }
@@ -310,6 +325,9 @@ impl Resolver {
         &self,
         now_ms: impl Fn() -> i64,
     ) -> reqsign_core::Result<Lease> {
+        if let Some(lease) = self.try_get_cached_with_clock(&now_ms) {
+            return Ok(lease);
+        }
         let mut state = self.state.lock().await;
         if let Some(lease) = &state.active {
             if now_ms() < state.next_refresh {
@@ -332,13 +350,16 @@ impl Resolver {
                     generation: state.generation,
                 };
                 state.active = Some(lease.clone());
+                *self.cached.write() = Some((lease.clone(), state.next_refresh));
                 Ok(lease)
             }
             _ => {
                 if let Some(old) = state.active.clone().filter(|l| expiry(&l.value) > now) {
                     state.next_refresh = expiry(&old.value).min(now.saturating_add(1000));
+                    *self.cached.write() = Some((old.clone(), state.next_refresh));
                     return Ok(old);
                 }
+                *self.cached.write() = None;
                 Err(Error::credential_invalid("AWS credential refresh failed"))
             }
         }
@@ -349,6 +370,7 @@ impl Resolver {
         if state.generation == generation {
             state.active = None;
             state.next_refresh = 0;
+            *self.cached.write() = None;
         }
     }
 }
