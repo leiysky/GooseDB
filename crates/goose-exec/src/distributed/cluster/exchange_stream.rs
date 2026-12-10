@@ -1676,6 +1676,16 @@ impl CommittedStream {
                 }
             }
         }
+        if cur.prefetch_in_flight > 0 && async_store.prefetcher.is_disconnected() {
+            async_store.pending.lock().1.clear();
+            cur.prefetch_in_flight = 0;
+            cur.prefetch_in_flight_bytes = 0;
+            if !inner.prefetch_stopped.load(Ordering::Acquire) {
+                cur.prefetch_error.get_or_insert_with(|| {
+                    ExecError::internal("Async shuffle range prefetcher terminated unexpectedly")
+                });
+            }
+        }
 
         if inner.cancelled.load(Ordering::Acquire)
             || inner.prefetch_stopped.load(Ordering::Acquire)
@@ -1752,6 +1762,13 @@ impl CommittedStream {
                             cur.prefetch_in_flight_bytes.saturating_add(len);
                     } else {
                         async_store.pending.lock().1.remove(&tag);
+                        if !inner.prefetch_stopped.load(Ordering::Acquire) {
+                            cur.prefetch_error.get_or_insert_with(|| {
+                                ExecError::internal(
+                                    "Async shuffle range prefetcher terminated unexpectedly",
+                                )
+                            });
+                        }
                         break;
                     }
                 }
@@ -1797,6 +1814,7 @@ impl CommittedStream {
                 let weak = Arc::downgrade(&self.inner);
                 let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     if let Some(inner) = weak.upgrade() {
+                        let _guard = inner.cursor.lock();
                         inner.cv.notify_all();
                     }
                 });
@@ -4195,5 +4213,106 @@ mod replay_tests {
             .expect_err("sibling driver must observe latched error instead of silent EOF");
         assert_eq!(second_err.code, first_err.code);
         assert_eq!(second_err.message, first_err.message);
+    }
+
+    #[test]
+    fn async_store_prefetch_submit_failure_surfaces_error_instead_of_silent_eof() {
+        use goose_vector::ShuffleRangePrefetcher;
+        use goose_vector::ShuffleRangeRequest;
+        use goose_vector::ShuffleRangeResult;
+        use goose_vector::ShuffleStore;
+
+        use crate::distributed::packed::Publisher;
+        use crate::distributed::packed::Segment;
+
+        struct ClosedPrefetcher;
+        impl ShuffleRangePrefetcher for ClosedPrefetcher {
+            fn submit(&self, _req: ShuffleRangeRequest) -> bool {
+                false
+            }
+            fn try_recv(&self) -> Option<ShuffleRangeResult> {
+                None
+            }
+            fn is_disconnected(&self) -> bool {
+                true
+            }
+        }
+
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let io = Arc::new(goose_io::IoGlobalContext::default());
+        host.set_extension(io);
+        let _host = host.enter();
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let store: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let pool = MemoryPool::new(32 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 8))],
+        )
+        .unwrap();
+        let encoded = goose_vector::encode_row_vector_chunk(&[batch]);
+
+        let mut writer = Publisher::open(&store, 77, 1, 0, 1, &pool).unwrap();
+        writer.append(0, 0, encoded).unwrap();
+        writer.finish().unwrap().publish(vec![8]).unwrap();
+
+        let run = ChunkRun {
+            attempt: 1,
+            fragment: 0,
+            bucket: 0,
+            count: 1,
+        };
+        let seg = Segment::open(&store, 77, run, &pool).unwrap();
+        let chunks = std::iter::once((run, 0u64));
+        let stream = CommittedStream {
+            inner: Arc::new(CommittedInner {
+                peers: HashMap::new(),
+                route: (0, 0),
+                pool,
+                job: 77,
+                cancelled: Default::default(),
+                cv: Default::default(),
+                enable_prefetch: true,
+                prefetch_stopped: AtomicBool::new(false),
+                source: ChunkSource::Store {
+                    segments: HashMap::from([((1, 0), seg)]),
+                },
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                    encoded: Default::default(),
+                    encoded_bytes: 0,
+                    ready: Default::default(),
+                    in_flight: 0,
+                    prefetch_in_flight: 0,
+                    prefetch_in_flight_bytes: 0,
+                    delivered: 0,
+                    prefetch_started: true,
+                    prefetch_error: None,
+                }),
+            }),
+            prefetch_handles: Mutex::new(PrefetchRuntime::AsyncStore(Arc::new(
+                AsyncStorePrefetch {
+                    prefetcher: Box::new(ClosedPrefetcher),
+                    pending: Mutex::new((0, HashMap::new())),
+                },
+            ))),
+        };
+
+        let err = stream
+            .next_batch()
+            .expect_err("closed async range prefetcher must error instead of silent EOF");
+        assert!(
+            err.message.contains("terminated unexpectedly"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
